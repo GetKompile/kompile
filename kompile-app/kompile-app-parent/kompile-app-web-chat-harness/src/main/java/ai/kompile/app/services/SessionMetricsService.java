@@ -106,7 +106,7 @@ public class SessionMetricsService {
 
         // Global token totals from kompile metrics
         long totalInput = 0, totalOutput = 0, totalCacheRead = 0, totalCacheCreation = 0;
-        long totalToolCalls = 0, totalToolErrors = 0;
+        long totalToolCalls = 0, totalToolErrors = 0, totalToolDurationMs = 0, totalToolPayloadTokens = 0;
         long totalDurationSeconds = 0;
         int totalUserTurns = 0, totalAssistantTurns = 0;
 
@@ -117,6 +117,8 @@ public class SessionMetricsService {
             totalCacheCreation += s.cacheCreationTokens;
             totalToolCalls += s.totalToolCalls;
             totalToolErrors += s.totalToolErrors;
+            totalToolDurationMs += s.totalToolDurationMs;
+            totalToolPayloadTokens += s.toolPayloadTokensMeasured;
             totalDurationSeconds += s.durationSeconds;
             totalUserTurns += s.userTurns;
             totalAssistantTurns += s.assistantTurns;
@@ -142,6 +144,8 @@ public class SessionMetricsService {
         Map<String, Object> tools = new LinkedHashMap<>();
         tools.put("totalCalls", totalToolCalls);
         tools.put("totalErrors", totalToolErrors);
+        tools.put("totalDurationMs", totalToolDurationMs);
+        tools.put("payloadTokensMeasured", totalToolPayloadTokens);
         stats.put("tools", tools);
 
         Map<String, Object> turns = new LinkedHashMap<>();
@@ -341,6 +345,9 @@ public class SessionMetricsService {
         JsonNode toolsNode = root.path("tools");
         summary.totalToolCalls = toolsNode.path("totalCalls").asInt(0);
         summary.totalToolErrors = toolsNode.path("totalErrors").asInt(0);
+        summary.totalToolDurationMs = toolsNode.path("totalDurationMs").asLong(0);
+        summary.toolPayloadTokensMeasured = toolsNode.path("payloadTokensMeasured").asLong(0);
+        summary.toolPayloadUnmeasured = toolsNode.path("payloadUnmeasured").asInt(0);
         JsonNode breakdown = toolsNode.path("breakdown");
         if (breakdown.isObject()) {
             summary.toolBreakdown = new LinkedHashMap<>();
@@ -477,6 +484,9 @@ public class SessionMetricsService {
 
         @JsonProperty public int totalToolCalls;
         @JsonProperty public int totalToolErrors;
+        @JsonProperty public long totalToolDurationMs;
+        @JsonProperty public long toolPayloadTokensMeasured;
+        @JsonProperty public int toolPayloadUnmeasured;
         @JsonProperty public Map<String, Integer> toolBreakdown;
 
         @JsonProperty public int agenticSteps;

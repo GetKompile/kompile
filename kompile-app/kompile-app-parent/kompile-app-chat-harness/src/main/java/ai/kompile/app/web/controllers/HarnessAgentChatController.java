@@ -10,8 +10,12 @@
 package ai.kompile.app.web.controllers;
 
 import ai.kompile.app.services.agent.ChatHarnessClient;
+import ai.kompile.app.services.agent.ProductChatSessionService;
 import ai.kompile.app.web.dto.AgentChatRequest;
+import ai.kompile.app.web.security.ProductChatHttpFilter;
 import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -22,7 +26,8 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.util.Map;
 
 /**
- * Slim {@code /api/agents/chat} controller forwarding directly to {@link ChatHarnessClient}.
+ * Slim {@code /api/agents/chat} controller forwarding directly to {@link ChatHarnessClient}
+ * (or {@link ProductChatSessionService} when a vertical product profile is active).
  *
  * <p>Mirrors the browser harness endpoints of {@code AgentChatController} without requiring
  * {@code kompile-app-agent}, Hibernate/JPA, RAG, or graph backends.</p>
@@ -32,16 +37,34 @@ import java.util.Map;
 @CrossOrigin(origins = "*")
 public class HarnessAgentChatController {
 
-    private static final long MAX_HARNESS_SSE_TIMEOUT = 1_815_000L;
+    /** No server-side SSE timeout: HarnessReplayBuffer's 15s heartbeat detects dead sockets. */
+    private static final long MAX_HARNESS_SSE_TIMEOUT = -1L;
 
     private final ChatHarnessClient harnessClient;
+    private ProductChatSessionService productService;
 
     public HarnessAgentChatController(ChatHarnessClient harnessClient) {
         this.harnessClient = harnessClient;
     }
 
+    @Autowired(required = false)
+    public void setProductChatSessionService(ProductChatSessionService productService) {
+        this.productService = productService;
+    }
+
+    private boolean productMode() {
+        return productService != null && productService.enabled();
+    }
+
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter streamChat(@RequestBody AgentChatRequest request) {
+    public SseEmitter streamChat(@RequestBody AgentChatRequest request, HttpServletRequest servletRequest) {
+        if (productMode()) {
+            if (servletRequest != null && Boolean.TRUE.equals(
+                    servletRequest.getAttribute(ProductChatHttpFilter.VALIDATED_TURN_ATTRIBUTE))) {
+                request.setSkipPermissions(false);
+            }
+            return productService.stream(request);
+        }
         SseEmitter emitter = new SseEmitter(MAX_HARNESS_SSE_TIMEOUT);
         try {
             harnessClient.executeChat(request, emitter);
@@ -55,6 +78,9 @@ public class HarnessAgentChatController {
 
     @PostMapping("/cancel/{processId}")
     public ResponseEntity<Map<String, Object>> cancelChat(@PathVariable String processId) {
+        if (productMode()) {
+            return ResponseEntity.ok(productService.cancel(processId));
+        }
         boolean cancelled = harnessClient.cancel(processId);
         return ResponseEntity.ok(Map.of(
                 "processId", processId,
@@ -65,6 +91,9 @@ public class HarnessAgentChatController {
     public Map<String, Object> activeRun(
             @RequestParam String sessionId,
             @RequestParam(required = false) String workingDirectory) {
+        if (productMode()) {
+            return productService.activeRun(sessionId, workingDirectory);
+        }
         try {
             return harnessClient.activeRun(sessionId, workingDirectory);
         } catch (IllegalArgumentException invalid) {
@@ -76,6 +105,9 @@ public class HarnessAgentChatController {
     public SseEmitter reconnectChat(
             @PathVariable String processId,
             @RequestParam(defaultValue = "0") long after) {
+        if (productMode()) {
+            return productService.reconnect(processId, after);
+        }
         SseEmitter emitter = new SseEmitter(MAX_HARNESS_SSE_TIMEOUT);
         try {
             harnessClient.reconnect(processId, after, emitter);
@@ -91,6 +123,11 @@ public class HarnessAgentChatController {
     public ResponseEntity<Map<String, Object>> controlChat(
             @PathVariable String processId,
             @RequestBody JsonNode frame) {
+        if (productMode()) {
+            Map<String, Object> result = productService.control(processId, frame);
+            return ResponseEntity.status(Boolean.TRUE.equals(result.get("accepted"))
+                    ? HttpStatus.ACCEPTED : HttpStatus.CONFLICT).body(result);
+        }
         try {
             Map<String, Object> result = harnessClient.control(processId, frame);
             return ResponseEntity.status(Boolean.TRUE.equals(result.get("accepted"))
@@ -102,6 +139,12 @@ public class HarnessAgentChatController {
 
     @GetMapping("/health")
     public ResponseEntity<Map<String, Object>> health() {
+        if (productMode()) {
+            return ResponseEntity.ok(Map.of(
+                    "status", "ok",
+                    "service", "product-chat",
+                    "engine", "kompile-cli-main"));
+        }
         return ResponseEntity.ok(Map.of(
                 "status", "ok",
                 "service", "agent-chat",
@@ -193,5 +236,31 @@ public class HarnessAgentChatController {
     }
 
     public record WorkflowApproveRequest(String sessionId, String workingDirectory, String gate) {
+    }
+
+    @GetMapping("/context-budget")
+    public ResponseEntity<Map<String, Object>> contextBudget(
+            @RequestParam(required = false, defaultValue = "coder") String agentName,
+            @RequestParam(required = false) String workingDirectory) {
+        return ResponseEntity.ok(harnessClient.contextBudget(agentName, workingDirectory));
+    }
+
+    @PostMapping("/compact")
+    public ResponseEntity<Map<String, Object>> compact(@RequestBody(required = false) Map<String, Object> request) {
+        return ResponseEntity.ok(Map.of(
+                "compacted", false,
+                "managedBy", "kompile-cli-main",
+                "reason", "The CLI harness owns transcript compaction automatically"));
+    }
+
+    @PutMapping("/agents/{name}/skip-permissions")
+    public ResponseEntity<Map<String, Object>> updateSkipPermissions(
+            @PathVariable String name,
+            @RequestBody(required = false) Map<String, Boolean> body) {
+        boolean skip = body == null || body.getOrDefault("skipPermissions", true);
+        return ResponseEntity.ok(Map.of(
+                "agent", name,
+                "skipPermissions", skip,
+                "scope", "request"));
     }
 }

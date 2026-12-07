@@ -18,8 +18,10 @@ package ai.kompile.graph.reasoning.mebn.type;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -50,6 +52,7 @@ public final class TypeNode {
     private TypeNode parent;
     private final Set<TypeNode> children;
     private final Set<String> entityIds;
+    private final Map<String, Double> entityDegrees;
     private TypeAttributeSchema attributeSchema;
     private final List<TypeConstraint> constraints;
 
@@ -58,6 +61,7 @@ public final class TypeNode {
         this.typeName        = Objects.requireNonNull(typeName, "typeName");
         this.children        = new LinkedHashSet<>();
         this.entityIds       = new LinkedHashSet<>();
+        this.entityDegrees   = new LinkedHashMap<>();
         this.attributeSchema = TypeAttributeSchema.EMPTY;
         this.constraints     = new ArrayList<>();
     }
@@ -138,9 +142,49 @@ public final class TypeNode {
         return Collections.unmodifiableSet(entityIds);
     }
 
-    /** Package-private: add an entity ID during graph-membership computation. */
+    /** Package-private: add a crisp entity ID during graph-membership computation. */
     void addEntityId(String id) {
         entityIds.add(id);
+        entityDegrees.put(id, 1.0);
+    }
+
+    /**
+     * Package-private: record a graded (fuzzy) membership degree in {@code (0.0, 1.0]} for an
+     * entity without promoting it into the crisp {@link #getEntityIds()} set.
+     */
+    void addFuzzyEntityDegree(String id, double degree) {
+        if (id == null || !Double.isFinite(degree) || degree <= 0.0) return;
+        double clamped = Math.min(1.0, degree);
+        entityDegrees.merge(id, clamped, Math::max);
+    }
+
+    /**
+     * Graded membership degrees ({@code entityId → degree ∈ (0.0, 1.0]}) for all crisp and fuzzy
+     * members of this type. Crisp members have degree {@code 1.0}.
+     */
+    public Map<String, Double> getFuzzyEntityDegrees() {
+        return Collections.unmodifiableMap(entityDegrees);
+    }
+
+    /** Direct membership degree of {@code entityId} in this type ({@code 0.0} if absent). */
+    public double membershipDegree(String entityId) {
+        if (entityId == null) return 0.0;
+        return entityDegrees.getOrDefault(entityId, 0.0);
+    }
+
+    /**
+     * Return all entity IDs whose direct membership degree in this type is at least
+     * {@code minDegree} (includes both crisp and fuzzy members).
+     */
+    public Set<String> getEntityIds(double minDegree) {
+        double floor = Double.isFinite(minDegree) ? Math.max(0.0, minDegree) : 1.0;
+        Set<String> result = new LinkedHashSet<>();
+        for (Map.Entry<String, Double> entry : entityDegrees.entrySet()) {
+            if (entry.getValue() > 0.0 && entry.getValue() >= floor) {
+                result.add(entry.getKey());
+            }
+        }
+        return Collections.unmodifiableSet(result);
     }
 
     // ─── Attribute schema ────────────────────────────────────────────────────────

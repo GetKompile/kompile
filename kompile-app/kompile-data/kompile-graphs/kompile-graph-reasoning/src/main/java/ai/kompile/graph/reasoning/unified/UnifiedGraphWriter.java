@@ -167,6 +167,13 @@ final class UnifiedGraphWriter {
             m.put("id", e.id());
             if (e.type() != null && !e.type().isEmpty()) m.put("type", e.type());
             if (!e.typeMemberships().isEmpty()) m.put("typeMemberships", new ArrayList<>(e.typeMemberships()));
+            List<Map<String, Object>> fuzzy = new ArrayList<>();
+            for (var membership : e.fuzzyTypeMemberships()) {
+                if (!membership.asserted()) {
+                    fuzzy.add(membership.toMap());
+                }
+            }
+            if (!fuzzy.isEmpty()) m.put("fuzzyTypes", fuzzy);
             if (e.label() != null && !e.label().isEmpty()) m.put("label", e.label());
             if (e.weight() != 1.0) m.put("weight", e.weight());
             if (e.confidence() != 1.0) m.put("confidence", e.confidence());

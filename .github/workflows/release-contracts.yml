@@ -14,7 +14,6 @@ on:
       - 'kompile-cli/kompile-cli-mobile-aot/**'
       - 'kompile-app/**/pom.xml'
       - 'kompile-chat-local/**'
-      - 'skills/**'
   pull_request:
     paths:
       - '.github/**'
@@ -27,7 +26,6 @@ on:
       - 'kompile-cli/kompile-cli-mobile-aot/**'
       - 'kompile-app/**/pom.xml'
       - 'kompile-chat-local/**'
-      - 'skills/**'
   workflow_dispatch:
 
 permissions:

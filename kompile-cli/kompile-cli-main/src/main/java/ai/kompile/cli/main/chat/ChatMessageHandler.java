@@ -1784,8 +1784,17 @@ public class ChatMessageHandler {
                 emitInterruptedMessage(task);
             } else {
                 repl.stopGeneratingSpinner();
-                String failure = e.getMessage() == null ? "" : e.getMessage();
-                emitLine(renderer.red("Error in chat: " + e.getMessage()));
+                String partial = agenticLoop.consumePartialTurnResponse();
+                if (partial != null && !partial.isBlank()) {
+                    try {
+                        chatHistory.logAgentResponse(repl.getLocalAgentName(), partial,
+                                System.currentTimeMillis() - turnStart);
+                    } catch (Exception ignored) {
+                        // Best-effort: preserve assistant text if transcript is still writable.
+                    }
+                }
+                String failure = AgenticChatLoop.describeThrowable(e);
+                emitLine(renderer.red("Error in chat: " + failure));
                 // Persist the failure so a turn that dies before any assistant output is
                 // still diagnosable from the transcript (screen-only errors are lost).
                 chatHistory.logSystem("Error in chat: " + failure);
@@ -1828,11 +1837,13 @@ public class ChatMessageHandler {
 
                 if (answer != null) {
                     emitLine("");
-                    emitLine(asciiRenderer.renderMarkdown(answer));
+                    emitLine(renderer.attachMessageTimestamp(
+                            "assistant", asciiRenderer.renderMarkdown(answer), Instant.now(), false));
                 } else {
                     answer = rawResponse;
                     emitLine("");
-                    emitLine(asciiRenderer.renderMarkdown(rawResponse));
+                    emitLine(renderer.attachMessageTimestamp(
+                            "assistant", asciiRenderer.renderMarkdown(rawResponse), Instant.now(), false));
                 }
 
                 if (docsRetrieved > 0) {
@@ -1847,7 +1858,8 @@ public class ChatMessageHandler {
                 chatHistory.logAssistantMessage(finalAnswer, docsRetrieved, timeMs);
             } catch (Exception e) {
                 emitLine("");
-                emitLine(asciiRenderer.renderMarkdown(rawResponse));
+                emitLine(renderer.attachMessageTimestamp(
+                        "assistant", asciiRenderer.renderMarkdown(rawResponse), Instant.now(), false));
                 emitLine("");
                 chatHistory.logAssistantMessage(rawResponse, 0, 0);
             }
@@ -2182,8 +2194,9 @@ public class ChatMessageHandler {
                 emitInterruptedMessage(parentTask);
             } else {
                 repl.stopGeneratingSpinner();
-                String failure = e.getMessage() == null ? "" : e.getMessage();
-                emitLine(renderer.red("Error in agentic chat: " + e.getMessage()));
+                String failure = AgenticChatLoop.describeThrowable(e);
+                emitLine(renderer.red("Error in agentic chat: " + failure));
+                chatHistory.logSystem("Error in agentic chat: " + failure);
                 usageLimitAutoContinue.onTurnFailure(
                         failure, message, !repl.isForceAgentic(), quotaTurn.get());
                 if (parentTask != null) parentTask.setError(e);
@@ -2247,6 +2260,12 @@ public class ChatMessageHandler {
                         chunk = objectMapper.readValue(chunk, String.class);
                     } catch (Exception e) {
                         // Use as-is
+                    }
+                }
+                if (fullResponse.isEmpty() && !chunk.isEmpty()) {
+                    String stamp = renderer.renderMessageTimestamp();
+                    if (!stamp.isEmpty()) {
+                        emitLine(stamp);
                     }
                 }
                 streamingMd.accept(chunk);

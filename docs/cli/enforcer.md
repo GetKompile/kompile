@@ -63,27 +63,13 @@ Once configured, start a standalone enforcer session with bare `kompile enforcer
 
 The deflection monitor is a separate, deterministic lane (no LLM) that catches *behavioral* deflection: an agent asserting non-ownership — "not my error", "out of scope", "pre-existing issue", "works on my machine" — **without receipts**. The same phrasing is allowed when the agent shows evidence (executed `git log`, a test run, `file:line` references, incident IDs, or a recorded handoff), so legitimate "pre-existing, here's the proof" answers pass.
 
-Enable it in `.kompile/enforcer-config.json` (or ask your agent via `enforcer_config`):
+Enable it conversationally in chat (*"Turn on deflection monitoring in report-only mode with receipts required"*) — the agent updates `.kompile/enforcer-config.json` via `enforcer_config` — or manage it with `/deflection status | reload | help`:
 
-```json
-{
-  "deflectionDetection": true,
-  "deflectionMode": "pattern",
-  "deflectionReportOnly": true,
-  "deflectionConfidenceThreshold": 0.7,
-  "deflectionMaxCorrections": 2,
-  "deflectionCrossTurnLimit": 3,
-  "deflectionRequireReceipts": true,
-  "deflectionExtraPatterns": [],
-  "deflectionWhitelistPhrases": []
-}
-```
+- **Report-only first (`deflectionReportOnly`, default `true`)**: Logs what *would* fire without correcting — review `/judge judgements` for `DEFLECTION` records, then ask the agent to switch enforcement on (`deflectionReportOnly=false`).
+- **Pattern vs. semantic mode (`deflectionMode`)**: Defaults to deterministic `pattern` matching; `semantic` additionally enables synonym/embedding paraphrase matching (configurable confidence threshold, max corrections, cross-turn limit, extra patterns, and whitelist phrases).
+- **Ownership mandate on violation**: The agent must run one diagnostic now, classify with evidence, and if genuinely out of scope, cite the artifact + owner and record the handoff. Repeated deflection escalates to an evidence-first mandate, then blocks the turn.
 
-- `deflectionReportOnly: true` (default) logs what *would* fire without correcting — start here, review `/judge judgements` for `DEFLECTION` records, then set it to `false` to enforce.
-- `deflectionMode: "semantic"` additionally enables synonym/embedding paraphrase matching (uses the existing `semanticMode` settings).
-- On a violation the agent receives an **ownership mandate**: run one diagnostic now, classify with evidence, and if genuinely out of scope, cite the artifact + owner and record the handoff. Repeated deflection escalates to an evidence-first mandate, then blocks the turn.
-
-Session controls: `/deflection status | reload | help`. Design and test contract: `docs/architecture/enforcer-deflection-design.md`.
+Design and test contract: `docs/architecture/enforcer-deflection-design.md`.
 
 ---
 

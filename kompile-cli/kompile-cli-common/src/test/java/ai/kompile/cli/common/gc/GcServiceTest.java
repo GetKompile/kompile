@@ -166,7 +166,8 @@ class GcServiceTest {
         assertFalse(dryRun.hasFailures(), dryRun.render());
         assertEquals(List.of("chats", "trash", "journals", "logs", "temp", "session-tmp",
                         "process-output", "aux-state", "compress", "models",
-                        "components", "native-libs", "code-index", "lib", "backups", "cache"),
+                        "components", "harnesses", "native-libs", "code-index", "lib", "backups",
+                        "agent-state", "cache", "external-caches"),
                 report.results().stream().map(GcResult::targetId).toList());
         assertEquals(List.of("chats", "logs", "temp", "session-tmp", "process-output", "aux-state", "compress"),
                 dryRun.results().stream().map(GcResult::targetId).toList());
@@ -180,10 +181,45 @@ class GcServiceTest {
     @Test void onlyDestructiveTargetsAreIrreversibleAndNoneOfThemRunsByDefault() {
         for (GcTarget target : GcService.withDefaultTargets().targets()) {
             boolean destructive = List.of("trash", "journals", "temp", "session-tmp",
-                    "process-output", "aux-state").contains(target.id());
+                    "process-output", "aux-state", "cache", "external-caches").contains(target.id());
             assertEquals(!destructive, target.reversible(), target.id());
-            if (List.of("trash", "journals").contains(target.id())) assertFalse(target.defaultSelected(), target.id());
+            if (List.of("trash", "journals", "cache", "external-caches").contains(target.id())) {
+                assertFalse(target.defaultSelected(), target.id());
+            }
         }
+    }
+
+    @Test void managedAndExternalCachesAreExplicitOptInAndClearCleanly(@TempDir Path userHome) throws Exception {
+        Path vulkanPipe = Files.createDirectories(home.resolve("cache/vulkan/pipeline_cache"));
+        Files.writeString(vulkanPipe.resolve("blob.bin"), "v".repeat(2048));
+        Path ovCache = Files.createDirectories(userHome.resolve(".nd4j/openvino_cache"));
+        Files.writeString(ovCache.resolve("model.blob"), "o".repeat(1024));
+        Path javacpp = Files.createDirectories(userHome.resolve(".javacpp/cache"));
+        Files.writeString(javacpp.resolve("libnd4j.so"), "j".repeat(512));
+
+        GcOptions opts = GcOptions.builder().kompileHome(home).userHome(userHome).build();
+        GcService service = GcService.withDefaultTargets();
+
+        // Default run never deletes caches
+        service.run(List.of(), opts, false);
+        assertTrue(Files.exists(vulkanPipe.resolve("blob.bin")));
+        assertTrue(Files.exists(ovCache.resolve("model.blob")));
+
+        // Dry run reports sizes & reclaimable bytes without deleting
+        GcReport dry = service.run(List.of("cache", "external-caches"), opts, true);
+        assertEquals(2048L, dry.results().get(0).reclaimedBytes());
+        assertEquals(1536L, dry.results().get(1).reclaimedBytes());
+        assertTrue(Files.exists(vulkanPipe.resolve("blob.bin")));
+        assertTrue(Files.exists(ovCache.resolve("model.blob")));
+
+        // Real explicit run clears both cleanly
+        GcReport real = service.run(List.of("cache", "external-caches"), opts, false);
+        assertFalse(real.hasFailures(), real.render());
+        assertEquals(2048L, real.results().get(0).reclaimedBytes());
+        assertEquals(1536L, real.results().get(1).reclaimedBytes());
+        assertFalse(Files.exists(vulkanPipe.resolve("blob.bin")));
+        assertFalse(Files.exists(ovCache.resolve("model.blob")));
+        assertFalse(Files.exists(javacpp.resolve("libnd4j.so")));
     }
 
     @Test void configRoundTripsAndMissingFileMeansDefaults() {
@@ -193,6 +229,7 @@ class GcServiceTest {
         assertEquals(0, defaults.chatMaxTotalMb);
         assertEquals(0, defaults.chatMaxPerSource);
         assertEquals(7, defaults.trashGraceDays);
+        assertFalse(defaults.autoArchiveAtStartup);
 
         GcConfig custom = new GcConfig();
         custom.chatMaxAgeDays = 14;
@@ -207,6 +244,7 @@ class GcServiceTest {
         assertEquals(512, options.getChatMaxTotalMb());
         assertEquals(200, options.getChatMaxPerSource());
         assertEquals(3, options.getTrashGraceDays());
+        assertFalse(options.isAllowConversationDeletion());
         assertEquals(home, options.getKompileHome());
         assertEquals(project, options.getWorkingDirectory());
         assertEquals(home.resolve("conversations"), options.conversationsDirectory());

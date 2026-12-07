@@ -4,6 +4,7 @@
  */
 package ai.kompile.cli.main.chat.render;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -15,9 +16,15 @@ import java.util.List;
  */
 public record ChatDisplayBlock(String key, String kind, String toolName, String summary,
                                String classic, List<Section> sections,
-                               boolean error, boolean running) {
+                               boolean error, boolean running, Instant timestamp) {
     /** UI retention ceiling, independent of the small terminal/web inline preview. */
     public static final int MAX_SECTION_CHARS = 128_000;
+
+    public ChatDisplayBlock(String key, String kind, String toolName, String summary,
+                            String classic, List<Section> sections,
+                            boolean error, boolean running) {
+        this(key, kind, toolName, summary, classic, sections, error, running, null);
+    }
 
     public ChatDisplayBlock {
         key = key == null ? "" : key;
@@ -59,9 +66,13 @@ public record ChatDisplayBlock(String key, String kind, String toolName, String 
     }
 
     public static ChatDisplayBlock text(String key, String kind, String content) {
+        return text(key, kind, content, null);
+    }
+
+    public static ChatDisplayBlock text(String key, String kind, String content, Instant timestamp) {
         String safe = boundedPlainText(content, MAX_SECTION_CHARS);
         return new ChatDisplayBlock(key, kind, "", "", safe,
-                List.of(new Section("body", kind, "", safe)), false, false);
+                List.of(new Section("body", kind, "", safe)), false, false, timestamp);
     }
 
     /** Bound printable characters before serializing SGR, never slice an escape sequence. */

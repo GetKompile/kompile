@@ -64,6 +64,8 @@ public class ChatApplication {
             return; // Subprocess has exited, do not start Spring Boot
         }
 
+        enableDefaultWorkspaceMode();
+
         KompileServerRuntime.bootstrap(args);
 
         try {
@@ -90,5 +92,33 @@ public class ChatApplication {
         }
 
         logger.info("Kompile Chat is running.");
+    }
+
+    private static void enableDefaultWorkspaceMode() {
+        String productProp = System.getProperty(ai.kompile.cli.common.ProductChatPolicy.PROPERTY);
+        String productEnv = System.getenv(ai.kompile.cli.common.ProductChatPolicy.ENVIRONMENT);
+        if ((productProp != null && !productProp.isBlank()) || (productEnv != null && !productEnv.isBlank())) return;
+        String modeProp = System.getProperty(ai.kompile.cli.common.WebChatContext.MODE);
+        String modeEnv = System.getenv(ai.kompile.cli.common.WebChatContext.ENV_MODE);
+        if ((modeProp == null || modeProp.isBlank()) && (modeEnv == null || modeEnv.isBlank())) {
+            System.setProperty(ai.kompile.cli.common.WebChatContext.MODE, "workspace");
+        }
+        String dirProp = System.getProperty(ai.kompile.cli.common.WebChatContext.WORKING_DIRECTORY);
+        String dirEnv = System.getenv(ai.kompile.cli.common.WebChatContext.ENV_WORKING_DIRECTORY);
+        if ((dirProp == null || dirProp.isBlank()) && (dirEnv == null || dirEnv.isBlank())
+                && ai.kompile.cli.common.WebChatContext.workspace()) {
+            java.nio.file.Path fallback = ai.kompile.cli.common.KompileHome.resolvedProjectDirectory().toPath()
+                    .toAbsolutePath().normalize();
+            if (!java.nio.file.Files.isDirectory(fallback)) {
+                fallback = java.nio.file.Path.of(System.getProperty("user.dir", ".")).toAbsolutePath().normalize();
+            }
+            if (java.nio.file.Files.isDirectory(fallback)) {
+                try {
+                    System.setProperty(ai.kompile.cli.common.WebChatContext.WORKING_DIRECTORY, fallback.toRealPath().toString());
+                } catch (Exception ignored) {
+                    System.setProperty(ai.kompile.cli.common.WebChatContext.WORKING_DIRECTORY, fallback.toString());
+                }
+            }
+        }
     }
 }

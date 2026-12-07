@@ -42,3 +42,23 @@ mat-card-actions button {
 .error {
   color: var(--status-error-text, #b00020) !important;
 }
+
+.model-status-details {
+  margin-top: 12px;
+  border: 1px solid var(--border-color, #dee2e6);
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: var(--bg-body, rgba(0, 0, 0, 0.02));
+}
+
+.model-status-details > summary {
+  cursor: pointer;
+  font-size: 0.88rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  user-select: none;
+}
+
+.model-status-mount {
+  margin-top: 10px;
+}

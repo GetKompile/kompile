@@ -5,7 +5,60 @@ Kompile supports first-party local model chat, external/direct model chat, an in
 > [!TIP]
 > Prefer a multi-project browser UI with live SSE streaming, process/subagent controls, and an embedded PTY terminal driven directly by the CLI? See **[The Web Harness](../concepts/web-harness.md)**.
 
+## Starting chat (interactive wizard first)
+
+You never need to type long provider/model flags every time. Bare `kompile chat` uses your saved defaults — and on first run (or whenever you want to change mode, provider, auth, or model) it launches the interactive **`SetupWizard`**:
+
+```bash
+cd /path/to/your/repo
+
+kompile chat                  # Uses saved defaults, or launches SetupWizard on first run
+kompile chat --setup          # Re-open the 4-step interactive SetupWizard at any time
+kompile chat --web --open-browser  # Browser workspace with visual setup + embedded CLI wizard
+```
+
+`SetupWizard` walks through four numbered steps — **Chat Mode** (Standard, Passthrough, Workflow, Resume), **Runtime / Provider**, **Authentication & Live Model Discovery**, and **Save Scope** (session, project `.kompile/chat-config.json`, or global `~/.kompile/chat-config.json`) — so future sessions are just `kompile chat`.
+
+Inside any running chat session, bare slash commands open numbered interactive pickers too:
+
+```text
+/auth              # Sign in, add, or switch provider accounts
+/model             # Pick live models or switch reasoning effort
+/config            # Interactive chat and harness configuration menu
+/enforcer          # Policy enforcer menu & setup wizard
+/judge             # Judge menu & setup wizard
+/subagent-config   # Subagent model routes, bans, and budgets
+/workflow          # Launch or build multi-agent workflow teams
+```
+
+### Direct CLI flags (for scripts, CI, or one-off overrides)
+
+When scripting, running CI turns, or overriding your saved defaults for a single run, pass explicit flags:
+
+```bash
+kompile chat --provider openai --auth oauth --model gpt-5.6-sol
+kompile chat --provider anthropic --auth native
+kompile chat --mode passthrough --agent claude
+kompile chat --prompt "Audit src/auth for token refresh races" --output-format stream-json
+```
+
+See **[Headless & Streaming Mode (`kompile exec` & `stream-json`)](streaming-and-headless.md)** for full non-interactive piping, JSONL event types, exit codes, and `jq`/CI recipes, or **[Starting & Remote Sign-In Walkthroughs](../getting-started/agent-walkthroughs.md)** and **[Quickstarts by Audience](../getting-started/quickstarts.md)** for provider-specific options.
+
+## Changing vendor mid-conversation & resuming across vendors
+
+You never need to restart a chat to switch providers, accounts, or models:
+
+- **Switch vendor / auth / credential / model live in terminal chat**: Run `/auth` (or its alias `/provider`) to pick a new vendor, auth route, named credential, and model without leaving the REPL. Run `/model` to change models on the current vendor. Same-route model switches keep live Claude Code / OpenCode sessions and processes intact; cross-vendor switches keep the same session ID, transcript, `ConversationLedger`, and owned background tasks while replaying provider-neutral history onto the new vendor's API format.
+- **Switch live in the Web Harness or passthrough**: Run `/provider` to open **Session configuration → Chat route**, or run `/model <vendor>:<model>` (e.g. `/model openrouter:anthropic/claude-sonnet-4-5` or `/model codex:gpt-5.4`) to move directly between standard vendors and native passthrough frameworks.
+- **Automatic failover on quota exhaustion**: Run `/model failover` (alias `/model ladder`) to configure ordered backup rungs across accounts or vendors without overwriting your saved primary config.
+- **Resume across vendors later**: Use `kompile chat --resume <id> --provider <vendor> --model <model>` or `kompile resume --session-id <id> --agent <claude|codex|agy|opencode|qwen|gemini|pi|kompile>`.
+
+See **[Import, Resume & Mid-Conversation Vendor Switching](../concepts/import-and-resume.md)** for the full per-vendor resume matrix and mid-conversation handoff details.
+
 ## Garbage collection (`/gc`, `gc` tool)
+
+> [!TIP]
+> For the full breakdown of disk stores, protected directories, `ManagedCacheCatalog`, `kompile gc` CLI usage, `gc-config.json` options, and the Web Harness `/storage` screen, see **[Disk Space, Storage & Garbage Collection (`/gc`)](../concepts/gc-and-storage.md)**. For freeing LLM context tokens mid-session, see **[Context Compaction (`/compact` & `/auto-compact`)](../concepts/compaction.md)**.
 
 `/gc` and the `gc` tool clean the stores the Kompile home accumulates:
 conversation archives, trash, tool-call journals, logs, temp files, the
@@ -73,26 +126,15 @@ covers IDs, command, description, and owner/session identifiers, **not log conte
   do not read logs; `include_details:true` adds commands, descriptions, metadata,
   and short log previews. Use existing `status`/`output` actions for one process.
 
-Example `todoread` arguments:
-```json
-{"query":"crawl","status":"in_progress","sort_by":"updated_at","sort_dir":"desc","limit":10}
-```
-
-Example `process` arguments:
-```json
-{"action":"list","status":"running","scope":"local","query":"maven","sort_by":"start_time","sort_dir":"desc","limit":10}
-```
+In chat, you can browse tasks and processes directly with `/todos`, `/processes`, or the Activity Pane (`↓` below the prompt) — or simply ask the agent (for example, *"Show my in-progress crawl tasks sorted by most recently updated"* or *"List running local Maven processes"*), and it calls `todoread` / `process` with the matching filters and sort order automatically.
 
 ## Progress reports
 
 The `progress` tool is a throwaway report log scoped to the current transcript, so agent
 summaries are not lost to compaction or to a subagent whose final message never surfaces.
-Agents (and subagents, which share their launcher's transcript) post a report with
-`action=post` before their final message; `action=read n=<k>` returns the newest k.
-
-```json
-{"action":"post","agent":"explore-deep","title":"Auth flow audit","summary":"Findings: ... Changed: ... Open: ..."}
-```
+Agents (and subagents, which share their launcher's transcript) post a structured summary
+before their final message (`action=post` with `agent`, `title`, and `summary`) and read
+recent reports with `action=read`.
 
 In chat, `/progress-reports [n]` prints the newest n reports, newest first (default 1 = the
 latest). Only the newest 50 reports are kept, in
@@ -111,8 +153,8 @@ sends it a reminder and continues it, at most twice, then accepts the exit as-is
 
 The harness detects the report from the subagent's `progress` call. Reports posted by a subagent
 land in the orchestrator's log tagged as subagent reports with the subagent's run id.
-`/progress-reports-subagents [n]` lists only those; an orchestrating agent reads them with
-`{"action":"read","source":"subagent","n":5}`, or one run's with `"run_id":"<task id>"`.
+`/progress-reports-subagents [n]` lists only those; agents can filter for subagent posts
+or a specific `run_id` via `progress`.
 
 ## See what a task's subagents are doing
 
@@ -120,19 +162,14 @@ land in the orchestrator's log tagged as subagent reports with the subagent's ru
 the `delegation` tool group). Every `task`, `multi_task`, `quorum_task` and
 `subagent_resume` resume call, and every subagent it launches, is recorded in
 the project's task registry (`.kompile/task-registry/`) with its parent, its live
-process log and its transcript. Pass `id` the Task ID a background launch
-returned (`bg-task-…`), a subagent session id (`subagent-…`), a saved subagent
-name, or a process id (`proc-NNN`). It returns the task's status and the live
-output tail of each subagent under it: every multi_task subtask (labelled with
-its subtask name) and every quorum voter. That works while they run and after
-they end, from any session in the project:
+process log and its transcript. Ask in chat (e.g., *"Show the last 60 lines of `bg-task-…`"*
+or *"Show all active delegated tasks"*), or press `↓` in the terminal Activity Pane to
+inspect live subagent transcripts. Pass a background task ID (`bg-task-…`), subagent
+session ID (`subagent-…`), saved subagent name, or process ID (`proc-NNN`) to see status
+and live output tails for every `multi_task` subtask and `quorum` voter while they run
+and after they end, from any session in the project.
 
-```json
-{"id":"bg-task-1794092396210-5","tail":60}
-{"status":"active"}
-```
-
-Without `id`, it lists recent tasks as a parent/child tree. The tool is
+Without an ID, it lists recent tasks as a parent/child tree. The tool is
 read-only. A delegation the caller waited on gets a `task-<tool>-…` id, shown in
 the list. A child's own delegations nest under it.
 
@@ -140,18 +177,15 @@ the list. A child's own delegations nest under it.
 
 `subagent_resume` is available in CLI chat and the stdio/daemon MCP servers
 (in the `delegation` tool group). It lists and continues durable **child**
-conversations, separate from the main-chat `resume` tool:
-
-```json
-{"action":"list"}
-{"action":"show","session_id":"saved-run"}
-{"action":"resume","session_id":"saved-run","prompt":"Continue the investigation","agent":"claude","background":false}
-```
+conversations, separate from the main-chat `resume` tool. In chat, ask naturally:
+- *"List resumable subagent runs."*
+- *"Inspect the saved `saved-run` subagent transcript."*
+- *"Resume `saved-run` on Claude and ask it to continue the investigation."*
 
 `session_id` accepts the saved id, exact name, or unique name prefix. Native
 chat tasks opt in with `resumable:true` or `name`; completed MCP tasks also
 persist resume history. Historical transcript-only tasks without a resume
-marker are not listed. In chat, `/tool subagent_resume <json>` invokes it directly.
+marker are not listed.
 
 The target need not be the original agent: `agent` can select `kompile` (alias
 `general`), `codex`, `claude`, `opencode`, `gemini`, `qwen`, or `pi`. Native chat
@@ -606,19 +640,7 @@ strict-schema requests are currently rejected rather than silently downgraded; o
 graph extraction still works through validated text. All probes are smoke tests, not
 quality guarantees or durable promises about future requests.
 
-A standalone remote stage is a normal versioned pipeline definition:
-
-```json
-{
-  "action": "test",
-  "definition": {
-    "pipelineId": "remote-summary", "kind": "LLM", "topology": "SEQUENCE",
-    "processor": {"type": "CHAT_MODEL", "provider": "claude", "modelId": "your-model",
-      "prompt": "Summarize the supplied document faithfully."}
-  },
-  "input": {"text": "Example document text"}
-}
-```
+A standalone remote chat stage is a normal versioned pipeline definition — in chat, ask the agent *"Test a `CHAT_MODEL` pipeline stage on Claude that summarizes this document, and once it looks good, save and run it."*
 
 Use the same definition with `create`, then `run` its `pipelineId`; `test` does not save
 it. Inputs are `text` or `filePath`/`path` (text, images, PDF). `modelBindings.default`
@@ -640,34 +662,15 @@ endpoints through chat setup, not request JSON.
 ## Native chat for graph extraction
 
 Graph extraction can use the native standard-chat transport directly, without starting a
-Claude/Codex CLI. Select it explicitly with the **`chat:` prefix**:
-
-```json
-{
-  "documents": [{"path": "notes.md"}],
-  "graphExtraction": {"llmProvider": "chat:codex", "modelName": "your-model"}
-}
-```
+Claude/Codex CLI — just ask the agent to extract using the **`chat:` prefix** (for example,
+*"Crawl `notes.md` and run graph extraction with `chat:codex` using my configured Codex model"*).
 
 `chat` alone selects the configured provider. `chat:claude`, `chat:openai`, or another
 supported native provider selects that provider with its saved project/global settings.
 Bare `codex`, `openai`, `claude`, and `*-cli` aliases **retain legacy CLI routing**;
 they are not shorthand for native HTTP chat. Model overrides are request-scoped.
 
-Alternatively, use a native backend in `processingRoute` (do not also set a `chat:`
-graph provider shorthand):
-
-```json
-{
-  "processingRoute": {
-    "fallbackEnabled": false,
-    "backends": [{
-      "id": "native-text", "type": "CHAT_MODEL", "provider": "codex",
-      "modelName": "your-model", "capabilities": ["llm"]
-    }]
-  }
-}
-```
+Alternatively, you can pin a `CHAT_MODEL` backend inside `processingRoute` (without also setting a `chat:` shorthand) and disable fallback (`fallbackEnabled=false`) when you want strict single-provider routing:
 
 `fallbackEnabled:false` pins the first enabled text-capable backend by priority: a
 failure or unavailable primary never calls a backup/default provider. With fallback
@@ -725,20 +728,11 @@ actual extraction work rather than returning a queued job with no worker.
 ### Native models for graph evidence interpretation
 
 `graph_reason`, `ask_graph_explain`, `ask_graph_explain_fused`, `ask_graph_synthesize`,
-`graph_reasoning_query`, and `graph_forecast` accept an optional selector:
+`graph_reasoning_query`, and `graph_forecast` also accept an optional `chatModel` override
+(provider, exact model ID, and timeout) — for example, asking *"Explain `worksFor(Alice, Acme)`
+from the graph and have my Codex model summarize the evidence"*.
 
-```json
-{
-  "target": "worksFor(Alice, Acme)",
-  "chatModel": {
-    "provider": "codex",
-    "modelId": "your-exact-model-id",
-    "timeoutSeconds": 60
-  }
-}
-```
-
-This `graph_reason` example first obtains graph evidence, then asks the selected native
+The harness first obtains the engine's deterministic graph evidence, then asks the selected native
 model to reason over it. The original engine result, verdicts, scores, derivations and
 forecast values remain unchanged. The model answer is separately labeled **unverified**,
 with no tools or graph-write privileges. Missing evidence is not proof of absence. Input

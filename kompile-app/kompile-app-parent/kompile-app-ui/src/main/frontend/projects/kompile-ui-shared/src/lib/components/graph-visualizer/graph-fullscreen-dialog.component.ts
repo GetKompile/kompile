@@ -31,17 +31,21 @@ import { GraphCanvasComponent } from './graph-canvas.component';
 import {
   D3VisualizationData,
   D3Node,
+  D3Link,
   GraphNode,
   ForceConfig,
   DEFAULT_FORCE_CONFIG,
   NodeLevel,
-  NODE_COLORS
+  EdgeType,
+  NODE_COLORS,
+  getEdgeTypeColor
 } from '../../models/graph-models';
 
 export interface GraphFullscreenDialogData {
   graphData: D3VisualizationData;
   forceConfig: ForceConfig;
   title?: string;
+  showEdgeLabels?: boolean;
 }
 
 @Component({
@@ -84,7 +88,11 @@ export interface GraphFullscreenDialogData {
           </div>
         </div>
         <div class="top-bar-right">
-          <button mat-icon-button (click)="toggleDetailsPanel()" matTooltip="Node Details">
+          <button mat-icon-button (click)="showEdgeLabels = !showEdgeLabels"
+                  [matTooltip]="showEdgeLabels ? 'Hide Edge Labels' : 'Show Edge Labels'">
+            <mat-icon>{{ showEdgeLabels ? 'label' : 'label_off' }}</mat-icon>
+          </button>
+          <button mat-icon-button (click)="toggleDetailsPanel()" matTooltip="Node / Edge Details">
             <mat-icon>{{ showDetails ? 'info' : 'info_outline' }}</mat-icon>
           </button>
           <button mat-icon-button (click)="toggleFilterPanel()" matTooltip="Filters">
@@ -106,7 +114,9 @@ export interface GraphFullscreenDialogData {
             [forceConfig]="forceConfig"
             [linkMode]="false"
             [showLegend]="true"
+            [showEdgeLabels]="showEdgeLabels"
             (nodeSelected)="onNodeSelected($event)"
+            (edgeSelected)="onEdgeSelected($event)"
             (nodeDoubleClicked)="onNodeDoubleClicked($event)">
           </app-graph-canvas>
         </div>
@@ -125,6 +135,25 @@ export interface GraphFullscreenDialogData {
               <span class="detail-value type-badge" [style.background-color]="getNodeColor(selectedNode.type)">
                 {{ selectedNode.type }}
               </span>
+              <span class="detail-pill" *ngIf="selectedNode.metadata?.['entity_type']">{{ selectedNode.metadata?.['entity_type'] }}</span>
+              <span class="detail-pill stale" *ngIf="selectedNode.stale">Stale</span>
+              <span class="detail-pill pinned" *ngIf="selectedNode.userPinned">Pinned</span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-label">ID</span>
+              <span class="detail-value detail-mono">{{ selectedNode.id }}</span>
+            </div>
+            <div class="detail-row" *ngIf="selectedNode.confidence != null">
+              <span class="detail-label">Confidence</span>
+              <span class="detail-value">{{ (selectedNode.confidence * 100) | number:'1.0-1' }}%</span>
+            </div>
+            <div class="detail-row" *ngIf="selectedNode.sourceType">
+              <span class="detail-label">Source Type</span>
+              <span class="detail-value">{{ selectedNode.sourceType }}</span>
+            </div>
+            <div class="detail-row" *ngIf="selectedNode.pathOrUrl">
+              <span class="detail-label">Path / URL</span>
+              <span class="detail-value detail-mono">{{ selectedNode.pathOrUrl }}</span>
             </div>
             <div class="detail-row" *ngIf="selectedNode.description">
               <span class="detail-label">Description</span>
@@ -138,6 +167,14 @@ export interface GraphFullscreenDialogData {
               <span class="detail-label">Connections</span>
               <span class="detail-value">{{ selectedNode.edgeCount }}</span>
             </div>
+            <div class="detail-row" *ngIf="selectedNode.occurredAt || selectedNode.createdAt || selectedNode.validUntil">
+              <span class="detail-label">Timestamps</span>
+              <div class="detail-value detail-mono">
+                <div *ngIf="selectedNode.occurredAt">Occurred: {{ selectedNode.occurredAt }}</div>
+                <div *ngIf="selectedNode.createdAt">Created: {{ selectedNode.createdAt }}</div>
+                <div *ngIf="selectedNode.validUntil">Valid Until: {{ selectedNode.validUntil }}</div>
+              </div>
+            </div>
             <div class="detail-row" *ngIf="selectedNode.metadata">
               <span class="detail-label">Metadata</span>
               <pre class="detail-meta">{{ selectedNode.metadata | json }}</pre>
@@ -145,10 +182,54 @@ export interface GraphFullscreenDialogData {
           </div>
         </div>
 
+        <!-- Edge Details Panel -->
+        <div class="details-panel" *ngIf="showDetails && !selectedNode && selectedEdge">
+          <div class="panel-header">
+            <h3>{{ selectedEdge.relationType || selectedEdge.label || selectedEdge.type }}</h3>
+            <button mat-icon-button (click)="selectedEdge = null" matTooltip="Clear Selection">
+              <mat-icon>close</mat-icon>
+            </button>
+          </div>
+          <div class="panel-body">
+            <div class="detail-row">
+              <span class="detail-label">Edge Type</span>
+              <span class="detail-value type-badge" [style.background-color]="getEdgeColor(selectedEdge.type)">
+                {{ selectedEdge.type }}
+              </span>
+              <span class="detail-pill" *ngIf="selectedEdge.inferred || selectedEdge.provenanceType === 'INFERRED'">Inferred</span>
+              <span class="detail-pill" *ngIf="selectedEdge.provenanceType === 'AMBIGUOUS'">Ambiguous</span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-label">Direction</span>
+              <span class="detail-value">{{ selectedEdge.bidirectional === false ? 'Directed' : 'Bidirectional' }}</span>
+            </div>
+            <div class="detail-row" *ngIf="selectedEdge.weight != null">
+              <span class="detail-label">Weight</span>
+              <span class="detail-value">{{ selectedEdge.weight | number:'1.2-3' }}</span>
+            </div>
+            <div class="detail-row" *ngIf="selectedEdge.confidence != null">
+              <span class="detail-label">Confidence</span>
+              <span class="detail-value">{{ (selectedEdge.confidence * 100) | number:'1.0-1' }}%</span>
+            </div>
+            <div class="detail-row" *ngIf="selectedEdge.description">
+              <span class="detail-label">Description</span>
+              <span class="detail-value">{{ selectedEdge.description }}</span>
+            </div>
+            <div class="detail-row" *ngIf="selectedEdge.occurredAt">
+              <span class="detail-label">Occurred</span>
+              <span class="detail-value detail-mono">{{ selectedEdge.occurredAt }}</span>
+            </div>
+            <div class="detail-row" *ngIf="selectedEdge.metadata">
+              <span class="detail-label">Metadata</span>
+              <pre class="detail-meta">{{ selectedEdge.metadata | json }}</pre>
+            </div>
+          </div>
+        </div>
+
         <!-- Empty details hint -->
-        <div class="details-panel details-hint" *ngIf="showDetails && !selectedNode">
+        <div class="details-panel details-hint" *ngIf="showDetails && !selectedNode && !selectedEdge">
           <mat-icon>touch_app</mat-icon>
-          <span>Click a node to view details</span>
+          <span>Click a node or edge to view details</span>
         </div>
 
         <!-- Filter Panel -->
@@ -415,6 +496,33 @@ export interface GraphFullscreenDialogData {
       border: 1px solid var(--border-color, #e3e8ee);
     }
 
+    .detail-mono {
+      font-family: var(--font-family-monospace, 'JetBrains Mono', monospace);
+      font-size: 11px;
+      word-break: break-all;
+    }
+
+    .detail-pill {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 2px 7px;
+      border-radius: 10px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(102, 126, 234, 0.14);
+      color: #4f46e5;
+    }
+
+    .detail-pill.stale {
+      background: rgba(148, 163, 184, 0.25);
+      color: #64748b;
+    }
+
+    .detail-pill.pinned {
+      background: rgba(245, 158, 11, 0.16);
+      color: #b45309;
+    }
+
     /* Filter Panel */
     .filter-section {
       margin-bottom: 20px;
@@ -460,6 +568,8 @@ export class GraphFullscreenDialogComponent implements AfterViewInit, OnDestroy 
   filteredData: D3VisualizationData;
   forceConfig: ForceConfig;
   selectedNode: D3Node | null = null;
+  selectedEdge: D3Link | null = null;
+  showEdgeLabels = false;
   searchQuery = '';
   showDetails = true;
   showFilters = false;
@@ -476,6 +586,7 @@ export class GraphFullscreenDialogComponent implements AfterViewInit, OnDestroy 
   ) {
     this.filteredData = { ...data.graphData };
     this.forceConfig = { ...data.forceConfig };
+    this.showEdgeLabels = !!data.showEdgeLabels;
   }
 
   ngAfterViewInit(): void {
@@ -506,12 +617,22 @@ export class GraphFullscreenDialogComponent implements AfterViewInit, OnDestroy 
   onNodeSelected(node: D3Node | null): void {
     this.selectedNode = node;
     if (node) {
+      this.selectedEdge = null;
+      this.showDetails = true;
+    }
+  }
+
+  onEdgeSelected(edge: D3Link | null): void {
+    this.selectedEdge = edge;
+    if (edge) {
+      this.selectedNode = null;
       this.showDetails = true;
     }
   }
 
   onNodeDoubleClicked(node: D3Node): void {
     this.selectedNode = node;
+    this.selectedEdge = null;
     this.showDetails = true;
   }
 
@@ -536,20 +657,28 @@ export class GraphFullscreenDialogComponent implements AfterViewInit, OnDestroy 
     return NODE_COLORS[type] || '#64748b';
   }
 
+  getEdgeColor(type: EdgeType): string {
+    return getEdgeTypeColor(type);
+  }
+
   private applyFilters(): void {
     const source = this.data.graphData;
-    let nodes = source.nodes.filter(n => this.activeNodeTypes.has(n.type));
-
-    if (this.searchQuery) {
-      const q = this.searchQuery.toLowerCase();
-      nodes = nodes.filter(n =>
-        (n.label || '').toLowerCase().includes(q) ||
-        (n.title || '').toLowerCase().includes(q) ||
-        (n.description || '').toLowerCase().includes(q)
-      );
+    const q = this.searchQuery ? this.searchQuery.toLowerCase() : '';
+    const nodes: D3Node[] = [];
+    const nodeIds = new Set<string>();
+    for (const n of source.nodes) {
+      if (!this.activeNodeTypes.has(n.type)) continue;
+      if (q) {
+        const match =
+          (n.label ? n.label.toLowerCase().includes(q) : false) ||
+          (n.title ? n.title.toLowerCase().includes(q) : false) ||
+          (n.description ? n.description.toLowerCase().includes(q) : false);
+        if (!match) continue;
+      }
+      nodes.push(n);
+      nodeIds.add(n.id);
     }
 
-    const nodeIds = new Set(nodes.map(n => n.id));
     const links = source.links.filter(l => {
       const sourceId = this.linkEndpointId(l.source);
       const targetId = this.linkEndpointId(l.target);

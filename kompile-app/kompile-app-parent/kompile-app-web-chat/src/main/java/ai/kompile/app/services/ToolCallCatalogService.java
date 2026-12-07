@@ -361,5 +361,6 @@ public class ToolCallCatalogService {
         @JsonProperty("durationMs") public long durationMs;
         @JsonProperty("category") public String category;
         @JsonProperty("projectDirectory") public String projectDirectory;
+        @JsonProperty("usage") public Map<String, Object> usage;
     }
 }

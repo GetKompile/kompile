@@ -64,10 +64,13 @@ final class ConversationLedgerJournal {
     private long version;
     private long lastSequence;
     private long coveredThrough;
+    private static final long[] CROSS_PROCESS_LOCK_BACKOFF_MS = {15, 30, 60, 120, 200, 300, 400};
+    private static final long[] SAME_JVM_LOCK_BACKOFF_MS = {15, 30, 60};
     private boolean initialized;
     // A brand-new session opens with nothing on disk; its first write installs the journal.
     private boolean pendingCreation;
     private boolean poisoned;
+    private IOException poisonCause;
     private FileTime modifiedTime;
     private Object fileKey;
 
@@ -89,6 +92,10 @@ final class ConversationLedgerJournal {
     }
 
     Path attachmentDirectory() { return directory.resolve("attachments"); }
+    Path journalFile() { return file; }
+    Path journalDirectory() { return directory; }
+    boolean isPoisoned() { return poisoned; }
+    IOException poisonCause() { return poisonCause; }
 
     record Restored(ConversationLedger.State state, ConversationLedger.NativeSession nativeSession) {}
     private record Row(int schemaVersion, long revision, long version, String kind,
@@ -157,8 +164,9 @@ final class ConversationLedgerJournal {
                             channel.force(true);
                             rememberFingerprint();
                         } catch (IOException rollback) {
-                            if (!rollbackRecovery(start, failure, rollback)) {
+                            if (!rollbackRecovery(start, failure, rollback) && !fileUnchangedAt(start)) {
                                 poisoned = true;
+                                poisonCause = failure;
                                 failure.addSuppressed(rollback);
                             }
                         }
@@ -214,6 +222,27 @@ final class ConversationLedgerJournal {
         }
     }
 
+    /** If a write failed before changing any bytes on disk, there is nothing to roll back. */
+    private boolean fileUnchangedAt(long start) {
+        if (lastRecord == null) return false;
+        boolean interrupted = Thread.interrupted();
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
+            if (channel.size() != start) return false;
+            ByteBuffer tail = ByteBuffer.allocate(lastRecord.length);
+            channel.position(lastStart);
+            while (tail.hasRemaining()) {
+                if (channel.read(tail) < 0) return false;
+            }
+            if (!MessageDigest.isEqual(tail.array(), lastRecord)) return false;
+            rememberFingerprint();
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
     private void validateCommit(long expected, long next, String kind, Object payload) throws IOException {
         switch (kind) {
             case "event" -> {
@@ -240,7 +269,7 @@ final class ConversationLedgerJournal {
         try {
             // A pending session stays current until anyone else creates it.
             if (pendingCreation) return expectedVersion == version && freshSession();
-            return locked(() -> { requireCurrent(expectedVersion); return true; });
+            return locked(false, () -> { requireCurrent(expectedVersion); return true; });
         }
         catch (IOException e) { return false; }
     }
@@ -267,8 +296,14 @@ final class ConversationLedgerJournal {
     }
 
     private void requireCurrent(long expectedVersion) throws IOException {
-        if (!initialized || poisoned || version != expectedVersion)
-            throw new IOException("Conversation journal is not writable at version " + expectedVersion);
+        if (!initialized)
+            throw new IOException("Conversation journal is not initialized (version " + expectedVersion + ")");
+        if (poisoned)
+            throw new IOException("Conversation journal is poisoned after an earlier write/rollback failure"
+                    + (poisonCause == null ? "" : ": " + describeThrowable(poisonCause)), poisonCause);
+        if (version != expectedVersion)
+            throw new IOException("Stale conversation ledger: expected version " + expectedVersion
+                    + ", journal is at version " + version);
         safe(file);
         Path marker = directory.resolve("committed");
         safe(marker);
@@ -276,19 +311,24 @@ final class ConversationLedgerJournal {
                 || !MessageDigest.isEqual(MARKER, Files.readAllBytes(marker)))
             throw corrupt("migration marker disappeared or changed");
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
-            throw new IOException("Conversation journal disappeared");
+            throw new IOException("Conversation journal disappeared (" + file + ")");
         BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        if (!Objects.equals(attributes.fileKey(), fileKey) || !attributes.lastModifiedTime().equals(modifiedTime))
-            throw new IOException("Stale conversation ledger: journal identity or timestamp changed");
+        if (!Objects.equals(attributes.fileKey(), fileKey))
+            throw new IOException("Stale conversation ledger: journal file was replaced on disk (" + file + ")");
+        if (!attributes.lastModifiedTime().equals(modifiedTime))
+            throw new IOException("Stale conversation ledger: journal timestamp changed externally (" + file + ")");
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
-            if (channel.size() != offset) throw new IOException("Stale conversation ledger: journal length changed");
+            long actualSize = channel.size();
+            if (actualSize != offset)
+                throw new IOException("Stale conversation ledger: journal length changed (expected "
+                        + offset + " B, found " + actualSize + " B)");
             ByteBuffer tail = ByteBuffer.allocate(lastRecord.length);
             channel.position(lastStart);
             while (tail.hasRemaining()) {
-                if (channel.read(tail) < 0) throw new IOException("Truncated conversation journal");
+                if (channel.read(tail) < 0) throw new IOException("Truncated conversation journal (" + file + ")");
             }
             if (!MessageDigest.isEqual(tail.array(), lastRecord))
-                throw new IOException("Stale conversation ledger: journal commit changed");
+                throw new IOException("Stale conversation ledger: last committed record changed on disk (" + file + ")");
         }
     }
 
@@ -437,7 +477,7 @@ final class ConversationLedgerJournal {
                 channel.truncate(committed);
                 channel.force(true);
             }
-        } catch (RuntimeException e) { throw corrupt("invalid record", e); }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException | RuntimeException e) { throw corrupt("invalid record", e); }
         offset = committed;
         revision = priorRevision;
         version = currentVersion;
@@ -515,7 +555,45 @@ final class ConversationLedgerJournal {
         } catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
 
+    private static final class WriterLockBusy extends RuntimeException {
+        final boolean sameJvm;
+        final Path lockPath;
+
+        WriterLockBusy(boolean sameJvm, Path lockPath, Throwable cause) {
+            super(cause);
+            this.sameJvm = sameJvm;
+            this.lockPath = lockPath;
+        }
+    }
+
     private <T> T locked(Operation<T> operation) throws IOException {
+        return locked(true, operation);
+    }
+
+    private <T> T locked(boolean retryLocks, Operation<T> operation) throws IOException {
+        int attempt = 0;
+        while (true) {
+            try {
+                return lockedOnce(retryLocks, operation);
+            } catch (WriterLockBusy busy) {
+                long[] schedule = busy.sameJvm ? SAME_JVM_LOCK_BACKOFF_MS : CROSS_PROCESS_LOCK_BACKOFF_MS;
+                if (!retryLocks || attempt >= schedule.length) {
+                    String msg = busy.sameJvm
+                            ? "Conversation writer lease already held in this JVM (" + busy.lockPath + ")"
+                            : "Conversation writer is active (" + busy.lockPath + " is locked by another process)";
+                    throw new IOException(msg, busy.getCause());
+                }
+                try {
+                    Thread.sleep(schedule[attempt++]);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Conversation writer is active (" + busy.lockPath + ")", busy.getCause());
+                }
+            }
+        }
+    }
+
+    private <T> T lockedOnce(boolean retryLocks, Operation<T> operation) throws IOException {
         JVM_LOCK.lock();
         try {
             safe(root);
@@ -524,29 +602,42 @@ final class ConversationLedgerJournal {
             if (newRoot) forceDirectory(root.getParent());
             Path rootLock = root.resolve(".retention.lock");
             safe(rootLock);
-            return ai.kompile.cli.common.metrics.ToolJournalFiles.sharedRetention(root, () -> {
+            return ai.kompile.cli.common.metrics.ToolJournalFiles.sharedRetention(root, retryLocks, () -> {
                 Path retired = root.resolve(".retired").resolve(id);
                 safe(retired);
                 if (Files.exists(retired, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Conversation is retired: " + id);
                 safe(directory);
                 if (initialized && !pendingCreation && !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS))
-                    throw new IOException("Conversation directory disappeared");
+                    throw new IOException("Conversation directory disappeared (" + directory + ")");
                 boolean newDirectory = !Files.exists(directory, LinkOption.NOFOLLOW_LINKS);
                 Files.createDirectories(directory);
                 // Only a new entry needs forcing; re-forcing an existing one cost every commit a sync.
                 if (newDirectory) forceDirectory(root);
                 Path lockPath = directory.resolve("writer.lock");
                 safe(lockPath);
-                try (FileChannel writer = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                     FileLock lease = writer.tryLock()) {
-                    if (lease == null) throw new IOException("Conversation writer is active");
-                    safe(file);
-                    return operation.run();
+                try (FileChannel writer = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+                    FileLock lease;
+                    try {
+                        lease = writer.tryLock();
+                    } catch (OverlappingFileLockException busy) {
+                        throw new WriterLockBusy(true, lockPath, busy);
+                    }
+                    if (lease == null) throw new WriterLockBusy(false, lockPath, null);
+                    try (FileLock held = lease) {
+                        safe(file);
+                        return operation.run();
+                    }
                 }
             });
         } catch (OverlappingFileLockException busy) {
             throw new IOException("Conversation retention or writer lease already held in this JVM", busy);
         } finally { JVM_LOCK.unlock(); }
+    }
+
+    private static String describeThrowable(Throwable failure) {
+        if (failure == null) return "unknown failure";
+        String msg = failure.getMessage();
+        return failure.getClass().getSimpleName() + (msg == null || msg.isBlank() ? "" : ": " + msg);
     }
 
     private void rememberFingerprint() throws IOException {

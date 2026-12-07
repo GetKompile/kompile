@@ -16,10 +16,17 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
 import ai.kompile.cli.main.chat.roles.RoleAgentDefaults;
 import ai.kompile.cli.main.chat.roles.RoleConfig;
+import ai.kompile.cli.main.chat.roles.RoleLoader;
 import ai.kompile.cli.main.chat.roles.RoleManager;
+import ai.kompile.cli.main.sources.HarnessComponent;
+import ai.kompile.cli.main.sources.HarnessSourceConfig;
+import ai.kompile.cli.main.sources.HarnessSourceService;
+import ai.kompile.cli.main.sync.PeerSearchClient;
+import ai.kompile.cli.main.sync.SyncCatalog;
 import ai.kompile.core.agent.CliAgentRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -27,6 +34,8 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -146,6 +155,26 @@ public class RoleManagerTool implements CliTool {
 
         properties.set("agent_defaults", agentDefaultsSchema());
 
+        ObjectNode sourceNode = objectMapper.createObjectNode();
+        sourceNode.put("type", "string");
+        sourceNode.put("description", "Optional configured harness source name (or 'all') for list_roles/get_role.");
+        properties.set("source", sourceNode);
+
+        ObjectNode peerNode = objectMapper.createObjectNode();
+        peerNode.put("type", "string");
+        peerNode.put("description", "Optional paired TLS peer name (or 'all') for list_roles/get_role.");
+        properties.set("peer", peerNode);
+
+        ObjectNode includeSourcesNode = objectMapper.createObjectNode();
+        includeSourcesNode.put("type", "boolean");
+        includeSourcesNode.put("description", "For list_roles/get_role: include enabled harness sources supporting roles (auto-enabled when autoIncludeInSearch sources exist; pass false to opt out).");
+        properties.set("include_sources", includeSourcesNode);
+
+        ObjectNode includePeersNode = objectMapper.createObjectNode();
+        includePeersNode.put("type", "boolean");
+        includePeersNode.put("description", "For list_roles/get_role: also query paired TLS peers (default false).");
+        properties.set("include_peers", includePeersNode);
+
         schema.set("properties", properties);
         return schema;
     }
@@ -194,13 +223,16 @@ public class RoleManagerTool implements CliTool {
     public ToolResult execute(JsonNode params, ToolContext context) throws ToolExecutionException {
         String action = params.path("action").asText("");
 
+        Path workDir = context != null && context.getWorkingDirectory() != null
+                ? context.getWorkingDirectory()
+                : roleManager.workingDirectory();
         try {
             return switch (action) {
-                case "list_roles" -> listRoles();
-                case "get_role" -> getRole(params);
-                case "create_role" -> createRole(params);
-                case "update_role" -> updateRole(params);
-                case "delete_role" -> deleteRole(params);
+                case "list_roles" -> listRoles(params, workDir);
+                case "get_role" -> getRole(params, workDir);
+                case "create_role" -> createRole(params, workDir);
+                case "update_role" -> updateRole(params, workDir);
+                case "delete_role" -> deleteRole(params, workDir);
                 case "assign_role" -> assignRole(params);
                 case "get_agent_role" -> getAgentRole(params);
                 default -> errorResult("Unknown action: " + action + ". Valid actions: list_roles, get_role, create_role, update_role, delete_role, assign_role");
@@ -212,7 +244,17 @@ public class RoleManagerTool implements CliTool {
         }
     }
 
-    private ToolResult listRoles() {
+    private ToolResult listRoles(JsonNode params, Path workDir) {
+        String explicitSource = params.path("source").asText("").trim();
+        if (!explicitSource.isEmpty() && !"all".equalsIgnoreCase(explicitSource)) {
+            return listSourceRoles(explicitSource, workDir);
+        }
+        String explicitPeer = params.path("peer").asText("").trim();
+        if (!explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer)) {
+            return listPeerRoles(explicitPeer);
+        }
+
+        roleManager.loadAllRoles();
         List<RoleConfig> roles = roleManager.getAllRoles();
         Map<String, List<String>> byCategory = roleManager.getRolesByCategory();
         String activeRole = roleManager.getActiveRoleName();
@@ -240,17 +282,41 @@ public class RoleManagerTool implements CliTool {
             sb.append("No role currently active (using default agent)\n");
         }
 
+        if (shouldQueryPeers(params)) {
+            appendPeerRoleList(sb);
+        }
+        if (shouldQuerySources(params)) {
+            appendSourceRoleList(sb, workDir);
+        }
+
         return ToolResult.success(sb.toString().trim());
     }
 
-    private ToolResult getRole(JsonNode params) {
+    private ToolResult getRole(JsonNode params, Path workDir) {
         String name = params.path("name").asText("");
         if (name.isBlank()) {
             return errorResult("Parameter 'name' is required for get_role");
         }
+        String explicitSource = params.path("source").asText("").trim();
+        if (!explicitSource.isEmpty() && !"all".equalsIgnoreCase(explicitSource)) {
+            return getRemoteRoleFromSource(explicitSource, name, workDir);
+        }
+        String explicitPeer = params.path("peer").asText("").trim();
+        if (!explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer)) {
+            return getRemoteRoleFromPeer(explicitPeer, name);
+        }
 
+        roleManager.loadAllRoles();
         RoleConfig role = roleManager.getRole(name);
         if (role == null) {
+            if (shouldQuerySources(params)) {
+                ToolResult remote = getRoleFromAnySource(name, workDir);
+                if (remote != null) return remote;
+            }
+            if (shouldQueryPeers(params)) {
+                ToolResult remote = getRoleFromAnyPeer(name);
+                if (remote != null) return remote;
+            }
             return errorResult("Role not found: " + name);
         }
 
@@ -272,7 +338,175 @@ public class RoleManagerTool implements CliTool {
         return ToolResult.success(sb.toString());
     }
 
-    private ToolResult createRole(JsonNode params) {
+    private static boolean shouldQueryPeers(JsonNode params) {
+        return params.path("include_peers").asBoolean(false)
+                || !params.path("peer").asText("").trim().isEmpty();
+    }
+
+    private static boolean shouldQuerySources(JsonNode params) {
+        if (!params.path("source").asText("").trim().isEmpty()) {
+            return true;
+        }
+        if (params.has("include_sources")) {
+            return params.path("include_sources").asBoolean(false);
+        }
+        if (shouldQueryPeers(params)) {
+            return false;
+        }
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) {
+                return false;
+            }
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            for (HarnessSourceConfig.SourceEntry se : cfg.sources.values()) {
+                if (se != null && se.enabled && se.autoIncludeInSearch && se.allowsRead()
+                        && se.componentSet().contains(HarnessComponent.ROLES)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) { }
+        return false;
+    }
+
+    private ToolResult listSourceRoles(String sourceId, Path workDir) {
+        try {
+            HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workDir);
+            ObjectNode resp = svc.listItems(sourceId, HarnessComponent.ROLES, "", null, 0, 500);
+            StringBuilder sb = new StringBuilder();
+            sb.append("Remote Roles [source:").append(sourceId).append("]:\n");
+            JsonNode items = resp.path("items");
+            if (!items.isArray() || items.isEmpty()) {
+                sb.append("  (none)\n");
+            } else {
+                for (JsonNode item : items) {
+                    String path = item.path("path").asText("");
+                    sb.append("  - ").append(roleNameFromPath(path)).append(" (").append(path).append(")\n");
+                }
+            }
+            return ToolResult.success(sb.toString().trim());
+        } catch (Exception e) {
+            return errorResult("Failed to list roles from source '" + sourceId + "': " + e.getMessage());
+        }
+    }
+
+    private ToolResult listPeerRoles(String peerName) {
+        try {
+            List<ObjectNode> items = PeerSearchClient.listFromPeer(
+                    KompileHome.homeDirectory().toPath(), peerName, SyncCatalog.ROLES);
+            StringBuilder sb = new StringBuilder();
+            sb.append("Remote Roles [peer:").append(peerName).append("]:\n");
+            if (items.isEmpty()) {
+                sb.append("  (none)\n");
+            } else {
+                for (ObjectNode item : items) {
+                    String path = item.path("path").asText("");
+                    sb.append("  - ").append(roleNameFromPath(path)).append(" (").append(path).append(")\n");
+                }
+            }
+            return ToolResult.success(sb.toString().trim());
+        } catch (Exception e) {
+            return errorResult("Failed to list roles from peer '" + peerName + "': " + e.getMessage());
+        }
+    }
+
+    private void appendPeerRoleList(StringBuilder sb) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            for (String peerName : PeerSearchClient.listTlsPeers(home)) {
+                try {
+                    List<ObjectNode> items = PeerSearchClient.listFromPeer(home, peerName, SyncCatalog.ROLES);
+                    if (items.isEmpty()) continue;
+                    sb.append("\n[peer:").append(peerName).append(" roles]\n");
+                    for (ObjectNode item : items) {
+                        String path = item.path("path").asText("");
+                        sb.append("  - ").append(roleNameFromPath(path)).append(" (").append(path).append(")\n");
+                    }
+                } catch (Exception ignored) { }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void appendSourceRoleList(StringBuilder sb, Path workDir) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) return;
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            HarnessSourceService svc = new HarnessSourceService(home, workDir);
+            for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
+                HarnessSourceConfig.SourceEntry se = e.getValue();
+                if (se == null || !se.enabled || !se.allowsRead()
+                        || !se.componentSet().contains(HarnessComponent.ROLES)) continue;
+                try {
+                    ObjectNode resp = svc.listItems(e.getKey(), HarnessComponent.ROLES, "", null, 0, 500);
+                    JsonNode items = resp.path("items");
+                    if (!items.isArray() || items.isEmpty()) continue;
+                    sb.append("\n[source:").append(e.getKey()).append(" roles]\n");
+                    for (JsonNode item : items) {
+                        String path = item.path("path").asText("");
+                        sb.append("  - ").append(roleNameFromPath(path)).append(" (").append(path).append(")\n");
+                    }
+                } catch (Exception ignored) { }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private ToolResult getRemoteRoleFromSource(String sourceId, String name, Path workDir) {
+        String candidate = name.endsWith(".md") ? name : name + ".md";
+        try {
+            HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workDir);
+            ObjectNode resp = svc.read(sourceId, HarnessComponent.ROLES, candidate, 1, 2000);
+            return ToolResult.success("Role [source:" + sourceId + "]: " + roleNameFromPath(candidate) + "\n\n"
+                    + resp.path("content").asText(""));
+        } catch (Exception e) {
+            return errorResult("Role '" + name + "' not found in source '" + sourceId + "': " + e.getMessage());
+        }
+    }
+
+    private ToolResult getRemoteRoleFromPeer(String peerName, String name) {
+        String candidate = name.endsWith(".md") ? name : name + ".md";
+        try {
+            ObjectNode resp = PeerSearchClient.readFromPeer(
+                    KompileHome.homeDirectory().toPath(), peerName, SyncCatalog.ROLES, candidate, "global", 1, 2000);
+            return ToolResult.success("Role [peer:" + peerName + "]: " + roleNameFromPath(candidate) + "\n\n"
+                    + resp.path("content").asText(""));
+        } catch (Exception e) {
+            return errorResult("Role '" + name + "' not found on peer '" + peerName + "': " + e.getMessage());
+        }
+    }
+
+    private ToolResult getRoleFromAnySource(String name, Path workDir) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) return null;
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
+                HarnessSourceConfig.SourceEntry se = e.getValue();
+                if (se == null || !se.enabled || !se.allowsRead()
+                        || !se.componentSet().contains(HarnessComponent.ROLES)) continue;
+                ToolResult candidate = getRemoteRoleFromSource(e.getKey(), name, workDir);
+                if (!candidate.isError()) return candidate;
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    private ToolResult getRoleFromAnyPeer(String name) {
+        try {
+            for (String peerName : PeerSearchClient.listTlsPeers(KompileHome.homeDirectory().toPath())) {
+                ToolResult candidate = getRemoteRoleFromPeer(peerName, name);
+                if (!candidate.isError()) return candidate;
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    private static String roleNameFromPath(String path) {
+        if (path == null) return "";
+        return path.endsWith(".md") ? path.substring(0, path.length() - 3) : path;
+    }
+
+    private ToolResult createRole(JsonNode params, Path workDir) {
         String name = params.path("name").asText("");
         if (name.isBlank()) {
             return errorResult("Parameter 'name' is required for create_role");
@@ -286,6 +520,11 @@ public class RoleManagerTool implements CliTool {
 
         if (systemPrompt.isBlank()) {
             return errorResult("Parameter 'system_prompt' is required for create_role");
+        }
+
+        String targetSource = resolveRoleWriteSource(params);
+        if (targetSource != null) {
+            return writeRemoteRole(targetSource, name, displayName, description, category, systemPrompt, agentDefaults, workDir, false);
         }
 
         try {
@@ -305,7 +544,7 @@ public class RoleManagerTool implements CliTool {
         }
     }
 
-    private ToolResult updateRole(JsonNode params) {
+    private ToolResult updateRole(JsonNode params, Path workDir) {
         String name = params.path("name").asText("");
         if (name.isBlank()) {
             return errorResult("Parameter 'name' is required for update_role");
@@ -316,6 +555,11 @@ public class RoleManagerTool implements CliTool {
         String category = params.path("category").asText(null);
         String systemPrompt = params.path("system_prompt").asText(null);
         Map<String, RoleAgentDefaults> agentDefaults = parseAgentDefaults(params);
+
+        String targetSource = resolveRoleWriteSource(params);
+        if (targetSource != null) {
+            return writeRemoteRole(targetSource, name, displayName, description, category, systemPrompt, agentDefaults, workDir, true);
+        }
 
         try {
             RoleConfig role = roleManager.updateRole(
@@ -332,10 +576,26 @@ public class RoleManagerTool implements CliTool {
         }
     }
 
-    private ToolResult deleteRole(JsonNode params) {
+    private ToolResult deleteRole(JsonNode params, Path workDir) {
         String name = params.path("name").asText("");
         if (name.isBlank()) {
             return errorResult("Parameter 'name' is required for delete_role");
+        }
+
+        String targetSource = resolveRoleWriteSource(params);
+        if (targetSource != null) {
+            try {
+                HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workDir);
+                String relPath = name.endsWith(".md") ? name : name + ".md";
+                ObjectNode resp = svc.deleteItem(targetSource, HarnessComponent.ROLES, relPath);
+                if (resp.path("deleted").asBoolean(false)) {
+                    return ToolResult.success("Role deleted: " + name + " (from source '" + targetSource + "')");
+                }
+                return errorResult("Role '" + name + "' not found in source '" + targetSource + "'.");
+            } catch (Exception e) {
+                return errorResult(HarnessSourceService.offlineStorageGuidance(
+                        HarnessComponent.ROLES, targetSource, e.getMessage()));
+            }
         }
 
         try {
@@ -347,6 +607,66 @@ public class RoleManagerTool implements CliTool {
             }
         } catch (IOException e) {
             return errorResult("Failed to delete role: " + e.getMessage());
+        }
+    }
+
+    private String resolveRoleWriteSource(JsonNode params) {
+        String explicitSource = params.path("source").asText("").trim();
+        if ("local".equalsIgnoreCase(explicitSource)) return null;
+        if (!explicitSource.isEmpty() && !"all".equalsIgnoreCase(explicitSource)) return explicitSource;
+        return HarnessSourceService.resolveDefaultWriteSource(
+                KompileHome.homeDirectory().toPath(), HarnessComponent.ROLES);
+    }
+
+    private ToolResult writeRemoteRole(String sourceId,
+                                       String name,
+                                       String displayName,
+                                       String description,
+                                       String category,
+                                       String systemPrompt,
+                                       Map<String, RoleAgentDefaults> agentDefaults,
+                                       Path workDir,
+                                       boolean isUpdate) {
+        try {
+            HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workDir);
+            String relPath = name.endsWith(".md") ? name : name + ".md";
+            RoleConfig existing = null;
+            if (isUpdate) {
+                ObjectNode readResp = svc.read(sourceId, HarnessComponent.ROLES, relPath, 1, 5000);
+                existing = new RoleLoader(workDir).parseRoleContent(
+                        Path.of(relPath), readResp.path("content").asText(""), false);
+            }
+            String resolvedDisplay = displayName != null ? displayName
+                    : (existing != null ? existing.getDisplayName() : name);
+            String resolvedDesc = description != null ? description
+                    : (existing != null ? existing.getDescription() : "Role: " + name);
+            String resolvedCat = category != null ? category
+                    : (existing != null ? existing.getCategory() : "general");
+            String resolvedPrompt = systemPrompt != null ? systemPrompt
+                    : (existing != null ? existing.getSystemPrompt() : "");
+            Map<String, RoleAgentDefaults> resolvedDefaults = (agentDefaults != null && !agentDefaults.isEmpty())
+                    ? agentDefaults : (existing != null ? existing.getAgentDefaults() : Map.of());
+            RoleConfig role = RoleConfig.builder()
+                    .name(name)
+                    .displayName(resolvedDisplay)
+                    .description(resolvedDesc)
+                    .category(resolvedCat)
+                    .systemPrompt(resolvedPrompt)
+                    .agentDefaults(resolvedDefaults)
+                    .sourceFile("source:" + sourceId + "/" + relPath)
+                    .isBuiltIn(false)
+                    .build();
+            svc.write(sourceId, HarnessComponent.ROLES, relPath, role.toMarkdown());
+            return ToolResult.success((isUpdate ? "Role updated successfully:\n" : "Role created successfully:\n") +
+                    "  Name: " + role.getName() + "\n" +
+                    "  Display Name: " + role.getDisplayName() + "\n" +
+                    "  Category: " + role.getCategory() + "\n" +
+                    "  Description: " + role.getDescription() + "\n" +
+                    "  Agent Defaults: " + formatAgentDefaults(role.getAgentDefaults()) + "\n" +
+                    "  Saved to: source:" + sourceId + "/" + relPath);
+        } catch (Exception e) {
+            return errorResult(HarnessSourceService.offlineStorageGuidance(
+                    HarnessComponent.ROLES, sourceId, e.getMessage()));
         }
     }
 

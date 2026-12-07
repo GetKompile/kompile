@@ -20,6 +20,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -63,6 +64,14 @@ public class ContinueAdapter implements ChatSourceAdapter {
     }
 
     protected Path continueHome() {
+        var override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            return override.get();
+        }
+        String env = System.getenv("CONTINUE_GLOBAL_DIR");
+        if (env != null && !env.isBlank()) {
+            return Path.of(env).toAbsolutePath().normalize();
+        }
         return ChatAdapterSupport.userHome().resolve(".continue");
     }
 

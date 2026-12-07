@@ -39,6 +39,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
@@ -82,7 +83,7 @@ public class ResumeCommand implements Callable<Integer> {
     @CommandLine.Option(names = {"--target-session-id", "-t"}, description = "UUID to use as the target session ID when resuming (instead of generating a new one)")
     private String targetSessionId;
 
-    @CommandLine.Option(names = {"--agent", "-a"}, description = "Target agent for resume (auto/kompile/claude/codex/qwen/opencode/gemini/pi)", defaultValue = "auto")
+    @CommandLine.Option(names = {"--agent", "-a"}, description = "Target agent for resume (auto/kompile/claude/codex/qwen/opencode/gemini/pi/agy)", defaultValue = "auto")
     private String agent;
 
     @CommandLine.Option(names = {"--search", "-q"}, description = "Search conversations by keyword")
@@ -175,8 +176,9 @@ public class ResumeCommand implements Callable<Integer> {
             List<ChatHistory.ConversationSummary> conversations =
                     ChatHistory.listResumableConversations(
                             Path.of(System.getProperty("user.dir")));
-            List<ChatSessionSummary> piConversations = listPiConversations();
-            if (conversations.isEmpty() && piConversations.isEmpty()) {
+            List<ChatSessionSummary> piConversations = listExternalAdapterConversations("pi");
+            List<ChatSessionSummary> agyConversations = listExternalAdapterConversations("agy");
+            if (conversations.isEmpty() && piConversations.isEmpty() && agyConversations.isEmpty()) {
                 System.out.println("No saved conversations found.");
                 return 0;
             }
@@ -184,7 +186,9 @@ public class ResumeCommand implements Callable<Integer> {
             System.out.println("Saved conversations:");
             System.out.println();
             int printed = 0;
+            Set<String> harvestedNativeIds = new java.util.HashSet<>();
             for (ChatHistory.ConversationSummary c : conversations) {
+                harvestedNativeIds.addAll(c.harvestedSourceIds());
                 String displayAgent = displayAgentForKompileConversation(c);
                 if (filterAgent != null && !filterAgent.isBlank()
                         && !filterAgent.equalsIgnoreCase(displayAgent)) {
@@ -200,6 +204,9 @@ public class ResumeCommand implements Callable<Integer> {
                 printed++;
             }
             for (ChatSessionSummary c : piConversations) {
+                if (harvestedNativeIds.contains(c.sessionId())) {
+                    continue;
+                }
                 if (filterAgent != null && !filterAgent.isBlank()
                         && !"pi".equalsIgnoreCase(filterAgent)
                         && !"pi-cli".equalsIgnoreCase(filterAgent)) {
@@ -208,6 +215,20 @@ public class ResumeCommand implements Callable<Integer> {
                 String title = c.title() == null || c.title().isBlank() ? "(untitled)" : c.title();
                 System.out.printf("  %-36s  %-20s  agent=%-8s  %s (%d messages)%n",
                         c.sessionId(), String.valueOf(c.lastModifiedMillis()), "pi", title, c.messageCount());
+                printed++;
+            }
+            for (ChatSessionSummary c : agyConversations) {
+                if (harvestedNativeIds.contains(c.sessionId())) {
+                    continue;
+                }
+                if (filterAgent != null && !filterAgent.isBlank()
+                        && !"agy".equalsIgnoreCase(filterAgent)
+                        && !"antigravity".equalsIgnoreCase(filterAgent)) {
+                    continue;
+                }
+                String title = c.title() == null || c.title().isBlank() ? "(untitled)" : c.title();
+                System.out.printf("  %-36s  %-20s  agent=%-8s  %s (%d steps)%n",
+                        c.sessionId(), String.valueOf(c.lastModifiedMillis()), "agy", title, c.messageCount());
                 printed++;
             }
             if (printed == 0) {
@@ -222,14 +243,17 @@ public class ResumeCommand implements Callable<Integer> {
         }
     }
 
-    private List<ChatSessionSummary> listPiConversations() {
-        if (filterSource != null && !filterSource.isBlank()
-                && !"pi".equalsIgnoreCase(filterSource)
-                && !"pi-cli".equalsIgnoreCase(filterSource)) {
-            return List.of();
+    private List<ChatSessionSummary> listExternalAdapterConversations(String adapterId) {
+        if (filterSource != null && !filterSource.isBlank()) {
+            boolean matches = adapterId.equalsIgnoreCase(filterSource)
+                    || ("pi".equals(adapterId) && "pi-cli".equalsIgnoreCase(filterSource))
+                    || ("agy".equals(adapterId) && "antigravity".equalsIgnoreCase(filterSource));
+            if (!matches) {
+                return List.of();
+            }
         }
         try {
-            ChatSourceAdapter adapter = ChatSourceRegistry.getInstance().find("pi").orElse(null);
+            ChatSourceAdapter adapter = ChatSourceRegistry.getInstance().find(adapterId).orElse(null);
             if (adapter == null) {
                 return List.of();
             }
@@ -240,7 +264,7 @@ public class ResumeCommand implements Callable<Integer> {
                             summary.workingDirectory(), currentDirectory))
                     .toList();
         } catch (IOException e) {
-            System.err.println("Warning: Could not list Pi sessions: " + e.getMessage());
+            System.err.println("Warning: Could not list " + adapterId + " sessions: " + e.getMessage());
             return List.of();
         }
     }
@@ -268,7 +292,7 @@ public class ResumeCommand implements Callable<Integer> {
                     new ai.kompile.cli.main.chat.format.ConversationReader();
 
             if (!Files.exists(transcriptPath)) {
-                for (String source : List.of("pi", "claude-code", "codex", "qwen", "opencode", "gemini")) {
+                for (String source : List.of("pi", "claude-code", "codex", "qwen", "opencode", "gemini", "agy")) {
                     try {
                         List<ChatHistory.Turn> turns = reader.readExternalSession(source, sessionId);
                         if (turns == null || turns.isEmpty()) continue;
@@ -314,7 +338,8 @@ public class ResumeCommand implements Callable<Integer> {
                 case "tool", "tool_result" -> renderer.yellow("Tool:");
                 default -> renderer.dim(role + ":");
             };
-            System.out.println(label);
+            String stamp = renderer.renderMessageTimestamp(turn.timestamp());
+            System.out.println(stamp.isEmpty() ? label : label + " " + stamp);
             String content = turn.content();
             if (content != null && !content.isBlank()) {
                 for (String line : ascii.renderMarkdown(content).split("\\n", -1)) {
@@ -495,7 +520,7 @@ public class ResumeCommand implements Callable<Integer> {
                 }
 
                 Exception lastExternalError = null;
-                for (String externalSource : List.of("claude-code", "codex", "qwen", "opencode", "gemini", "pi")) {
+                for (String externalSource : List.of("claude-code", "codex", "qwen", "opencode", "gemini", "pi", "agy")) {
                     try {
                         List<ChatHistory.Turn> externalTurns =
                                 reader.readExternalSession(externalSource, sessionId);
@@ -556,6 +581,13 @@ public class ResumeCommand implements Callable<Integer> {
                         ? targetSessionId
                         : sessionId;
                 return resumePiDirect(nativeId, workingDirectory);
+            }
+            if (("agy".equalsIgnoreCase(agent) || "antigravity".equalsIgnoreCase(agent))
+                    && "agy".equalsIgnoreCase(source)) {
+                String nativeId = (targetSessionId != null && !targetSessionId.isBlank())
+                        ? targetSessionId
+                        : sessionId;
+                return resumeNativeDirect("agy", nativeId, nativeId, workingDirectory);
             }
 
             System.out.println("✓ Resuming conversation: " + sessionId);
@@ -695,6 +727,7 @@ public class ResumeCommand implements Callable<Integer> {
             case "opencode" -> "opencode --session " + launchToken;
             case "gemini" -> "gemini --resume " + launchToken;
             case "pi" -> "pi --session " + launchToken;
+            case "agy" -> "agy --conversation " + launchToken;
             default -> throw new IllegalArgumentException("Unsupported native resume agent: " + agent);
         };
 
@@ -908,7 +941,12 @@ public class ResumeCommand implements Callable<Integer> {
         // Map source identifier to agent binary name
         String agentName = switch (sourceAgent.toLowerCase(Locale.ROOT)) {
             case "claude-code" -> "claude";
-            case "codex", "qwen", "opencode", "gemini", "pi", "pi-cli" -> sourceAgent.toLowerCase(Locale.ROOT).equals("pi-cli") ? "pi" : sourceAgent.toLowerCase(Locale.ROOT);
+            case "codex", "qwen", "opencode", "gemini", "pi", "pi-cli", "agy", "antigravity" -> {
+                String lower = sourceAgent.toLowerCase(Locale.ROOT);
+                if ("pi-cli".equals(lower)) yield "pi";
+                if ("antigravity".equals(lower)) yield "agy";
+                yield lower;
+            }
             default -> "claude";
         };
 

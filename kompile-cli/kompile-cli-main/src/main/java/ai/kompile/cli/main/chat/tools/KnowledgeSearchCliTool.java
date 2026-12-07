@@ -16,6 +16,8 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.main.chat.tools.grounding.LocalProjectCrawlBackend;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -39,10 +41,10 @@ public class KnowledgeSearchCliTool implements CliTool {
     private final String baseUrl;
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
-    private final LocalProjectCrawlBackend localBackend;
+    private LocalProjectCrawlBackend localBackend;
 
     public KnowledgeSearchCliTool(String baseUrl, ObjectMapper objectMapper) {
-        this(baseUrl, objectMapper, new LocalProjectCrawlBackend(objectMapper),
+        this(baseUrl, objectMapper, null,
                 KompileBackendClient.sharedHttpClient());
     }
 
@@ -52,6 +54,15 @@ public class KnowledgeSearchCliTool implements CliTool {
         this.objectMapper = objectMapper;
         this.localBackend = localBackend;
         this.httpClient = httpClient;
+    }
+
+    private LocalProjectCrawlBackend localBackend() {
+        LocalProjectCrawlBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectCrawlBackend(objectMapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override
@@ -111,7 +122,10 @@ public class KnowledgeSearchCliTool implements CliTool {
         }
 
         if (baseUrl == null || baseUrl.isEmpty()) {
-            return localBackend.search(query, topic, knowledgeBase, limit, context);
+            if (localBackend == null && !InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().search(query, topic, knowledgeBase, limit, context);
         }
 
         try {

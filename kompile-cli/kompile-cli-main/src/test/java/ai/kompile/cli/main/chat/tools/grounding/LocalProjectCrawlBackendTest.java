@@ -1022,6 +1022,43 @@ class LocalProjectCrawlBackendTest {
         assertTrue(chunks.contains("Selectable text PDF"), chunks);
     }
 
+    @Test
+    void crossProcessCrawlLockSerializesAndRespectsInterruption() throws Exception {
+        Path lockPath = projectRoot.resolve("data/crawls/lock-kb/.crawl.lock");
+        CountDownLatch contenderStarted = new CountDownLatch(1);
+        AtomicReference<Throwable> contenderError = new AtomicReference<>();
+
+        try (LocalProjectCrawlBackend.CrossProcessCrawlLock held =
+                     LocalProjectCrawlBackend.acquireCrossProcessCrawlLock(lockPath)) {
+            assertTrue(Files.exists(lockPath), "Crawl lock file must be created");
+
+            Thread contender = new Thread(() -> {
+                contenderStarted.countDown();
+                try (LocalProjectCrawlBackend.CrossProcessCrawlLock ignored =
+                             LocalProjectCrawlBackend.acquireCrossProcessCrawlLock(lockPath)) {
+                    // Should not acquire while held.
+                } catch (Throwable t) {
+                    contenderError.set(t);
+                }
+            }, "crawl-lock-contender");
+            contender.start();
+            assertTrue(contenderStarted.await(2, TimeUnit.SECONDS));
+            Thread.sleep(60L);
+            assertTrue(contender.isAlive(), "Contender must wait while lock is held");
+
+            contender.interrupt();
+            contender.join(2_000L);
+            assertFalse(contender.isAlive(), "Contender must exit promptly on interrupt");
+            assertTrue(contenderError.get() instanceof InterruptedException,
+                    "Expected InterruptedException, got: " + contenderError.get());
+        }
+
+        try (LocalProjectCrawlBackend.CrossProcessCrawlLock reacquired =
+                     LocalProjectCrawlBackend.acquireCrossProcessCrawlLock(lockPath)) {
+            assertTrue(Files.exists(lockPath));
+        }
+    }
+
     private ObjectNode documentRequest(String path, String knowledgeBase) {
         ObjectNode request = mapper.createObjectNode();
         request.putArray("documents").addObject().put("path", path);

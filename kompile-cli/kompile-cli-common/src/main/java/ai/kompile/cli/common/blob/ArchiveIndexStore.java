@@ -426,7 +426,7 @@ public final class ArchiveIndexStore {
                         + "FROM archive_fts JOIN archive_chunks ch ON ch.id = archive_fts.rowid "
                         + "JOIN archive_items i ON i.blob_key = ch.blob_key WHERE archive_fts MATCH ?");
         List<Object> params = new ArrayList<>();
-        params.add(q.query());
+        params.add(sanitizeFtsQuery(q.query()));
         if (q.kind() != null && !q.kind().isBlank()) {
             sql.append(" AND i.kind = ?");
             params.add(q.kind());
@@ -471,6 +471,43 @@ public final class ArchiveIndexStore {
         }
     }
 
+    /**
+     * Quotes unquoted FTS5 tokens containing syntax operators (such as {@code -}, {@code :},
+     * {@code .}, {@code /}) so queries like {@code meridian-restore-704} or {@code cuda-12.9}
+     * match as phrases instead of throwing {@code SQLITE_ERROR: no such column}.
+     */
+    static String sanitizeFtsQuery(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "";
+        StringBuilder out = new StringBuilder();
+        int i = 0;
+        int len = trimmed.length();
+        while (i < len) {
+            while (i < len && Character.isWhitespace(trimmed.charAt(i))) i++;
+            if (i >= len) break;
+            if (!out.isEmpty()) out.append(' ');
+            if (trimmed.charAt(i) == '"') {
+                int end = trimmed.indexOf('"', i + 1);
+                if (end > i) {
+                    out.append(trimmed, i, end + 1);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            int start = i;
+            while (i < len && !Character.isWhitespace(trimmed.charAt(i))) i++;
+            String token = trimmed.substring(start, i);
+            if ("AND".equals(token) || "OR".equals(token) || "NOT".equals(token)
+                    || token.matches("[A-Za-z0-9_]+\\*?")) {
+                out.append(token);
+            } else {
+                out.append('"').append(token.replace("\"", "\"\"")).append('"');
+            }
+        }
+        return out.toString();
+    }
+
     private static void queryLiveTranscriptShard(Connection c, Shard shard, Query q, int cap, List<Hit> out) throws SQLException {
         boolean hasRetired = hasTable(c, "retired_sessions");
         StringBuilder sql = new StringBuilder(
@@ -482,7 +519,7 @@ public final class ArchiveIndexStore {
             sql.append(" AND NOT EXISTS (SELECT 1 FROM retired_sessions r WHERE r.session = s.session)");
         }
         List<Object> params = new ArrayList<>();
-        params.add(q.query());
+        params.add(sanitizeFtsQuery(q.query()));
         if (q.sessionPrefix() != null && !q.sessionPrefix().isBlank()) {
             sql.append(" AND s.session LIKE ? ESCAPE '\\'");
             params.add(escapeLike(q.sessionPrefix()) + "%");

@@ -16,9 +16,12 @@
 package ai.kompile.graph.reasoning.model;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -64,8 +67,16 @@ public interface GraphEntity {
         LinkedHashSet<String> memberships = new LinkedHashSet<>();
         addTypeMembership(memberships, type());
         Map<String, Object> attrs = attributes();
+        addTypeMemberships(memberships, attrs.get("entitySubtype"));
+        addTypeMemberships(memberships, attrs.get("entity_subtype"));
         addTypeMemberships(memberships, attrs.get("entityType"));
         addTypeMemberships(memberships, attrs.get("entity_type"));
+        addTypeMemberships(memberships, attrs.get("schema.parentType"));
+        addTypeMemberships(memberships, attrs.get("schema_parent_type"));
+        addTypeMemberships(memberships, attrs.get("schema.typeAncestors"));
+        addTypeMemberships(memberships, attrs.get("schema_type_ancestors"));
+        addTypeMemberships(memberships, attrs.get("entityCategory"));
+        addTypeMemberships(memberships, attrs.get("entity_category"));
         addTypeMemberships(memberships, attrs.get("additionalType"));
         addTypeMemberships(memberships, attrs.get("additional_type"));
         addTypeMemberships(memberships, attrs.get("additionalTypes"));
@@ -94,6 +105,72 @@ public interface GraphEntity {
             }
         }
         return false;
+    }
+
+    /**
+     * All graded (fuzzy + crisp) type memberships known for this entity.
+     *
+     * <p>Every crisp membership from {@link #typeMemberships()} is present with degree {@code 1.0}
+     * and {@code asserted = true}. Probabilistic/soft candidates from
+     * {@code ontology.typeCandidates}, {@code ontology.inferredTypeCandidates},
+     * {@code typeCandidates}, {@code inferredTypeCandidates}, {@code type_candidates},
+     * {@code fuzzyTypes}, and {@code fuzzy_types} are included with their degree in
+     * {@code (0.0, 1.0]} and {@code asserted = false} without promoting them to crisp
+     * {@link #typeMemberships()}.</p>
+     *
+     * <p>Duplicate type names (case-insensitive) are merged by keeping the highest degree
+     * (preferring asserted entries on ties).</p>
+     */
+    default List<FuzzyTypeMembership> fuzzyTypeMemberships() {
+        LinkedHashMap<String, FuzzyTypeMembership> merged = new LinkedHashMap<>();
+        for (String crisp : typeMemberships()) {
+            mergeFuzzyMembership(merged, FuzzyTypeMembership.crisp(crisp, "asserted"));
+        }
+        Map<String, Object> attrs = attributes();
+        collectFuzzyTypeCandidates(merged, attrs.get("ontology.typeCandidates"));
+        collectFuzzyTypeCandidates(merged, attrs.get("ontology.inferredTypeCandidates"));
+        collectFuzzyTypeCandidates(merged, attrs.get("typeCandidates"));
+        collectFuzzyTypeCandidates(merged, attrs.get("inferredTypeCandidates"));
+        collectFuzzyTypeCandidates(merged, attrs.get("type_candidates"));
+        collectFuzzyTypeCandidates(merged, attrs.get("fuzzyTypes"));
+        collectFuzzyTypeCandidates(merged, attrs.get("fuzzy_types"));
+        return List.copyOf(merged.values());
+    }
+
+    /**
+     * Return this entity's graded membership degree in {@code [0.0, 1.0]} for {@code typeName}
+     * (case-insensitive), or {@code 0.0} when the entity has neither crisp nor fuzzy membership
+     * in that type.
+     */
+    default double typeMembershipDegree(String typeName) {
+        if (typeName == null || typeName.isBlank()) return 0.0;
+        String needle = typeName.trim();
+        for (FuzzyTypeMembership membership : fuzzyTypeMemberships()) {
+            if (needle.equalsIgnoreCase(membership.type())) {
+                return membership.degree();
+            }
+        }
+        return 0.0;
+    }
+
+    /**
+     * Whether this entity has crisp or fuzzy membership in {@code typeName} with degree
+     * {@code >= minDegree}. A non-positive {@code minDegree} still requires a positive degree.
+     */
+    default boolean hasFuzzyTypeMembership(String typeName, double minDegree) {
+        if (typeName == null || typeName.isBlank() || !Double.isFinite(minDegree)) return false;
+        double degree = typeMembershipDegree(typeName);
+        double floor = Math.max(0.0, minDegree);
+        return degree > 0.0 && degree >= floor;
+    }
+
+    /** Map view of {@link #fuzzyTypeMemberships()}: type name → degree in {@code [0.0, 1.0]}. */
+    default Map<String, Double> typeMembershipDegrees() {
+        LinkedHashMap<String, Double> degrees = new LinkedHashMap<>();
+        for (FuzzyTypeMembership membership : fuzzyTypeMemberships()) {
+            degrees.put(membership.type(), membership.degree());
+        }
+        return Collections.unmodifiableMap(degrees);
     }
 
     /** Human-readable label/title. Never {@code null} (use {@code ""} when unknown). */
@@ -251,6 +328,106 @@ public interface GraphEntity {
         if (!type.isEmpty()) {
             memberships.add(type);
         }
+    }
+
+    private static void collectFuzzyTypeCandidates(
+            LinkedHashMap<String, FuzzyTypeMembership> target, Object raw) {
+        if (raw == null) return;
+        if (raw instanceof FuzzyTypeMembership membership) {
+            if (membership.degree() > 0.0) {
+                mergeFuzzyMembership(target, membership);
+            }
+            return;
+        }
+        if (raw instanceof Iterable<?> iterable) {
+            for (Object item : iterable) {
+                collectFuzzyTypeCandidates(target, item);
+            }
+            return;
+        }
+        if (!(raw instanceof Map<?, ?> rawMap)) {
+            return;
+        }
+        Map<String, Object> map = stringKeyMap(rawMap);
+        Object directType = firstNonNull(map, "type", "candidateType", "typeName", "inferredType", "label", "iri");
+        if (directType != null) {
+            String typeName = String.valueOf(directType).trim();
+            if (!typeName.isEmpty()) {
+                double degree = extractDegree(map);
+                if (degree > 0.0) {
+                    boolean asserted = isAssertedTypeCandidate(map);
+                    Object src = firstNonNull(map, "source", "inferenceSource", "engine", "model");
+                    String sourceName = src == null ? "" : String.valueOf(src).trim();
+                    mergeFuzzyMembership(target, new FuzzyTypeMembership(typeName, degree, sourceName, asserted));
+                }
+            }
+            return;
+        }
+        for (Map.Entry<String, Object> entry : map.entrySet()) {
+            String key = entry.getKey() == null ? "" : entry.getKey().trim();
+            if (key.isEmpty()) continue;
+            Object val = entry.getValue();
+            if (val instanceof Number number) {
+                double degree = clampUnit(number.doubleValue());
+                if (degree > 0.0) {
+                    mergeFuzzyMembership(target, FuzzyTypeMembership.of(key, degree, ""));
+                }
+            } else if (val instanceof Map<?, ?> nested) {
+                Map<String, Object> candidate = stringKeyMap(nested);
+                candidate.putIfAbsent("type", key);
+                collectFuzzyTypeCandidates(target, candidate);
+            } else if (val instanceof String s) {
+                try {
+                    double degree = clampUnit(Double.parseDouble(s.trim()));
+                    if (degree > 0.0) {
+                        mergeFuzzyMembership(target, FuzzyTypeMembership.of(key, degree, ""));
+                    }
+                } catch (NumberFormatException ignored) {
+                    // ignore non-numeric map value
+                }
+            }
+        }
+    }
+
+    private static void mergeFuzzyMembership(
+            LinkedHashMap<String, FuzzyTypeMembership> target, FuzzyTypeMembership candidate) {
+        String key = candidate.type().toLowerCase(Locale.ROOT);
+        FuzzyTypeMembership existing = target.get(key);
+        if (existing == null) {
+            target.put(key, candidate);
+            return;
+        }
+        if (candidate.degree() > existing.degree()
+                || (candidate.degree() == existing.degree() && candidate.asserted() && !existing.asserted())) {
+            target.put(key, new FuzzyTypeMembership(
+                    existing.type(),
+                    candidate.degree(),
+                    candidate.source().isEmpty() ? existing.source() : candidate.source(),
+                    existing.asserted() || candidate.asserted()));
+        } else if (candidate.asserted() && !existing.asserted()) {
+            target.put(key, new FuzzyTypeMembership(
+                    existing.type(), existing.degree(), existing.source(), true));
+        }
+    }
+
+    private static double extractDegree(Map<String, Object> map) {
+        Object raw = firstNonNull(map, "degree", "confidence", "score", "probability", "posterior", "truthValue");
+        if (raw instanceof Number number) {
+            return clampUnit(number.doubleValue());
+        }
+        if (raw instanceof String s) {
+            try {
+                return clampUnit(Double.parseDouble(s.trim()));
+            } catch (NumberFormatException ignored) {
+                return 0.0;
+            }
+        }
+        return isAssertedTypeCandidate(map) ? 1.0 : 0.0;
+    }
+
+    private static double clampUnit(double value) {
+        if (!Double.isFinite(value)) return 0.0;
+        return Math.max(0.0, Math.min(1.0, value));
     }
 
     private static void addAssertedTypeCandidates(LinkedHashSet<String> memberships, Object raw) {

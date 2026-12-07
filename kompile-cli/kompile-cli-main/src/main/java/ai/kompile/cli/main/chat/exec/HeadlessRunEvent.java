@@ -38,6 +38,7 @@ public record HeadlessRunEvent(
         BACKEND_STARTED,
         SESSION_TITLE,
         SOURCES,
+        REASONING_TRACE,
         STATS,
         ASSISTANT_DELTA,
         THINKING_DELTA,
@@ -137,6 +138,12 @@ public record HeadlessRunEvent(
     public static HeadlessRunEvent sources(String sessionId, String json) {
         return new HeadlessRunEvent(0, Type.SOURCES, sessionId, "", "", "",
                 json, true, 0, 0, "", Map.of());
+    }
+
+    public static HeadlessRunEvent reasoningTrace(String sessionId, String callId,
+                                                  String toolName, JsonNode trail) {
+        return new HeadlessRunEvent(0, Type.REASONING_TRACE, sessionId, callId, toolName,
+                "", "", true, 0, 0, "", Map.of(), trail);
     }
 
     public static HeadlessRunEvent stats(String sessionId, String json) {

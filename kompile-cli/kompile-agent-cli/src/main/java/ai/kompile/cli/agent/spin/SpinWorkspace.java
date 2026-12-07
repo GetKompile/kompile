@@ -69,11 +69,14 @@ public final class SpinWorkspace {
             materializeProject(definition, workspace, pruneStaleManagedFiles);
         }
         writeRole(definition, workspace);
+        materializeExtraRoles(definition, workspace);
         writeInstructions(definition, workspace);
         materializeSkills(definition, workspace);
+        materializeHarnessPrimitives(definition, workspace, pruneStaleManagedFiles);
+        List<String> knowledgePacks = materializeKnowledgePacks(definition, workspace);
         writeMcpConfiguration(definition, home, workspace);
         writeModelConfiguration(definition, workspace);
-        writeSpinMetadata(definition, home, workspace);
+        writeSpinMetadata(definition, home, workspace, knowledgePacks);
         markBundledExecutables(definition);
 
         SpinDefinition.ModelAsset model = definition.defaultModel();
@@ -131,7 +134,7 @@ public final class SpinWorkspace {
         String prefix = workspace.relativize(payload).toString().replace('\\', '/') + "/";
         ObjectNode curated = definition.project().manifest();
         ObjectNode result = existing == null ? curated.deepCopy() : existing.deepCopy();
-        for (String field : List.of("models", "pipelines", "scripts", "crawlProfiles", "workflows", "components", "modules")) {
+        for (String field : List.of("models", "pipelines", "scripts", "crawlProfiles", "workflows", "components")) {
             ArrayNode merged = JSON.createArrayNode();
             java.util.Set<String> ids = new java.util.HashSet<>();
             if (existing != null) for (JsonNode item : SpinProjectComposition.array(existing, field)) {
@@ -156,6 +159,8 @@ public final class SpinWorkspace {
                 } else if ("scripts".equals(field)) {
                     relocate(managed, "path", prefix);
                     relocate(managed, "workingDirectory", prefix);
+                } else if ("components".equals(field)) {
+                    relocate(managed, "path", prefix);
                 } else if ("crawlProfiles".equals(field)) {
                     JsonNode sources = managed.path("sources");
                     if (sources.isArray()) {
@@ -171,6 +176,24 @@ public final class SpinWorkspace {
             }
             result.set(field, merged);
         }
+        // KompileProjectManifest.modules is a List<String>, not an object list.
+        ArrayNode mergedModules = JSON.createArrayNode();
+        java.util.LinkedHashSet<String> moduleSet = new java.util.LinkedHashSet<>();
+        if (existing != null) {
+            for (JsonNode mod : SpinProjectComposition.array(existing, "modules")) {
+                if (!mod.isTextual() || mod.asText().isBlank()) {
+                    throw new IOException("Project modules entry must be a non-blank string");
+                }
+                if (moduleSet.add(mod.asText())) mergedModules.add(mod.asText());
+            }
+        }
+        for (JsonNode mod : SpinProjectComposition.array(curated, "modules")) {
+            if (!mod.isTextual() || mod.asText().isBlank()) {
+                throw new IOException("Project modules entry must be a non-blank string");
+            }
+            if (moduleSet.add(mod.asText())) mergedModules.add(mod.asText());
+        }
+        result.set("modules", mergedModules);
         result.set("distribution", curated.path("distribution").deepCopy());
         if (!result.path("metadata").isObject()) result.putObject("metadata");
         ObjectNode metadata = (ObjectNode) result.path("metadata");
@@ -179,6 +202,11 @@ public final class SpinWorkspace {
         metadata.put("spin.defaultModel", curated.path("metadata").path("spin.defaultModel").asText(""));
         // Seed configuration only once; never export or overwrite the user's subsequent secrets.
         copyWorkspaceTemplate(definition.project().template().resolve("config"), workspace.resolve("config"));
+        // Materialize project-template skills into workspace/.kompile/skills so v2 skills are active.
+        Path projectSkills = definition.project().template().resolve(".kompile/skills");
+        if (Files.isDirectory(projectSkills, LinkOption.NOFOLLOW_LINKS)) {
+            copyWorkspaceTemplate(projectSkills, workspace.resolve(".kompile/skills"));
+        }
         writeJsonAtomic(workspace, manifestPath, result);
     }
 
@@ -239,6 +267,91 @@ public final class SpinWorkspace {
         markdown.append(prompt).append('\n');
         writeAtomic(workspace, workspace.resolve(".kompile/roles/"
                 + definition.roleName() + ".md"), markdown.toString());
+    }
+
+    /** Materialize additional bundled team roles from roles/ or project/.kompile/roles/. */
+    private static void materializeExtraRoles(SpinDefinition definition, Path workspace) throws IOException {
+        List<Path> roleDirs = new ArrayList<>();
+        roleDirs.add(definition.root().resolve("roles"));
+        if (definition.projectBacked()) {
+            roleDirs.add(definition.project().template().resolve(".kompile/roles"));
+        }
+        for (Path dir : roleDirs) {
+            if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(dir)) continue;
+            try (var files = Files.list(dir)) {
+                for (Path file : files.sorted().toList()) {
+                    if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                    String name = file.getFileName().toString();
+                    if (!name.endsWith(".md") || name.equals(definition.roleName() + ".md")) continue;
+                    writeAtomic(workspace, workspace.resolve(".kompile/roles").resolve(name),
+                            readText(file, "bundled role " + name));
+                }
+            }
+        }
+    }
+
+    /** Materialize spin-bundled hooks, workflows, enforcer configs, and permission policies. */
+    private static void materializeHarnessPrimitives(SpinDefinition definition, Path workspace,
+                                                     boolean pruneStale) throws IOException {
+        for (String subdir : List.of("hooks", "workflows")) {
+            Path target = workspace.resolve(".kompile").resolve(subdir);
+            if (pruneStale) resetManagedDirectory(workspace, target);
+            Path topSource = definition.root().resolve(subdir);
+            if (Files.isDirectory(topSource, LinkOption.NOFOLLOW_LINKS)) {
+                copyWorkspaceTemplate(topSource, target);
+            }
+            if (definition.projectBacked()) {
+                Path projSource = definition.project().template().resolve(".kompile").resolve(subdir);
+                if (Files.isDirectory(projSource, LinkOption.NOFOLLOW_LINKS)) {
+                    copyWorkspaceTemplate(projSource, target);
+                }
+            }
+        }
+        for (String configFile : List.of("enforcer-config.json", "permissions.json")) {
+            Path source = definition.root().resolve("enforcer").resolve(configFile);
+            if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) && definition.projectBacked()) {
+                source = definition.project().template().resolve(".kompile").resolve(configFile);
+            }
+            if (Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(source)) {
+                writeAtomic(workspace, workspace.resolve(".kompile").resolve(configFile),
+                        readText(source, "harness config " + configFile));
+            }
+        }
+    }
+
+    /** Materialize versioned read-only knowledge packs into workspace/data/knowledge-packs/<release-id>/. */
+    private static List<String> materializeKnowledgePacks(SpinDefinition definition, Path workspace) throws IOException {
+        Path knowledgeRoot = definition.root().resolve("knowledge");
+        if (!Files.isDirectory(knowledgeRoot, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(knowledgeRoot)) {
+            return List.of();
+        }
+        String releaseKey = definition.version() + "-" + (definition.projectBacked()
+                ? definition.project().contentId() : "v1");
+        Path destRoot = workspace.resolve("data/knowledge-packs").resolve(releaseKey);
+        if (!Files.exists(destRoot, LinkOption.NOFOLLOW_LINKS)) {
+            createManagedDirectory(workspace, destRoot.getParent());
+            Path staging = destRoot.resolveSibling(".stage-kb-" + UUID.randomUUID());
+            try {
+                copyWorkspaceTemplate(knowledgeRoot, staging);
+                verifyProjectCopy(knowledgeRoot, staging);
+                try { Files.move(staging, destRoot, StandardCopyOption.ATOMIC_MOVE); }
+                catch (AtomicMoveNotSupportedException ignored) { Files.move(staging, destRoot); }
+            } finally {
+                if (Files.exists(staging, LinkOption.NOFOLLOW_LINKS)) {
+                    resetManagedDirectory(workspace, staging);
+                    Files.delete(staging);
+                }
+            }
+        } else {
+            verifyProjectCopy(knowledgeRoot, destRoot);
+        }
+        List<String> packs = new ArrayList<>();
+        try (var children = Files.list(destRoot)) {
+            for (Path child : children.sorted().toList()) {
+                packs.add(workspace.relativize(child).toString().replace('\\', '/'));
+            }
+        }
+        return packs;
     }
 
     private static void writeInstructions(SpinDefinition definition, Path workspace)
@@ -342,6 +455,12 @@ public final class SpinWorkspace {
             if (!env.has("KOMPILE_SPIN_WORKSPACE")) env.put("KOMPILE_SPIN_WORKSPACE", workspace.toString());
             servers.set(server.id(), config);
         }
+        JsonNode dashboard = definition.mcpDashboard();
+        if (dashboard != null && dashboard.isObject()) {
+            ObjectNode copy = (ObjectNode) dashboard.deepCopy();
+            substituteText(copy, substitutions);
+            root.set("kompile.dashboard", copy);
+        }
         writeJsonAtomic(workspace, workspace.resolve(".mcp.json"), root);
     }
 
@@ -388,7 +507,8 @@ public final class SpinWorkspace {
         }
     }
 
-    private static void writeSpinMetadata(SpinDefinition definition, Path home, Path workspace)
+    private static void writeSpinMetadata(SpinDefinition definition, Path home, Path workspace,
+                                          List<String> knowledgePacks)
             throws IOException {
         ObjectNode metadata = JSON.createObjectNode();
         metadata.put("schemaVersion", "1");
@@ -400,6 +520,10 @@ public final class SpinWorkspace {
         metadata.put("spinHome", home.toString());
         metadata.put("workspace", workspace.toString());
         metadata.put("role", definition.roleName());
+        if (knowledgePacks != null && !knowledgePacks.isEmpty()) {
+            ArrayNode packs = metadata.putArray("knowledgePacks");
+            knowledgePacks.forEach(packs::add);
+        }
         writeJsonAtomic(workspace, workspace.resolve(".kompile/spin.json"), metadata);
     }
 

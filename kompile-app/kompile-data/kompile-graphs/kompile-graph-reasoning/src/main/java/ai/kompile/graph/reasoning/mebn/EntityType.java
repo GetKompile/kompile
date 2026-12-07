@@ -68,7 +68,7 @@ public class EntityType implements Serializable {
     public static EntityType fromGraph(ReasoningGraph graph, String typeName, String description) {
         EntityType entityType = new EntityType(typeName, description);
         for (GraphEntity e : graph.entities()) {
-            if (typeName.equalsIgnoreCase(e.type())) {
+            if (e.hasTypeMembership(typeName)) {
                 entityType.addEntity(e.id());
             }
         }

@@ -16,6 +16,7 @@
 package ai.kompile.graph.reasoning.local;
 
 import ai.kompile.graph.reasoning.hybrid.HybridReasoner;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.quantitative.ModelRetrieval;
 import ai.kompile.graph.reasoning.quantitative.QuantitativeQuery;
 import ai.kompile.graph.reasoning.quantitative.QuantitativeRule;
@@ -274,6 +275,17 @@ public final class CoreHandlers {
             e.put("confidence", ev.confidence());
             if (ev.typeMemberships() != null && !ev.typeMemberships().isEmpty()) {
                 e.put("typeMemberships", new ArrayList<>(ev.typeMemberships()));
+            }
+            if (ev.fuzzyTypeMemberships() != null && !ev.fuzzyTypeMemberships().isEmpty()) {
+                List<Object> fuzzy = new ArrayList<>();
+                for (FuzzyTypeMembership fm : ev.fuzzyTypeMemberships()) {
+                    if (!fm.asserted()) {
+                        fuzzy.add(fm.toMap());
+                    }
+                }
+                if (!fuzzy.isEmpty()) {
+                    e.put("fuzzyTypes", fuzzy);
+                }
             }
             if (ev.tags() != null && !ev.tags().isEmpty()) {
                 e.put("tags", new ArrayList<>(ev.tags()));

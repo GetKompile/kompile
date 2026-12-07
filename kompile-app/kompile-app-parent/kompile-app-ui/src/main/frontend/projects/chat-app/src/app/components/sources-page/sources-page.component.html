@@ -53,8 +53,19 @@
           </div>
         </mat-card>
 
+        <div *ngIf="offlineStorageNotice" class="storage-notice-banner" role="status" data-testid="remote-storage-notice">
+          <mat-icon>cloud_upload</mat-icon>
+          <div class="storage-notice-text">
+            <strong>Remote write storage active</strong>
+            <span>{{ offlineStorageNotice }}</span>
+          </div>
+        </div>
+
         <mat-card class="section-card">
           <h2>Configured Sources</h2>
+          <p class="muted small storage-default-hint">
+            All components write to <strong>local disk by default</strong>. Toggle a component under <em>Default write target</em> on any writable peer or blob store to offload writes remotely and save disk space on this chat host (transcripts upload on session close and prune locally). If you need offline chat (for example with a local model), reset storage back to local.
+          </p>
           <p *ngIf="!loading && sources.length === 0" class="muted">
             No sources configured yet. Auto-attach discovered backends above or add a peer, blob store, local directory, or external harness below.
           </p>
@@ -66,6 +77,9 @@
                   <span class="badge">{{ s.type }}</span>
                   <span class="badge muted-badge">{{ s.mode }}</span>
                   <span class="badge muted-badge">p={{ s.priority }}</span>
+                  <span *ngIf="s.defaultWriteFor && s.defaultWriteFor.length > 0" class="badge write-override-badge">
+                    writes: {{ s.defaultWriteFor.join(', ') }}
+                  </span>
                   <span *ngIf="!s.enabled" class="badge warn-badge">disabled</span>
                   <span *ngIf="sourceHealthMap[s.name]" class="badge"
                         [class.ok-badge]="sourceHealthMap[s.name].ok"
@@ -77,6 +91,23 @@
                 <div class="chip-row">
                   <button type="button" class="comp-chip" *ngFor="let c of s.components" (click)="openInBrowser(s.name, c)">
                     {{ c }}
+                  </button>
+                </div>
+                <div class="write-override-row" *ngIf="canOverrideWrites(s)">
+                  <span class="small muted">Default write target (saves local disk):</span>
+                  <button type="button" class="write-chip"
+                          *ngFor="let c of writableOverrideComponents"
+                          [class.active]="isDefaultWriteTarget(s, c)"
+                          [disabled]="busy"
+                          (click)="toggleDefaultWrite(s, c)"
+                          [attr.title]="isDefaultWriteTarget(s, c) ? 'Click to return ' + c + ' writes to local disk' : 'Route default ' + c + ' writes to ' + s.name">
+                    {{ isDefaultWriteTarget(s, c) ? '✓ ' : '+ ' }}{{ c }}
+                  </button>
+                  <button type="button" class="write-chip reset-chip"
+                          *ngIf="s.defaultWriteFor && s.defaultWriteFor.length > 0"
+                          [disabled]="busy"
+                          (click)="resetDefaultWrites(s)">
+                    Reset to local
                   </button>
                 </div>
               </div>
@@ -200,6 +231,10 @@
             <mat-form-field appearance="outline">
               <mat-label>Target Ref (peer, blob store, GitHub owner/repo, dir, or adapter)</mat-label>
               <input matInput [(ngModel)]="newRef" placeholder="e.g. GetKompile/kompile, r2-archive, or /mnt/shared-kompile">
+              <button mat-icon-button matSuffix type="button" (click)="browseDirectoryFor('sourceRef')" [disabled]="busy"
+                aria-label="Browse local directory" title="Browse host directories">
+                <mat-icon>folder_open</mat-icon>
+              </button>
             </mat-form-field>
             <mat-form-field appearance="outline">
               <mat-label>Mode</mat-label>
@@ -221,6 +256,10 @@
           <div class="checkbox-row">
             <span class="small muted">Components:</span>
             <mat-checkbox *ngFor="let c of allComponents" [(ngModel)]="newComponents[c]">{{ c }}</mat-checkbox>
+          </div>
+          <div class="checkbox-row" *ngIf="newMode !== 'read-only' && newType !== 'external-harness' && newType !== 'github-releases'">
+            <span class="small muted">Optional remote write overrides (default = local disk):</span>
+            <mat-checkbox *ngFor="let c of writableOverrideComponents" [(ngModel)]="newDefaultWriteFor[c]">{{ c }}</mat-checkbox>
           </div>
           <div class="form-actions">
             <button mat-flat-button color="primary" (click)="addSource()" [disabled]="busy">
@@ -824,6 +863,10 @@
             <mat-form-field appearance="outline" *ngIf="blobProvider === 'filesystem'">
               <mat-label>Local Directory Path</mat-label>
               <input matInput [(ngModel)]="blobLocalPath" placeholder="/mnt/shared-kompile-blobs">
+              <button mat-icon-button matSuffix type="button" (click)="browseDirectoryFor('blobLocalPath')" [disabled]="busy"
+                aria-label="Browse blob store directory" title="Browse host directories">
+                <mat-icon>folder_open</mat-icon>
+              </button>
             </mat-form-field>
             <mat-form-field appearance="outline" *ngIf="blobProvider === 's3'">
               <mat-label>Bucket</mat-label>

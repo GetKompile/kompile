@@ -62,6 +62,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -106,6 +107,7 @@ class UnifiedCrawlGraphServiceImplTest {
 
     @Autowired private UnifiedCrawlGraphServiceImpl service;
     @Autowired private GraphExtractionOrchestrator orchestrator;
+    @Autowired private CrawlLlmDispatcher llmDispatcher;
     @SpyBean private CrawlRuntimeConfigManager runtimeConfigManager;
     @MockBean private CrawlerService crawlerService;
     @MockBean private VectorStore vectorStore;
@@ -3220,6 +3222,145 @@ class UnifiedCrawlGraphServiceImplTest {
         assertEquals(UnifiedCrawlJob.Status.COMPLETED, job.getStatus().get());
         // No snippet nodes created since parent doc not found
         verify(knowledgeGraphService, never()).createSnippetNode(any(), anyString(), anyString(), anyInt());
+    }
+
+    // ──────────────────────────────────────────────────────────────────
+    // 19. ROBUSTNESS HARDENING: NON-BLOCKING /START & BOUNDED RETENTION
+    // ──────────────────────────────────────────────────────────────────
+
+    @Test
+    @DisplayName("startJob runs preflight probe off caller thread and does not overwrite running job config")
+    void startJob_defersPreflightProbeAndPreservesRunningJobConfig() throws Exception {
+        CountDownLatch loaderEntered = new CountDownLatch(1);
+        CountDownLatch releaseLoader = new CountDownLatch(1);
+        CountDownLatch probeCalled = new CountDownLatch(1);
+        AtomicReference<Thread> probeThread = new AtomicReference<>();
+
+        CliAgentAvailabilityAdapter availability = mock(CliAgentAvailabilityAdapter.class);
+        when(availability.probeExtractionModels(anyInt())).thenAnswer(invocation -> {
+            probeThread.set(Thread.currentThread());
+            probeCalled.countDown();
+            return Map.of("test-model", "OK");
+        });
+
+        CliAgentAvailabilityAdapter previousAvailability = llmDispatcher.cliAgentAvailability;
+        llmDispatcher.cliAgentAvailability = availability;
+        try {
+            when(fileLoader.load(any(DocumentSourceDescriptor.class), any())).thenAnswer(invocation -> {
+                loaderEntered.countDown();
+                releaseLoader.await(5, TimeUnit.SECONDS);
+                return List.of();
+            });
+
+            Thread callerThread = Thread.currentThread();
+            UnifiedCrawlJob job1 = service.startJob(UnifiedCrawlRequest.builder()
+                    .name("job-1")
+                    .sources(List.of(fileSource("docs", "/data/docs1")))
+                    .graphExtraction(GraphExtractionConfig.builder().build())
+                    .runtimeConfig(UnifiedCrawlRequest.RuntimeConfig.builder()
+                            .graphExtractionBatchSize(4)
+                            .build())
+                    .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                    .build());
+
+            assertTrue(loaderEntered.await(5, TimeUnit.SECONDS), "First job should enter loader");
+            assertTrue(probeCalled.await(5, TimeUnit.SECONDS), "Preflight probe should run on worker thread");
+            assertNotSame(callerThread, probeThread.get(),
+                    "Preflight model probe must run on crawl worker thread, not /start caller thread");
+            assertEquals(4, orchestrator.graphExtractionBatchSize,
+                    "Running job 1 should hold its configured batch size");
+
+            // Queue job 2 with a different batch size while job 1 is still executing
+            UnifiedCrawlJob job2 = service.startJob(UnifiedCrawlRequest.builder()
+                    .name("job-2")
+                    .sources(List.of(fileSource("docs", "/data/docs2")))
+                    .graphExtraction(GraphExtractionConfig.builder().build())
+                    .runtimeConfig(UnifiedCrawlRequest.RuntimeConfig.builder()
+                            .graphExtractionBatchSize(17)
+                            .build())
+                    .vectorIndex(VectorIndexConfig.builder().enabled(false).build())
+                    .build());
+
+            assertEquals(4, orchestrator.graphExtractionBatchSize,
+                    "Queuing job 2 must NOT clobber running job 1's singleton orchestrator config");
+
+            releaseLoader.countDown();
+            awaitCompletion(job1);
+            awaitCompletion(job2);
+            assertEquals(17, orchestrator.graphExtractionBatchSize,
+                    "Job 2's override should apply once job 2 executes");
+        } finally {
+            releaseLoader.countDown();
+            llmDispatcher.cliAgentAvailability = previousAvailability;
+        }
+    }
+
+    @Test
+    @DisplayName("evictExpiredTerminalJobs bounds retained terminal jobs while preserving pending embedding")
+    void evictExpiredTerminalJobs_boundsTerminalJobsWithoutEvictingPendingEmbedding() throws Exception {
+        int prevMax = service.maxRetainedTerminalJobs;
+        long prevRetention = service.terminalJobRetentionMs;
+        try {
+            service.maxRetainedTerminalJobs = 2;
+            service.terminalJobRetentionMs = TimeUnit.HOURS.toMillis(24);
+
+            var jobsField = UnifiedCrawlGraphServiceImpl.class.getDeclaredField("jobs");
+            jobsField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, UnifiedCrawlJob> jobsMap = (Map<String, UnifiedCrawlJob>) jobsField.get(service);
+            jobsMap.clear();
+
+            Instant base = Instant.now().minusSeconds(300);
+            UnifiedCrawlJob oldest = UnifiedCrawlJob.builder()
+                    .jobId("term-oldest")
+                    .status(new AtomicReference<>(UnifiedCrawlJob.Status.COMPLETED))
+                    .createdAt(base)
+                    .completedAt(base.plusSeconds(10))
+                    .build();
+            UnifiedCrawlJob secondOldest = UnifiedCrawlJob.builder()
+                    .jobId("term-second")
+                    .status(new AtomicReference<>(UnifiedCrawlJob.Status.FAILED))
+                    .createdAt(base.plusSeconds(20))
+                    .completedAt(base.plusSeconds(30))
+                    .build();
+            UnifiedCrawlJob recent1 = UnifiedCrawlJob.builder()
+                    .jobId("term-recent-1")
+                    .status(new AtomicReference<>(UnifiedCrawlJob.Status.CANCELLED))
+                    .createdAt(base.plusSeconds(40))
+                    .completedAt(base.plusSeconds(50))
+                    .build();
+            UnifiedCrawlJob recent2 = UnifiedCrawlJob.builder()
+                    .jobId("term-recent-2")
+                    .status(new AtomicReference<>(UnifiedCrawlJob.Status.COMPLETED))
+                    .createdAt(base.plusSeconds(60))
+                    .completedAt(base.plusSeconds(70))
+                    .build();
+            UnifiedCrawlJob pendingEmb = UnifiedCrawlJob.builder()
+                    .jobId("pending-emb")
+                    .status(new AtomicReference<>(UnifiedCrawlJob.Status.COMPLETED_PENDING_EMBEDDING))
+                    .createdAt(base.minusSeconds(1000))
+                    .completedAt(base.minusSeconds(900))
+                    .build();
+
+            jobsMap.put(oldest.getJobId(), oldest);
+            jobsMap.put(secondOldest.getJobId(), secondOldest);
+            jobsMap.put(recent1.getJobId(), recent1);
+            jobsMap.put(recent2.getJobId(), recent2);
+            jobsMap.put(pendingEmb.getJobId(), pendingEmb);
+
+            int evicted = service.evictExpiredTerminalJobs();
+            assertEquals(2, evicted, "Should evict the 2 oldest terminal jobs exceeding maxRetained=2");
+            assertTrue(service.getJob("term-oldest").isEmpty());
+            assertTrue(service.getJob("term-second").isEmpty());
+            assertTrue(service.getJob("term-recent-1").isPresent());
+            assertTrue(service.getJob("term-recent-2").isPresent());
+            assertTrue(service.getJob("pending-emb").isPresent(),
+                    "COMPLETED_PENDING_EMBEDDING jobs must never be evicted");
+        } finally {
+            service.maxRetainedTerminalJobs = prevMax;
+            service.terminalJobRetentionMs = prevRetention;
+            service.cleanupJobs();
+        }
     }
 
     // ──────────────────────────────────────────────────────────────────

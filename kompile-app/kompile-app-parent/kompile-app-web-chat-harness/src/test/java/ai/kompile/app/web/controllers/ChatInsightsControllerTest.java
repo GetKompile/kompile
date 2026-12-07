@@ -83,5 +83,63 @@ class ChatInsightsControllerTest {
         // Control characters in args are rejected with HTTP 400.
         ResponseEntity<?> badArgs = controller.cost("7d\n/quit", null, "/work");
         assertEquals(400, badArgs.getStatusCode().value());
+
+        // Timeline without an explicit session defaults to the project token timeline so real data renders.
+        ResponseEntity<?> timeline = controller.dashboard("timeline", "last 7 days", null, "/work");
+        assertEquals(200, timeline.getStatusCode().value());
+        assertEquals("/dashboard timeline tokens last 7 days|", commands.get(3));
+
+        // Explicit sessionId passes directly through to the CLI dashboard command.
+        ResponseEntity<?> scopedTools = controller.dashboard("tools", "last 2 hours", "sess-99", "/work");
+        assertEquals(200, scopedTools.getStatusCode().value());
+        assertEquals("/dashboard tools last 2 hours|sess-99", commands.get(4));
+    }
+
+    @Test
+    void unscopedSummaryAndInsightsTopicsReturnStructuredData() {
+        ChatHarnessClient stub = new ChatHarnessClient() {
+            @Override
+            public String executeChat(AgentChatRequest request, SseEmitter emitter) {
+                return "run-1";
+            }
+
+            @Override
+            public boolean cancel(String runId) {
+                return false;
+            }
+
+            @Override
+            public JsonNode capabilities(String workingDirectory, boolean refresh) {
+                return MAPPER.createObjectNode();
+            }
+
+            @Override
+            public Map<String, Object> contextBudget(String agentName, String workingDirectory) {
+                return Map.of();
+            }
+
+            @Override
+            public JsonNode insightsReport(String topic, String question, String workingDirectory) {
+                ObjectNode out = MAPPER.createObjectNode();
+                out.put("menu", "insights");
+                out.put("topic", topic);
+                out.put("available", true);
+                out.put("headline", "Overview, last 7 days: 2 topics");
+                out.put("text", "Judge: 10 checks; 0 flagged\nTools: 25 calls; 0 errors\n");
+                return out;
+            }
+        };
+
+        ChatInsightsController controller = new ChatInsightsController(new ChatInsightsService(stub));
+        ResponseEntity<?> res = controller.dashboard("summary", null, null, "/work");
+        assertEquals(200, res.getStatusCode().value());
+        JsonNode body = (JsonNode) res.getBody();
+        assertNotNull(body);
+        assertTrue(body.path("ok").asBoolean());
+        assertEquals("summary", body.path("data").path("topic").asText());
+        assertEquals("all project sessions", body.path("data").path("scope").asText());
+        assertEquals(2, body.path("data").path("summaryCards").size());
+        assertEquals("judge", body.path("data").path("summaryCards").get(0).path("topic").asText());
+        assertEquals("tools", body.path("data").path("summaryCards").get(1).path("topic").asText());
     }
 }

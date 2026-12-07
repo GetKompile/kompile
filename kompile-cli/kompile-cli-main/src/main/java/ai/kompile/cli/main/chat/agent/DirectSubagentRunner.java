@@ -2128,8 +2128,14 @@ public class DirectSubagentRunner implements SubagentRunner, AutoCloseable {
                     SubagentOverheadFloor.shared().record(session.overheadRouteKey, input, output, read, creation);
                 }
                 interruptIfBudgetTripped(session);
-                ModelUsageScope.capture(session.usageScope, session.provider, session.modelOverride,
-                        input, output, read, creation);
+                long defaultWrite = Math.max(0L, creation - write5m - write1h);
+                String modelUsed = servedModel(session);
+                Double eventCostUsd = ModelPriceCatalog.shared()
+                        .price(session.provider, modelUsed, source, input, output, read, write5m, write1h, defaultWrite)
+                        .map(ModelPriceCatalog.Cost::totalUsd)
+                        .orElse(vendorCost);
+                ModelUsageScope.capture(session.usageScope, session.provider, modelUsed,
+                        input, output, read, creation, eventCostUsd);
                 SubagentUsageJournal journal = usageJournal(session);
                 if (journal != null) {
                     journal.record(input, output, read, creation, write5m, write1h, source, vendorCost, planCharge);

@@ -155,10 +155,16 @@ public final class ModelDiscoveryHttp {
     static final String AGY_CLI_ENDPOINT = "native:agy";
 
     /**
-     * Discover models as {@code route}'s agy process runs: `agy models` on the route's
-     * stored Gemini credential ({@link ChatConfig#resolveAgyLogin()}), else on agy's own login.
+     * Discover models as {@code route}'s agy process runs: first probe {@code agy acp}
+     * (zero-prompt, read-only) so every offered model carries its live context window, falling
+     * back to {@code agy models} when ACP probing is unavailable. Runs on the route's stored
+     * Gemini credential ({@link ChatConfig#resolveAgyLogin()}), else on agy's own login.
      */
     public static ModelDiscovery.Result discoverAgyCliResult(ChatConfig route) {
+        return discoverAgyCliResult(route, true);
+    }
+
+    static ModelDiscovery.Result discoverAgyCliResult(ChatConfig route, boolean forceRefresh) {
         if (route != null && !route.isAgyCliNative()) {
             throw new IllegalArgumentException(
                     "The Antigravity CLI route serves the Gemini OAuth/native authentication route");
@@ -170,8 +176,26 @@ public final class ModelDiscoveryHttp {
             return ModelDiscovery.Result.failure(credentialStatus(error.failure()), error.getMessage(),
                     List.of(AGY_CLI_ENDPOINT));
         }
-        return agyCliResult(LiveModelDiscovery.listNative("agy",
+        String cacheIdentity = AgyCliClient.loginIdentity(login);
+        if (!forceRefresh) {
+            Optional<ModelDiscovery.Result> fresh = CACHE.fresh("gemini", AGY_CLI_ENDPOINT, cacheIdentity);
+            if (fresh.isPresent()) {
+                return fresh.get();
+            }
+        }
+        AgyContextWindowProbe.ProbeResult probed = AgyContextWindowProbe.probe(login);
+        if (probed.isUsable()) {
+            ModelDiscovery.Result result = ModelDiscovery.Result.success(
+                    probed.models(), List.of(AGY_CLI_ENDPOINT));
+            CACHE.put("gemini", AGY_CLI_ENDPOINT, cacheIdentity, result);
+            return result;
+        }
+        ModelDiscovery.Result fallback = agyCliResult(LiveModelDiscovery.listNative("agy",
                 environment -> AgyCliClient.applyLogin(environment, login)), login);
+        if (fallback.isUsable()) {
+            CACHE.put("gemini", AGY_CLI_ENDPOINT, cacheIdentity, fallback);
+        }
+        return fallback;
     }
 
     static ModelDiscovery.Result agyCliResult(List<LiveModelDiscovery.Model> models) {
@@ -211,6 +235,19 @@ public final class ModelDiscoveryHttp {
         if (config.isOpenCodeNative()) {
             return CACHE.knownModel(config.getProvider(), "native:" + config.getProvider(), "", model);
         }
+        if (config.isAgyCliNative()) {
+            ChatConfig.AgyLogin login;
+            try {
+                login = config.resolveAgyLogin();
+            } catch (ChatConfig.AuthenticationException ignored) {
+                return Optional.empty();
+            }
+            String identity = AgyCliClient.loginIdentity(login);
+            Optional<LiveModelDiscovery.Model> exact =
+                    CACHE.knownModel("gemini", AGY_CLI_ENDPOINT, identity, model);
+            if (exact.isPresent()) return exact;
+            return CACHE.knownAgyFamilyModel("gemini", AGY_CLI_ENDPOINT, identity, model);
+        }
         OAuthProviderFlow.RequestAuth auth = config.resolveRequestAuth();
         String route = config.routeProvider();
         ChatProvider descriptor = ChatProviderRegistry.find(route);
@@ -226,6 +263,11 @@ public final class ModelDiscoveryHttp {
         if (config == null || config.isClaudeCliNative() || "kompile-local".equals(config.getProvider())
                 || ("none".equalsIgnoreCase(config.getAuthenticationMethod()) && !config.isOpenCodeNative())
                 || (config.getContextWindowTokens() > 0 && config.getMaxOutputTokens() > 0)) return;
+        if (config.isAgyCliNative()) {
+            if (config.getContextWindowTokens() > 0) return;
+            discoverAgyCliResult(config, false);
+            return;
+        }
         discoverResultWithAuth(config.routeProvider(), config.resolveRequestAuth(), config.getBaseUrl());
     }
 
@@ -1070,6 +1112,31 @@ final class ModelDiscoveryCache {
         Entry entry = entries.get(new Key(provider, baseUrl, authIdentity));
         if (entry == null || model == null) return Optional.empty();
         return entry.result().models().stream().filter(candidate -> model.equals(candidate.id())).findFirst();
+    }
+
+    /**
+     * Resolve a bare agy model family id (e.g. {@code gemini-4-neon}) when every cached effort
+     * variant ({@code gemini-4-neon-high}, etc.) agrees on the same probed context window.
+     */
+    Optional<LiveModelDiscovery.Model> knownAgyFamilyModel(
+            String provider, String baseUrl, String authIdentity, String family) {
+        Entry entry = entries.get(new Key(provider, baseUrl, authIdentity));
+        if (entry == null || family == null || family.isBlank()) return Optional.empty();
+        String prefix = family.trim() + "-";
+        int agreedWindow = 0;
+        for (LiveModelDiscovery.Model candidate : entry.result().models()) {
+            if (!candidate.id().startsWith(prefix)) continue;
+            if (candidate.contextWindow() <= 0) return Optional.empty();
+            if (agreedWindow == 0) {
+                agreedWindow = candidate.contextWindow();
+            } else if (agreedWindow != candidate.contextWindow()) {
+                return Optional.empty();
+            }
+        }
+        return agreedWindow > 0
+                ? Optional.of(new LiveModelDiscovery.Model(
+                        family.trim(), List.of(), Map.of(), "", false, "", agreedWindow, 0))
+                : Optional.empty();
     }
 
     void remove(String provider, String baseUrl, String authIdentity) {

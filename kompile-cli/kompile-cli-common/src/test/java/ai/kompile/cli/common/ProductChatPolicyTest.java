@@ -82,6 +82,11 @@ class ProductChatPolicyTest {
         Files.writeString(file, legacy.replace("\"id\":", "\"nativeActionPolicy\":\"elthoria.content.v1\",\"id\":"));
         ProductChatPolicy content = ProductChatPolicy.load(file, root);
         assertEquals(ProductChatPolicy.ELTHORIA_CONTENT, content.nativeActionPolicy());
+        Files.writeString(file, legacy.replace("\"id\":", "\"nativeActionPolicy\":\"kompile.content.v1\",\"id\":"));
+        assertEquals(ProductChatPolicy.KOMPILE_CONTENT, ProductChatPolicy.load(file, root).nativeActionPolicy());
+        Files.writeString(file, legacy.replace("\"id\":", "\"nativeActionPolicy\":\"custom-spin.content.v1\",\"id\":"));
+        assertEquals("custom-spin.content.v1", ProductChatPolicy.load(file, root).nativeActionPolicy());
+        Files.writeString(file, legacy.replace("\"id\":", "\"nativeActionPolicy\":\"elthoria.content.v1\",\"id\":"));
         assertNotEquals(old.digest(), content.digest());
         Path other = Files.createDirectory(root.resolve("other-workspace"));
         assertNotEquals(content.digest(), ProductChatPolicy.load(file, other).digest());
@@ -102,6 +107,55 @@ class ProductChatPolicyTest {
         } finally {
             if (prior == null) System.clearProperty(ProductChatPolicy.PROPERTY);
             else System.setProperty(ProductChatPolicy.PROPERTY, prior);
+        }
+    }
+
+    @Test void declarativeDomainProxyAndUiAreValidatedImmutableAndPartOfDigest() throws Exception {
+        Path file = manifest();
+        ProductChatPolicy base = ProductChatPolicy.load(file, root);
+        assertNull(base.domainProxy());
+        assertNull(base.ui());
+
+        String valid = Files.readString(file);
+        String withVertical = valid.replace("\"id\":\"elthoria-play\"",
+                "\"id\":\"acme-ops\","
+                + "\"domainProxy\":{\"runtimeHeader\":\"X-Acme-Runtime-Id\","
+                + "\"connectionSchema\":\"acme.ops-connection.v1\","
+                + "\"routes\":[{\"path\":\"/api/incidents/{id}\",\"methods\":[\"GET\"],\"queryParams\":[\"expand\"]},"
+                + "{\"path\":\"/api/incidents/{id}/ack\",\"methods\":[\"POST\"]}]},"
+                + "\"ui\":{\"subtitle\":\"Acme Ops Console\",\"panelProtocol\":\"acme-ops-panel-v1\","
+                + "\"panelTitle\":\"Ops Panel\",\"sessionLabel\":\"Acme Ops\",\"approvalsLabel\":\"Ops Approvals\","
+                + "\"scopeFields\":[{\"key\":\"clusterId\",\"label\":\"Cluster\",\"type\":\"text\"}]}");
+        Files.writeString(file, withVertical);
+        ProductChatPolicy parsed = ProductChatPolicy.load(file, root);
+        assertNotEquals(base.digest(), parsed.digest());
+        assertNotNull(parsed.domainProxy());
+        assertEquals("X-Acme-Runtime-Id", parsed.domainProxy().runtimeHeader());
+        assertEquals("acme.ops-connection.v1", parsed.domainProxy().connectionSchema());
+        assertEquals(2, parsed.domainProxy().routes().size());
+        assertEquals("/api/incidents/{id}", parsed.domainProxy().routes().get(0).path());
+        assertEquals(Set.of("GET"), parsed.domainProxy().routes().get(0).methods());
+        assertEquals(Set.of("expand"), parsed.domainProxy().routes().get(0).queryParams());
+        assertThrows(UnsupportedOperationException.class, () -> parsed.domainProxy().routes().clear());
+
+        assertNotNull(parsed.ui());
+        assertEquals("Acme Ops Console", parsed.ui().subtitle());
+        assertEquals("acme-ops-panel-v1", parsed.ui().panelProtocol());
+        assertEquals("Acme Ops", parsed.ui().sessionLabel());
+        assertEquals(1, parsed.ui().scopeFields().size());
+        assertEquals("clusterId", parsed.ui().scopeFields().get(0).key());
+        assertEquals("text", parsed.ui().scopeFields().get(0).type());
+
+        // Reject malformed domainProxy and ui fields
+        for (String bad : new String[] {
+                withVertical.replace("X-Acme-Runtime-Id", "Bad Header!"),
+                withVertical.replace("/api/incidents/{id}", "/api/../escape"),
+                withVertical.replace("[\"GET\"]", "[\"TRACE\"]"),
+                withVertical.replace("\"routes\":[", "\"unknown\":1,\"routes\":["),
+                withVertical.replace("\"subtitle\":\"Acme Ops Console\"", "\"subtitle\":\"Acme Ops Console\",\"badField\":1")
+        }) {
+            Files.writeString(file, bad);
+            assertThrows(Exception.class, () -> ProductChatPolicy.load(file, root), bad);
         }
     }
 }

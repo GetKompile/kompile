@@ -103,8 +103,16 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
     private static final AtomicInteger t_counter_chunk = new AtomicInteger(0);
     private static final AtomicInteger t_counter_extract = new AtomicInteger(0);
 
+    private static final int DEFAULT_MAX_RETAINED_TERMINAL_JOBS =
+            Math.max(0, Integer.getInteger("kompile.crawl.maxRetainedJobs", 128));
+    private static final long DEFAULT_TERMINAL_JOB_RETENTION_MS =
+            Math.max(0L, Long.getLong("kompile.crawl.jobRetentionMs", TimeUnit.HOURS.toMillis(24)));
+
     private final ConcurrentHashMap<String, UnifiedCrawlJob> jobs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, JobExecution> jobExecutions = new ConcurrentHashMap<>();
+    private final Object runtimeConfigLock = new Object();
+    volatile int maxRetainedTerminalJobs = DEFAULT_MAX_RETAINED_TERMINAL_JOBS;
+    volatile long terminalJobRetentionMs = DEFAULT_TERMINAL_JOB_RETENTION_MS;
 
     private enum JobExecutionState {
         QUEUED, RUNNING, CANCELLED_BEFORE_START, FINISHED
@@ -113,6 +121,7 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
     private static final class JobExecution {
         private final AtomicReference<JobExecutionState> state =
                 new AtomicReference<>(JobExecutionState.QUEUED);
+        private final CountDownLatch cancelSignal = new CountDownLatch(1);
         private volatile FutureTask<Void> task;
     }
 
@@ -541,17 +550,22 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
         request = normalizeMandatoryGraphExtraction(request);
         validateRequestedStepPlan(request);
         request = resolveFactSheetScope(request);
-        CrawlRuntimeConfigManager.CrawlRuntimeConfig config = runtimeConfigManager.refreshRuntimeConfig();
-        executorQueueCapacity = runtimeConfigManager.applyRuntimeConfig(
-                config, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
-                llmDispatcher, executor, executorQueueCapacity);
-        runtimeConfigManager.applyRequestOverrides(request.getRuntimeConfig(), this, graphExtractionOrchestrator);
-        // Push per-crawl extraction model policy (providerAllow / excludeMarkers / modelAllow) to the
-        // model service so dynamic model selection in CliAgentLLMChat respects per-project overrides.
-        runtimeConfigManager.applyExtractionPolicy(request.getGraphExtraction(), llmDispatcher);
         if (request.getSources() == null || request.getSources().isEmpty()) {
             throw new IllegalArgumentException("At least one source is required");
         }
+        // Only apply global runtime config to shared singletons when idle so queuing a second
+        // job never mutates an actively running job's runtime/orchestrator/dispatcher settings.
+        // Per-request overrides, extraction policy, preflight probing, and batch context budgets
+        // are applied on the worker thread in executeJob() right before the job begins executing.
+        synchronized (runtimeConfigLock) {
+            CrawlRuntimeConfigManager.CrawlRuntimeConfig config = runtimeConfigManager.refreshRuntimeConfig();
+            if (runningJobIds.isEmpty()) {
+                executorQueueCapacity = runtimeConfigManager.applyRuntimeConfig(
+                        config, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
+                        llmDispatcher, executor, executorQueueCapacity);
+            }
+        }
+        evictExpiredTerminalJobs();
 
         String jobId = UUID.randomUUID().toString();
         UnifiedCrawlJob job = UnifiedCrawlJob.builder()
@@ -579,61 +593,6 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
         }
         job.setSourceProgress(sourceProgressList);
         initializePipelineSteps(job);
-        // ── Pre-flight model probe (Part 2) ──────────────────────────────────────────────────────
-        // Run a quick availability probe for candidate extraction models so the result is visible
-        // in the job's TuningDecision log BEFORE extraction starts. Failures here must NEVER abort
-        // the crawl — the probe is purely informational and health-tracking.
-        GraphExtractionConfig graphExtConfig = request.getGraphExtraction();
-        try {
-            if (llmDispatcher != null && llmDispatcher.cliAgentAvailability != null) {
-                int probeMaxModels = 12; // default; future: read from graphExtConfig if a field is added
-                Map<String, String> probeResults =
-                        llmDispatcher.cliAgentAvailability.probeExtractionModels(probeMaxModels);
-                if (!probeResults.isEmpty()) {
-                    StringBuilder detailSb = new StringBuilder();
-                    probeResults.forEach((model, outcome) -> {
-                        if (detailSb.length() > 0) detailSb.append(", ");
-                        detailSb.append(model).append('=').append(outcome);
-                    });
-                    String probeDetail = detailSb.toString();
-                    log.info("[Job {}] MODEL_PREFLIGHT_PROBE: {}", jobId, probeDetail);
-                    job.recordTuningDecision(UnifiedCrawlJob.TuningDecision.builder()
-                            .timestamp(Instant.now())
-                            .stage("MODEL_PREFLIGHT_PROBE")
-                            .oldValue(0).newValue(probeResults.size())
-                            .direction("PROBE")
-                            .reason("preflight_model_availability")
-                            .detail(probeDetail)
-                            .memoryPercent(job.getMemoryUsagePercent().get())
-                            .build());
-                }
-            }
-        } catch (Exception probeEx) {
-            log.warn("[Job {}] MODEL_PREFLIGHT_PROBE failed (non-fatal): {}", jobId, probeEx.getMessage());
-        }
-        // ── Context-window-derived batch budget (Part 3) ──────────────────────────────────────────
-        // Apply the primary-model context-window char budget to the orchestrator and record it as a
-        // TuningDecision so it is visible in the job UI. Only fires when fraction > 0.
-        try {
-            if (llmDispatcher != null && llmDispatcher.cliAgentAvailability != null) {
-                String budgetDetail = runtimeConfigManager.applyContextBudget(
-                        graphExtConfig, llmDispatcher, graphExtractionOrchestrator);
-                if (budgetDetail != null) {
-                    log.info("[Job {}] BATCH_BUDGET: {}", jobId, budgetDetail);
-                    job.recordTuningDecision(UnifiedCrawlJob.TuningDecision.builder()
-                            .timestamp(Instant.now())
-                            .stage("BATCH_BUDGET")
-                            .oldValue(graphExtractionTargetCharsPerBatch).newValue(graphExtractionOrchestrator.graphExtractionTargetCharsPerBatch)
-                            .direction("MAXIMIZE")
-                            .reason("context_window_budget")
-                            .detail(budgetDetail)
-                            .memoryPercent(job.getMemoryUsagePercent().get())
-                            .build());
-                }
-            }
-        } catch (Exception budgetEx) {
-            log.warn("[Job {}] BATCH_BUDGET apply failed (non-fatal): {}", jobId, budgetEx.getMessage());
-        }
         jobs.put(jobId, job);
 
         long sequence = submitSequence.incrementAndGet();
@@ -669,30 +628,33 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
     }
 
     private ThreadPoolExecutor executor() {
-        if (executor == null || executor.isShutdown()) {
-            initializeExecutor();
-        } else {
-            CrawlRuntimeConfigManager.CrawlRuntimeConfig config = runtimeConfigManager.refreshRuntimeConfig();
-            int newCapacity = runtimeConfigManager.applyRuntimeConfig(
-                    config, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
-                    llmDispatcher, executor, executorQueueCapacity);
-            if (newCapacity == -1) {
-                if (executor != null && !executor.isShutdown()) {
-                    executor.shutdown();
-                    executor = null;
-                }
-                executorQueueCapacity = -1;
+        synchronized (runtimeConfigLock) {
+            if (executor == null || executor.isShutdown()) {
                 initializeExecutor();
-            } else {
-                executorQueueCapacity = newCapacity;
+            } else if (runningJobIds.isEmpty()) {
+                CrawlRuntimeConfigManager.CrawlRuntimeConfig config = runtimeConfigManager.refreshRuntimeConfig();
+                int newCapacity = runtimeConfigManager.applyRuntimeConfig(
+                        config, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
+                        llmDispatcher, executor, executorQueueCapacity);
+                if (newCapacity == -1) {
+                    if (executor != null && !executor.isShutdown()) {
+                        executor.shutdown();
+                        executor = null;
+                    }
+                    executorQueueCapacity = -1;
+                    initializeExecutor();
+                } else {
+                    executorQueueCapacity = newCapacity;
+                }
             }
+            if (runningJobIds.isEmpty()) {
+                // Apply the current parallelism config to the already-running shared stage pools so a runtime
+                // change (e.g. crawlGraphExtractionParallelism via the kompile JSON config) takes effect on the
+                // next crawl WITHOUT an app restart.
+                resizeSharedPoolsToConfig();
+            }
+            return executor;
         }
-        // Apply the current parallelism config to the already-running shared stage pools so a runtime
-        // change (e.g. crawlGraphExtractionParallelism via the kompile JSON config) takes effect on the
-        // next crawl WITHOUT an app restart. The pools are created once at startup size; without this
-        // they silently keep it — the cause of serial graph extraction despite a higher configured N.
-        resizeSharedPoolsToConfig();
-        return executor;
     }
 
     /** Resize the shared stage pools in place to match the current runtime parallelism config. */
@@ -873,8 +835,7 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
                         + " (" + (loadElapsed / 1000) + "s)";
                 recordEvent(job, "VECTOR_INDEXING", "INFO", "Embedding model loading", progressMsg);
                 publishProgressEvent(job, CrawlProgressEvent.EventType.PROGRESS, progressMsg);
-                try { Thread.sleep(embPollIntervalMs); } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
+                if (!awaitCancelOrSleep(job, embPollIntervalMs)) {
                     break;
                 }
             }
@@ -965,8 +926,7 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
                     + " (" + (loadElapsed / 1000) + "s)";
             recordEvent(job, phase, "INFO", "Embedding model loading", progressMsg);
             publishProgressEvent(job, CrawlProgressEvent.EventType.PROGRESS, progressMsg);
-            try { Thread.sleep(embPollIntervalMs); } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
+            if (!awaitCancelOrSleep(job, embPollIntervalMs)) {
                 return null;
             }
         }
@@ -1022,6 +982,7 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
                 if (job.getStatus().get() == UnifiedCrawlJob.Status.CANCELLING) {
                     completeCancelledJob(job);
                 }
+                evictExpiredTerminalJobs();
                 updateQueueSnapshots();
             }
         }
@@ -1072,6 +1033,12 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
                 "The job remains active until its worker and owned resources have quiesced");
 
         JobExecution execution = jobExecutions.get(jobId);
+        if (execution != null) {
+            execution.cancelSignal.countDown();
+        }
+        if (llmDispatcher != null) {
+            llmDispatcher.cancelActiveCalls(jobId);
+        }
         if (execution != null
                 && execution.state.compareAndSet(
                         JobExecutionState.QUEUED, JobExecutionState.CANCELLED_BEFORE_START)) {
@@ -1087,10 +1054,31 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
             execution.state.set(JobExecutionState.FINISHED);
             jobExecutions.remove(jobId, execution);
             completeCancelledJob(job);
+            evictExpiredTerminalJobs();
         }
 
         updateQueueSnapshots();
         return true;
+    }
+
+    private boolean awaitCancelOrSleep(UnifiedCrawlJob job, long millis) {
+        if (millis <= 0L) {
+            return !isCancelled(job) && !Thread.currentThread().isInterrupted();
+        }
+        if (isCancelled(job)) {
+            return false;
+        }
+        JobExecution execution = job == null ? null : jobExecutions.get(job.getJobId());
+        try {
+            if (execution != null) {
+                return !execution.cancelSignal.await(millis, TimeUnit.MILLISECONDS) && !isCancelled(job);
+            }
+            Thread.sleep(millis);
+            return !isCancelled(job);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     private void completeCancelledJob(UnifiedCrawlJob job) {
@@ -1144,11 +1132,87 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
                     jobExecutions.remove(jobId, execution);
                 }
                 runningJobIds.remove(jobId);
+                jobIdAliases.values().removeIf(jobId::equals);
                 it.remove();
                 removed++;
             }
         }
         return removed;
+    }
+
+    /**
+     * Automatically evict expired or excess terminal jobs so long-running processes do not
+     * accumulate unbounded in-memory job records, events, and LLM call logs.
+     * Active jobs and {@code COMPLETED_PENDING_EMBEDDING} / {@code COMPLETED_PENDING_GRAPH}
+     * jobs are never evicted.
+     */
+    int evictExpiredTerminalJobs() {
+        int maxRetained = maxRetainedTerminalJobs;
+        long retentionMs = terminalJobRetentionMs;
+        Instant now = Instant.now();
+        List<Map.Entry<String, UnifiedCrawlJob>> eligible = new ArrayList<>();
+        for (Map.Entry<String, UnifiedCrawlJob> entry : jobs.entrySet()) {
+            UnifiedCrawlJob.Status status = entry.getValue().getStatus().get();
+            if (status != UnifiedCrawlJob.Status.COMPLETED
+                    && status != UnifiedCrawlJob.Status.FAILED
+                    && status != UnifiedCrawlJob.Status.CANCELLED) {
+                continue;
+            }
+            JobExecution execution = jobExecutions.get(entry.getKey());
+            if (execution != null && execution.state.get() != JobExecutionState.FINISHED) {
+                continue;
+            }
+            eligible.add(entry);
+        }
+        if (eligible.isEmpty()) {
+            return 0;
+        }
+        int evicted = 0;
+        List<Map.Entry<String, UnifiedCrawlJob>> remaining = new ArrayList<>(eligible.size());
+        for (Map.Entry<String, UnifiedCrawlJob> entry : eligible) {
+            Instant ts = terminalTimestamp(entry.getValue());
+            if (retentionMs > 0L && ts != null && now.toEpochMilli() - ts.toEpochMilli() > retentionMs) {
+                if (evictTerminalJob(entry.getKey(), entry.getValue())) {
+                    evicted++;
+                }
+            } else {
+                remaining.add(entry);
+            }
+        }
+        if (maxRetained >= 0 && remaining.size() > maxRetained) {
+            remaining.sort(Comparator.comparing(
+                    e -> terminalTimestamp(e.getValue()),
+                    Comparator.nullsFirst(Comparator.naturalOrder())));
+            int excess = remaining.size() - maxRetained;
+            for (int i = 0; i < excess; i++) {
+                Map.Entry<String, UnifiedCrawlJob> entry = remaining.get(i);
+                if (evictTerminalJob(entry.getKey(), entry.getValue())) {
+                    evicted++;
+                }
+            }
+        }
+        return evicted;
+    }
+
+    private static Instant terminalTimestamp(UnifiedCrawlJob job) {
+        if (job == null) {
+            return null;
+        }
+        return job.getCompletedAt() != null ? job.getCompletedAt() : job.getCreatedAt();
+    }
+
+    private boolean evictTerminalJob(String jobId, UnifiedCrawlJob job) {
+        if (!jobs.remove(jobId, job)) {
+            return false;
+        }
+        queuedSequences.remove(jobId);
+        JobExecution execution = jobExecutions.get(jobId);
+        if (execution != null && execution.state.get() == JobExecutionState.FINISHED) {
+            jobExecutions.remove(jobId, execution);
+        }
+        runningJobIds.remove(jobId);
+        jobIdAliases.values().removeIf(jobId::equals);
+        return true;
     }
 
     @Override
@@ -2006,6 +2070,68 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
 
     // ---- Internal pipeline execution ----
 
+    private void runPreflightProbeAndContextBudget(UnifiedCrawlJob job) {
+        if (job == null || job.getRequest() == null || llmDispatcher == null
+                || llmDispatcher.cliAgentAvailability == null) {
+            return;
+        }
+        String jobId = job.getJobId();
+        GraphExtractionConfig graphExtConfig = job.getRequest().getGraphExtraction();
+        try {
+            int probeMaxModels = 12;
+            Map<String, String> probeResults =
+                    llmDispatcher.cliAgentAvailability.probeExtractionModels(probeMaxModels);
+            if (probeResults != null && !probeResults.isEmpty()) {
+                StringBuilder detailSb = new StringBuilder();
+                probeResults.forEach((model, outcome) -> {
+                    if (detailSb.length() > 0) detailSb.append(", ");
+                    detailSb.append(model).append('=').append(outcome);
+                });
+                String probeDetail = detailSb.toString();
+                log.info("[Job {}] MODEL_PREFLIGHT_PROBE: {}", jobId, probeDetail);
+                job.recordTuningDecision(UnifiedCrawlJob.TuningDecision.builder()
+                        .timestamp(Instant.now())
+                        .stage("MODEL_PREFLIGHT_PROBE")
+                        .oldValue(0).newValue(probeResults.size())
+                        .direction("PROBE")
+                        .reason("preflight_model_availability")
+                        .detail(probeDetail)
+                        .memoryPercent(job.getMemoryUsagePercent().get())
+                        .build());
+            }
+        } catch (Exception probeEx) {
+            log.warn("[Job {}] MODEL_PREFLIGHT_PROBE failed (non-fatal): {}", jobId, probeEx.getMessage());
+        }
+        if (isCancelled(job)) {
+            return;
+        }
+        try {
+            String budgetDetail;
+            int oldTarget;
+            int newTarget;
+            synchronized (runtimeConfigLock) {
+                oldTarget = graphExtractionTargetCharsPerBatch;
+                budgetDetail = runtimeConfigManager.applyContextBudget(
+                        graphExtConfig, llmDispatcher, graphExtractionOrchestrator);
+                newTarget = graphExtractionOrchestrator.graphExtractionTargetCharsPerBatch;
+            }
+            if (budgetDetail != null) {
+                log.info("[Job {}] BATCH_BUDGET: {}", jobId, budgetDetail);
+                job.recordTuningDecision(UnifiedCrawlJob.TuningDecision.builder()
+                        .timestamp(Instant.now())
+                        .stage("BATCH_BUDGET")
+                        .oldValue(oldTarget).newValue(newTarget)
+                        .direction("MAXIMIZE")
+                        .reason("context_window_budget")
+                        .detail(budgetDetail)
+                        .memoryPercent(job.getMemoryUsagePercent().get())
+                        .build());
+            }
+        } catch (Exception budgetEx) {
+            log.warn("[Job {}] BATCH_BUDGET apply failed (non-fatal): {}", jobId, budgetEx.getMessage());
+        }
+    }
+
     private void executeJob(UnifiedCrawlJob job) {
         // Per-job listener that streams every managed subprocess's own logs + lifecycle
         // (embedding, learning, …) into this crawl's live UI. Registered after STARTED below,
@@ -2014,11 +2140,6 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
         List<String> managedProjectionIds = List.of();
         GraphGenerationContext.Scope graphGenerationScope = null;
         try {
-            CrawlRuntimeConfigManager.CrawlRuntimeConfig config = runtimeConfigManager.refreshRuntimeConfig();
-            executorQueueCapacity = runtimeConfigManager.applyRuntimeConfig(
-                    config, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
-                    llmDispatcher, executor, executorQueueCapacity);
-            runtimeConfigManager.applyRequestOverrides(job.getRequest().getRuntimeConfig(), this, graphExtractionOrchestrator);
             if (!job.getStatus().compareAndSet(
                     UnifiedCrawlJob.Status.PENDING, UnifiedCrawlJob.Status.RUNNING)) {
                 if (isCancelled(job)) {
@@ -2026,9 +2147,28 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
                 }
                 throw new IllegalStateException("Cannot start crawl job from status " + job.getStatus().get());
             }
+            synchronized (runtimeConfigLock) {
+                CrawlRuntimeConfigManager.CrawlRuntimeConfig config = runtimeConfigManager.refreshRuntimeConfig();
+                executorQueueCapacity = runtimeConfigManager.applyRuntimeConfig(
+                        config, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
+                        llmDispatcher, executor, executorQueueCapacity);
+                runtimeConfigManager.applyRequestOverrides(
+                        job.getRequest().getRuntimeConfig(), this, graphExtractionOrchestrator);
+                // Push per-crawl extraction model policy (providerAllow / excludeMarkers / modelAllow) to the
+                // model service so dynamic model selection in CliAgentLLMChat respects per-project overrides.
+                runtimeConfigManager.applyExtractionPolicy(job.getRequest().getGraphExtraction(), llmDispatcher);
+                resizeSharedPoolsToConfig();
+            }
             job.setStartedAt(Instant.now());
             initializePipelineSteps(job);
             publishProgressEvent(job, CrawlProgressEvent.EventType.STARTED, "Crawl started");
+            if (isCancelled(job)) {
+                return;
+            }
+            runPreflightProbeAndContextBudget(job);
+            if (isCancelled(job)) {
+                return;
+            }
             if (subprocessLogBus != null) {
                 subprocessLogBus.register(subprocessSink);
             }
@@ -3457,11 +3597,13 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
     // ---- Memory monitoring ----
 
     private boolean waitForMemoryCapacity(UnifiedCrawlJob job, String phase) {
-        CrawlRuntimeConfigManager.CrawlRuntimeConfig config = runtimeConfigManager.refreshRuntimeConfig();
-        executorQueueCapacity = runtimeConfigManager.applyRuntimeConfig(
-                config, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
-                llmDispatcher, executor, executorQueueCapacity);
-        runtimeConfigManager.applyRequestOverrides(job.getRequest().getRuntimeConfig(), this, graphExtractionOrchestrator);
+        synchronized (runtimeConfigLock) {
+            CrawlRuntimeConfigManager.CrawlRuntimeConfig config = runtimeConfigManager.refreshRuntimeConfig();
+            executorQueueCapacity = runtimeConfigManager.applyRuntimeConfig(
+                    config, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
+                    llmDispatcher, executor, executorQueueCapacity);
+            runtimeConfigManager.applyRequestOverrides(job.getRequest().getRuntimeConfig(), this, graphExtractionOrchestrator);
+        }
         updateMemorySnapshot(job);
         if (!hasMemoryPressure(job, false)) {
             return true;
@@ -3485,18 +3627,17 @@ public class UnifiedCrawlGraphServiceImpl implements UnifiedCrawlService {
         long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(Math.max(1, memoryWaitTimeoutSeconds));
         int iteration = 0;
         while (!isCancelled(job) && System.currentTimeMillis() < deadline) {
-            try {
-                long sleepMs = Math.min(5000L, 2000L + iteration * 1000L);
-                Thread.sleep(sleepMs);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            long sleepMs = Math.min(5000L, 2000L + iteration * 1000L);
+            if (!awaitCancelOrSleep(job, sleepMs)) {
                 return false;
             }
-            CrawlRuntimeConfigManager.CrawlRuntimeConfig refreshed = runtimeConfigManager.refreshRuntimeConfig();
-            executorQueueCapacity = runtimeConfigManager.applyRuntimeConfig(
-                    refreshed, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
-                    llmDispatcher, executor, executorQueueCapacity);
-            runtimeConfigManager.applyRequestOverrides(job.getRequest().getRuntimeConfig(), this, graphExtractionOrchestrator);
+            synchronized (runtimeConfigLock) {
+                CrawlRuntimeConfigManager.CrawlRuntimeConfig refreshed = runtimeConfigManager.refreshRuntimeConfig();
+                executorQueueCapacity = runtimeConfigManager.applyRuntimeConfig(
+                        refreshed, this, memoryMonitor, graphExtractionOrchestrator, vectorIndexingHelper,
+                        llmDispatcher, executor, executorQueueCapacity);
+                runtimeConfigManager.applyRequestOverrides(job.getRequest().getRuntimeConfig(), this, graphExtractionOrchestrator);
+            }
             updateMemorySnapshot(job);
             if (iteration > 0 && iteration % 5 == 0) {
                 System.gc();

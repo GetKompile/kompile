@@ -209,7 +209,8 @@ public final class HeadlessPassthroughRunner {
             if (history.getTranscriptFile() != null) usage.enableUsageJournal(TokenUsageJournal.pathFor(
                     history.getTranscriptFile().getParent(), opts.sessionId()), opts.workingDirectory());
             long[] toolCount = {0};
-            record PendingTool(String id, String name, String input, StringBuilder output, long startedAt) { }
+            record PendingTool(String id, String name, String input, StringBuilder output, long startedAt,
+                               ai.kompile.cli.main.chat.ToolUsageAccounting.Invocation usage) { }
             Map<String, ArrayDeque<PendingTool>> pendingTools = new HashMap<>();
             PendingTool[] activeTool = {null};
             var result = runner.runHeadless(prompt, opts.timeoutMs(), event -> {
@@ -225,7 +226,14 @@ public final class HeadlessPassthroughRunner {
                     events.accept(HeadlessRunEvent.thinkingDelta(opts.sessionId(), thinking.text()));
                 } else if (event instanceof PassthroughStreamParser.ToolUse use) {
                     String id = "native-" + (++toolCount[0]);
-                    PendingTool call = new PendingTool(id, use.name(), use.input(), new StringBuilder(), System.nanoTime());
+                    ai.kompile.cli.main.chat.ToolUsageAccounting.Invocation usageInv =
+                            ai.kompile.cli.main.chat.ToolUsageAccounting.isKompileMcpTool(use.name())
+                            ? null
+                            : ai.kompile.cli.main.chat.ToolUsageAccounting.shared().begin(opts.sessionId(), use.name(),
+                                    pinnedFramework, "headless-passthrough",
+                                    ai.kompile.cli.main.chat.ToolUsageAccounting.parseArgumentsNode(use.input()), id);
+                    PendingTool call = new PendingTool(id, use.name(), use.input(), new StringBuilder(),
+                            System.nanoTime(), usageInv);
                     pendingTools.computeIfAbsent(use.name(), name -> new ArrayDeque<>()).addLast(call);
                     activeTool[0] = call;
                     events.accept(HeadlessRunEvent.toolStarted(opts.sessionId(), id, use.name(), use.input(),
@@ -253,6 +261,28 @@ public final class HeadlessPassthroughRunner {
                     }
                     long duration = call == null ? 0 : Math.max(0, (System.nanoTime() - call.startedAt()) / 1_000_000);
                     boolean failed = done.error() || done.exitCode() > 0;
+                    String toolName = done.name() != null && !done.name().isBlank()
+                            ? done.name() : (call == null ? "tool" : call.name());
+                    String inputStr = call == null ? "" : call.input();
+                    usage.recordToolCall(toolName, failed, duration);
+                    ai.kompile.cli.main.chat.tools.ToolResult observedResult = failed
+                            ? ai.kompile.cli.main.chat.tools.ToolResult.error(output)
+                            : ai.kompile.cli.main.chat.tools.ToolResult.success(toolName, output);
+                    String invId = call != null && call.usage() != null ? call.usage().invocationId() : null;
+                    ai.kompile.cli.main.chat.ToolCallIndex.getInstance().recordWithDetails(
+                            opts.sessionId(), toolName, inputStr, pinnedFramework, "headless-passthrough",
+                            failed, duration, cwd.toString(), call == null ? null : call.id(),
+                            observedResult, observedResult, invId);
+                    if (call != null && call.usage() != null) {
+                        var finalized = call.usage().finish(observedResult, observedResult,
+                                ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.EXECUTED);
+                        if (finalized != null && finalized.payloadMeasurement() != null
+                                && finalized.payloadMeasurement().isMeasured()) {
+                            usage.recordToolPayloadTokens(finalized.payloadMeasurement().tokens(), true);
+                        } else {
+                            usage.recordToolPayloadTokens(0, false);
+                        }
+                    }
                     events.accept(HeadlessRunEvent.toolCompleted(opts.sessionId(), call == null ? "" : call.id(), done.name(),
                             call == null ? "" : call.input(), !failed, duration,
                             nativeToolDetail(done.name(), call == null ? "" : call.input(), output, failed, done.exitCode())));

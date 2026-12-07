@@ -406,4 +406,35 @@ class HarnessSourcesControllerTest {
         assertThrows(ResponseStatusException.class, () -> controller.startLocalModel(
                 new HarnessSourcesController.LocalModelStartRequest("m", 99999, false)));
     }
+
+    @Test
+    void forwardsDefaultWriteForOnAddAndConfigureSourceAndClearsWithNone() {
+        List<List<String>> captured = new ArrayList<>();
+        HarnessSourcesWebService service = new HarnessSourcesWebService(
+                (args, timeout) -> {
+                    captured.add(List.copyOf(args));
+                    return new HarnessSourcesWebService.CommandOutcome(0, "{\"ok\":true}", "");
+                },
+                temp);
+        HarnessSourcesController controller = new HarnessSourcesController(service);
+
+        ObjectNode added = controller.addSource(new HarnessSourcesController.AddSourceRequest(
+                "fedora", "peer", "fedora", "read-write", List.of("memories", "transcripts"),
+                10, null, true, List.of("memories", "transcripts"), "Primary box"));
+        assertTrue(added.path("ok").asBoolean());
+        assertTrue(captured.get(0).contains("default_write_for=memories,transcripts"),
+                "Expected default_write_for in add args: " + captured.get(0));
+
+        ObjectNode updated = controller.configureSource("fedora", new HarnessSourcesController.ConfigureSourceRequest(
+                null, null, null, null, null, null, List.of("memories")));
+        assertTrue(updated.path("ok").asBoolean());
+        assertTrue(captured.get(1).contains("default_write_for=memories"),
+                "Expected default_write_for=memories in config args: " + captured.get(1));
+
+        ObjectNode cleared = controller.configureSource("fedora", new HarnessSourcesController.ConfigureSourceRequest(
+                null, null, null, null, null, null, List.of()));
+        assertTrue(cleared.path("ok").asBoolean());
+        assertTrue(captured.get(2).contains("default_write_for=none"),
+                "Expected default_write_for=none when clearing overrides: " + captured.get(2));
+    }
 }

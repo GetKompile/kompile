@@ -301,6 +301,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     private int scrollViewportOffset = 0; // lines above live bottom; 0 means follow output
     private int liveDecoderScrollbackStart = -1;
     private int liveDecoderScrollbackLength = 0;
+    private Instant liveDecoderScrollbackTimestamp;
     /** Lines scrolled per mouse-wheel notch over the managed transcript. */
     private static final int WHEEL_SCROLL_LINES = 3;
     // Real-terminal mouse capture. When enabled, the wheel is delivered to
@@ -1098,6 +1099,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         synchronized (drawLock) {
             liveDecoderScrollbackStart = -1;
             liveDecoderScrollbackLength = 0;
+            liveDecoderScrollbackTimestamp = null;
         }
     }
 
@@ -1107,6 +1109,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             if (liveDecoderScrollbackStart < 0 || liveDecoderScrollbackStart > scrollbackLines.size()) {
                 liveDecoderScrollbackStart = scrollbackLines.size();
                 liveDecoderScrollbackLength = 0;
+                liveDecoderScrollbackTimestamp = Instant.now();
             }
             List<String> rendered = renderDecodedSnapshotLines(decodedText);
             if (rendered.isEmpty()) {
@@ -1132,6 +1135,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         synchronized (drawLock) {
             liveDecoderScrollbackStart = -1;
             liveDecoderScrollbackLength = 0;
+            liveDecoderScrollbackTimestamp = null;
         }
     }
 
@@ -1140,6 +1144,12 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         if (filtered.isBlank()) return List.of();
         String rendered = ascii.renderMarkdown(filtered);
         List<String> lines = new ArrayList<>();
+        if (renderer != null && liveDecoderScrollbackTimestamp != null) {
+            String stamp = renderer.renderMessageTimestamp(liveDecoderScrollbackTimestamp);
+            if (!stamp.isEmpty()) {
+                lines.add("  " + stamp);
+            }
+        }
         for (String line : rendered.split("\n", -1)) {
             lines.add("  " + line);
         }
@@ -2761,6 +2771,44 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         redrawActivityPanel();
     }
 
+    private record PendingTimedTool(String name, String input, long startedNanos,
+                                    ToolUsageAccounting.Invocation usage) {}
+    private final Deque<PendingTimedTool> pendingTimedTools = new ArrayDeque<>();
+
+    private PendingTimedTool pollPendingTimedTool(String toolName) {
+        synchronized (pendingTimedTools) {
+            if (pendingTimedTools.isEmpty()) return null;
+            if (toolName != null && !toolName.isBlank()) {
+                for (Iterator<PendingTimedTool> it = pendingTimedTools.iterator(); it.hasNext(); ) {
+                    PendingTimedTool candidate = it.next();
+                    if (toolName.equals(candidate.name())) {
+                        it.remove();
+                        return candidate;
+                    }
+                }
+            }
+            return pendingTimedTools.pollFirst();
+        }
+    }
+
+    private void flushPendingTimedTools(ChatSessionMetrics metrics, String agent) {
+        List<PendingTimedTool> remaining;
+        synchronized (pendingTimedTools) {
+            if (pendingTimedTools.isEmpty()) return;
+            remaining = new ArrayList<>(pendingTimedTools);
+            pendingTimedTools.clear();
+        }
+        for (PendingTimedTool started : remaining) {
+            if (metrics != null) metrics.recordToolCall(started.name(), false, 0L);
+            ToolCallIndex.getInstance().record(
+                    metrics != null ? metrics.getSessionId() : "", started.name(), started.input(),
+                    agent, "emulated-passthrough", false, 0L, System.getProperty("user.dir"));
+            if (started.usage() != null) {
+                started.usage().finish(null, null, ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.EXECUTED);
+            }
+        }
+    }
+
     private void trackToolActivityStart(PassthroughStreamParser.ToolUse toolUse) {
         if (toolUse == null) return;
         trackTodoActivity(toolUse.name(), toolUse.input());
@@ -4235,24 +4283,25 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
 
         for (ChatHistory.Turn turn : replayTurns) {
             ArrayNode blocks = turn.rawContentBlocks();
+            Instant timestamp = turn.timestamp();
 
             if ("user".equals(turn.role())) {
                 if (blocks != null && !blocks.isEmpty()) {
-                    replayUserBlocks(blocks, importTarget, buf);
+                    replayUserBlocks(blocks, timestamp, importTarget, buf);
                 } else {
                     String content = turn.content();
                     if (content != null && !content.isBlank() && !isReplayNoise(content)) {
-                        replayTextTurn("user", content, buf);
+                        replayTextTurn("user", content, timestamp, buf);
                         if (importTarget != null) importTarget.logUserMessage(content);
                     }
                 }
             } else {
                 if (blocks != null && !blocks.isEmpty()) {
-                    replayAssistantBlocks(blocks, importTarget, buf);
+                    replayAssistantBlocks(blocks, timestamp, importTarget, buf);
                 } else {
                     String content = turn.content();
                     if (content != null && !content.isBlank()) {
-                        replayAssistantText(content, importTarget, buf);
+                        replayAssistantText(content, timestamp, importTarget, buf);
                     }
                 }
             }
@@ -4265,7 +4314,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     }
 
     /** Replay user-role content blocks into a buffer. */
-    private void replayUserBlocks(ArrayNode blocks,
+    private void replayUserBlocks(ArrayNode blocks, Instant timestamp,
                                   ChatHistory history, List<String> buf) {
         for (JsonNode block : blocks) {
             String type = block.has("type") ? block.get("type").asText() : "";
@@ -4294,13 +4343,13 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 case "text" -> {
                     String text = block.has("text") ? block.get("text").asText() : "";
                     if (!text.isBlank() && !isReplayNoise(text)) {
-                        replayTextTurn("user", text, buf);
+                        replayTextTurn("user", text, timestamp, buf);
                         if (history != null) history.logUserMessage(text);
                     }
                 }
                 default -> {
                     if (block.isTextual() && !block.asText().isBlank() && !isReplayNoise(block.asText())) {
-                        replayTextTurn("user", block.asText(), buf);
+                        replayTextTurn("user", block.asText(), timestamp, buf);
                         if (history != null) history.logUserMessage(block.asText());
                     }
                 }
@@ -4309,10 +4358,10 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     }
 
     /** Replay assistant-role content blocks into a buffer. */
-    private void replayAssistantBlocks(ArrayNode blocks,
+    private void replayAssistantBlocks(ArrayNode blocks, Instant timestamp,
                                        ChatHistory history, List<String> buf) {
         StringBuilder fullText = new StringBuilder();
-        buf.add(replayRoleLabel("assistant"));
+        buf.add(replayRoleLabel("assistant", timestamp));
 
         for (JsonNode block : blocks) {
             String type = block.has("type") ? block.get("type").asText() : "";
@@ -4351,13 +4400,13 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
     }
 
     /** Replay plain-text assistant response into a buffer. */
-    private void replayAssistantText(String content, ChatHistory history, List<String> buf) {
+    private void replayAssistantText(String content, Instant timestamp, ChatHistory history, List<String> buf) {
         if (isReplayNoise(content)) return;
-        replayTextTurn("assistant", content, buf);
+        replayTextTurn("assistant", content, timestamp, buf);
         if (history != null) history.logAgentResponse(agent, content, 0);
     }
 
-    private void replayTextTurn(String role, String content, List<String> buf) {
+    private void replayTextTurn(String role, String content, Instant timestamp, List<String> buf) {
         if ("user".equals(role) && content != null) {
             String displayContent = content.stripLeading();
             String commandPrefix = "";
@@ -4399,16 +4448,17 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 content = commandPrefix + displayContent;
             }
         }
-        buf.add(replayRoleLabel(role));
+        buf.add(replayRoleLabel(role, timestamp));
         renderToBuffer(content, buf);
         buf.add("");
     }
 
-    private String replayRoleLabel(String role) {
-        if ("user".equals(role)) {
-            return "  " + renderer.bold(renderer.cyan("You")) + renderer.dim(":");
-        }
-        return "  " + renderer.bold(renderer.green("Assistant")) + renderer.dim(":");
+    private String replayRoleLabel(String role, Instant timestamp) {
+        String base = "user".equals(role)
+                ? "  " + renderer.bold(renderer.cyan("You")) + renderer.dim(":")
+                : "  " + renderer.bold(renderer.green("Assistant")) + renderer.dim(":");
+        String stamp = renderer.renderMessageTimestamp(timestamp);
+        return stamp.isEmpty() ? base : base + " " + stamp;
     }
 
     /**
@@ -5559,14 +5609,14 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             trackToolActivityStart(tu);
             safePrintln(renderer.renderToolCallStart(tu.name(), tu.input()));
             toolCalls.add(tu.name());
-            metrics.recordToolCall(tu.name(), false, 0);
-            // Index the tool call live (not just via post-hoc transcript harvest) so emulated
-            // passthrough sessions surface in the MCP Hub tool-call catalog like native passthrough.
-            ToolCallIndex.getInstance().record(
-                    metrics.getSessionId(), tu.name(),
-                    tu.input() != null ? tu.input().toString() : "",
-                    agent, "emulated-passthrough", false, 0,
-                    System.getProperty("user.dir"));
+            String rawInput = tu.input() != null ? tu.input().toString() : "";
+            ToolUsageAccounting.Invocation usageInv = ToolUsageAccounting.isKompileMcpTool(tu.name())
+                    ? null
+                    : ToolUsageAccounting.shared().begin(metrics.getSessionId(), tu.name(), agent,
+                            "emulated-passthrough", ToolUsageAccounting.parseArgumentsNode(rawInput), null);
+            synchronized (pendingTimedTools) {
+                pendingTimedTools.addLast(new PendingTimedTool(tu.name(), rawInput, System.nanoTime(), usageInv));
+            }
         } else if (event instanceof PassthroughStreamParser.ToolOutput toolOutput) {
             // Tool is still running — just display the output
             flushPendingText(pendingText, spinner, spinnerStopped);
@@ -5587,7 +5637,33 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 spinner.stop();
                 safePrintln();
             }
+            PendingTimedTool started = pollPendingTimedTool(toolComplete.name());
+            long durationMs = started == null ? 0L
+                    : Math.max(0L, (System.nanoTime() - started.startedNanos()) / 1_000_000L);
+            boolean failed = toolComplete.error() || toolComplete.exitCode() > 0;
             String output = toolComplete.output();
+            String inputStr = started != null ? started.input() : "";
+            String toolName = toolComplete.name() != null && !toolComplete.name().isBlank()
+                    ? toolComplete.name() : (started != null ? started.name() : "tool");
+            metrics.recordToolCall(toolName, failed, durationMs);
+            ai.kompile.cli.main.chat.tools.ToolResult observedResult = failed
+                    ? ai.kompile.cli.main.chat.tools.ToolResult.error(output == null ? "" : output)
+                    : ai.kompile.cli.main.chat.tools.ToolResult.success(toolName, output == null ? "" : output);
+            String invId = started != null && started.usage() != null ? started.usage().invocationId() : null;
+            ToolCallIndex.getInstance().recordWithDetails(
+                    metrics.getSessionId(), toolName, inputStr,
+                    agent, "emulated-passthrough", failed, durationMs,
+                    System.getProperty("user.dir"), null, observedResult, observedResult, invId);
+            if (started != null && started.usage() != null) {
+                var finalized = started.usage().finish(observedResult, observedResult,
+                        ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.EXECUTED);
+                if (finalized != null && finalized.payloadMeasurement() != null
+                        && finalized.payloadMeasurement().isMeasured()) {
+                    metrics.recordToolPayloadTokens(finalized.payloadMeasurement().tokens(), true);
+                } else {
+                    metrics.recordToolPayloadTokens(0, false);
+                }
+            }
             if (output != null && !output.isBlank()) {
                 trackToolActivityComplete(toolComplete.name(), output, toolComplete.error());
                 // Truncate the on-screen preview so a large JSON tool output can't wrap
@@ -5597,7 +5673,9 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             String status = toolComplete.exitCode() >= 0
                     ? "exit " + toolComplete.exitCode()
                     : "completed";
-            safePrintln(renderer.dim("  [" + TerminalRenderer.prettifyToolName(toolComplete.name()) + " " + status + "]"));
+            String timing = TerminalRenderer.formatToolDuration(durationMs);
+            safePrintln(renderer.dim("  [" + TerminalRenderer.prettifyToolName(toolName) + " " + status
+                    + (timing.isEmpty() ? "" : " · " + timing) + "]"));
             if (output == null || output.isBlank()) {
                 trackToolActivityComplete(toolComplete.name(), status, toolComplete.error());
             }
@@ -5617,6 +5695,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             safePrintln();
             safePrintln(renderer.dim("  [" + stats + "]"));
         } else if (event instanceof PassthroughStreamParser.TurnComplete tc) {
+            flushPendingTimedTools(metrics, agent);
             flushThinkingBurst();
             flushPendingText(pendingText, spinner, spinnerStopped);
 
@@ -5677,6 +5756,12 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             safePrintln();
         }
 
+        if (renderer != null) {
+            String stamp = renderer.renderMessageTimestamp();
+            if (!stamp.isEmpty()) {
+                safePrintln("  " + stamp);
+            }
+        }
         renderToScroll(pendingText.toString());
         pendingText.setLength(0);
     }
@@ -6746,7 +6831,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             }
             metrics.recordMessageAutoDequeued();
             safePrintln(renderer.dim("  Sending next draft"));
-            safePrintln(BOLD + "  > " + RESET + msg.getContent());
+            safePrintln(formatUserEcho(msg.getContent()));
         }
     }
 
@@ -6792,7 +6877,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
                 if (msg != null) {
                     metrics.recordMessageAutoDequeued();
                     safePrintln(renderer.green("  Sending draft to isolated " + agent));
-                    safePrintln(BOLD + "  > " + RESET + msg.getContent());
+                    safePrintln(formatUserEcho(msg.getContent()));
                     if (!startIsolatedBackgroundFollowup(runner, msg.getContent(), history, metrics)) {
                         messageQueue.requeueFirst(msg);
                     }
@@ -6844,7 +6929,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             sent++;
             metrics.recordMessageAutoDequeued();
             safePrintln(renderer.green("  Sending draft " + sent + "/" + total));
-            safePrintln(BOLD + "  > " + RESET + msg.getContent());
+            safePrintln(formatUserEcho(msg.getContent()));
             boolean backgrounded;
             try {
                 backgrounded = dispatchToAgent(msg.getContent(), history, metrics);
@@ -8133,7 +8218,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
             }
             if (dispatchToAgentAsync(message, history, metrics, () -> {
                 recordInputHistory(message);
-                safePrintln(BOLD + "  > " + RESET + message);
+                safePrintln(formatUserEcho(message));
             })) {
                 return true;
             }
@@ -8144,6 +8229,13 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         }
     }
 
+    private String formatUserEcho(String content) {
+        String stamp = renderer != null ? renderer.renderMessageTimestamp() : "";
+        return stamp.isEmpty()
+                ? BOLD + "  > " + RESET + content
+                : "  " + stamp + " " + BOLD + "> " + RESET + content;
+    }
+
     /** Start the oldest queued draft without allowing a fresh message to leapfrog it. */
     private boolean dispatchOldestQueuedMessageAsync(
             ChatHistory history, ChatSessionMetrics metrics) {
@@ -8152,7 +8244,7 @@ public class EmulatedPassthroughCommand implements Callable<Integer> {
         boolean dispatched = dispatchToAgentAsync(queued.getContent(), history, metrics, () -> {
             metrics.recordMessageAutoDequeued();
             safePrintln(renderer.green("  Sending next draft"));
-            safePrintln(BOLD + "  > " + RESET + queued.getContent());
+            safePrintln(formatUserEcho(queued.getContent()));
         });
         if (!dispatched) {
             messageQueue.requeueFirst(queued);

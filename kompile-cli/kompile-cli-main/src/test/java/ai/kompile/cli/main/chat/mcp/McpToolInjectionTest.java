@@ -181,11 +181,14 @@ class McpToolInjectionTest {
             String answer = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\","
                     + "\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}";
             String memory = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":"
-                    + "[{\"type\":\"tool_use\",\"id\":\"m\",\"name\":\"mcp__kompile__memory\",\"input\":{}}]}}";
+                    + "[{\"type\":\"tool_use\",\"id\":\"m\",\"name\":\"mcp__kompile__memory\","
+                    + "\"input\":{\"action\":\"recall\",\"query\":\"hi\"}}]}}";
+            String memoryResult = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":"
+                    + "[{\"type\":\"tool_result\",\"tool_use_id\":\"m\",\"content\":\"ok\"}]}}";
             Path withoutMemory = tempDir.resolve("no-memory.jsonl");
             Files.write(withoutMemory, List.of(prompt, answer));
             Path withMemory = tempDir.resolve("memory.jsonl");
-            Files.write(withMemory, List.of(prompt, memory, answer));
+            Files.write(withMemory, List.of(prompt, memory, memoryResult, answer));
 
             for (Path transcript : List.of(withoutMemory, withMemory)) {
                 var event = new ObjectMapper().createObjectNode()
@@ -1268,10 +1271,12 @@ class McpToolInjectionTest {
             assertEquals(List.of("command", "args", "tools"), fieldNames(kompile), kompile.toString());
             assertEquals(binary.toString(), kompile.path("command").asText(), kompile.toString());
             assertEquals(List.of("mcp-stdio"), mapper.convertValue(kompile.path("args"), List.class), kompile.toString());
-            // The Kompile tools agy's denied built-ins redirect to are declared up front.
+            // The Kompile tools agy's denied built-ins redirect to — plus memory for the
+            // turn-start memory mandate — are declared up front.
             for (String tool : AgyNativeToolGuard.kompileTools()) {
                 assertTrue(kompile.path("tools").path(tool).path("eager").asBoolean(false), tool + ": " + kompile);
             }
+            assertTrue(kompile.path("tools").path("memory").path("eager").asBoolean(false), "memory: " + kompile);
             assertFalse(kompile.path("tools").has("progress"), "the rest stay lazy: " + kompile);
             assertFalse(Files.exists(home.resolve(".agy")), "Antigravity reads no ~/.agy/settings.json");
 

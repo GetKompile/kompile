@@ -332,10 +332,11 @@
             </button>
           </div>
           <div class="cli-preview-messages" *ngIf="!cliPreviewLoading">
-            <div class="cli-preview-turn" *ngFor="let turn of cliPreview.turns"
+            <div class="cli-preview-turn" *ngFor="let turn of cliPreview.turns; let ti = index"
               [class.user]="turn.role === 'user'" [class.assistant]="turn.role === 'assistant'">
               <span class="cli-turn-role">{{ turn.role === 'user' ? 'You' : 'Assistant' }}</span>
-              <div class="cli-turn-content">{{ turn.content }}</div>
+              <div class="cli-turn-content md-rendered"
+                [innerHTML]="renderHarnessMarkdown('cli-preview:' + cliPreview.sessionId + ':' + ti, turn.content)"></div>
             </div>
           </div>
           <div class="cli-loading" *ngIf="cliPreviewLoading">
@@ -407,7 +408,11 @@
           </div>
 
         </div>
-        <p class="setting-hint">Personas and roles come from kompile-cli-main. Configure its provider and model with <code>kompile chat --setup</code>.</p>
+        <p class="setting-hint">
+          Personas and roles come from kompile-cli-main. Configure providers or 3rd-party harness install paths via
+          <button mat-button type="button" (click)="openCliAuth()">Accounts &amp; Sign-In</button>
+          or <code>kompile chat --setup</code>.
+        </p>
       </div>
 
       <!-- Session Configuration (CLI role / fast mode and session controls) -->
@@ -531,7 +536,7 @@
             </option>
           </select>
         </div>
-        <p class="setting-hint">{{ timeoutSeconds === 0 ? 'Harness uses the default 5-minute safety limit' : 'Harness will stop after ' +
+        <p class="setting-hint">{{ timeoutSeconds === 0 ? 'No turn timeout — active turns run until finished or stopped' : 'Stops if inactive for ' +
           (timeoutSeconds / 60) + ' minute(s)' }}</p>
       </div>
 
@@ -896,7 +901,7 @@
   </aside>
 
   <!-- Folder Sidebar (Right, before settings) -->
-  <aside *ngIf="!managedEmbedding" class="folder-sidebar-container" [class.visible]="showFolderSidebar">
+  <aside *ngIf="!managedEmbedding && !harnessBackendMode" class="folder-sidebar-container" [class.visible]="showFolderSidebar">
     <app-folder-sidebar (folderSelected)="onFolderSelected($event)">
     </app-folder-sidebar>
   </aside>
@@ -904,123 +909,23 @@
   <!-- Main Chat Container -->
   <main class="chat-container" data-testid="chat-container">
 
-    <!-- Header -->
-    <header class="chat-header">
+    <!-- Slim top title bar: keeps the conversation immediately prominent on desktop and mobile -->
+    <section class="active-chat-title" aria-label="Current chat">
       <div *ngIf="managedEmbedding" class="managed-host-heading" data-testid="managed-host-heading">
         <strong>{{ hostContext?.title }}</strong>
         <button mat-icon-button type="button" (click)="refreshWorkspaceTranscript()" [disabled]="lifecycleBusy"
           aria-label="Refresh this chat" title="Refresh this chat"><mat-icon>refresh</mat-icon></button>
       </div>
-      <div *ngIf="!managedEmbedding" class="header-left">
-        <button mat-icon-button type="button" class="icon-btn" (click)="toggleSettings()" title="Settings"
-          aria-label="Settings" data-testid="settings-toggle-btn">
-          <mat-icon>settings</mat-icon>
-        </button>
-
-        <!-- Harness persona selector -->
-        <div class="inline-agent-selector">
-          <label class="selector-label">Persona:</label>
-          <select class="agent-select" data-testid="agent-select" [value]="selectedAgent?.name || ''"
-            (change)="selectAgent(agents[$any($event.target).selectedIndex - 1])" [disabled]="isStreaming">
-            <option value="" disabled>Select persona...</option>
-            <option *ngFor="let agent of agents" [value]="agent.name" [disabled]="!agent.available">
-              {{ getAgentIcon(agent.name) }} {{ agent.displayName }}
-              {{ agent.available ? '' : '✗' }}
-            </option>
-          </select>
-          <span class="agent-status" *ngIf="selectedAgent">
-            <span class="status-dot" [class.available]="selectedAgent.available"></span>
-          </span>
-        </div>
-
-        <!-- RAG indicator -->
-        <span class="rag-badge" *ngIf="ragEnabled" title="Document lookup is enabled">
-          📚 RAG
-        </span>
-
-        <!-- Graph RAG indicator -->
-        <span class="rag-badge" *ngIf="graphRagEnabled" title="Knowledge graph lookup is enabled ({{ graphRagSearchType }})">
-          🔗 Graph
-        </span>
-
-        <!-- Folder indicator -->
-        <span class="folder-badge" *ngIf="selectedFolder" title="Folder context active: {{ selectedFolder.name }}">
-          📁 {{ selectedFolder.name }}
-          <button mat-icon-button type="button" class="folder-clear-btn" (click)="clearFolderSelection(); $event.stopPropagation()"
-            title="Clear folder" aria-label="Clear folder"><mat-icon>close</mat-icon></button>
-        </span>
-
-        <!-- Folder toggle button -->
-        <button mat-icon-button type="button" class="icon-btn folder-toggle-btn" (click)="toggleFolderSidebar()"
-          title="Toggle folder sidebar" aria-label="Toggle folder sidebar">
-          <mat-icon>folder_open</mat-icon>
-        </button>
-      </div>
-
-      <div class="header-right">
-        <!-- Session Token Usage -->
-        <span class="session-token-usage" *ngIf="getSessionTokenUsage().totalTokens > 0" title="Session token usage: {{ getSessionTokenUsage().totalInput }} input + {{ getSessionTokenUsage().totalOutput }} output">
-          <span class="token-usage-label">Tokens:</span>
-          <span class="token-usage-in" title="Input tokens">{{ formatTokenCount(getSessionTokenUsage().totalInput) }} in</span>
-          <span class="token-usage-sep">/</span>
-          <span class="token-usage-out" title="Output tokens">{{ formatTokenCount(getSessionTokenUsage().totalOutput) }} out</span>
-          <span class="token-usage-sep">/</span>
-          <span class="token-usage-total" title="Total tokens">{{ formatTokenCount(getSessionTokenUsage().totalTokens) }}</span>
-        </span>
-
-        <!-- Context window usage for the selected agent's model -->
-        <span class="context-usage" *ngIf="contextBudget && estimatedContextTokens > 0"
-          [class.context-usage-warn]="(contextUsagePercent || 0) >= 75"
-          title="Context usage: ~{{ formatTokenCount(estimatedContextTokens) }} of {{ formatTokenCount(contextBudget.inputBudgetTokens) }} input-budget tokens ({{ contextBudget.model }} — {{ formatTokenCount(contextBudget.contextWindow) }} window, source: {{ contextBudget.source }})">
-          Context: {{ formatTokenCount(estimatedContextTokens) }}/{{ formatTokenCount(contextBudget.inputBudgetTokens) }}
-          <ng-container *ngIf="contextUsagePercent !== null">({{ contextUsagePercent }}%)</ng-container>
-        </span>
-
-        <button mat-button type="button" class="text-btn" (click)="showVendorUsage()"
-          *ngIf="!managedEmbedding && selectedAgent" [disabled]="vendorUsageLoading || transcriptReadOnly"
-          data-testid="vendor-usage-btn"
-          title="Read the selected vendor account's credits, usage windows and reset times, as /usage does in the terminal — this is account data, not this chat's token totals">
-          {{ vendorUsageLoading ? 'Usage…' : 'Usage' }}
-        </button>
-        <button mat-button type="button" class="text-btn" (click)="newChat()" *ngIf="!managedEmbedding && !isStreaming"
-          title="Start a new conversation, as /clear does in the terminal">
-          <mat-icon>add</mat-icon>
-          New
-        </button>
-        <button mat-button type="button" class="text-btn" (click)="exportConversation()" *ngIf="!managedEmbedding && messages.length > 0 && !isStreaming"
-          title="Download the conversation as a text file">
-          Export
-        </button>
-        <button mat-button type="button" class="text-btn" (click)="compactContext()" *ngIf="!managedEmbedding && messages.length > 0 && !isStreaming"
-          [disabled]="isCompacting || transcriptReadOnly"
-          title="Summarize conversation to free context, as /compact does in the terminal — the model keeps a summary plus recent turns">
-          {{ isCompacting ? 'Compacting…' : 'Compact' }}
-        </button>
-        <button mat-button type="button" class="text-btn" (click)="clearConversation()" *ngIf="!managedEmbedding && messages.length > 0" [disabled]="lifecycleBusy"
-          title="Confirm, then start a new conversation as /clear does in the terminal; this one stays in recent conversations">
-          Start fresh
-        </button>
-        <ng-container *ngIf="transcriptReadOnly">
-          <span>Read-only transcript — not a resumable browser conversation</span>
-          <button mat-stroked-button type="button" class="text-btn" (click)="continueAsNewConversation()" [disabled]="lifecycleBusy"
-            title="Copy text context into a fresh identity; does not resume the original session">
-            Continue as new conversation
-          </button>
-        </ng-container>
-        <!-- Prominent Stop button during streaming -->
-        <button mat-stroked-button color="warn" type="button" class="stop-btn" (click)="cancelStreaming()" *ngIf="isStreaming"
-          title="Stop agent execution (Esc)" data-testid="header-stop-btn">
-          <mat-icon>stop</mat-icon>
-          Stop
-        </button>
-      </div>
-    </header>
-
-    <section class="active-chat-title" aria-label="Current chat">
-      <h2 data-testid="active-chat-title" [title]="activeChatTitle()">{{ activeChatTitleShown() }}</h2>
+      <h2 *ngIf="!managedEmbedding" data-testid="active-chat-title" [title]="activeChatTitle()">{{ activeChatTitleShown() }}</h2>
       <app-chat-activity-indicator [activity]="activityIndicator"></app-chat-activity-indicator>
       <button *ngIf="!managedEmbedding && !workspaceChat && currentSession && !transcriptReadOnly" mat-icon-button type="button"
         (click)="startEditSessionName(currentSession)" aria-label="Rename current chat"><mat-icon>edit</mat-icon></button>
+      <!-- Prominent Stop button during streaming -->
+      <button mat-stroked-button color="warn" type="button" class="stop-btn" (click)="cancelStreaming()" *ngIf="isStreaming"
+        title="Stop agent execution (Esc)" data-testid="header-stop-btn">
+        <mat-icon>stop</mat-icon>
+        Stop
+      </button>
       <form *ngIf="!managedEmbedding && !workspaceChat && currentSession && editingSessionId === currentSession.id"
         (ngSubmit)="saveSessionName(currentSession)">
         <textarea class="chat-name-input" aria-label="Chat title" name="chatTitle" [(ngModel)]="editingSessionName"></textarea>
@@ -1029,23 +934,20 @@
       </form>
     </section>
 
-    <app-chat-model-selector *ngIf="!managedEmbedding"
-      [sessionId]="currentSession?.id" [workingDirectory]="workingDirectory"
-      [outcome]="modelSelectorOutcome"
-      [busy]="!selectedAgent || isStreaming || isLoading || lifecycleBusy || transcriptReadOnly || isCompacting"
-      (modelSelected)="selectModel($event)" (thinkingSelected)="selectThinking($event)"
-      (authRequested)="openCliAuth($event)">
-    </app-chat-model-selector>
-
     <!-- Conversation Area -->
-    <div class="conversation-area" #conversationArea data-testid="conversation-area">
+    <div class="conversation-area" #conversationArea appStickyBottomScroll data-testid="conversation-area">
 
       <!-- Vendor account usage: visible readout for the CLI /usage command -->
       <div *ngIf="vendorUsage || vendorUsageLoading" class="live-command-output vendor-usage-panel"
         [class.failed]="vendorUsage && !vendorUsage.ok" data-testid="vendor-usage-panel" role="status" aria-live="polite">
         <div class="live-command-header">
-          <code>/usage — vendor account usage (not session tokens)</code>
+          <code>/usage — vendor account usage &amp; current-window share</code>
           <span class="vendor-usage-actions">
+            <button mat-button type="button" class="text-btn" (click)="showSessionCostQuota(true)"
+              [disabled]="!selectedAgent || transcriptReadOnly" data-testid="vendor-usage-quota-btn"
+              title="Show full fitted quota % breakdown for this session, its models, and its subagents (/cost quota session)">
+              Quota breakdown
+            </button>
             <button mat-icon-button type="button" (click)="showVendorUsage()" [disabled]="vendorUsageLoading || !selectedAgent"
               title="Fetch current vendor usage again" aria-label="Refresh vendor usage"><mat-icon>refresh</mat-icon></button>
             <button mat-icon-button type="button" (click)="vendorUsage = null; vendorUsageLoading = false"
@@ -1056,16 +958,32 @@
       </div>
 
       <!-- Viewport indicator: more messages above -->
-      <div *ngIf="hasMoreAbove" class="viewport-indicator above" [class.loading]="isLoadingMore">
-        <span *ngIf="isLoadingMore" class="loading-spinner-small">⟳</span>
-        <span *ngIf="!isLoadingMore" class="indicator-icon">▲</span>
-        <span *ngIf="isLoadingMore">Loading older messages...</span>
-        <span *ngIf="!isLoadingMore">Scroll up for older messages</span>
+      <div *ngIf="hasMoreAbove" class="viewport-indicator above" [class.loading]="isLoadingMore"
+        data-testid="load-older-messages">
+        <button type="button" class="load-older-btn" [disabled]="isLoadingMore || isStreaming"
+          (click)="loadOlderMessages()">
+          <span *ngIf="isLoadingMore" class="loading-spinner-small">⟳</span>
+          <span *ngIf="!isLoadingMore" class="indicator-icon">▲</span>
+          <span *ngIf="isLoadingMore">Loading older messages...</span>
+          <span *ngIf="!isLoadingMore">
+            Load older messages<ng-container *ngIf="remainingOlderTurns > 0"> ({{ remainingOlderTurns }} earlier)</ng-container>
+          </span>
+        </button>
+      </div>
+
+      <!-- Loading workspace transcript -->
+      <div *ngIf="messages.length === 0 && workspaceTranscriptLoading" class="welcome-message" role="status" data-testid="workspace-transcript-loading">
+        <p>Loading conversation transcript…</p>
       </div>
 
       <!-- Welcome message -->
-      <div *ngIf="messages.length === 0" class="welcome-message" data-testid="welcome-message">
-        <h3>💬 Chat</h3>
+      <div *ngIf="messages.length === 0 && !workspaceTranscriptLoading" class="welcome-message" data-testid="welcome-message">
+        <h3>💬 {{ externalNativeSourceLabel ? (externalNativeSourceLabel + ' Chat') : 'Chat' }}</h3>
+
+        <p *ngIf="externalNativeSourceLabel && !workspaceTranscriptFailed" data-testid="external-empty-transcript-note">
+          No readable local turns were found in this {{ externalNativeSourceLabel }} conversation's transcript file yet.
+          Send a message below to continue it in Kompile (or configure the {{ externalNativeSourceLabel }} CLI under 3rd-Party Harnesses).
+        </p>
 
         <p *ngIf="managedEmbedding">Type a message below to start chatting with {{ hostContext?.title }}.</p>
         <p *ngIf="!managedEmbedding && selectedAgent">
@@ -1135,11 +1053,19 @@
         <div class="no-agents-warning" *ngIf="!agentsLoading && (agentsError || getAvailableAgentCount() === 0)" data-testid="no-agents-warning">
           <span class="warning-icon">⚠</span>
           <div>
-            <strong>{{ agentsError ? 'Unable to load harness capabilities' : 'No harness personas available' }}</strong>
+            <strong>{{ isSetupRequiredError ? 'Chat provider setup required' : (agentsError ? 'Unable to load harness capabilities' : 'No harness personas available') }}</strong>
             <p *ngIf="agentsError" role="alert">{{ agentsError }}</p>
             <p *ngIf="!agentsError">The harness reported no available personas. Check the server's chat configuration and retry.</p>
-            <button mat-stroked-button type="button" (click)="refreshAgents()" data-testid="agents-retry"
-              title="Reload Kompile CLI harness capabilities">Retry</button>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">
+              <button *ngIf="!managedEmbedding" mat-flat-button color="primary" type="button"
+                (click)="openCliAuth()" data-testid="agents-open-auth"
+                title="Sign in or configure a chat provider in the web UI">Sign In &amp; Configure</button>
+              <button *ngIf="!managedEmbedding" mat-stroked-button type="button"
+                (click)="openCliAuth(undefined, 'harnesses')" data-testid="agents-open-harnesses"
+                title="Configure 3rd-party CLI harness install locations (Codex, Claude, Gemini, Antigravity)">3rd-Party Harnesses &amp; Paths</button>
+              <button mat-stroked-button type="button" (click)="refreshAgents()" data-testid="agents-retry"
+                title="Reload Kompile CLI harness capabilities">Retry</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1178,7 +1104,7 @@
         <div *ngIf="message.kind !== 'compaction'" class="message-bubble" data-testid="message-bubble" [attr.data-role]="message.role" [class.user-message]="message.role === 'user'"
           [class.bot-message]="message.role === 'assistant'"
           [class.system-message]="message.role === 'system'" [class.error-message]="message.error"
-          [class.cost-report-message]="isCostReport(message)"
+          [class.cost-report-message]="isCostReport(message) || isDashboardReport(message)"
           [class.streaming]="message.isStreaming">
 
           <div class="message-header">
@@ -1273,6 +1199,7 @@
                     <span class="tool-call-error" *ngIf="call.error">{{ call.error }}</span>
                     <span class="tool-call-dim" *ngIf="call.title">{{ call.title }}</span>
                     <span class="tool-call-dim" *ngIf="call.metadata">{{ call.metadata }}</span>
+                    <span class="tool-call-dim tool-call-duration" *ngIf="call.duration" data-testid="tool-call-duration">· {{ call.duration }}</span>
                     <span class="tool-call-dim tool-call-preview" *ngIf="call.preview">· {{ call.preview }}</span>
                   </summary>
                   <app-tool-call-chart *ngIf="call.chart" [chart]="call.chart"></app-tool-call-chart>
@@ -1320,10 +1247,16 @@
               </div>
             </div>
 
-            <!-- System/other messages: plain text fallback; the CLI's /cost report gets its own layout -->
+            <!-- System/other messages: plain text fallback; /cost and /dashboard reports get structured layouts -->
             <ng-container *ngIf="message.role !== 'assistant' && message.role !== 'user'">
-              <app-cost-report *ngIf="isCostReport(message); else plainSystemText" [text]="message.content"></app-cost-report>
-              <ng-template #plainSystemText><pre>{{ message.content }}</pre></ng-template>
+              <app-cost-report *ngIf="isCostReport(message); else maybeDashboardReport" [text]="message.content"></app-cost-report>
+              <ng-template #maybeDashboardReport>
+                <app-dashboard-report *ngIf="isDashboardReport(message); else plainSystemText"
+                  [command]="message.commandOutcome?.command"
+                  [text]="message.content"
+                  [data]="message.commandOutcome?.data"></app-dashboard-report>
+                <ng-template #plainSystemText><pre>{{ message.content }}</pre></ng-template>
+              </ng-template>
             </ng-container>
 
             <!-- CLI command outcomes render as plain status text; the interactive
@@ -1684,7 +1617,8 @@
                     </details>
                     <ng-template #childSection>
                       <div *ngIf="section.title" class="child-section-title">{{ section.title }}</div>
-                      <div *ngIf="section.kind === 'assistant'; else plainChildSection" class="md-rendered"
+                      <div *ngIf="section.kind === 'assistant' || section.kind === 'user'; else plainChildSection"
+                        class="md-rendered" [attr.data-kind]="section.kind"
                         [innerHTML]="renderHarnessMarkdown(view.id + ':' + block.key + ':' + section.id, section.content)"></div>
                       <ng-template #plainChildSection><pre class="harness-output" [attr.data-kind]="section.kind">{{ section.content }}</pre></ng-template>
                     </ng-template>
@@ -1724,9 +1658,15 @@
           <button mat-icon-button type="button" (click)="liveCommandOutput = null" title="Dismiss command output"
             aria-label="Dismiss command output"><mat-icon>close</mat-icon></button>
         </div>
-        <app-cost-report *ngIf="isCostCommand(liveCommandOutput.command) && liveCommandOutput.ok; else plainLiveOutput"
+        <app-cost-report *ngIf="isCostCommand(liveCommandOutput.command) && liveCommandOutput.ok; else maybeLiveDashboard"
           class="live-cost-report" [text]="liveCommandOutput.text"></app-cost-report>
-        <ng-template #plainLiveOutput><pre>{{ liveCommandOutput.text }}</pre></ng-template>
+        <ng-template #maybeLiveDashboard>
+          <app-dashboard-report *ngIf="isDashboardCommand(liveCommandOutput.command) && liveCommandOutput.ok; else plainLiveOutput"
+            class="live-cost-report"
+            [command]="liveCommandOutput.command"
+            [text]="liveCommandOutput.text"></app-dashboard-report>
+          <ng-template #plainLiveOutput><pre>{{ liveCommandOutput.text }}</pre></ng-template>
+        </ng-template>
       </div>
       <!-- Streaming indicator with stop button -->
       <div class="streaming-bar" *ngIf="isStreaming" data-testid="streaming-bar">
@@ -1810,7 +1750,7 @@
           role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-label="Chat message"
           [attr.aria-expanded]="slashSuggestions.length > 0"
           [attr.aria-controls]="slashSuggestions.length ? 'slash-command-menu' : null"
-          [attr.aria-activedescendant]="slashSuggestions.length ? 'slash-command-' + slashSelectedIndex : null" rows="2" [disabled]="transcriptReadOnly || isCompacting || isLoading || !selectedAgent"
+          [attr.aria-activedescendant]="slashSuggestions.length ? 'slash-command-' + slashSelectedIndex : null" rows="1" [disabled]="transcriptReadOnly || isCompacting || isLoading || !selectedAgent"
           data-testid="chat-input">
         </textarea>
         <button mat-mini-fab color="primary" type="button" class="send-btn" (click)="sendMessage()"
@@ -1836,6 +1776,124 @@
           🔗 Graph RAG
         </label>
       </div>
+    </div>
+
+    <!-- Chat configuration dock moved below the message composer -->
+    <div class="chat-bottom-config" *ngIf="!managedEmbedding" data-testid="chat-bottom-config">
+      <app-chat-model-selector
+        [sessionId]="currentSession?.id" [workingDirectory]="workingDirectory"
+        [active]="viewActive"
+        [outcome]="modelSelectorOutcome"
+        [busy]="!selectedAgent || isStreaming || isLoading || lifecycleBusy || transcriptReadOnly || isCompacting"
+        (modelSelected)="selectModel($event)" (thinkingSelected)="selectThinking($event)"
+        (authRequested)="openCliAuth($event)">
+      </app-chat-model-selector>
+
+      <header class="chat-header">
+        <div class="header-left">
+          <button mat-icon-button type="button" class="icon-btn" (click)="toggleSettings()" title="Settings"
+            aria-label="Settings" data-testid="settings-toggle-btn">
+            <mat-icon>settings</mat-icon>
+          </button>
+
+          <!-- Harness persona selector -->
+          <div class="inline-agent-selector">
+            <label class="selector-label">Persona:</label>
+            <select class="agent-select" data-testid="agent-select" [value]="selectedAgent?.name || ''"
+              (change)="selectAgent(agents[$any($event.target).selectedIndex - 1])" [disabled]="isStreaming">
+              <option value="" disabled>Select persona...</option>
+              <option *ngFor="let agent of agents" [value]="agent.name" [disabled]="!agent.available">
+                {{ getAgentIcon(agent.name) }} {{ agent.displayName }}
+                {{ agent.available ? '' : '✗' }}
+              </option>
+            </select>
+            <span class="agent-status" *ngIf="selectedAgent">
+              <span class="status-dot" [class.available]="selectedAgent.available"></span>
+            </span>
+          </div>
+
+          <!-- RAG indicator -->
+          <span class="rag-badge" *ngIf="ragEnabled" title="Document lookup is enabled">
+            📚 RAG
+          </span>
+
+          <!-- Graph RAG indicator -->
+          <span class="rag-badge" *ngIf="graphRagEnabled" title="Knowledge graph lookup is enabled ({{ graphRagSearchType }})">
+            🔗 Graph
+          </span>
+
+          <!-- Folder indicator -->
+          <span class="folder-badge" *ngIf="selectedFolder" title="Folder context active: {{ selectedFolder.name }}">
+            📁 {{ selectedFolder.name }}
+            <button mat-icon-button type="button" class="folder-clear-btn" (click)="clearFolderSelection(); $event.stopPropagation()"
+              title="Clear folder" aria-label="Clear folder"><mat-icon>close</mat-icon></button>
+          </span>
+
+          <!-- Folder toggle button (full server with RAG folders only) -->
+          <button *ngIf="!harnessBackendMode" mat-icon-button type="button" class="icon-btn folder-toggle-btn" (click)="toggleFolderSidebar()"
+            title="Toggle folder sidebar" aria-label="Toggle folder sidebar">
+            <mat-icon>folder_open</mat-icon>
+          </button>
+        </div>
+
+        <div class="header-right">
+          <!-- Session Token Usage -->
+          <span class="session-token-usage" *ngIf="getSessionTokenUsage().totalTokens > 0" title="Session token usage: {{ getSessionTokenUsage().totalInput }} input + {{ getSessionTokenUsage().totalOutput }} output">
+            <span class="token-usage-label">Tokens:</span>
+            <span class="token-usage-in" title="Input tokens">{{ formatTokenCount(getSessionTokenUsage().totalInput) }} in</span>
+            <span class="token-usage-sep">/</span>
+            <span class="token-usage-out" title="Output tokens">{{ formatTokenCount(getSessionTokenUsage().totalOutput) }} out</span>
+            <span class="token-usage-sep">/</span>
+            <span class="token-usage-total" title="Total tokens">{{ formatTokenCount(getSessionTokenUsage().totalTokens) }}</span>
+          </span>
+
+          <!-- Context window usage for the selected agent's model -->
+          <span class="context-usage" *ngIf="contextBudget && estimatedContextTokens > 0"
+            [class.context-usage-warn]="(contextUsagePercent || 0) >= 75"
+            title="Context usage: ~{{ formatTokenCount(estimatedContextTokens) }} of {{ formatTokenCount(contextBudget.inputBudgetTokens) }} input-budget tokens ({{ contextBudget.model }} — {{ formatTokenCount(contextBudget.contextWindow) }} window, source: {{ contextBudget.source }})">
+            Context: {{ formatTokenCount(estimatedContextTokens) }}/{{ formatTokenCount(contextBudget.inputBudgetTokens) }}
+            <ng-container *ngIf="contextUsagePercent !== null">({{ contextUsagePercent }}%)</ng-container>
+          </span>
+
+          <button mat-button type="button" class="text-btn" (click)="showVendorUsage()"
+            *ngIf="selectedAgent" [disabled]="vendorUsageLoading || transcriptReadOnly"
+            data-testid="vendor-usage-btn"
+            title="Read the selected vendor account's credits, usage windows, reset times, and current-window share, as /usage does in the terminal">
+            {{ vendorUsageLoading ? 'Usage…' : 'Usage' }}
+          </button>
+          <button mat-button type="button" class="text-btn" (click)="showSessionCostQuota(false)"
+            *ngIf="selectedAgent" [disabled]="transcriptReadOnly || (lifecycleBusy && !isStreaming)"
+            data-testid="session-cost-btn"
+            title="Show this chat session's model, subagent, and quota % breakdown (/cost session)">
+            Quota
+          </button>
+          <button mat-button type="button" class="text-btn" (click)="newChat()" *ngIf="!isStreaming"
+            title="Start a new conversation, as /clear does in the terminal">
+            <mat-icon>add</mat-icon>
+            New
+          </button>
+          <button mat-button type="button" class="text-btn" (click)="exportConversation()" *ngIf="messages.length > 0 && !isStreaming"
+            title="Download the conversation as a text file">
+            Export
+          </button>
+          <button mat-button type="button" class="text-btn" (click)="compactContext()" *ngIf="messages.length > 0 && !isStreaming"
+            [disabled]="isCompacting || transcriptReadOnly"
+            title="Summarize conversation to free context, as /compact does in the terminal — the model keeps a summary plus recent turns">
+            {{ isCompacting ? 'Compacting…' : 'Compact' }}
+          </button>
+          <button mat-button type="button" class="text-btn" (click)="clearConversation()" *ngIf="messages.length > 0" [disabled]="lifecycleBusy"
+            title="Confirm, then start a new conversation as /clear does in the terminal; this one stays in recent conversations">
+            Start fresh
+          </button>
+          <ng-container *ngIf="transcriptReadOnly">
+            <span>Read-only transcript — not a resumable browser conversation</span>
+            <button mat-stroked-button type="button" class="text-btn" (click)="continueAsNewConversation()" [disabled]="lifecycleBusy"
+              title="Copy text context into a fresh identity; does not resume the original session">
+              Continue as new conversation
+            </button>
+          </ng-container>
+        </div>
+      </header>
     </div>
 
   </main>

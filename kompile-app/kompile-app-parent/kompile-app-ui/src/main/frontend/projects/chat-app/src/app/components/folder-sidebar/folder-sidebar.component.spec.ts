@@ -21,6 +21,7 @@ import { of, throwError, Subject } from 'rxjs';
 import { MatDialog, MatDialogRef } from '@angular/material/dialog';
 
 import { FolderSidebarComponent } from './folder-sidebar.component';
+import { setRuntimeBackendModeForTests } from '@shared/services/config.service';
 import { FolderService } from '@shared/services/folder.service';
 import { ChatFolder } from '@shared/models/api-models';
 
@@ -114,6 +115,20 @@ describe('FolderSidebarComponent', () => {
     it('should call loadFolders on init', () => {
       fixture.detectChanges();
       expect(spies.folderServiceSpy.getFolders).toHaveBeenCalledTimes(1);
+    });
+
+    it('should skip /api/folders probe in slim harness backend mode', () => {
+      setRuntimeBackendModeForTests('harness');
+      try {
+        fixture.detectChanges();
+        expect(spies.folderServiceSpy.getFolders).not.toHaveBeenCalled();
+        component.loadFolders();
+        expect(spies.folderServiceSpy.getFolders).not.toHaveBeenCalled();
+        expect(component.folders).toEqual([]);
+        expect(component.isLoading).toBeFalse();
+      } finally {
+        setRuntimeBackendModeForTests(undefined);
+      }
     });
 
     it('should initialize with empty folders list', () => {

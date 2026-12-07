@@ -21,9 +21,17 @@ import java.util.Map;
 
 /** OpenAI Codex ChatGPT subscription OAuth with browser and headless device flows. */
 public final class OpenAiCodexOAuthFlow implements OAuthProviderFlow {
-    static final String PROVIDER_ID = "openai-codex";
+    public static final String PROVIDER_ID = "openai-codex";
 
-    static final String CLIENT_ID_ENV = "KOMPILE_OPENAI_CODEX_CLIENT_ID";
+    public static final String CLIENT_ID_ENV = "KOMPILE_OPENAI_CODEX_CLIENT_ID";
+    /**
+     * OpenAI's official public PKCE client id published by the open-source Codex CLI
+     * ({@code openai/codex}, {@code codex-rs/login/src/auth/manager.rs}). ChatGPT subscribers
+     * cannot register their own client id for this flow, so login and refresh default to it
+     * unless overridden via an injected value, {@code oauth-clients.json}, or
+     * {@link #CLIENT_ID_ENV}.
+     */
+    public static final String DEFAULT_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
     private static final String AUTH_BASE_URL = "https://auth.openai.com";
     private static final String AUTHORIZE_URL = AUTH_BASE_URL + "/oauth/authorize";
     private static final String TOKEN_URL = AUTH_BASE_URL + "/oauth/token";
@@ -54,19 +62,27 @@ public final class OpenAiCodexOAuthFlow implements OAuthProviderFlow {
         this.configuredClientId = configuredClientId;
     }
 
-    private String clientId() throws IOException {
-        return OAuthClientSettings.requireClientId(
-                configuredClientId, PROVIDER_ID, CLIENT_ID_ENV, displayName());
-    }
-
     /**
-     * Login-time resolution: prompts through the login's interaction when no
-     * registration exists anywhere and persists the answer; refresh keeps the
-     * non-interactive {@link #clientId()}.
+     * Resolves the public Codex OAuth client id without prompting: injected override ->
+     * {@code oauth-clients.json} override -> {@link #CLIENT_ID_ENV} -> {@link #DEFAULT_CLIENT_ID}.
      */
-    private String clientId(OAuthProviderFlow.Interaction interaction) throws IOException {
-        return OAuthClientSettings.requireClientIdInteractive(
-                configuredClientId, PROVIDER_ID, CLIENT_ID_ENV, displayName(), interaction);
+    private String clientId() {
+        if (configuredClientId != null && !configuredClientId.isBlank()) {
+            return configuredClientId.trim();
+        }
+        try {
+            OAuthClientSettings.ClientCredentials stored = OAuthClientSettings.create().read(PROVIDER_ID);
+            if (stored != null && stored.clientId() != null && !stored.clientId().isBlank()) {
+                return stored.clientId().trim();
+            }
+        } catch (IOException unreadable) {
+            // Fall through to environment / built-in public Codex client id.
+        }
+        String fromEnv = System.getenv(CLIENT_ID_ENV);
+        if (fromEnv != null && !fromEnv.isBlank()) {
+            return fromEnv.trim();
+        }
+        return DEFAULT_CLIENT_ID;
     }
 
     @Override
@@ -119,7 +135,7 @@ public final class OpenAiCodexOAuthFlow implements OAuthProviderFlow {
 
     private ManagedCredential loginBrowser(LoginOptions options, Interaction interaction)
             throws IOException, InterruptedException {
-        String clientId = clientId(interaction);
+        String clientId = clientId();
         OAuthSupport.Pkce pkce = OAuthSupport.generatePkce();
         String state = OAuthSupport.randomState();
         URI redirectUri = URI.create(BROWSER_REDIRECT_URI);
@@ -179,7 +195,7 @@ public final class OpenAiCodexOAuthFlow implements OAuthProviderFlow {
 
     private ManagedCredential loginDevice(Interaction interaction)
             throws IOException, InterruptedException {
-        String clientId = clientId(interaction);
+        String clientId = clientId();
         OAuthSupport.Response response = http.send(new OAuthSupport.Request(
                 "POST",
                 URI.create(DEVICE_USER_CODE_URL),

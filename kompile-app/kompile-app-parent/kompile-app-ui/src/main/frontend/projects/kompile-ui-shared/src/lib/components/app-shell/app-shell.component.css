@@ -322,16 +322,28 @@ header {
 /* Chat scrolls inside its panes, not below the viewport. Other personas keep their page layout. */
 :host(.chat-shell) { display:flex; flex-direction:column; height:100dvh; min-height:0; }
 :host(.chat-shell) .app-container { flex:1; min-height:0; }
-:host(.chat-shell) header, :host(.chat-shell) nav, :host(.chat-shell) app-index-status-banner { flex-shrink:0; }
-:host(.chat-shell) main { box-sizing:border-box; }
+:host(.chat-shell) header { padding:2px 12px; min-height:36px; }
+:host(.chat-shell) header, :host(.chat-shell) nav { flex-shrink:0; }
+:host(.chat-shell) ::ng-deep nav .mat-mdc-tab-link { height:32px; min-height:32px; }
+:host(.chat-shell) main { box-sizing:border-box; max-width:none; width:100%; }
+:host(.chat-shell) main:has(> app-chat-workspace),
+:host(.chat-shell) main:has(> app-unified-chat) {
+  display:flex;
+  flex-direction:column;
+  margin:0;
+  padding:0;
+  overflow:hidden;
+}
 
-/* Narrow or short viewports: pinned to the viewport, the wrapped header, tabs and chat controls
-   leave the conversation a sliver and nothing outside it can scroll. The whole page scrolls
-   instead (the conversation keeps its own bounded scroll box), and the tall wrapped header
-   scrolls away rather than sticking over the content. */
+/* Narrow or short viewports: keep the chat shell edge-to-edge with minimal top chrome so the
+   conversation and composer dominate the viewport while still allowing page scroll below. */
 @media (max-width: 768px), (max-height: 560px) {
   :host(.chat-shell) { height:auto; min-height:100vh; min-height:100dvh; }
-  :host(.chat-shell) header { position:static; }
+  :host(.chat-shell) header { position:static; padding:4px 10px; }
+  :host(.chat-shell) main:has(> app-chat-workspace),
+  :host(.chat-shell) main:has(> app-unified-chat) {
+    overflow:visible;
+  }
 }
 
 /* Keep the shared shell usable without removing or hiding navigation. */
@@ -414,113 +426,197 @@ header {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════════ */
-/* MOBILE BOTTOM NAVIGATION BAR (<= 768px when navItems supply icons)              */
+/* MOBILE / COMPACT BOTTOM NAVIGATION BAR                                          */
+/* Shown on mobile/narrow/short viewports OR when the sidebar bar is collapsed.    */
+/* Hides the top toolbar (<header>) and top tab menu (.desktop-nav-bar).           */
 /* ═══════════════════════════════════════════════════════════════════════════════ */
 
 .mobile-bottom-nav {
   display: none;
+  align-items: stretch;
+  background-color: var(--bg-header);
+  border-top: 1px solid var(--border-color);
+  box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.12);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
 }
 
-@media (max-width: 768px) {
-  .desktop-nav-bar {
-    display: none;
+.mobile-bottom-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.mobile-bottom-link {
+  flex: 1 0 64px;
+  min-height: 54px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  text-decoration: none;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.15;
+  position: relative;
+  transition: color var(--transition-fast), background-color var(--transition-fast);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.mobile-bottom-action {
+  background: transparent;
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.mobile-bottom-link:hover {
+  color: var(--color-primary, #1976d2);
+}
+
+.mobile-bottom-link.active {
+  color: var(--color-primary, #1976d2);
+  font-weight: 600;
+}
+
+.mobile-bottom-link.active::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 16%;
+  right: 16%;
+  height: 3px;
+  border-radius: 0 0 3px 3px;
+  background: var(--color-primary, #1976d2);
+}
+
+.mobile-nav-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mobile-bottom-link mat-icon {
+  font-size: 22px;
+  width: 22px;
+  height: 22px;
+}
+
+.mobile-nav-label {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-nav-badge {
+  position: absolute;
+  top: -4px;
+  right: -10px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: #ff5722;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Desktop sidebar collapsed: switch to the bottom options bar and hide top toolbar + top menu. */
+.app-container.has-mobile-nav:has(.workspace.sidebar-collapsed) > header,
+.app-container.has-mobile-nav:has(.workspace.sidebar-collapsed) > .desktop-nav-bar,
+.app-container.has-mobile-nav:has(.history-sidebar.collapsed) > header,
+.app-container.has-mobile-nav:has(.history-sidebar.collapsed) > .desktop-nav-bar {
+  display: none !important;
+}
+
+.app-container.has-mobile-nav:has(.workspace.sidebar-collapsed) > .mobile-bottom-nav,
+.app-container.has-mobile-nav:has(.history-sidebar.collapsed) > .mobile-bottom-nav {
+  display: flex;
+  position: static;
+  flex-shrink: 0;
+}
+
+/* Narrowed / half-screen / collapsed browser window (<= 1180px, where the Staging/Model Status
+   top toolbar no longer fits on one row): hide top toolbar + top menu and dock the options bar
+   cleanly at the bottom of the flex container. */
+@media (max-width: 1180px) {
+  .app-container.has-mobile-nav > header,
+  .app-container.has-mobile-nav > .desktop-nav-bar {
+    display: none !important;
+  }
+
+  .app-container.has-mobile-nav > .mobile-bottom-nav {
+    display: flex;
+    position: static;
+    flex-shrink: 0;
+  }
+}
+
+.desktop-compact-nav-items {
+  display: contents;
+}
+
+.mobile-compact-nav-items {
+  display: none;
+}
+
+.mobile-more-badge {
+  margin-left: 6px;
+  font-size: 0.78rem;
+  color: #ff5722;
+  font-weight: 600;
+}
+
+/* Mobile or short window: keep top toolbar + top menu hidden and pin options bar to viewport bottom. */
+@media (max-width: 768px), (max-height: 640px) {
+  .app-container.has-mobile-nav > header,
+  .app-container.has-mobile-nav > .desktop-nav-bar {
+    display: none !important;
   }
 
   .app-container.has-mobile-nav main {
     padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px));
   }
 
-  .mobile-bottom-nav {
+  :host(.chat-shell) .app-container.has-mobile-nav main:has(> app-chat-workspace),
+  :host(.chat-shell) .app-container.has-mobile-nav main:has(> app-unified-chat) {
+    padding: 0 0 calc(60px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .app-container.has-mobile-nav > .mobile-bottom-nav,
+  .app-container.has-mobile-nav:has(.workspace.sidebar-collapsed) > .mobile-bottom-nav,
+  .app-container.has-mobile-nav:has(.history-sidebar.collapsed) > .mobile-bottom-nav {
     position: fixed;
     left: 0;
     right: 0;
     bottom: 0;
     z-index: 1000;
     display: flex;
-    align-items: stretch;
-    background-color: var(--bg-header);
-    border-top: 1px solid var(--border-color);
-    box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.12);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
   }
+}
 
-  .mobile-bottom-nav::-webkit-scrollbar {
+/* Mobile phone width (<= 768px): hide the expandable left project-explorer rail and switch
+   the bottom bar to the focused 4-option bar (Chat / Chats / Settings / More). */
+@media (max-width: 768px) {
+  .app-container.has-mobile-nav app-project-explorer {
     display: none;
   }
 
-  .mobile-bottom-link {
-    flex: 1 0 68px;
-    min-height: 56px;
-    padding: 6px 8px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 2px;
-    text-decoration: none;
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 1.15;
-    position: relative;
-    transition: color var(--transition-fast), background-color var(--transition-fast);
-    -webkit-tap-highlight-color: transparent;
+  .desktop-compact-nav-items {
+    display: none;
   }
 
-  .mobile-bottom-link.active {
-    color: var(--color-primary, #1976d2);
-    font-weight: 600;
-  }
-
-  .mobile-bottom-link.active::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 16%;
-    right: 16%;
-    height: 3px;
-    border-radius: 0 0 3px 3px;
-    background: var(--color-primary, #1976d2);
-  }
-
-  .mobile-nav-icon-wrap {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .mobile-bottom-link mat-icon {
-    font-size: 22px;
-    width: 22px;
-    height: 22px;
-  }
-
-  .mobile-nav-label {
-    max-width: 72px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .mobile-nav-badge {
-    position: absolute;
-    top: -4px;
-    right: -10px;
-    min-width: 16px;
-    height: 16px;
-    padding: 0 4px;
-    border-radius: 8px;
-    background: #ff5722;
-    color: #fff;
-    font-size: 10px;
-    font-weight: 700;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+  .mobile-compact-nav-items {
+    display: contents;
   }
 }

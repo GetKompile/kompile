@@ -20,6 +20,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -59,6 +60,15 @@ public class CursorAdapter implements ChatSourceAdapter {
     }
 
     protected Path cursorRoot() {
+        var override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            Path p = override.get();
+            Path nestedUser = p.resolve("User");
+            if (Files.isDirectory(nestedUser)) {
+                return nestedUser;
+            }
+            return p;
+        }
         return ChatAdapterSupport.userConfigDir().resolve("Cursor").resolve("User");
     }
 

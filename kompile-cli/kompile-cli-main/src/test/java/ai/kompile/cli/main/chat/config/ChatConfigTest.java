@@ -87,6 +87,12 @@ class ChatConfigTest {
             assertNotNull(spin);
             assertTrue(spin.isManagedBySpin());
             assertEquals("spin-model", spin.getModel());
+            // Saving a spin-loaded config to global storage must never pollute ~/.kompile/chat-config.json with managedBySpin.
+            spin.saveGlobal();
+            ChatConfig globalAfterSpinSave = ChatConfig.loadGlobal();
+            assertNotNull(globalAfterSpinSave);
+            assertFalse(globalAfterSpinSave.isManagedBySpin());
+            assertTrue(spin.isManagedBySpin());
         } finally {
             System.setProperty("user.home", originalHome);
             System.setProperty("user.dir", originalDir);

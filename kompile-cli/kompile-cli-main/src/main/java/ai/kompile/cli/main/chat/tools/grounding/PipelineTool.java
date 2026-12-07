@@ -166,6 +166,12 @@ public final class PipelineTool implements CliTool {
         for (String key : List.of("provider", "modelId", "thinking", "prompt", "systemPrompt", "outputFormat")) {
             chatProperties.putObject(key).put("type", "string");
         }
+        chatProperties.putObject("promptCacheKey").put("type", "string")
+                .put("description", "Optional prompt-cache session affinity key (propagated as OpenAI prompt_cache_key or provider-equivalent session header). Keys exceeding the provider budget are deterministically SHA-256 hashed.");
+        ArrayNode retentionValues = chatProperties.putObject("promptCacheRetention").put("type", "string")
+                .put("description", "Optional request-scoped prompt-cache retention policy (none, short, or long); omission inherits host chat policy.")
+                .putArray("enum");
+        List.of("none", "short", "long").forEach(retentionValues::add);
         chatProperties.putObject("thinking").put("description",
                 "Optional request-scoped provider-native thinking/effort value; omission inherits host chat policy.");
         chatProperties.putObject("provider").put("type", "string")
@@ -264,6 +270,12 @@ public final class PipelineTool implements CliTool {
                 .put("description", "Request definitions override portable/project defaults. CHAT_MODEL definitions use source=chat, provider and modelId; never credentials or artifact paths.");
         inputProperties.putObject("modelId").put("type", "string");
         inputProperties.putObject("modelSetId").put("type", "string");
+        inputProperties.putObject("promptCacheKey").put("type", "string")
+                .put("description", "Optional per-run CHAT_MODEL prompt-cache session affinity key; overrides processor.promptCacheKey for this run.");
+        ArrayNode inputRetentions = inputProperties.putObject("promptCacheRetention").put("type", "string")
+                .put("description", "Optional per-run CHAT_MODEL prompt-cache retention override (none, short, or long).")
+                .putArray("enum");
+        List.of("none", "short", "long").forEach(inputRetentions::add);
 
         ObjectNode modelRuntime = properties.putObject("modelRuntime");
         modelRuntime.put("type", "object")
@@ -1006,7 +1018,8 @@ public final class PipelineTool implements CliTool {
             // The crawl projection supplies bookkeeping alongside the executable processor.
             hostProcessor.keySet().retainAll(Set.of("provider", "modelId", "modelSource", "thinking", "prompt", "systemPrompt",
                     "outputFormat", "operation", "jsonSchema", "maxInputChars", "maxResponseChars", "maxImageBytes",
-                    "pdfRenderDpi", "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes"));
+                    "pdfRenderDpi", "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes",
+                    "promptCacheKey", "promptCacheRetention"));
             hostProcessor.putAll(nodeObject(processor));
             for (String field : List.of("registeredBy", "modelBindings", "modelDefinitions", "registeredModelDefinitions", "modelRefs")) {
                 hostProcessor.remove(field);
@@ -1129,7 +1142,8 @@ public final class PipelineTool implements CliTool {
             Map<String, Object> processor = new LinkedHashMap<>();
             for (String key : List.of("provider", "modelId", "modelSource", "thinking", "prompt", "systemPrompt", "outputFormat",
                     "operation", "jsonSchema", "maxInputChars", "maxResponseChars", "maxImageBytes", "pdfRenderDpi",
-                    "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes")) {
+                    "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes",
+                    "promptCacheKey", "promptCacheRetention")) {
                 if (registeredOptions.containsKey(key)) processor.put(key, registeredOptions.get(key));
             }
             // A local registration may supply model defaults to a managed host definition, but
@@ -1142,6 +1156,8 @@ public final class PipelineTool implements CliTool {
             }
             processor.putAll(prepared.getProcessor());
             if (input.get("modelId") != null) processor.put("modelId", input.get("modelId"));
+            if (input.get("promptCacheKey") != null) processor.put("promptCacheKey", input.get("promptCacheKey"));
+            if (input.get("promptCacheRetention") != null) processor.put("promptCacheRetention", input.get("promptCacheRetention"));
             prepared.setProcessor(processor);
             requireValid(prepared);
             validateChatInput(prepared, input);
@@ -1240,7 +1256,8 @@ public final class PipelineTool implements CliTool {
 
     private static void validateChatInput(UnifiedPipelineDefinition definition, Map<String, Object> input) {
         for (String field : input.keySet()) {
-            if (!Set.of("text", "filePath", "path", "modelBindings", "modelDefinitions", "modelRefs", "modelId", "modelSetId").contains(field)) {
+            if (!Set.of("text", "filePath", "path", "modelBindings", "modelDefinitions", "modelRefs", "modelId",
+                    "modelSetId", "promptCacheKey", "promptCacheRetention").contains(field)) {
                 throw new IllegalArgumentException("Unsupported CHAT_MODEL input field: " + field + "; tensor inputs are not supported");
             }
         }
@@ -1248,6 +1265,15 @@ public final class PipelineTool implements CliTool {
             if (input.containsKey(key) && (!(input.get(key) instanceof String text) || text.isBlank())) {
                 throw new IllegalArgumentException("CHAT_MODEL input." + key + " must be a non-empty string");
             }
+        }
+        for (String key : List.of("promptCacheKey", "promptCacheRetention")) {
+            if (input.containsKey(key) && input.get(key) != null
+                    && (!(input.get(key) instanceof String text) || text.isBlank())) {
+                throw new IllegalArgumentException("CHAT_MODEL input." + key + " must be a non-empty string");
+            }
+        }
+        if (input.get("promptCacheRetention") instanceof String retention && !retention.isBlank()) {
+            NativeChatModels.normalizePromptCacheRetention(retention);
         }
         boolean text = input.containsKey("text");
         boolean file = input.containsKey("filePath") || input.containsKey("path");

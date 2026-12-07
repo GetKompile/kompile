@@ -19,6 +19,8 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 
+import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -188,6 +190,27 @@ class ProjectLocalLearningSubprocessExecutorTest {
                 command.get(cpIdx + 2));
         assertEquals(args.toAbsolutePath().normalize().toString(), command.get(cpIdx + 3));
         assertFalse(command.contains("--subprocess=learning"));
+    }
+
+    @Test
+    void shadedLocalRuntimeJarWithNd4jBackendServiceIsDetectedWithoutCpuFilename() throws Exception {
+        Path shadedRuntime = tempDir.resolve("kompile-local-runtime.jar");
+        try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(shadedRuntime))) {
+            output.putNextEntry(new JarEntry("META-INF/services/org.nd4j.linalg.factory.Nd4jBackend"));
+            output.write("org.nd4j.linalg.vulkan.VulkanBackend\n".getBytes(StandardCharsets.UTF_8));
+            output.closeEntry();
+        }
+        Path emptyJar = tempDir.resolve("kompile-cli-harness.jar");
+        try (JarOutputStream output = new JarOutputStream(Files.newOutputStream(emptyJar))) {
+            output.putNextEntry(new JarEntry("META-INF/MANIFEST.MF"));
+            output.write("Manifest-Version: 1.0\n".getBytes(StandardCharsets.UTF_8));
+            output.closeEntry();
+        }
+
+        assertTrue(ProjectLocalLearningSubprocessExecutor.classpathProvidesNd4jBackend(
+                emptyJar + File.pathSeparator + shadedRuntime));
+        assertFalse(ProjectLocalLearningSubprocessExecutor.classpathProvidesNd4jBackend(
+                emptyJar.toString()));
     }
 
     @Test

@@ -21,6 +21,8 @@ import {
   SubagentRoute
 } from '@shared/models/api-models';
 import { LocalAgentChatService, SessionConfigSnapshot, TimelineFollowEvent } from '@shared/services/local-agent-chat.service';
+import { isHarnessBackendMode } from '@shared/services/config.service';
+import { ModelStatusIndicatorComponent } from '@shared/components/model-status-indicator/model-status-indicator.component';
 import {
   ChatRouteFieldsComponent, ChatSetupCatalog, ChatSetupSelection, Choice, clearRouteDependents, mergeRouteCatalog
 } from '../chat-route-fields/chat-route-fields.component';
@@ -110,7 +112,8 @@ export interface CommandConfigDialogData {
   selector: 'app-command-config-dialog',
   standalone: true,
   imports: [CommonModule, FormsModule, MatDialogModule, MatButtonModule, MatIconModule, MatProgressBarModule,
-    ChatRouteFieldsComponent, DurableSubagentsComponent, TaskReportsComponent, SafetySettingsComponent],
+    ChatRouteFieldsComponent, DurableSubagentsComponent, TaskReportsComponent, SafetySettingsComponent,
+    ModelStatusIndicatorComponent],
   template: `
     <div class="command-config">
       <h2 mat-dialog-title>Session Configuration</h2>
@@ -618,6 +621,21 @@ export interface CommandConfigDialogData {
           </ng-container>
         </section>
 
+        <!-- Model & Staging Status (full backend only; moved here from the top toolbar) -->
+        <section class="cc-section" *ngIf="!harnessMode" data-testid="model-staging-status-section">
+          <header class="cc-section-header">
+            <span class="cc-title">Model &amp; Staging Status</span>
+            <button mat-stroked-button type="button" class="cc-fast-toggle"
+              (click)="showModelStatus = !showModelStatus">
+              {{ showModelStatus ? 'Hide status' : 'Show status' }}
+            </button>
+          </header>
+          <p class="cc-hint" *ngIf="!showModelStatus">Inspect Staging Service connection, available Encoders/Cross-Encoders, active embedding model, and restart governor.</p>
+          <div class="cc-model-status-mount" *ngIf="showModelStatus">
+            <app-model-status-indicator persona="chat" (openStaging)="openStagingSettings()"></app-model-status-indicator>
+          </div>
+        </section>
+
         <!-- New conversation -->
         <section class="cc-section">
           <header class="cc-section-header">
@@ -682,6 +700,7 @@ export interface CommandConfigDialogData {
 
     .cc-section { border: 1px solid var(--border-color, #ddd); border-radius: 8px; padding: 10px 12px; }
     .cc-section-header { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .cc-model-status-mount { margin-top: 6px; overflow-x: auto; }
     .cc-title { font-weight: 600; }
     .cc-meta { color: var(--text-tertiary, #888); font-size: 0.8em; }
 
@@ -796,6 +815,8 @@ export class CommandConfigDialogComponent implements OnInit, OnDestroy {
   refreshing = false;
   /** Human-readable error when the quiet snapshot could not be fetched. */
   loadError: string | null = null;
+  readonly harnessMode = isHarnessBackendMode();
+  showModelStatus = false;
   private readonly destroyed = new Subject<void>();
   /** The Tasks panel's Follow: this chat's journal over SSE; none without a session id. */
   readonly timelineFollower: (() => Observable<TimelineFollowEvent>) | null;

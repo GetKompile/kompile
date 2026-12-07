@@ -317,6 +317,15 @@ export class ToolCallCatalogComponent implements OnInit {
     }
   }
 
+  formatDuration(ms: number | undefined): string {
+    if (ms == null || !Number.isFinite(ms) || ms <= 0) return '—';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+    const mins = Math.floor(ms / 60_000);
+    const secs = Math.floor((ms % 60_000) / 1000);
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+
   formatTimestamp(ts: string): string {
     if (!ts) return '';
     try {

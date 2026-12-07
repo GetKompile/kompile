@@ -17,10 +17,43 @@ final class ToolInsightDetails {
     private final Path directory;
     private final long budget;
     private final Map<String, ObjectNode> sessions = new HashMap<>();
+    private final Map<String, Map<String, String>> inputSummaries = new HashMap<>();
 
     ToolInsightDetails(Path toolCalls, long budget) {
         directory = toolCalls == null ? null : toolCalls.toAbsolutePath().normalize();
         this.budget = Math.max(1, budget);
+    }
+
+    /** Exact invocationId lookup of the catalog's bounded input/path summary (scanned once per session). */
+    String inputSummary(String session, String invocation) {
+        if (directory == null || !ToolInvocationDetails.safeId(session) || !ToolInvocationDetails.safeId(invocation)) {
+            return null;
+        }
+        Map<String, String> byId = inputSummaries.computeIfAbsent(session, this::loadInputSummaries);
+        return byId.get(invocation);
+    }
+
+    private Map<String, String> loadInputSummaries(String session) {
+        Map<String, String> map = new HashMap<>();
+        Path file = directory.resolve(session + ".jsonl");
+        if (!Files.isRegularFile(file) || Files.isSymbolicLink(file)) return map;
+        try {
+            TailLines.newestFirst(file, budget, (bytes, start, length) -> {
+                try {
+                    var row = JSON.readTree(bytes, start, length);
+                    if (!row.isObject()) return true;
+                    String summary = row.path("toolInputSummary").asText("").strip();
+                    if (summary.isEmpty()) summary = row.path("summary").asText("").strip();
+                    if (summary.isEmpty()) return true;
+                    String id = row.path("id").asText("");
+                    if (!id.isBlank()) map.putIfAbsent(id, summary);
+                    String usageInv = row.path("usage").path("invocationId").asText("");
+                    if (!usageInv.isBlank()) map.putIfAbsent(usageInv, summary);
+                } catch (IOException | RuntimeException ignored) { }
+                return true;
+            });
+        } catch (IOException ignored) { }
+        return map;
     }
 
     ObjectNode session(String id) {

@@ -15,6 +15,7 @@
  */
 package ai.kompile.graph.reasoning.subgraph;
 
+import ai.kompile.graph.reasoning.fol.ReasoningGraphKnowledgeBase;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.MutableReasoningGraph;
@@ -247,11 +248,16 @@ public final class SubgraphMaterializer {
             }
         }
 
-        // Type-based implicit seeds
+        // Type-based implicit seeds (multi-typing, ontology subsumption, and >= 0.5 fuzzy types)
         Set<String> seedTypes = spec.seedEntityTypes();
         if (!seedTypes.isEmpty()) {
+            ReasoningGraphKnowledgeBase kb = ReasoningGraphKnowledgeBase.withOntology(source);
+            Set<String> matchedIds = new LinkedHashSet<>();
+            for (String seedType : seedTypes) {
+                matchedIds.addAll(kb.getEntitiesOfType(seedType, 0.5));
+            }
             for (GraphEntity entity : source.entities()) {
-                if (seedTypes.contains(entity.type()) && !visited.contains(entity.id())) {
+                if (matchedIds.contains(entity.id()) && !visited.contains(entity.id())) {
                     // Respect maxNodes cap even for seeds
                     int maxNodes = spec.maxNodes();
                     if (maxNodes > 0 && visited.size() >= maxNodes) break;

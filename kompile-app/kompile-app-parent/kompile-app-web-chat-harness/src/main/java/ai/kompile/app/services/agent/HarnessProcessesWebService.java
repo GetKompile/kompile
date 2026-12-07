@@ -33,7 +33,10 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -51,7 +54,11 @@ public class HarnessProcessesWebService {
             "runtime", "subprocess", "subprocesses", "lsp");
     private static final Set<String> VALID_LOG_MODES = Set.of("tail", "read", "search", "grep");
     private static final int DEFAULT_TIMEOUT_SECONDS = 30;
+    private static final long READ_CACHE_TTL_MS = 4_000L;
+    private static final int MAX_READ_CACHE_ENTRIES = 64;
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+
+    private record CachedNode(ObjectNode value, long expiresAtMs) { }
 
     @FunctionalInterface
     public interface CommandRunner {
@@ -61,21 +68,36 @@ public class HarnessProcessesWebService {
     public record CommandOutcome(int exitCode, String stdout, String stderr) { }
 
     private final CommandRunner runner;
+    private final boolean enableReadCache;
+    private final boolean useWarmWorker;
+    private final Map<String, CachedNode> readCache = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<ObjectNode>> inFlightReads = new ConcurrentHashMap<>();
+    @Autowired(required = false) private HarnessAuthWebService authWorker;
 
     @Autowired
     public HarnessProcessesWebService() {
-        this(HarnessProcessesWebService::runViaResolvedLauncher);
+        this(HarnessProcessesWebService::runViaResolvedLauncher, true, true);
     }
 
     public HarnessProcessesWebService(CommandRunner runner) {
+        this(runner, false, false);
+    }
+
+    HarnessProcessesWebService(CommandRunner runner, boolean enableReadCache, boolean useWarmWorker) {
         this.runner = runner;
+        this.enableReadCache = enableReadCache;
+        this.useWarmWorker = useWarmWorker;
+    }
+
+    void setAuthWorker(HarnessAuthWebService authWorker) {
+        this.authWorker = authWorker;
     }
 
     public ObjectNode list(String workingDirectory, String state, String kind) throws IOException {
         Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
         String validState = normalizeEnum(state, VALID_STATES, "all", "state");
         String validKind = normalizeEnum(kind, VALID_KINDS, "all", "kind");
-        return runJson(List.of(
+        return runCachedReadJson(List.of(
                 "processes", "list",
                 "--working-dir", dir.toString(),
                 "--state", validState,
@@ -184,31 +206,37 @@ public class HarnessProcessesWebService {
         if (force) {
             args.add("--force");
         }
-        return runJson(args);
+        ObjectNode out = runJson(args);
+        readCache.clear();
+        return out;
     }
 
     public ObjectNode cleanup(String workingDirectory) throws IOException {
         Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
-        return runJson(List.of(
+        ObjectNode out = runJson(List.of(
                 "processes", "cleanup",
                 "--working-dir", dir.toString(),
                 "--json"));
+        readCache.clear();
+        return out;
     }
 
     public ObjectNode getProcessConfig() throws IOException {
-        return runJson(List.of("processes", "config", "--json"));
+        return runCachedReadJson(List.of("processes", "config", "--json"));
     }
 
     public ObjectNode saveProcessConfig(JsonNode draft) throws IOException {
         if (draft == null || !draft.isObject()) {
             throw new IllegalArgumentException("Process limits payload must be a JSON object");
         }
-        return runJsonWithTempPayload("processes", "config-set", draft);
+        ObjectNode out = runJsonWithTempPayload("processes", "config-set", draft);
+        readCache.clear();
+        return out;
     }
 
     public ObjectNode listSubagents(String workingDirectory) throws IOException {
         Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
-        return runJson(List.of(
+        return runCachedReadJson(List.of(
                 "processes", "subagents",
                 "--working-dir", dir.toString(),
                 "--json"));
@@ -238,7 +266,9 @@ public class HarnessProcessesWebService {
         if (draft == null || !draft.isObject()) {
             throw new IllegalArgumentException("Subagent config payload must be a JSON object");
         }
-        return runJsonWithTempPayload("processes", "subagent-config-save", draft);
+        ObjectNode out = runJsonWithTempPayload("processes", "subagent-config-save", draft);
+        readCache.clear();
+        return out;
     }
 
     private ObjectNode runJsonWithTempPayload(String cmd, String subcmd, JsonNode payload) throws IOException {
@@ -256,8 +286,54 @@ public class HarnessProcessesWebService {
         }
     }
 
+    private ObjectNode runCachedReadJson(List<String> args) throws IOException {
+        if (!enableReadCache) {
+            return runJson(args);
+        }
+        String key = String.join("\0", args);
+        long now = System.currentTimeMillis();
+        CachedNode cached = readCache.get(key);
+        if (cached != null && now < cached.expiresAtMs()) {
+            return cached.value().deepCopy();
+        }
+        CompletableFuture<ObjectNode> probe = new CompletableFuture<>();
+        CompletableFuture<ObjectNode> existing = inFlightReads.putIfAbsent(key, probe);
+        if (existing != null) {
+            try {
+                return existing.join().deepCopy();
+            } catch (RuntimeException ignored) {
+                // Fall through to execute directly if the coalesced call failed.
+            }
+        }
+        try {
+            ObjectNode result = runJson(args);
+            if (result != null && result.path("ok").asBoolean(true)) {
+                if (readCache.size() >= MAX_READ_CACHE_ENTRIES) {
+                    readCache.clear();
+                }
+                readCache.put(key, new CachedNode(result.deepCopy(), System.currentTimeMillis() + READ_CACHE_TTL_MS));
+            }
+            probe.complete(result);
+            return result.deepCopy();
+        } catch (IOException | RuntimeException failure) {
+            probe.completeExceptionally(failure);
+            throw failure;
+        } finally {
+            inFlightReads.remove(key, probe);
+        }
+    }
+
     private ObjectNode runJson(List<String> args) throws IOException {
-        CommandOutcome outcome = runner.run(args, DEFAULT_TIMEOUT_SECONDS);
+        CommandOutcome outcome = null;
+        if (useWarmWorker && authWorker != null) {
+            HarnessAuthWebService.CliWorkerResult warm = authWorker.runCliCommand(args, DEFAULT_TIMEOUT_SECONDS);
+            if (warm != null) {
+                outcome = new CommandOutcome(warm.exitCode(), warm.stdout(), warm.stderr());
+            }
+        }
+        if (outcome == null) {
+            outcome = runner.run(args, DEFAULT_TIMEOUT_SECONDS);
+        }
         ObjectNode parsed = extractJsonObject(outcome.stdout());
         if (parsed != null) {
             if (!parsed.has("ok")) {

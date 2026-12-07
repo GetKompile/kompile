@@ -129,11 +129,12 @@ Everything persists in `~/.kompile/config/subagent-config.json`. Once configured
 - **`SubagentAdmission`** refuses dispatches that violate your bans or concurrency caps.
 - Resumed durable children (`subagent_resume`) **keep their cumulative spend totals** — only you can grant a fresh budget via `/subagent-config refresh <subagent-id>`.
 
-### Add failover ladders before you hit a quota wall
+### Switch vendors mid-conversation or add failover ladders
 
-Configure backup rungs so a quota limit or transient outage switches smoothly at the request boundary instead of interrupting your session:
+You can switch vendors, credentials, or models live at any point in a session with `/auth` (`/provider`) — or `/model <vendor>:<model>` in the Web Harness — while keeping your transcript and owned background tasks intact. To automate quota handoffs before hitting a limit, configure backup rungs so a quota wall switches smoothly at a replay-safe request boundary:
 
 ```text
+/auth                         # Switch vendor, auth route, credential, and model live mid-chat
 /model failover               # Main chat failover ladder (SessionModelLadder)
 /subagent-config failover     # Independent subagent failover ladder
 ```
@@ -156,14 +157,14 @@ With skills, roles, and cost-capped subagents in place, you can run structured m
 
 - **Keep long sessions clean**: Tune `/auto-compact` so multi-hour threads summarize gracefully before hitting context ceilings.
 - **Reclaim disk space periodically**: Run `/gc` (dry-run report first, then `/gc run --yes`) or audit visually in the Web Harness **`/storage`** tab.
-- **Pick up effortlessly**: Use `kompile chat --continue`, `kompile resume`, or `kompile resume-all` after terminal crashes or reboots ([Import & Resume](../concepts/import-and-resume.md)).
+- **Pick up effortlessly**: Use `kompile chat --continue`, `kompile resume`, or `kompile resume-all` after terminal crashes or reboots — or hand off sessions across vendors ([Import, Resume & Vendor Switching](../concepts/import-and-resume.md)).
 - **Compound across machines**: Push your curated **skills, roles, memories, and portable configs** to a team blob store or another workstation via **[Peers & Sources](../concepts/peers-and-sources.md)** (`kompile sources push` / `kompile peer sync`) so every machine benefits from everything you have taught your agents.
 
 ---
 
 ## Related guides
 
-- [How a Kompile Session Works](./how-it-works.md) — Technical walkthrough from `SetupWizard` through the agent turn loop
+- [How a Kompile Session Works](./how-it-works.md) — What you see from auth/model or resume through a standard agent turn (memories, reminders, guarded tools, verification)
 - [Agent Skill (`SKILL.md`)](../concepts/agent-skill.md) — Public `SKILL.md` (`https://getkompile.github.io/kompile/SKILL.md`) teaching agents how to act in and configure Kompile when you ask
 - [Skills & Skill Manager](../concepts/skill-manager.md) — Creating, updating, packaging, and sharing reusable `/skills`
 - [Draft Workflow (`draft` & `draft_batch`)](../coding/draft-workflow.md) — Version-controlled JGit drafts, 3-way rebase, and atomic audited applies

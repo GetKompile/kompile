@@ -471,16 +471,11 @@ Model and thinking resolve independently: explicit task/subtask value, selected 
 
 ## When to use each transport
 
-**Stdio** — agent launches Kompile as a subprocess. No running server
-needed. Best for: single-agent sessions, development, offline use. The
-agent gets tools immediately when it starts.
+**Stdio (`kompile mcp-stdio`) / Shared Daemon (`kompile serve`)** — runs locally with no `kompile-app` server needed. Provides full local persistent state (memories, code index, project-local knowledge bases, `.kgraph` reasoning, task/audit history). Best for individual developers, local multi-agent coding sessions, and offline use (pair with `kompile chat --web` if you also want a local browser UI).
 
-**SSE** — agent connects to a running server. Requires `kompile project
-open` or `kompile web`. Best for: multiple agents sharing the same
-knowledge base, persistent state, web UI alongside agent work.
+**SSE / Streamable HTTP** — connects agents to a shared `kompile-app` deployment (`kompile project open` or remote cluster URL). Best for larger distributed systems and team collaboration where multiple users or remote hosts share external vector/graph stores (`pgvector`, Chroma, Vespa, Neo4j), scheduled crawl clusters, and collaborative fact sheets.
 
-You can use both simultaneously. The `.mcp.json` file written by
-`kompile project open` configures both.
+You can use both simultaneously. The `.mcp.json` file written by `kompile project open` configures both.
 
 ## Related concepts
 
@@ -493,5 +488,5 @@ You can use both simultaneously. The `.mcp.json` file written by
   system behind the `knowledge_graph` and graph tools
 - **[Code Projects](../concepts/code-projects.md)** — the code indexing
   system behind `code_search` and `code_graph` tools
-- **[Configuration](../configuration/README.md)** — `kompile configure mcp`
+- **[Configuration](/configuration/)** — `kompile configure mcp`
   sets tool profiles and schema levels

@@ -325,6 +325,49 @@ describe('CLI /cost report chart view', () => {
       '  f34e8abc-de7e-45f7-8bbe-689409d6403e      1.78%      0.20%']), 'bars')).toEqual([]);
   });
 
+  it('preserves subagent shares in single-window bars, renders multi-window shares as a structured table, and adds a quota chart for By-tables', () => {
+    const single = charts([
+      'Estimated share of claude 67505738 by session:',
+      '                                          7-day',
+      '  3fbda0d5-0cb0-4308-851f-024ceae070d0      5.45%',
+      '    + 2 subagent runs                       0.50%',
+      '  f34e8abc-de7e-45f7-8bbe-689409d6403e      1.78%',
+      '  * before the window began: estimate'
+    ].join('\n'));
+    const [shareBar] = of(single, 'bars');
+    expect(shareBar.bars[0].detail).toBe('+ 2 subagent runs: 0.50%');
+    expect(of(single, 'note').map(n => n.text)).toContain('* before the window began: estimate');
+
+    const multi = charts([
+      'Estimated share of gemini 55a0a5af by session:',
+      '                                      Gemini 5h      earlier*   Gemini 7d',
+      '  sess-1                                  4.50%         1.00%       0.90%',
+      '    + 3 subagent runs                     0.40%         0.10%       0.08%',
+      '  * before the window began: estimate'
+    ].join('\n'));
+    const [multiTable] = of(multi, 'table');
+    expect(multiTable.columns).toEqual(['SESSION', 'Gemini 5h', 'earlier*', 'Gemini 7d']);
+    expect(multiTable.rows.map(r => [r.cells[0], r.depth, r.cells[1]])).toEqual([
+      ['sess-1', 0, '4.50%'], ['+ 3 subagent runs', 1, '0.40%']
+    ]);
+    expect(of(multi, 'note').map(n => n.text)).toContain('* before the window began: estimate');
+
+    const bySession = charts([
+      'By session (subagents roll up under their chat)',
+      tableLine(36, false, 'SESSION', ['REQ', '', 'INPUT', 'OUTPUT', 'CACHE R', 'CACHE W', 'TOTAL', 'QUOTA']),
+      tableLine(36, false, 'chat-a', ['20', '', '1.0K', '2.0K', '10.0M', '0', '10.0M', '5.45%']),
+      tableLine(36, false, '  └ subagents (2 runs)', ['4', '', '100', '200', '1.0M', '0', '1.0M', '0.50%']),
+      tableLine(36, false, 'chat-b', ['10', '', '500', '1.0K', '4.0M', '0', '4.0M', '1.78%']),
+      tableLine(36, false, 'TOTAL', ['34', '', '1.6K', '3.2K', '15.0M', '0', '15.0M', '7.73%'])
+    ].join('\n'));
+    const barBlocks = of(bySession, 'bars');
+    expect(barBlocks.map(b => b.caption)).toEqual(['Quota share by session', 'Tokens by session']);
+    expect(barBlocks[0].bars.map(b => [b.label, b.display])).toEqual([
+      ['chat-a', '5.45%'], ['chat-b', '1.78%'], ['chat-a · subagents (2 runs)', '0.50%']
+    ]);
+    expect(barBlocks[1].bars[0].detail).toContain('└ subagents (2 runs): 0.50%');
+  });
+
   it('leaves a one-row table and a one-part split as text', () => {
     const text = ['Tokens     3  (input 3 · output 0 · cache read 0 · cache write 0)', '', 'By model',
       tableLine(24, false, 'MODEL', ['REQ', '', 'INPUT', 'OUTPUT', 'CACHE R', 'CACHE W', 'TOTAL', 'QUOTA']),

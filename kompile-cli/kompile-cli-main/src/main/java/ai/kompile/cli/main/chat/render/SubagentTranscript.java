@@ -12,6 +12,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -34,7 +36,7 @@ public final class SubagentTranscript {
         Part last = parts.isEmpty() ? null : parts.get(parts.size() - 1);
         if (last == null || !last.kind.equals(kind) || !last.running) {
             endText();
-            last = new Part("child:" + ++sequence, kind, "", "");
+            last = new Part("child:" + ++sequence, kind, "", "", Instant.now().truncatedTo(ChronoUnit.SECONDS));
             last.error = kind.equals("error");
             parts.add(last);
         }
@@ -52,7 +54,7 @@ public final class SubagentTranscript {
     public synchronized void toolStart(String id, String name, String input) {
         if (finished || tool(id) != null) return;
         endText();
-        Part part = new Part("child:" + ++sequence, "tool", id, name);
+        Part part = new Part("child:" + ++sequence, "tool", id, name, Instant.now().truncatedTo(ChronoUnit.SECONDS));
         part.input = bounded(input);
         parts.add(part);
         trim();
@@ -146,6 +148,7 @@ public final class SubagentTranscript {
                     .put("id", part.id).put("name", part.name).put("content", part.content)
                     .put("input", part.input).put("running", part.running).put("error", part.error);
             if (part.result != null) entry.put("result", part.result);
+            if (part.timestamp != null) entry.put("timestamp", part.timestamp.toString());
         }
         Path pending = file.resolveSibling(file.getFileName() + ".tmp");
         try {
@@ -179,8 +182,9 @@ public final class SubagentTranscript {
             if (!List.of("assistant", "thinking", "user", "tool", "error", "metadata").contains(kind)) {
                 throw new IOException("Invalid child transcript part kind");
             }
+            Instant timestamp = parseTimestamp(entry.hasNonNull("timestamp") ? entry.path("timestamp").asText() : null);
             var part = new Part(ChatDisplayBlock.boundedPlainText(entry.path("key").asText(), 1_000),
-                    kind, entry.path("id").asText(), entry.path("name").asText());
+                    kind, entry.path("id").asText(), entry.path("name").asText(), timestamp);
             part.content = bounded(entry.path("content").asText());
             part.input = bounded(entry.path("input").asText());
             if (entry.hasNonNull("result")) part.result = bounded(entry.path("result").asText());
@@ -243,14 +247,17 @@ public final class SubagentTranscript {
         String display = String.join("\n", lines);
         return new ChatDisplayBlock(part.key, part.kind, "", "", display,
                 List.of(new ChatDisplayBlock.Section("body", part.kind, "", part.content, display)),
-                part.error, part.running);
+                part.error, part.running, part.timestamp);
     }
 
     private static ChatDisplayBlock renderTool(Part part, TerminalRenderer renderer) {
         ToolResult result = null;
         if (part.result != null) {
-            if (part.name.startsWith("mcp__")) result = McpToolResultSerializer.fromStructuredContentText(
-                    JsonUtils.standardMapper(), part.result, part.error);
+            if (part.name.startsWith("mcp__") || part.name.startsWith("kompile_")
+                    || part.name.startsWith("mcp_kompile_")) {
+                result = McpToolResultSerializer.fromStructuredContentText(
+                        JsonUtils.standardMapper(), part.result, part.error);
+            }
             if (result == null) result = part.error ? ToolResult.error(part.result) : ToolResult.success(part.result);
         }
         String header = result == null ? renderer.renderToolCallStart(part.name, part.input)
@@ -264,7 +271,16 @@ public final class SubagentTranscript {
         return new ChatDisplayBlock(part.key, TerminalRenderer.isTodoTool(part.name) ? "todos" : "tool",
                 part.name, header, classic.toString(), renderer.renderToolDisplaySections(
                         part.name, part.input, result, part.content, ChatDisplayBlock.MAX_SECTION_CHARS),
-                part.error, part.running);
+                part.error, part.running, part.timestamp);
+    }
+
+    private static Instant parseTimestamp(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            return Instant.parse(raw.trim());
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static final class MarkdownPreview extends StreamingMarkdownRenderer {
@@ -277,6 +293,7 @@ public final class SubagentTranscript {
         final String kind;
         final String id;
         final String name;
+        final Instant timestamp;
         String content = "";
         String input = "";
         String result;
@@ -285,11 +302,12 @@ public final class SubagentTranscript {
         ChatDisplayBlock cached;
         boolean cachedAnsi;
 
-        Part(String key, String kind, String id, String name) {
+        Part(String key, String kind, String id, String name, Instant timestamp) {
             this.key = key;
             this.kind = kind;
             this.id = ChatDisplayBlock.boundedPlainText(id, 1_000);
             this.name = ChatDisplayBlock.boundedPlainText(name, 1_000);
+            this.timestamp = timestamp;
         }
 
         int size() { return content.length() + input.length() + (result == null ? 0 : result.length()) + id.length() + name.length(); }

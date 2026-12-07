@@ -16,6 +16,8 @@
 package ai.kompile.graph.reasoning.psl;
 
 import ai.kompile.graph.reasoning.bayesian.NoisyOrCpt;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.ReasoningGraph;
@@ -59,6 +61,8 @@ public class GraphPslProgramBuilder {
     private double conflictWeight = 2.0;
     private boolean includeAbduction = true;
     private boolean includeDefaultRules = true;
+    private boolean includeTypeAtoms = false;
+    private OwlOntology ontology;
 
     private final Map<String, String> constantToEntityId = new LinkedHashMap<>();
     private final Map<String, String> entityIdToConstant = new LinkedHashMap<>();
@@ -73,6 +77,25 @@ public class GraphPslProgramBuilder {
 
     /** When false, only the atoms are populated and no default rules are added (caller supplies rules). */
     public GraphPslProgramBuilder includeDefaultRules(boolean b) { this.includeDefaultRules = b; return this; }
+
+    /**
+     * When true, observe binary {@code Type(nX, TypeName)} atoms for crisp ({@code 1.0}) and
+     * fuzzy ({@code degree}) entity type memberships so {@link OntologicalConstraintBuilder}
+     * rules can ground over the program.
+     */
+    public GraphPslProgramBuilder includeTypeAtoms(boolean b) { this.includeTypeAtoms = b; return this; }
+
+    /**
+     * Attach an {@link OwlOntology} so {@code Type(nX, TypeName)} atoms and
+     * {@link OntologicalConstraintBuilder#fromOntology(OwlOntology)} constraints are included.
+     */
+    public GraphPslProgramBuilder ontology(OwlOntology ontology) {
+        this.ontology = ontology;
+        if (ontology != null) {
+            this.includeTypeAtoms = true;
+        }
+        return this;
+    }
 
     public Map<String, String> constantToEntityId() { return constantToEntityId; }
     public Map<String, String> entityIdToConstant() { return entityIdToConstant; }
@@ -101,6 +124,10 @@ public class GraphPslProgramBuilder {
                     effectiveOutDegrees.getOrDefault(entity.id(), 0));
             program.observe(PRIOR, prior, constant);
             program.target(STATE, constant);
+
+            if (includeTypeAtoms) {
+                observeEntityTypes(program, entity, constant);
+            }
         }
 
         Map<String, Double> links = new LinkedHashMap<>();
@@ -127,7 +154,28 @@ public class GraphPslProgramBuilder {
         if (includeDefaultRules) {
             addDefaultRules(program);
         }
+        if (ontology != null) {
+            OntologicalConstraintBuilder.fromOntology(ontology).applyTo(program);
+        }
         return program;
+    }
+
+    private static void observeEntityTypes(PslProgram program, GraphEntity entity, String constant) {
+        Map<String, Double> typeDegrees = new LinkedHashMap<>();
+        for (String type : entity.typeMemberships()) {
+            if (type != null && !type.isBlank()) {
+                typeDegrees.put(type, 1.0);
+            }
+        }
+        for (FuzzyTypeMembership fuzzy : entity.fuzzyTypeMemberships()) {
+            if (fuzzy.type() != null && !fuzzy.type().isBlank() && fuzzy.degree() > 0.0) {
+                typeDegrees.merge(fuzzy.type(), fuzzy.degree(), Math::max);
+            }
+        }
+        for (Map.Entry<String, Double> entry : typeDegrees.entrySet()) {
+            program.observe(OntologicalConstraintBuilder.TYPE_PREDICATE,
+                    entry.getValue(), constant, entry.getKey());
+        }
     }
 
     private void addDefaultRules(PslProgram program) {

@@ -205,8 +205,6 @@ const VIEW_KEY = 'kompile.costReport.view';
 const MODEL_LINE = /^\s*(\S.*?)\s{2,}([0-9][0-9.,]*[kKMB]?) tok(?:\s{2,}(\S.*))?$/;
 /** "  uncached input      $47.95   13.9%": one priced component of the cost. */
 const COST_PART = /^\s*(\S.*?)\s{2,}(\$[0-9][0-9.,]*)\s+[0-9.]+%$/;
-/** "3fbda0d5-…      5.45%": one row's share of a quota window. */
-const SHARE_LINE = /^([^%\s][^%]*?)\s{2,}([0-9]+(?:\.[0-9]+)?)%$/;
 /**
  * One fixed categorical slot per entity, so a token kind and the cost it drives keep one hue in every
  * report (color follows the entity, never its rank). Unnamed parts take slot 0, the neutral gray.
@@ -263,7 +261,7 @@ export function chartBlocks(blocks: CostBlock[]): CostBlock[] {
       return;
     }
     if (block.kind === 'lines' && previous?.kind === 'heading' && previous.text.startsWith('Estimated share')) {
-      out.push(shareBars(block) ?? block);
+      out.push(...shareBlocks(block, previous.text));
       return;
     }
     if (block.kind === 'lines') {
@@ -281,7 +279,9 @@ export function chartBlocks(blocks: CostBlock[]): CostBlock[] {
       return;
     }
     if (block.kind === 'table') {
-      out.push(tableChart(block) ?? block);
+      const charted = tableCharts(block);
+      if (charted.length) out.push(...charted);
+      else out.push(block);
       return;
     }
     out.push(block);
@@ -303,7 +303,7 @@ function splitBlock(caption: string, entries: (string[] | null)[]): CostBlock | 
 }
 
 /** Largest first; past {@link MAX_BARS} the tail folds into one "Other" bar. */
-function rankedBars(caption: string, bars: CostBar[]): CostBlock {
+function rankedBars(caption: string, bars: CostBar[], percent = false): CostBlock {
   const ranked = [...bars].sort((a, b) => b.value - a.value);
   let folded = 0;
   let shown = ranked;
@@ -311,46 +311,172 @@ function rankedBars(caption: string, bars: CostBar[]): CostBlock {
     const tail = ranked.slice(MAX_BARS - 1);
     folded = tail.length;
     const sum = tail.reduce((total, bar) => total + bar.value, 0);
-    shown = [...ranked.slice(0, MAX_BARS - 1), { label: `Other (${folded})`, value: sum, display: compact(sum),
-      detail: `${folded} smaller rows` }];
+    shown = [...ranked.slice(0, MAX_BARS - 1), {
+      label: `Other (${folded})`, value: sum,
+      display: percent ? `${sum.toFixed(2)}%` : compact(sum),
+      detail: `${folded} smaller rows`
+    }];
   }
   return { kind: 'bars', caption, bars: shown, max: Math.max(...shown.map(bar => bar.value)), folded };
 }
 
-/** The "By …" table's total tokens per top-level row: ranked bars, or columns in time order by message/day. */
-function tableChart(table: Extract<CostBlock, { kind: 'table' }>): CostBlock | null {
-  const total = table.columns.indexOf('TOTAL');
-  const top = table.rows.filter(row => !row.total && row.depth === 0);
-  if (total < 1 || top.length < 2) return null;
-  const last = table.columns.length - 1;
-  const bars: CostBar[] = [];
-  for (const row of top) {
-    const value = parseAmount(row.cells[total]);
-    if (value === null) return null;
-    const share = last !== total && row.cells[last] && row.cells[last] !== '-' ? ` · ${row.cells[last]}` : '';
-    bars.push({ label: row.cells[0], value, display: row.cells[total], detail: `${row.cells[1]} req${share}` });
-  }
-  const group = table.columns[0].split(' ')[0];
-  if (group === 'TURN' || group === 'DAY') {
-    const peak = bars.reduce((best, bar) => bar.value > best.value ? bar : best);
-    return { kind: 'columns', caption: group === 'TURN' ? 'Tokens per message' : 'Tokens per day',
-      bars, max: peak.value, peak };
-  }
-  return rankedBars(`Tokens by ${group.toLowerCase()}`, bars);
+/** Single-pool percentage from a QUOTA or "$ / QUOTA" cell ("5.45%", "$2.10 + 5.45%"); null when absent or multi-pool. */
+function singleQuotaPercent(cell: string | undefined): number | null {
+  if (!cell) return null;
+  const matches = [...cell.matchAll(/([0-9]+(?:\.[0-9]+)?)%/g)];
+  if (matches.length !== 1) return null;
+  const value = Number(matches[0][1]);
+  return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-/** "Estimated share of … by session:" with one window column: each row's share as a ranked bar. */
-function shareBars(block: Extract<CostBlock, { kind: 'lines' }>): CostBlock | null {
-  const [header, ...rows] = block.lines.map(line => line.text);
-  if (!header || header.includes('%')) return null;
-  const bars: CostBar[] = [];
-  for (const row of rows) {
-    if (/^\s/.test(row)) continue; // a nested "+ N subagent runs" line: already inside its chat's share
-    const m = SHARE_LINE.exec(row);
-    if (!m) return null; // several windows side by side: the text keeps them aligned
-    bars.push({ label: m[1], value: Number(m[2]), display: `${m[2]}%` });
+/**
+ * Charts derived from a "By …" table:
+ *   - when 2+ rows (including nested subagent/judge rows) carry a single-window quota %, emits a
+ *     ranked "Quota share by …" bar chart so quota % per session, model, and subagent is front and center;
+ *   - preserves nested subagent/judge breakdown summaries inside their parent bar's detail instead of
+ *     dropping depth > 0 rows;
+ *   - emits the token chart ("Tokens by …" or "Tokens per message/day").
+ */
+function tableCharts(table: Extract<CostBlock, { kind: 'table' }>): CostBlock[] {
+  const total = table.columns.indexOf('TOTAL');
+  const last = table.columns.length - 1;
+  const hasQuotaCol = last > total && /QUOTA/i.test(table.columns[last]);
+  const top: { row: CostTableRow; children: CostTableRow[] }[] = [];
+  for (const row of table.rows) {
+    if (row.total) continue;
+    if (row.depth === 0) {
+      top.push({ row, children: [] });
+    } else if (top.length > 0) {
+      top[top.length - 1].children.push(row);
+    }
   }
-  return bars.length < 2 ? null : rankedBars(`Share of the ${header.trim()} window`, bars);
+  if (total < 1 || top.length < 2) return [];
+
+  const group = table.columns[0].split(' ')[0];
+  const groupLower = group.toLowerCase();
+  const tokenBars: CostBar[] = [];
+  const quotaBars: CostBar[] = [];
+
+  for (const { row, children } of top) {
+    const value = parseAmount(row.cells[total]);
+    if (value === null) return [];
+    const share = last !== total && row.cells[last] && row.cells[last] !== '-' ? ` · ${row.cells[last]}` : '';
+    const childDetails = children.map(child => {
+      const childCost = last !== total && child.cells[last] && child.cells[last] !== '-' ? child.cells[last] : child.cells[total];
+      return `${child.cells[0]}: ${childCost}`;
+    });
+    const detail = `${row.cells[1]} req${share}${childDetails.length ? ' · ' + childDetails.join(' · ') : ''}`;
+    tokenBars.push({ label: row.cells[0], value, display: row.cells[total], detail });
+
+    if (hasQuotaCol) {
+      const q = singleQuotaPercent(row.cells[last]);
+      if (q !== null) {
+        quotaBars.push({
+          label: row.cells[0], value: q, display: `${q.toFixed(2)}%`,
+          detail: `${row.cells[total]} tok · ${row.cells[1]} req`
+        });
+      }
+      for (const child of children) {
+        const cq = singleQuotaPercent(child.cells[last]);
+        if (cq !== null) {
+          const cleanChild = child.cells[0].replace(/^[└+·\s]+/, '');
+          quotaBars.push({
+            label: `${row.cells[0]} · ${cleanChild}`, value: cq, display: `${cq.toFixed(2)}%`,
+            detail: `${child.cells[total]} tok · ${child.cells[1]} req`
+          });
+        }
+      }
+    }
+  }
+
+  const out: CostBlock[] = [];
+  if (group !== 'TURN' && group !== 'DAY' && quotaBars.length >= 2) {
+    out.push(rankedBars(`Quota share by ${groupLower}`, quotaBars, true));
+  }
+  if (group === 'TURN' || group === 'DAY') {
+    const peak = tokenBars.reduce((best, bar) => bar.value > best.value ? bar : best);
+    out.push({
+      kind: 'columns', caption: group === 'TURN' ? 'Tokens per message' : 'Tokens per day',
+      bars: tokenBars, max: peak.value, peak
+    });
+  } else {
+    out.push(rankedBars(`Tokens by ${groupLower}`, tokenBars));
+  }
+  return out;
+}
+
+/**
+ * "Estimated share of … by <dim>:":
+ *   - separates trailing footnotes (* / †) as notes so they never abort chart/table parsing;
+ *   - single window: ranked quota % bars for top-level rows, preserving nested "+ N subagent runs" /
+ *     "main chat" / "· model" shares in each parent bar's detail (never dropping subagents);
+ *   - multiple windows (or single top-level row with nested rows): structured table with aligned
+ *     percentage columns and indented subagent/split rows.
+ */
+function shareBlocks(block: Extract<CostBlock, { kind: 'lines' }>, headingText: string): CostBlock[] {
+  const rawLines = block.lines.map(line => line.text);
+  const [header, ...rest] = rawLines;
+  if (!header || header.includes('%')) return [block];
+  const headers = header.trim().split(/\s{2,}/).filter(Boolean);
+  if (headers.length === 0) return [block];
+
+  const dataLines: string[] = [];
+  const footnotes: string[] = [];
+  for (const line of rest) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('*') || trimmed.startsWith('†')) {
+      footnotes.push(trimmed);
+    } else {
+      dataLines.push(line);
+    }
+  }
+  if (dataLines.length === 0) return [block];
+
+  const dimMatch = /\bby\s+(.+)$/i.exec(headingText);
+  const firstCol = dimMatch ? dimMatch[1].trim().toUpperCase() : 'ITEM';
+
+  const parsedRows: { label: string; depth: number; percents: string[]; values: number[] }[] = [];
+  for (const row of dataLines) {
+    const lead = /^ */.exec(row)![0].length;
+    const trimmed = row.trim();
+    const pctMatches = [...trimmed.matchAll(/([0-9]+(?:\.[0-9]+)?)%/g)];
+    if (pctMatches.length !== headers.length) return [block];
+    const firstPctIdx = pctMatches[0].index!;
+    const label = trimmed.slice(0, firstPctIdx).trim();
+    if (!label) return [block];
+    parsedRows.push({
+      label,
+      depth: lead >= 2 ? 1 : 0,
+      percents: pctMatches.map(m => `${m[1]}%`),
+      values: pctMatches.map(m => Number(m[1]))
+    });
+  }
+
+  const notes: CostBlock[] = footnotes.map(text => ({ kind: 'note', text }));
+
+  if (headers.length === 1) {
+    const bars: CostBar[] = [];
+    for (const row of parsedRows) {
+      if (row.depth === 0) {
+        bars.push({ label: row.label, value: row.values[0], display: row.percents[0] });
+      } else if (bars.length > 0) {
+        const parent = bars[bars.length - 1];
+        const piece = `${row.label}: ${row.percents[0]}`;
+        parent.detail = parent.detail ? `${parent.detail} · ${piece}` : piece;
+      }
+    }
+    if (bars.length >= 2) {
+      return [rankedBars(`Share of the ${headers[0]} window`, bars, true), ...notes];
+    }
+  }
+
+  const table: CostBlock = {
+    kind: 'table',
+    columns: [firstCol, ...headers],
+    rows: parsedRows.map(r => ({ cells: [r.label, ...r.percents], depth: r.depth, total: false }))
+  };
+  return [table, ...notes];
 }
 
 function storedView(): 'charts' | 'text' {
@@ -508,7 +634,7 @@ function storedView(): 'charts' | 'text' {
     .cr-legend-share { color: var(--text-secondary, #888); }
     .cr-bars { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
     /* Fixed tracks, so every row's bar starts on one baseline. */
-    .cr-bar-row { display: grid; grid-template-columns: minmax(6em, 14em) minmax(120px, 1fr) minmax(0, 16em);
+    .cr-bar-row { display: grid; grid-template-columns: minmax(6em, 15em) minmax(120px, 1fr) minmax(0, 22em);
       gap: 10px; align-items: center; padding: 1px 4px; border-radius: 4px; }
     .cr-bar-row:hover, .cr-bar-row:focus-visible { background: var(--bg-hover, rgba(127, 127, 127, .08)); }
     .cr-bar-row:focus-visible, .cr-col-slot:focus-visible { outline: 2px solid var(--color-primary, #2a78d6); outline-offset: 1px; }

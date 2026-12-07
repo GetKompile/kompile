@@ -142,6 +142,23 @@ public final class SessionToolUsageReport {
                             .filter(m -> m != null && m.isMeasured())
                             .mapToLong(TokenMeasurement::tokens)
                             .sum());
+                    long[] toolDurations = records.stream()
+                            .map(ToolCallUsage::durationMs)
+                            .filter(d -> d != null && d >= 0)
+                            .mapToLong(Long::longValue)
+                            .sorted()
+                            .toArray();
+                    toolNode.put("timedInvocations", toolDurations.length);
+                    if (toolDurations.length > 0) {
+                        long totalDur = 0;
+                        for (long d : toolDurations) totalDur += d;
+                        toolNode.put("durationMsTotal", totalDur);
+                        toolNode.put("durationMsMin", toolDurations[0]);
+                        toolNode.put("durationMsMax", toolDurations[toolDurations.length - 1]);
+                        toolNode.put("durationMsAvg", (double) totalDur / toolDurations.length);
+                        toolNode.put("durationMsP50", percentile(toolDurations, 50));
+                        toolNode.put("durationMsP95", percentile(toolDurations, 95));
+                    }
                 });
 
         // ── provider/model execution ledger (SEPARATE from payload) ─────
@@ -155,6 +172,9 @@ public final class SessionToolUsageReport {
         long modelInput = 0;
         long modelOutput = 0;
         long unreportedExecutions = 0;
+        long pricedExecutions = 0;
+        long unpricedExecutions = 0;
+        double modelCostUsd = 0.0;
         for (List<ModelUsageEvent> eventVersions : byEvent.values()) {
             ModelUsageEvent latest = eventVersions.get(eventVersions.size() - 1);
             if (latest.reporting() == ModelUsageEvent.UsageReporting.NOT_REPORTED
@@ -168,12 +188,23 @@ public final class SessionToolUsageReport {
             if (latest.outputTokens() != null) {
                 modelOutput += latest.outputTokens();
             }
+            if (latest.costUsd() != null && Double.isFinite(latest.costUsd()) && latest.costUsd() >= 0.0) {
+                pricedExecutions++;
+                modelCostUsd += latest.costUsd();
+            } else {
+                unpricedExecutions++;
+            }
         }
         models.put("uniqueExecutions", byEvent.size());
         models.put("providerReportedExecutions", byEvent.size() - unreportedExecutions);
         models.put("unreportedExecutions", unreportedExecutions);
         models.put("inputTokens", modelInput);
         models.put("outputTokens", modelOutput);
+        models.put("pricedExecutions", pricedExecutions);
+        models.put("unpricedExecutions", unpricedExecutions);
+        if (pricedExecutions > 0) {
+            models.put("costUsd", modelCostUsd);
+        }
         models.put("note", "model totals are NEVER derived from payload size and are "
                 + "kept separate from the host conversation ledger");
 
@@ -219,5 +250,11 @@ public final class SessionToolUsageReport {
                     arr.add(row);
                 });
         return arr;
+    }
+
+    private static long percentile(long[] sorted, int pct) {
+        if (sorted.length == 0) return 0L;
+        int idx = (int) Math.ceil((pct / 100.0) * sorted.length) - 1;
+        return sorted[Math.max(0, Math.min(idx, sorted.length - 1))];
     }
 }

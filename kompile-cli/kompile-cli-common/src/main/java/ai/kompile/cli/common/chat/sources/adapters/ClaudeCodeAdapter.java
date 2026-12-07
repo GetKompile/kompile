@@ -20,6 +20,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -40,6 +41,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Stream;
@@ -58,7 +60,7 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
 
     @Override
     public String displayName() {
-        return "Claude Code";
+        return "Claude";
     }
 
     /** Claude's storage override also applies to history, settings and plugins. */
@@ -70,6 +72,18 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
     }
 
     protected Path rootDir() {
+        Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            Path p = override.get();
+            Path projects = p.resolve("projects");
+            if (Files.isDirectory(projects)) {
+                return projects;
+            }
+            if (p.getFileName() != null && "projects".equalsIgnoreCase(p.getFileName().toString())) {
+                return p;
+            }
+            return projects;
+        }
         return configDirectory(System.getenv(), ChatAdapterSupport.userHome()).resolve("projects");
     }
 
@@ -89,13 +103,67 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
         return (parent == null ? rootDir() : parent).resolve("history.jsonl");
     }
 
+    /**
+     * Claude Desktop local session roots (Cowork {@code local-agent-mode-sessions} and Desktop
+     * {@code claude-code-sessions}) fused transparently alongside {@code ~/.claude/projects}.
+     * Subclasses overriding {@link #rootDir()} stay isolated unless they also override this method.
+     */
+    protected List<Path> desktopSessionRoots() {
+        Path primary = rootDir().toAbsolutePath().normalize();
+        Path defaultProjects = configDirectory(System.getenv(), ChatAdapterSupport.userHome())
+                .resolve("projects").toAbsolutePath().normalize();
+        if (!primary.equals(defaultProjects)) {
+            return Collections.emptyList();
+        }
+        List<Path> desktopBases = new ArrayList<>();
+        desktopBases.add(ChatAdapterSupport.userConfigDir().resolve("Claude"));
+        if (ChatAdapterSupport.isWindows()) {
+            Path packages = ChatAdapterSupport.windowsLocalAppData().resolve("Packages");
+            if (Files.isDirectory(packages)) {
+                try (Stream<Path> dirs = Files.list(packages)) {
+                    for (Path pkg : dirs.filter(Files::isDirectory).toList()) {
+                        String name = pkg.getFileName() == null ? "" : pkg.getFileName().toString().toLowerCase(Locale.ROOT);
+                        if (name.startsWith("claude_")) {
+                            desktopBases.add(pkg.resolve("LocalCache").resolve("Roaming").resolve("Claude"));
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Best-effort MSIX probe.
+                }
+            }
+        }
+        List<Path> roots = new ArrayList<>();
+        for (Path base : desktopBases) {
+            if (!Files.isDirectory(base)) {
+                continue;
+            }
+            for (String sub : List.of("claude-code-sessions", "local-agent-mode-sessions")) {
+                Path candidate = base.resolve(sub);
+                if (Files.isDirectory(candidate)) {
+                    Path norm = candidate.toAbsolutePath().normalize();
+                    if (!roots.contains(norm)) {
+                        roots.add(norm);
+                    }
+                }
+            }
+        }
+        return roots;
+    }
+
     @Override
     public SourceInfo discover() {
         Path dir = rootDir();
-        if (!Files.isDirectory(dir)) {
+        boolean hasCli = Files.isDirectory(dir);
+        List<Path> desktopRoots = desktopSessionRoots();
+        if (!hasCli && desktopRoots.isEmpty()) {
             return SourceInfo.unavailable(id(), displayName(), dir.toString(), "directory missing");
         }
-        return SourceInfo.available(id(), displayName(), dir.toString(), countSessions(dir));
+        int count = hasCli ? countSessions(dir) : 0;
+        if (!desktopRoots.isEmpty()) {
+            count += listDesktopSessions(null).size();
+        }
+        String displayPath = hasCli ? dir.toString() : desktopRoots.get(0).toString();
+        return SourceInfo.available(id(), displayName(), displayPath, count);
     }
 
     @Override
@@ -115,89 +183,259 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 : workingDirectory.toAbsolutePath().normalize());
     }
 
+    @Override
+    public boolean isWorkingDirectoryScopeAuthoritative() {
+        return true;
+    }
+
     private List<ChatSessionSummary> list(int limit, Path workingDirectory) throws IOException {
         Path dir = rootDir();
-        if (limit == 0 || !Files.isDirectory(dir)) {
+        boolean hasCli = Files.isDirectory(dir);
+        List<Path> desktopRoots = desktopSessionRoots();
+        if (limit == 0 || (!hasCli && desktopRoots.isEmpty())) {
             return Collections.emptyList();
         }
 
-        List<Path> projects = projectDirectories(dir, workingDirectory);
-        Map<String, IndexedSession> index = readSessionIndexes(projects);
-        HistoryIndex history = readHistoryIndex(workingDirectory);
-        List<SessionFile> files = rootSessionFiles(projects);
-        files.sort((a, b) -> Long.compare(b.modifiedMillis(), a.modifiedMillis()));
-
         Map<String, ChatSessionSummary> unique = new LinkedHashMap<>();
-        for (SessionFile sessionFile : files) {
-            Path path = sessionFile.path();
-            String fallbackId = sessionIdFromPath(path);
-            IndexedSession indexed = indexedSession(path, SessionMeta.EMPTY, index);
-            if (indexed.sidechainKnown() && indexed.sidechain()) {
-                continue;
-            }
+        if (hasCli) {
+            List<Path> projects = projectDirectories(dir, workingDirectory);
+            Map<String, IndexedSession> index = readSessionIndexes(projects);
+            HistoryIndex history = readHistoryIndex(workingDirectory);
+            List<SessionFile> files = rootSessionFiles(projects);
+            files.sort((a, b) -> Long.compare(b.modifiedMillis(), a.modifiedMillis()));
 
-            HistorySession historySession = history.find(indexed.sessionId(), fallbackId);
-
-            // Claude's picker title metadata is appended throughout the transcript. Read a
-            // bounded header and tail so recent ai-title/last-prompt records win without
-            // reparsing multi-megabyte conversations.
-            SessionMeta meta = readMeta(path, SUMMARY_SCAN_LINES);
-            if (indexed == IndexedSession.EMPTY) {
-                indexed = indexedSession(path, meta, index);
-            }
-            if (meta.sidechain() || indexed.sidechain()) {
-                continue;
-            }
-
-            if (history.available() && historySession == null) {
-                historySession = history.find(meta.sessionId(), indexed.sessionId(), fallbackId);
-                if (historySession == null && meta.queuedPrompt()) {
+            for (SessionFile sessionFile : files) {
+                Path path = sessionFile.path();
+                String fallbackId = sessionIdFromPath(path);
+                IndexedSession indexed = indexedSession(path, SessionMeta.EMPTY, index);
+                if (indexed.sidechainKnown() && indexed.sidechain()) {
                     continue;
                 }
-            }
 
-            String sessionDirectory = firstNonBlank(
-                    historySession == null ? null : historySession.projectPath(),
-                    indexed.projectPath(),
-                    meta.workingDirectory());
-            if (workingDirectory != null
-                    && !workingDirectoryMatches(sessionDirectory, workingDirectory)) {
-                continue;
-            }
+                HistorySession historySession = history.find(indexed.sessionId(), fallbackId);
 
-            ChatSessionSummary summary = toSummary(
-                    path, sessionFile.modifiedMillis(), meta, indexed, historySession);
-            unique.putIfAbsent(summary.sessionId(), summary);
-            if (limit >= 0 && unique.size() >= limit) {
-                break;
+                // Claude's picker title metadata is appended throughout the transcript. Read a
+                // bounded header and tail so recent ai-title/last-prompt records win without
+                // reparsing multi-megabyte conversations.
+                SessionMeta meta = readMeta(path, SUMMARY_SCAN_LINES);
+                if (indexed == IndexedSession.EMPTY) {
+                    indexed = indexedSession(path, meta, index);
+                }
+                if (meta.sidechain() || indexed.sidechain()) {
+                    continue;
+                }
+
+                if (history.available() && historySession == null) {
+                    historySession = history.find(meta.sessionId(), indexed.sessionId(), fallbackId);
+                    if (historySession == null && meta.queuedPrompt()) {
+                        continue;
+                    }
+                }
+
+                String sessionDirectory = firstNonBlank(
+                        historySession == null ? null : historySession.projectPath(),
+                        indexed.projectPath(),
+                        meta.workingDirectory());
+                if (workingDirectory != null
+                        && !workingDirectoryMatches(sessionDirectory, workingDirectory)) {
+                    continue;
+                }
+
+                ChatSessionSummary summary = toSummary(
+                        path, sessionFile.modifiedMillis(), meta, indexed, historySession);
+                unique.putIfAbsent(summary.sessionId(), summary);
+                if (limit >= 0 && unique.size() >= limit) {
+                    break;
+                }
             }
         }
-        return new ArrayList<>(unique.values());
+
+        if (!desktopRoots.isEmpty()) {
+            for (DesktopSession desktop : listDesktopSessions(workingDirectory)) {
+                unique.putIfAbsent(desktop.summary().sessionId(), desktop.summary());
+            }
+        }
+
+        List<ChatSessionSummary> out = new ArrayList<>(unique.values());
+        out.sort(Comparator.comparingLong(ChatSessionSummary::lastModifiedMillis).reversed());
+        if (limit >= 0 && out.size() > limit) {
+            return new ArrayList<>(out.subList(0, limit));
+        }
+        return out;
     }
 
     @Override
     public List<ChatTurn> readTurns(String sessionId) throws IOException {
         Optional<Path> file = findSessionFile(sessionId);
-        if (file.isEmpty()) {
-            return Collections.emptyList();
+        if (file.isPresent()) {
+            return parseJsonl(file.get());
         }
-        return parseJsonl(file.get());
+        Optional<DesktopSession> desktop = findDesktopSession(sessionId);
+        if (desktop.isPresent() && desktop.get().transcriptFile() != null
+                && Files.isRegularFile(desktop.get().transcriptFile())) {
+            return parseJsonl(desktop.get().transcriptFile());
+        }
+        return Collections.emptyList();
     }
 
     @Override
     public Optional<Path> resolveWorkingDirectory(String sessionId) throws IOException {
         Optional<Path> file = findSessionFile(sessionId);
-        if (file.isEmpty()) {
-            return Optional.empty();
+        if (file.isPresent()) {
+            SessionMeta meta = readMeta(file.get());
+            IndexedSession indexed = indexedSession(file.get(), meta, readSessionIndex(rootDir()));
+            String directory = firstNonBlank(indexed.projectPath(), meta.workingDirectory());
+            if (!directory.isBlank()) {
+                return Optional.of(Path.of(ChatAdapterSupport.stripWindowsExtendedPrefix(directory)));
+            }
         }
-
-        SessionMeta meta = readMeta(file.get());
-        IndexedSession indexed = indexedSession(file.get(), meta, readSessionIndex(rootDir()));
-        String directory = firstNonBlank(indexed.projectPath(), meta.workingDirectory());
-        if (!directory.isBlank()) {
-            return Optional.of(Path.of(directory));
+        Optional<DesktopSession> desktop = findDesktopSession(sessionId);
+        if (desktop.isPresent()) {
+            String dir = desktop.get().summary().workingDirectory();
+            if (dir != null && !dir.isBlank()) {
+                return Optional.of(Path.of(ChatAdapterSupport.stripWindowsExtendedPrefix(dir)));
+            }
         }
         return Optional.empty();
+    }
+
+    private record DesktopSession(ChatSessionSummary summary, Path transcriptFile) { }
+
+    private Optional<DesktopSession> findDesktopSession(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        for (DesktopSession ds : listDesktopSessions(null)) {
+            if (sessionId.equals(ds.summary().sessionId())) {
+                return Optional.of(ds);
+            }
+        }
+        return Optional.empty();
+    }
+
+    private List<DesktopSession> listDesktopSessions(Path workingDirectory) {
+        List<Path> roots = desktopSessionRoots();
+        if (roots.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<DesktopSession> out = new ArrayList<>();
+        for (Path root : roots) {
+            if (!Files.isDirectory(root)) {
+                continue;
+            }
+            try (Stream<Path> walk = Files.walk(root, 4)) {
+                List<Path> descriptors = walk.filter(Files::isRegularFile)
+                        .filter(p -> {
+                            String name = p.getFileName().toString();
+                            return name.startsWith("local_") && name.endsWith(".json");
+                        })
+                        .toList();
+                for (Path file : descriptors) {
+                    DesktopSession parsed = parseDesktopSessionDescriptor(file);
+                    if (parsed == null) {
+                        continue;
+                    }
+                    if (workingDirectory != null
+                            && !workingDirectoryMatches(parsed.summary().workingDirectory(), workingDirectory)) {
+                        continue;
+                    }
+                    out.add(parsed);
+                }
+            } catch (IOException ignored) {
+                // Best-effort Desktop session scan.
+            }
+        }
+        return out;
+    }
+
+    private DesktopSession parseDesktopSessionDescriptor(Path file) {
+        try {
+            JsonNode node = ChatAdapterSupport.MAPPER.readTree(file.toFile());
+            if (!node.isObject() || node.path("isArchived").asBoolean(false)) {
+                return null;
+            }
+            String fileStem = file.getFileName().toString();
+            if (fileStem.endsWith(".json")) {
+                fileStem = fileStem.substring(0, fileStem.length() - 5);
+            }
+            String sessionId = firstNonBlank(
+                    node.path("cliSessionId").asText(""),
+                    node.path("sessionId").asText(""),
+                    node.path("id").asText(""),
+                    fileStem);
+            if (sessionId.isBlank()) {
+                return null;
+            }
+            String cwd = firstNonBlank(
+                    node.path("cwd").asText(""),
+                    node.path("workingDirectory").asText(""),
+                    node.path("projectPath").asText(""));
+            if (cwd.isBlank()) {
+                JsonNode folders = node.path("userSelectedFolders");
+                if (folders.isArray() && !folders.isEmpty()) {
+                    cwd = folders.get(0).asText("");
+                }
+            }
+            String cleanedCwd = cwd.isBlank() ? null : ChatAdapterSupport.stripWindowsExtendedPrefix(cwd.trim());
+            String title = firstNonBlank(
+                    node.path("title").asText(""),
+                    node.path("name").asText(""),
+                    node.path("initialMessage").asText(""),
+                    node.path("firstUserMessage").asText(""),
+                    "(untitled)");
+            long modified = parseDesktopTimestamp(node, file);
+            Path transcript = findDesktopTranscriptFile(file, fileStem, sessionId, node);
+            ChatSessionSummary summary = new ChatSessionSummary(
+                    sessionId, id(), title.replaceAll("\\s+", " ").trim(), id(), -1, modified, cleanedCwd);
+            return new DesktopSession(summary, transcript);
+        } catch (IOException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static long parseDesktopTimestamp(JsonNode node, Path fallbackFile) {
+        for (String field : List.of("lastActivityAt", "updatedAt", "createdAt")) {
+            JsonNode v = node.path(field);
+            if (v.isMissingNode() || v.isNull()) {
+                continue;
+            }
+            if (v.canConvertToLong()) {
+                long raw = v.asLong();
+                if (raw > 0L) {
+                    return raw < 100_000_000_000L ? raw * 1000L : raw;
+                }
+            } else if (v.isTextual()) {
+                try {
+                    return Instant.parse(v.asText().trim()).toEpochMilli();
+                } catch (DateTimeParseException ignored) {
+                    // Try next field.
+                }
+            }
+        }
+        return ChatAdapterSupport.lastModified(fallbackFile);
+    }
+
+    private static Path findDesktopTranscriptFile(Path descriptor, String fileStem, String sessionId, JsonNode node) {
+        String explicit = node.path("transcriptPath").asText("");
+        if (!explicit.isBlank()) {
+            Path p = Path.of(ChatAdapterSupport.stripWindowsExtendedPrefix(explicit));
+            if (Files.isRegularFile(p)) {
+                return p;
+            }
+        }
+        Path parent = descriptor.getParent();
+        if (parent == null) {
+            return null;
+        }
+        for (Path candidate : List.of(
+                parent.resolve(fileStem).resolve("audit.jsonl"),
+                parent.resolve(fileStem + ".jsonl"),
+                parent.resolve(sessionId + ".jsonl"))) {
+            if (Files.isRegularFile(candidate)) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     @Override
@@ -721,14 +959,29 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
     }
 
     private static boolean projectDirectoryMatches(Path project, Path workingDirectory) {
-        String encoded = encodeProjectDirectory(
+        String normalizedDir = ChatAdapterSupport.stripWindowsExtendedPrefix(
                 workingDirectory.toAbsolutePath().normalize().toString());
+        String encoded = encodeProjectDirectory(normalizedDir);
         String projectName = project.getFileName().toString();
-        return projectName.equals(encoded);
+        if (projectName.equals(encoded)) {
+            return true;
+        }
+        if (ChatAdapterSupport.isWindows() || ChatAdapterSupport.isWindowsDrivePath(normalizedDir)) {
+            if (projectName.equalsIgnoreCase(encoded)) {
+                return true;
+            }
+            // Recent Claude Code versions also replace dots/underscores in project dir slugs.
+            String dotNormalized = encoded.replace('.', '-');
+            if (projectName.equalsIgnoreCase(dotNormalized)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static String encodeProjectDirectory(String directory) {
-        return directory.replace('\\', '/')
+        return ChatAdapterSupport.stripWindowsExtendedPrefix(directory)
+                .replace('\\', '/')
                 .replace(':', '-')
                 .replace('/', '-');
     }
@@ -751,13 +1004,7 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
     }
 
     private static boolean workingDirectoryMatches(String sessionDirectory, Path workingDirectory) {
-        if (sessionDirectory == null || sessionDirectory.isBlank()) {
-            return false;
-        }
-        String session = sessionDirectory.replace('\\', '/');
-        String requested = workingDirectory.toAbsolutePath().normalize().toString()
-                .replace('\\', '/');
-        return requested.equals(session);
+        return ChatAdapterSupport.pathsEqual(sessionDirectory, workingDirectory);
     }
 
     private static void addIndexedSession(Map<String, IndexedSession> sessions, IndexedSession indexed) {

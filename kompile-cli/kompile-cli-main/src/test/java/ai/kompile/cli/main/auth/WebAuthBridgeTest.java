@@ -1,9 +1,11 @@
 package ai.kompile.cli.main.auth;
 
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
 import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
+import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -92,6 +94,8 @@ class WebAuthBridgeTest {
         assertEquals(1, openai.path("credentials").size());
         assertEquals("work", openai.path("credentials").get(0).path("name").asText());
         assertTrue(openai.path("credentials").get(0).path("active").asBoolean());
+        assertTrue(openai.path("clientRegistration").isMissingNode(),
+                "OpenAI uses Codex's built-in public OAuth client id and must not show an app registration form");
     }
 
     @Test
@@ -273,10 +277,224 @@ class WebAuthBridgeTest {
         }
     }
 
+    @Test
+    void buildStatusIsolatesSingleProviderProbeFailureWithoutBreakingOtherProviders() throws Exception {
+        CredentialStore store = new CredentialStore(tempDir.resolve("isolated-auth.json"));
+        store.putApiKey("openai", "work", "sk-isolated-test", true);
+
+        WebAuthBridge.NativeProbes failingAgyProbes = new WebAuthBridge.NativeProbes() {
+            @Override
+            public NativeCliAuth.AgyAccountState agyState() {
+                throw new RuntimeException("agy binary crashed");
+            }
+
+            @Override
+            public AgyNativeLogin.Accounts agyAccounts() {
+                throw new RuntimeException("agy keyring unreadable");
+            }
+
+            @Override
+            public LiveModelDiscovery.ClaudeCodeLogin claudeLogin() {
+                return new LiveModelDiscovery.ClaudeCodeLogin(true, "claude.ai", "max", false);
+            }
+
+            @Override
+            public AgyNativeLogin.Result loginAgy(OAuthProviderFlow.Interaction interaction) {
+                return new AgyNativeLogin.Result(1, null, "unavailable");
+            }
+        };
+
+        ObjectNode status = WebAuthBridge.buildStatus(
+                store,
+                new OAuthProviderRegistry(),
+                failingAgyProbes);
+
+        assertTrue(status.path("ok").asBoolean(), "One failing provider probe must never fail overall auth status");
+        JsonNode agy = findProvider(status, "agy");
+        assertFalse(agy.path("connected").asBoolean());
+        assertTrue(agy.path("statusText").asText().contains("agy binary crashed"), agy.toString());
+        assertEquals("agy binary crashed", agy.path("probeError").asText());
+
+        // All other providers must still succeed normally.
+        JsonNode claude = findProvider(status, "claude-code");
+        assertTrue(claude.path("connected").asBoolean());
+        JsonNode openai = findProvider(status, "openai");
+        assertTrue(openai.path("connected").asBoolean());
+        assertEquals("work", openai.path("activeAccount").asText());
+    }
+
+    @Test
+    void buildStatusReportsThirdPartyHarnessesAndFlagsUninstalledAgy() throws Exception {
+        CredentialStore store = new CredentialStore(tempDir.resolve("harnesses-auth.json"));
+        WebAuthBridge.NativeProbes probesWithHarnesses = new WebAuthBridge.NativeProbes() {
+            @Override
+            public NativeCliAuth.AgyAccountState agyState() {
+                return new NativeCliAuth.AgyAccountState(false, null);
+            }
+
+            @Override
+            public AgyNativeLogin.Accounts agyAccounts() {
+                return null;
+            }
+
+            @Override
+            public LiveModelDiscovery.ClaudeCodeLogin claudeLogin() {
+                return new LiveModelDiscovery.ClaudeCodeLogin(false, null, null, false);
+            }
+
+            @Override
+            public AgyNativeLogin.Result loginAgy(OAuthProviderFlow.Interaction interaction) {
+                return new AgyNativeLogin.Result(1, null, "unavailable");
+            }
+
+            @Override
+            public List<HarnessInstaller.HarnessStatus> harnesses() {
+                return List.of(
+                        new HarnessInstaller.HarnessStatus(
+                                "agy-cli", "agy-cli", "Antigravity", "agy", "Google Antigravity CLI",
+                                false, false, "not-installed", null, "/home/u/.kompile/harnesses/agy-cli",
+                                0L, "", "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                                "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                                "kompile auth login agy", true, false, false),
+                        new HarnessInstaller.HarnessStatus(
+                                "gemini-cli", "gemini-cli", "Gemini", "gemini", "Google Gemini CLI",
+                                true, true, "kompile-managed", "/home/u/.kompile/harnesses/gemini-cli/bin/gemini",
+                                "/home/u/.kompile/harnesses/gemini-cli", 8192L, "0.5.0",
+                                "npm install -g @google/gemini-cli", "npm install -g @google/gemini-cli@latest",
+                                "gemini", true, true, true));
+            }
+        };
+
+        ObjectNode status = WebAuthBridge.buildStatus(store, new OAuthProviderRegistry(), probesWithHarnesses);
+        assertTrue(status.path("ok").asBoolean());
+        assertFalse(status.path("managedHarnessesRoot").asText("").isBlank());
+        assertEquals(2, status.path("harnesses").size());
+        assertEquals("not-installed", status.path("harnesses").get(0).path("installLocation").asText());
+        assertTrue(status.path("harnesses").get(1).path("managedByKompile").asBoolean());
+        assertEquals(8192L, status.path("harnesses").get(1).path("sizeBytes").asLong());
+
+        JsonNode agy = findProvider(status, "agy");
+        assertEquals("agy", agy.path("harnessCommand").asText());
+        assertFalse(agy.path("harnessInstalled").asBoolean());
+        assertTrue(agy.path("statusText").asText().contains("not installed"), agy.toString());
+
+        ObjectNode badInstall = WebAuthBridge.handleAction(
+                MAPPER.readTree("{\"action\":\"harness-install\",\"harness\":\"no-such-harness\"}"),
+                store, new OAuthProviderRegistry());
+        assertFalse(badInstall.path("ok").asBoolean());
+        ObjectNode badUpdate = WebAuthBridge.handleAction(
+                MAPPER.readTree("{\"action\":\"harness-update\",\"harness\":\"no-such-harness\"}"),
+                store, new OAuthProviderRegistry());
+        assertFalse(badUpdate.path("ok").asBoolean());
+
+        String previousPaths = System.getProperty(ExternalVendorPathsStore.PATH_PROPERTY);
+        try {
+            Path pathsFile = tempDir.resolve("vendor-paths.json");
+            System.setProperty(ExternalVendorPathsStore.PATH_PROPERTY, pathsFile.toString());
+
+            ObjectNode savedPaths = WebAuthBridge.handleAction(
+                    MAPPER.readTree("{\"action\":\"vendor-paths-save\",\"vendor\":\"claude\",\"dataDir\":\"/custom/.claude\",\"binaryPath\":\"/custom/bin/claude\"}"),
+                    store, new OAuthProviderRegistry());
+            assertTrue(savedPaths.path("ok").asBoolean(), savedPaths.toString());
+            assertEquals("claude-code", savedPaths.path("vendor").asText());
+            assertEquals("/custom/.claude", savedPaths.path("dataDir").asText());
+            assertEquals("/custom/bin/claude", savedPaths.path("binaryPath").asText());
+
+            ObjectNode resetPaths = WebAuthBridge.handleAction(
+                    MAPPER.readTree("{\"action\":\"vendor-paths-save\",\"vendor\":\"claude-code\",\"reset\":true}"),
+                    store, new OAuthProviderRegistry());
+            assertTrue(resetPaths.path("ok").asBoolean(), resetPaths.toString());
+            assertTrue(new ExternalVendorPathsStore(pathsFile).get("claude-code").isEmpty());
+        } finally {
+            if (previousPaths == null) {
+                System.clearProperty(ExternalVendorPathsStore.PATH_PROPERTY);
+            } else {
+                System.setProperty(ExternalVendorPathsStore.PATH_PROPERTY, previousPaths);
+            }
+        }
+    }
+
     private static JsonNode findProvider(ObjectNode status, String id) {
         for (JsonNode p : status.path("providers")) {
             if (id.equals(p.path("id").asText())) return p;
         }
         throw new AssertionError("Missing provider " + id);
+    }
+
+    @Test
+    void persistentWorkerLoopServesPingStatusActionAndShutdown() throws Exception {
+        CredentialStore store = new CredentialStore(tempDir.resolve("worker-auth.json"));
+        String input = "{\"id\":\"r1\",\"op\":\"ping\"}\n"
+                + "{\"id\":\"r2\",\"op\":\"action\",\"request\":{\"action\":\"api-key\",\"provider\":\"openai\",\"credentialName\":\"work\",\"apiKey\":\"sk-worker-1\",\"activate\":true}}\n"
+                + "{\"id\":\"r3\",\"op\":\"status\"}\n"
+                + "{\"id\":\"r4\",\"op\":\"shutdown\"}\n";
+        StringWriter output = new StringWriter();
+
+        int exit = WebAuthBridge.runWorkerLoop(
+                new BufferedReader(new StringReader(input)),
+                new PrintWriter(output, true),
+                store,
+                new OAuthProviderRegistry(),
+                fakeProbes(false, null, true));
+
+        assertEquals(0, exit);
+        List<JsonNode> frames = output.toString().lines()
+                .filter(line -> !line.isBlank())
+                .map(line -> {
+                    try { return MAPPER.readTree(line); }
+                    catch (Exception e) { throw new RuntimeException(e); }
+                })
+                .toList();
+
+        assertEquals("ready", frames.get(0).path("type").asText());
+        assertEquals("pong", frames.get(1).path("type").asText());
+        assertEquals("r1", frames.get(1).path("id").asText());
+        assertTrue(frames.get(2).path("ok").asBoolean());
+        assertEquals("r2", frames.get(2).path("id").asText());
+        assertTrue(frames.get(3).path("ok").asBoolean());
+        assertEquals("r3", frames.get(3).path("id").asText());
+        assertEquals("work", findProvider((ObjectNode) frames.get(3).path("response"), "openai").path("activeAccount").asText());
+        assertEquals("bye", frames.get(4).path("type").asText());
+    }
+
+    @Test
+    void persistentWorkerLoopHandlesCliSubcommandAndRejectsDisallowedRoots() throws Exception {
+        CredentialStore store = new CredentialStore(tempDir.resolve("worker-cli-auth.json"));
+        String input = "{\"id\":\"c1\",\"op\":\"cli\",\"request\":{\"args\":[\"chat\",\"--help\"]}}\n"
+                + "{\"id\":\"c2\",\"op\":\"cli\",\"request\":{\"args\":[]}}\n"
+                + "{\"id\":\"c3\",\"op\":\"cli\",\"request\":{\"args\":[\"processes\",\"--help\"]}}\n"
+                + "{\"id\":\"c4\",\"op\":\"shutdown\"}\n";
+        StringWriter output = new StringWriter();
+
+        int exit = WebAuthBridge.runWorkerLoop(
+                new BufferedReader(new StringReader(input)),
+                new PrintWriter(output, true),
+                store,
+                new OAuthProviderRegistry(),
+                fakeProbes(false, null, true));
+
+        assertEquals(0, exit);
+        List<JsonNode> frames = output.toString().lines()
+                .filter(line -> !line.isBlank())
+                .map(line -> {
+                    try { return MAPPER.readTree(line); }
+                    catch (Exception e) { throw new RuntimeException(e); }
+                })
+                .toList();
+
+        assertEquals("ready", frames.get(0).path("type").asText());
+        // c1: disallowed root command is rejected
+        assertEquals("c1", frames.get(1).path("id").asText());
+        assertFalse(frames.get(1).path("ok").asBoolean());
+        assertTrue(frames.get(1).path("response").path("error").asText().contains("not allowed"), frames.get(1).toString());
+        // c2: empty args rejected
+        assertEquals("c2", frames.get(2).path("id").asText());
+        assertFalse(frames.get(2).path("ok").asBoolean());
+        // c3: allowlisted root runs in-process without corrupting NDJSON framing
+        assertEquals("c3", frames.get(3).path("id").asText());
+        assertTrue(frames.get(3).path("ok").asBoolean(), frames.get(3).toString());
+        assertEquals(0, frames.get(3).path("response").path("exitCode").asInt());
+        assertTrue(frames.get(3).path("response").path("stdout").asText().contains("processes"), frames.get(3).toString());
+        assertEquals("bye", frames.get(4).path("type").asText());
     }
 }

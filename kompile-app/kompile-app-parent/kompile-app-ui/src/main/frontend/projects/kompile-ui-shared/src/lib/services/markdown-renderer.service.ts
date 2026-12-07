@@ -56,6 +56,7 @@ export interface ToolCallView {
   error?: string;
   title?: string;
   metadata?: string;
+  duration?: string;
   preview?: string;
   sections: ToolCallSectionView[];
   /** The tool's chart of the same answer, drawn by ToolCallChartComponent. */
@@ -95,7 +96,10 @@ export function validateToolPresentation(call: ToolUseEvent, context?: ToolPrese
   // Direct calls carry the full namespace id. Both paths are trusted because the source block
   // is CLI-generated provenance, not model-supplied.
   const GATEWAY_TOOLS = new Set(['mcp_tool_call']);
-  const matches = (name: string) => name === value.source.toolName || name === `mcp__${value.source.serverId}__${value.source.toolName}`;
+  const matches = (name: string) => name === value.source.toolName
+    || name === `mcp__${value.source.serverId}__${value.source.toolName}`
+    || name === `mcp_${value.source.serverId}_${value.source.toolName}`
+    || name === `${value.source.serverId}_${value.source.toolName}`;
   if (!GATEWAY_TOOLS.has(call.tool) && !matches(call.toolName || call.tool)) return undefined;
   if (call.tool && !GATEWAY_TOOLS.has(call.tool) && !matches(call.tool)) return undefined;
   const registration = context.registrations.find(item => item.kind === value.kind
@@ -207,6 +211,9 @@ export class MarkdownRendererService {
     ['clike', 'java'], ['hash', 'bash'], ['python', 'python'], ['sql', 'sql'], ['markup', 'xml']
   ]);
 
+  private static readonly MAX_HIGHLIGHT_CHARS = 32_768;
+  private static readonly MAX_AUTO_HIGHLIGHT_CHARS = 12_000;
+
   /** File names and extensions the CLI styles that highlight.js knows by another name. */
   private static readonly FILE_LANGUAGES = new Map<string, string>([
     ['cu', 'cpp'], ['cuh', 'cpp'], ['jsonl', 'json'], ['ndjson', 'json'], ['cmakelists.txt', 'cmake']
@@ -238,16 +245,24 @@ export class MarkdownRendererService {
       let highlighted: string;
 
       if (language) {
-        try {
-          highlighted = hljs.highlight(text, { language }).value;
-        } catch {
+        if (text.length > MarkdownRendererService.MAX_HIGHLIGHT_CHARS) {
           highlighted = this.escapeHtml(text);
+        } else {
+          try {
+            highlighted = hljs.highlight(text, { language }).value;
+          } catch {
+            highlighted = this.escapeHtml(text);
+          }
         }
       } else {
-        try {
-          highlighted = hljs.highlightAuto(text, MarkdownRendererService.AUTO_DETECT_LANGUAGES).value;
-        } catch {
+        if (text.length > MarkdownRendererService.MAX_AUTO_HIGHLIGHT_CHARS) {
           highlighted = this.escapeHtml(text);
+        } else {
+          try {
+            highlighted = hljs.highlightAuto(text, MarkdownRendererService.AUTO_DETECT_LANGUAGES).value;
+          } catch {
+            highlighted = this.escapeHtml(text);
+          }
         }
       }
 
@@ -409,6 +424,7 @@ export class MarkdownRendererService {
       error: detail?.error,
       title: detail?.title,
       metadata: detail?.metadata,
+      duration: completed ? MarkdownRendererService.formatToolDuration(call.durationMs) : undefined,
       preview: detail?.preview,
       sections: (detail?.sections || []).map(section => ({
         label: section.label,
@@ -421,6 +437,16 @@ export class MarkdownRendererService {
     };
   }
 
+  /** Compact duration label matching TerminalRenderer.formatToolDuration; undefined when unmeasured. */
+  static formatToolDuration(ms: number | undefined): string | undefined {
+    if (ms == null || !Number.isFinite(ms) || ms <= 0) return undefined;
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+    const minutes = Math.floor(ms / 60_000);
+    const seconds = Math.floor((ms % 60_000) / 1000);
+    return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  }
+
   /**
    * The CLI's display name for a tool (TerminalRenderer.prettifyToolName): the MCP prefix
    * dropped, camelCase kept, snake_case title-cased, anything else capitalized.
@@ -430,6 +456,12 @@ export class MarkdownRendererService {
     if (name.startsWith('mcp__')) {
       const lastSep = name.lastIndexOf('__');
       if (lastSep > 4) name = name.substring(lastSep + 2);
+    }
+    if (name.startsWith('mcp_kompile_')) {
+      name = name.substring('mcp_kompile_'.length);
+    }
+    if (name.startsWith('kompile_')) {
+      name = name.substring('kompile_'.length);
     }
     if (!name) return 'unknown';
     const capitalize = (part: string) => part.charAt(0).toUpperCase() + part.substring(1);

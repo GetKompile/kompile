@@ -1,21 +1,21 @@
 # Crawl Jobs
 
-A crawl job discovers and ingests documents from one or more sources into the
-vector index and knowledge graph. Crawl jobs are the primary mechanism for
-getting data into Kompile.
+A crawl job discovers and ingests documents from one or more sources into a searchable index and optional knowledge graph. Crawl jobs are the primary mechanism for getting data into Kompile.
 
-## Two crawl systems
+> [!TIP]
+> **Looking for a step-by-step PDF example?** Follow **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs (Local & Remote)](/getting-started/pdf-crawl-graph-walkthrough)** covering both project-local (`local-runtime`) and remote (`kompile-app`) runs.
 
-Kompile runs two crawl systems that share the same CLI surface:
+## Local crawling (`local-runtime`) vs. server crawling (`kompile-app`)
 
-| System | Endpoint | When used |
-|--------|----------|-----------|
-| **Simple crawl** | `POST /api/crawlers/start` | Single source, no graph extraction, no VLM |
-| **Unified crawl** | `POST /api/unified-crawl/start` | Multi-source, graph extraction, VLM, adaptive batching, distributed |
+You do **not** need `kompile-app` to crawl and index documents on a single machine:
 
-The CLI auto-selects: if you enable `--graph`, `--multimodal`, or supply
-multiple sources, it uses the unified crawl system. Otherwise it uses the
-simple crawl.
+| Mode | Runtime required | How it runs | Best for |
+|---|---|---|---|
+| **Project-local crawl** | CLI Harness + **`local-runtime`** (`kompile install local-runtime`) | In-process/bounded MCP jobs (`crawl_documents`, `crawl_source`, `crawl_discover`, `crawl_control`) via `LocalProjectCrawlBackend` using the 18+ bundled loaders and `kompile-embedding-anserini` (`anserini`) into `<project>/data/crawls/` | Individual developers, local agent sessions, offline/private corpora, and `.kgraph` generation without running a server |
+| **Simple server crawl** | `kompile-app` (`POST /api/crawlers/start`) | Single-source crawl on `kompile-app-crawl-manager` (`:8082`) without graph extraction or VLM | Lightweight shared team sources |
+| **Unified / distributed crawl** | `kompile-app` (`POST /api/unified-crawl/start`) | Multi-source, scheduled Quartz jobs, graph extraction, VLM/OCR, adaptive batching, and multi-node [Distributed Crawl Cluster](../architecture/distributed-crawl-cluster.md) | Multi-user shared indices (`pgvector`, Chroma, Vespa, Neo4j), recurring syncs, and clustered GPU/CPU ingestion |
+
+When targeting a `kompile-app` server, the CLI auto-selects: if you enable `--graph`, `--multimodal`, or supply multiple sources, it uses the unified crawl system; otherwise it uses the simple crawl. Without `--url`, MCP crawl tools automatically run project-local crawling.
 
 ## Source types
 
@@ -105,47 +105,21 @@ each document to the correct loader based on source type and configuration.
 | `chunkerName` | Override which chunker to use | default |
 | `forceRecrawl` | Re-crawl all URLs even with prior checkpoint | false |
 
-### Unified crawl request
+### Unified crawl configuration
 
-The unified crawl wraps multiple sources in a single request with shared
-configuration:
+A unified crawl combines multiple sources in one job with shared settings — without hand-writing a request payload. In Kompile chat, describe what you want and the agent builds and previews the request automatically (or use the Web Harness **Crawls** UI):
 
-```json
-{
-  "name": "Q2 knowledge base refresh",
-  "factSheetId": "fs-001",
-  "sources": [
-    {"sourceType": "WEB_CRAWL", "pathOrUrl": "https://docs.example.com", "maxDepth": 3},
-    {"sourceType": "DIRECTORY", "pathOrUrl": "/data/reports/", "includePatterns": ["*.pdf"]},
-    {"sourceType": "CONFLUENCE", "pathOrUrl": "https://company.atlassian.net/wiki/spaces/ENG"}
-  ],
-  "graphExtraction": {
-    "schemaMode": "LENIENT",
-    "entityResolution": true,
-    "entityResolutionSimilarityThreshold": 0.85,
-    "entityResolutionUseEmbeddings": true,
-    "entityResolutionEmbeddingThreshold": 0.88,
-    "minConfidence": 0.5
-  },
-  "vectorIndex": {
-    "enabled": true,
-    "adaptiveBatching": true,
-    "collectionName": "q2-docs"
-  },
-  "processingRoute": {
-    "pdfRoutingMode": "AUTO",
-    "extractTablesFromTextPdfs": true,
-    "fallbackEnabled": true
-  },
-  "runtimeConfig": {
-    "graphExtractionParallelism": 4,
-    "sourceLoadParallelism": 2,
-    "vectorBatchSize": 32,
-    "parallelVectorAndGraph": true,
-    "llmCallTimeoutSeconds": 120
-  }
-}
-```
+> **Ask in chat:** *"Run a Q2 knowledge base refresh into fact sheet `fs-001` combining `https://docs.example.com` (depth 3), all PDFs in `/data/reports/`, and our Confluence `ENG` space — with lenient graph extraction, embedding-assisted entity resolution, `AUTO` PDF/table routing, and vector indexing into `q2-docs`."*
+
+Each unified crawl groups five conceptual configuration areas:
+
+| Area | What it controls |
+|---|---|
+| **Sources** | One or more mixed sources (`WEB_CRAWL`, `DIRECTORY`, `CONFLUENCE`, `S3`, etc.) with per-source depth, include/exclude patterns, and loader/chunker overrides |
+| **Graph extraction** | `schemaMode` (`LENIENT` / strict), entity resolution (string + embedding similarity thresholds), and minimum confidence |
+| **Vector index** | Target collection name, adaptive batching, and enabled/disabled toggle |
+| **Processing route** | `pdfRoutingMode` (`AUTO`, text-only, VLM OCR), table extraction from text PDFs, and fallback behavior |
+| **Runtime config** | Parallelism (`graphExtractionParallelism`, `sourceLoadParallelism`), vector batch size, parallel vector+graph execution, and per-LLM-call timeout |
 
 ### Pipeline routing
 

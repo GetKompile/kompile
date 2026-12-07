@@ -1987,9 +1987,37 @@ class GraphExtractionOrchestrator {
         // losslessly so prompt size is bounded by model capacity without scaling with corpus size
         // or silently discarding the document tail.
         ModelCapability modelCap = resolveExtractionModelCapability(job, config);
-        final List<Document> effectiveDocuments =
+        List<Document> candidateDocuments =
                 splitDocumentsForPromptBudget(documents, modelCap, config);
+        if (graphExtractionCheckpointStore != null) {
+            Set<String> completedKeys = graphExtractionCheckpointStore.completedChunkKeys(jobFactSheetId(job), config);
+            if (!completedKeys.isEmpty()) {
+                List<Document> remaining = new ArrayList<>(candidateDocuments.size());
+                int skippedCount = 0;
+                for (Document doc : candidateDocuments) {
+                    String key = doc != null && hasExtractableText(doc)
+                            ? graphExtractionCheckpointStore.chunkKey(toRetrievedDoc(doc)) : null;
+                    if (key != null && completedKeys.contains(key)) {
+                        skippedCount++;
+                    } else {
+                        remaining.add(doc);
+                    }
+                }
+                if (skippedCount > 0) {
+                    log.info("[Job {}] Skipping {} already-checkpointed inline LLM chunk(s) ({} remaining)",
+                            job.getJobId(), skippedCount, remaining.size());
+                    documentTracker.recordEvent(job, "GRAPH_EXTRACTION", "INFO",
+                            "Skipped checkpointed graph chunks",
+                            skippedCount + " chunk(s) already extracted under matching config");
+                    candidateDocuments = remaining;
+                }
+            }
+        }
+        final List<Document> effectiveDocuments = candidateDocuments;
         resetGraphExtractionProgress(job, effectiveDocuments.size());
+        if (effectiveDocuments.isEmpty()) {
+            return List.of();
+        }
 
         // Chunks that fail this pass are returned for re-accumulation (per-chunk retry then deferral).
         List<Document> failed = new CopyOnWriteArrayList<>();
@@ -2572,6 +2600,11 @@ class GraphExtractionOrchestrator {
                     "Completed graph chunk " + (docIndex + 1) + "/" + totalDocuments, null);
         }
         if (!failed) {
+            if (graphExtractionCheckpointStore != null && doc != null && hasExtractableText(doc)) {
+                graphExtractionCheckpointStore.recordCompletedBatch(
+                        jobFactSheetId(job), config, List.of(toRetrievedDoc(doc)),
+                        job.getJobId(), 1, 0);
+            }
             return InlineLlmExtractionOutcome.success();
         }
         // Preserve the historical one-shot retry/archive path. Only decomposed extraction can
@@ -5653,7 +5686,8 @@ class GraphExtractionOrchestrator {
     }
 
     private boolean isCancelled(UnifiedCrawlJob job) {
-        return job != null && job.isCancellationRequested();
+        return Thread.currentThread().isInterrupted()
+                || (job != null && job.isCancellationRequested());
     }
 
     private Long jobFactSheetId(UnifiedCrawlJob job) {

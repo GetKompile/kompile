@@ -83,9 +83,18 @@ public final class SubprocessEnvironmentPropagator {
             "JAVACPP_PLATFORM",
             "JAVACPP_CACHESFX",
             // Kompile
+            "KOMPILE_DIST_HOME",
             "KOMPILE_MODELS_DIR",
             "KOMPILE_EMBEDDING_MODEL",
             "KOMPILE_INDEX_PATH",
+            // Spin isolation and pinned target closure
+            "KOMPILE_SPIN_ROOT",
+            "KOMPILE_SPIN_HOME",
+            "KOMPILE_SPIN_WORKSPACE",
+            "KOMPILE_SPIN_ISOLATED",
+            "KOMPILE_SPIN_TARGET",
+            "KOMPILE_SPIN_TARGET_BACKEND",
+            "KOMPILE_SPIN_TARGET_DIR",
             // Triton
             "ND4J_TRITON_CACHE_DIR",
             "ND4J_TRITON_DUMP_DIR",

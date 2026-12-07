@@ -5,12 +5,16 @@
 package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.agent.acp.AcpContent;
+import ai.kompile.cli.common.agent.acp.FakeAcpServer;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.NativeCliAuth;
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
@@ -340,13 +344,34 @@ class GeminiAgyOAuthRouteTest {
                     "agy launch must scope scratch tmp to the chat session: " + env.get("TMPDIR"));
 
             Map<String, String> inherited = new HashMap<>(Map.of(
-                    ChatConfig.PARENT_SESSION_ENV, "subagent-parent"));
+                    ChatConfig.PARENT_SESSION_ENV, "subagent-parent",
+                    MemoryResponseMandate.TOOL_GATE_STATE_ENV, "/tmp/parent-gate.json"));
             AgyCliClient.populateLaunchEnvironment(inherited, null, null, 1,
-                    Map.of("KOMPILE_SUBAGENT_RUN_ID", "run-1"), Map.of());
+                    Map.of("KOMPILE_SUBAGENT_RUN_ID", "run-1"), Map.of(), Path.of("/tmp/ignored-gate.json"));
             assertEquals("subagent-parent", inherited.get(ChatConfig.PARENT_SESSION_ENV),
                     "a subagent without a chat panel keeps its inherited parent session");
             assertEquals("1", inherited.get("KOMPILE_SUBAGENT_DEPTH"));
             assertEquals("run-1", inherited.get("KOMPILE_SUBAGENT_RUN_ID"));
+            assertNull(inherited.get(MemoryResponseMandate.TOOL_GATE_STATE_ENV),
+                    "subagents are exempt from the memory mandate and must not inherit a parent gate file");
+
+            Path gateFile = Path.of(System.getProperty("user.home"), "agy-gate-test.json");
+            Map<String, String> gated = new HashMap<>();
+            AgyCliClient.populateLaunchEnvironment(gated, null, "chat-agy-2", 0, Map.of(), null, gateFile);
+            assertEquals(gateFile.toString(), gated.get(MemoryResponseMandate.TOOL_GATE_STATE_ENV),
+                    "top-level agy launches must pass KOMPILE_MEMORY_MANDATE_STATE to agy hooks and mcp-stdio");
+
+            agy.setMemoryToolGate(true);
+            var gateField = AgyCliClient.class.getDeclaredField("memoryGateFile");
+            gateField.setAccessible(true);
+            Path liveGate = (Path) gateField.get(agy);
+            assertTrue(liveGate != null && MemoryResponseMandate.isToolGateClosed(liveGate),
+                    "closing the gate must atomically write {\"gate\":true}");
+            agy.setMemoryToolGate(false);
+            assertFalse(MemoryResponseMandate.isToolGateClosed(liveGate),
+                    "opening the gate must atomically write {\"gate\":false}");
+            agy.close();
+            assertFalse(Files.exists(liveGate), "closing AgyCliClient must remove its memory gate file");
         } finally {
             client.close();
         }
@@ -416,6 +441,49 @@ class GeminiAgyOAuthRouteTest {
             peer.shutdown();
             host.shutdown();
             chat.shutdown();
+        }
+    }
+
+    @Test
+    void directLlmClientAutoContinuesAgyOnTransient404AndRecycledModelKeyPoison(
+            @TempDir Path workDir) throws Exception {
+        Path fake = FakeAcpServer.write(workDir);
+        Path log = workDir.resolve("acp.log");
+        var config = new ChatConfig("gemini", null, "gemini-3.8-flash", null);
+        config.setAuthenticationMethod("oauth");
+        DirectLlmClient client = new DirectLlmClient(config, new ObjectMapper(), workDir);
+        client.setOutputConsumer(ignored -> { });
+        try {
+            var agyClientMethod = DirectLlmClient.class.getDeclaredMethod("agyClient");
+            agyClientMethod.setAccessible(true);
+            AgyCliClient agy = (AgyCliClient) agyClientMethod.invoke(client);
+            agy.setBinaryOverride(fake.toString());
+            agy.setToolFree(true, "");
+            agy.setExtraLaunchEnvironment(Map.of(
+                    "FAKE_ACP_LOG", log.toString(),
+                    "GEMINI_HOME", workDir.toString()));
+
+            // Turn 1 hits transient NOT_FOUND (code 404) as a settled warning banner; DirectLlmClient
+            // must auto-continue on the same S1 session (not open a blank S2) and return the real answer.
+            DirectLlmClient.StreamResult first = client.streamChat("NOTFOUND404", null, null, null);
+            assertFalse(first.failed, "transient 404 must auto-continue and succeed: " + first.failureMessage);
+            assertEquals("Hello world", first.text);
+            assertEquals("S1", first.agyNativeSession);
+            assertEquals(1, FakeAcpServer.count(log, "METHOD session/new"),
+                    "Turn-1 failure must resume S1 on continuation rather than opening a second session");
+
+            // Turn 2 hits MODEL_PLACEHOLDER_M532 poison; AgyAcpSession must restart the ACP process,
+            // resume S1, and auto-continue to the real answer.
+            DirectLlmClient.StreamResult second = client.streamChat("MODELKEY_POISON", null, null, null);
+            assertFalse(second.failed, "poisoned model key must restart ACP and succeed: " + second.failureMessage);
+            assertEquals("Hello world", second.text);
+            assertEquals("S1", second.agyNativeSession);
+            assertEquals(2, FakeAcpServer.count(log, "METHOD initialize"),
+                    "poisoned model catalog must restart the ACP process");
+            assertEquals(1, FakeAcpServer.count(log, "METHOD session/resume"),
+                    "restarted ACP process must resume S1");
+        } finally {
+            client.close();
         }
     }
 

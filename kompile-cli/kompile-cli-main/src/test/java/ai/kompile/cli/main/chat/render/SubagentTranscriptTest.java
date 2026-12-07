@@ -146,6 +146,29 @@ class SubagentTranscriptTest {
         assertThrows(java.io.IOException.class, () -> SubagentTranscript.readSnapshot(file));
     }
 
+    @Test void partsCarryTimestampsIntoDisplayBlocksAndSnapshots(@org.junit.jupiter.api.io.TempDir java.nio.file.Path workspace) throws Exception {
+        var child = new SubagentTranscript();
+        child.message("user", "check status");
+        child.text("assistant", "all good");
+        child.finish();
+        var renderer = new TerminalRenderer(false);
+        var blocks = child.blocks(renderer);
+        assertEquals(2, blocks.size());
+        assertNotNull(blocks.get(0).timestamp());
+        assertNotNull(blocks.get(1).timestamp());
+
+        var file = workspace.resolve("timed.json");
+        child.writeSnapshot(file);
+        var restored = SubagentTranscript.readSnapshot(file).blocks(renderer);
+        assertEquals(blocks.get(0).timestamp(), restored.get(0).timestamp());
+        assertEquals(blocks.get(1).timestamp(), restored.get(1).timestamp());
+
+        var sidebar = new ChatSidebar(renderer);
+        String renderedAssistant = sidebar.inline(restored.get(1), ChatUiConfig.classic());
+        assertTrue(renderedAssistant.startsWith(TerminalRenderer.formatMessageTimestamp(restored.get(1).timestamp()) + "\n"),
+                renderedAssistant);
+    }
+
     private static String plain(String value) { return AttributedString.fromAnsi(value).toString(); }
     private static void sameDisplay(String expected, String actual) {
         assertEquals(AttributedString.fromAnsi(expected), AttributedString.fromAnsi(actual));

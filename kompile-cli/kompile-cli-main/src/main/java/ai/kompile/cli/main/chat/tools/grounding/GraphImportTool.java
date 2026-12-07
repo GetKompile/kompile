@@ -14,6 +14,8 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -36,19 +38,26 @@ public class GraphImportTool implements CliTool {
 
     private final GroundingBackendClient client;
     private final ObjectMapper objectMapper;
-    private final LocalProjectGraphBackend localBackend;
+    private LocalProjectGraphBackend localBackend;
 
     public GraphImportTool(String baseUrl, ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
         this.client = new GroundingBackendClient(baseUrl);
-        this.localBackend = new LocalProjectGraphBackend(objectMapper);
     }
 
     /** Visible for testing — lets a {@code MockRestServiceServer} intercept HTTP calls. */
     GraphImportTool(GroundingBackendClient client, ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
         this.client = client;
-        this.localBackend = new LocalProjectGraphBackend(objectMapper);
+    }
+
+    private LocalProjectGraphBackend localBackend() {
+        LocalProjectGraphBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectGraphBackend(objectMapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override
@@ -97,7 +106,10 @@ public class GraphImportTool implements CliTool {
             return ToolResult.error("path is required");
         }
         if (!client.isAvailable()) {
-            return localBackend.importGraph(params, context);
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().importGraph(params, context);
         }
 
         Path file = Path.of(path);

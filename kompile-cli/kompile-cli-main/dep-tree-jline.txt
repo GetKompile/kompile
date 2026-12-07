@@ -1,0 +1,2 @@
+ai.kompile:kompile-cli-main:jar:0.1.0-SNAPSHOT
+\- org.jline:jline:jar:jdk11:4.4.8:compile

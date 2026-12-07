@@ -1,5 +1,6 @@
-import { Component, ElementRef, OnDestroy, OnInit, ViewChild } from '@angular/core';
+import { Component, ElementRef, OnDestroy, OnInit, Optional, ViewChild } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
+import { MatDialog } from '@angular/material/dialog';
 import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import { firstValueFrom } from 'rxjs';
 import { backendUrl } from '@shared/services/base.service';
@@ -8,32 +9,35 @@ import { AgentService } from '@shared/services/agent.service';
 import { FolderService } from '@shared/services/folder.service';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
 import { ChatHostEvent } from '../unified-chat/chat-host-context';
+import { CliAuthDialogComponent, CliAuthDialogResult } from '../cli-auth-dialog/cli-auth-dialog.component';
 import { ProductChatContextService, ProductChatDescriptor } from './product-chat-context.service';
 import { PRODUCT_INLINE_BOARD_REGISTRATIONS } from './product-inline-board-card.component';
 import { PRODUCT_INLINE_INITIATIVE_REGISTRATIONS } from './product-inline-initiative-card.component';
 
-interface PlayScope { campaignId: number; simulationId?: number; savedGridId?: number; }
+interface PlayScope { [key: string]: string | number | undefined; }
 interface ContentApproval { approvalId: string; summary: string; }
-const PROTOCOL = 'elthoria.play-panels.v1';
+const ELTHORIA_PROTOCOL = 'elthoria.play-panels.v1';
+const DEFAULT_PROTOCOL = 'kompile.product-panels.v1';
 const ENDPOINT = `${backendUrl}/agents/chat/product`;
 
-/** Composition only: no independent agent loop or game-state authority. */
+/** Composition only: no independent agent loop or domain-state authority. */
 @Component({
   selector: 'app-product-chat-page', standalone: false,
   providers: [LocalAgentChatService, AgentService, FolderService, ConversationalRagService],
   template: `
     <main class="play-shell" *ngIf="profile as product">
       <header>
-        <h1>{{ product.title }} <small>trusted-local GM play</small></h1>
-        <button (click)="openSession()" [disabled]="busy || sessionOpen">Open / reattach play session</button>
-        <button (click)="closeSession()" [disabled]="busy">Close play session</button>
+        <h1>{{ product.title }} <small>{{ subtitle }}</small></h1>
+        <button type="button" (click)="openProviderAuth()" [disabled]="busy">AI Providers &amp; Sign-In</button>
+        <button (click)="openSession()" [disabled]="busy || sessionOpen">Open / reattach {{ sessionLabel }}</button>
+        <button (click)="closeSession()" [disabled]="busy">Close {{ sessionLabel }}</button>
         <button (click)="refreshPanels()" [disabled]="busy || !sessionOpen">Refresh confirmed state</button>
         <p role="status">{{ status }}</p><p role="alert" *ngIf="error">{{ error }}</p>
       </header>
       <section class="play-layout">
         <section class="chat-pane">
-          <section *ngIf="sessionOpen" aria-label="GM pending content approvals">
-            <h2>GM content approvals</h2>
+          <section *ngIf="sessionOpen" [attr.aria-label]="approvalsLabel">
+            <h2>{{ approvalsLabel }}</h2>
             <button (click)="refreshApprovals()" [disabled]="busy || approvalBusy">Refresh pending approvals</button>
             <p role="status">{{ approvalStatus }}</p>
             <p *ngIf="!approvals.length">No pending content approvals shown.</p>
@@ -53,19 +57,29 @@ const ENDPOINT = `${backendUrl}/agents/chat/product`;
           </ng-template>
           <app-unified-chat *ngIf="sessionOpen" [hostContext]="product" (hostEvent)="observeChat($event)"
             [toolPresentationTemplate]="inlineToolCard" [toolPresentationRegistrations]="inlineBoardRegistrations"></app-unified-chat>
-          <p *ngIf="!sessionOpen">Configure a standard provider with Elthoria's terminal setup before opening play. Opening a session does not request a model response.</p>
+          <div *ngIf="!sessionOpen" class="signin-prompt">
+            <p>Sign in with a subscription (ChatGPT, Claude, Gemini, GitHub Copilot) or an API key (OpenRouter, Anthropic, OpenAI, Gemini, etc.) before opening your {{ sessionLabel }}. Opening a session does not request a model response.</p>
+            <button type="button" (click)="openProviderAuth()" [disabled]="busy">Sign in to an AI Provider</button>
+          </div>
         </section>
         <section class="world-pane">
-          <fieldset [disabled]="!sessionOpen || busy">
+          <fieldset *ngIf="customScopeFields.length" [disabled]="!sessionOpen || busy">
+            <legend>{{ product.title }} scope</legend>
+            <label *ngFor="let field of customScopeFields">{{ field.label }}
+              <input [type]="field.type" [(ngModel)]="customScope[field.key]">
+            </label>
+            <button (click)="attachPanels()">Attach panels</button>
+          </fieldset>
+          <fieldset *ngIf="!customScopeFields.length && isElthoria" [disabled]="!sessionOpen || busy">
             <legend>Explicit game selection — GM information, not player-safe</legend>
             <label>Campaign ID <input type="number" min="1" [(ngModel)]="campaignId"></label>
             <label>Simulation ID <input type="number" min="1" [(ngModel)]="simulationId"></label>
             <label>Saved grid ID <input type="number" min="1" [(ngModel)]="savedGridId"></label>
             <button (click)="attachPanels()">Inspect selected play</button>
           </fieldset>
-          <p>Confirmed state only. Board movement requires separate GM approval and is not rules-validated movement.</p>
+          <p *ngIf="isElthoria">Confirmed state only. Board movement requires separate GM approval and is not rules-validated movement.</p>
           @if (panelsUrl) {
-            <iframe #panels [src]="panelsUrl" title="Elthoria board and reasoning"
+            <iframe #panels [src]="panelsUrl" [title]="panelTitle"
               sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"></iframe>
           }
           <p role="status">{{ panelStatus }}</p>
@@ -106,7 +120,16 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
   campaignId: number | null = null;
   simulationId: number | null = null;
   savedGridId: number | null = null;
+  customScope: Record<string, string | number | null> = {};
   private runtimeId: string | null = null;
+
+  get isElthoria(): boolean { return this.profile?.productId === 'elthoria-play'; }
+  get subtitle(): string { return this.profile?.ui?.subtitle ?? (this.isElthoria ? 'trusted-local GM play' : 'trusted-local workspace'); }
+  get sessionLabel(): string { return this.profile?.ui?.sessionLabel ?? (this.isElthoria ? 'play session' : 'session'); }
+  get approvalsLabel(): string { return this.profile?.ui?.approvalsLabel ?? (this.isElthoria ? 'GM content approvals' : 'Content approvals'); }
+  get panelProtocol(): string { return this.profile?.ui?.panelProtocol ?? (this.isElthoria ? ELTHORIA_PROTOCOL : DEFAULT_PROTOCOL); }
+  get panelTitle(): string { return this.profile?.ui?.panelTitle ?? (this.isElthoria ? 'Elthoria board and reasoning' : `${this.profile?.title ?? 'Product'} panels`); }
+  get customScopeFields() { return this.profile?.ui?.scopeFields ?? []; }
   private generation = 0;
   private operation = 0;
   private destroyed = false;
@@ -114,7 +137,23 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
   private refreshPending = false;
   private readonly receive = (event: MessageEvent) => this.receivePanel(event);
   constructor(private readonly context: ProductChatContextService, private readonly http: HttpClient,
-    private readonly sanitizer: DomSanitizer) {}
+    private readonly sanitizer: DomSanitizer, @Optional() private readonly dialog?: MatDialog) {}
+
+  openProviderAuth(): void {
+    if (this.destroyed || this.busy || !this.dialog) return;
+    const ref = this.dialog.open<CliAuthDialogComponent, unknown, CliAuthDialogResult>(
+      CliAuthDialogComponent,
+      { width: '760px', maxWidth: '95vw' }
+    );
+    ref.afterClosed().subscribe(result => {
+      if (!this.destroyed && result?.changed) {
+        this.error = '';
+        this.status = this.sessionOpen
+          ? 'Provider accounts updated. Reopen your session if you switched to a different provider.'
+          : 'Provider sign-in saved. Click Open / reattach ' + this.sessionLabel + ' to start.';
+      }
+    });
+  }
 
   async ngOnInit(): Promise<void> {
     window.addEventListener('message', this.receive);
@@ -174,6 +213,23 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
   }
   attachPanels(): void {
     if (!this.sessionOpen || !this.runtimeId) return;
+    if (this.customScopeFields.length) {
+      const scope: Record<string, string | number> = {};
+      for (const field of this.customScopeFields) {
+        const val = this.customScope[field.key];
+        if (val !== null && val !== undefined && String(val).trim() !== '') {
+          scope[field.key] = field.type === 'number' ? Number(val) : String(val).trim();
+        }
+      }
+      this.selectedScope = Object.freeze(scope);
+      this.error = ''; this.post('attach');
+      return;
+    }
+    if (!this.isElthoria) {
+      this.selectedScope = Object.freeze({});
+      this.error = ''; this.post('attach');
+      return;
+    }
     try {
       const positive = (value: number | null) => {
         if (value === null || !Number.isSafeInteger(value) || value < 1) throw new Error('Invalid selection');
@@ -265,7 +321,7 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
       if (!this.approvalCurrent(source, epoch, generation)) return;
       if (result?.['ok'] !== true || result['approvalId'] !== approvalId) throw new Error('Approval not confirmed');
       this.approvals = this.approvals.filter(value => value.approvalId !== approvalId);
-      this.approvalStatus = allow ? 'Approved; ask Elthoria to continue' : 'Denied; no content operation was started.';
+      this.approvalStatus = allow ? `Approved; ask ${this.profile.title} to continue` : 'Denied; no content operation was started.';
     } catch {
       if (this.approvalCurrent(source, epoch, generation)) {
         this.approvals = []; this.approvalStatus = 'Approval was not confirmed. Refresh pending approvals; no operation was started here.';
@@ -286,7 +342,7 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
   private post(type: 'attach' | 'refresh' | 'disconnect'): void {
     if (!this.panelLoaded || !this.profile || !this.runtimeId || !this.selectedScope) return;
     ++this.generation;
-    this.panels?.nativeElement.contentWindow?.postMessage({ protocol: PROTOCOL, type,
+    this.panels?.nativeElement.contentWindow?.postMessage({ protocol: this.panelProtocol, type,
       requestId: `panels-${this.generation}`, generation: this.generation,
       scope: this.selectedScope, runtimeId: this.runtimeId,
       ...(type === 'attach' ? { apiBaseUrl: this.profile.domainBaseUrl + '/' + this.runtimeId } : {}) }, window.location.origin);
@@ -294,7 +350,7 @@ export class ProductChatPageComponent implements OnInit, OnDestroy {
   private receivePanel(event: MessageEvent): void {
     if (this.destroyed || event.origin !== window.location.origin || event.source !== this.panels?.nativeElement.contentWindow) return;
     const message = event.data;
-    if (!message || typeof message !== 'object' || message.protocol !== PROTOCOL) return;
+    if (!message || typeof message !== 'object' || message.protocol !== this.panelProtocol) return;
     if (message.type === 'ready' && Object.keys(message).length === 2) {
       this.panelLoaded = true; this.post('attach'); return;
     }

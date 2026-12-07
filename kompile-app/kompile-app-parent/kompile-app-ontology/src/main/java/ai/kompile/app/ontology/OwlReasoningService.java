@@ -19,10 +19,16 @@ import ai.kompile.app.web.dto.ontology.OwlClassificationResponse;
 import ai.kompile.app.web.dto.ontology.OwlReasoningResponse;
 import ai.kompile.core.graphrag.conformance.OwlDerivedRuleProvider;
 import ai.kompile.core.graphrag.typing.GraphNodeTypes;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlClass;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlDataProperty;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlInconsistency;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlObjectProperty;
 import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlRestriction;
 import ai.kompile.graph.reasoning.mebn.type.owl.OwlRlReasoner;
 import ai.kompile.graph.reasoning.mebn.type.owl.OwlRlResult;
 import ai.kompile.graph.reasoning.mebn.type.owl.TableMemberOntologyBridge;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.MutableReasoningGraph;
@@ -39,11 +45,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -78,6 +88,9 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
 
     /** Maximum number of sample entailment strings returned in the REST response. */
     private static final int MAX_SAMPLE_ENTAILMENTS = 10;
+
+    /** Maximum number of structured entailment decision traces returned in the REST response. */
+    private static final int MAX_ENTAILMENT_TRACES = 60;
 
     private final GraphOntologyBindingService bindingService;
     private final OwlOntologyBridge bridge;
@@ -127,7 +140,7 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
 
         OwlRlResult result = reasoner.reason(abox, tbox);
 
-        return buildResponse(factSheetId, schema, tbox, result);
+        return buildResponse(factSheetId, schema, tbox, abox, result);
     }
 
     /**
@@ -241,6 +254,7 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
     private OwlReasoningResponse buildResponse(long factSheetId,
                                                 OntologySchema schema,
                                                 OwlOntology tbox,
+                                                ReasoningGraph abox,
                                                 OwlRlResult result) {
         int classCount          = tbox.classes().size();
         int objectPropCount     = tbox.objectProperties().size();
@@ -252,16 +266,28 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
         int entailments         = result.inferredRelations().size()
                                   + result.inferredTypeCount();
 
-        // Inconsistencies → DTO entries
+        int fuzzyCount = 0;
+        for (Map<String, Double> perEntity : result.inferredFuzzyTypes().values()) {
+            for (Double deg : perEntity.values()) {
+                if (deg != null && deg > 0.0 && deg < 1.0) {
+                    fuzzyCount++;
+                }
+            }
+        }
+
+        // Inconsistencies → enriched DTO entries with ruleId, entity, degree, and conflicting premises
         List<OwlReasoningResponse.InconsistencyEntry> inconsistencies =
                 result.inconsistencies().stream()
-                        .map(i -> OwlReasoningResponse.InconsistencyEntry.builder()
-                                .description(i.message())
-                                .build())
+                        .map(i -> buildInconsistencyEntry(i, tbox, abox))
                         .collect(Collectors.toList());
 
         // Sample entailments — human-readable strings for the UI
         List<String> sampleEntailments = buildSampleEntailments(tbox, result);
+
+        // Structured schema summary + step-by-step entailment traces
+        OwlReasoningResponse.SchemaSummary schemaSummary = buildSchemaSummary(tbox, abox);
+        List<OwlReasoningResponse.EntailmentDecision> entailmentTraces =
+                buildEntailmentTraces(tbox, abox, result);
 
         return OwlReasoningResponse.builder()
                 .factSheetId(factSheetId)
@@ -273,12 +299,537 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
                 .axiomCount(axiomCount)
                 .entailmentsMaterialized(entailments)
                 .inferredTypeCount(result.inferredTypeCount())
+                .inferredFuzzyTypeCount(fuzzyCount)
                 .inferredRelationCount(result.inferredRelations().size())
                 .consistent(result.isConsistent())
                 .inconsistencies(inconsistencies)
                 .sampleEntailments(sampleEntailments)
+                .schema(schemaSummary)
+                .entailmentTraces(entailmentTraces)
                 .reasonerActive(true)
                 .build();
+    }
+
+    private OwlReasoningResponse.InconsistencyEntry buildInconsistencyEntry(
+            OwlInconsistency inc, OwlOntology tbox, ReasoningGraph abox) {
+        String entityId = inc.entityId();
+        String entityLabel = entityDisplayLabel(abox, entityId);
+        List<String> premises = new ArrayList<>();
+        if (entityId != null && abox != null) {
+            abox.entity(entityId).ifPresent(entity -> {
+                if (!entity.typeMemberships().isEmpty()) {
+                    premises.add(entityLabel + " asserted types: " + String.join(", ", entity.typeMemberships()));
+                }
+                for (OwlClass cls : tbox.classes().values()) {
+                    if (cls.disjointWithIris().isEmpty()) continue;
+                    String local = cls.localName();
+                    boolean hasCls = entity.typeMemberships().stream()
+                            .anyMatch(t -> t.equalsIgnoreCase(local));
+                    if (!hasCls) continue;
+                    for (String disjIri : cls.disjointWithIris()) {
+                        String disjLocal = localNameFromIri(disjIri);
+                        if (disjLocal != null) {
+                            premises.add("Axiom: " + local + " owl:disjointWith " + disjLocal);
+                        }
+                    }
+                }
+            });
+        }
+        return OwlReasoningResponse.InconsistencyEntry.builder()
+                .description(inc.message())
+                .ruleId(inc.ruleId())
+                .entityId(entityId)
+                .entityLabel(entityLabel)
+                .violationDegree(inc.violationDegree())
+                .premises(premises.isEmpty() ? null : premises)
+                .build();
+    }
+
+    private OwlReasoningResponse.SchemaSummary buildSchemaSummary(OwlOntology tbox, ReasoningGraph abox) {
+        Map<String, Integer> entityCountByType = new HashMap<>();
+        if (abox != null) {
+            for (GraphEntity entity : abox.entities()) {
+                for (String typeName : entity.typeMemberships()) {
+                    if (typeName != null && !typeName.isBlank()) {
+                        entityCountByType.merge(typeName.toLowerCase(Locale.ROOT), 1, Integer::sum);
+                    }
+                }
+            }
+        }
+
+        List<OwlReasoningResponse.ClassSummary> classes = new ArrayList<>(tbox.classes().size());
+        for (OwlClass cls : tbox.classes().values()) {
+            String name = cls.localName();
+            List<String> supers = cls.subClassOfIris().stream()
+                    .map(OwlReasoningService::localNameFromIri)
+                    .filter(s -> s != null && !s.isBlank())
+                    .distinct()
+                    .collect(Collectors.toList());
+            List<String> equivs = cls.equivalentClassIris().stream()
+                    .map(OwlReasoningService::localNameFromIri)
+                    .filter(s -> s != null && !s.isBlank())
+                    .distinct()
+                    .collect(Collectors.toList());
+            List<String> disjoints = cls.disjointWithIris().stream()
+                    .map(OwlReasoningService::localNameFromIri)
+                    .filter(s -> s != null && !s.isBlank())
+                    .distinct()
+                    .collect(Collectors.toList());
+            List<String> restrictions = cls.restrictions().stream()
+                    .map(OwlReasoningService::formatRestriction)
+                    .collect(Collectors.toList());
+            int count = name != null ? entityCountByType.getOrDefault(name.toLowerCase(Locale.ROOT), 0) : 0;
+            classes.add(OwlReasoningResponse.ClassSummary.builder()
+                    .name(name)
+                    .iri(cls.classIri())
+                    .superClasses(supers)
+                    .equivalentClasses(equivs)
+                    .disjointWith(disjoints)
+                    .restrictions(restrictions)
+                    .entityCount(count)
+                    .build());
+        }
+
+        List<OwlReasoningResponse.ObjectPropertySummary> objectProps = new ArrayList<>(tbox.objectProperties().size());
+        for (OwlObjectProperty prop : tbox.objectProperties().values()) {
+            List<String> chars = new ArrayList<>();
+            if (prop.isTransitive()) chars.add("transitive");
+            if (prop.isSymmetric()) chars.add("symmetric");
+            if (prop.isFunctional()) chars.add("functional");
+            if (prop.isInverseFunctional()) chars.add("inverseFunctional");
+            if (prop.isReflexive()) chars.add("reflexive");
+            if (prop.isAsymmetric()) chars.add("asymmetric");
+            if (prop.isIrreflexive()) chars.add("irreflexive");
+            List<String> subProps = prop.subPropertyOfIris().stream()
+                    .map(OwlReasoningService::localNameFromIri)
+                    .filter(s -> s != null && !s.isBlank())
+                    .distinct()
+                    .collect(Collectors.toList());
+            objectProps.add(OwlReasoningResponse.ObjectPropertySummary.builder()
+                    .name(prop.localName())
+                    .iri(prop.propertyIri())
+                    .domain(localNameFromIri(prop.domainClassIri()))
+                    .range(localNameFromIri(prop.rangeClassIri()))
+                    .characteristics(chars)
+                    .inverseOf(localNameFromIri(prop.inverseOfIri()))
+                    .subProperties(subProps)
+                    .build());
+        }
+
+        List<OwlReasoningResponse.DataPropertySummary> dataProps = new ArrayList<>(tbox.dataProperties().size());
+        for (OwlDataProperty prop : tbox.dataProperties().values()) {
+            dataProps.add(OwlReasoningResponse.DataPropertySummary.builder()
+                    .name(prop.localName())
+                    .iri(prop.propertyIri())
+                    .domain(localNameFromIri(prop.domainClassIri()))
+                    .datatype(prop.rangeDatatype())
+                    .functional(prop.isFunctional())
+                    .build());
+        }
+
+        return OwlReasoningResponse.SchemaSummary.builder()
+                .classes(classes)
+                .objectProperties(objectProps)
+                .dataProperties(dataProps)
+                .build();
+    }
+
+    private List<OwlReasoningResponse.EntailmentDecision> buildEntailmentTraces(
+            OwlOntology tbox, ReasoningGraph abox, OwlRlResult result) {
+        List<OwlReasoningResponse.EntailmentDecision> traces = new ArrayList<>();
+
+        // Precompute TBox superclass/equivalence adjacency by local name for fast shortest-path traces
+        Map<String, List<String>> subClassParents = new LinkedHashMap<>();
+        Map<String, List<String>> equivPartners = new LinkedHashMap<>();
+        for (OwlClass cls : tbox.classes().values()) {
+            String local = cls.localName();
+            if (local == null) continue;
+            for (String sup : cls.subClassOfIris()) {
+                String supLocal = localNameFromIri(sup);
+                if (supLocal != null) {
+                    subClassParents.computeIfAbsent(local, ignored -> new ArrayList<>()).add(supLocal);
+                }
+            }
+            for (String eq : cls.equivalentClassIris()) {
+                String eqLocal = localNameFromIri(eq);
+                if (eqLocal != null) {
+                    equivPartners.computeIfAbsent(local, ignored -> new ArrayList<>()).add(eqLocal);
+                    equivPartners.computeIfAbsent(eqLocal, ignored -> new ArrayList<>()).add(local);
+                }
+            }
+        }
+
+        // 1. Inconsistencies first (highest diagnostic value)
+        for (OwlInconsistency inc : result.inconsistencies()) {
+            if (traces.size() >= MAX_ENTAILMENT_TRACES) break;
+            OwlReasoningResponse.InconsistencyEntry entry = buildInconsistencyEntry(inc, tbox, abox);
+            traces.add(OwlReasoningResponse.EntailmentDecision.builder()
+                    .kind("INCONSISTENCY")
+                    .ruleId(inc.ruleId())
+                    .ruleLabel(ruleLabelFor(inc.ruleId()))
+                    .subjectId(inc.entityId())
+                    .subjectLabel(entry.getEntityLabel())
+                    .predicate("owl:inconsistentWith")
+                    .conclusion(inc.message())
+                    .degree(inc.violationDegree())
+                    .premises(entry.getPremises() != null ? entry.getPremises() : List.of(inc.message()))
+                    .build());
+        }
+
+        // 2. Crisp inferred type decisions (cax-sco, cls-oo, prp-dom, prp-rng)
+        for (Map.Entry<String, List<String>> entry : result.inferredTypeCandidates().entrySet()) {
+            if (traces.size() >= MAX_ENTAILMENT_TRACES) break;
+            String entityId = entry.getKey();
+            String entityLabel = entityDisplayLabel(abox, entityId);
+            GraphEntity entity = abox != null ? abox.entity(entityId).orElse(null) : null;
+            for (String classIri : entry.getValue()) {
+                if (traces.size() >= MAX_ENTAILMENT_TRACES) break;
+                String targetClass = localNameFromIri(classIri);
+                if (targetClass == null || targetClass.isBlank()) continue;
+                traces.add(traceTypeEntailment(entityId, entityLabel, entity, targetClass, 1.0,
+                        false, tbox, abox, subClassParents, equivPartners));
+            }
+        }
+
+        // 3. Soft (fuzzy, degree < 1.0) inferred type decisions
+        for (Map.Entry<String, Map<String, Double>> entry : result.inferredFuzzyTypes().entrySet()) {
+            if (traces.size() >= MAX_ENTAILMENT_TRACES) break;
+            String entityId = entry.getKey();
+            String entityLabel = entityDisplayLabel(abox, entityId);
+            GraphEntity entity = abox != null ? abox.entity(entityId).orElse(null) : null;
+            for (Map.Entry<String, Double> fuzzyEntry : entry.getValue().entrySet()) {
+                if (traces.size() >= MAX_ENTAILMENT_TRACES) break;
+                Double deg = fuzzyEntry.getValue();
+                if (deg == null || deg <= 0.0 || deg >= 1.0) continue;
+                String targetClass = localNameFromIri(fuzzyEntry.getKey());
+                if (targetClass == null || targetClass.isBlank()) continue;
+                traces.add(traceTypeEntailment(entityId, entityLabel, entity, targetClass, deg,
+                        true, tbox, abox, subClassParents, equivPartners));
+            }
+        }
+
+        // 4. Transitive-closure inferred relations (prp-trp) with shortest ABox witness path
+        for (GraphRelation rel : result.inferredRelations()) {
+            if (traces.size() >= MAX_ENTAILMENT_TRACES) break;
+            String srcId = rel.sourceId();
+            String tgtId = rel.targetId();
+            String srcLabel = entityDisplayLabel(abox, srcId);
+            String tgtLabel = entityDisplayLabel(abox, tgtId);
+            List<String> premises = buildTransitivePremises(abox, srcId, tgtId, rel.type());
+            double degree = Double.isFinite(rel.confidence()) ? rel.confidence() : 1.0;
+            traces.add(OwlReasoningResponse.EntailmentDecision.builder()
+                    .kind("INFERRED_RELATION")
+                    .ruleId("prp-trp")
+                    .ruleLabel("Transitive closure (prp-trp)")
+                    .subjectId(srcId)
+                    .subjectLabel(srcLabel)
+                    .predicate(rel.type())
+                    .objectId(tgtId)
+                    .objectLabel(tgtLabel)
+                    .conclusion(srcLabel + " -[" + rel.type() + "]-> " + tgtLabel)
+                    .degree(degree)
+                    .premises(premises)
+                    .build());
+        }
+
+        return traces;
+    }
+
+    private OwlReasoningResponse.EntailmentDecision traceTypeEntailment(
+            String entityId,
+            String entityLabel,
+            GraphEntity entity,
+            String targetClass,
+            double degree,
+            boolean fuzzy,
+            OwlOntology tbox,
+            ReasoningGraph abox,
+            Map<String, List<String>> subClassParents,
+            Map<String, List<String>> equivPartners) {
+
+        List<String> premises = new ArrayList<>();
+        String ruleId = "cax-sco";
+        String ruleLabel = fuzzy ? "Fuzzy subclass propagation (cax-sco)" : "Subclass inheritance (cax-sco)";
+
+        // (a) Check shortest TBox path from an asserted or fuzzy seed type of the entity
+        List<String> seedTypes = new ArrayList<>();
+        Map<String, Double> fuzzySeedDegrees = new HashMap<>();
+        if (entity != null) {
+            if (!fuzzy) {
+                seedTypes.addAll(entity.typeMemberships());
+            } else {
+                for (FuzzyTypeMembership fm : entity.fuzzyTypeMemberships()) {
+                    if (fm.degree() > 0.0) {
+                        seedTypes.add(fm.type());
+                        fuzzySeedDegrees.merge(fm.type(), fm.degree(), Math::max);
+                    }
+                }
+            }
+        }
+
+        List<String> bestChain = null;
+        boolean usedEquiv = false;
+        for (String seed : seedTypes) {
+            List<String> chain = shortestClassPath(seed, targetClass, subClassParents, equivPartners);
+            if (chain != null && (bestChain == null || chain.size() < bestChain.size())) {
+                bestChain = chain;
+                usedEquiv = chainUsesEquivalence(chain, subClassParents);
+            }
+        }
+
+        if (bestChain != null && bestChain.size() >= 2) {
+            String seed = bestChain.get(0);
+            if (fuzzy && fuzzySeedDegrees.containsKey(seed)) {
+                premises.add(String.format(Locale.ROOT, "%s ∈ %s (fuzzy %.0f%%)",
+                        entityLabel, seed, fuzzySeedDegrees.get(seed) * 100.0));
+            } else {
+                premises.add(entityLabel + " ∈ " + seed + " (asserted)");
+            }
+            for (int i = 0; i < bestChain.size() - 1; i++) {
+                String from = bestChain.get(i);
+                String to = bestChain.get(i + 1);
+                boolean isSub = subClassParents.getOrDefault(from, List.of()).stream()
+                        .anyMatch(p -> p.equalsIgnoreCase(to));
+                premises.add(isSub
+                        ? "Axiom: " + from + " ⊑ " + to + " (rdfs:subClassOf)"
+                        : "Axiom: " + from + " ≡ " + to + " (owl:equivalentClass)");
+            }
+            if (usedEquiv) {
+                ruleId = "cls-oo";
+                ruleLabel = fuzzy ? "Fuzzy class equivalence (cls-oo)" : "Class equivalence (cls-oo)";
+            }
+        } else if (abox != null) {
+            // (b) Check prp-dom (outgoing edge whose property has domain = targetClass or subclass of targetClass)
+            boolean matchedProp = false;
+            for (GraphRelation rel : abox.outgoing(entityId)) {
+                OwlObjectProperty prop = findMatchingProperty(rel.type(), tbox);
+                if (prop != null && prop.domainClassIri() != null) {
+                    String dom = localNameFromIri(prop.domainClassIri());
+                    List<String> chain = dom != null
+                            ? shortestClassPath(dom, targetClass, subClassParents, equivPartners)
+                            : null;
+                    if (dom != null && (dom.equalsIgnoreCase(targetClass) || chain != null)) {
+                        ruleId = "prp-dom";
+                        ruleLabel = fuzzy ? "Fuzzy property domain (prp-dom)" : "Property domain inference (prp-dom)";
+                        String tgtLabel = entityDisplayLabel(abox, rel.targetId());
+                        premises.add(entityLabel + " -[" + rel.type() + "]-> " + tgtLabel);
+                        premises.add("Axiom: domain(" + prop.localName() + ") ⊑ " + dom);
+                        if (chain != null && chain.size() >= 2) {
+                            for (int i = 0; i < chain.size() - 1; i++) {
+                                premises.add("Axiom: " + chain.get(i) + " ⊑ " + chain.get(i + 1));
+                            }
+                        }
+                        matchedProp = true;
+                        break;
+                    }
+                }
+            }
+            // (c) Check prp-rng (incoming edge whose property has range = targetClass or subclass of targetClass)
+            if (!matchedProp) {
+                for (GraphRelation rel : abox.incoming(entityId)) {
+                    OwlObjectProperty prop = findMatchingProperty(rel.type(), tbox);
+                    if (prop != null && prop.rangeClassIri() != null) {
+                        String rng = localNameFromIri(prop.rangeClassIri());
+                        List<String> chain = rng != null
+                                ? shortestClassPath(rng, targetClass, subClassParents, equivPartners)
+                                : null;
+                        if (rng != null && (rng.equalsIgnoreCase(targetClass) || chain != null)) {
+                            ruleId = "prp-rng";
+                            ruleLabel = fuzzy ? "Fuzzy property range (prp-rng)" : "Property range inference (prp-rng)";
+                            String srcLabel = entityDisplayLabel(abox, rel.sourceId());
+                            premises.add(srcLabel + " -[" + rel.type() + "]-> " + entityLabel);
+                            premises.add("Axiom: range(" + prop.localName() + ") ⊑ " + rng);
+                            if (chain != null && chain.size() >= 2) {
+                                for (int i = 0; i < chain.size() - 1; i++) {
+                                    premises.add("Axiom: " + chain.get(i) + " ⊑ " + chain.get(i + 1));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (premises.isEmpty()) {
+            premises.add("Entailed by OWL 2 RL forward-chaining over bound ontology");
+        }
+
+        String conclusion = fuzzy
+                ? String.format(Locale.ROOT, "%s ∈ %s (%.0f%% fuzzy)", entityLabel, targetClass, degree * 100.0)
+                : entityLabel + " ∈ " + targetClass;
+
+        return OwlReasoningResponse.EntailmentDecision.builder()
+                .kind(fuzzy ? "FUZZY_TYPE" : "INFERRED_TYPE")
+                .ruleId(ruleId)
+                .ruleLabel(ruleLabel)
+                .subjectId(entityId)
+                .subjectLabel(entityLabel)
+                .predicate("rdf:type")
+                .objectLabel(targetClass)
+                .conclusion(conclusion)
+                .degree(degree)
+                .premises(premises)
+                .build();
+    }
+
+    private List<String> buildTransitivePremises(ReasoningGraph abox, String srcId, String tgtId, String relType) {
+        List<String> premises = new ArrayList<>();
+        if (abox != null && srcId != null && tgtId != null) {
+            List<String> path = shortestRelationPath(abox, srcId, tgtId, relType);
+            if (path != null && path.size() >= 3) {
+                for (int i = 0; i < path.size() - 1; i++) {
+                    premises.add(entityDisplayLabel(abox, path.get(i))
+                            + " -[" + relType + "]-> "
+                            + entityDisplayLabel(abox, path.get(i + 1)));
+                }
+            }
+        }
+        premises.add("Axiom: " + relType + " is owl:TransitiveProperty");
+        return premises;
+    }
+
+    private static List<String> shortestRelationPath(ReasoningGraph abox, String startId, String targetId, String relType) {
+        Deque<List<String>> queue = new ArrayDeque<>();
+        Set<String> visited = new HashSet<>();
+        queue.add(List.of(startId));
+        visited.add(startId);
+        String normRel = normalizeIdentifier(relType);
+        while (!queue.isEmpty()) {
+            List<String> path = queue.poll();
+            String current = path.get(path.size() - 1);
+            if (path.size() > 6) continue;
+            for (GraphRelation rel : abox.outgoing(current)) {
+                if (!normalizeIdentifier(rel.type()).equals(normRel)) continue;
+                String next = rel.targetId();
+                if (next.equals(targetId) && path.size() >= 2) {
+                    List<String> found = new ArrayList<>(path);
+                    found.add(next);
+                    return found;
+                }
+                if (visited.add(next)) {
+                    List<String> extended = new ArrayList<>(path);
+                    extended.add(next);
+                    queue.add(extended);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static List<String> shortestClassPath(
+            String start,
+            String target,
+            Map<String, List<String>> subClassParents,
+            Map<String, List<String>> equivPartners) {
+        if (start == null || target == null) return null;
+        if (start.equalsIgnoreCase(target)) return List.of(start);
+        Deque<List<String>> queue = new ArrayDeque<>();
+        Set<String> visited = new HashSet<>();
+        queue.add(List.of(start));
+        visited.add(start.toLowerCase(Locale.ROOT));
+        while (!queue.isEmpty()) {
+            List<String> path = queue.poll();
+            if (path.size() > 8) continue;
+            String current = path.get(path.size() - 1);
+            List<String> neighbors = new ArrayList<>();
+            for (Map.Entry<String, List<String>> e : subClassParents.entrySet()) {
+                if (e.getKey().equalsIgnoreCase(current)) neighbors.addAll(e.getValue());
+            }
+            for (Map.Entry<String, List<String>> e : equivPartners.entrySet()) {
+                if (e.getKey().equalsIgnoreCase(current)) neighbors.addAll(e.getValue());
+            }
+            for (String next : neighbors) {
+                if (next.equalsIgnoreCase(target)) {
+                    List<String> found = new ArrayList<>(path);
+                    found.add(next);
+                    return found;
+                }
+                if (visited.add(next.toLowerCase(Locale.ROOT))) {
+                    List<String> extended = new ArrayList<>(path);
+                    extended.add(next);
+                    queue.add(extended);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean chainUsesEquivalence(List<String> chain, Map<String, List<String>> subClassParents) {
+        for (int i = 0; i < chain.size() - 1; i++) {
+            String from = chain.get(i);
+            String to = chain.get(i + 1);
+            boolean isSub = subClassParents.entrySet().stream()
+                    .filter(e -> e.getKey().equalsIgnoreCase(from))
+                    .flatMap(e -> e.getValue().stream())
+                    .anyMatch(p -> p.equalsIgnoreCase(to));
+            if (!isSub) return true;
+        }
+        return false;
+    }
+
+    private static OwlObjectProperty findMatchingProperty(String relType, OwlOntology tbox) {
+        if (relType == null || tbox == null) return null;
+        String norm = normalizeIdentifier(relType);
+        for (OwlObjectProperty prop : tbox.objectProperties().values()) {
+            if (normalizeIdentifier(prop.localName()).equals(norm)) {
+                return prop;
+            }
+        }
+        return null;
+    }
+
+    private static String normalizeIdentifier(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+    }
+
+    private static String entityDisplayLabel(ReasoningGraph abox, String entityId) {
+        if (entityId == null) return "";
+        if (abox == null) return entityId;
+        return abox.entity(entityId)
+                .map(e -> (e.label() != null && !e.label().isBlank()) ? e.label() : e.id())
+                .orElse(entityId);
+    }
+
+    private static String ruleLabelFor(String ruleId) {
+        if (ruleId == null) return "OWL-RL rule";
+        switch (ruleId) {
+            case "cax-sco": return "Subclass inheritance (cax-sco)";
+            case "cls-oo":  return "Class equivalence (cls-oo)";
+            case "cax-dw":  return "Disjoint class conflict (cax-dw)";
+            case "prp-dom": return "Property domain inference (prp-dom)";
+            case "prp-rng": return "Property range inference (prp-rng)";
+            case "prp-trp": return "Transitive closure (prp-trp)";
+            case "prp-symp": return "Symmetric inverse (prp-symp)";
+            case "cls-avf": return "Universal restriction (cls-avf)";
+            default: return "OWL-RL (" + ruleId + ")";
+        }
+    }
+
+    private static String formatRestriction(OwlRestriction restriction) {
+        String prop = localNameFromIri(restriction.onPropertyIri());
+        if (restriction instanceof OwlRestriction.SomeValuesFrom svf) {
+            return "∃ " + prop + "." + localNameFromIri(svf.fillerClassIri());
+        }
+        if (restriction instanceof OwlRestriction.AllValuesFrom avf) {
+            return "∀ " + prop + "." + localNameFromIri(avf.fillerClassIri());
+        }
+        if (restriction instanceof OwlRestriction.HasValue hv) {
+            return prop + " = " + hv.individualId();
+        }
+        if (restriction instanceof OwlRestriction.MinCardinality min) {
+            return prop + " ≥ " + min.n()
+                    + (min.qualifiedOnClassIri() != null ? " " + localNameFromIri(min.qualifiedOnClassIri()) : "");
+        }
+        if (restriction instanceof OwlRestriction.MaxCardinality max) {
+            return prop + " ≤ " + max.n()
+                    + (max.qualifiedOnClassIri() != null ? " " + localNameFromIri(max.qualifiedOnClassIri()) : "");
+        }
+        if (restriction instanceof OwlRestriction.ExactCardinality exact) {
+            return prop + " = " + exact.n()
+                    + (exact.qualifiedOnClassIri() != null ? " " + localNameFromIri(exact.qualifiedOnClassIri()) : "");
+        }
+        return restriction.toString();
     }
 
     /**

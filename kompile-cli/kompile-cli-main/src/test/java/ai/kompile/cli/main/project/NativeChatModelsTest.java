@@ -607,6 +607,148 @@ class NativeChatModelsTest {
         assertDoesNotThrow(() -> codeAssist.requireSupported("pdf"));
     }
 
+    @Test
+    void promptCacheKeyPropagatesAcrossStreamChatAndStreamOneShotJsonForOpenAiAndCodex() throws Exception {
+        List<JsonNode> openAiRequests = new java.util.concurrent.CopyOnWriteArrayList<>();
+        HttpServer openAiServer = server(exchange -> {
+            openAiRequests.add(mapper.readTree(exchange.getRequestBody()));
+            respond(exchange, chatResponse("{\"ok\":true}"));
+        });
+        List<JsonNode> codexRequests = new java.util.concurrent.CopyOnWriteArrayList<>();
+        HttpServer codexServer = server(exchange -> {
+            codexRequests.add(mapper.readTree(exchange.getRequestBody()));
+            respond(exchange,
+                    "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"{\\\"ok\\\":true}\"}\n\n"
+                            + "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\","
+                            + "\"usage\":{\"input_tokens\":100,\"output_tokens\":10,"
+                            + "\"input_tokens_details\":{\"cached_tokens\":80}}}}\n\n");
+        });
+        try {
+            JsonNode schema = mapper.readTree(
+                    "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}");
+
+            // 1. OpenAI (Chat Completions): streamChat + streamOneShotJson + omitted/blank backwards compatibility
+            configure("openai", url(openAiServer));
+            NativeChatModels.Selection openAiLong = NativeChatModels.resolve(root, "openai", "gpt-5.4", null, "long");
+            NativeChatModels.Selection openAiShort = NativeChatModels.resolve(root, "openai", "gpt-5.4", null, "short");
+
+            NativeChatModels.call(root, openAiLong, "chapter 1", "system", List.of(), null,
+                    Duration.ofSeconds(5), 4096, null, "reader:pipe1:novel-42");
+            NativeChatModels.call(root, openAiShort, "chapter 2", "system", List.of(), schema,
+                    Duration.ofSeconds(5), 4096, null, "reader:pipe1:novel-42");
+            NativeChatModels.call(root, openAiLong, "no key", "system", List.of(), null,
+                    Duration.ofSeconds(5), 4096, null, null);
+            NativeChatModels.call(root, openAiLong, "blank key", "system", List.of(), schema,
+                    Duration.ofSeconds(5), 4096, null, "   ");
+
+            assertEquals(4, openAiRequests.size());
+            assertEquals("reader:pipe1:novel-42", openAiRequests.get(0).path("prompt_cache_key").asText());
+            assertEquals("24h", openAiRequests.get(0).path("prompt_cache_retention").asText());
+            String oneShotOpenAiKey = openAiRequests.get(1).path("prompt_cache_key").asText();
+            assertFalse(oneShotOpenAiKey.isBlank());
+            assertTrue(oneShotOpenAiKey.length() <= NativeChatModels.PROMPT_CACHE_KEY_MAX_CHARS);
+            assertTrue(oneShotOpenAiKey.contains("reader:pipe1:novel-42"));
+            assertEquals("in_memory", openAiRequests.get(1).path("prompt_cache_retention").asText());
+            assertFalse(openAiRequests.get(2).has("prompt_cache_key"), "omitted key must omit prompt_cache_key");
+            assertFalse(openAiRequests.get(3).has("prompt_cache_key"), "blank key must omit prompt_cache_key");
+
+            // 2. Keys > 64 chars (and 57-64 char keys on streamOneShotJson) hash deterministically without collisions
+            String longPrefix = "reader:" + "a".repeat(55) + ":novel-";
+            NativeChatModels.call(root, openAiLong, "ch1", "system", List.of(), null,
+                    Duration.ofSeconds(5), 4096, null, longPrefix + "1");
+            NativeChatModels.call(root, openAiLong, "ch2", "system", List.of(), null,
+                    Duration.ofSeconds(5), 4096, null, longPrefix + "1");
+            NativeChatModels.call(root, openAiLong, "ch3", "system", List.of(), null,
+                    Duration.ofSeconds(5), 4096, null, longPrefix + "2");
+            String chatHash1a = openAiRequests.get(4).path("prompt_cache_key").asText();
+            String chatHash1b = openAiRequests.get(5).path("prompt_cache_key").asText();
+            String chatHash2 = openAiRequests.get(6).path("prompt_cache_key").asText();
+            assertEquals(NativeChatModels.PROMPT_CACHE_KEY_MAX_CHARS, chatHash1a.length());
+            assertEquals(chatHash1a, chatHash1b, "identical long keys must hash deterministically");
+            assertNotEquals(chatHash1a, chatHash2, "distinct long keys sharing a prefix must not collide");
+
+            String mediumPrefix = "reader:" + "b".repeat(49) + ":n"; // 58 chars (>56 pre-prefix budget, <=64)
+            NativeChatModels.call(root, openAiLong, "j1", "system", List.of(), schema,
+                    Duration.ofSeconds(5), 4096, null, mediumPrefix + "1");
+            NativeChatModels.call(root, openAiLong, "j2", "system", List.of(), schema,
+                    Duration.ofSeconds(5), 4096, null, mediumPrefix + "1");
+            NativeChatModels.call(root, openAiLong, "j3", "system", List.of(), schema,
+                    Duration.ofSeconds(5), 4096, null, mediumPrefix + "2");
+            String jsonHash1a = openAiRequests.get(7).path("prompt_cache_key").asText();
+            String jsonHash1b = openAiRequests.get(8).path("prompt_cache_key").asText();
+            String jsonHash2 = openAiRequests.get(9).path("prompt_cache_key").asText();
+            assertTrue(jsonHash1a.length() <= NativeChatModels.PROMPT_CACHE_KEY_MAX_CHARS);
+            assertEquals(jsonHash1a, jsonHash1b);
+            assertNotEquals(jsonHash1a, jsonHash2, "streamOneShotJson keys >56 chars must not collide under utility: prefix");
+
+            // 3. OpenAI-Codex (Responses API): prompt_cache_key sent on both streamChat & streamOneShotJson,
+            //    and prompt_cache_retention / prompt_cache_options are NEVER emitted.
+            ai.kompile.cli.main.auth.CredentialStore.create().put(
+                    ai.kompile.cli.main.chat.config.ChatConfig.OPENAI_SUBSCRIPTION_ROUTE,
+                    ai.kompile.cli.common.auth.ManagedCredential.oauth(
+                            "codex-access", "codex-refresh",
+                            System.currentTimeMillis() + 3_600_000L,
+                            Map.of("accountId", "account-123")));
+            Path configPath = Files.createDirectories(root.resolve(".kompile")).resolve("chat-config.json");
+            mapper.writeValue(configPath.toFile(), Map.of(
+                    "provider", "openai-codex",
+                    "model", "gpt-5.4",
+                    "baseUrl", "http://127.0.0.1:" + codexServer.getAddress().getPort()));
+            NativeChatModels.Selection codex = NativeChatModels.resolve(root, "openai-codex", "gpt-5.4", null, "long");
+
+            NativeChatModels.call(root, codex, "codex chat", "system", List.of(), null,
+                    Duration.ofSeconds(5), 4096, null, "reader:codex:novel-9");
+            NativeChatModels.call(root, codex, "codex json", "system", List.of(), schema,
+                    Duration.ofSeconds(5), 4096, null, "reader:codex:novel-9");
+            NativeChatModels.call(root, codex, "codex no key", "system", List.of(), schema,
+                    Duration.ofSeconds(5), 4096, null, null);
+
+            assertEquals(3, codexRequests.size());
+            assertEquals("reader:codex:novel-9", codexRequests.get(0).path("prompt_cache_key").asText());
+            assertFalse(codexRequests.get(0).has("prompt_cache_retention"));
+            assertFalse(codexRequests.get(0).has("prompt_cache_options"));
+            String codexJsonKey = codexRequests.get(1).path("prompt_cache_key").asText();
+            assertFalse(codexJsonKey.isBlank());
+            assertTrue(codexJsonKey.length() <= NativeChatModels.PROMPT_CACHE_KEY_MAX_CHARS);
+            assertTrue(codexJsonKey.contains("reader:codex:novel-9"));
+            assertFalse(codexRequests.get(1).has("prompt_cache_retention"));
+            assertFalse(codexRequests.get(1).has("prompt_cache_options"));
+            assertFalse(codexRequests.get(2).has("prompt_cache_key"));
+        } finally {
+            openAiServer.stop(0);
+            codexServer.stop(0);
+        }
+    }
+
+    @Test
+    void promptCacheKeyPropagatesToProviderSessionHeadersAndRespectsRetentionNone() throws Exception {
+        List<String> openRouterHeaders = new java.util.concurrent.CopyOnWriteArrayList<>();
+        List<JsonNode> openRouterRequests = new java.util.concurrent.CopyOnWriteArrayList<>();
+        HttpServer server = server(exchange -> {
+            openRouterHeaders.add(exchange.getRequestHeaders().getFirst("x-session-id"));
+            openRouterRequests.add(mapper.readTree(exchange.getRequestBody()));
+            respond(exchange, chatResponse("ok"));
+        });
+        try {
+            configure("openrouter", url(server));
+            NativeChatModels.Selection active = NativeChatModels.resolve(root, "openrouter", "openai/gpt-5.4", null, "short");
+            NativeChatModels.Selection disabled = NativeChatModels.resolve(root, "openrouter", "openai/gpt-5.4", null, "none");
+
+            NativeChatModels.call(root, active, "hello", "system", List.of(), null,
+                    Duration.ofSeconds(5), 4096, null, "reader:or:novel-7");
+            NativeChatModels.call(root, disabled, "hello", "system", List.of(), null,
+                    Duration.ofSeconds(5), 4096, null, "reader:or:novel-7");
+
+            assertEquals(2, openRouterRequests.size());
+            assertEquals("reader:or:novel-7", openRouterHeaders.get(0));
+            assertNull(openRouterHeaders.get(1), "promptCacheRetention=none must suppress session affinity headers");
+            assertThrows(IllegalArgumentException.class,
+                    () -> NativeChatModels.resolve(root, "openrouter", "openai/gpt-5.4", null, "invalid"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private Path configure(String provider, String baseUrl) throws Exception {
         Path path = Files.createDirectories(root.resolve(".kompile")).resolve("chat-config.json");
         // Deliberately legacy/in-memory auth: the resolver must not migrate this into the user's store.

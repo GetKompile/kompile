@@ -140,7 +140,9 @@ public final class BtwCommand {
             return;
         }
         System.out.println();
+        String stamp = renderer.renderMessageTimestamp();
         System.out.println(renderer.bold(renderer.cyan("── /btw "))
+                + (stamp.isEmpty() ? "" : stamp + " ")
                 + renderer.dim("(side question — not added to the conversation)"));
         System.out.println(TerminalRenderer.printableToolOutput(answer));
         System.out.println(renderer.dim("──────────────────────────────────────────────────"));

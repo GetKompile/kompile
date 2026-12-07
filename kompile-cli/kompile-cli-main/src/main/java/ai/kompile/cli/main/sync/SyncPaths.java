@@ -152,6 +152,16 @@ final class SyncPaths {
                     && !path.startsWith(".")
                     && !path.contains("/.")
                     && !MACHINE_BOUND_CONFIGS.contains(path.toLowerCase(java.util.Locale.ROOT));
+            case SyncCatalog.MEMORIES -> !path.contains("..")
+                    && !path.startsWith(".")
+                    && !path.contains("/.")
+                    && !path.toLowerCase(java.util.Locale.ROOT).endsWith(".lock")
+                    && !path.toLowerCase(java.util.Locale.ROOT).endsWith(".db")
+                    && !path.toLowerCase(java.util.Locale.ROOT).endsWith(".db-wal")
+                    && !path.toLowerCase(java.util.Locale.ROOT).endsWith(".db-shm")
+                    && !path.toLowerCase(java.util.Locale.ROOT).endsWith(".sqlite")
+                    && !path.toLowerCase(java.util.Locale.ROOT).endsWith(".sqlite-wal")
+                    && !path.toLowerCase(java.util.Locale.ROOT).endsWith(".sqlite-shm");
             default -> true;
         };
     }

@@ -1,17 +1,122 @@
 # Guardrails and Evaluation
 
-::: tip Looking for the CLI agent harness?
-This page covers **server-side RAG guardrails**, evaluation suites, and experiments. For the CLI coding-agent harness's deterministic policies, compliance/direction judges, and periodic transcript audits, see **[Why Kompile Is Opinionated](opinionated-harness.md)**, **[The Enforcer](enforcer.md)**, **[The Judge](judge.md)**, and **[Auditing & Provenance](auditing.md)**.
-:::
+Kompile exposes guardrails and evaluation at **two layers**, matching its two runtime surfaces:
 
-## Guardrails
+1. **CLI & MCP Agent Harness** (runs locally with zero server required) — Enforcer & Judge policies, Command Guardrails, the LLM Tool Gateway, agent evaluation suites (`eval`), the model performance harness (`perf`), and test milestones.
+2. **Distributed Server (`kompile-app`)** (runs on the admin console `:8080`) — RAG input/output content guardrails (`kompile-guardrails`) and dataset A/B experiments (`kompile-evaluation`).
 
-Guardrails are input and output filters that protect against unsafe or low-quality interactions.
+---
+
+## Part 1: CLI & MCP Harness Guardrails & Evaluation
+
+### Harness Guardrail Layers
+
+The coding-agent harness layers deterministic checks and LLM-backed oversight around tool execution:
+
+| Layer | Where it runs | How to inspect or configure |
+| --- | --- | --- |
+| **Deterministic Enforcer & Hooks** | Every tool call in `kompile chat`, `kompile mcp-stdio`, and `kompile serve` | `/judge`, `/policy-enforce`, `/hooks` — see **[The Enforcer](enforcer.md)** |
+| **Inline Compliance & Direction Judge** | Tool calls, turn completions, and subagent runs | `/judge`, `/judge-global`, `/direction` — see **[The Judge](judge.md)** |
+| **Command Guardrails** (`CommandGuardrail`) | Shell command regex rules (`.kompile/config/command-guardrails.json`, `~/.kompile/config/command-guardrails.json`, or built-in defaults) | `/gateway status`, `/gateway rules` |
+| **LLM Tool Gateway** (`CliToolGatewayInterceptor`) | Evaluates non-read-only tool calls (`ALLOW` / `REWRITE` / `BLOCK`) before execution across `kompile chat`, `kompile mcp-stdio`, and `kompile serve` | `/gateway` (alias `/guardrails`), `kompile configure gateway`, `kompile config tool-gateway` |
+| **Periodic Transcript Audits** | Out-of-band session review | `/policy-enforce` — see **[Auditing & Provenance](auditing.md)** |
+
+### Tool Gateway (CLI & MCP)
+
+The Tool Gateway evaluates proposed tool calls against user-defined rules before execution and can `ALLOW`, `REWRITE` arguments, or `BLOCK` the call with corrective feedback.
+
+- Cheap, local read-only tools (`read`, `grep`, `glob`, `list`) always bypass LLM network evaluation so everyday search never stalls.
+- Disabled by default until enabled in `~/.kompile/config/tool-gateway-config.json` (or `feature-flags-config.json`), adding zero overhead when off.
+- Rules live in `~/.kompile/config/tool-gateway-rules.json` (shared with the server-side `ToolGatewayService` format).
+
+```bash
+# Interactive setup wizard from the terminal
+kompile configure gateway
+
+# Inspect or update gateway settings
+kompile config tool-gateway
+```
+
+Inside `kompile chat`:
+
+```text
+/gateway status     # Show Tool Gateway state + active Command Guardrail source
+/gateway rules      # List Tool Gateway rules and Command Guardrail patterns
+/gateway setup      # Launch the interactive Tool Gateway wizard and hot-reload
+/gateway reload     # Reload tool-gateway-config.json and rules without restarting
+/guardrails         # Alias for /gateway
+```
+
+Configuration options: model source, fail-open behavior, dry-run mode, evaluation timeout, and per-rule conditions/actions.
+
+### Agent Evaluation Suites (`eval`)
+
+The CLI evaluation harness runs structured YAML/JSON suites against coding agents, tracks pass/fail outcomes, optionally scores completions with a judge LLM, and stores historical runs for trend and side-by-side comparison.
+
+It is exposed across **all three harness surfaces**:
+
+- **CLI**: `kompile eval ...`
+- **Interactive chat**: `/eval ...`
+- **MCP tool** (`kompile mcp-stdio` and `kompile serve`): `eval` (`list_suites`, `list_runs`, `show_run`, `inspect_suite`, `create_suite`, `compare_runs`, `trend`, `delete_run`)
+
+```bash
+# Scaffold and validate a suite file
+kompile eval create my-suite.yaml
+kompile eval inspect my-suite.yaml
+
+# Run an evaluation suite against an agent (optionally with judge scoring)
+kompile eval run my-suite.yaml --agent claude-code --judge
+
+# Inspect historical results and compare runs
+kompile eval list
+kompile eval report --suite "My Suite"
+kompile eval show <run-id>
+kompile eval compare <run-id-a> <run-id-b>
+kompile eval delete <run-id>
+```
+
+Inside `kompile chat`:
+
+```text
+/eval list                          # List discovered suite files
+/eval report [suite-name]           # Show past evaluation runs
+/eval show <run-id>                 # Inspect one stored run
+/eval inspect <suite.yaml>          # Validate and summarize a suite file
+/eval create <suite.yaml> [name]    # Scaffold a new suite file
+/eval compare <run-a> <run-b>       # Compare two runs side by side
+/eval trend <suite-name>            # Show pass-rate trend over time
+/eval delete <run-id>               # Delete a stored run
+```
+
+### Performance Harness (`perf`)
+
+Track model and agent performance across task types, view leaderboards, and query recommendations. Exposed via:
+
+- **CLI**: `kompile perf [report|recommend|config|reset]`
+- **Interactive chat**: `/perf [report [task]|recommend [task]|config|stats|reset --yes]`
+- **MCP tool**: `performance_harness` (`record`, `report`, `recommend`, `stats`, `config`, `reset`)
+
+```bash
+kompile perf report                    # View performance leaderboard
+kompile perf recommend                 # Get model/agent recommendations
+kompile perf config                    # View or update tracking settings
+kompile perf reset                     # Clear collected records
+```
+
+### Test Milestones
+
+For day-to-day verification inside coding sessions, `/test-milestones` and the `test_milestone` MCP tool automatically capture test executions and record structured pass/fail verification milestones alongside your session transcript.
+
+---
+
+## Part 2: Server-Side (`kompile-app`) RAG Guardrails & Experiments
+
+When running the distributed server (`kompile-app-main` on `:8080`), Kompile adds RAG content guardrails (`kompile-guardrails`) and dataset experiments (`kompile-evaluation`) around retrieval and chat pipelines.
 
 ### Input guardrails
 
 | Guardrail | What it detects |
-|-----------|----------------|
+| --- | --- |
 | Prompt injection | Attempts to override system instructions |
 | Jailbreak | Attempts to bypass safety filters |
 | PII detection | Personal identifiable information in queries |
@@ -24,14 +129,14 @@ Guardrails are input and output filters that protect against unsafe or low-quali
 ### Output guardrails
 
 | Guardrail | What it detects |
-|-----------|----------------|
+| --- | --- |
 | Hallucination | Responses not supported by retrieved context |
 | Relevancy | Responses that don't address the query |
 | Format | Responses that don't match expected format |
 
-### Configuration
+### Server guardrail configuration
 
-Each guardrail can be toggled individually:
+Each server-side guardrail can be toggled individually on the admin console (`:8080`):
 
 ```bash
 # Via REST API
@@ -43,43 +148,14 @@ curl -X POST http://localhost:8080/api/guardrails/toggle \
 curl http://localhost:8080/api/guardrails
 ```
 
-Enable/disable guardrails via the web UI: Settings > Guardrails, or via `feature-flags-config.json`.
+You can also toggle them in the web UI (**Settings > Guardrails**) or via `feature-flags-config.json`.
 
-## Evaluation
+### Server-side experiments
 
-The evaluation harness measures RAG pipeline quality through structured test suites.
-
-### CLI usage
+Experiments group RAG evaluation datasets and runs for A/B testing on the admin console (`:8080`):
 
 ```bash
-# Run an evaluation suite
-kompile eval run --suite=my-suite --agent=claude-code
-
-# View results
-kompile eval report --suite=my-suite
-
-# Compare runs
-kompile eval compare --suite=my-suite
-
-# List suites
-kompile eval list
-
-# Inspect a specific run
-kompile eval inspect --id=<run-id>
-
-# Create a new suite
-kompile eval create --name=my-suite
-
-# Delete a suite
-kompile eval delete --name=my-suite
-```
-
-### Experiments
-
-Experiments group evaluation runs for A/B testing:
-
-```bash
-# Via REST API
+# List experiments
 curl http://localhost:8080/api/experiments
 
 # Create an experiment
@@ -96,58 +172,28 @@ Run evaluation suites on a schedule to detect regressions:
 kompile app schedule create --type=eval --cron="0 0 * * *" --suite=my-suite
 ```
 
-## Tool gateway
+---
 
-The tool gateway uses an LLM judge to evaluate whether tool calls are appropriate before executing them.
+## When to use guardrails & evaluation
 
-```bash
-# Configure the gateway
-kompile config tool-gateway
+**Guardrails** add latency whenever an LLM or classifier evaluates a turn. Enable them selectively:
 
-# Or via the CLI wizard
-kompile configure gateway
-```
+- **Coding-agent sessions**: keep deterministic Enforcer rules on; add the **Judge** or **Tool Gateway** when you want policy enforcement or argument rewriting on shell/edit tools
+- **External RAG users**: prompt injection, jailbreak, PII
+- **Regulated domains**: business rules, copyright, competitor mention
+- **Production RAG**: hallucination, relevancy
+- **Internal dev loops**: keep heavy server-side content guardrails off unless testing them
 
-Configuration options: model source, fail-open behavior, evaluation timeout, judge scoring thresholds.
+**Run evaluations** when you:
 
-## Performance harness
-
-Evaluate agent performance across standardized tasks:
-
-```bash
-kompile perf report                    # View performance report
-kompile perf recommend                 # Get optimization recommendations
-kompile perf config                    # Configure settings
-kompile perf reset                     # Reset collected data
-```
-
-## When to use guardrails
-
-Guardrails add latency to every query. Enable them selectively:
-
-- **Always on for external users**: prompt injection, jailbreak, PII
-- **On for regulated domains**: business rules, copyright, competitor mention
-- **On for production RAG**: hallucination, relevancy
-- **Off for internal dev use**: most guardrails add overhead you don't need
-
-## When to use evaluation
-
-Run evaluations when you:
-- Change the embedding model or chunking strategy
-- Modify query transformation or reranking settings
+- Change prompts, agent instructions, or model failover ladders
+- Change the embedding model, chunking strategy, query transformation, or reranking settings
 - Add or remove data sources
-- Want to compare LLM providers
-
-The evaluation harness catches regressions that manual testing misses.
-Schedule nightly runs with `kompile app schedule` for continuous quality
-monitoring.
+- Want to compare LLM providers or coding agents objectively
 
 ## Related concepts
 
-- **[Information Retrieval](information-retrieval.md)** — guardrails wrap
-  the retrieval pipeline, evaluation measures its quality
-- **[Agents](agents.md)** — the policy enforcer provides agent-specific
-  rule enforcement beyond guardrails; evaluation suites measure agent quality
-- **[Configuration](../configuration/README.md)** — `feature-flags-config.json`
-  toggles guardrails globally; `tool-gateway-config.json` controls the
-  tool gateway
+- **[Why Kompile Is Opinionated](opinionated-harness.md)** — how the harness layers deterministic guards, judges, and audits
+- **[The Enforcer](enforcer.md)** & **[The Judge](judge.md)** — coding-agent policy rules and live compliance supervision
+- **[Information Retrieval](information-retrieval.md)** — server-side guardrails wrap the retrieval pipeline; experiments measure its quality
+- **[Configuration](/configuration/)** — `tool-gateway-config.json`, `tool-gateway-rules.json`, `command-guardrails.json`, and `feature-flags-config.json`

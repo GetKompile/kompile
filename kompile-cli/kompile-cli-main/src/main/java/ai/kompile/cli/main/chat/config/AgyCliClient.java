@@ -4,9 +4,11 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpContent;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
+import ai.kompile.cli.common.agent.acp.McpToolsReady;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
 import ai.kompile.cli.main.chat.TranscriptLogScope;
@@ -15,11 +17,15 @@ import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.agent.SubagentContainment;
 import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
+import ai.kompile.cli.main.chat.mcp.McpDiagnostics;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -80,6 +86,16 @@ final class AgyCliClient implements AutoCloseable {
     /** Tool calls this turn has observed, for the blank-turn report. */
     private final AtomicLong turnToolCalls = new AtomicLong();
     private volatile String lastToolName;
+    /** Per-client memory mandate gate file ({@code {"gate":true|false}}), read by agy's hooks and MCP server. */
+    private volatile boolean memoryGateClosed;
+    private volatile Path memoryGateFile;
+    private final Object memoryGateLock = new Object();
+    /** Utility/one-shot mode: no tools, no Kompile MCP wait, no native-tool guard, preferred effort when offered. */
+    private volatile boolean toolFree;
+    private volatile String preferredEffort = "";
+    /** Testing seams for isolated ACP server tests. */
+    private volatile String binaryOverride;
+    private volatile Map<String, String> extraLaunchEnvironment = Map.of();
 
     AgyCliClient(String workingDirectory) {
         this.workingDirectory = workingDirectory == null || workingDirectory.isBlank()
@@ -111,6 +127,34 @@ final class AgyCliClient implements AutoCloseable {
 
     void setSkipPermissions(boolean skipPermissions) {
         this.skipPermissions = skipPermissions;
+    }
+
+    /**
+     * Run as a tool-free utility session (e.g., title generation or one-shot): no permission
+     * bypass, no Kompile MCP wait, no native-tool guard, no memory gate file, and best-effort
+     * {@code thought_level} selection when {@code preferredEffort} is non-blank.
+     */
+    void setToolFree(boolean toolFree, String preferredEffort) {
+        this.toolFree = toolFree;
+        this.preferredEffort = preferredEffort == null ? "" : preferredEffort.trim();
+    }
+
+    boolean isToolFree() {
+        return toolFree;
+    }
+
+    String preferredEffort() {
+        return preferredEffort;
+    }
+
+    /** Testing seam: the agy binary to launch instead of resolving {@code agy} from PATH. */
+    void setBinaryOverride(String binary) {
+        this.binaryOverride = binary;
+    }
+
+    /** Testing seam: extra environment variables added to the launched agy process. */
+    void setExtraLaunchEnvironment(Map<String, String> environment) {
+        this.extraLaunchEnvironment = environment == null ? Map.of() : Map.copyOf(environment);
     }
 
     /**
@@ -180,6 +224,17 @@ final class AgyCliClient implements AutoCloseable {
                                           int depth,
                                           Map<String, String> runEnvironment,
                                           Map<String, String> serverEnvironment) {
+        populateLaunchEnvironment(environment, selected, parentSession, depth,
+                runEnvironment, serverEnvironment, null);
+    }
+
+    static void populateLaunchEnvironment(Map<String, String> environment,
+                                          ChatConfig.AgyLogin selected,
+                                          String parentSession,
+                                          int depth,
+                                          Map<String, String> runEnvironment,
+                                          Map<String, String> serverEnvironment,
+                                          Path memoryGateFile) {
         environment.put("GEMINI_CLI_TRUST_WORKSPACE", "true");
         applyLogin(environment, selected);
         applyParentSession(environment, parentSession);
@@ -189,12 +244,76 @@ final class AgyCliClient implements AutoCloseable {
         if (depth > 0) {
             environment.put(SubagentDelegationGuard.DEPTH_ENV, Integer.toString(depth));
             environment.putAll(runEnvironment);
+            environment.remove(MemoryResponseMandate.TOOL_GATE_STATE_ENV);
+        } else if (memoryGateFile != null) {
+            environment.put(MemoryResponseMandate.TOOL_GATE_STATE_ENV, memoryGateFile.toString());
+        } else {
+            environment.remove(MemoryResponseMandate.TOOL_GATE_STATE_ENV);
+        }
+        if (serverEnvironment == null) {
+            environment.remove(McpToolsReady.ENV);
         }
         McpToolInjection.applyAgyServerEnvironment(environment, serverEnvironment);
         // Ensure agy's Kompile MCP server registers toolSessionId == parentSessionId
         // even when no TranscriptLogScope was active when the client was created.
         if (parentSession != null) {
             environment.putIfAbsent(TranscriptLogScope.TRANSCRIPT_ID_ENV, parentSession);
+        }
+    }
+
+    /** Close or open the memory mandate's pre-tool gate for the running and any later agy process. */
+    void setMemoryToolGate(boolean closed) {
+        memoryGateClosed = closed;
+        if (toolFree || subagentDepth > 0) return;
+        Path gate = ensureMemoryGateFile();
+        if (gate == null) return;
+        try {
+            MemoryResponseMandate.writeToolGate(gate, closed);
+        } catch (IOException e) {
+            McpDiagnostics.log("[MCP] Warning: could not update the agy memory gate: " + e.getMessage());
+        }
+    }
+
+    private Path ensureMemoryGateFile() {
+        if (toolFree || subagentDepth > 0) return null;
+        Path existing = memoryGateFile;
+        if (existing != null) return existing;
+        synchronized (memoryGateLock) {
+            if (memoryGateFile != null) return memoryGateFile;
+            try {
+                Path dir = KompileHome.runtimeDirectory().toPath().resolve("memory-mandate");
+                Files.createDirectories(dir);
+                sweepStaleGateFiles(dir);
+                Path gate = Files.createTempFile(dir, "agy-gate-" + ProcessHandle.current().pid() + "-", ".json");
+                gate.toFile().deleteOnExit();
+                MemoryResponseMandate.writeToolGate(gate, memoryGateClosed);
+                memoryGateFile = gate;
+                return gate;
+            } catch (IOException e) {
+                McpDiagnostics.log("[MCP] Warning: could not create the agy memory gate file: " + e.getMessage());
+                return null;
+            }
+        }
+    }
+
+    private static void sweepStaleGateFiles(Path dir) {
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir, "agy-gate-*.json")) {
+            for (Path entry : entries) {
+                String name = entry.getFileName().toString();
+                int firstDash = "agy-gate-".length();
+                int nextDash = name.indexOf('-', firstDash);
+                if (nextDash <= firstDash) continue;
+                try {
+                    long pid = Long.parseLong(name.substring(firstDash, nextDash));
+                    if (ProcessHandle.of(pid).filter(ProcessHandle::isAlive).isEmpty()) {
+                        Files.deleteIfExists(entry);
+                    }
+                } catch (NumberFormatException | IOException ignored) {
+                    // Best-effort cleanup of exited processes.
+                }
+            }
+        } catch (IOException ignored) {
+            // Directory sweep is best-effort.
         }
     }
 
@@ -272,9 +391,33 @@ final class AgyCliClient implements AutoCloseable {
         acp.forgetSession();
     }
 
+    /** Reattach to an existing agy conversation across restarts without starting a new one. */
+    void resumeSession(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        if (!Objects.equals(nativeSessionId, sessionId)) {
+            acp.forgetSession();
+        }
+        nativeSessionId = sessionId;
+        firstMessageSent = true;
+    }
+
     @Override
     public void close() {
         acp.close();
+        Path gate;
+        synchronized (memoryGateLock) {
+            gate = memoryGateFile;
+            memoryGateFile = null;
+        }
+        if (gate != null) {
+            try {
+                Files.deleteIfExists(gate);
+            } catch (IOException ignored) {
+                // Best-effort cleanup.
+            }
+        }
     }
 
     /** Ask agy to stop the running turn; the server and conversation stay usable. */
@@ -289,6 +432,11 @@ final class AgyCliClient implements AutoCloseable {
      */
     List<String> launchArguments() throws TurnNotStartedException {
         List<String> arguments = new ArrayList<>(List.of("acp"));
+        if (toolFree) {
+            // Utility sessions run without permission auto-approval, native-tool redirects,
+            // subagent containment, or worker tool profiles.
+            return arguments;
+        }
         if (skipPermissions) arguments.add("--dangerously-skip-permissions");
         try {
             arguments.addAll(AgyNativeToolGuard.launchArguments());
@@ -337,13 +485,24 @@ final class AgyCliClient implements AutoCloseable {
     String send(String model, String prompt, List<AcpContent> attachments,
                 Consumer<PassthroughStreamParser.PassthroughEvent> onEvent)
             throws TurnNotStartedException, TurnFailedException {
+        return send(model, prompt, attachments, onEvent, null);
+    }
+
+    /** {@link #send(String, String, List, Consumer)} with live ACP {@code usage_update} observations. */
+    String send(String model, String prompt, List<AcpContent> attachments,
+                Consumer<PassthroughStreamParser.PassthroughEvent> onEvent,
+                Consumer<AgyAcpSession.ContextUsage> onContextUsage)
+            throws TurnNotStartedException, TurnFailedException {
         if (prompt == null || prompt.isBlank()) {
             throw new TurnFailedException("The agy turn prompt is empty");
         }
         if (firstMessageSent && (nativeSessionId == null || nativeSessionId.isBlank())) {
             throw new TurnFailedException("Missing agy conversation id for exact resume");
         }
-        String binary = SubprocessAgentRunner.resolveAgentBinary("agy");
+        String binary = binaryOverride;
+        if (binary == null || binary.isBlank()) {
+            binary = SubprocessAgentRunner.resolveAgentBinary("agy");
+        }
         if (binary == null) {
             binary = HarnessInstaller.ensureInstalled("agy", System.out::println);
         }
@@ -354,30 +513,54 @@ final class AgyCliClient implements AutoCloseable {
         if (cancellationCheck.getAsBoolean()) {
             throw new TurnFailedException("Native run cancelled");
         }
-        int depth = subagentDepth;
+        boolean utilityToolFree = toolFree;
+        boolean effectiveSkipPermissions = !utilityToolFree && skipPermissions;
+        int depth = utilityToolFree ? 0 : subagentDepth;
         Map<String, String> runEnvironment = depth > 0 ? subagentEnvironment : Map.of();
         ChatConfig.AgyLogin selected = login;
         String instructions = systemPromptAppend;
-        Map<String, String> serverEnvironment = mcpServerEnvironment;
-        String parentSession = parentSessionId(processPanel);
+        Map<String, String> serverEnvironment = utilityToolFree ? null : mcpServerEnvironment;
+        Map<String, String> extraEnvironment = extraLaunchEnvironment;
+        String parentSession = utilityToolFree ? null : parentSessionId(processPanel);
+        Path gateFile = utilityToolFree || depth > 0 ? null : ensureMemoryGateFile();
         List<String> arguments = launchArguments();
         String identity = String.join("\u0000", arguments) + "|" + loginIdentity(selected)
+                + "|toolFree=" + utilityToolFree
                 + "|parent=" + (parentSession == null ? "" : parentSession)
                 + "|depth=" + depth + "|" + new TreeMap<>(runEnvironment)
-                + "|" + (serverEnvironment == null ? "no-kompile-server" : new TreeMap<>(serverEnvironment));
+                + "|" + (serverEnvironment == null ? "no-kompile-server" : new TreeMap<>(serverEnvironment))
+                + "|" + new TreeMap<>(extraEnvironment)
+                + "|gate=" + (gateFile == null ? "" : gateFile);
         AgyAcpSession.Launch launch = new AgyAcpSession.Launch(binary, arguments, Path.of(workingDirectory),
                 environment -> {
                     populateLaunchEnvironment(environment, selected, parentSession, depth,
-                            runEnvironment, serverEnvironment);
+                            runEnvironment, serverEnvironment, gateFile);
+                    environment.putAll(extraEnvironment);
                     return List.of();
-                }, identity, skipPermissions, List.of(), instructions);
+                }, identity, effectiveSkipPermissions, List.of(), instructions);
         if (serverEnvironment != null) launch = launch.awaitingKompileTools();
 
         String sessionId;
+        acp.setContextUsageListener(onContextUsage);
         try {
             sessionId = acp.open(launch, firstMessageSent ? nativeSessionId : null);
             acp.selectOption("model", model);
+            String effort = preferredEffort;
+            if (utilityToolFree && !effort.isBlank()) {
+                try {
+                    acp.selectOption("thought_level", effort);
+                } catch (AgyAcpSession.NotStartedException ignored) {
+                    // Models without a thought_level option keep their default effort.
+                }
+            }
+            if (onContextUsage != null) {
+                AgyAcpSession.ContextUsage currentUsage = acp.contextUsage();
+                if (currentUsage != null && currentUsage.contextWindowTokens() > 0L) {
+                    onContextUsage.accept(currentUsage);
+                }
+            }
         } catch (AgyAcpSession.NotStartedException e) {
+            acp.setContextUsageListener(null);
             throw new TurnNotStartedException(e.getMessage());
         }
         if (instructions != null && !acp.appendsSystemPrompt()) {
@@ -421,18 +604,24 @@ final class AgyCliClient implements AutoCloseable {
         } catch (AgyAcpSession.NotStartedException e) {
             throw new TurnNotStartedException(e.getMessage());
         } catch (AgyAcpSession.TurnFailedException e) {
+            // The prompt was already sent to nativeSessionId; any continuation retry must
+            // resume this conversation rather than opening a blank session/new.
+            firstMessageSent = true;
             if (failure.get() != null) throw new TurnFailedException(failure.get());
             throw new TurnFailedException(e.getMessage());
         } finally {
             acp.setRawLineObserver(null);
+            acp.setContextUsageListener(null);
         }
         if (failure.get() != null) {
+            firstMessageSent = true;
             throw new TurnFailedException(failure.get());
         }
         // A settled turn with no response text is not a quiet success: it is the CLI
         // admitting it produced nothing (e.g. a silent quota cutoff). Surface it instead
         // of letting the chat render an empty answer.
         if (result.text().isBlank()) {
+            firstMessageSent = true;
             long tools = turnToolCalls.get();
             throw new TurnFailedException("agy settled the turn with no response text"
                     + (result.stopReason().isBlank() || "end_turn".equals(result.stopReason())

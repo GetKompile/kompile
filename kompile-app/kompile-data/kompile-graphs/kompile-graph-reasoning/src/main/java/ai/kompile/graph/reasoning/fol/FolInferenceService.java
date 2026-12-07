@@ -17,11 +17,16 @@ package ai.kompile.graph.reasoning.fol;
 
 import ai.kompile.graph.reasoning.bayesian.NoisyOrCpt;
 import ai.kompile.graph.reasoning.mebn.logic.KnowledgeBase;
+import ai.kompile.graph.reasoning.mebn.type.TypeHierarchy;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.mebn.type.owl.TableMemberOntologyBridge;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.ReasoningGraph;
 import ai.kompile.graph.reasoning.psl.GraphPslProgramBuilder;
 import ai.kompile.graph.reasoning.psl.HlMrfMapInference;
+import ai.kompile.graph.reasoning.psl.OntologicalConstraintBuilder;
 import ai.kompile.graph.reasoning.psl.PslAtom;
 import ai.kompile.graph.reasoning.psl.PslProgram;
 import ai.kompile.graph.reasoning.psl.PslRule;
@@ -118,11 +123,19 @@ public final class FolInferenceService {
      * @return inference result with entity likelihoods in [0,1]
      */
     public FolInferenceResult infer(ReasoningGraph graph, FolRuleSet ruleSet) {
+        return infer(graph, ruleSet, resolveTypeHierarchy(graph));
+    }
+
+    /**
+     * Run FOL inference with an explicit {@link TypeHierarchy} for {@code isA} subsumption
+     * in both rule type-scoping and {@code hasType}/{@code hasFuzzyType} constraint evaluation.
+     */
+    public FolInferenceResult infer(ReasoningGraph graph, FolRuleSet ruleSet, TypeHierarchy typeHierarchy) {
         long t0 = System.currentTimeMillis();
         log.info("FOL inference: graph={} entities, {} relations, ruleSet={}",
                 graph.entityCount(), graph.relationCount(), ruleSet.name());
 
-        PslRun run = runPsl(graph, ruleSet);
+        PslRun run = runPsl(graph, ruleSet, typeHierarchy);
 
         // Translate PSL constants back to entity ids — State(n0) atoms give entity soft truths.
         Map<String, String> constantToEntityId = run.builder().constantToEntityId();
@@ -161,7 +174,12 @@ public final class FolInferenceService {
      * entity ids and labels in the returned facts.</p>
      */
     public List<InferredFact> inferFacts(ReasoningGraph graph, FolRuleSet ruleSet) {
-        PslRun run = buildPslRun(graph, ruleSet);
+        return inferFacts(graph, ruleSet, resolveTypeHierarchy(graph));
+    }
+
+    /** Run FOL inference with an explicit {@link TypeHierarchy} and emit {@link InferredFact}s. */
+    public List<InferredFact> inferFacts(ReasoningGraph graph, FolRuleSet ruleSet, TypeHierarchy typeHierarchy) {
+        PslRun run = buildPslRun(graph, ruleSet, typeHierarchy);
         HlMrfMapInference.Result result = HlMrfMapInference.solve(run.program());
         String runId = UUID.randomUUID().toString();
         List<EntailmentRecord> records = EntailmentEngine.entailFromPslResult(
@@ -210,18 +228,23 @@ public final class FolInferenceService {
      * so weight learning can fit rule weights against labeled ground truth before inference.
      */
     public PslProgram buildProgram(ReasoningGraph graph, FolRuleSet ruleSet) {
-        return buildPslRun(graph, ruleSet).program();
+        return buildPslRun(graph, ruleSet, resolveTypeHierarchy(graph)).program();
+    }
+
+    /** Build the grounded PSL program with an explicit {@link TypeHierarchy}. */
+    public PslProgram buildProgram(ReasoningGraph graph, FolRuleSet ruleSet, TypeHierarchy typeHierarchy) {
+        return buildPslRun(graph, ruleSet, typeHierarchy).program();
     }
 
     /** Build the grounded program + the constant↔id builder; does not solve. */
-    private PslRun buildPslRun(ReasoningGraph graph, FolRuleSet ruleSet) {
-        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph);
+    private PslRun buildPslRun(ReasoningGraph graph, FolRuleSet ruleSet, TypeHierarchy typeHierarchy) {
+        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph, typeHierarchy);
 
         // Step 1: base PSL program (State targets + Link/Prior observations).
         GraphPslProgramBuilder baseBuilder = new GraphPslProgramBuilder()
                 .includeDefaultRules(false); // we supply our own rules from the FolRuleSet
         PslProgram program = baseBuilder.build(graph);
-        // Per-entity type atoms so type-scoped rules can ground.
+        // Per-entity type atoms (crisp + fuzzy) so type-scoped and ontological rules can ground.
         addTypeAtoms(program, graph, baseBuilder.entityIdToConstant());
 
         // Step 2: translate each FolRule into grounded PSL rules.
@@ -240,11 +263,20 @@ public final class FolInferenceService {
     }
 
     /** Build the grounded PSL program from the graph + rules and run MAP inference once. */
-    private PslRun runPsl(ReasoningGraph graph, FolRuleSet ruleSet) {
-        PslRun built = buildPslRun(graph, ruleSet);
+    private PslRun runPsl(ReasoningGraph graph, FolRuleSet ruleSet, TypeHierarchy typeHierarchy) {
+        PslRun built = buildPslRun(graph, ruleSet, typeHierarchy);
         return new PslRun(built.program(), built.builder(),
                 HlMrfMapInference.solve(built.program()),
                 built.groundingTruncated(), built.pairsConsidered());
+    }
+
+    private static TypeHierarchy resolveTypeHierarchy(ReasoningGraph graph) {
+        if (graph == null) return null;
+        OwlOntology ontology = TableMemberOntologyBridge.declaredOntology(graph)
+                .orElseGet(() -> TableMemberOntologyBridge.ontologyFromGraph(graph));
+        boolean hasSubClass = ontology.classes().values().stream()
+                .anyMatch(c -> !c.subClassOfIris().isEmpty());
+        return hasSubClass ? ontology.toTypeRegistry().buildFor(graph) : null;
     }
 
     /**
@@ -313,14 +345,14 @@ public final class FolInferenceService {
             String cy = entityIdToConstant.get(pair.y().id());
             if (cx == null || cy == null) continue;
 
-            // Evaluate antecedent (if present)
+            // Evaluate antecedent (if present) using graded truth degrees in [0, 1]
             double anteValue = 1.0; // unconditional rules always fire
             if (rule.hasAntecedent()) {
-                anteValue = rule.antecedent().evaluate(kb, bindings) ? 1.0 : 0.0;
+                anteValue = clamp01(rule.antecedent().evaluateDegree(kb, bindings));
             }
 
-            // Evaluate consequent
-            double consValue = rule.consequent().evaluate(kb, bindings) ? 1.0 : 0.0;
+            // Evaluate consequent using graded truth degrees in [0, 1]
+            double consValue = clamp01(rule.consequent().evaluateDegree(kb, bindings));
 
             // Observe both atoms
             observeAtom(program, antePrefix, anteValue, cx, cy);
@@ -373,8 +405,8 @@ public final class FolInferenceService {
         if (scope == null) {
             return new ArrayList<>(graph.entities());
         }
-        // Fast path: use the memoized type→entity index on the KB (built once per run).
-        return kb.getEntitiesOfTypeObjects(scope);
+        // Fast path: use the memoized type→entity index on the KB (includes hierarchy + fuzzy members).
+        return kb.getEntitiesOfTypeObjects(scope, 0.0);
     }
 
     /**
@@ -405,18 +437,37 @@ public final class FolInferenceService {
 
     private record PairBuildResult(List<EntityPair> pairs, boolean truncated) {}
 
-    /** Add {@code Type_TYPENAME(nX)} observed atoms for every entity. */
+    /**
+     * Add {@code Type_TYPENAME(nX)} and {@code Type(nX, TYPENAME)} observed atoms for every
+     * entity, preserving crisp ({@code 1.0}) and fuzzy ({@code degree}) memberships.
+     */
     private void addTypeAtoms(PslProgram program, ReasoningGraph graph,
                                Map<String, String> entityIdToConstant) {
         for (GraphEntity e : graph.entities()) {
             String c = entityIdToConstant.get(e.id());
             if (c == null) continue;
+            Map<String, Double> typeDegrees = new LinkedHashMap<>();
             for (String type : e.typeMemberships()) {
                 if (type == null || type.isEmpty()) continue;
+                typeDegrees.put(type, 1.0);
+            }
+            for (FuzzyTypeMembership fuzzy : e.fuzzyTypeMemberships()) {
+                if (fuzzy.type() == null || fuzzy.type().isEmpty() || fuzzy.degree() <= 0.0) continue;
+                typeDegrees.merge(fuzzy.type(), clamp01(fuzzy.degree()), Math::max);
+            }
+            for (Map.Entry<String, Double> entry : typeDegrees.entrySet()) {
+                String type = entry.getKey();
+                double degree = entry.getValue();
                 String pred = "Type_" + sanitize(type);
-                program.observe(pred, 1.0, c);
+                program.observe(pred, degree, c);
+                program.observe(OntologicalConstraintBuilder.TYPE_PREDICATE, degree, c, type);
             }
         }
+    }
+
+    private static double clamp01(double value) {
+        if (!Double.isFinite(value)) return 0.0;
+        return Math.max(0.0, Math.min(1.0, value));
     }
 
     /** Default PSL rules used when the caller supplies an empty rule set. */

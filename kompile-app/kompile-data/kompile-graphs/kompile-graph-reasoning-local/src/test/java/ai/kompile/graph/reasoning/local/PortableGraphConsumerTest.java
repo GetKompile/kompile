@@ -1,6 +1,7 @@
 package ai.kompile.graph.reasoning.local;
 
 import ai.kompile.graph.reasoning.fol.materialization.FolDatalogAdapter;
+import ai.kompile.graph.reasoning.model.ReasoningGraph;
 import ai.kompile.graph.reasoning.unified.KGraphCompatibilityPolicy;
 import ai.kompile.graph.reasoning.unified.MiniJson;
 import ai.kompile.graph.reasoning.unified.UnifiedGraph;
@@ -88,6 +89,7 @@ class PortableGraphConsumerTest {
         java.net.URL[] classpath = {
                 LocalToolDispatcher.class.getProtectionDomain().getCodeSource().getLocation(),
                 UnifiedGraph.class.getProtectionDomain().getCodeSource().getLocation(),
+                ReasoningGraph.class.getProtectionDomain().getCodeSource().getLocation(),
                 org.slf4j.LoggerFactory.class.getProtectionDomain().getCodeSource().getLocation()
         };
         try (var loader = new java.net.URLClassLoader(classpath, ClassLoader.getPlatformClassLoader())) {

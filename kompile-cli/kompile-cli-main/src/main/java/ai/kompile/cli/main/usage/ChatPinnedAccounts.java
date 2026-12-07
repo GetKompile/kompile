@@ -87,11 +87,11 @@ final class ChatPinnedAccounts {
 
     /** The account {@code entry} ran on by its chat's saved pin, or why there is none. */
     Resolution resolve(Entry entry) {
-        String session = entry.sessionId();
-        if (session == null || !session.matches("[A-Za-z0-9_-]{1,128}") || entry.provider() == null) {
-            return new Resolution(null, Miss.NO_SAVED_ROUTE);
+        if (entry.provider() == null) return new Resolution(null, Miss.NO_SAVED_ROUTE);
+        Optional<Pins> saved = savedPins(entry.sessionId());
+        if (saved.isEmpty() && entry.parentSessionId() != null) {
+            saved = savedPins(entry.parentSessionId());
         }
-        Optional<Pins> saved = chats.computeIfAbsent(session, s -> Optional.ofNullable(pins(conversations.resolve(s + ".chat-config.json"))));
         if (saved.isEmpty()) return new Resolution(null, Miss.NO_SAVED_ROUTE);
         Pins pins = saved.get();
         String provider = entry.provider().toLowerCase(Locale.ROOT);
@@ -112,6 +112,12 @@ final class ChatPinnedAccounts {
             byAccount.putIfAbsent(resolution.account(), new Pinned(provider, name, oauth.contains(storeId + '\u0000' + name), entry.model()));
         }
         return resolution;
+    }
+
+    private Optional<Pins> savedPins(String session) {
+        if (session == null || !session.matches("[A-Za-z0-9_-]{1,128}")) return Optional.empty();
+        return chats.computeIfAbsent(session,
+                s -> Optional.ofNullable(pins(conversations.resolve(s + ".chat-config.json"))));
     }
 
     /** The pinned credential a {@link #resolve} call found {@code account} on; null for any other (an agent's own login). */

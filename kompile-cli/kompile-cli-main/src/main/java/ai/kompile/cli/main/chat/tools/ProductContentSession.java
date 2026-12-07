@@ -88,7 +88,7 @@ public final class ProductContentSession {
 
     public ProductContentSession(ProductChatPolicy policy) { this(policy, Clock.systemUTC()); }
     ProductContentSession(ProductChatPolicy policy, Clock clock) {
-        if (!ProductChatPolicy.ELTHORIA_CONTENT.equals(policy.nativeActionPolicy()))
+        if (policy == null || policy.nativeActionPolicy() == null || policy.nativeActionPolicy().isBlank())
             throw new IllegalArgumentException("Native content policy is not enabled");
         this.policy = policy;
         this.workspace = policy.workspace();

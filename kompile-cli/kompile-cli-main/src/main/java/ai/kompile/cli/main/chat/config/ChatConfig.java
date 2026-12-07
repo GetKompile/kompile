@@ -1606,12 +1606,22 @@ public class ChatConfig {
             CredentialStore.create().putApiKey(provider, transientApiKey);
             apiKey = null;
         }
+        String priorManagedBySpin = managedBySpin;
+        boolean writingGlobal = path.toAbsolutePath().normalize()
+                .equals(globalConfigPath().toAbsolutePath().normalize());
+        if (writingGlobal && priorManagedBySpin != null) {
+            managedBySpin = null;
+        }
         try {
             MAPPER.writeValue(path.toFile(), this);
             loadedFrom = path.toAbsolutePath().normalize();
         } catch (IOException e) {
             apiKey = transientApiKey;
             throw e;
+        } finally {
+            if (writingGlobal && priorManagedBySpin != null) {
+                managedBySpin = priorManagedBySpin;
+            }
         }
     }
 

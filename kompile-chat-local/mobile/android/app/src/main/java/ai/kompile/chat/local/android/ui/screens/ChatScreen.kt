@@ -58,6 +58,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -88,7 +89,9 @@ import ai.kompile.chat.local.android.diagnostics.DspDiagnosticsTraceLog
 import ai.kompile.chat.local.android.diagnostics.ExecutionDiagnosticsTraceLog
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnosticPolicy
 import ai.kompile.chat.local.android.diagnostics.SmokeDecodeTraceLog
+import ai.kompile.chat.local.android.harness.HarnessConfigUi
 import ai.kompile.chat.local.android.viewmodel.ChatViewModel
+import ai.kompile.chat.local.android.viewmodel.HarnessViewModel
 import ai.kompile.chat.local.android.viewmodel.EngineNotice
 import ai.kompile.chat.local.android.viewmodel.GraphUiState
 import ai.kompile.chat.local.android.viewmodel.HuggingFaceImportUiState
@@ -293,14 +296,34 @@ private fun GraphUiState.debugDescription(): String = when (this) {
 @Composable
 fun ChatScreen(
     onOpenSettings: () -> Unit,
-    vm: ChatViewModel
+    vm: ChatViewModel,
+    harnessVm: HarnessViewModel? = null,
+    onOpenProviders: () -> Unit = onOpenSettings,
 ) {
-    val messages by vm.messages.collectAsState()
-    val thinking  by vm.thinking.collectAsState()
-    val streaming by vm.streaming.collectAsState()
-    val error      by vm.error.collectAsState()
+    val harnessConfig by (harnessVm?.activeConfig ?: remember { kotlinx.coroutines.flow.MutableStateFlow(HarnessConfigUi()) }).collectAsState()
+    val useHarnessRoute = harnessVm != null && !harnessConfig.isLocalRoute
+    val harnessMessages by (harnessVm?.messages ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    val harnessGenerating by (harnessVm?.isGenerating ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }).collectAsState()
+    val harnessStreaming by (harnessVm?.streamingState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
+    val harnessError by (harnessVm?.errorBanner ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
+    val harnessSessions by (harnessVm?.sessions ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    var showSessionsDialog by remember { mutableStateOf(false) }
+
+    val localMessages by vm.messages.collectAsState()
+    val localThinking  by vm.thinking.collectAsState()
+    val localStreaming by vm.streaming.collectAsState()
+    val localError      by vm.error.collectAsState()
+    val messages = if (useHarnessRoute) harnessMessages else localMessages
+    val thinking = if (useHarnessRoute) harnessGenerating else localThinking
+    val streaming = if (useHarnessRoute) harnessStreaming else localStreaming
+    val error = if (useHarnessRoute) harnessError else localError
     val errorStackTrace by vm.errorStackTrace.collectAsState()
-    val route      by vm.activeRoute.collectAsState()
+    val localRoute by vm.activeRoute.collectAsState()
+    val route = if (useHarnessRoute) {
+        "${harnessConfig.provider.uppercase()}${if (harnessConfig.model.isNotBlank()) " · ${harnessConfig.model}" else ""}"
+    } else {
+        localRoute
+    }
     val modelState by vm.modelState.collectAsState()
     val modelLoadProgress by vm.modelLoadProgress.collectAsState()
     val graphState by vm.graphState.collectAsState()
@@ -500,7 +523,9 @@ fun ChatScreen(
                     // Small local context windows make resetting the conversation a
                     // first-class action, not a hidden side effect of Settings changes.
                     IconButton(
-                        onClick = { vm.clearHistory() },
+                        onClick = {
+                            if (useHarnessRoute) harnessVm?.newSession() else vm.clearHistory()
+                        },
                         enabled = messages.isNotEmpty() && !thinking && !importing
                     ) {
                         Icon(Icons.Default.AddComment, contentDescription = "New chat")
@@ -521,7 +546,42 @@ fun ChatScreen(
                 .padding(padding)
                 .imePadding()
         ) {
-            ModelStatusHeader(
+            if (harnessVm != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenProviders,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = if (useHarnessRoute) {
+                                "Route: ${harnessConfig.provider}${if (harnessConfig.model.isNotBlank()) " / ${harnessConfig.model}" else ""}"
+                            } else {
+                                "Route: Local SDX"
+                            },
+                            maxLines = 1,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    if (useHarnessRoute) {
+                        OutlinedButton(
+                            onClick = {
+                                harnessVm.refreshSessions()
+                                showSessionsDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text("Sessions (${harnessSessions.size})", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+            if (!useHarnessRoute) ModelStatusHeader(
                 modelState = modelState,
                 importOperation = importOperation,
                 loadProgress = modelLoadProgress,
@@ -584,19 +644,41 @@ fun ChatScreen(
 
             // Message list.
             if (messages.isEmpty() && streaming == null && !thinking) {
-                StartupStatePanel(
-                    modelState = modelState,
-                    graphState = graphState,
-                    importError = importError,
-                    importErrorStackTrace = importErrorStackTrace,
-                    diagnostics = diagnostics,
-                    onImportModel = { modelPicker.launch("*/*") },
-                    onImportProject = { projectPicker.launch("*/*") },
-                    onPrepareProject = onOpenSettings,
-                    onOpenSettings = onOpenSettings,
-                    onCopySmokeDecodeTrace = copySmokeDecodeTrace,
-                    modifier = Modifier.weight(1f)
-                )
+                if (useHarnessRoute) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = "Connected via ${harnessConfig.provider}",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Persistent memory, paired peers, sources, skills, roles, and local knowledge graph tools are active. Type a message or /skill below.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    StartupStatePanel(
+                        modelState = modelState,
+                        graphState = graphState,
+                        importError = importError,
+                        importErrorStackTrace = importErrorStackTrace,
+                        diagnostics = diagnostics,
+                        onImportModel = { modelPicker.launch("*/*") },
+                        onImportProject = { projectPicker.launch("*/*") },
+                        onPrepareProject = onOpenSettings,
+                        onOpenSettings = onOpenSettings,
+                        onCopySmokeDecodeTrace = copySmokeDecodeTrace,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             } else {
                 LazyColumn(
                     state = listState,
@@ -623,7 +705,7 @@ fun ChatScreen(
 
             // With history on screen the startup panel is gone, so a disabled input must
             // still explain itself: surface the exact model/graph state above the bar.
-            if (messages.isNotEmpty() && !thinking) {
+            if (!useHarnessRoute && messages.isNotEmpty() && !thinking) {
                 engineNotice(modelState, graphState)?.let { notice ->
                     EngineStatusBanner(notice = notice, onOpenSettings = onOpenSettings)
                 }
@@ -632,13 +714,72 @@ fun ChatScreen(
             // Input bar. Imports swap the engine and reset the conversation mid-flight,
             // so sending stays disabled until the activation transaction settles.
             ChatInputBar(
-                enabled = !thinking && engineReady && !importing,
+                enabled = if (useHarnessRoute) !thinking else (!thinking && engineReady && !importing),
                 generating = thinking,
-                canCancelGeneration = routeCanCancelGeneration(route),
-                onSend = { text -> vm.sendMessage(text) },
-                onCancel = { vm.cancelGeneration() }
+                canCancelGeneration = if (useHarnessRoute) true else routeCanCancelGeneration(route),
+                onSend = { text ->
+                    if (useHarnessRoute) {
+                        harnessVm?.sendHarnessMessage(
+                            userText = text,
+                            hostGraphToolCatalogJson = vm.localGraphToolCatalogJson(),
+                            executeHostGraphTool = { toolName, argsJson ->
+                                vm.executeLocalGraphTool(toolName, argsJson)
+                            },
+                        )
+                    } else {
+                        vm.sendMessage(text)
+                    }
+                },
+                onCancel = {
+                    if (useHarnessRoute) harnessVm?.cancelGeneration() else vm.cancelGeneration()
+                }
             )
         }
+    }
+
+    if (showSessionsDialog && harnessVm != null) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showSessionsDialog = false },
+            title = { Text("Saved Conversations") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            harnessVm.newSession()
+                            showSessionsDialog = false
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("+ New Conversation") }
+                    if (harnessSessions.isEmpty()) {
+                        Text("No saved conversations yet.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        harnessSessions.take(15).forEach { s ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        harnessVm.openSession(s.id)
+                                        showSessionsDialog = false
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("${s.title} (${s.agent.ifBlank { "chat" }})", maxLines = 1)
+                                }
+                                TextButton(onClick = { harnessVm.deleteSession(s.id) }) {
+                                    Text("Delete")
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSessionsDialog = false }) { Text("Close") }
+            },
+        )
     }
 }
 

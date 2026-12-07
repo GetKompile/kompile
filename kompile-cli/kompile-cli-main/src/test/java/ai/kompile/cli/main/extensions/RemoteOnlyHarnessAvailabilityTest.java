@@ -17,6 +17,7 @@ import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
 import ai.kompile.cli.main.chat.config.LocalServingHandle;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
 import ai.kompile.cli.main.chat.permission.PermissionService;
+import ai.kompile.cli.main.chat.tools.ActivateToolsTool;
 import ai.kompile.cli.main.chat.tools.AmbientGardenTool;
 import ai.kompile.cli.main.chat.tools.AmbientMemoryGardener;
 import ai.kompile.cli.main.chat.tools.CodeGraphTool;
@@ -149,7 +150,7 @@ class RemoteOnlyHarnessAvailabilityTest {
     }
 
     @Test
-    void dynamicToolManagerIntersectsGroupsAndAnnotatesInactiveRuntimeGroups() {
+    void dynamicToolManagerIntersectsGroupsAndAnnotatesInactiveRuntimeGroups() throws Exception {
         DynamicToolManager dtm = new DynamicToolManager();
         dtm.register("read", "Read file", mapper.createObjectNode());
         dtm.register("memory", "Persistent memory", mapper.createObjectNode());
@@ -169,7 +170,25 @@ class RemoteOnlyHarnessAvailabilityTest {
         assertTrue(summary.contains("Inactive optional runtime groups"));
         assertTrue(summary.contains("crawl"));
         assertTrue(summary.contains("graph_query"));
+        assertTrue(summary.contains("kompile install contextual-intelligence"));
         assertTrue(summary.contains("kompile install local-runtime"));
+
+        // Activating an inactive optional group via activate_tools explains how to install/launch it
+        var activateTool = new ActivateToolsTool(dtm);
+        ToolResult graphGroupRes = activateTool.execute(
+                mapper.createObjectNode().put("action", "activate").put("group", "graph_query"),
+                null);
+        assertFalse(graphGroupRes.isError());
+        assertTrue(graphGroupRes.getOutput().toLowerCase().contains("contextual intelligence")
+                || graphGroupRes.getOutput().toLowerCase().contains("contextual-intelligence"),
+                graphGroupRes.getOutput());
+
+        ToolResult crawlGroupRes = activateTool.execute(
+                mapper.createObjectNode().put("action", "activate").put("group", "crawl"),
+                null);
+        assertFalse(crawlGroupRes.isError());
+        assertTrue(crawlGroupRes.getOutput().contains("kompile install local-runtime"),
+                crawlGroupRes.getOutput());
     }
 
     @Test

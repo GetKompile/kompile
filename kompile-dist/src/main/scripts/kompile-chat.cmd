@@ -13,10 +13,15 @@ if "%HEAP%"=="" set "HEAP=-Xmx4g"
 
 set "KOMPILE_HOME_DIR=%KOMPILE_HOME%"
 if "%KOMPILE_HOME_DIR%"=="" set "KOMPILE_HOME_DIR=%USERPROFILE%\.kompile"
+set "KOMPILE_TMP_DIR=%KOMPILE_HOME_DIR%\tmp"
+if not exist "%KOMPILE_TMP_DIR%" mkdir "%KOMPILE_TMP_DIR%" 2>nul
+set "TMPDIR=%KOMPILE_TMP_DIR%"
+set "TMP=%KOMPILE_TMP_DIR%"
+set "TEMP=%KOMPILE_TMP_DIR%"
 
 set "NATIVE_BIN=%DIST_HOME%\bin\kompile-chat.exe"
 if exist "%NATIVE_BIN%" if not "%KOMPILE_FORCE_JVM%"=="1" if not "%KOMPILE_PREFER_JVM%"=="1" (
-    "%NATIVE_BIN%" "-Dkompile.dist.home=%DIST_HOME%" "-Dspring.config.additional-location=optional:file:%DIST_HOME%/conf/" "--server.port=%PORT%" %*
+    "%NATIVE_BIN%" "-Djava.io.tmpdir=%KOMPILE_TMP_DIR%" "-Dkompile.dist.home=%DIST_HOME%" "-Dspring.config.additional-location=optional:file:%DIST_HOME%/conf/" "--server.port=%PORT%" %*
     exit /b !ERRORLEVEL!
 )
 
@@ -67,5 +72,5 @@ if "%JAVA_BIN%"=="" (
 )
 if "%KOMPILE_JAVA%"=="" set "KOMPILE_JAVA=%JAVA_BIN%"
 
-"%JAVA_BIN%" %HEAP% "-Dkompile.dist.home=%DIST_HOME%" "-Dspring.config.additional-location=optional:file:%DIST_HOME%/conf/" -jar "%JAR%" "--server.port=%PORT%" %*
+"%JAVA_BIN%" %HEAP% "-Djava.io.tmpdir=%KOMPILE_TMP_DIR%" "-Dkompile.dist.home=%DIST_HOME%" "-Dspring.config.additional-location=optional:file:%DIST_HOME%/conf/" -jar "%JAR%" "--server.port=%PORT%" %*
 exit /b %ERRORLEVEL%

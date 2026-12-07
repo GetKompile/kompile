@@ -17,16 +17,23 @@ package ai.kompile.app.services.subprocess;
 
 import ai.kompile.app.subprocess.GraphMatrixSubprocessMain;
 import ai.kompile.app.subprocess.ManagedSubprocessLauncher;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.URI;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -120,7 +127,34 @@ public class GraphMatrixSubprocessLauncher extends ManagedSubprocessLauncher {
     @Value("${kompile.graph.generations.authority:false}")
     private boolean generationAuthority;
 
+    /**
+     * Optional explicit URL of an already-running graph-matrix subprocess (e.g.
+     * {@code http://127.0.0.1:8096}). When set, this process attaches to it directly instead of
+     * spawning a second matrix JVM.
+     */
+    @Value("${kompile.graph.subprocess.url:#{null}}")
+    private String configuredUrl;
+
+    /**
+     * When true (default) and this persona is NOT the generation authority (e.g. Contextual
+     * Intelligence :8083), probe the local Crawl Manager's authoritative matrix subprocess
+     * ({@code authorityPort}, default 8096) and attach to it if it serves the exact same
+     * canonical {@code dataDir}. Prevents duplicate in-memory graph views and Anserini write-lock
+     * contention when :8082 and :8083 run side by side.
+     */
+    @Value("${kompile.graph.subprocess.attach-authority:true}")
+    private boolean attachAuthority = true;
+
+    /** Default loopback port of Crawl Manager's authoritative graph-matrix subprocess (8082 + 14). */
+    @Value("${kompile.graph.subprocess.authority-port:8096}")
+    private int authorityPort = 8096;
+
+    private static final int PROBE_CONNECT_TIMEOUT_MS = 200;
+    private static final int PROBE_READ_TIMEOUT_MS = 300;
+    private static final ObjectMapper CAPABILITY_MAPPER = new ObjectMapper();
+
     private final AtomicReference<ManagedRun> run = new AtomicReference<>();
+    private final AtomicReference<String> attachedBaseUrl = new AtomicReference<>();
     final AtomicBoolean restarting = new AtomicBoolean(false);
 
     // ── ManagedSubprocessLauncher configuration ───────────────────────────────
@@ -203,9 +237,19 @@ public class GraphMatrixSubprocessLauncher extends ManagedSubprocessLauncher {
 
     // ── persistent lifecycle ──────────────────────────────────────────────────
 
-    /** Loopback base URL the main-app client uses to reach the matrix subprocess. */
+    /** Base URL the main-app client uses to reach the matrix subprocess (attached authority or local child). */
     public String baseUrl() {
+        String attached = attachedBaseUrl.get();
+        if (attached != null && !attached.isBlank()) {
+            return attached;
+        }
         return "http://127.0.0.1:" + getPort();
+    }
+
+    /** True when attached to a shared external/authority graph-matrix subprocess rather than a local child. */
+    public boolean isAttachedToExternal() {
+        String attached = attachedBaseUrl.get();
+        return attached != null && !attached.isBlank();
     }
 
     public int getPort() {
@@ -259,19 +303,40 @@ public class GraphMatrixSubprocessLauncher extends ManagedSubprocessLauncher {
     }
 
     public boolean isRunning() {
+        String attached = attachedBaseUrl.get();
+        if (attached != null && !attached.isBlank()) {
+            return probeHealth(attached);
+        }
         ManagedRun r = run.get();
         return r != null && r.process().isAlive();
     }
 
     /**
-     * Start the persistent matrix subprocess once at boot. The child boots the matrix subsystem,
-     * rehydrates the graphs, and serves {@code /invoke} on {@link #resolvePort()}. No structured-stdout
-     * protocol (all stdout is logs) — a no-op handler is passed. The base streams its logs live and
-     * stops it on shutdown via {@code @PreDestroy}.
+     * Start the persistent matrix subprocess once at boot — or attach to an explicit/authoritative
+     * matrix subprocess serving the same canonical {@code dataDir}. When attached to Crawl
+     * Manager's authoritative subprocess (default :8096), crawl writes and Contextual Intelligence
+     * mutations share one live graph instance with zero Lucene/Anserini lock contention.
      */
     @PostConstruct
     public void start() {
         if (isRunning()) return;
+        String explicit = trimTrailingSlash(configuredUrl);
+        if (explicit != null) {
+            attachedBaseUrl.set(explicit);
+            log.info("[graph-matrix] attached to explicitly configured matrix subprocess at {} (no local child spawned)",
+                    explicit);
+            return;
+        }
+        if (!generationAuthority && attachAuthority && authorityPort > 0) {
+            String candidate = "http://127.0.0.1:" + authorityPort;
+            if (probeMatchingAuthority(candidate, effectiveLocalDataDir(), canonicalizeDir(indexPath))) {
+                attachedBaseUrl.set(candidate);
+                log.info("[graph-matrix] attached to live Crawl Manager graph-matrix authority at {} "
+                        + "(same dataDir={}) — sharing single live graph instance",
+                        candidate, effectiveLocalDataDir());
+                return;
+            }
+        }
         if (subprocessConfig != null && !subprocessConfig.isTypeEnabled("graph-matrix", true)) {
             log.info("[graph-matrix] disabled via subprocess-ingest-config.json (subprocessTypes.graph-matrix.enabled=false) — not spawning");
             return;
@@ -292,6 +357,93 @@ public class GraphMatrixSubprocessLauncher extends ManagedSubprocessLauncher {
         }
     }
 
+    String effectiveLocalDataDir() {
+        String configured = canonicalizeDir(dataDir);
+        if (configured != null) {
+            return configured;
+        }
+        String sysProp = canonicalizeDir(System.getProperty("kompile.data.dir"));
+        if (sysProp != null) {
+            return sysProp;
+        }
+        return canonicalizeDir(Path.of(System.getProperty("user.home"), ".kompile", "data").toString());
+    }
+
+    static boolean probeMatchingAuthority(String baseUrl, String localDataDir, String localIndexPath) {
+        HttpURLConnection conn = null;
+        try {
+            URI uri = URI.create(baseUrl + "/capabilities");
+            conn = (HttpURLConnection) uri.toURL().openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(PROBE_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(PROBE_READ_TIMEOUT_MS);
+            if (conn.getResponseCode() != 200) {
+                return false;
+            }
+            try (InputStream in = conn.getInputStream()) {
+                JsonNode caps = CAPABILITY_MAPPER.readTree(in);
+                return matchesAuthorityCapabilities(caps, localDataDir, localIndexPath);
+            }
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    static boolean matchesAuthorityCapabilities(JsonNode caps, String localDataDir, String localIndexPath) {
+        if (caps == null || !caps.path("generationAuthority").asBoolean(false)) {
+            return false;
+        }
+        String remoteDataDir = canonicalizeDir(caps.path("dataDir").asText(null));
+        String normLocalDataDir = canonicalizeDir(localDataDir);
+        if (remoteDataDir == null || normLocalDataDir == null || !remoteDataDir.equals(normLocalDataDir)) {
+            return false;
+        }
+        String remoteIndexPath = canonicalizeDir(caps.path("indexPath").asText(null));
+        String normLocalIndexPath = canonicalizeDir(localIndexPath);
+        return Objects.equals(remoteIndexPath, normLocalIndexPath);
+    }
+
+    private static boolean probeHealth(String baseUrl) {
+        HttpURLConnection conn = null;
+        try {
+            URI uri = URI.create(baseUrl + "/health");
+            conn = (HttpURLConnection) uri.toURL().openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(PROBE_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(PROBE_READ_TIMEOUT_MS);
+            int code = conn.getResponseCode();
+            return code == 200 || code == 503;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static String canonicalizeDir(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Path.of(raw.trim()).toAbsolutePath().normalize().toString();
+        } catch (Exception ignored) {
+            return raw.trim();
+        }
+    }
+
+    private static String trimTrailingSlash(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        return raw.trim().replaceAll("/+$", "");
+    }
+
     /** Its one run is the persistent child, so restarting the run respawns it. */
     @Override
     protected void restartRun(String runId, String reason) {
@@ -308,6 +460,7 @@ public class GraphMatrixSubprocessLauncher extends ManagedSubprocessLauncher {
         Thread thread = new Thread(() -> {
             try {
                 log.warn("[graph-matrix] restart requested: {}", reason);
+                attachedBaseUrl.set(null);
                 stopAll("restart: " + reason);
                 run.set(null);
                 for (int attempt = 1; attempt <= 3 && !isRunning() && !isShutdownStarted(); attempt++) {

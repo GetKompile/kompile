@@ -2,14 +2,23 @@ package ai.kompile.app.web.controllers;
 
 import ai.kompile.cli.common.ChatWorkspaceStore;
 import ai.kompile.cli.common.WebChatContext;
+import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
+import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
+import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.SourceInfo;
 import ai.kompile.cli.common.chat.sources.adapters.KompileAdapter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.web.server.ResponseStatusException;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ChatWorkspaceControllerTest {
@@ -465,5 +474,233 @@ class ChatWorkspaceControllerTest {
         }
         assertEquals(400, assertThrows(ResponseStatusException.class,
                 () -> controller.createChat("unknown", null)).getStatusCode().value());
+    }
+
+    @Test void removeProjectDeletesOnlyWorkspaceIndexEntryAndNativeSourcesExcludeKompile() throws Exception {
+        Path keep = Files.createDirectory(temp.resolve("keep"));
+        Path drop = Files.createDirectory(temp.resolve("drop"));
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace.json")),
+                new KompileAdapter(temp.resolve("conversations")),
+                ai.kompile.cli.common.chat.sources.ChatSourceRegistry.of(java.util.List.of(
+                        nativeReader("kompile", temp.resolve("kompile.txt"), keep),
+                        nativeReader("claude-code", temp.resolve("claude.jsonl"), keep),
+                        nativeReader("codex", temp.resolve("codex.jsonl"), keep))));
+        var kept = controller.addProject(new ChatWorkspaceController.ProjectRequest(keep.toString()));
+        var dropped = controller.addProject(new ChatWorkspaceController.ProjectRequest(drop.toString()));
+        assertEquals(java.util.List.of("claude-code", "codex"),
+                controller.nativeSources().stream().map(ChatWorkspaceController.NativeSource::source).toList());
+        controller.removeProject(dropped.id());
+        assertEquals(java.util.List.of(kept.id()),
+                controller.workspace().projects().stream().map(ChatWorkspaceController.WorkspaceProject::id).toList());
+        assertTrue(Files.isDirectory(drop));
+        assertEquals(404, assertThrows(ResponseStatusException.class,
+                () -> controller.removeProject(dropped.id())).getStatusCode().value());
+    }
+
+    @Test void discoversCodeFoldersUnderCentralKompileDirectoryAndBrowsesHostDirectories() throws Exception {
+        Path kompileHome = Files.createDirectories(temp.resolve("central-kompile"));
+        Path repoA = Files.createDirectories(temp.resolve("repos/alpha"));
+        Files.createDirectories(repoA.resolve(".git"));
+        Path repoB = Files.createDirectories(temp.resolve("repos/beta"));
+        Path projC = Files.createDirectories(kompileHome.resolve("projects/gamma"));
+        Files.createDirectories(temp.resolve("repos/.hidden"));
+
+        // 1. Indexed codebase in ~/.kompile/code-index/alpha/metadata.json
+        Path idxA = Files.createDirectories(kompileHome.resolve("code-index/alpha"));
+        Files.writeString(idxA.resolve("metadata.json"),
+                "{\"projectId\":\"alpha\",\"rootPath\":\"" + repoA.toRealPath() + "\",\"indexedAt\":\"2026-12-05T01:00:00Z\"}");
+        // Deleted indexed folder must be ignored silently.
+        Path idxMissing = Files.createDirectories(kompileHome.resolve("code-index/deleted"));
+        Files.writeString(idxMissing.resolve("metadata.json"),
+                "{\"projectId\":\"deleted\",\"rootPath\":\"" + temp.resolve("does-not-exist") + "\"}");
+
+        // 2. Conversation transcript referencing repoB
+        Path conversations = Files.createDirectories(temp.resolve("conversations"));
+        Files.writeString(conversations.resolve("conv-beta.txt"),
+                "CWD: " + repoB.toRealPath() + "\n> hello beta\n\n< hi\n");
+
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace.json")),
+                new KompileAdapter(conversations),
+                ai.kompile.cli.common.chat.sources.ChatSourceRegistry.of(java.util.List.of()),
+                kompileHome);
+        controller.addProject(new ChatWorkspaceController.ProjectRequest(repoA.toString()));
+
+        var view = controller.workspace();
+        assertTrue(view.enabled());
+        var discovered = view.discoveredProjects();
+        assertEquals(3, discovered.size());
+        var byPath = discovered.stream().collect(java.util.stream.Collectors.toMap(
+                ChatWorkspaceController.DiscoveredProject::workingDirectory, p -> p));
+        assertTrue(byPath.get(repoA.toRealPath().toString()).registered());
+        assertEquals("code-index", byPath.get(repoA.toRealPath().toString()).source());
+        assertFalse(byPath.get(repoB.toRealPath().toString()).registered());
+        assertEquals("conversations", byPath.get(repoB.toRealPath().toString()).source());
+        assertFalse(byPath.get(projC.toRealPath().toString()).registered());
+        assertEquals("projects", byPath.get(projC.toRealPath().toString()).source());
+        assertEquals(discovered, controller.discoveredProjects());
+
+        // Host directory browsing lists visible subdirectories and detects git repos.
+        var browsed = controller.browse(temp.resolve("repos").toString());
+        assertEquals(temp.resolve("repos").toRealPath().toString(), browsed.path());
+        assertEquals(temp.toRealPath().toString(), browsed.parent());
+        assertEquals(java.util.List.of("alpha", "beta"),
+                browsed.directories().stream().map(ChatWorkspaceController.BrowseEntry::name).toList());
+        assertTrue(browsed.directories().get(0).gitRepo());
+        assertFalse(browsed.directories().get(1).gitRepo());
+        assertFalse(browsed.roots().isEmpty());
+        assertNotNull(browsed.home());
+
+        // includeHidden=true reveals dot-directories (useful for .codex / .gemini / .kompile browsing).
+        var browsedHidden = controller.browse(temp.resolve("repos").toString(), true);
+        assertTrue(browsedHidden.directories().stream().anyMatch(e -> ".hidden".equals(e.name())));
+
+        // Creating a new project folder returns an immediately available WorkspaceProject.
+        var createdProject = controller.newProject(new ChatWorkspaceController.NewProjectRequest(
+                temp.resolve("repos").toString(), "gamma"));
+        assertTrue(createdProject.available());
+        assertEquals("gamma", createdProject.name());
+        assertEquals(temp.resolve("repos").resolve("gamma").toRealPath().toString(), createdProject.workingDirectory());
+
+        assertEquals(400, assertThrows(ResponseStatusException.class,
+                () -> controller.browse("relative/path")).getStatusCode().value());
+    }
+
+    @Test void transcriptSupportsTailPaginationAndCursorBackPaging() throws Exception {
+        controller.addProject(new ChatWorkspaceController.ProjectRequest(temp.toString()));
+        Path conversations = Files.createDirectory(temp.resolve("conversations"));
+        StringBuilder sb = new StringBuilder();
+        sb.append("CWD: ").append(temp.toRealPath()).append("\n\n");
+        for (int i = 0; i < 10; i++) {
+            sb.append(i % 2 == 0 ? "> " : "< ").append("turn-").append(i).append("\n\n");
+        }
+        Files.writeString(conversations.resolve("large-chat.txt"), sb.toString());
+
+        // Default omitted pagination returns the full transcript for backwards compatibility.
+        var full = controller.transcript(temp.toString(), "large-chat");
+        assertEquals(10, full.turns().size());
+        assertEquals(10, full.totalTurns());
+        assertEquals(0, full.startIndex());
+        assertFalse(full.hasMore());
+
+        // Tail page returns the latest `limit` turns and reports startIndex/hasMore.
+        var tail = controller.transcript(temp.toString(), "large-chat", 3, null);
+        assertEquals(java.util.List.of("turn-7", "turn-8", "turn-9"),
+                tail.turns().stream().map(ai.kompile.cli.common.chat.sources.ChatTurn::content).toList());
+        assertEquals(10, tail.totalTurns());
+        assertEquals(7, tail.startIndex());
+        assertTrue(tail.hasMore());
+
+        // Next older page before=7 returns turns [4, 5, 6].
+        var older = controller.transcript(temp.toString(), "large-chat", 3, tail.startIndex());
+        assertEquals(java.util.List.of("turn-4", "turn-5", "turn-6"),
+                older.turns().stream().map(ai.kompile.cli.common.chat.sources.ChatTurn::content).toList());
+        assertEquals(10, older.totalTurns());
+        assertEquals(4, older.startIndex());
+        assertTrue(older.hasMore());
+
+        // Final older page clamps to 0 and reports hasMore=false.
+        var first = controller.transcript(temp.toString(), "large-chat", 5, older.startIndex());
+        assertEquals(java.util.List.of("turn-0", "turn-1", "turn-2", "turn-3"),
+                first.turns().stream().map(ai.kompile.cli.common.chat.sources.ChatTurn::content).toList());
+        assertEquals(10, first.totalTurns());
+        assertEquals(0, first.startIndex());
+        assertFalse(first.hasMore());
+
+        // Invalid pagination arguments fail closed with 400.
+        assertEquals(400, assertThrows(ResponseStatusException.class,
+                () -> controller.transcript(temp.toString(), "large-chat", 0, null)).getStatusCode().value());
+        assertEquals(400, assertThrows(ResponseStatusException.class,
+                () -> controller.transcript(temp.toString(), "large-chat", 3, -1)).getStatusCode().value());
+    }
+
+    @Test void projectNativeFolderCachesPopulatesResolvedPathAndInvalidates() throws Exception {
+        Path root = Files.createDirectory(temp.resolve("cached-project"));
+        AtomicInteger scans = new AtomicInteger();
+        ChatSourceAdapter adapter = new ChatSourceAdapter() {
+            @Override public String id() { return "codex"; }
+            @Override public String displayName() { return "Codex"; }
+            @Override public SourceInfo discover() {
+                return SourceInfo.available("codex", "Codex", temp.resolve(".codex").toString(), 1);
+            }
+            @Override public List<ChatSessionSummary> list() { return List.of(); }
+            @Override public List<ChatSessionSummary> list(Path dir) {
+                scans.incrementAndGet();
+                return List.of(new ChatSessionSummary("s1", "codex", "First", "codex", 1, 100L, dir.toString()));
+            }
+            @Override public Optional<Path> resolveWorkingDirectory(String id) { return Optional.of(root); }
+            @Override public List<ChatTurn> readTurns(String id) { return List.of(); }
+        };
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace.json")),
+                new KompileAdapter(temp.resolve("conversations")),
+                ChatSourceRegistry.of(List.of(adapter)));
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+
+        var first = controller.projectNativeFolder(project.id(), "codex", false);
+        assertEquals(1, first.chats().size());
+        assertEquals(1, scans.get());
+
+        // Second call hits the 20s TTL cache
+        var cached = controller.projectNativeFolder(project.id(), "codex", false);
+        assertEquals(1, cached.chats().size());
+        assertEquals(1, scans.get());
+
+        // refresh=true bypasses cache
+        controller.projectNativeFolder(project.id(), "codex", true);
+        assertEquals(2, scans.get());
+
+        // invalidateNativeFolderCache() forces a fresh scan on next non-refresh read
+        controller.invalidateNativeFolderCache();
+        controller.projectNativeFolder(project.id(), "codex", false);
+        assertEquals(3, scans.get());
+    }
+
+    @Test void openNativeUsesFallbackWorkingDirectoryAndProjectIdForSessionsWithoutEmbeddedCwd() throws Exception {
+        Path root = Files.createDirectory(temp.resolve("agy-desktop-project"));
+        Path unregistered = Files.createDirectory(temp.resolve("unregistered-dir"));
+        ChatSourceAdapter agyDesktop = new ChatSourceAdapter() {
+            @Override public String id() { return "agy"; }
+            @Override public String displayName() { return "Antigravity"; }
+            @Override public SourceInfo discover() {
+                return SourceInfo.available("agy", "Antigravity", temp.resolve(".gemini/antigravity").toString(), 1);
+            }
+            @Override public List<ChatSessionSummary> list() {
+                return List.of(new ChatSessionSummary("pb-session-1", "agy", "(antigravity desktop) pb-session", "agy", 0, 100L, null));
+            }
+            @Override public Optional<Path> resolveWorkingDirectory(String id) {
+                return Optional.empty();
+            }
+            @Override public List<ChatTurn> readTurns(String id) throws IOException {
+                return List.of();
+            }
+        };
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace.json")),
+                new KompileAdapter(temp.resolve("conversations")),
+                ChatSourceRegistry.of(List.of(agyDesktop)));
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+
+        // Without fallback workingDirectory or projectId, an unattributed .pb session still fails closed with 400.
+        assertEquals(400, assertThrows(ResponseStatusException.class,
+                () -> controller.openNative(new ChatWorkspaceController.NativeRequest("agy", "pb-session-1"))).getStatusCode().value());
+
+        // With projectId fallback, opening attaches cleanly to the registered project.
+        var openedByProject = controller.openNative(
+                new ChatWorkspaceController.NativeRequest("agy", "pb-session-1", null, project.id()));
+        assertEquals(project.id(), openedByProject.project().id());
+        assertEquals("agy", openedByProject.chat().nativeSource());
+        assertEquals("pb-session-1", openedByProject.chat().nativeSessionId());
+
+        // With registered workingDirectory fallback, opening also succeeds.
+        var openedByDir = controller.openNative(
+                new ChatWorkspaceController.NativeRequest("agy", "pb-session-1", root.toString(), null));
+        assertEquals(project.id(), openedByDir.project().id());
+
+        // Unregistered workingDirectory is rejected with 400 (cannot escape workspace boundary).
+        assertEquals(400, assertThrows(ResponseStatusException.class,
+                () -> controller.openNative(new ChatWorkspaceController.NativeRequest(
+                        "agy", "pb-session-1", unregistered.toString(), null))).getStatusCode().value());
     }
 }

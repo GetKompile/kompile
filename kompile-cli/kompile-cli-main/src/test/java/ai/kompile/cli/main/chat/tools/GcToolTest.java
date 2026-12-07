@@ -126,15 +126,53 @@ class GcToolTest {
     }
 
     @Test
-    void purgeWithoutTargetsSelectsTrashJournalsAndSearchIndex(@TempDir Path project) {
+    void purgeWithoutTargetsSelectsJournalsAndSearchIndexWithoutTrash(@TempDir Path project) {
         ToolResult result = run(context(project), OM.createObjectNode().put("action", "purge"));
         assertFalse(result.isError(), result.getOutput());
         String out = result.getOutput();
-        assertTrue(out.contains("trash"), "purge must select trash: " + out);
+        assertFalse(out.contains("trash "), "default purge must NOT select trash: " + out);
         assertTrue(out.contains("journals"), "purge must select journals: " + out);
         assertTrue(out.contains("search-index"), "purge must select search-index: " + out);
         assertFalse(out.contains("chats "), "purge must not silently archive chats: " + out);
         assertFalse(out.contains("memory "), "purge must not silently compact memory: " + out);
+    }
+
+    @Test
+    void purgeRefusesTrashDeletionWithoutExplicitDeleteConversationsFlag(@TempDir Path project) throws Exception {
+        Path conversations = Files.createDirectories(Path.of(System.getProperty("user.home"), ".kompile", "conversations"));
+        Path transcript = Files.writeString(conversations.resolve("old-chat.txt"), "user\nassistant\n");
+        Files.setLastModifiedTime(transcript, java.nio.file.attribute.FileTime.from(
+                java.time.Instant.now().minus(java.time.Duration.ofDays(45))));
+
+        // Archive via chats
+        GcTool.Command chatsCmd = GcTool.parseCommand("chats --yes");
+        ToolResult archived = run(context(project), chatsCmd.params());
+        assertFalse(archived.isError(), archived.getOutput());
+        assertFalse(Files.exists(transcript));
+        Path archiveDir = conversations.resolve(
+                Files.readString(conversations.resolve(".retired/old-chat")).strip());
+        Path manifestPath = archiveDir.resolve("manifest.json");
+        ObjectNode manifest = (ObjectNode) OM.readTree(manifestPath.toFile());
+        manifest.put("retiredAt", java.time.Instant.now().minus(java.time.Duration.ofDays(10)).toEpochMilli());
+        OM.writeValue(manifestPath.toFile(), manifest);
+
+        // 1. Default `/gc purge --yes` leaves archived conversation intact
+        ToolResult defaultPurge = run(context(project), GcTool.parseCommand("purge --yes").params());
+        assertFalse(defaultPurge.isError(), defaultPurge.getOutput());
+        assertTrue(Files.exists(archiveDir), "default /gc purge --yes must NOT delete archived conversations");
+
+        // 2. Explicit `/gc purge trash --yes` without --delete-conversations is refused
+        ToolResult refused = run(context(project), GcTool.parseCommand("purge trash --yes").params());
+        assertTrue(refused.isError(), "purge trash --yes without --delete-conversations must fail: " + refused.getOutput());
+        assertTrue(refused.getOutput().contains("--delete-conversations"), refused.getOutput());
+        assertTrue(Files.exists(archiveDir), "refused purge must keep archived conversation");
+
+        // 3. Explicit `/gc purge trash --delete-conversations --yes` deletes past grace
+        GcTool.Command explicitDelete = GcTool.parseCommand("purge trash --delete-conversations --yes");
+        assertTrue(explicitDelete.params().path("allow_conversation_deletion").asBoolean(false));
+        ToolResult deleted = run(context(project), explicitDelete.params());
+        assertFalse(deleted.isError(), deleted.getOutput());
+        assertFalse(Files.exists(archiveDir), "explicit --delete-conversations must delete aged archive");
     }
 
     @Test
@@ -166,6 +204,10 @@ class GcToolTest {
         assertTrue(Files.isRegularFile(db), "rebuilt db must exist");
         assertTrue(Files.size(db) < 512 * 1024, "rebuilt db must reclaim bloated space, was " + Files.size(db));
         assertTrue(res.getOutput().contains("rebuilt compact projection"), res.getOutput());
+        try (var entries = Files.list(conversations)) {
+            assertTrue(entries.noneMatch(p -> p.getFileName().toString().contains(".gc-rebuild-")),
+                    "staging file must be swapped or cleaned up");
+        }
     }
 
     @Test

@@ -136,6 +136,7 @@ final class PortablePslRanking {
 
     private static GraphQueryEngine.EntityView view(GraphEntity entity, HybridReasoner.ScoredEntity row) {
         return new GraphQueryEngine.EntityView(entity.id(), entity.label(), entity.type(), entity.typeMemberships(),
+                entity.fuzzyTypeMemberships(),
                 row.score(), row.structuralScore(), row.semanticScore(), entity.weight(), entity.confidence(), entity.tags(),
                 entity.hasEmbedding() ? entity.embedding().length : 0,
                 entity.timestamp() == null ? null : entity.timestamp().toString(), null, null, entity.attributes());

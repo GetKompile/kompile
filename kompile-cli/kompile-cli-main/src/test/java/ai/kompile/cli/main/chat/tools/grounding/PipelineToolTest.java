@@ -754,6 +754,61 @@ class PipelineToolTest {
         } finally { server.stop(0); }
     }
 
+    @Test
+    void chatPipelineSupportsStaticAndPerRunPromptCacheKeyAndRetention() throws Exception {
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        HttpServer server = chatServer(requests, null, null);
+        try {
+            new ChatConfig("openai", "test-key", "gpt-5.4",
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/v1").saveProject(projectRoot);
+            ObjectNode definition = mapper.createObjectNode()
+                    .put("pipelineId", "cached-chat")
+                    .put("kind", "LLM")
+                    .put("topology", "SEQUENCE");
+            definition.putObject("processor")
+                    .put("type", "CHAT_MODEL")
+                    .put("provider", "openai")
+                    .put("modelId", "gpt-5.4")
+                    .put("prompt", "Translate faithfully")
+                    .put("promptCacheKey", "reader:static:novel-1")
+                    .put("promptCacheRetention", "short");
+            success(request("create", definition));
+
+            // Static default via registered pipeline run
+            ObjectNode first = mapper.createObjectNode().put("action", "run").put("pipelineId", "cached-chat")
+                    .put("version", 1).put("wait", true);
+            first.putObject("input").put("text", "Chapter 1");
+            JsonNode firstResult = success(first);
+            assertEquals("COMPLETED", firstResult.path("status").asText(), firstResult.toString());
+
+            // Per-run dynamic override without re-registering the pipeline
+            ObjectNode second = mapper.createObjectNode().put("action", "run").put("pipelineId", "cached-chat")
+                    .put("version", 1).put("wait", true);
+            second.putObject("input")
+                    .put("text", "Chapter 2")
+                    .put("promptCacheKey", "reader:dynamic:novel-2")
+                    .put("promptCacheRetention", "long");
+            JsonNode secondResult = success(second);
+            assertEquals("COMPLETED", secondResult.path("status").asText(), secondResult.toString());
+
+            // Invalid per-run retention fails closed before network call
+            ObjectNode bad = request("test", definition);
+            bad.putObject("input")
+                    .put("text", "Chapter 3")
+                    .put("promptCacheRetention", "forever");
+            ToolResult rejected = tool.execute(bad, context);
+            assertTrue(rejected.isError(), rejected.getOutput());
+
+            assertEquals(2, requests.size());
+            assertEquals("reader:static:novel-1", requests.get(0).path("prompt_cache_key").asText());
+            assertEquals("in_memory", requests.get(0).path("prompt_cache_retention").asText());
+            assertEquals("reader:dynamic:novel-2", requests.get(1).path("prompt_cache_key").asText());
+            assertEquals("24h", requests.get(1).path("prompt_cache_retention").asText());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private ObjectNode chatSequence() {
         ObjectNode definition = mapper.createObjectNode().put("pipelineId", "chat-sequence").put("kind", "LLM").put("topology", "SEQUENCE");
         definition.putObject("pipelineSpec").put("@class", ai.kompile.pipeline.serving.definition.ChatPipelineComposition.SEQUENCE)

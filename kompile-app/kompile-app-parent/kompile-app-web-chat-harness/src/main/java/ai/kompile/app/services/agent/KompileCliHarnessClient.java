@@ -68,7 +68,9 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     private static final int MAX_TIMEOUT_SECONDS = 1_800;
     private static final int DEFAULT_TIMEOUT_SECONDS = 300;
     private static final int TIMEOUT_GRACE_SECONDS = 15;
-    private static final long CAPABILITY_TTL_MS = 10_000L;
+    private static final long CAPABILITY_TTL_MS = 60_000L;
+    private static final long CONFIG_SNAPSHOT_TTL_MS = 60_000L;
+    private static final int MAX_SESSION_CACHE_ENTRIES = 128;
     private static final int MAX_DIAGNOSTIC_CHARS = 16_384;
     /** A topic report's outcome is one stdout line, with its text twice and a chart. */
     private static final int MAX_REPORT_CHARS = 4 * 1024 * 1024;
@@ -109,7 +111,10 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     // Bounded cancellation intents cover Stop racing an in-flight /stream registration.
     private final Map<String, Long> pendingCancellations = new LinkedHashMap<>(); // guarded by activeRuns
     private final Map<String, SessionLock> sessionLocks = new LinkedHashMap<>();
-    private final Map<Path, CachedCapabilities> capabilityCache = new ConcurrentHashMap<>();
+    private final Map<String, CachedCapabilities> capabilityCache = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<JsonNode>> capabilityProbes = new ConcurrentHashMap<>();
+    private final Map<String, CachedCapabilities> configSnapshotCache = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<JsonNode>> configSnapshotProbes = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<JsonNode>> insightProbes = new ConcurrentHashMap<>();
     /**
      * One timeline follow per harness session, by the call that stops it with the end reason its
@@ -190,7 +195,14 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         run.initialMessage = request.getMessage();
         // Generate an absent identity once: discovery and the eventual CLI turn must agree.
         request.setSessionId(run.browserSessionId);
-        Runnable queuedTask = () -> runTurn(run, request);
+        invalidateSessionCaches(workDir, run.browserSessionId);
+        Runnable queuedTask = () -> {
+            try {
+                runTurn(run, request);
+            } finally {
+                invalidateSessionCaches(workDir, run.browserSessionId);
+            }
+        };
         run.queuedTask = queuedTask;
         recoveries.put(runId, new RunRecovery(runId, run.browserSessionId, workDir, run.agentName,
                 run.initialMessage, request.getMessageStartIndex(), run.createdAt));
@@ -204,10 +216,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         catch (IOException invalidEvent) { throw new IllegalStateException(invalidEvent); }
         if (stoppedBeforeRegistration) { cancel(runId); return runId; }
         int timeoutSeconds = effectiveTimeoutSeconds(request.getTimeoutSeconds());
-        run.timeoutTask = scheduler.schedule(
-                () -> timeout(run, timeoutSeconds),
-                timeoutSeconds + TIMEOUT_GRACE_SECONDS,
-                TimeUnit.SECONDS);
+        scheduleTimeout(run, timeoutSeconds);
         if (run.cancelled.get()) { cancelTimeout(run); return runId; }
         try {
             runExecutor.execute(queuedTask);
@@ -386,6 +395,20 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         if (replays.remove(runId, replay)) recoveries.remove(runId);
     }
 
+    private void scheduleTimeout(ActiveRun run, int timeoutSeconds) {
+        if (timeoutSeconds <= 0 || run.terminal.get() || run.cancelled.get()) return;
+        run.timeoutSeconds = timeoutSeconds;
+        ScheduledFuture<?> previous = run.timeoutTask;
+        if (previous != null) previous.cancel(false);
+        try {
+            run.timeoutTask = scheduler.schedule(
+                    () -> timeout(run, timeoutSeconds),
+                    timeoutSeconds + TIMEOUT_GRACE_SECONDS,
+                    TimeUnit.SECONDS);
+        } catch (RejectedExecutionException ignored) { }
+        if (run.terminal.get() || run.cancelled.get()) cancelTimeout(run);
+    }
+
     private void timeout(ActiveRun run, int timeoutSeconds) {
         if (run.terminal.get()) return;
         run.timedOut.set(true);
@@ -404,35 +427,89 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
 
     @Override
     public JsonNode capabilities(String workingDirectory, boolean refresh) {
+        return capabilities(workingDirectory, refresh, null);
+    }
+
+    @Override
+    public JsonNode capabilities(String workingDirectory, boolean refresh, String sessionId) {
         Path workDir;
         try {
             workDir = resolveWorkingDirectory(workingDirectory);
         } catch (IOException invalid) {
             return unavailableCapabilities(invalid.getMessage());
         }
-        synchronized (capabilityCache) {
-            if (refresh) capabilityCache.remove(workDir);
-            CachedCapabilities cached = capabilityCache.get(workDir);
-            long now = System.currentTimeMillis();
-            if (cached != null && now < cached.expiresAtMs) {
+        String normalizedSession = sessionId == null || sessionId.isBlank() ? "" : sessionId.trim();
+        String cacheKey = workDir + "\0" + normalizedSession;
+        if (refresh) {
+            capabilityCache.remove(cacheKey);
+        } else {
+            CachedCapabilities cached = capabilityCache.get(cacheKey);
+            if (cached != null && System.currentTimeMillis() < cached.expiresAtMs) {
                 return cached.value.deepCopy();
             }
-            JsonNode value = normalizeCapabilities(probeCapabilities(workDir));
-            capabilityCache.put(workDir,
-                    new CachedCapabilities(value.deepCopy(), now + CAPABILITY_TTL_MS));
-            return value;
+        }
+        CompletableFuture<JsonNode> probe = new CompletableFuture<>();
+        CompletableFuture<JsonNode> existing = refresh ? null : capabilityProbes.putIfAbsent(cacheKey, probe);
+        if (existing != null) {
+            try {
+                return existing.join().deepCopy();
+            } catch (Exception ignored) {
+                // Fall through to probe directly if the coalesced call failed unexpectedly.
+            }
+        }
+        try {
+            JsonNode value = normalizeCapabilities(normalizedSession.isEmpty()
+                    ? probeCapabilities(workDir)
+                    : probeCapabilities(workDir, normalizedSession));
+            if (value.path("available").asBoolean(false)) {
+                evictIfOversized(capabilityCache);
+                capabilityCache.put(cacheKey,
+                        new CachedCapabilities(value.deepCopy(), System.currentTimeMillis() + CAPABILITY_TTL_MS));
+            }
+            probe.complete(value);
+            return value.deepCopy();
+        } catch (RuntimeException failure) {
+            probe.completeExceptionally(failure);
+            throw failure;
+        } finally {
+            capabilityProbes.remove(cacheKey, probe);
         }
     }
 
-    @Override
-    public JsonNode capabilities(String workingDirectory, boolean refresh, String sessionId) {
-        if (sessionId == null || sessionId.isBlank()) return capabilities(workingDirectory, refresh);
+    /** Clear all cached capability and session configuration snapshots (e.g. after auth/harness changes). */
+    public void invalidateAllCaches() {
+        capabilityCache.clear();
+        configSnapshotCache.clear();
+    }
+
+    private void invalidateSessionCaches(Path workDir, String browserSessionId) {
+        if (workDir == null) return;
+        String dirPrefix = workDir + "\0";
+        if (browserSessionId == null || browserSessionId.isBlank()) {
+            capabilityCache.keySet().removeIf(key -> key.startsWith(dirPrefix));
+            configSnapshotCache.keySet().removeIf(key -> key.startsWith(dirPrefix));
+            return;
+        }
+        String trimmed = browserSessionId.trim();
+        capabilityCache.remove(dirPrefix + trimmed);
+        configSnapshotCache.keySet().removeIf(key -> key.startsWith(dirPrefix) && key.contains("\0" + trimmed + "\0"));
         try {
-            Path directory = resolveWorkingDirectory(workingDirectory);
-            // Session selections must never leak through the folder capability cache.
-            return normalizeCapabilities(probeCapabilities(directory, sessionId));
-        } catch (IOException invalid) {
-            return unavailableCapabilities(invalid.getMessage());
+            String harnessId = harnessSessionId(workDir, trimmed);
+            if (!harnessId.equals(trimmed)) {
+                capabilityCache.remove(dirPrefix + harnessId);
+                configSnapshotCache.keySet().removeIf(key -> key.startsWith(dirPrefix + harnessId + "\0"));
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort invalidation.
+        }
+    }
+
+    private static void evictIfOversized(Map<String, CachedCapabilities> cache) {
+        if (cache.size() < MAX_SESSION_CACHE_ENTRIES) return;
+        long now = System.currentTimeMillis();
+        cache.entrySet().removeIf(entry -> now >= entry.getValue().expiresAtMs);
+        if (cache.size() >= MAX_SESSION_CACHE_ENTRIES) {
+            cache.clear();
         }
     }
 
@@ -490,7 +567,15 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         }
         ObjectNode payload = mapper.createObjectNode().put("action", action).put("sessionId", harnessId);
         if (selection != null && selection.isObject()) payload.set("selection", selection);
-        return setupChat(workingDirectory, payload);
+        JsonNode result = setupChat(workingDirectory, payload);
+        if ("update".equals(action)) {
+            try {
+                invalidateSessionCaches(resolveWorkingDirectory(workingDirectory), browserSessionId);
+            } catch (IOException ignored) {
+                // Best-effort invalidation.
+            }
+        }
+        return result;
     }
 
     @Override
@@ -530,6 +615,43 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         } catch (IOException | IllegalArgumentException invalid) {
             return unavailableConfigSnapshot(invalid.getMessage());
         }
+        String normalizedVendor = modelVendor == null ? "" : modelVendor.trim();
+        boolean cacheable = browserSessionId != null && !browserSessionId.isBlank();
+        String cacheKey = workDir + "\0" + harnessSessionId + "\0" + normalizedVendor;
+        if (cacheable) {
+            CachedCapabilities cached = configSnapshotCache.get(cacheKey);
+            if (cached != null && System.currentTimeMillis() < cached.expiresAtMs) {
+                return cached.value.deepCopy();
+            }
+        }
+        CompletableFuture<JsonNode> probe = new CompletableFuture<>();
+        CompletableFuture<JsonNode> existing = cacheable ? configSnapshotProbes.putIfAbsent(cacheKey, probe) : null;
+        if (existing != null) {
+            try {
+                return existing.join().deepCopy();
+            } catch (Exception ignored) {
+                // Fall through if the coalesced probe failed unexpectedly.
+            }
+        }
+        try {
+            JsonNode result = runConfigSnapshotProbe(workDir, browserSessionId, harnessSessionId, normalizedVendor);
+            if (cacheable && result.path("available").asBoolean(true)) {
+                evictIfOversized(configSnapshotCache);
+                configSnapshotCache.put(cacheKey,
+                        new CachedCapabilities(result.deepCopy(), System.currentTimeMillis() + CONFIG_SNAPSHOT_TTL_MS));
+            }
+            probe.complete(result);
+            return result.deepCopy();
+        } catch (RuntimeException failure) {
+            probe.completeExceptionally(failure);
+            throw failure;
+        } finally {
+            if (cacheable) configSnapshotProbes.remove(cacheKey, probe);
+        }
+    }
+
+    private JsonNode runConfigSnapshotProbe(Path workDir, String browserSessionId,
+                                            String harnessSessionId, String modelVendor) {
         // The same native transcript identity keys terminal and browser session state.
         Process process = null;
         StringBuffer stdout = new StringBuffer();
@@ -1318,6 +1440,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                                 + sequence + " after " + lastSequence);
                     }
                     lastSequence = sequence;
+                    scheduleTimeout(current, current.timeoutSeconds);
                     if (adaptEvent(current, event)) sawTerminal = true;
                 }
             }
@@ -1433,6 +1556,13 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 yield false;
             }
             case "sources" -> { run.sink.send("sources", event.get("sources")); yield false; }
+            case "reasoning_trace" -> {
+                JsonNode trail = event.get("trail");
+                if (trail != null && trail.isObject()) {
+                    run.sink.send("reasoning_trace", trail);
+                }
+                yield false;
+            }
             case "stats" -> { run.sink.send("stats", event.get("stats")); yield false; }
             case "command" -> {
                 run.commandOutcome = event.deepCopy();
@@ -1543,8 +1673,10 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         command.add(request.isEnableRag() || request.isEnableGraphRag() ? "--rag" : "--no-rag");
         command.add(request.isEnableMemory() ? "--memory" : "--no-memory");
         if (request.isSkipPermissions()) command.add("--dangerously-skip-permissions");
-        command.add("--timeout");
-        command.add(Integer.toString(timeoutSeconds));
+        if (timeoutSeconds > 0) {
+            command.add("--timeout");
+            command.add(Integer.toString(timeoutSeconds));
+        }
         for (Path attachment : attachments) {
             command.add("--attachment");
             command.add(attachment.toString());
@@ -1955,9 +2087,20 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     static Path resolveWorkingDirectory(String configured) throws IOException {
         Path handoffDirectory = WebChatContext.workingDirectory();
         if (WebChatContext.workspace()) {
-            if (handoffDirectory == null) throw new IOException("Workspace mode requires a CLI web launch context");
-            String directory = configured == null || configured.isBlank() ? handoffDirectory.toString() : configured;
-            return new ai.kompile.cli.common.ChatWorkspaceStore().resolveRegisteredDirectory(directory);
+            if (configured != null && !configured.isBlank()) {
+                return new ai.kompile.cli.common.ChatWorkspaceStore().resolveRegisteredDirectory(configured);
+            }
+            if (handoffDirectory != null) {
+                try {
+                    return new ai.kompile.cli.common.ChatWorkspaceStore().resolveRegisteredDirectory(handoffDirectory.toString());
+                } catch (IOException unregistered) {
+                    if (Files.isDirectory(handoffDirectory)) return handoffDirectory.toRealPath();
+                    throw unregistered;
+                }
+            }
+            Path fallback = KompileHome.resolvedProjectDirectory().toPath().toAbsolutePath().normalize();
+            if (Files.isDirectory(fallback)) return fallback.toRealPath();
+            throw new IOException("Workspace mode requires a CLI web launch context");
         }
         Path projectRoot = handoffDirectory != null ? handoffDirectory
                 : KompileHome.resolvedProjectDirectory().toPath().toAbsolutePath().normalize();
@@ -1990,8 +2133,8 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
     }
 
     private static int effectiveTimeoutSeconds(int requested) {
-        int value = requested <= 0 ? DEFAULT_TIMEOUT_SECONDS : requested;
-        return Math.max(1, Math.min(MAX_TIMEOUT_SECONDS, value));
+        if (requested <= 0) return 0;
+        return Math.max(1, Math.min(MAX_TIMEOUT_SECONDS, requested));
     }
 
     private static boolean transcriptExists(String harnessSessionId) {
@@ -2279,6 +2422,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         private volatile Process process;
         private volatile boolean controlReady;
         private volatile Runnable queuedTask;
+        private volatile int timeoutSeconds;
         private volatile ScheduledFuture<?> timeoutTask;
         private JsonNode commandOutcome;
         private final HarnessEventSink sink;

@@ -12,16 +12,25 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.nio.channels.ClosedByInterruptException;
+import java.nio.channels.ClosedChannelException;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.ReadOnlyFileSystemException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -61,6 +70,7 @@ public final class ConversationLedger {
     private String sessionId;
     /** The persist failure behind the last false return, for chaining into the surfaced error. */
     private Exception lastPersistFailure;
+    private PersistenceException lastClassifiedFailure;
 
     public ConversationLedger(ObjectMapper objectMapper) {
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper");
@@ -74,12 +84,8 @@ public final class ConversationLedger {
         if (sessionId != null && (!events.isEmpty() || checkpoint != null)) {
             throw new IllegalStateException("Conversation ledger is already bound to " + sessionId);
         }
-        String safeFileName = normalized.replaceAll("[^A-Za-z0-9._-]", "_");
-        if (safeFileName.isBlank() || ".".equals(safeFileName)
-                || "..".equals(safeFileName)) {
-            throw new IllegalArgumentException("Invalid conversation session id");
-        }
-        Path root = KompileHome.homeDirectory().toPath().resolve("conversations");
+        String safeFileName = safeSessionFileName(normalized);
+        Path root = conversationsRoot();
         journal = new ConversationLedgerJournal(objectMapper, root, safeFileName);
         attachmentDirectory = journal.attachmentDirectory();
         legacyAttachmentDirectory = root.resolve(safeFileName + ".attachments");
@@ -91,6 +97,14 @@ public final class ConversationLedger {
         return !events.isEmpty() || checkpoint != null;
     }
 
+    public synchronized String sessionId() {
+        return sessionId;
+    }
+
+    public synchronized PersistenceException lastPersistenceFailure() {
+        return lastClassifiedFailure;
+    }
+
     public synchronized Event append(CompactionService.ConversationEntry entry) {
         Objects.requireNonNull(entry, "entry");
         Objects.requireNonNull(entry.type, "entry.type");
@@ -98,13 +112,151 @@ public final class ConversationLedger {
                 nextSequence, entry.type, entry.role, entry.content,
                 entry.toolName, entry.toolCallId, Instant.now(), entry.attachments, entry.outcome);
         if (!persist(version + 1, "event", event)) {
-            throw new IllegalStateException("Could not durably append conversation context",
-                    lastPersistFailure);
+            throw lastClassifiedFailure != null
+                    ? lastClassifiedFailure
+                    : classifyFailure("Could not save conversation context", lastPersistFailure,
+                            currentJournalPath(), sessionId);
         }
         events.add(event);
         version++;
         nextSequence++;
         return event;
+    }
+
+    /**
+     * Re-open and replay the current session's journal from disk, clearing any stale
+     * fingerprint, poisoned handle, or uncommitted EOF fragment. If the on-disk journal
+     * cannot be opened (e.g. corrupt, retired, or locked), in-memory state stays untouched.
+     */
+    public synchronized RecoveryResult reloadFromDisk() {
+        if (sessionId == null || sessionId.isBlank()) {
+            throw new IllegalStateException("No durable conversation session is bound; nothing to reload.");
+        }
+        long previousVersion = version;
+        boolean wasPoisoned = journal != null && journal.isPoisoned();
+        String safeFileName = safeSessionFileName(sessionId);
+        Path root = conversationsRoot();
+        ConversationLedgerJournal candidate = new ConversationLedgerJournal(objectMapper, root, safeFileName);
+        try {
+            ConversationLedgerJournal.Restored restored = candidate.open();
+            State state = restored.state();
+            journal = candidate;
+            attachmentDirectory = candidate.attachmentDirectory();
+            legacyAttachmentDirectory = root.resolve(safeFileName + ".attachments");
+            events.clear();
+            if (state.events() != null) events.addAll(state.events());
+            checkpoint = state.checkpoint();
+            nativeSession = restored.nativeSession();
+            version = state.version();
+            nextSequence = events.size() + 1L;
+            lastPersistFailure = null;
+            lastClassifiedFailure = null;
+            String summary = "Reloaded session " + sessionId + " from disk (version "
+                    + previousVersion + " -> " + version + ", " + events.size() + " event"
+                    + (events.size() == 1 ? "" : "s")
+                    + (wasPoisoned ? ", cleared poisoned journal handle" : "") + ").";
+            return new RecoveryResult("reload", sessionId, previousVersion, version,
+                    events.size(), wasPoisoned, summary);
+        } catch (IOException e) {
+            throw classifyFailure("Could not recover conversation context", e,
+                    candidate.journalFile(), sessionId);
+        }
+    }
+
+    /**
+     * Rescue the current in-memory conversation events, checkpoint, and readable attachments
+     * into a brand-new durable session without modifying or deleting the old session's files.
+     * On failure (e.g. disk still full), this ledger's in-memory state remains untouched.
+     */
+    public synchronized RecoveryResult forkToSession(String newSessionId) {
+        if (newSessionId == null || newSessionId.isBlank()) {
+            throw new IllegalArgumentException("New conversation session id must not be blank");
+        }
+        String normalized = newSessionId.strip();
+        if (normalized.equals(sessionId)) {
+            throw new IllegalArgumentException("Fork target session id must differ from current session " + sessionId);
+        }
+        String safeFileName = safeSessionFileName(normalized);
+        Path root = conversationsRoot();
+        long previousVersion = version;
+        boolean wasPoisoned = journal != null && journal.isPoisoned();
+
+        // Snapshot readable attachment bytes before opening the target journal.
+        Map<String, byte[]> blobs = new LinkedHashMap<>();
+        for (Map.Entry<String, byte[]> entry : unpersistedAttachments.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                blobs.put(entry.getKey(), entry.getValue().clone());
+            }
+        }
+        for (Event event : events) {
+            if (event.attachments() == null) continue;
+            for (CompactionService.Attachment attachment : event.attachments()) {
+                if (attachment == null || attachment.digest() == null
+                        || blobs.containsKey(attachment.digest())) continue;
+                byte[] bytes = readAttachment(attachment);
+                if (bytes != null) blobs.put(attachment.digest(), bytes);
+            }
+        }
+
+        ConversationLedgerJournal target = new ConversationLedgerJournal(objectMapper, root, safeFileName);
+        try {
+            ConversationLedgerJournal.Restored restored = target.open();
+            State existing = restored.state();
+            if (existing.version() > 0 || (existing.events() != null && !existing.events().isEmpty())
+                    || existing.checkpoint() != null) {
+                throw new IOException("Target session already exists on disk: " + normalized);
+            }
+            for (Map.Entry<String, byte[]> blob : blobs.entrySet()) {
+                target.storeBlob(0L, blob.getKey(), blob.getValue());
+            }
+            long v = 0L;
+            for (Event event : events) {
+                target.append(v, v + 1L, "event", event);
+                v++;
+            }
+            if (checkpoint != null) {
+                target.append(v, v + 1L, "checkpoint", checkpoint);
+                v++;
+            }
+            if (v == 0L) {
+                // Verify the conversations root is writable even when forking an empty session.
+                Files.createDirectories(root);
+                Long usable = probeUsableSpace(target.journalFile());
+                if (usable != null && usable <= LOW_DISK_THRESHOLD_BYTES) {
+                    throw new IOException("No space left on device (" + formatBytes(usable) + " free)");
+                }
+            }
+            sessionId = normalized;
+            journal = target;
+            attachmentDirectory = target.attachmentDirectory();
+            legacyAttachmentDirectory = root.resolve(safeFileName + ".attachments");
+            version = v;
+            nextSequence = events.size() + 1L;
+            nativeSession = null;
+            unpersistedAttachments.clear();
+            lastPersistFailure = null;
+            lastClassifiedFailure = null;
+            String summary = "Forked conversation into new session " + normalized
+                    + " (" + events.size() + " event" + (events.size() == 1 ? "" : "s")
+                    + (checkpoint != null ? " + compaction checkpoint" : "")
+                    + ", version " + version + ").";
+            return new RecoveryResult("fork", normalized, previousVersion, version,
+                    events.size(), wasPoisoned, summary);
+        } catch (IOException e) {
+            throw classifyFailure("Could not fork conversation context to session " + normalized, e,
+                    target.journalFile(), normalized);
+        }
+    }
+
+    /** Current health snapshot for /recover status and error diagnostics. */
+    public synchronized DiagnosticStatus diagnosticStatus() {
+        Path path = currentJournalPath();
+        boolean bound = journal != null;
+        boolean poisoned = bound && journal.isPoisoned();
+        boolean writable = !bound || journal.isCurrent(version);
+        Long usable = probeUsableSpace(path != null ? path : conversationsRoot());
+        return new DiagnosticStatus(sessionId, path, version, events.size(),
+                bound, writable, poisoned, usable, lastClassifiedFailure);
     }
 
     public synchronized Snapshot snapshot() {
@@ -332,6 +484,25 @@ public final class ConversationLedger {
         return events.stream().filter(event -> event.sequence() > covered).toList();
     }
 
+    private static final long LOW_DISK_THRESHOLD_BYTES = 4096L;
+
+    private static Path conversationsRoot() {
+        return KompileHome.homeDirectory().toPath().resolve("conversations");
+    }
+
+    private static String safeSessionFileName(String normalized) {
+        String safeFileName = normalized.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safeFileName.isBlank() || ".".equals(safeFileName)
+                || "..".equals(safeFileName)) {
+            throw new IllegalArgumentException("Invalid conversation session id");
+        }
+        return safeFileName;
+    }
+
+    private Path currentJournalPath() {
+        return journal == null ? null : journal.journalFile();
+    }
+
     private void load() {
         try {
             ConversationLedgerJournal.Restored restored = journal.open();
@@ -342,9 +513,12 @@ public final class ConversationLedger {
             nativeSession = restored.nativeSession();
             version = state.version();
             nextSequence = events.size() + 1L;
+            lastPersistFailure = null;
+            lastClassifiedFailure = null;
         } catch (IOException e) {
             // Never reset and overwrite a corrupt source of truth.
-            throw new IllegalStateException("Could not restore conversation context", e);
+            throw classifyFailure("Could not restore conversation context", e,
+                    currentJournalPath(), sessionId);
         }
     }
 
@@ -353,19 +527,350 @@ public final class ConversationLedger {
         try {
             journal.append(version, newVersion, kind, payload);
             lastPersistFailure = null;
+            lastClassifiedFailure = null;
             return true;
         } catch (IOException | IllegalArgumentException e) {
             lastPersistFailure = e instanceof IOException ? e : new IOException(e.toString(), e);
-            System.err.println("Warning: Could not persist conversation context: " + describe(e));
+            lastClassifiedFailure = classifyFailure("Could not save conversation context",
+                    lastPersistFailure, currentJournalPath(), sessionId);
+            System.err.println("Warning: " + lastClassifiedFailure.getMessage());
             return false;
         }
     }
 
     /** Never print a bare "null": interrupted and async-closed channels have no message. */
     private static String describe(Throwable failure) {
+        if (failure == null) return "unknown failure";
         String message = failure.getMessage();
         return failure.getClass().getSimpleName()
                 + (message == null || message.isBlank() ? "" : ": " + message);
+    }
+
+    static PersistenceException classifyFailure(
+            String operationPrefix, Throwable cause, Path journalPath, String sessionId) {
+        String combined = collectMessages(cause);
+        String lower = combined.toLowerCase(Locale.ROOT);
+        Long usableBytes = probeUsableSpace(journalPath);
+        String location = journalPath == null ? "~/.kompile/conversations" : journalPath.toString();
+
+        // Check poisoned journal first so a stale poison state explains both the original
+        // cause and that /recover is required to resync even after the cause is resolved.
+        if (lower.contains("journal is poisoned") || lower.contains("not writable at version")) {
+            String detail = firstNonBlankMessage(cause);
+            if (usableBytes != null && usableBytes <= LOW_DISK_THRESHOLD_BYTES) {
+                detail = detail + " (" + formatBytes(usableBytes) + " free on " + location + ")";
+            }
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.JOURNAL_POISONED,
+                    journalPath,
+                    detail,
+                    "Resolve the underlying issue, then run /recover to resync from disk or /recover fork to continue in a new session.",
+                    cause);
+        }
+
+        if (isDiskFull(cause, lower)) {
+            String space = usableBytes == null ? "" : formatBytes(usableBytes) + " free at ";
+            String detail = space + location + " — " + firstNonBlankMessage(cause);
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.DISK_FULL,
+                    journalPath,
+                    detail,
+                    "Free disk space (or run /gc), then retry your message or run /recover.",
+                    cause);
+        }
+
+        if (hasCauseType(cause, AccessDeniedException.class)
+                || hasCauseType(cause, ReadOnlyFileSystemException.class)
+                || lower.contains("permission denied")
+                || lower.contains("read-only file system")
+                || lower.contains("operation not permitted")) {
+            Path targetDir = journalPath != null && journalPath.getParent() != null
+                    ? journalPath.getParent() : conversationsRoot();
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.PERMISSION_DENIED,
+                    journalPath,
+                    location + " — " + firstNonBlankMessage(cause),
+                    "Fix write permissions or filesystem mount mode for " + targetDir + ", then retry or run /recover.",
+                    cause);
+        }
+
+        if (lower.contains("retention is active")) {
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.LOCK_CONTENTION,
+                    journalPath,
+                    firstNonBlankMessage(cause),
+                    "Conversation retention/GC is holding the lock; wait a moment and retry your message.",
+                    cause);
+        }
+
+        if (hasCauseType(cause, OverlappingFileLockException.class)
+                || lower.contains("writer is active")
+                || lower.contains("lease already held")) {
+            String who = sessionId == null ? "this session" : "session " + sessionId;
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.LOCK_CONTENTION,
+                    journalPath,
+                    firstNonBlankMessage(cause),
+                    "Another Kompile process or tab is writing to " + who
+                            + ". Close it and run /recover, or run /recover fork to continue in a new session.",
+                    cause);
+        }
+
+        if (lower.contains("stale conversation ledger")) {
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.STALE_LEDGER,
+                    journalPath,
+                    stripLeadingPrefix(firstNonBlankMessage(cause), "Stale conversation ledger:"),
+                    "Another writer updated this session on disk. Run /recover to reload the latest state from disk, or /recover fork to branch your in-memory context into a new session.",
+                    cause);
+        }
+
+        if (lower.contains("conversation is retired")) {
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.SESSION_RETIRED,
+                    journalPath,
+                    firstNonBlankMessage(cause),
+                    "This session was archived/retired by retention. Run /recover fork to continue in a new session, or restore the archive.",
+                    cause);
+        }
+
+        if (lower.contains("corrupt conversation journal")
+                || hasCauseType(cause, com.fasterxml.jackson.core.JsonProcessingException.class)) {
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.JOURNAL_CORRUPT,
+                    journalPath,
+                    location + " — " + stripLeadingPrefix(firstNonBlankMessage(cause), "Corrupt conversation journal:"),
+                    "The journal on disk was left untouched. Run /recover fork to save your current in-memory context into a new session.",
+                    cause);
+        }
+
+        if (hasCauseType(cause, NoSuchFileException.class)
+                || lower.contains("disappeared")
+                || lower.contains("truncated conversation journal")) {
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.JOURNAL_MISSING,
+                    journalPath,
+                    firstNonBlankMessage(cause),
+                    "Run /recover fork to persist your current in-memory context into a new session.",
+                    cause);
+        }
+
+        if (hasCauseType(cause, ClosedByInterruptException.class)
+                || hasCauseType(cause, ClosedChannelException.class)
+                || hasCauseType(cause, InterruptedIOException.class)
+                || lower.contains("closedbyinterruptexception")) {
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.INTERRUPTED,
+                    journalPath,
+                    firstNonBlankMessage(cause),
+                    "The write was interrupted mid-flight. Retry your message, or run /recover if the error repeats.",
+                    cause);
+        }
+
+        // Fallback: if the filesystem has effectively zero usable bytes, surface disk full.
+        if (usableBytes != null && usableBytes <= LOW_DISK_THRESHOLD_BYTES) {
+            return new PersistenceException(
+                    operationPrefix,
+                    FailureReason.DISK_FULL,
+                    journalPath,
+                    formatBytes(usableBytes) + " free at " + location + " — " + firstNonBlankMessage(cause),
+                    "Free disk space (or run /gc), then retry your message or run /recover.",
+                    cause);
+        }
+
+        String detail = firstNonBlankMessage(cause) + " (" + location
+                + (usableBytes != null ? ", " + formatBytes(usableBytes) + " free" : "") + ")";
+        return new PersistenceException(
+                operationPrefix,
+                FailureReason.IO_ERROR,
+                journalPath,
+                detail,
+                "Retry your message, run /recover to reload from disk, or run /recover fork to continue in a new session.",
+                cause);
+    }
+
+    private static boolean isDiskFull(Throwable cause, String lowerMessages) {
+        return lowerMessages.contains("no space left")
+                || lowerMessages.contains("enospc")
+                || lowerMessages.contains("disk full")
+                || lowerMessages.contains("quota exceeded")
+                || lowerMessages.contains("edquot")
+                || lowerMessages.contains("not enough space");
+    }
+
+    private static boolean hasCauseType(Throwable cause, Class<? extends Throwable> type) {
+        Throwable cursor = cause;
+        int depth = 0;
+        while (cursor != null && depth++ < 16) {
+            if (type.isInstance(cursor)) return true;
+            for (Throwable suppressed : cursor.getSuppressed()) {
+                if (type.isInstance(suppressed)) return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
+    }
+
+    private static String collectMessages(Throwable cause) {
+        StringBuilder sb = new StringBuilder();
+        Throwable cursor = cause;
+        int depth = 0;
+        while (cursor != null && depth++ < 16) {
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append(describe(cursor));
+            for (Throwable suppressed : cursor.getSuppressed()) {
+                sb.append(" [suppressed: ").append(describe(suppressed)).append(']');
+            }
+            cursor = cursor.getCause();
+        }
+        return sb.toString();
+    }
+
+    private static String stripLeadingPrefix(String message, String prefix) {
+        if (message == null) return "";
+        if (message.regionMatches(true, 0, prefix, 0, prefix.length())) {
+            String rest = message.substring(prefix.length()).strip();
+            if (!rest.isEmpty()) return rest;
+        }
+        return message;
+    }
+
+    private static String firstNonBlankMessage(Throwable cause) {
+        Throwable cursor = cause;
+        int depth = 0;
+        while (cursor != null && depth++ < 16) {
+            String msg = cursor.getMessage();
+            if (msg != null && !msg.isBlank()) return msg;
+            cursor = cursor.getCause();
+        }
+        return describe(cause);
+    }
+
+    private static Long probeUsableSpace(Path path) {
+        Path candidate = path == null ? conversationsRoot() : path;
+        while (candidate != null && !Files.exists(candidate)) {
+            candidate = candidate.getParent();
+        }
+        if (candidate == null) return null;
+        try {
+            FileStore store = Files.getFileStore(candidate);
+            return store.getUsableSpace();
+        } catch (IOException | SecurityException ignored) {
+            return null;
+        }
+    }
+
+    static String formatBytes(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        double kb = bytes / 1024.0;
+        if (kb < 1024.0) return String.format(Locale.ROOT, "%.1f KB", kb);
+        double mb = kb / 1024.0;
+        if (mb < 1024.0) return String.format(Locale.ROOT, "%.1f MB", mb);
+        return String.format(Locale.ROOT, "%.2f GB", mb / 1024.0);
+    }
+
+    public enum FailureReason {
+        DISK_FULL("disk full"),
+        PERMISSION_DENIED("permission denied"),
+        LOCK_CONTENTION("lock contention"),
+        STALE_LEDGER("stale session"),
+        JOURNAL_POISONED("journal unwritable"),
+        SESSION_RETIRED("session retired"),
+        JOURNAL_MISSING("journal missing"),
+        JOURNAL_CORRUPT("corrupt journal"),
+        INTERRUPTED("interrupted I/O"),
+        IO_ERROR("I/O error");
+
+        private final String label;
+
+        FailureReason(String label) { this.label = label; }
+
+        public String label() { return label; }
+    }
+
+    /**
+     * Structured persistence failure carrying the classified cause, journal path, and
+     * concrete recovery action. Extends {@link IllegalStateException} for caller compatibility.
+     */
+    public static final class PersistenceException extends IllegalStateException {
+        private final FailureReason reason;
+        private final Path journalPath;
+        private final String detail;
+        private final String recoveryHint;
+
+        PersistenceException(
+                String operationPrefix,
+                FailureReason reason,
+                Path journalPath,
+                String detail,
+                String recoveryHint,
+                Throwable cause) {
+            super(operationPrefix + " (" + reason.label() + ": " + detail + "). " + recoveryHint, cause);
+            this.reason = reason;
+            this.journalPath = journalPath;
+            this.detail = detail;
+            this.recoveryHint = recoveryHint;
+        }
+
+        public FailureReason reason() { return reason; }
+        public Path journalPath() { return journalPath; }
+        public String detail() { return detail; }
+        public String recoveryHint() { return recoveryHint; }
+    }
+
+    public record RecoveryResult(
+            String mode,
+            String sessionId,
+            long previousVersion,
+            long currentVersion,
+            int eventCount,
+            boolean clearedPoison,
+            String summary) {
+    }
+
+    public record DiagnosticStatus(
+            String sessionId,
+            Path journalPath,
+            long version,
+            int eventCount,
+            boolean bound,
+            boolean writable,
+            boolean poisoned,
+            Long usableSpaceBytes,
+            PersistenceException lastFailure) {
+
+        public String format() {
+            StringBuilder sb = new StringBuilder();
+            sb.append("Session: ").append(sessionId == null ? "(unbound)" : sessionId).append('\n');
+            sb.append("Journal: ").append(journalPath == null ? "(in-memory only)" : journalPath).append('\n');
+            sb.append("State:   version ").append(version)
+                    .append(", ").append(eventCount).append(" event").append(eventCount == 1 ? "" : "s")
+                    .append(", ").append(poisoned ? "POISONED" : (writable ? "writable" : "stale/locked"))
+                    .append('\n');
+            if (usableSpaceBytes != null) {
+                sb.append("Disk:    ").append(formatBytes(usableSpaceBytes)).append(" free\n");
+            }
+            if (lastFailure != null) {
+                sb.append("Last error: [").append(lastFailure.reason().label()).append("] ")
+                        .append(lastFailure.detail()).append('\n');
+                sb.append("Suggested:  ").append(lastFailure.recoveryHint());
+            } else if (!writable || poisoned) {
+                sb.append("Suggested:  Run /recover to reload from disk, or /recover fork to continue in a new session.");
+            } else {
+                sb.append("Health:  OK");
+            }
+            return sb.toString();
+        }
     }
 
     public record Event(

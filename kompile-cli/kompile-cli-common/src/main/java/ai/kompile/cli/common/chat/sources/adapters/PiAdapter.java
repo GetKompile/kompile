@@ -20,6 +20,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -76,6 +77,23 @@ public class PiAdapter implements ChatSourceAdapter {
     }
 
     private static Path sessionsRoot() {
+        Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            Path p = override.get();
+            Path agentSessions = p.resolve("agent").resolve("sessions");
+            if (Files.isDirectory(agentSessions)) {
+                return agentSessions;
+            }
+            Path sessions = p.resolve("sessions");
+            if (Files.isDirectory(sessions)) {
+                return sessions;
+            }
+            return p;
+        }
+        String env = System.getenv("PI_CODING_AGENT_DIR");
+        if (env != null && !env.isBlank()) {
+            return Path.of(env).toAbsolutePath().normalize().resolve("sessions");
+        }
         return ChatAdapterSupport.userHome().resolve(".pi").resolve("agent").resolve("sessions");
     }
 
@@ -279,7 +297,7 @@ public class PiAdapter implements ChatSourceAdapter {
      * Pi uses double-dash wrapping: {@code /home/user/project} → {@code --home-user-project--}
      */
     static String encodeProjectDir(String cwd) {
-        String stripped = cwd.replaceAll("^[/\\\\]", "");
+        String stripped = ChatAdapterSupport.stripWindowsExtendedPrefix(cwd).replaceAll("^[/\\\\]", "");
         String encoded = stripped.replaceAll("[/\\\\:]", "-");
         return "--" + encoded + "--";
     }
@@ -289,10 +307,15 @@ public class PiAdapter implements ChatSourceAdapter {
      */
     static List<Path> findMatchingProjectDirs(Path sessionsRoot, String cwd) {
         String expected = encodeProjectDir(cwd);
+        boolean caseInsensitive = ChatAdapterSupport.isWindows()
+                || ChatAdapterSupport.isWindowsDrivePath(ChatAdapterSupport.stripWindowsExtendedPrefix(cwd));
         List<Path> matches = new ArrayList<>();
         try (Stream<Path> dirs = Files.list(sessionsRoot)) {
             dirs.filter(Files::isDirectory)
-                    .filter(d -> d.getFileName().toString().equals(expected))
+                    .filter(d -> {
+                        String name = d.getFileName().toString();
+                        return caseInsensitive ? name.equalsIgnoreCase(expected) : name.equals(expected);
+                    })
                     .forEach(matches::add);
         } catch (IOException ignore) {
         }

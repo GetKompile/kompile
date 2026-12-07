@@ -228,4 +228,17 @@ class ChatWorkspaceStoreTest {
             assertEquals(invalid, Files.readString(index));
         }
     }
+
+    @Test void removeProjectDropsIndexEntryWithoutTouchingDiskFiles() throws Exception {
+        Path keep = Files.createDirectory(temp.resolve("keep"));
+        Path drop = Files.createDirectory(temp.resolve("drop"));
+        Path marker = Files.writeString(drop.resolve("readme.txt"), "keep on disk");
+        var keptProject = store().register(keep);
+        var droppedProject = store().register(drop);
+        assertTrue(store().removeProject(droppedProject.id()));
+        assertFalse(store().removeProject(droppedProject.id()));
+        assertEquals(java.util.List.of(keptProject.id()),
+                store().read().projects().stream().map(ChatWorkspaceStore.Project::id).toList());
+        assertEquals("keep on disk", Files.readString(marker));
+    }
 }

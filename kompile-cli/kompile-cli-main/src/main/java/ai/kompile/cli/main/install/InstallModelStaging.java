@@ -26,7 +26,8 @@ import java.util.concurrent.Callable;
  * Install command for kompile-model-staging component.
  * Downloads and installs the model lifecycle management service.
  */
-@CommandLine.Command(name = "kompile-model-staging", 
+@CommandLine.Command(name = "kompile-model-staging",
+        aliases = {"model-staging"},
         description = "Install kompile-model-staging (model lifecycle management service)",
         mixinStandardHelpOptions = true)
 public class InstallModelStaging implements Callable<Integer> {

@@ -76,6 +76,7 @@ import java.lang.reflect.Type;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -275,7 +276,30 @@ public class GraphMatrixSubprocessMain {
         result.put("generationLifecycle", authority);
         result.put("generationRouting", authority);
         result.put("generationAuthority", authority);
+        result.put("ready", rehydrationDone);
+        String resolvedDataDir = canonicalizeDir(System.getProperty("kompile.data.dir"));
+        if (resolvedDataDir == null) {
+            resolvedDataDir = canonicalizeDir(Path.of(System.getProperty("user.home"), ".kompile", "data").toString());
+        }
+        if (resolvedDataDir != null) {
+            result.put("dataDir", resolvedDataDir);
+        }
+        String resolvedIndexPath = canonicalizeDir(System.getProperty("kompile.vectorstore.anserini.index-path"));
+        if (resolvedIndexPath != null) {
+            result.put("indexPath", resolvedIndexPath);
+        }
         sendJson(exchange, 200, mapper.writeValueAsString(result));
+    }
+
+    private static String canonicalizeDir(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Path.of(raw.trim()).toAbsolutePath().normalize().toString();
+        } catch (Exception ignored) {
+            return raw.trim();
+        }
     }
 
     static void handleInvoke(HttpExchange exchange,

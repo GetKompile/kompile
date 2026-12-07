@@ -227,6 +227,34 @@ class MemoryResponseMandateTest {
         assertTrue(decorated.endsWith("</memory_context>\n\nfix the build"), decorated);
     }
 
+    @Test
+    void toolGateFileBlocksNonExemptToolsAndClearsOnSuccessfulRecall() throws Exception {
+        Path gateFile = dir.resolve("agy-gate.json");
+        assertFalse(MemoryResponseMandate.isToolGateClosed(gateFile));
+        assertEquals(null, MemoryResponseMandate.evaluateToolGateFile(gateFile.toString(), "read", "{}"));
+
+        MemoryResponseMandate.writeToolGate(gateFile, true);
+        assertTrue(MemoryResponseMandate.isToolGateClosed(gateFile));
+
+        String refusal = MemoryResponseMandate.evaluateToolGateFile(gateFile.toString(), "read", "{\"file_path\":\"a.txt\"}");
+        assertTrue(refusal != null && refusal.contains(MemoryResponseMandate.MARKER), String.valueOf(refusal));
+        assertEquals(null, MemoryResponseMandate.evaluateToolGateFile(gateFile.toString(), "memory", "{\"action\":\"recall\",\"query\":\"x\"}"));
+        assertEquals(null, MemoryResponseMandate.evaluateToolGateFile(gateFile.toString(), "mcp_kompile_memory", "{\"action\":\"recall\",\"query\":\"x\"}"));
+        assertEquals(null, MemoryResponseMandate.evaluateToolGateFile(gateFile.toString(), "activate_tools", "{}"));
+        assertEquals(null, MemoryResponseMandate.evaluateToolGateFile(gateFile.toString(), "edit_coordinator", "{\"action\":\"read_messages\"}"));
+
+        // Saving memory or a failed recall does not open the gate.
+        MemoryResponseMandate.clearToolGateFileOnRecall(gateFile.toString(), "memory", "{\"action\":\"save\",\"name\":\"x\"}", true);
+        assertTrue(MemoryResponseMandate.isToolGateClosed(gateFile));
+        MemoryResponseMandate.clearToolGateFileOnRecall(gateFile.toString(), "memory", "{\"action\":\"recall\",\"query\":\"x\"}", false);
+        assertTrue(MemoryResponseMandate.isToolGateClosed(gateFile));
+
+        // Successful recall immediately opens the gate file.
+        MemoryResponseMandate.clearToolGateFileOnRecall(gateFile.toString(), "memory", "{\"action\":\"recall\",\"query\":\"x\"}", true);
+        assertFalse(MemoryResponseMandate.isToolGateClosed(gateFile));
+        assertEquals(null, MemoryResponseMandate.evaluateToolGateFile(gateFile.toString(), "read", "{\"file_path\":\"a.txt\"}"));
+    }
+
     private record Hook(int exit, String stderr) { }
 
     private Hook runHook(Path transcript, boolean stopHookActive, String depth, Path state) {

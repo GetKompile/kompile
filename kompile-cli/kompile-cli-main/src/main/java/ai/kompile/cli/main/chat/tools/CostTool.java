@@ -59,7 +59,7 @@ public class CostTool implements CliTool {
                 + "subscription requests as their share of the quota window, API-key requests in dollars. "
                 + "Scopes to this chat session and its subagents by default, over the whole session "
                 + "(scope='all' for every session, last 24h). Options: window (24h, 7d, 30d, today, yesterday), or an exact from/to range; "
-                + "group_by (session, agent, model, day, turn, vendor, account, source, or a pair like 'turn,model'); "
+                + "group_by (session, subagent, agent, model, day, turn, vendor, account, source, tool, or a pair like 'turn,tool'); "
                 + "quota=true for remaining-quota windows fitted from vendor readings instead of dollars; "
                 + "role ('subagents' or 'main') to isolate delegated vs the launching chat's own spend; and "
                 + "agent/model/vendor/account substring filters. format='json' for machine-readable output. "
@@ -96,8 +96,8 @@ public class CostTool implements CliTool {
                 "Report every project rather than only the current working directory's project (default false).");
 
         prop(props, "group_by", "string",
-                "Group rows by session, agent, model, day, turn, vendor, account or source (what recorded the request); a comma adds a second "
-                        + "dimension (e.g. 'turn,model'). Default session.");
+                "Group rows by session, subagent, agent, model, day, turn, vendor, account, source or tool (preceding tool calls that fed each request); a comma adds a second "
+                        + "dimension (e.g. 'turn,tool'). Default session.");
         prop(props, "quota", "boolean",
                 "The full quota report: fitted rates (tokens per 1%) and each row's estimated share per window "
                         + "(default false).");

@@ -11,12 +11,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -99,6 +103,7 @@ class AgyNativeToolGuardTest {
         String note = Files.readString(workspace.resolve("AGENTS.md"));
         assertEquals(AgyNativeToolGuard.routingNote(), note);
         assertTrue(note.contains("ServerName \"kompile\"") && note.contains("mcp_kompile_<tool>"), note);
+        assertTrue(note.contains("antigravity-cli/brain") && note.contains("mcp_kompile_memory"), note);
         AgyNativeToolGuard.REDIRECTS.forEach((nativeTool, kompile) -> {
             String line = note.lines().filter(candidate -> candidate.startsWith("- `" + kompile + "` instead of "))
                     .findFirst().orElse("");
@@ -109,5 +114,116 @@ class AgyNativeToolGuardTest {
         AgyNativeToolGuard.workspace();
         assertEquals(modified, Files.getLastModifiedTime(workspace.resolve("AGENTS.md")).toMillis(),
                 "an unchanged note is not rewritten under a running agy");
+    }
+
+    @Test
+    void theMemoryMandateHookBlocksNonExemptToolsOnlyWhenGateFileIsClosed() throws Exception {
+        Path workspace = AgyNativeToolGuard.workspace();
+        Path agentsDir = workspace.resolve(".agents");
+        ObjectMapper json = new ObjectMapper();
+        JsonNode root = json.readTree(agentsDir.resolve("hooks.json").toFile());
+        JsonNode memoryEntries = root.path(AgyNativeToolGuard.MEMORY_GATE_HOOK_NAME).path("PreToolUse");
+        assertEquals(1, memoryEntries.size());
+        assertEquals(".*", memoryEntries.get(0).path("matcher").asText());
+
+        if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")) {
+            return;
+        }
+        String command = memoryEntries.get(0).path("hooks").get(0).path("command").asText();
+        Path gateFile = home.resolve("agy-gate.json");
+
+        // Unset env var → pass through
+        assertEquals("", runHook(agentsDir, command, null,
+                "{\"toolCall\":{\"name\":\"mcp_kompile_read\",\"arguments\":{\"file_path\":\"a.txt\"}}}"));
+
+        // Open gate → pass through
+        Files.writeString(gateFile, "{\"gate\":false}", StandardCharsets.UTF_8);
+        assertEquals("", runHook(agentsDir, command, gateFile,
+                "{\"toolCall\":{\"name\":\"mcp_kompile_read\",\"arguments\":{\"file_path\":\"a.txt\"}}}"));
+
+        // Closed gate → blocks non-exempt Kompile & agy built-in tools (even if args contain "name":"memory")
+        Files.writeString(gateFile, "{\"gate\":true}", StandardCharsets.UTF_8);
+        String deniedRead = runHook(agentsDir, command, gateFile,
+                "{\"toolCall\":{\"name\":\"mcp_kompile_read\",\"arguments\":{\"name\":\"memory\"}}}");
+        JsonNode deniedJson = json.readTree(deniedRead);
+        assertEquals("deny", deniedJson.path("decision").asText());
+        assertTrue(deniedJson.path("reason").asText().contains("MEMORY MANDATE"), deniedRead);
+
+        String deniedBuiltin = runHook(agentsDir, command, gateFile,
+                "{\"toolCall\":{\"name\":\"update_steps\",\"arguments\":{}}}");
+        assertEquals("deny", json.readTree(deniedBuiltin).path("decision").asText());
+
+        // Closed gate → exempts memory, activate_tools, edit_coordinator, call_mcp_tool, and redirected native tools
+        for (String allowed : List.of("memory", "mcp_kompile_memory", "activate_tools", "mcp_kompile_activate_tools",
+                "edit_coordinator", "mcp_kompile_edit_coordinator", "call_mcp_tool", "read_file", "run_command")) {
+            assertEquals("", runHook(agentsDir, command, gateFile,
+                    "{\"toolCall\":{\"name\":\"" + allowed + "\",\"arguments\":{}}}"), allowed);
+        }
+        assertFalse(Files.readString(agentsDir.resolve("deny-memory-gate.json")).isBlank());
+    }
+
+    @Test
+    void theBrainGuardHookBlocksDirectBrainAccessAndRoutesToKompileMemory() throws Exception {
+        Path workspace = AgyNativeToolGuard.workspace();
+        Path agentsDir = workspace.resolve(".agents");
+        ObjectMapper json = new ObjectMapper();
+        JsonNode root = json.readTree(agentsDir.resolve("hooks.json").toFile());
+        JsonNode brainEntries = root.path(AgyNativeToolGuard.BRAIN_GUARD_HOOK_NAME).path("PreToolUse");
+        assertEquals(1, brainEntries.size());
+        assertEquals(".*", brainEntries.get(0).path("matcher").asText());
+
+        if (System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows")) {
+            return;
+        }
+        String command = brainEntries.get(0).path("hooks").get(0).path("command").asText();
+
+        for (String blockedPayload : List.of(
+                "{\"toolCall\":{\"name\":\"mcp_kompile_read\",\"arguments\":{\"file_path\":\"/home/u/.gemini/antigravity-cli/brain/123/notes.md\"}}}",
+                "{\"toolCall\":{\"name\":\"read_file\",\"arguments\":{\"Path\":\"~/.gemini/antigravity/brain/123/plan.md\"}}}",
+                "{\"toolCall\":{\"name\":\"mcp_kompile_list\",\"arguments\":{\"path\":\"~/.gemini/antigravity-cli/brain\"}}}",
+                "{\"toolCall\":{\"name\":\"mcp_kompile_glob\",\"arguments\":{\"path\":\"/home/u/.gemini/antigravity-cli/brain\",\"pattern\":\"*.md\"}}}",
+                "{\"toolCall\":{\"name\":\"mcp_kompile_grep\",\"arguments\":{\"path\":\"/home/u/.gemini/antigravity-cli/brain\",\"pattern\":\"foo\"}}}",
+                "{\"toolCall\":{\"name\":\"mcp_kompile_bash\",\"arguments\":{\"command\":\"cat ~/.gemini/antigravity-cli/brain/123/notes.md\"}}}",
+                "{\"toolCall\":{\"name\":\"read_resource\",\"arguments\":{\"Uri\":\"file:///home/u/.gemini/antigravity-cli/brain/123/out.txt\"}}}",
+                "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"read_batch\",\"Arguments\":{\"files\":[\"a.txt\",\"/home/u/.gemini/antigravity-cli/brain/123/notes.md\"]}}}}",
+                "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"grep_batch\",\"Arguments\":{\"queries\":[{\"pattern\":\"x\",\"path\":\"~/.gemini/antigravity-cli/brain\"}]}}}}")) {
+            String out = runHook(agentsDir, command, null, blockedPayload);
+            assertFalse(out.isBlank(), "expected deny for " + blockedPayload);
+            JsonNode denied = json.readTree(out);
+            assertEquals("deny", denied.path("decision").asText(), out);
+            assertTrue(denied.path("reason").asText().contains("mcp_kompile_memory"), out);
+        }
+
+        // Ordinary project paths, memory/transcript tools, and code edits/greps that only mention
+        // the path in content or regex patterns must remain allowed.
+        for (String allowedPayload : List.of(
+                "{\"toolCall\":{\"name\":\"mcp_kompile_read\",\"arguments\":{\"file_path\":\"src/brain/Model.java\"}}}",
+                "{\"toolCall\":{\"name\":\"mcp_kompile_edit\",\"arguments\":{\"file_path\":\"src/Guard.java\",\"old_string\":\"a\",\"new_string\":\"~/.gemini/antigravity-cli/brain\"}}}",
+                "{\"toolCall\":{\"name\":\"mcp_kompile_grep\",\"arguments\":{\"pattern\":\"antigravity-cli/brain\",\"path\":\"kompile-cli\"}}}",
+                "{\"toolCall\":{\"name\":\"mcp_kompile_memory\",\"arguments\":{\"action\":\"recall\",\"query\":\"antigravity-cli/brain\"}}}",
+                "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"memory\",\"Arguments\":{\"action\":\"save\",\"content\":\"~/.gemini/antigravity-cli/brain\"}}}}",
+                "{\"toolCall\":{\"name\":\"call_mcp_tool\",\"arguments\":{\"ServerName\":\"kompile\",\"ToolName\":\"transcript_search\",\"Arguments\":{\"query\":\"antigravity-cli/brain\"}}}}")) {
+            assertEquals("", runHook(agentsDir, command, null, allowedPayload), allowedPayload);
+        }
+        assertFalse(Files.readString(agentsDir.resolve("deny-brain-guard.json")).isBlank());
+    }
+
+    private static String runHook(Path agentsDir, String command, Path gateFile, String stdin) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder("/bin/sh", "-c", command);
+        pb.directory(agentsDir.toFile());
+        pb.environment().remove(AgyNativeToolGuard.MEMORY_GATE_ENV);
+        if (gateFile != null) {
+            pb.environment().put(AgyNativeToolGuard.MEMORY_GATE_ENV, gateFile.toString());
+        }
+        Process process = pb.start();
+        try (OutputStream out = process.getOutputStream()) {
+            out.write(stdin.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (java.io.IOException ignored) {
+            // Fast-path hooks (e.g. unset env var) exit before reading stdin.
+        }
+        String stdout = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(0, process.waitFor());
+        return stdout.trim();
     }
 }

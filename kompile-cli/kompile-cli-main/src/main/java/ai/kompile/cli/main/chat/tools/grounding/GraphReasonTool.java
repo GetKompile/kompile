@@ -14,6 +14,8 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -50,19 +52,26 @@ public class GraphReasonTool implements CliTool {
 
     private final GroundingBackendClient groundingClient;
     private final ObjectMapper objectMapper;
-    private final LocalProjectGraphBackend localBackend;
+    private LocalProjectGraphBackend localBackend;
 
     public GraphReasonTool(String baseUrl, ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
         this.groundingClient = new GroundingBackendClient(baseUrl);
-        this.localBackend = new LocalProjectGraphBackend(objectMapper);
     }
 
     /** Visible for testing — lets a {@code MockRestServiceServer} intercept HTTP calls. */
     GraphReasonTool(GroundingBackendClient groundingClient, ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
         this.groundingClient = groundingClient;
-        this.localBackend = new LocalProjectGraphBackend(objectMapper);
+    }
+
+    private LocalProjectGraphBackend localBackend() {
+        LocalProjectGraphBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectGraphBackend(objectMapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override
@@ -135,7 +144,10 @@ public class GraphReasonTool implements CliTool {
         }
 
         if (!groundingClient.isAvailable()) {
-            return localBackend.reason(params, context);
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().reason(params, context);
         }
 
         try {
@@ -156,15 +168,24 @@ public class GraphReasonTool implements CliTool {
             JsonNode result   = objectMapper.readTree(resp.body());
             String verdict    = result.path("verdict").asText("");
             double conf       = result.path("confidence").asDouble(0.0);
+            String mode       = result.path("inferenceMode").asText("");
             String summary    = result.path("naturalLanguageSummary").asText("");
             String derivation = result.path("derivationTreeJson").asText(null);
             JsonNode evidence = result.path("evidence");
             JsonNode rules    = result.path("activatedRules");
 
-            Map<String, Object> meta = Map.of(
-                    "target",     target,
-                    "verdict",    verdict.isBlank() ? "none" : verdict,
-                    "confidence", conf);
+            Map<String, Object> meta = new java.util.LinkedHashMap<>();
+            meta.put("target", target);
+            meta.put("verdict", verdict.isBlank() ? "none" : verdict);
+            meta.put("confidence", conf);
+            if (!mode.isBlank()) meta.put("inferenceMode", mode);
+            if (!summary.isBlank()) meta.put("naturalLanguageSummary", summary);
+            if (derivation != null && !derivation.isBlank()) meta.put("derivationTreeJson", derivation);
+            putJsonMetadata(meta, "trail", result.path("trail"));
+            putJsonMetadata(meta, "evidence", evidence);
+            putJsonMetadata(meta, "activatedRules", rules);
+            putJsonMetadata(meta, "attributionIndex", result.path("attributionIndex"));
+            putJsonMetadata(meta, "traceGaps", result.path("traceGaps"));
 
             return ToolResult.success("graph_reason: " + target,
                     formatReasonResult(target, verdict, conf, summary, derivation, evidence, rules),
@@ -234,5 +255,12 @@ public class GraphReasonTool implements CliTool {
             if (msg != null) return msg;
         } catch (Exception ignored) {}
         return body.length() > 200 ? body.substring(0, 200) + "..." : body;
+    }
+
+    private void putJsonMetadata(Map<String, Object> metadata, String key, JsonNode value) {
+        if (value == null || value.isMissingNode() || value.isNull()) {
+            return;
+        }
+        metadata.put(key, objectMapper.convertValue(value, Object.class));
     }
 }

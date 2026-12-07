@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.render.TerminalRenderer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import picocli.CommandLine;
@@ -27,6 +28,7 @@ import java.io.*;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Scanner;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -77,7 +79,7 @@ public class LiteChatCommand implements Callable<Integer> {
 
         Scanner scanner = new Scanner(System.in);
         while (true) {
-            System.out.print("You> ");
+            System.out.print(TerminalRenderer.formatMessageTimestamp(Instant.now()) + " You> ");
             if (!scanner.hasNextLine()) break;
             String input = scanner.nextLine().trim();
             if (input.isEmpty()) continue;
@@ -110,7 +112,8 @@ public class LiteChatCommand implements Callable<Integer> {
             // Send chat message
             String response = sendChat(targetUrl, input);
             if (response != null) {
-                System.out.println("\nAssistant> " + response + "\n");
+                System.out.println("\n" + TerminalRenderer.formatMessageTimestamp(Instant.now())
+                        + " Assistant> " + response + "\n");
             }
         }
 

@@ -145,7 +145,7 @@ export interface IdentifierCollisionReport {
 })
 export class EntityResolutionService extends BaseService {
 
-  private readonly apiPath = '/api/entity-resolution';
+  private readonly apiPath = '/entity-resolution';
 
   constructor(private http: HttpClient) {
     super();

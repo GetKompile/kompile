@@ -16,6 +16,8 @@ describe('progressReportPosted', () => {
 
   it('counts the MCP-namespaced tool name', () => {
     expect(progressReportPosted(call({ summary: 'via mcp' }, { toolName: 'mcp__kompile__progress' }))).toBe('via mcp');
+    expect(progressReportPosted(call({ summary: 'via agy' }, { toolName: 'mcp_kompile_progress' }))).toBe('via agy');
+    expect(progressReportPosted(call({ summary: 'via opencode' }, { toolName: 'kompile_progress' }))).toBe('via opencode');
   });
 
   it('ignores reads, failed or running calls, other tools and unparsable input', () => {

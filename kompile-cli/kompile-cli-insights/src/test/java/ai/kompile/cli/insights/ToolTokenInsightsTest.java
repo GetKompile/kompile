@@ -347,6 +347,42 @@ class ToolTokenInsightsTest {
     }
 
     @Test
+    void exposesPerToolLatencyInputSummariesAndPricedModelCosts() throws IOException {
+        ModelUsageEvent priced = new ModelUsageEvent("e-cost", "inv-a", "anthropic", "claude", "generation",
+                1000L, 500L, null, null, null, null, null, false, 1500L, 40L, 500L, "req-cost",
+                ModelUsageEvent.UsageReporting.PROVIDER_REPORTED, 0.025);
+        long startA = Instant.parse("2026-10-02T10:00:00Z").toEpochMilli();
+        long startB = Instant.parse("2026-10-02T10:01:00Z").toEpochMilli();
+        ToolCallUsage a = new ToolCallUsage("inv-a", "s1", "read", "read", startA, startA + 40, 40L,
+                ToolCallUsage.ExecutionOutcome.EXECUTED, ToolCallUsage.ResponseDisposition.DELIVERED, false,
+                measured(5), measured(25), null, List.of(priced), false, null);
+        ToolCallUsage b = new ToolCallUsage("inv-b", "s1", "read", "read", startB, startB + 240, 240L,
+                ToolCallUsage.ExecutionOutcome.EXECUTED, ToolCallUsage.ResponseDisposition.DELIVERED, false,
+                measured(8), measured(35), null, List.of(), false, null);
+        journal(line(a, 1), line(b, 1));
+        Files.writeString(dir.resolve("s1.jsonl"),
+                "{\"id\":\"inv-a\",\"sessionId\":\"s1\",\"toolName\":\"read\",\"toolInputSummary\":\"src/Main.java\"}\n"
+                        + "{\"id\":\"inv-b\",\"sessionId\":\"s1\",\"toolName\":\"read\",\"toolInputSummary\":\"src/App.java\"}\n");
+
+        InsightReport report = ask("all time");
+        JsonNode perTool = report.getUsage().path("perTool").get(0);
+        assertEquals(2, perTool.path("timedCalls").asInt());
+        assertEquals(280L, perTool.path("durationMsTotal").asLong());
+        assertEquals(240L, perTool.path("durationMsMax").asLong());
+        assertTrue(perTool.path("durationMsP50").asLong() > 0);
+
+        JsonNode calls = report.getUsage().path("calls");
+        assertEquals("src/App.java", calls.get(0).path("inputSummary").asText());
+        assertEquals("src/Main.java", calls.get(1).path("inputSummary").asText());
+        assertTrue(report.getText().contains("src/App.java"));
+
+        JsonNode models = report.getUsage().path("modelExecutions");
+        assertEquals(1, models.path("pricedExecutions").asInt());
+        assertEquals(0.025, models.path("costUsd").asDouble(), 1e-9);
+        assertTrue(report.getText().contains("$0.0250"));
+    }
+
+    @Test
     void rejectsNegativeOrInvalidOffsets() {
         assertThrows(IllegalArgumentException.class, () -> ask("offset:-1"));
         assertThrows(IllegalArgumentException.class, () -> ask("offset:abc"));

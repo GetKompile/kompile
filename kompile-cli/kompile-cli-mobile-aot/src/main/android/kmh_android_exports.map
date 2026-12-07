@@ -1,0 +1,19 @@
+{
+  global:
+    kmh_abi_version;
+    kmh_attach_thread;
+    kmh_call;
+    kmh_chat_cancel;
+    kmh_chat_poll;
+    kmh_chat_start;
+    kmh_chat_tool_result;
+    kmh_create_isolate;
+    kmh_detach_thread;
+    kmh_free;
+    kmh_init;
+    kmh_last_error;
+    kmh_shutdown;
+    kmh_tear_down_isolate;
+  local:
+    *;
+};

@@ -2,13 +2,27 @@
 
 Fireworks AI delivers ultra-low-latency serving for open-weight coding and reasoning models over the OpenAI Chat Completions protocol (`https://api.fireworks.ai/inference/v1`). Kompile connects to Fireworks natively (`fireworks` provider) with live model discovery and full harness capabilities — Enforcer, Judge, Subagents, LSP, code indexing, and cost tracking.
 
+## Fastest setup (interactive wizard — recommended)
+
+Because Fireworks model IDs use full account paths (`accounts/fireworks/models/...`), the interactive wizards are the fastest way to set up Fireworks — after saving your defaults, future sessions are just `kompile chat`:
+
+```bash
+cd /path/to/your/repo
+kompile auth login       # Interactive Auth Wizard → pick Fireworks (or `/auth` inside chat)
+kompile chat             # Launches SetupWizard on first run (or `kompile chat --setup` anytime)
+```
+
+---
+
 ## 1. Authenticate (important: managed store only)
 
 > [!IMPORTANT]
-> Fireworks keys in Kompile are **managed credentials only** — there is intentionally **no** ambient `FIREWORKS_API_KEY` environment-variable fallback (`FireworksChatProvider`). Always register your key once with `kompile auth login fireworks`.
+> Fireworks keys in Kompile are **managed credentials only** — there is intentionally **no** ambient `FIREWORKS_API_KEY` environment-variable fallback (`FireworksChatProvider`). Always register your key once via **`kompile auth login`** (or **`/auth`** inside chat).
+
+Direct CLI commands for scripts, CI, or multiple named accounts:
 
 ```bash
-# Option A: Interactive masked prompt (recommended)
+# Option A: Direct masked prompt
 kompile auth login fireworks
 
 # Option B: Pipe from stdin (CI / scripts)
@@ -30,7 +44,7 @@ kompile auth list
 
 ## 2. Discover models & start chatting
 
-Kompile queries `https://api.fireworks.ai/inference/v1/models` live and caches the last-known-good catalog in `~/.kompile/cache/model-catalogs.json`. Because Fireworks model IDs use full account paths (`accounts/fireworks/models/...`), the interactive picker is the fastest way to pick a model on your first run:
+Kompile queries `https://api.fireworks.ai/inference/v1/models` live and caches the last-known-good catalog in `~/.kompile/cache/model-catalogs.json`. Once saved via **`kompile chat --setup`**, run **`kompile chat`**.
 
 ```bash
 cd /path/to/your/repo
@@ -39,7 +53,7 @@ cd /path/to/your/repo
 kompile chat --setup
 ```
 
-Once you know the exact Fireworks model ID (or your own deployed fine-tune path), launch directly:
+Direct CLI overrides (for scripts or one-off launches):
 
 ```bash
 kompile chat --provider fireworks \

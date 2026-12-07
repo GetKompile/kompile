@@ -324,6 +324,33 @@ public class ProductContentSessionTest {
         assertTrue(nestedRegistry.get("model_runtime").execute(JSON.createObjectNode().put("action", "status"), nested.context(nestedRegistry)).isError()); assertEquals(0, calls.get());
     }
 
+    @Test void acceptsGenericKompileAndCustomVerticalNativeActionPolicies() throws Exception {
+        for (String policyId : List.of(ProductChatPolicy.KOMPILE_CONTENT, "acme-vertical.content.v1")) {
+            Path dir = Files.createDirectory(root.resolve(policyId.replace('.', '-')));
+            Files.writeString(dir.resolve("role.md"), "Vertical role");
+            Files.writeString(dir.resolve("mcp.json"), "{}");
+            ObjectNode manifest = JSON.createObjectNode()
+                    .put("schemaVersion", ProductChatPolicy.SCHEMA)
+                    .put("id", "acme")
+                    .put("title", "Acme")
+                    .put("role", "acme-agent")
+                    .put("roleFile", "role.md")
+                    .put("mcpConfigFile", "mcp.json")
+                    .put("assetsDirectory", "assets")
+                    .put("nativeActionPolicy", policyId)
+                    .put("idleTimeoutSeconds", 1800)
+                    .put("turnTimeoutSeconds", 300);
+            manifest.set("nativeTools", JSON.valueToTree(List.of("model_runtime")));
+            manifest.putArray("mcpServers");
+            manifest.putObject("readCapabilities");
+            Path manifestFile = dir.resolve("product.json");
+            write(manifestFile, manifest);
+            ProductChatPolicy loaded = ProductChatPolicy.load(manifestFile, dir);
+            ProductContentSession session = new ProductContentSession(loaded, Clock.systemUTC());
+            assertNotNull(session, "Expected ProductContentSession for policy " + policyId);
+        }
+    }
+
     private static final class MutableClock extends Clock {
         Instant now = Instant.parse("2026-10-17T00:00:00Z"); public ZoneId getZone() { return ZoneOffset.UTC; }
         public Clock withZone(ZoneId zone) { return this; } public Instant instant() { return now; }

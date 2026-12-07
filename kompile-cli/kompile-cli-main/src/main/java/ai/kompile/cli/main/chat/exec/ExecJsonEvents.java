@@ -129,6 +129,12 @@ public final class ExecJsonEvents {
                 n.put("type", "sources");
                 putJson(n, "sources", event.text(), mapper);
             }
+            case REASONING_TRACE -> {
+                n.put("type", "reasoning_trace");
+                if (!event.callId().isBlank()) n.put("call_id", event.callId());
+                if (!event.toolName().isBlank()) n.put("tool_name", event.toolName());
+                if (event.data() != null && event.data().isObject()) n.set("trail", event.data());
+            }
             case STATS -> {
                 n.put("type", "stats");
                 putJson(n, "stats", event.text(), mapper);

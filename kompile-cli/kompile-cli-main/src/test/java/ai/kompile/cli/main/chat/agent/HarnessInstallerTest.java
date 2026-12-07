@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.main.chat.agent;
 
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.core.agent.AgentInstallSpec;
 import ai.kompile.core.agent.AgentProvider;
 import org.junit.jupiter.api.Test;
@@ -210,5 +211,254 @@ class HarnessInstallerTest {
         List<String> out = new ArrayList<>();
         assertNull(HarnessInstaller.ensureInstalled("no-such-agent-xyz", out::add));
         assertTrue(out.isEmpty());
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void managedInstallUpdatesAndUninstallsUnderKompileHarnessesRoot(@TempDir Path tempRoot) throws Exception {
+        Path harnessesRoot = tempRoot.resolve("kompile-home").resolve("harnesses");
+        Path fakeUserHome = tempRoot.resolve("user-home");
+        Files.createDirectories(fakeUserHome);
+
+        String command = "kompile-managed-harness-" + ProcessHandle.current().pid();
+        String installCmd = "mkdir -p \"$KOMPILE_HARNESS_BIN\" && printf '#!/bin/sh\\necho managed-cli 1.0.0\\n' > \"$KOMPILE_HARNESS_BIN/"
+                + command + "\" && chmod +x \"$KOMPILE_HARNESS_BIN/" + command + "\""
+                + " && echo \"prefix=$NPM_CONFIG_PREFIX\"";
+        String updateCmd = "printf '#!/bin/sh\\necho managed-cli 2.1.0\\n' > \"$KOMPILE_HARNESS_BIN/"
+                + command + "\" && chmod +x \"$KOMPILE_HARNESS_BIN/" + command + "\" && echo updated";
+        AgentProvider agent = AgentProvider.builder()
+                .name(command + "-cli").displayName("Managed Harness").command(command)
+                .install(new AgentInstallSpec(installCmd, null, List.of("~/.local/bin"), List.of(),
+                        Map.of("CUSTOM_DIR", "${KOMPILE_HARNESS_BIN}"), command + " login",
+                        updateCmd, null))
+                .build();
+
+        HarnessInstaller.HarnessStatus before = HarnessInstaller.inspect(agent, harnessesRoot, false);
+        assertFalse(before.installed());
+        assertFalse(before.managedByKompile());
+        assertEquals("not-installed", before.installLocation());
+        assertTrue(before.canInstall());
+        assertFalse(before.canUninstall());
+
+        HarnessInstaller.OperationResult installed = HarnessInstaller.installDetailed(
+                agent, false, null, harnessesRoot, fakeUserHome);
+        assertTrue(installed.ok(), installed.message());
+        assertTrue(installed.installed());
+        assertTrue(installed.managedByKompile());
+        assertEquals("managed-cli 1.0.0", installed.version());
+        assertTrue(installed.sizeBytes() > 0L);
+        Path expectedDir = harnessesRoot.resolve(command + "-cli");
+        assertTrue(installed.binaryPath().startsWith(expectedDir.toString()), installed.binaryPath());
+        assertTrue(Files.isRegularFile(expectedDir.resolve(HarnessInstaller.RECEIPT_FILE)));
+
+        HarnessInstaller.HarnessStatus inspected = HarnessInstaller.inspect(agent, harnessesRoot, true);
+        assertTrue(inspected.installed());
+        assertTrue(inspected.managedByKompile());
+        assertEquals("kompile-managed", inspected.installLocation());
+        assertEquals("managed-cli 1.0.0", inspected.version());
+        assertTrue(inspected.canUpdate());
+        assertTrue(inspected.canUninstall());
+
+        HarnessInstaller.OperationResult updated = HarnessInstaller.updateDetailed(
+                agent, null, harnessesRoot, fakeUserHome);
+        assertTrue(updated.ok(), updated.message());
+        assertTrue(updated.updated());
+        assertEquals("managed-cli 1.0.0", updated.previousVersion());
+        assertEquals("managed-cli 2.1.0", updated.version());
+        assertTrue(updated.message().contains("managed-cli 1.0.0 -> managed-cli 2.1.0"), updated.message());
+
+        HarnessInstaller.OperationResult removed = HarnessInstaller.uninstallDetailed(
+                agent, harnessesRoot, fakeUserHome);
+        assertTrue(removed.ok(), removed.message());
+        assertFalse(removed.installed());
+        assertFalse(Files.exists(expectedDir));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void relocatesStandaloneUserHomeVendorBinaryIntoManagedDirAndCleansSymlinkOnUninstall(@TempDir Path tempRoot) throws Exception {
+        Path harnessesRoot = tempRoot.resolve("kompile-home").resolve("harnesses");
+        Path fakeUserHome = tempRoot.resolve("user-home");
+        Path localBin = fakeUserHome.resolve(".local").resolve("bin");
+        Files.createDirectories(localBin);
+
+        String command = "kompile-reloc-harness-" + ProcessHandle.current().pid();
+        // Simulate a vendor script that ignores XDG_BIN_HOME and writes directly to ~/.local/bin/<cmd>
+        String installCmd = "mkdir -p '" + localBin + "' && printf '#!/bin/sh\\necho reloc 1.0\\n' > '"
+                + localBin.resolve(command) + "' && chmod +x '" + localBin.resolve(command) + "'";
+        AgentProvider agent = AgentProvider.builder()
+                .name(command + "-cli").displayName("Relocated Harness").command(command)
+                .install(new AgentInstallSpec(installCmd, null, List.of(localBin.toString()), List.of(),
+                        Map.of(), null))
+                .build();
+
+        HarnessInstaller.OperationResult installed = HarnessInstaller.installDetailed(
+                agent, false, null, harnessesRoot, fakeUserHome);
+        assertTrue(installed.ok(), installed.message());
+        assertTrue(installed.managedByKompile());
+        Path managedBin = harnessesRoot.resolve(command + "-cli").resolve("bin").resolve(command);
+        assertTrue(Files.isRegularFile(managedBin), "binary should live inside ~/.kompile/harnesses");
+        assertTrue(Files.isSymbolicLink(localBin.resolve(command)), "convenience symlink should preserve user PATH");
+
+        HarnessInstaller.OperationResult removed = HarnessInstaller.uninstallDetailed(
+                agent, harnessesRoot, fakeUserHome);
+        assertTrue(removed.ok(), removed.message());
+        assertFalse(Files.exists(managedBin));
+        assertFalse(Files.exists(localBin.resolve(command)), "dangling managed symlink should be cleaned up");
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void inspectAndLocateHonorCustomConfiguredBinaryPath(@TempDir Path tempRoot) throws Exception {
+        Path pathsFile = tempRoot.resolve("vendor-paths.json");
+        Path harnessesRoot = tempRoot.resolve("harnesses");
+        Path customBinDir = Files.createDirectories(tempRoot.resolve("custom-install").resolve("bin"));
+        String command = "kompile-custom-bin-" + ProcessHandle.current().pid();
+        Path exe = customBinDir.resolve(command);
+        Files.writeString(exe, "#!/bin/sh\necho custom-cli 3.4.5\n");
+        exe.toFile().setExecutable(true, false);
+
+        AgentProvider agent = AgentProvider.builder()
+                .name(command + "-cli").displayName("Custom CLI").command(command)
+                .install(new AgentInstallSpec("echo noop", null, List.of(), List.of(), Map.of(), null))
+                .build();
+
+        String previous = System.getProperty(ExternalVendorPathsStore.PATH_PROPERTY);
+        try {
+            System.setProperty(ExternalVendorPathsStore.PATH_PROPERTY, pathsFile.toString());
+            new ExternalVendorPathsStore(pathsFile).save(command + "-cli", null, customBinDir.getParent().toString());
+
+            HarnessInstaller.HarnessStatus status = HarnessInstaller.inspect(agent, harnessesRoot, true);
+            assertTrue(status.installed());
+            assertFalse(status.managedByKompile());
+            assertEquals("custom", status.installLocation());
+            assertEquals(exe.toAbsolutePath().toString(), status.binaryPath());
+            assertEquals("custom-cli 3.4.5", status.version());
+        } finally {
+            if (previous == null) {
+                System.clearProperty(ExternalVendorPathsStore.PATH_PROPERTY);
+            } else {
+                System.setProperty(ExternalVendorPathsStore.PATH_PROPERTY, previous);
+            }
+        }
+    }
+
+    @Test
+    void discoverDynamicInstallDirsFindsIdeExtensionBundledCodexAndNestedAppRoot(@TempDir Path home) throws Exception {
+        Path extBin = Files.createDirectories(
+                home.resolve(".vscode").resolve("extensions").resolve("openai.chatgpt-0.4.12").resolve("bin").resolve("linux-x64"));
+        Path codexExe = extBin.resolve("codex");
+        Files.writeString(codexExe, "#!/bin/sh\necho codex 0.4.12\n");
+        codexExe.toFile().setExecutable(true);
+
+        List<Path> discovered = HarnessInstaller.discoverDynamicInstallDirs("codex", Map.of(), home.toString(), false);
+        assertTrue(discovered.contains(extBin), "Expected extension arch bin dir in " + discovered);
+        assertEquals(codexExe.toAbsolutePath().toString(),
+                HarnessInstaller.findBinary("codex", discovered, false));
+
+        // Selecting a desktop app root (e.g. Antigravity) expands to resources/app/bin automatically.
+        Path agyRoot = Files.createDirectories(home.resolve("Antigravity"));
+        Path agyBin = Files.createDirectories(agyRoot.resolve("resources").resolve("app").resolve("bin"));
+        Path agyExe = agyBin.resolve("agy");
+        Files.writeString(agyExe, "#!/bin/sh\necho agy 1.5.15\n");
+        agyExe.toFile().setExecutable(true);
+
+        List<Path> expanded = HarnessInstaller.expandConfiguredInstallRoot(agyRoot);
+        assertTrue(expanded.contains(agyBin), "Expected resources/app/bin in " + expanded);
+        assertEquals(agyExe.toAbsolutePath().toString(),
+                HarnessInstaller.findBinary("agy", expanded, false));
+    }
+
+    @Test
+    void discoverAntigravityDesktopInstallFindsWindowsMacAndLinuxAppInstalls(@TempDir Path tmp) throws Exception {
+        // 1. Windows per-user Squirrel/Electron install (%LOCALAPPDATA%\Antigravity\app-2.38.0\Antigravity.exe)
+        Path localAppData = Files.createDirectories(tmp.resolve("win-localappdata"));
+        Path squirrelApp = Files.createDirectories(localAppData.resolve("Antigravity").resolve("app-2.38.0"));
+        Path winExe = squirrelApp.resolve("Antigravity.exe");
+        Files.writeString(winExe, "stub");
+        Path pkgDir = Files.createDirectories(squirrelApp.resolve("resources").resolve("app"));
+        Files.writeString(pkgDir.resolve("package.json"), "{\"name\":\"antigravity\",\"version\":\"2.38.0\"}");
+
+        String foundWin = HarnessInstaller.discoverAntigravityDesktopInstall(
+                Map.of("LOCALAPPDATA", localAppData.toString()), tmp.toString(), true, null);
+        assertEquals(winExe.toAbsolutePath().toString(), foundWin);
+        assertEquals("desktop 2.38.0", HarnessInstaller.readDesktopAppVersion(Path.of(foundWin)));
+
+        // 2. Windows system-wide install (%ProgramFiles%\Antigravity\Antigravity.exe)
+        Path progFiles = Files.createDirectories(tmp.resolve("win-progfiles"));
+        Path sysApp = Files.createDirectories(progFiles.resolve("Antigravity"));
+        Path sysExe = sysApp.resolve("Antigravity.exe");
+        Files.writeString(sysExe, "stub");
+
+        String foundSysWin = HarnessInstaller.discoverAntigravityDesktopInstall(
+                Map.of("ProgramFiles", progFiles.toString()), tmp.toString(), true, null);
+        assertEquals(sysExe.toAbsolutePath().toString(), foundSysWin);
+
+        // 3. macOS user Applications .app bundle (~/Applications/Antigravity.app)
+        Path macHome = Files.createDirectories(tmp.resolve("mac-home"));
+        Path macApp = Files.createDirectories(macHome.resolve("Applications").resolve("Antigravity.app"));
+        Path macBin = Files.createDirectories(macApp.resolve("Contents").resolve("MacOS")).resolve("Antigravity");
+        Files.writeString(macBin, "#!/bin/sh\n");
+        macBin.toFile().setExecutable(true);
+
+        String foundMac = HarnessInstaller.discoverAntigravityDesktopInstall(
+                Map.of(), macHome.toString(), false, null);
+        assertEquals(macApp.toAbsolutePath().normalize().toString(), foundMac);
+
+        // 4. Linux tarball install (~/Antigravity/Antigravity)
+        Path linuxHome = Files.createDirectories(tmp.resolve("linux-home"));
+        Path linuxBin = Files.createDirectories(linuxHome.resolve("Antigravity")).resolve("Antigravity");
+        Files.writeString(linuxBin, "#!/bin/sh\n");
+        linuxBin.toFile().setExecutable(true);
+
+        String foundLinux = HarnessInstaller.discoverAntigravityDesktopInstall(
+                Map.of(), linuxHome.toString(), false, null);
+        assertEquals(linuxBin.toAbsolutePath().toString(), foundLinux);
+    }
+
+    @Test
+    void discoverDesktopInstallFindsCodexAndClaudeDesktopApps(@TempDir Path tmp) throws Exception {
+        // 1. Codex Desktop macOS .app bundle
+        Path macHome = Files.createDirectories(tmp.resolve("mac-home"));
+        Path codexApp = Files.createDirectories(macHome.resolve("Applications").resolve("Codex.app"));
+        Path codexMacBin = Files.createDirectories(codexApp.resolve("Contents").resolve("MacOS")).resolve("Codex");
+        Files.writeString(codexMacBin, "#!/bin/sh\n");
+        codexMacBin.toFile().setExecutable(true);
+
+        String foundCodexMac = HarnessInstaller.discoverDesktopInstall(
+                "codex", Map.of(), macHome.toString(), false, null);
+        assertEquals(codexApp.toAbsolutePath().normalize().toString(), foundCodexMac);
+
+        // 2. Codex Desktop Windows install (%LOCALAPPDATA%\Programs\OpenAI\Codex\Codex.exe)
+        Path localAppData = Files.createDirectories(tmp.resolve("win-localappdata"));
+        Path codexWinExe = Files.createDirectories(localAppData.resolve("Programs").resolve("OpenAI").resolve("Codex"))
+                .resolve("Codex.exe");
+        Files.writeString(codexWinExe, "stub");
+
+        String foundCodexWin = HarnessInstaller.discoverDesktopInstall(
+                "codex", Map.of("LOCALAPPDATA", localAppData.toString()), tmp.toString(), true, null);
+        assertEquals(codexWinExe.toAbsolutePath().toString(), foundCodexWin);
+
+        // 3. Claude Desktop macOS .app bundle
+        Path claudeApp = Files.createDirectories(macHome.resolve("Applications").resolve("Claude.app"));
+        Path claudeMacBin = Files.createDirectories(claudeApp.resolve("Contents").resolve("MacOS")).resolve("Claude");
+        Files.writeString(claudeMacBin, "#!/bin/sh\n");
+        claudeMacBin.toFile().setExecutable(true);
+
+        String foundClaudeMac = HarnessInstaller.discoverDesktopInstall(
+                "claude", Map.of(), macHome.toString(), false, null);
+        assertEquals(claudeApp.toAbsolutePath().normalize().toString(), foundClaudeMac);
+
+        // 4. Claude Desktop Windows Squirrel install (%LOCALAPPDATA%\AnthropicClaude\app-1.2.3\claude.exe)
+        Path claudeSquirrel = Files.createDirectories(localAppData.resolve("AnthropicClaude").resolve("app-1.2.3"));
+        Path claudeWinExe = claudeSquirrel.resolve("claude.exe");
+        Files.writeString(claudeWinExe, "stub");
+
+        String foundClaudeWin = HarnessInstaller.discoverDesktopInstall(
+                "claude", Map.of("LOCALAPPDATA", localAppData.toString()), tmp.toString(), true, null);
+        assertEquals(claudeWinExe.toAbsolutePath().toString(), foundClaudeWin);
+
+        // 5. Unknown harness returns null
+        assertNull(HarnessInstaller.discoverDesktopInstall("gemini", Map.of(), macHome.toString(), false, null));
     }
 }

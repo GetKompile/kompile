@@ -113,6 +113,11 @@ public final class JudgeToolPolicy {
         if (namespaced >= 0 && namespaced + 2 < normalized.length()) {
             normalized = normalized.substring(namespaced + 2);
         }
+        if (normalized.startsWith("mcp_kompile_")) {
+            normalized = normalized.substring("mcp_kompile_".length());
+        } else if (normalized.startsWith("kompile_")) {
+            normalized = normalized.substring("kompile_".length());
+        }
         return normalized;
     }
 

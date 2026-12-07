@@ -1,0 +1,429 @@
+name: Publish Contextual Intelligence Extension
+
+# Dedicated build-and-publish pipeline for the standalone Contextual Intelligence
+# companion overlay (graphs, schemas, ontologies, OWL entailment traces, and reasoning).
+#
+# Builds ONLY the contextual-intelligence Angular SPA + :kompile-app-contextual-intelligence
+# module closure (zero ND4J native binaries; platform-neutral 'any' overlay), smoke-tests
+# overlay installation via install.sh, and uploads the .zip/.tar.gz + .sha256 assets to the
+# target GitHub Release so `kompile install contextual-intelligence` works out of the box.
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Target GitHub Release tag (e.g. v0.1.0-rc.3). Leave blank to attach to the latest v* release.
+        type: string
+        default: ''
+      create_release:
+        description: Create the GitHub Release if it does not already exist
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark a newly created release as prerelease (used only when create_release=true)
+        type: boolean
+        default: true
+      clobber:
+        description: Overwrite existing contextual-intelligence-any assets on the target release
+        type: boolean
+        default: true
+      publish:
+        description: Upload overlay archives to the GitHub Release (set false for build+smoke dry-run)
+        type: boolean
+        default: true
+      mirror_r2:
+        description: Refresh the Cloudflare R2 release mirror after publishing
+        type: boolean
+        default: true
+    secrets:
+      DL4J_MAVEN_USERNAME:
+        required: false
+      DL4J_MAVEN_PASSWORD:
+        required: false
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Target GitHub Release tag (e.g. v0.1.0-rc.3). Leave blank to attach to the latest v* release.
+        required: false
+        type: string
+        default: ''
+      create_release:
+        description: Create the GitHub Release if it does not already exist
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark a newly created release as prerelease (used only when create_release=true)
+        required: false
+        type: boolean
+        default: true
+      clobber:
+        description: Overwrite existing contextual-intelligence-any assets on the target release
+        required: false
+        type: boolean
+        default: true
+      publish:
+        description: Upload overlay archives to the GitHub Release (set false for build+smoke dry-run)
+        required: false
+        type: boolean
+        default: true
+      mirror_r2:
+        description: Refresh the Cloudflare R2 release mirror after publishing
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-contextual-intelligence-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  DL4J_MAVEN_REPOSITORY_URL: ${{ vars.DL4J_MAVEN_REPOSITORY_URL || 'https://central.sonatype.com/repository/maven-snapshots/' }}
+  DL4J_MAVEN_REPOSITORY_ID: ${{ vars.DL4J_MAVEN_REPOSITORY_ID || 'dl4j-release' }}
+  ND4J_VERSION: ${{ vars.DL4J_VERSION || '1.0.0-SNAPSHOT' }}
+  MAVEN_OPTS: -Xmx4g
+
+jobs:
+  build-and-publish:
+    name: Build & Publish Contextual Intelligence
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      release_tag: ${{ steps.target.outputs.release_tag }}
+      version: ${{ steps.target.outputs.version }}
+      published: ${{ steps.publish.outputs.published }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve target release tag and version
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          PUBLISH_ENABLED: ${{ inputs.publish }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          set -euo pipefail
+          TAG="$(printf '%s' "${INPUT_TAG}" | tr -d '[:space:]')"
+          if [ -z "${TAG}" ]; then
+            TAG="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 25 --json tagName --jq '[.[] | select(.tagName | startswith("v"))][0].tagName // empty')"
+          fi
+          if [ -z "${TAG}" ]; then
+            if [ "${PUBLISH_ENABLED}" = "true" ]; then
+              echo "ERROR: No existing v* GitHub Release found. Pass release_tag (e.g. v0.1.0-rc.3) with create_release=true." >&2
+              exit 1
+            fi
+            TAG="v0.1.0-SNAPSHOT"
+          fi
+          case "${TAG}" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+          VERSION="${TAG#v}"
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9A-Za-z._-]+$'; then
+            echo "ERROR: Invalid release version derived from tag '${TAG}': '${VERSION}'" >&2
+            exit 1
+          fi
+          if [ "${PUBLISH_ENABLED}" = "true" ] && [ "${CREATE_RELEASE}" != "true" ]; then
+            if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "ERROR: GitHub Release ${TAG} does not exist. Re-run with create_release=true or publish the canonical release first." >&2
+              exit 1
+            fi
+          fi
+          echo "Target release tag: ${TAG} (version: ${VERSION})"
+          echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          server-id: ${{ env.DL4J_MAVEN_REPOSITORY_ID }}
+          server-username: DL4J_MAVEN_USERNAME
+          server-password: DL4J_MAVEN_PASSWORD
+
+      - name: Drop snapshots and Kompile artifacts from restored Maven cache
+        uses: ./.github/actions/prune-maven-cache
+
+      - name: Set up Node 20.19.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.19.0'
+          cache: npm
+          cache-dependency-path: kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend/package-lock.json
+
+      - name: Set transient Maven release version
+        shell: bash
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          mvn -B -ntp org.codehaus.mojo:versions-maven-plugin:2.18.0:set \
+            -DnewVersion="${VERSION}" \
+            -DprocessAllModules=true \
+            -DgenerateBackupPoms=false
+          mvn -B -ntp -N org.codehaus.mojo:versions-maven-plugin:2.18.0:set-property \
+            -Dproperty=project.version \
+            -DnewVersion="${VERSION}" \
+            -DgenerateBackupPoms=false
+          mvn -B -ntp -N org.codehaus.mojo:versions-maven-plugin:2.18.0:set-property \
+            -Dproperty=anserini.version \
+            -DnewVersion="${VERSION}" \
+            -DgenerateBackupPoms=false
+
+      - name: Build Contextual Intelligence Angular SPA only
+        shell: bash
+        working-directory: kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend
+        env:
+          CYPRESS_INSTALL_BINARY: "0"
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+          npm_config_audit: "false"
+          npm_config_fund: "false"
+          npm_config_prefer_offline: "true"
+          NODE_OPTIONS: --dns-result-order=ipv4first
+          npm_config_fetch_retries: "5"
+          npm_config_fetch_retry_mintimeout: "20000"
+          npm_config_fetch_retry_maxtimeout: "120000"
+          npm_config_maxsockets: "5"
+        run: |
+          set -euo pipefail
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run check:boundaries
+          npm run build:contextual-intelligence
+          test -f dist/contextual-intelligence-app/browser/index.html
+
+      - name: Build & boundary-test kompile-app-contextual-intelligence
+        shell: bash
+        env:
+          DL4J_MAVEN_USERNAME: ${{ secrets.DL4J_MAVEN_USERNAME }}
+          DL4J_MAVEN_PASSWORD: ${{ secrets.DL4J_MAVEN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MVN_ARGS=(
+            -B -ntp package
+            -pl :kompile-app-contextual-intelligence
+            -am
+            -Dkompile.skip.nd4j.backend=true
+            -Dskip.ui=true
+            -Dui.only=contextual-intelligence
+            -Dnd4j.version="${ND4J_VERSION}"
+            -Dtest=ContextualIntelligencePersonaBoundaryTest
+            -Dsurefire.failIfNoSpecifiedTests=false
+          )
+          if [ -n "${DL4J_MAVEN_REPOSITORY_URL}" ]; then
+            MVN_ARGS+=(
+              "-Ddl4j.repository.id=${DL4J_MAVEN_REPOSITORY_ID}"
+              "-Ddl4j.repository.url=${DL4J_MAVEN_REPOSITORY_URL}"
+            )
+          fi
+          mvn "${MVN_ARGS[@]}"
+
+      - name: Package Contextual Intelligence overlay archives
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          export GRAALVM_HOME="${JAVA_HOME}"
+          export KOMPILE_JAVA="${JAVA_HOME}/bin/java"
+          OUTPUT_DIR="${RUNNER_TEMP}/kompile-ci-dist"
+          rm -rf "${OUTPUT_DIR}"
+          ./build-dist.sh contextual-intelligence \
+            --jars-only \
+            --skip-java-build \
+            --skip-maven-install \
+            --version "${VERSION}" \
+            --platform any \
+            --output-dir "${OUTPUT_DIR}"
+
+          BASE="kompile-dist-${VERSION}-contextual-intelligence-any"
+          ZIP="${OUTPUT_DIR}/${BASE}.zip"
+          ZIP_SHA="${ZIP}.sha256"
+          TAR="${OUTPUT_DIR}/${BASE}.tar.gz"
+          TAR_SHA="${TAR}.sha256"
+          test -f "${ZIP}"
+          test -f "${ZIP_SHA}"
+          test -f "${TAR}"
+          test -f "${TAR_SHA}"
+
+          echo "output_dir=${OUTPUT_DIR}" >> "${GITHUB_OUTPUT}"
+          echo "base=${BASE}" >> "${GITHUB_OUTPUT}"
+          echo "zip=${ZIP}" >> "${GITHUB_OUTPUT}"
+          echo "zip_sha=${ZIP_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "tar=${TAR}" >> "${GITHUB_OUTPUT}"
+          echo "tar_sha=${TAR_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Smoke-verify overlay archive and install.sh overlay path
+        shell: bash
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+          ZIP: ${{ steps.package.outputs.zip }}
+          BASE: ${{ steps.package.outputs.base }}
+        run: |
+          set -euo pipefail
+          EXTRACT_DIR="${RUNNER_TEMP}/ci-archive-check"
+          rm -rf "${EXTRACT_DIR}"
+          unzip -q "${ZIP}" -d "${EXTRACT_DIR}"
+          DIST_ROOT="${EXTRACT_DIR}/${BASE}"
+
+          test -f "${DIST_ROOT}/lib/kompile-contextual-intelligence.jar"
+          test -x "${DIST_ROOT}/bin/kompile-contextual-intelligence"
+          test ! -f "${DIST_ROOT}/lib/kompile-cli.jar"
+          test ! -f "${DIST_ROOT}/bin/kompile"
+
+          python3 - "${DIST_ROOT}" "${VERSION}" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          import zipfile
+
+          root = Path(sys.argv[1])
+          version = sys.argv[2]
+          info = json.loads((root / ".dist-info.json").read_text(encoding="utf-8"))
+          assert info["version"] == version, info
+          assert info["variant"] == "contextual-intelligence", info
+          assert info["platform"] == "any", info
+          comp = info["components"]["contextual-intelligence"]
+          assert comp == {"present": True, "native": False, "jar": True}, comp
+
+          jar_path = root / "lib" / "kompile-contextual-intelligence.jar"
+          with zipfile.ZipFile(jar_path) as jf:
+              names = set(jf.namelist())
+              manifest = jf.read("META-INF/MANIFEST.MF").decode("utf-8", errors="replace")
+          unfolded_manifest = manifest.replace("\r\n ", "").replace("\n ", "")
+          assert "PropertiesLauncher" in unfolded_manifest, manifest
+          assert "ContextualIntelligenceApplication" in unfolded_manifest, manifest
+          spa_jars = [n for n in names if n.startswith("BOOT-INF/lib/kompile-app-ui-") and n.endswith("-contextual-intelligence.jar")]
+          assert spa_jars, "Missing kompile-app-ui contextual-intelligence SPA jar inside exec JAR"
+          nd4j_natives = [n for n in names if n.startswith("BOOT-INF/lib/nd4j-native-") and ("linux-" in n or "macosx-" in n or "windows-" in n)]
+          assert not nd4j_natives, f"Unexpected ND4J platform natives in platform-neutral overlay: {nd4j_natives}"
+          print(f"Verified exec JAR ({jar_path.stat().st_size / (1024*1024):.1f} MB) with SPA {spa_jars[0]}")
+          PY
+
+          # Verify real overlay installation onto a mock base cli-harness install
+          MOCK_INSTALL="${RUNNER_TEMP}/ci-mock-install"
+          rm -rf "${MOCK_INSTALL}"
+          mkdir -p "${MOCK_INSTALL}/lib" "${MOCK_INSTALL}/bin"
+          printf 'cli-harness\n' > "${MOCK_INSTALL}/.variant"
+          printf '%s\n' "${VERSION}" > "${MOCK_INSTALL}/.version"
+          printf 'mock-cli-harness\n' > "${MOCK_INSTALL}/lib/kompile-cli.jar"
+          cat > "${MOCK_INSTALL}/.dist-info.json" <<EOF
+          {
+            "version": "${VERSION}",
+            "variant": "cli-harness",
+            "platform": "any",
+            "backendProfile": "none",
+            "components": {
+              "cli": { "present": true, "native": false, "jar": true }
+            }
+          }
+          EOF
+          printf '%s  .dist-info.json\n' "$(sha256sum "${MOCK_INSTALL}/.dist-info.json" | awk '{print $1}')" > "${MOCK_INSTALL}/manifest.sha256"
+
+          bash install.sh \
+            --variant contextual-intelligence \
+            --version "${VERSION}" \
+            --dir "${MOCK_INSTALL}" \
+            --archive-url "file://${ZIP}" \
+            --no-modify-path
+
+          test "$(tr -d '\n' < "${MOCK_INSTALL}/.variant")" = "cli-harness"
+          test "$(tr -d '\n' < "${MOCK_INSTALL}/lib/kompile-cli.jar")" = "mock-cli-harness"
+          test -f "${MOCK_INSTALL}/lib/kompile-contextual-intelligence.jar"
+          test -x "${MOCK_INSTALL}/bin/kompile-contextual-intelligence"
+          test -f "${MOCK_INSTALL}/.contextual-intelligence-dist-info.json"
+          test -f "${MOCK_INSTALL}/.contextual-intelligence-manifest.sha256"
+          python3 - "${MOCK_INSTALL}/.dist-info.json" <<'PY'
+          import json, sys
+          info = json.load(open(sys.argv[1]))
+          assert info["variant"] == "cli-harness", info
+          assert info["components"]["cli"]["present"] is True, info
+          assert info["components"]["contextual-intelligence"]["present"] is True, info
+          assert info["components"]["contextual-intelligence"]["jar"] is True, info
+          print("Overlay smoke install verified OK")
+          PY
+          rm -rf "${EXTRACT_DIR}" "${MOCK_INSTALL}"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: contextual-intelligence-${{ steps.target.outputs.version }}
+          path: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.zip_sha }}
+            ${{ steps.package.outputs.tar }}
+            ${{ steps.package.outputs.tar_sha }}
+          retention-days: 14
+
+      - name: Publish overlay assets to GitHub Release
+        id: publish
+        if: ${{ inputs.publish }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.target.outputs.release_tag }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          CLOBBER: ${{ inputs.clobber }}
+          ZIP: ${{ steps.package.outputs.zip }}
+          ZIP_SHA: ${{ steps.package.outputs.zip_sha }}
+          TAR: ${{ steps.package.outputs.tar }}
+          TAR_SHA: ${{ steps.package.outputs.tar_sha }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            if [ "${CREATE_RELEASE}" != "true" ]; then
+              echo "ERROR: Release ${RELEASE_TAG} does not exist and create_release=false." >&2
+              exit 1
+            fi
+            CREATE_ARGS=(
+              release create "${RELEASE_TAG}"
+              --repo "${GITHUB_REPOSITORY}"
+              --title "Kompile ${RELEASE_TAG}"
+              --notes "Contextual Intelligence companion overlay (${RELEASE_TAG}). Install with: kompile install contextual-intelligence"
+            )
+            if [ "${PRERELEASE}" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh "${CREATE_ARGS[@]}"
+          fi
+
+          UPLOAD_FLAGS=()
+          if [ "${CLOBBER}" = "true" ]; then
+            UPLOAD_FLAGS+=(--clobber)
+          fi
+
+          gh release upload "${RELEASE_TAG}" \
+            "${ZIP}" "${ZIP_SHA}" "${TAR}" "${TAR_SHA}" \
+            "${UPLOAD_FLAGS[@]}" \
+            --repo "${GITHUB_REPOSITORY}"
+
+          echo "published=true" >> "${GITHUB_OUTPUT}"
+          echo "Published contextual-intelligence overlay assets to ${RELEASE_TAG}:"
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --json assets --jq '.assets[] | select(.name | contains("contextual-intelligence")) | "  - \(.name) (\(.size / 1048576 | floor)MB)"'
+
+  mirror-r2:
+    name: Mirror release to R2
+    needs: [build-and-publish]
+    if: ${{ !cancelled() && inputs.publish && inputs.mirror_r2 && needs.build-and-publish.outputs.published == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/mirror-release-to-r2.yml
+    with:
+      tag: ${{ needs.build-and-publish.outputs.release_tag }}
+    secrets:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

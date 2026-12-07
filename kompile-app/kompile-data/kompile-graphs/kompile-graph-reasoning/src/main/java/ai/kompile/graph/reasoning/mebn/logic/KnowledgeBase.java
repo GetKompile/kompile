@@ -97,4 +97,23 @@ public interface KnowledgeBase {
     default Optional<TemporalInterval> getValidTime(String entityId) {
         return Optional.empty();
     }
+
+    /**
+     * Graded membership degree of {@code entityId} in {@code typeName} in {@code [0.0, 1.0]}.
+     * Crisp memberships return {@code 1.0}; non-members return {@code 0.0}.
+     */
+    default double getEntityTypeDegree(String entityId, String typeName) {
+        if (entityId == null || typeName == null || typeName.isBlank()) return 0.0;
+        if (getEntitiesOfType(typeName).contains(entityId)) return 1.0;
+        Optional<String> type = getEntityType(entityId);
+        return (type.isPresent() && type.get().equalsIgnoreCase(typeName)) ? 1.0 : 0.0;
+    }
+
+    /**
+     * All entity IDs whose membership degree in {@code typeName} is at least {@code minDegree}.
+     * Defaults to crisp {@link #getEntitiesOfType(String)} for legacy implementations.
+     */
+    default Set<String> getEntitiesOfType(String typeName, double minDegree) {
+        return getEntitiesOfType(typeName);
+    }
 }

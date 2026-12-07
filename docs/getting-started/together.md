@@ -2,13 +2,27 @@
 
 Together AI hosts a broad catalog of open-weight coding and reasoning models (Llama, Qwen, DeepSeek, Kimi, Mistral, and custom fine-tunes) over the OpenAI Chat Completions protocol (`https://api.together.xyz/v1`). Kompile supports Together AI natively (`together` provider) with live model discovery and Kompile's full opinionated harness.
 
+## Fastest setup (interactive wizard — recommended)
+
+You don't need to remember case-sensitive Together `org/Model-Name` IDs or CLI flags. Run the interactive wizards once to store your key, search Together's live model catalog, and save your defaults — after that, just run `kompile chat`:
+
+```bash
+cd /path/to/your/repo
+kompile auth login       # Interactive Auth Wizard → pick Together AI (or `/auth` inside chat)
+kompile chat             # Launches SetupWizard on first run (or `kompile chat --setup` anytime)
+```
+
+---
+
 ## 1. Authenticate (important: managed store only)
 
 > [!IMPORTANT]
-> Together AI keys in Kompile are **managed credentials only** — there is intentionally **no** ambient `TOGETHER_API_KEY` environment-variable fallback (`TogetherChatProvider`). Always register your key once with `kompile auth login together`.
+> Together AI keys in Kompile are **managed credentials only** — there is intentionally **no** ambient `TOGETHER_API_KEY` environment-variable fallback (`TogetherChatProvider`). Always register your key once via **`kompile auth login`** (or **`/auth`** inside chat).
+
+Direct CLI commands for scripts, CI, or multiple named accounts:
 
 ```bash
-# Option A: Interactive masked prompt (recommended)
+# Option A: Direct masked prompt
 kompile auth login together
 
 # Option B: Pipe from stdin (CI / scripts)
@@ -30,7 +44,7 @@ kompile auth list
 
 ## 2. Discover models & start chatting
 
-Kompile fetches live models from `https://api.together.xyz/v1/models` and caches the last-known-good catalog in `~/.kompile/cache/model-catalogs.json`.
+Kompile fetches live models from `https://api.together.xyz/v1/models` and caches the last-known-good catalog in `~/.kompile/cache/model-catalogs.json`. Once saved via **`kompile chat --setup`**, simply run **`kompile chat`**.
 
 ```bash
 cd /path/to/your/repo
@@ -39,7 +53,7 @@ cd /path/to/your/repo
 kompile chat --setup
 ```
 
-Or launch directly with any Together `org/model` identifier:
+Direct CLI overrides (for scripts or one-off launches):
 
 ```bash
 kompile chat --provider together --model deepseek-ai/DeepSeek-V3

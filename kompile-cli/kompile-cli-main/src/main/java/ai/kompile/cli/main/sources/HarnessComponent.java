@@ -35,7 +35,7 @@ public enum HarnessComponent {
     TRANSCRIPTS("transcripts", "conversations", SyncCatalog.TRANSCRIPTS),
     SKILLS("skills", "skills", SyncCatalog.SKILLS),
     ROLES("roles", "roles", SyncCatalog.ROLES),
-    PROMPTS("prompts", "prompts", SyncCatalog.PROMPTS),
+    PROMPTS("prompts", "system-prompts", SyncCatalog.PROMPTS),
     PROVIDER_SKILLS("provider-skills", "provider-skills", SyncCatalog.PROVIDER_SKILLS),
     AGENTS("agents", "agents", SyncCatalog.AGENTS),
     CONFIG("config", "config", SyncCatalog.CONFIG),

@@ -201,9 +201,21 @@ class FactSheetGraphServiceImplTest {
     @Test
     void getVisualizationData_withNodes_returnsD3Format() {
         GraphNode src = stubNode("s1", "Source1", NodeLevel.SOURCE);
+        src.setConfidence(0.92);
+        src.setPathOrUrl("https://example.com/spec");
+        src.setUserPinned(true);
+        src.setStale(true);
+        src.setOccurredAt(java.time.LocalDateTime.of(2026, 3, 15, 10, 0));
+        src.setVectorId("vec-1");
         GraphNode doc = stubNode("d1", "Doc1", NodeLevel.DOCUMENT);
 
         GraphEdge edge = stubEdge("e1", src, doc, EdgeType.HIERARCHICAL, 1.0);
+        edge.setConfidence(0.88);
+        edge.setSimilarityScore(0.75);
+        edge.setProvenance("crawler-v2");
+        edge.setRelationType("CONTAINS");
+        edge.setOccurredAt(java.time.LocalDateTime.of(2026, 3, 15, 11, 0));
+        edge.setMetadataJson("{\"extractor\":\"llm\"}");
 
         // Vector store is the source of truth: getVisualizationData now reads via knowledgeGraphService.
         when(knowledgeGraphService.getNodesInFactSheetPage(1L, 0, 1_000))
@@ -216,6 +228,23 @@ class FactSheetGraphServiceImplTest {
         assertEquals(2, viz.nodes().size());
         assertEquals(1, viz.edges().size());
         assertEquals(1L, viz.metadata().get("factSheetId"));
+
+        Map<String, Object> srcMap = viz.nodes().get(0);
+        assertEquals("Source1", srcMap.get("title"));
+        assertEquals(0.92, srcMap.get("confidence"));
+        assertEquals("https://example.com/spec", srcMap.get("pathOrUrl"));
+        assertEquals(true, srcMap.get("userPinned"));
+        assertEquals(true, srcMap.get("stale"));
+        assertEquals("2026-03-15T10:00", srcMap.get("occurredAt"));
+        assertEquals(true, srcMap.get("hasEmbedding"));
+
+        Map<String, Object> edgeMap = viz.edges().get(0);
+        assertEquals(0.88, edgeMap.get("confidence"));
+        assertEquals(0.75, edgeMap.get("similarityScore"));
+        assertEquals("crawler-v2", edgeMap.get("provenance"));
+        assertEquals("CONTAINS", edgeMap.get("relationType"));
+        assertEquals("2026-03-15T11:00", edgeMap.get("occurredAt"));
+        assertEquals(Map.of("extractor", "llm"), edgeMap.get("metadata"));
     }
 
     @Test

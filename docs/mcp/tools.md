@@ -71,70 +71,90 @@ When Kompile's build and script enforcers are enabled, Kompile also exposes dedi
 
 | Tool | Summary |
 | --- | --- |
-| `read` / `read_batch` | Line-numbered file reads (supports `offset`/`limit`); `read_batch` reads multiple files in one call and satisfies read-before-edit for all of them. |
-| `write` | Create or overwrite a file (creates parent directories automatically). |
-| `edit` / `edit_batch` / `edit_patch` | Exact string replacement; `edit_batch` and `edit_patch` apply atomic per-file multi-file edits in a single round-trip. |
-| `patch` | Apply unified diff blobs, including file add/delete operations. |
-| `draft` / `draft_batch` | Stage, revise, rebase, apply, or revert draft changes without mutating the working tree. |
-| `grep` / `grep_batch` | Regex content search (`content`, `files`, or `count` modes, context lines, glob scoping). |
-| `glob` / `list` / `explore` | Recursive file globbing, non-recursive directory listing, and structured repository exploration. |
-| `file_context` / `file_note` / `file_activity` | Contextual file summaries, persistent file notes, and multi-agent file-change notifications. |
+| <span id="tool-read" class="mcp-tool-anchor"></span>`read` / <span id="tool-read_batch" class="mcp-tool-anchor"></span>`read_batch` | Line-numbered file reads (supports `offset`/`limit` and `include_context`); `read_batch` reads multiple files in one call and satisfies read-before-edit for all of them. |
+| <span id="tool-write" class="mcp-tool-anchor"></span>`write` | Create or overwrite a file (creates parent directories automatically). |
+| <span id="tool-edit" class="mcp-tool-anchor"></span>`edit` / <span id="tool-edit_batch" class="mcp-tool-anchor"></span>`edit_batch` / <span id="tool-edit_patch" class="mcp-tool-anchor"></span>`edit_patch` | Exact string replacement; `edit_batch` and `edit_patch` apply atomic per-file multi-file edits in a single round-trip. |
+| <span id="tool-patch" class="mcp-tool-anchor"></span>`patch` | Apply unified diff blobs, including file add/delete operations. |
+| <span id="tool-draft" class="mcp-tool-anchor"></span>`draft` / <span id="tool-draft_batch" class="mcp-tool-anchor"></span>`draft_batch` | Stage, revise, rebase, apply, or revert off-tree Git-backed draft changes without mutating the working tree. See [Draft Workflow](/coding/draft-workflow). |
+| <span id="tool-grep" class="mcp-tool-anchor"></span>`grep` / <span id="tool-grep_batch" class="mcp-tool-anchor"></span>`grep_batch` | Regex content search (`content`, `files`, or `count` modes, context lines, glob scoping). |
+| <span id="tool-glob" class="mcp-tool-anchor"></span>`glob` / <span id="tool-list" class="mcp-tool-anchor"></span>`list` / <span id="tool-explore" class="mcp-tool-anchor"></span>`explore` | Recursive file globbing, non-recursive directory listing, and structured repository exploration. |
+| <span id="tool-file_context" class="mcp-tool-anchor"></span>`file_context` / <span id="tool-file_note" class="mcp-tool-anchor"></span>`file_note` / <span id="tool-file_activity" class="mcp-tool-anchor"></span>`file_activity` | Contextual file summaries, persistent file notes, and multi-agent file-change notifications. See [File Context & Notes](/coding/file-context). |
 
 ### Code Intelligence & Language Servers
 
 | Tool | Summary |
 | --- | --- |
-| `lsp` | Real language-server queries across 30+ languages (`definition`, `references`, `hover`, `symbols`, `workspace_symbols`, `rename` with `dry_run=true` default, `diagnostics`, fail-closed `check` edit gate, and `servers` lifecycle). |
-| `local_code_index` | Build, refresh, and query the local semantic & symbol code index. |
-| `code_search` / `code_graph` | Semantic code search and call/dependency graph traversal. |
-| `diff_index` | Search, filter, and sort historical coding-agent edits and unified diffs. |
+| <span id="tool-lsp" class="mcp-tool-anchor"></span>`lsp` | Real language-server queries across 45+ languages (`definition`, `references`, `hover`, `symbols`, `workspace_symbols`, `rename` with `dry_run=true` default, `diagnostics`, fail-closed `check` edit gate, and `servers` lifecycle). See [LSP](/coding/lsp). |
+| <span id="tool-local_code_index" class="mcp-tool-anchor"></span>`local_code_index` | Build, refresh, and query the offline SQLite FTS5 semantic & symbol code index. See [Local Code Index](/coding/code-index). |
+| <span id="tool-code_search" class="mcp-tool-anchor"></span>`code_search` / <span id="tool-code_graph" class="mcp-tool-anchor"></span>`code_graph` | Semantic code search and call/dependency graph traversal. |
+| <span id="tool-diff_index" class="mcp-tool-anchor"></span>`diff_index` | Search, filter, and sort historical coding-agent edits and unified diffs. See [Diff Index](/coding/diff-index). |
 
 ### Execution, Builds & Background Processes
 
 | Tool | Summary |
 | --- | --- |
-| `bash` | System commands (git, services, shell utilities) subject to active enforcer & resource policies. |
-| `build` / `build_provenance` | Sanctioned build-tool execution with provenance tracking. |
-| `script` / `script_manager` | Register and invoke reusable scripts. |
-| `process` | Launch, list (searchable & paginated), inspect status/output/stream, monitor, notify, or kill background processes. |
-| `process_log` / `process_notify` | Tail/read/search/grep managed process & runtime logs; subscribe to cross-session process exit wakes. |
-| `subprocess_watchdog` | Resource admission and limits for pooled crawl/model child processes. |
-| `edit_coordinator` | Acquire/release multi-agent file locks (`register_edits` / `release_edits`) and coordinate concurrent sessions. |
-| `poll` | Check status or retrieve output of asynchronous `_background: true` tool calls. |
+| <span id="tool-bash" class="mcp-tool-anchor"></span>`bash` | System commands (git, services, shell utilities) subject to active enforcer & resource policies. |
+| <span id="tool-build" class="mcp-tool-anchor"></span>`build` / <span id="tool-build_provenance" class="mcp-tool-anchor"></span>`build_provenance` | Sanctioned build-tool execution (`mvn`, `gradle`, `npm`, `cargo`, `cmake`, etc.) with commit/session provenance tracking. |
+| <span id="tool-script" class="mcp-tool-anchor"></span>`script` / <span id="tool-script_manager" class="mcp-tool-anchor"></span>`script_manager` | Register and invoke reusable Python, Node, or shell scripts cleanly. |
+| <span id="tool-process" class="mcp-tool-anchor"></span>`process` | Launch, list (searchable & paginated), inspect status/output/stream, monitor, notify, or kill background processes. See [Monitors & Background Control](/concepts/monitors). |
+| <span id="tool-process_log" class="mcp-tool-anchor"></span>`process_log` / <span id="tool-process_notify" class="mcp-tool-anchor"></span>`process_notify` | Tail/read/search/grep managed process & runtime logs; subscribe to cross-session process exit wakes. |
+| <span id="tool-subprocess_watchdog" class="mcp-tool-anchor"></span>`subprocess_watchdog` | Resource admission and limits for pooled crawl/model child processes. |
+| <span id="tool-edit_coordinator" class="mcp-tool-anchor"></span>`edit_coordinator` | Acquire/release multi-agent file locks (`register_edits` / `release_edits`), FIFO named locks, edit-lock monitors, and peer messaging. See [Edit Coordinator & Message Bus](/concepts/edit-coordinator-message-bus). |
+| <span id="tool-poll" class="mcp-tool-anchor"></span>`poll` | Check status or retrieve output of asynchronous `_background: true` tool calls. |
+| <span id="tool-process_mining" class="mcp-tool-anchor"></span>`process_mining` / <span id="tool-server_mode" class="mcp-tool-anchor"></span>`server_mode` | Inspect process execution traces/timelines and query or toggle Kompile server runtime mode. |
 
 ### Delegation, Todos & Progress
 
 | Tool | Summary |
 | --- | --- |
-| `task` / `multi_task` / `quorum_task` | Launch single subagents, parallel fan-out tasks, or multi-voter quorum consensus tasks across configured agents (`kompile`, `claude`, `codex`, `gemini`, `opencode`, `agy`). |
-| `task_transcript` | Inspect parent/child task trees and live output tails of running or completed subagents. |
-| `subagent_resume` | List and continue durable child subagent conversations with any agent. |
-| `progress` | Post or read throwaway per-transcript progress reports (newest 50 kept; enforced at subagent exit). |
-| `todowrite` / `todoread` / `todo_apply_batch` | Manage structured session task lists with filtering, sorting, pagination, and batch updates. |
-| `role_manager` / `skill_manager` / `resolve_model` | Manage agent roles, skills, and live model/provider resolution. |
+| <span id="tool-task" class="mcp-tool-anchor"></span>`task` / <span id="tool-multi_task" class="mcp-tool-anchor"></span>`multi_task` / <span id="tool-quorum_task" class="mcp-tool-anchor"></span>`quorum_task` | Launch single subagents, parallel fan-out tasks, or multi-voter quorum consensus tasks across configured agents (`kompile`, `claude`, `codex`, `gemini`, `opencode`, `agy`). |
+| <span id="tool-task_transcript" class="mcp-tool-anchor"></span>`task_transcript` | Inspect parent/child task trees and live output tails of running or completed subagents. |
+| <span id="tool-subagent_resume" class="mcp-tool-anchor"></span>`subagent_resume` | List and continue durable child subagent conversations with any agent. |
+| <span id="tool-progress" class="mcp-tool-anchor"></span>`progress` | Post or read throwaway per-transcript progress reports (newest 50 kept; enforced at subagent exit). |
+| <span id="tool-todowrite" class="mcp-tool-anchor"></span>`todowrite` / <span id="tool-todoread" class="mcp-tool-anchor"></span>`todoread` / <span id="tool-todo_apply_batch" class="mcp-tool-anchor"></span>`todo_apply_batch` | Manage structured session task lists with filtering, sorting, pagination, and batch updates. |
+| <span id="tool-role_manager" class="mcp-tool-anchor"></span>`role_manager` / <span id="tool-skill_manager" class="mcp-tool-anchor"></span>`skill_manager` / <span id="tool-resolve_model" class="mcp-tool-anchor"></span>`resolve_model` | Manage agent roles, skills ([Skills & Templates](/concepts/skills-and-templates)), and live model/provider resolution. |
 
 ### Memory, History, Sources & Observability
 
 | Tool | Summary |
 | --- | --- |
-| `memory` / `semantic_memory` / `ambient_garden` | Persistent project & global Markdown memory, semantic vector recall, and background memory maintenance. |
-| `transcript_search` / `conversation_import` / `resume` | Full-text transcript search, importing external CLI conversations, and resuming sessions. |
-| `sources` / `peer` / `blob_store` | Unified cross-machine harness sources, encrypted TLS peer sync, and remote archive/transcript blob stores. |
-| `insights` / `tool_call_catalog` / `cost` | Read-only analytics over judge verdicts, tool latency/token usage, test milestones, crawl jobs, and dollar/quota cost. |
-| `test_milestone` / `incident` / `performance_harness` | Record and query test milestones, structured incident ledgers, and performance harness runs. |
-| `gc` | Dry-run report and controlled cleanup of Kompile home stores (interactive sessions only; denied to subagents). |
+| <span id="tool-memory" class="mcp-tool-anchor"></span>`memory` / <span id="tool-semantic_memory" class="mcp-tool-anchor"></span>`semantic_memory` / <span id="tool-ambient_garden" class="mcp-tool-anchor"></span>`ambient_garden` | Persistent project & global Markdown memory, semantic vector recall, and background memory maintenance. See [Persistent Memory](/concepts/memory). |
+| <span id="tool-transcript_search" class="mcp-tool-anchor"></span>`transcript_search` / <span id="tool-conversation_import" class="mcp-tool-anchor"></span>`conversation_import` / <span id="tool-resume" class="mcp-tool-anchor"></span>`resume` / <span id="tool-sessions" class="mcp-tool-anchor"></span>`sessions` | Full-text transcript search, importing external CLI conversations, listing saved sessions, and resuming or switching vendors. See [Import & Resume](/concepts/import-and-resume). |
+| <span id="tool-sources" class="mcp-tool-anchor"></span>`sources` / <span id="tool-peer" class="mcp-tool-anchor"></span>`peer` / <span id="tool-blob_store" class="mcp-tool-anchor"></span>`blob_store` | Unified cross-machine harness sources, encrypted TLS peer sync, and remote archive/transcript blob stores. |
+| <span id="tool-insights" class="mcp-tool-anchor"></span>`insights` / <span id="tool-tool_call_catalog" class="mcp-tool-anchor"></span>`tool_call_catalog` / <span id="tool-cost" class="mcp-tool-anchor"></span>`cost` | Read-only analytics over judge verdicts, tool latency/token usage, test milestones, crawl jobs, and dollar/quota cost ([Cost Estimation](/concepts/cost-estimation)). |
+| <span id="tool-test_milestone" class="mcp-tool-anchor"></span>`test_milestone` / <span id="tool-incident" class="mcp-tool-anchor"></span>`incident` / <span id="tool-performance_harness" class="mcp-tool-anchor"></span>`performance_harness` / <span id="tool-eval" class="mcp-tool-anchor"></span>`eval` | Record and query verified test milestones ([Test Milestones](/coding/test-milestones)), structured incident ledgers, performance harness runs, and agent evaluations ([Guardrails & Evaluation](/concepts/guardrails-and-evaluation)). |
+| <span id="tool-gc" class="mcp-tool-anchor"></span>`gc` | Dry-run report and controlled cleanup of Kompile home stores (interactive sessions only; denied to subagents). See [Disk Space & GC](/concepts/gc-and-storage). |
 
 ### Crawling, Pipelines & Knowledge Graphs
 
 | Tool | Summary |
 | --- | --- |
-| `crawl_discover` / `crawl_source` / `crawl_documents` / `crawl_control` / `crawl_result` | Discover pipeline capabilities, run single-source or batch document/connector crawls (including `dryRun: true` previews), monitor/cancel jobs, and inspect results. |
-| `pipeline` / `model_runtime` | Author, validate, test, and run `UnifiedPipelineDefinition` chains; bootstrap, import, convert (`ONNX`/`TF`/`Keras`/`GGUF`/`SafeTensors` → `.sdz`), and optimize models. |
-| `knowledge_search` / `knowledge_status` / `rag_search` | Query project-local or server-backed RAG and knowledge bases. |
-| `knowledge_graph` / `graph_search` / `graph_reason` / `graph_reasoning_query` | Discover fact sheets and predicates, search graph neighborhoods, and trace entity/fact reasoning. |
-| `ask_graph_verify` / `ask_graph_query` / `ask_graph_explain` / `ask_graph_explain_fused` / `ask_graph_synthesize` / `ask_graph_claim` / `ask_graph_mebn` | Verify claims (`SUPPORTED`/`REFUTED`/`UNKNOWN`), run `?variable` pattern queries, explain derivation trees, and synthesize grounded answers. |
-| `ask_graph_assert` / `ask_graph_retract` / `ask_graph_subscribe` / `graph_import` / `graph_export` | Assert/retract facts, subscribe to graph changes, and import/export portable `.kgraph` bundles. |
-| `graph_aggregate` / `graph_bayes` / `graph_centrality` / `graph_embeddings` / `graph_forecast` / `graph_psl` / `graph_simulate` | Run aggregation, Bayesian inference, centrality, KGE embeddings, forecasting, PSL, and simulation over the graph. |
+| <span id="tool-crawl_discover" class="mcp-tool-anchor"></span>`crawl_discover` / <span id="tool-crawl_source" class="mcp-tool-anchor"></span>`crawl_source` / <span id="tool-crawl_documents" class="mcp-tool-anchor"></span>`crawl_documents` / <span id="tool-crawl_control" class="mcp-tool-anchor"></span>`crawl_control` / <span id="tool-crawl_result" class="mcp-tool-anchor"></span>`crawl_result` | Discover pipeline capabilities, run single-source or batch document/connector crawls (including `dryRun: true` previews), monitor/cancel jobs ([Crawl Jobs](/concepts/crawl-jobs)), and inspect results. |
+| <span id="tool-pipeline" class="mcp-tool-anchor"></span>`pipeline` / <span id="tool-model_runtime" class="mcp-tool-anchor"></span>`model_runtime` / <span id="tool-vlm_model_definition" class="mcp-tool-anchor"></span>`vlm_model_definition` | Author, validate, test, and run `UnifiedPipelineDefinition` chains ([Pipelines](/cli/pipelines)); bootstrap, import, convert (`ONNX`/`TF`/`Keras`/`GGUF`/`SafeTensors` → `.sdz`), optimize models, and register reusable VLM definitions. |
+| <span id="tool-knowledge_search" class="mcp-tool-anchor"></span>`knowledge_search` / <span id="tool-knowledge_status" class="mcp-tool-anchor"></span>`knowledge_status` / <span id="tool-rag_search" class="mcp-tool-anchor"></span>`rag_search` | Query project-local or server-backed RAG ([Information Retrieval](/concepts/information-retrieval)) and knowledge bases. |
+| <span id="tool-knowledge_graph" class="mcp-tool-anchor"></span>`knowledge_graph` / <span id="tool-graph_search" class="mcp-tool-anchor"></span>`graph_search` / <span id="tool-graph_reason" class="mcp-tool-anchor"></span>`graph_reason` / <span id="tool-graph_reasoning_query" class="mcp-tool-anchor"></span>`graph_reasoning_query` | Discover fact sheets and predicates, search graph neighborhoods, and trace entity/fact reasoning. |
+| <span id="tool-ask_graph_verify" class="mcp-tool-anchor"></span>`ask_graph_verify` / <span id="tool-ask_graph_query" class="mcp-tool-anchor"></span>`ask_graph_query` / <span id="tool-ask_graph_explain" class="mcp-tool-anchor"></span>`ask_graph_explain` / <span id="tool-ask_graph_explain_fused" class="mcp-tool-anchor"></span>`ask_graph_explain_fused` / <span id="tool-ask_graph_synthesize" class="mcp-tool-anchor"></span>`ask_graph_synthesize` / <span id="tool-ask_graph_claim" class="mcp-tool-anchor"></span>`ask_graph_claim` / <span id="tool-ask_graph_mebn" class="mcp-tool-anchor"></span>`ask_graph_mebn` | Verify claims (`SUPPORTED`/`REFUTED`/`UNKNOWN`), run `?variable` pattern queries, explain derivation trees, run MEBN inference, and synthesize grounded answers. |
+| <span id="tool-ask_graph_assert" class="mcp-tool-anchor"></span>`ask_graph_assert` / <span id="tool-ask_graph_retract" class="mcp-tool-anchor"></span>`ask_graph_retract` / <span id="tool-ask_graph_subscribe" class="mcp-tool-anchor"></span>`ask_graph_subscribe` / <span id="tool-graph_import" class="mcp-tool-anchor"></span>`graph_import` / <span id="tool-graph_export" class="mcp-tool-anchor"></span>`graph_export` | Assert/retract facts, subscribe to graph changes, and import/export portable `.kgraph` bundles. |
+| <span id="tool-graph_aggregate" class="mcp-tool-anchor"></span>`graph_aggregate` / <span id="tool-graph_bayes" class="mcp-tool-anchor"></span>`graph_bayes` / <span id="tool-graph_centrality" class="mcp-tool-anchor"></span>`graph_centrality` / <span id="tool-graph_embeddings" class="mcp-tool-anchor"></span>`graph_embeddings` / <span id="tool-graph_forecast" class="mcp-tool-anchor"></span>`graph_forecast` / <span id="tool-graph_psl" class="mcp-tool-anchor"></span>`graph_psl` / <span id="tool-graph_simulate" class="mcp-tool-anchor"></span>`graph_simulate` | Run aggregation, Bayesian inference, centrality, KGE embeddings, forecasting, PSL, and simulation over the graph. |
+
+### Harness Config, Guardrails, Hooks & UI
+
+| Tool | Summary |
+| --- | --- |
+| <span id="tool-onboarding" class="mcp-tool-anchor"></span>`onboarding` / <span id="tool-harness_manager" class="mcp-tool-anchor"></span>`harness_manager` / <span id="tool-project_config" class="mcp-tool-anchor"></span>`project_config` | Inspect current harness state (`explain`), configure providers/MCP wiring, and update project-level configuration. See [Customize Your Harness](/getting-started/customize-harness-with-agent). |
+| <span id="tool-enforcer_config" class="mcp-tool-anchor"></span>`enforcer_config` / <span id="tool-policy_enforce" class="mcp-tool-anchor"></span>`policy_enforce` / <span id="tool-judge_control" class="mcp-tool-anchor"></span>`judge_control` | Manage tool enforcer rules ([Enforcer](/concepts/enforcer)), deterministic turn-boundary policies ([Policy Enforcement](/cli/policy-enforce)), and supervisory judge controls. |
+| <span id="tool-hooks" class="mcp-tool-anchor"></span>`hooks` / <span id="tool-config_archive" class="mcp-tool-anchor"></span>`config_archive` | Manage `PreToolUse` / `PostToolUse` lifecycle hooks ([Tool Hooks](/cli/hooks)) and snapshot/restore configuration archives. |
+| <span id="tool-side_panel" class="mcp-tool-anchor"></span>`side_panel` / <span id="tool-dictation" class="mcp-tool-anchor"></span>`dictation` / <span id="tool-spin" class="mcp-tool-anchor"></span>`spin` | Render rich side-panel cards, control voice dictation, and inspect/build/qualify custom Kompile spins ([Spins](/cli/spins)). |
+
+### Web, Channels, Caching & MCP Gateway
+
+| Tool | Summary |
+| --- | --- |
+| <span id="tool-webfetch" class="mcp-tool-anchor"></span>`webfetch` / <span id="tool-websearch" class="mcp-tool-anchor"></span>`websearch` / <span id="tool-browser" class="mcp-tool-anchor"></span>`browser` | Fetch web URLs as readable text, run cited web searches, and drive a CDP browser for inspection and screenshots. |
+| <span id="tool-channel" class="mcp-tool-anchor"></span>`channel` | Send and receive messages across configured messaging channels and integrations. |
+| <span id="tool-fetch_result" class="mcp-tool-anchor"></span>`fetch_result` / <span id="tool-fetch_result_batch" class="mcp-tool-anchor"></span>`fetch_result_batch` | Page through or regex-filter cached large tool outputs (`ref:ID`) without re-running tools. |
+| <span id="tool-mcp_tool_search" class="mcp-tool-anchor"></span>`mcp_tool_search` / <span id="tool-mcp_tool_call" class="mcp-tool-anchor"></span>`mcp_tool_call` | Search and invoke tools exposed by connected external or custom MCP servers ([Custom MCP Servers](/mcp/custom-servers)). |
+| <span id="tool-activate_tools" class="mcp-tool-anchor"></span>`activate_tools` / <span id="tool-exit_plan_mode" class="mcp-tool-anchor"></span>`exit_plan_mode` | Dynamically load additional tool groups into the session and exit read-only planning mode with an approval summary. |
 
 ## Large Output Caching & Async Calls
 

@@ -179,7 +179,6 @@ public final class OsTmpWritePolicy {
     }
 
     private static boolean isTmpRootItself(Path root) {
-        return root.equals(Path.of("/tmp")) || root.equals(Path.of("/private/tmp"))
-                || root.equals(Path.of(System.getProperty("java.io.tmpdir", "/tmp")).toAbsolutePath().normalize());
+        return SessionTmpPaths.isOsTmpRoot(root);
     }
 }

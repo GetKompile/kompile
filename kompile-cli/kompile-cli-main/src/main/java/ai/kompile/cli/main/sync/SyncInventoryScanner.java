@@ -107,11 +107,19 @@ public final class SyncInventoryScanner {
                 if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
                     return FileVisitResult.CONTINUE;
                 }
-                if (name.startsWith(".") && SyncCatalog.EXTENSIONS.equals(component)) {
+                String lowerName = name.toLowerCase(Locale.ROOT);
+                if (name.startsWith(".")
+                        || lowerName.endsWith(".lock")
+                        || lowerName.endsWith(".db")
+                        || lowerName.endsWith(".db-wal")
+                        || lowerName.endsWith(".db-shm")
+                        || lowerName.endsWith(".sqlite")
+                        || lowerName.endsWith(".sqlite-wal")
+                        || lowerName.endsWith(".sqlite-shm")) {
                     return FileVisitResult.CONTINUE;
                 }
                 boolean skipNeverSyncedFile = !SyncCatalog.EXTENSIONS.equals(component)
-                        && SyncCatalog.NEVER_SYNCED_NAMES.contains(name.toLowerCase(Locale.ROOT));
+                        && SyncCatalog.NEVER_SYNCED_NAMES.contains(lowerName);
                 if (name.endsWith(".tmp") || skipNeverSyncedFile) {
                     return FileVisitResult.CONTINUE;
                 }

@@ -202,8 +202,28 @@ public class CliToolGatewayInterceptor {
         }
     }
 
+    protected CliToolGatewayInterceptor(boolean enabled) {
+        this(null, null, null, enabled, true, false, false, 15_000L);
+    }
+
     public boolean isEnabled() {
         return enabled;
+    }
+
+    public boolean isFailOpen() {
+        return failOpen;
+    }
+
+    public boolean isDryRun() {
+        return dryRun;
+    }
+
+    public long getEvaluationTimeoutMs() {
+        return evaluationTimeoutMs;
+    }
+
+    public CliToolGatewayRulesLoader getRulesLoader() {
+        return rulesLoader;
     }
 
     // ═══════════════════════════════════════════════════════════════════════════

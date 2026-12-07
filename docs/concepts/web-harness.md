@@ -89,11 +89,7 @@ By default (`kompile chat --web`), the browser opens in **Workspace mode**:
 
 ### Bidirectional control protocol
 
-While a run is active, the browser streams monotonic SSE events from `POST /api/agents/chat/stream` and sends live JSONL commands to `POST /api/agents/chat/control/{runId}`:
-
-```json
-{"version":1,"requestId":"web-1","action":"background"}
-```
+While a run is active, the browser streams monotonic SSE events from `POST /api/agents/chat/stream` and sends live control actions (`background`, `input`, `command`, etc.) to `POST /api/agents/chat/control/{runId}` when you click UI buttons, press `Ctrl+B`, or type into the input bar:
 
 | Control Action / Shortcut | What It Does |
 |---|---|

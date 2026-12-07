@@ -335,6 +335,7 @@ public class DoctorCommand implements Callable<Integer> {
                 componentIds.put("chat", ComponentRegistry.KOMPILE_APP_CHAT);
                 componentIds.put("chat-harness", ComponentRegistry.KOMPILE_APP_CHAT_HARNESS);
                 componentIds.put("local-runtime", ComponentRegistry.KOMPILE_LOCAL_RUNTIME);
+                componentIds.put("contextual-intelligence", ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE);
                 componentIds.put("crawl-manager", ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER);
 
                 List<String> required = new ArrayList<>();
@@ -346,6 +347,10 @@ public class DoctorCommand implements Callable<Integer> {
                 });
                 if ("cli-harness".equals(variant) && !required.contains(ComponentRegistry.KOMPILE_LOCAL_RUNTIME)) {
                     optional.add(ComponentRegistry.KOMPILE_LOCAL_RUNTIME);
+                }
+                if ("cli-harness".equals(variant)
+                        && !required.contains(ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE)) {
+                    optional.add(ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE);
                 }
                 return new DistributionComponentContract(variant, List.copyOf(required), List.copyOf(optional));
             } catch (IOException ignored) {
@@ -389,6 +394,9 @@ public class DoctorCommand implements Callable<Integer> {
         }
         if (ComponentRegistry.KOMPILE_LOCAL_RUNTIME.equals(componentId)) {
             return "local models, dense embeddings, and graph reasoning";
+        }
+        if (ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE.equals(componentId)) {
+            return "graphs, ontologies, OWL entailment traces, and reasoning";
         }
         if (ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER.equals(componentId)) {
             return "crawls, ingest, and indexing";

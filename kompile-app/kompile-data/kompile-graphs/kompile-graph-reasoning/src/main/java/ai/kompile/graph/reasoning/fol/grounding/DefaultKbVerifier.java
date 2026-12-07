@@ -13,11 +13,18 @@ import ai.kompile.graph.reasoning.fol.Fact;
 import ai.kompile.graph.reasoning.fol.FactStore;
 import ai.kompile.graph.reasoning.fol.InferredFact;
 import ai.kompile.graph.reasoning.fol.InferredFactStore;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlClass;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.query.PredicateNames;
 import ai.kompile.graph.reasoning.tms.ContradictionDetector;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -74,6 +81,9 @@ public final class DefaultKbVerifier implements KbVerifier {
      * to produce {@link VerifyResult#nearMissSuggestions()}.
      */
     private final List<WhyNotExplainer.RuleNf> whyNotRules;
+    private final OwlOntology ontology;
+    private final Map<String, Set<String>> disjointClassMap;
+    private final Map<String, Set<String>> subclassMap;
 
     // ── Constructors (all chain through the full 6-arg canonical form) ───────────
 
@@ -137,6 +147,20 @@ public final class DefaultKbVerifier implements KbVerifier {
                               double threshold, Set<String> functionalPredicates,
                               double functionalConflictThreshold,
                               List<WhyNotExplainer.RuleNf> whyNotRules) {
+        this(inferredFactStore, factStore, threshold, functionalPredicates,
+                functionalConflictThreshold, whyNotRules, null);
+    }
+
+    /**
+     * Full ontology-aware constructor: harvests functional properties, class subsumption
+     * ({@code subClassOf}/{@code equivalentClass}), and class disjointness ({@code disjointWith})
+     * from {@code ontology} when non-null.
+     */
+    public DefaultKbVerifier(InferredFactStore inferredFactStore, FactStore factStore,
+                              double threshold, Set<String> functionalPredicates,
+                              double functionalConflictThreshold,
+                              List<WhyNotExplainer.RuleNf> whyNotRules,
+                              OwlOntology ontology) {
         this.inferredFactStore = Objects.requireNonNull(inferredFactStore, "inferredFactStore must not be null");
         this.factStore = Objects.requireNonNull(factStore, "factStore must not be null");
         if (threshold < 0.0 || threshold > 1.0) {
@@ -147,11 +171,27 @@ public final class DefaultKbVerifier implements KbVerifier {
                     "functionalConflictThreshold must be in [0,1], got: " + functionalConflictThreshold);
         }
         this.threshold = threshold;
-        this.functionalPredicates = (functionalPredicates == null || functionalPredicates.isEmpty())
-                ? ContradictionDetector.defaultFunctionalPredicates()
-                : functionalPredicates;
+        Set<String> effectiveFunctional = new LinkedHashSet<>();
+        if (functionalPredicates == null || functionalPredicates.isEmpty()) {
+            effectiveFunctional.addAll(ContradictionDetector.defaultFunctionalPredicates());
+        } else {
+            effectiveFunctional.addAll(functionalPredicates);
+        }
+        if (ontology != null) {
+            effectiveFunctional.addAll(ContradictionDetector.functionalPredicates(ontology));
+        }
+        this.functionalPredicates = Set.copyOf(effectiveFunctional);
         this.functionalConflictThreshold = functionalConflictThreshold;
         this.whyNotRules = (whyNotRules == null || whyNotRules.isEmpty()) ? null : whyNotRules;
+        this.ontology = ontology;
+        this.disjointClassMap = (ontology == null) ? Map.of() : ContradictionDetector.disjointClassKeys(ontology);
+        this.subclassMap = (ontology == null) ? Map.of() : buildSubclassMap(ontology);
+    }
+
+    /** Return a new verifier sharing these stores and thresholds, augmented with {@code ontology}. */
+    public DefaultKbVerifier withOntology(OwlOntology ontology) {
+        return new DefaultKbVerifier(inferredFactStore, factStore, threshold,
+                functionalPredicates, functionalConflictThreshold, whyNotRules, ontology);
     }
 
     @Override
@@ -209,6 +249,17 @@ public final class DefaultKbVerifier implements KbVerifier {
             }
         }
 
+        // Step 3.5: Ontology subsumption support for unary type atoms (SubType(x) entails SuperType(x))
+        if (!subclassMap.isEmpty()) {
+            SubsumptionMatch match = findSubsumptionSupport(trimmed);
+            if (match != null) {
+                List<String> evidence = List.of(match.subAtomKey, "owl:subClassOf:" + match.subAtomKey + "->" + trimmed);
+                List<String> counterEvidence = findCounterEvidence(trimmed);
+                String basis = counterEvidence.isEmpty() ? null : describeBasis(trimmed, counterEvidence);
+                return VerifyResult.supported(match.confidence, evidence, counterEvidence, basis);
+            }
+        }
+
         // Step 4: E5 — functional-constraint refutation for UNKNOWN atoms
         FunctionalConflict fc = findFunctionalConflict(trimmed);
         if (fc != null) {
@@ -216,6 +267,17 @@ public final class DefaultKbVerifier implements KbVerifier {
             String basis = "functional-conflict: " + fc.competingAtom
                     + " @" + String.format(Locale.ROOT, "%.2f", fc.confidence);
             return VerifyResult.refuted(fc.confidence, List.of(), counterEvidence, basis);
+        }
+
+        // Step 4.5: OWL disjoint-class refutation for unary type atoms
+        if (!disjointClassMap.isEmpty()) {
+            FunctionalConflict disjoint = findDisjointTypeConflict(trimmed);
+            if (disjoint != null) {
+                List<String> counterEvidence = List.of(disjoint.competingAtom);
+                String basis = "owl-disjoint-type: " + disjoint.competingAtom
+                        + " @" + String.format(Locale.ROOT, "%.2f", disjoint.confidence);
+                return VerifyResult.refuted(disjoint.confidence, List.of(), counterEvidence, basis);
+            }
         }
 
         // Step 5: Not derivable from current KB state.
@@ -253,6 +315,15 @@ public final class DefaultKbVerifier implements KbVerifier {
             result.add(fc.competingAtom + " @" + String.format(Locale.ROOT, "%.2f", fc.confidence));
         }
 
+        // (c) An OWL disjoint-class competitor for unary type atoms
+        if (!disjointClassMap.isEmpty()) {
+            FunctionalConflict disjoint = findDisjointTypeConflict(atomKey);
+            if (disjoint != null) {
+                result.add("owl-disjoint:" + disjoint.competingAtom
+                        + " @" + String.format(Locale.ROOT, "%.2f", disjoint.confidence));
+            }
+        }
+
         return result;
     }
 
@@ -260,9 +331,10 @@ public final class DefaultKbVerifier implements KbVerifier {
     private static String describeBasis(String atomKey, List<String> counterEvidence) {
         if (counterEvidence.isEmpty()) return null;
         String first = counterEvidence.get(0);
-        // Distinguish between negated-atom and functional-conflict
+        // Distinguish between negated-atom, disjoint-type, and functional-conflict
         String negKey = buildNegatedKey(atomKey);
         if (first.startsWith(negKey)) return "negated-atom";
+        if (first.startsWith("owl-disjoint:")) return "owl-disjoint-type";
         return "functional-conflict";
     }
 
@@ -371,8 +443,137 @@ public final class DefaultKbVerifier implements KbVerifier {
         return true;
     }
 
+    // ─── Ontology subsumption & disjointness helpers ─────────────────────────────
+
+    private SubsumptionMatch findSubsumptionSupport(String atomKey) {
+        ContradictionDetector.ParsedAtom claim = ContradictionDetector.ParsedAtom.parse(atomKey);
+        if (claim.negated() || claim.args().size() != 1) return null;
+        String claimTypeKey = resolveOntologyClassKey(claim, subclassMap);
+        if (claimTypeKey == null) return null;
+        Set<String> validSubtypes = subclassMap.getOrDefault(claimTypeKey, Set.of());
+        if (validSubtypes.isEmpty()) return null;
+        String subject = claim.args().get(0);
+        SubsumptionMatch best = null;
+
+        for (InferredFact candidate : inferredFactStore.allLatest()) {
+            if (candidate.confidence() < threshold) continue;
+            if (matchesUnarySubtype(candidate.atomKey(), subject, validSubtypes)) {
+                if (best == null || candidate.confidence() > best.confidence) {
+                    best = new SubsumptionMatch(candidate.atomKey(), candidate.confidence());
+                }
+            }
+        }
+        for (Fact candidate : factStore.allFacts()) {
+            if (candidate.value() < threshold) continue;
+            if (matchesUnarySubtype(candidate.atomKey(), subject, validSubtypes)) {
+                if (best == null || candidate.value() > best.confidence) {
+                    best = new SubsumptionMatch(candidate.atomKey(), candidate.value());
+                }
+            }
+        }
+        return best;
+    }
+
+    private FunctionalConflict findDisjointTypeConflict(String atomKey) {
+        ContradictionDetector.ParsedAtom claim = ContradictionDetector.ParsedAtom.parse(atomKey);
+        if (claim.negated() || claim.args().size() != 1) return null;
+        String claimTypeKey = resolveOntologyClassKey(claim, disjointClassMap);
+        if (claimTypeKey == null) return null;
+        Set<String> disjointTypes = disjointClassMap.getOrDefault(claimTypeKey, Set.of());
+        if (disjointTypes.isEmpty()) return null;
+        String subject = claim.args().get(0);
+        FunctionalConflict best = null;
+
+        for (InferredFact candidate : inferredFactStore.allLatest()) {
+            if (candidate.confidence() < functionalConflictThreshold) continue;
+            if (matchesUnarySubtype(candidate.atomKey(), subject, disjointTypes)) {
+                if (best == null || candidate.confidence() > best.confidence) {
+                    best = new FunctionalConflict(candidate.atomKey(), candidate.confidence());
+                }
+            }
+        }
+        for (Fact candidate : factStore.allFacts()) {
+            if (candidate.value() < functionalConflictThreshold) continue;
+            if (matchesUnarySubtype(candidate.atomKey(), subject, disjointTypes)) {
+                if (best == null || candidate.value() > best.confidence) {
+                    best = new FunctionalConflict(candidate.atomKey(), candidate.value());
+                }
+            }
+        }
+        return best;
+    }
+
+    private static boolean matchesUnarySubtype(String candidateKey, String subject, Set<String> targetTypeKeys) {
+        String candidateSubject = firstArg(candidateKey);
+        if (candidateSubject == null || !candidateSubject.equalsIgnoreCase(subject)) return false;
+        ContradictionDetector.ParsedAtom candidate = ContradictionDetector.ParsedAtom.parse(candidateKey);
+        if (candidate.negated() || candidate.args().size() != 1) return false;
+        if (!candidate.args().get(0).equalsIgnoreCase(subject)) return false;
+        if (targetTypeKeys.contains(candidate.predicateKey())) return true;
+        String canonical = candidate.predicate();
+        if (canonical != null && canonical.startsWith("TYPE_") && canonical.length() > 5) {
+            return targetTypeKeys.contains(PredicateNames.key(canonical.substring(5)));
+        }
+        return false;
+    }
+
+    private static String resolveOntologyClassKey(ContradictionDetector.ParsedAtom claim,
+                                                  Map<String, Set<String>> classMap) {
+        if (classMap.containsKey(claim.predicateKey())) return claim.predicateKey();
+        String canonical = claim.predicate();
+        if (canonical != null && canonical.startsWith("TYPE_") && canonical.length() > 5) {
+            String stripped = PredicateNames.key(canonical.substring(5));
+            if (classMap.containsKey(stripped)) return stripped;
+        }
+        return null;
+    }
+
+    private static Map<String, Set<String>> buildSubclassMap(OwlOntology ontology) {
+        Map<String, Set<String>> directChildren = new HashMap<>();
+        for (OwlClass cls : ontology.classes().values()) {
+            String name = cls.localName();
+            if (name == null || name.isBlank()) continue;
+            String childKey = PredicateNames.key(name);
+            for (String parentIri : cls.subClassOfIris()) {
+                OwlClass parent = ontology.classes().get(parentIri);
+                String parentName = parent != null ? parent.localName() : OwlClass.of(parentIri).build().localName();
+                if (parentName != null && !parentName.isBlank()) {
+                    directChildren.computeIfAbsent(PredicateNames.key(parentName), k -> new LinkedHashSet<>())
+                            .add(childKey);
+                }
+            }
+            for (String eqIri : cls.equivalentClassIris()) {
+                OwlClass eq = ontology.classes().get(eqIri);
+                String eqName = eq != null ? eq.localName() : OwlClass.of(eqIri).build().localName();
+                if (eqName != null && !eqName.isBlank()) {
+                    String eqKey = PredicateNames.key(eqName);
+                    directChildren.computeIfAbsent(childKey, k -> new LinkedHashSet<>()).add(eqKey);
+                    directChildren.computeIfAbsent(eqKey, k -> new LinkedHashSet<>()).add(childKey);
+                }
+            }
+        }
+        Map<String, Set<String>> transitive = new HashMap<>();
+        for (String parentKey : directChildren.keySet()) {
+            Set<String> descendants = new LinkedHashSet<>();
+            ArrayDeque<String> queue = new ArrayDeque<>(directChildren.getOrDefault(parentKey, Set.of()));
+            while (!queue.isEmpty()) {
+                String cur = queue.poll();
+                if (!cur.equals(parentKey) && descendants.add(cur)) {
+                    queue.addAll(directChildren.getOrDefault(cur, Set.of()));
+                }
+            }
+            if (!descendants.isEmpty()) {
+                transitive.put(parentKey, Set.copyOf(descendants));
+            }
+        }
+        return transitive;
+    }
+
     // ─── Inner types ─────────────────────────────────────────────────────────────
 
     /** Describes a detected functional competitor. */
     private record FunctionalConflict(String competingAtom, double confidence) {}
+
+    /** Describes an ontology-subsumed unary type match. */
+    private record SubsumptionMatch(String subAtomKey, double confidence) {}
 }

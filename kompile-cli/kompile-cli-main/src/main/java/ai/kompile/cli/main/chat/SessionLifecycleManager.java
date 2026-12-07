@@ -249,7 +249,8 @@ public class SessionLifecycleManager {
                 case "tool", "tool_result" -> renderer.yellow("Tool:");
                 default -> renderer.dim(role + ":");
             };
-            sink.accept(label);
+            String stamp = renderer.renderMessageTimestamp(turn.timestamp());
+            sink.accept(stamp.isEmpty() ? label : label + " " + stamp);
 
             String content = turn.content();
             if (content != null && !content.isBlank()) {
@@ -378,7 +379,18 @@ public class SessionLifecycleManager {
             if (sessionMetrics.getTotalToolErrors() > 0) {
                 body.append(" (").append(sessionMetrics.getTotalToolErrors()).append(" errors)");
             }
+            if (sessionMetrics.getTotalToolDurationMs() > 0) {
+                body.append(" · ").append(TerminalRenderer.formatToolDuration(sessionMetrics.getTotalToolDurationMs()));
+            }
             body.append("\n");
+            if (sessionMetrics.getToolPayloadTokensMeasured() > 0 || sessionMetrics.getToolPayloadUnmeasuredCount() > 0) {
+                body.append("  Payload:   ").append(formatNumber(sessionMetrics.getToolPayloadTokensMeasured()))
+                    .append(" measured tokens");
+                if (sessionMetrics.getToolPayloadUnmeasuredCount() > 0) {
+                    body.append(" (").append(sessionMetrics.getToolPayloadUnmeasuredCount()).append(" unmeasured)");
+                }
+                body.append("\n");
+            }
 
             // Top tools breakdown
             List<Map.Entry<String, Integer>> topTools = sessionMetrics.getTopTools(8);

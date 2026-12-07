@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitepress'
+import { mcpToolLinksPlugin } from './mcpToolLinks'
 
 const base = process.env.DOCS_BASE || '/kompile/'
 
@@ -11,6 +12,12 @@ export default defineConfig({
   cleanUrls: true,
   lastUpdated: true,
   ignoreDeadLinks: true,
+
+  markdown: {
+    config(md) {
+      mcpToolLinksPlugin(md)
+    }
+  },
 
   rewrites: {
     ':dir/README.md': ':dir/index.md',
@@ -121,7 +128,9 @@ export default defineConfig({
           { text: 'Walkthroughs Overview', link: '/getting-started/walkthroughs' },
           { text: 'Starting & Remote Sign-In', link: '/getting-started/agent-walkthroughs' },
           { text: 'Customizing the Harness With an Agent', link: '/getting-started/customize-harness-with-agent' },
+          { text: 'Hands-On Guide to Subagents', link: '/getting-started/subagent-walkthrough' },
           { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
+          { text: 'Crawling PDFs & Knowledge Graphs', link: '/getting-started/pdf-crawl-graph-walkthrough' },
           { text: 'Building a Kompile Spin', link: '/getting-started/spin-walkthrough' },
           { text: 'Building & Managing Extensions', link: '/getting-started/extension-walkthrough' }
         ]
@@ -163,14 +172,16 @@ export default defineConfig({
               { text: 'Edit Coordinator & Message Bus', link: '/concepts/edit-coordinator-message-bus' },
               { text: 'Monitors & Reactive Wake-Ups', link: '/concepts/monitors' },
               { text: 'Peers & Sources', link: '/concepts/peers-and-sources' },
-              { text: 'Import & Resume', link: '/concepts/import-and-resume' }
+              { text: 'Import, Resume & Vendor Switching', link: '/concepts/import-and-resume' }
             ]
           },
           {
-            text: 'Memory, Reasoning, Skills & Cost',
+            text: 'Memory, Context, Storage & Cost',
             collapsed: false,
             items: [
               { text: 'Persistent Memory', link: '/concepts/memory' },
+              { text: 'Context Compaction (/compact)', link: '/concepts/compaction' },
+              { text: 'Disk Space & GC (/gc)', link: '/concepts/gc-and-storage' },
               { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
               { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
               { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
@@ -186,12 +197,25 @@ export default defineConfig({
         collapsed: true,
         items: [
           { text: 'Coding Tools Overview', link: '/coding/' },
-          { text: 'Languages & Required Tools', link: '/coding/languages' },
-          { text: 'LSP & Edit Verification Gate', link: '/coding/lsp' },
-          { text: 'Local Code Index & Code Graph', link: '/coding/code-index' },
-          { text: 'File Context, Notes & Activity', link: '/coding/file-context' },
-          { text: 'Draft Workflow (draft)', link: '/coding/draft-workflow' },
-          { text: 'Test Milestones', link: '/coding/test-milestones' }
+          {
+            text: 'Code Understanding & Navigation',
+            collapsed: false,
+            items: [
+              { text: 'Languages & Required Tools', link: '/coding/languages' },
+              { text: 'Local Code Index & Code Graph', link: '/coding/code-index' },
+              { text: 'File Context, Notes & Activity', link: '/coding/file-context' },
+              { text: 'LSP & Edit Verification Gate', link: '/coding/lsp' }
+            ]
+          },
+          {
+            text: 'Change Tracking & Verification',
+            collapsed: false,
+            items: [
+              { text: 'Draft Workflow (draft)', link: '/coding/draft-workflow' },
+              { text: 'Diff Index (diff_index)', link: '/coding/diff-index' },
+              { text: 'Test Milestones', link: '/coding/test-milestones' }
+            ]
+          }
         ]
       },
       {
@@ -206,6 +230,7 @@ export default defineConfig({
               { text: 'Slash Commands (/)', link: '/cli/slash-commands' },
               { text: 'Interactive Workflows', link: '/cli/workflows' },
               { text: 'Chat & Harness', link: '/cli/chat' },
+              { text: 'Headless & Streaming (exec)', link: '/cli/streaming-and-headless' },
               { text: 'Authentication', link: '/cli/auth' }
             ]
           },
@@ -265,6 +290,7 @@ export default defineConfig({
           { text: 'Local Models & local-runtime', link: '/local-models/' },
           { text: 'How the Local Runtime Works', link: '/local-models/runtime-architecture' },
           { text: 'Embeddings, Serving & Pipelines', link: '/local-models/workloads' },
+          { text: 'Import, Optimization, Fine-Tuning & Abliteration', link: '/local-models/model-engineering' },
           { text: 'Model Staging', link: '/model-staging/' },
           { text: 'Kompile Server', link: '/server/' },
           { text: 'Web UI', link: '/server/web-ui' },

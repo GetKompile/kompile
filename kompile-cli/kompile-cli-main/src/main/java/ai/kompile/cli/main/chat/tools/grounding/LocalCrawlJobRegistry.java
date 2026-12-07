@@ -16,9 +16,12 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -51,7 +54,7 @@ final class LocalCrawlJobRegistry {
             "local-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-"
                     + "[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}");
     private static final ExecutorService EXECUTOR = Executors.newFixedThreadPool(
-            Math.max(1, Math.min(4, Integer.getInteger("kompile.crawl.asyncParallelism", 2))),
+            Math.max(1, Math.min(4, Integer.getInteger("kompile.crawl.asyncParallelism", 1))),
             new DaemonThreadFactory());
 
     private LocalCrawlJobRegistry() {
@@ -180,6 +183,24 @@ final class LocalCrawlJobRegistry {
         return job != null && job.cancel();
     }
 
+    /**
+     * Register a cancellation callback for an active async crawl job (for example,
+     * {@code HeadlessUnifiedCorpusExtractor::cancel}) so {@link #cancel(String)} preempts
+     * in-flight extraction work without waiting for the next polling check or timeout.
+     */
+    static AutoCloseable registerCancelListener(String jobId, Runnable listener) {
+        if (jobId == null || jobId.isBlank() || listener == null) {
+            return () -> {
+            };
+        }
+        AsyncJob job = get(jobId);
+        if (job == null) {
+            return () -> {
+            };
+        }
+        return job.registerCancelListener(listener);
+    }
+
     static void updateStage(String jobId, String stage, String detail, int progressPercent) {
         AsyncJob job = get(jobId);
         if (job != null) {
@@ -250,6 +271,7 @@ final class LocalCrawlJobRegistry {
         private final AtomicBoolean workerEntered = new AtomicBoolean(false);
         private volatile boolean workerExited;
         private final CompletableFuture<Void> actuallyStopped = new CompletableFuture<>();
+        private final Set<Runnable> cancelListeners = ConcurrentHashMap.newKeySet();
 
         private AsyncJob(String jobId,
                          String knowledgeBase,
@@ -409,6 +431,7 @@ final class LocalCrawlJobRegistry {
                 finalizationError = null;
                 finalizationPending = false;
                 finishedAt = terminalTime;
+                cancelListeners.clear();
                 confirmStopped();
             } catch (RuntimeException failure) {
                 // Polling retries this frozen terminal snapshot. Future.done is not evidence
@@ -446,6 +469,24 @@ final class LocalCrawlJobRegistry {
             updateStage(nextStage, detail, percent);
         }
 
+        private synchronized AutoCloseable registerCancelListener(Runnable listener) {
+            if (cancelRequested) {
+                try {
+                    listener.run();
+                } catch (RuntimeException ignored) {
+                    // Best-effort cancellation callback.
+                }
+                return () -> {
+                };
+            }
+            if (terminal() || corpusCommitted || finalizationPending) {
+                return () -> {
+                };
+            }
+            cancelListeners.add(listener);
+            return () -> cancelListeners.remove(listener);
+        }
+
         private synchronized boolean cancel() {
             if (terminal() || corpusCommitted || finalizationPending) {
                 return false;
@@ -457,6 +498,15 @@ final class LocalCrawlJobRegistry {
                     cancelHook.run();
                 } catch (RuntimeException ignored) {
                     // The interrupt below is still attempted.
+                }
+            }
+            List<Runnable> listeners = new ArrayList<>(cancelListeners);
+            cancelListeners.clear();
+            for (Runnable listener : listeners) {
+                try {
+                    listener.run();
+                } catch (RuntimeException ignored) {
+                    // Best-effort cancellation callback.
                 }
             }
             Future<?> submitted = future;

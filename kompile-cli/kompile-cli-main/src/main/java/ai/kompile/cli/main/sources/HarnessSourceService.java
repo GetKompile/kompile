@@ -17,6 +17,7 @@ package ai.kompile.cli.main.sources;
 
 import ai.kompile.cli.common.registry.KompileHomeIdentity;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.tools.MemoryTool;
 import ai.kompile.cli.main.sync.PeerIdentityGuard;
 import ai.kompile.cli.main.sync.SyncPeerStore;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -25,6 +26,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -74,8 +76,20 @@ public final class HarnessSourceService {
                 .put("configuredCount", cfg.sources.size());
 
         ArrayNode arr = out.putArray("sources");
+        ObjectNode defaultWriteTargets = out.putObject("defaultWriteTargets");
         for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
             arr.add(entryToJson(e.getKey(), e.getValue()));
+            HarnessSourceConfig.SourceEntry se = e.getValue();
+            if (se != null && se.allowsWrite() && se.defaultWriteFor != null) {
+                for (String comp : se.defaultWriteFor) {
+                    if (comp != null && !comp.isBlank() && !defaultWriteTargets.has(comp)) {
+                        defaultWriteTargets.put(comp, e.getKey());
+                    }
+                }
+            }
+        }
+        if (defaultWriteTargets.size() > 0) {
+            out.put("offlineStorageNotice", activeRemoteStorageNotice(defaultWriteTargets));
         }
         ArrayNode discArr = out.putArray("discovered");
         int unattached = 0;
@@ -177,8 +191,7 @@ public final class HarnessSourceService {
             }
         }
         if (defaultWriteFor != null && !defaultWriteFor.isEmpty()) {
-            entry.defaultWriteFor = new ArrayList<>(HarnessComponent.parseSet(defaultWriteFor).stream()
-                    .map(HarnessComponent::id).toList());
+            entry.defaultWriteFor = normalizeDefaultWriteFor(defaultWriteFor, entry);
         }
         entry.description = description;
 
@@ -187,10 +200,16 @@ public final class HarnessSourceService {
             // Opened cleanly.
         }
 
+        if (!entry.defaultWriteFor.isEmpty()) {
+            clearDefaultWriteClaimsFromOthers(cfg, name, entry.defaultWriteFor);
+        }
         cfg.sources.put(name, entry);
         cfg.save(kompileHome);
         ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("action", "added");
         out.set("source", entryToJson(name, entry));
+        if (!entry.defaultWriteFor.isEmpty()) {
+            out.put("offlineStorageNotice", activeRemoteStorageNotice(name, entry.defaultWriteFor));
+        }
         return out;
     }
 
@@ -209,6 +228,10 @@ public final class HarnessSourceService {
             entry.mode = HarnessSourceConfig.normalizeMode(updates.path("mode").asText());
             if (HarnessSourceConfig.TYPE_EXTERNAL_HARNESS.equals(entry.type)) {
                 entry.mode = HarnessSourceConfig.MODE_READ_ONLY;
+            }
+            if (!entry.allowsWrite() && entry.defaultWriteFor != null && !entry.defaultWriteFor.isEmpty()) {
+                entry.defaultWriteFor = new ArrayList<>();
+                changes.add("defaultWriteFor=[]");
             }
             changes.add("mode=" + entry.mode);
         }
@@ -236,15 +259,19 @@ public final class HarnessSourceService {
         }
         if (updates.has("defaultWriteFor")) {
             List<String> parsed = readStringList(updates.path("defaultWriteFor"));
-            entry.defaultWriteFor = parsed.isEmpty()
-                    ? new ArrayList<>()
-                    : new ArrayList<>(HarnessComponent.parseSet(parsed).stream().map(HarnessComponent::id).toList());
+            entry.defaultWriteFor = normalizeDefaultWriteFor(parsed, entry);
+            if (!entry.defaultWriteFor.isEmpty()) {
+                clearDefaultWriteClaimsFromOthers(cfg, name, entry.defaultWriteFor);
+            }
             changes.add("defaultWriteFor=" + entry.defaultWriteFor);
         }
         cfg.save(kompileHome);
         ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("action", "configured");
         out.set("changes", MAPPER.valueToTree(changes));
         out.set("source", entryToJson(name, entry));
+        if (updates.has("defaultWriteFor") && !entry.defaultWriteFor.isEmpty()) {
+            out.put("offlineStorageNotice", activeRemoteStorageNotice(name, entry.defaultWriteFor));
+        }
         return out;
     }
 
@@ -523,13 +550,25 @@ public final class HarnessSourceService {
             if (!src.isReadable()) {
                 throw new UnsupportedOperationException("Source '" + src.id() + "' is write-only.");
             }
-            Set<HarnessComponent> targetComps = (components == null || components.isEmpty())
-                    ? src.supportedComponents()
-                    : components;
+            boolean explicitComponents = components != null && !components.isEmpty();
+            Set<HarnessComponent> targetComps = explicitComponents
+                    ? components
+                    : src.supportedComponents();
             ArrayNode transferred = MAPPER.createArrayNode();
+            ArrayNode skipped = MAPPER.createArrayNode();
+            boolean pulledMemories = false;
             for (HarnessComponent comp : targetComps) {
                 if (!src.supportedComponents().contains(comp)) continue;
-                List<HarnessSource.SourceItem> items = src.list(comp, "");
+                List<HarnessSource.SourceItem> items;
+                try {
+                    items = src.list(comp, "");
+                } catch (IOException | IllegalArgumentException ex) {
+                    if (!explicitComponents && isUnexposedPeerComponentError(ex)) {
+                        skipped.add(comp.id());
+                        continue;
+                    }
+                    throw ex;
+                }
                 for (HarnessSource.SourceItem item : items) {
                     if (filterPaths != null && !filterPaths.isEmpty() && !filterPaths.contains(item.path())) {
                         continue;
@@ -538,6 +577,9 @@ public final class HarnessSourceService {
                     if (!dryRun) {
                         HarnessSource.SourceContent full = readAllLines(src, comp, item.path());
                         local.write(comp, destPath, full.content());
+                        if (comp == HarnessComponent.MEMORIES) {
+                            pulledMemories = true;
+                        }
                     }
                     transferred.addObject()
                             .put("component", comp.id())
@@ -545,6 +587,9 @@ public final class HarnessSourceService {
                             .put("localPath", destPath)
                             .put("action", dryRun ? "plan_pull" : "pulled");
                 }
+            }
+            if (!dryRun && pulledMemories) {
+                MemoryTool.reconcileIndexBestEffort(kompileHome.resolve(HarnessComponent.MEMORIES.localDirName()));
             }
             ObjectNode out = MAPPER.createObjectNode()
                     .put("ok", true)
@@ -554,6 +599,9 @@ public final class HarnessSourceService {
                     .put("dryRun", dryRun)
                     .put("itemCount", transferred.size());
             out.set("items", transferred);
+            if (!skipped.isEmpty()) {
+                out.set("skippedComponents", skipped);
+            }
             return out;
         }
     }
@@ -575,26 +623,39 @@ public final class HarnessSourceService {
             if (!dst.isWritable()) {
                 throw new UnsupportedOperationException("Source '" + dst.id() + "' is read-only.");
             }
-            Set<HarnessComponent> targetComps = (components == null || components.isEmpty())
-                    ? dst.supportedComponents()
-                    : components;
+            boolean explicitComponents = components != null && !components.isEmpty();
+            Set<HarnessComponent> targetComps = explicitComponents
+                    ? components
+                    : dst.supportedComponents();
             ArrayNode transferred = MAPPER.createArrayNode();
+            ArrayNode skipped = MAPPER.createArrayNode();
             for (HarnessComponent comp : targetComps) {
                 if (!dst.supportedComponents().contains(comp)) continue;
                 List<HarnessSource.SourceItem> items = local.list(comp, "");
+                boolean skippedComp = false;
                 for (HarnessSource.SourceItem item : items) {
                     if (filterPaths != null && !filterPaths.isEmpty() && !filterPaths.contains(item.path())) {
                         continue;
                     }
                     if (!dryRun) {
                         HarnessSource.SourceContent full = readAllLines(local, comp, item.path());
-                        dst.write(comp, item.path(), full.content());
+                        try {
+                            dst.write(comp, item.path(), full.content());
+                        } catch (IOException | IllegalArgumentException ex) {
+                            if (!explicitComponents && isUnexposedPeerComponentError(ex)) {
+                                skipped.add(comp.id());
+                                skippedComp = true;
+                                break;
+                            }
+                            throw ex;
+                        }
                     }
                     transferred.addObject()
                             .put("component", comp.id())
                             .put("path", item.path())
                             .put("action", dryRun ? "plan_push" : "pushed");
                 }
+                if (skippedComp) continue;
             }
             ObjectNode out = MAPPER.createObjectNode()
                     .put("ok", true)
@@ -604,21 +665,116 @@ public final class HarnessSourceService {
                     .put("dryRun", dryRun)
                     .put("itemCount", transferred.size());
             out.set("items", transferred);
+            if (!skipped.isEmpty()) {
+                out.set("skippedComponents", skipped);
+            }
             return out;
         }
     }
 
-    /** Resolves the configured default write source for a component, if any. */
+    /** Resolves the configured default write source for a component, if any (null = local disk default). */
     public String defaultWriteSourceFor(HarnessComponent component) throws IOException {
+        if (component == null || !Files.isRegularFile(HarnessSourceConfig.configFile(kompileHome))) {
+            return null;
+        }
         HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
+        String bestName = null;
+        int bestPriority = Integer.MAX_VALUE;
         for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
             HarnessSourceConfig.SourceEntry se = e.getValue();
             if (se == null || !se.allowsWrite() || se.defaultWriteFor == null) continue;
             if (se.defaultWriteFor.stream().anyMatch(c -> component.id().equalsIgnoreCase(c))) {
-                return e.getKey();
+                if (bestName == null || se.priority < bestPriority) {
+                    bestName = e.getKey();
+                    bestPriority = se.priority;
+                }
             }
         }
-        return null;
+        return bestName;
+    }
+
+    /** Convenience lookup returning the configured remote write override for {@code component}, or null for local disk. */
+    public static String resolveDefaultWriteSource(Path kompileHome, HarnessComponent component) {
+        if (kompileHome == null || component == null) return null;
+        try {
+            return new HarnessSourceService(kompileHome, null).defaultWriteSourceFor(component);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /** Actionable fail-closed guidance when a configured remote write target is unreachable or rejects a write. */
+    public static String offlineStorageGuidance(HarnessComponent component, String sourceId, String detail) {
+        String comp = component != null ? component.id() : "component";
+        String reason = (detail == null || detail.isBlank()) ? "target unavailable" : detail.trim();
+        return "Remote write target '" + sourceId + "' for '" + comp + "' failed (" + reason + "). "
+                + "Local fallback is disabled while a remote write override is active. "
+                + "For offline chat (for example with a local model), switch storage back to local with: "
+                + "`kompile sources config " + sourceId + " default_write_for=none` "
+                + "(or pass `source=local` for a one-off local write).";
+    }
+
+    public static String activeRemoteStorageNotice(String sourceId, List<String> components) {
+        return "Remote write override active: " + String.join(", ", components) + " -> source '" + sourceId
+                + "' (reduces local disk usage on this host; transcripts offload on session close and prune locally). "
+                + "If you want offline chat (for example with a local model), switch storage back to local via "
+                + "Sources & Peers or `kompile sources config " + sourceId + " default_write_for=none`.";
+    }
+
+    private static String activeRemoteStorageNotice(ObjectNode defaultWriteTargets) {
+        List<String> pairs = new ArrayList<>();
+        defaultWriteTargets.fields().forEachRemaining(e -> pairs.add(e.getKey() + " -> " + e.getValue().asText()));
+        return "Remote write overrides active (" + String.join(", ", pairs)
+                + "). Writes route to the remote source instead of local disk (transcripts offload on session close and prune locally). "
+                + "If you need offline chat (for example with a local model), reconfigure storage back to local via "
+                + "Sources & Peers or `kompile sources config <source> default_write_for=none`.";
+    }
+
+    private static List<String> normalizeDefaultWriteFor(List<String> raw, HarnessSourceConfig.SourceEntry entry) {
+        if (raw == null || raw.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<String> filtered = new ArrayList<>();
+        for (String item : raw) {
+            if (item == null) continue;
+            String trimmed = item.trim();
+            if (trimmed.isEmpty() || "none".equalsIgnoreCase(trimmed) || "local".equalsIgnoreCase(trimmed)
+                    || "off".equalsIgnoreCase(trimmed) || "clear".equalsIgnoreCase(trimmed)) {
+                continue;
+            }
+            filtered.add(trimmed);
+        }
+        if (filtered.isEmpty()) {
+            return new ArrayList<>();
+        }
+        if (HarnessSourceConfig.MODE_READ_ONLY.equalsIgnoreCase(entry.mode)
+                || HarnessSourceConfig.TYPE_EXTERNAL_HARNESS.equalsIgnoreCase(entry.type)
+                || HarnessSourceConfig.TYPE_GITHUB_RELEASES.equalsIgnoreCase(entry.type)) {
+            throw new IllegalArgumentException(
+                    "Cannot set defaultWriteFor on read-only source (mode=" + entry.mode + ", type=" + entry.type
+                            + "). Switch mode to read-write or write-only first.");
+        }
+        List<String> parsed = HarnessComponent.parseSet(filtered).stream().map(HarnessComponent::id).toList();
+        // Ensure claimed write components are also enabled on the source.
+        if (entry.components == null) {
+            entry.components = new ArrayList<>();
+        }
+        for (String comp : parsed) {
+            if (entry.components.stream().noneMatch(c -> c.equalsIgnoreCase(comp))) {
+                entry.components.add(comp);
+            }
+        }
+        return new ArrayList<>(parsed);
+    }
+
+    private static void clearDefaultWriteClaimsFromOthers(HarnessSourceConfig cfg, String ownerName, List<String> claimed) {
+        if (claimed == null || claimed.isEmpty()) return;
+        for (Map.Entry<String, HarnessSourceConfig.SourceEntry> other : cfg.sources.entrySet()) {
+            if (ownerName.equals(other.getKey())) continue;
+            HarnessSourceConfig.SourceEntry se = other.getValue();
+            if (se == null || se.defaultWriteFor == null || se.defaultWriteFor.isEmpty()) continue;
+            se.defaultWriteFor.removeIf(c -> claimed.stream().anyMatch(x -> x.equalsIgnoreCase(c)));
+        }
     }
 
     public static String formatStatusText(ObjectNode status) {
@@ -629,15 +785,23 @@ public final class HarnessSourceService {
             sb.append("  No configured sources yet.\n");
         } else {
             for (JsonNode s : sources) {
-                sb.append(String.format(Locale.ROOT, "  - %-18s [%-16s | %-10s | p=%d] ref=%s components=%s%s%n",
+                String writeTag = (s.has("defaultWriteFor") && s.path("defaultWriteFor").isArray()
+                        && !s.path("defaultWriteFor").isEmpty())
+                        ? " defaultWriteFor=" + s.path("defaultWriteFor") : "";
+                sb.append(String.format(Locale.ROOT, "  - %-18s [%-16s | %-10s | p=%d] ref=%s components=%s%s%s%n",
                         s.path("name").asText(),
                         s.path("type").asText(),
                         s.path("mode").asText(),
                         s.path("priority").asInt(100),
                         s.path("ref").asText(),
                         s.path("components"),
+                        writeTag,
                         s.path("enabled").asBoolean(true) ? "" : " (disabled)"));
             }
+        }
+        String notice = status.path("offlineStorageNotice").asText("");
+        if (!notice.isBlank()) {
+            sb.append("\nNote: ").append(notice).append('\n');
         }
         int unattached = status.path("discoveredUnattachedCount").asInt(0);
         if (unattached > 0) {
@@ -767,6 +931,13 @@ public final class HarnessSourceService {
             }
         }
         return out;
+    }
+
+    private static boolean isUnexposedPeerComponentError(Exception ex) {
+        String msg = ex == null || ex.getMessage() == null ? "" : ex.getMessage().toLowerCase(Locale.ROOT);
+        return msg.contains("component not exposed")
+                || msg.contains("component not allowed")
+                || msg.contains("does not enable component");
     }
 
     private static void closeAll(Map<String, HarnessSource> opened) {

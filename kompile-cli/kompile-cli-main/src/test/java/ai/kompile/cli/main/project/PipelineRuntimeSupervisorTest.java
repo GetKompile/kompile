@@ -1,5 +1,7 @@
 package ai.kompile.cli.main.project;
 
+import ai.kompile.app.subprocess.ManagedSubprocessLauncher.BackendPreference;
+import ai.kompile.app.subprocess.SubprocessPlacement;
 import ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -20,6 +22,39 @@ class PipelineRuntimeSupervisorTest {
     void reset() {
         PipelineRuntimeSupervisor.clearForTests();
         System.clearProperty(PipelineRuntimeSupervisor.IDLE_MILLIS_PROPERTY);
+        System.clearProperty(PipelineRuntimeSupervisor.PLACEMENT_PROPERTY);
+    }
+
+    @Test
+    void resolvesPlacementFromRuntimeRequirementsOrSystemProperty() {
+        UnifiedPipelineDefinition gpuDef = UnifiedPipelineDefinition.builder()
+                .pipelineId("p-gpu")
+                .runtimeRequirements(UnifiedPipelineDefinition.RuntimeRequirements.builder()
+                        .options(Map.of("pipelinePlacement", "gpu:1:8192"))
+                        .build())
+                .build();
+        SubprocessPlacement gpu = PipelineRuntimeSupervisor.resolvePlacement(gpuDef);
+        assertNotNull(gpu);
+        assertEquals(BackendPreference.GPU, gpu.backend());
+        assertEquals(1, gpu.deviceId());
+        assertEquals(8192L, gpu.maxDeviceMemoryBytes());
+
+        UnifiedPipelineDefinition typedDef = UnifiedPipelineDefinition.builder()
+                .pipelineId("p-typed")
+                .runtimeRequirements(UnifiedPipelineDefinition.RuntimeRequirements.builder()
+                        .backend("gpu")
+                        .device("2")
+                        .build())
+                .build();
+        SubprocessPlacement typed = PipelineRuntimeSupervisor.resolvePlacement(typedDef);
+        assertNotNull(typed);
+        assertEquals(BackendPreference.GPU, typed.backend());
+        assertEquals(2, typed.deviceId());
+
+        System.setProperty(PipelineRuntimeSupervisor.PLACEMENT_PROPERTY, "cpu");
+        SubprocessPlacement cpu = PipelineRuntimeSupervisor.resolvePlacement(definition("p-cpu"));
+        assertNotNull(cpu);
+        assertEquals(BackendPreference.CPU, cpu.backend());
     }
 
     @Test

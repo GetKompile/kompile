@@ -87,6 +87,7 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/reset", "Restart this session in a new process");
         COMMANDS.put("/reset-all", "Restart every active CLI chat session");
         COMMANDS.put("/restart", "Alias for /reset");
+        COMMANDS.put("/recover", "Recover conversation journal: reload from disk, fork to new session, or status");
         COMMANDS.put("/compact", "Summarize context; /compact reviewed prepares explicit scope retirement");
         COMMANDS.put("/auto-compact", "Configure automatic model-aware compaction");
         COMMANDS.put("/memory", "Show, search or compact memory");
@@ -125,6 +126,10 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/progress-reports", "Show the last n agent progress reports (default 1)");
         COMMANDS.put("/progress-reports-subagents", "Show the last n subagent progress reports (default 1)");
         COMMANDS.put("/test-milestones", "Recent session test milestones (auto capture + agent records)");
+        COMMANDS.put("/eval", "Agent evaluation suites: list, report, show, inspect, create, compare, trend, delete");
+        COMMANDS.put("/perf", "Performance harness: report, recommend, config, stats, reset");
+        COMMANDS.put("/gateway", "Tool Gateway & command guardrails: status, rules, reload, setup");
+        COMMANDS.put("/guardrails", "Alias for /gateway (Tool Gateway & command guardrails)");
 
         // Config & permissions
         COMMANDS.put("/config", "Show or edit configuration");
@@ -400,6 +405,10 @@ public class ChatCompleter implements Completer {
         SUB_ARGS.put("/loop-broadcast", loopArgs);
         SUB_ARGS.put("/compact", List.<String[]>of(
                 new String[]{"reviewed", "Prepare an exact older-scope review; apply the returned JSON explicitly"}));
+        SUB_ARGS.put("/recover", List.of(
+                new String[]{"reload", "Reload and repair the current session's journal from disk"},
+                new String[]{"fork", "Rescue current in-memory context into a brand-new session"},
+                new String[]{"status", "Show conversation journal health, free disk space, and last error"}));
         SUB_ARGS.put("/memory", List.of(
                 new String[]{"show", "Show loaded MEMORY.md content"},
                 new String[]{"search", "Search all memory sources"},
@@ -408,7 +417,8 @@ public class ChatCompleter implements Completer {
                 new String[]{"on", "Enable memory"},
                 new String[]{"off", "Disable memory"}));
         SUB_ARGS.put("/gc", List.of(
-                new String[]{"run", "Clean reversible targets (add --yes; targets: chats, trash, journals, logs, temp)"},
+                new String[]{"run", "Clean default targets (add --yes; targets: chats, logs, temp, session-tmp, process-output, aux-state, compress)"},
+                new String[]{"compress", "Losslessly compress pre-existing archives & legacy trees in place (add --yes)"},
                 new String[]{"chats", "Archive and pack old sessions (--older-than N; add --yes)"},
                 new String[]{"purge", "Delete packed archives past the grace period (IRREVERSIBLE; --grace N, --yes)"},
                 new String[]{"memory", "Report or apply the memory dedupe plan (add apply)"},
@@ -416,6 +426,31 @@ public class ChatCompleter implements Completer {
                 new String[]{"unpin", "Allow retention again: /gc unpin <session-id>"},
                 new String[]{"restore", "Restore an archived session: /gc restore <session-id>"},
                 new String[]{"help", "Show /gc usage"}));
+        SUB_ARGS.put("/eval", List.of(
+                new String[]{"list", "List known agent evaluation suites and latest pass/fail"},
+                new String[]{"report", "List recent evaluation runs (optional suite filter)"},
+                new String[]{"show", "Show detailed results for a run: /eval show <run-id>"},
+                new String[]{"inspect", "Validate and summarize a suite file: /eval inspect <file>"},
+                new String[]{"create", "Scaffold a new eval suite file: /eval create <file> [name]"},
+                new String[]{"compare", "Compare two runs side-by-side: /eval compare <a> <b>"},
+                new String[]{"trend", "Show pass-rate trend for a suite: /eval trend <suite>"},
+                new String[]{"delete", "Delete a stored run result: /eval delete <run-id>"},
+                new String[]{"help", "Show /eval usage"}));
+        SUB_ARGS.put("/perf", List.of(
+                new String[]{"report", "Cross-session model performance leaderboard"},
+                new String[]{"recommend", "Recommend best model for a task type"},
+                new String[]{"config", "Show performance harness configuration"},
+                new String[]{"stats", "Show current session performance metrics"},
+                new String[]{"reset", "Clear persisted performance data (add --yes)"},
+                new String[]{"help", "Show /perf usage"}));
+        List<String[]> gatewayArgs = List.of(
+                new String[]{"status", "Show Tool Gateway and Command Guardrail status"},
+                new String[]{"rules", "List configured Tool Gateway and Command Guardrail rules"},
+                new String[]{"reload", "Reload Tool Gateway config and rules live"},
+                new String[]{"setup", "Launch interactive Tool Gateway configuration wizard"},
+                new String[]{"help", "Show /gateway usage"});
+        SUB_ARGS.put("/gateway", gatewayArgs);
+        SUB_ARGS.put("/guardrails", gatewayArgs);
         SUB_ARGS.put("/extension", List.of(
                 new String[]{"list", "List composed and installed extensions"},
                 new String[]{"inspect", "Inspect an extension by id: /extension inspect <id> [--json]"},

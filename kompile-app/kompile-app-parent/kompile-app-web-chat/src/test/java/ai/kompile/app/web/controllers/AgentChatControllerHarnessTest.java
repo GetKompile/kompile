@@ -281,10 +281,10 @@ class AgentChatControllerHarnessTest {
     }
 
     @Test
-    void harnessSseTimeoutOutlivesTheBoundedCliTurn() {
-        assertEquals(TimeUnit.SECONDS.toMillis(330), AgentChatController.harnessSseTimeout(0));
-        assertEquals(TimeUnit.SECONDS.toMillis(90), AgentChatController.harnessSseTimeout(60));
-        assertEquals(TimeUnit.SECONDS.toMillis(1_830), AgentChatController.harnessSseTimeout(9_999));
+    void harnessSseTimeoutDoesNotDropActiveTurns() {
+        assertEquals(-1L, AgentChatController.harnessSseTimeout(0));
+        assertEquals(-1L, AgentChatController.harnessSseTimeout(60));
+        assertEquals(-1L, AgentChatController.harnessSseTimeout(9_999));
     }
 
     private static MockHttpServletRequest loopbackRequest() {

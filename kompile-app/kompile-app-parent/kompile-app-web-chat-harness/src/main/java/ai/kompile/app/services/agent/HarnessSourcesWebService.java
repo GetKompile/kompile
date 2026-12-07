@@ -37,7 +37,10 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -73,7 +76,12 @@ public class HarnessSourcesWebService {
             "chat", "chat-harness", "serving", "runtime", "harness", "cli-all", "all");
     private static final int DEFAULT_TIMEOUT_SECONDS = 30;
     private static final int ARTIFACT_TRANSFER_TIMEOUT_SECONDS = 600;
+    private static final long READ_CACHE_TTL_MS = 8_000L;
+    private static final int MAX_READ_CACHE_ENTRIES = 64;
+    private static final Set<String> WORKER_ELIGIBLE_ROOTS = Set.of("sources", "explain", "peer");
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+
+    private record CachedNode(ObjectNode value, long expiresAtMs) { }
 
     @FunctionalInterface
     public interface CommandRunner {
@@ -90,33 +98,50 @@ public class HarnessSourcesWebService {
     private final CommandRunner runner;
     private final DetachedLauncher detachedLauncher;
     private final Path kompileHome;
+    private final boolean enableReadCache;
+    private final boolean useWarmWorker;
+    private final Map<String, CachedNode> readCache = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<ObjectNode>> inFlightReads = new ConcurrentHashMap<>();
     private final AtomicReference<Process> managedListenerProcess = new AtomicReference<>();
     private final AtomicReference<Thread> listenerShutdownHook = new AtomicReference<>();
+    @Autowired(required = false) private HarnessAuthWebService authWorker;
 
     @Autowired
     public HarnessSourcesWebService() {
-        this(HarnessSourcesWebService::runViaResolvedLauncher, HarnessSourcesWebService::launchDetachedViaResolvedLauncher, null);
+        this(HarnessSourcesWebService::runViaResolvedLauncher,
+                HarnessSourcesWebService::launchDetachedViaResolvedLauncher, null, true, true);
     }
 
     public HarnessSourcesWebService(CommandRunner runner, Path kompileHome) {
-        this(runner, HarnessSourcesWebService::launchDetachedViaResolvedLauncher, kompileHome);
+        this(runner, HarnessSourcesWebService::launchDetachedViaResolvedLauncher, kompileHome, false, false);
     }
 
     public HarnessSourcesWebService(CommandRunner runner, DetachedLauncher detachedLauncher, Path kompileHome) {
+        this(runner, detachedLauncher, kompileHome, false, false);
+    }
+
+    HarnessSourcesWebService(CommandRunner runner, DetachedLauncher detachedLauncher, Path kompileHome,
+                             boolean enableReadCache, boolean useWarmWorker) {
         this.runner = runner;
         this.detachedLauncher = detachedLauncher;
         this.kompileHome = kompileHome;
+        this.enableReadCache = enableReadCache;
+        this.useWarmWorker = useWarmWorker;
+    }
+
+    void setAuthWorker(HarnessAuthWebService authWorker) {
+        this.authWorker = authWorker;
     }
 
     public ObjectNode status() throws IOException {
-        ObjectNode out = runJson(List.of("sources", "status", "--json"));
+        ObjectNode out = runCachedReadJson(List.of("sources", "status", "--json"));
         out.set("availableComponents", MAPPER.valueToTree(AVAILABLE_COMPONENTS));
         out.set("availableTypes", MAPPER.valueToTree(AVAILABLE_TYPES));
         return out;
     }
 
     public ObjectNode discover() throws IOException {
-        return runJson(List.of("sources", "discover", "--json"));
+        return runCachedReadJson(List.of("sources", "discover", "--json"));
     }
 
     public ObjectNode explain(String section, boolean probePeers) throws IOException {
@@ -129,7 +154,7 @@ public class HarnessSourcesWebService {
         if (probePeers) {
             args.add("--probe-peers");
         }
-        return runJson(args);
+        return runCachedReadJson(args);
     }
 
     public ObjectNode autoAttach(boolean apply) throws IOException {
@@ -143,6 +168,13 @@ public class HarnessSourcesWebService {
     public ObjectNode addSource(String name, String type, String ref, String mode,
                                 List<String> components, Integer priority, String prefix,
                                 Boolean autoIncludeInSearch, String description) throws IOException {
+        return addSource(name, type, ref, mode, components, priority, prefix, autoIncludeInSearch, null, description);
+    }
+
+    public ObjectNode addSource(String name, String type, String ref, String mode,
+                                List<String> components, Integer priority, String prefix,
+                                Boolean autoIncludeInSearch, List<String> defaultWriteFor,
+                                String description) throws IOException {
         String validName = validateName(name, "name");
         String validType = validateToken(type, "type");
         if (ref == null || ref.isBlank()) {
@@ -172,6 +204,9 @@ public class HarnessSourcesWebService {
         if (autoIncludeInSearch != null) {
             args.add("auto_search=" + autoIncludeInSearch);
         }
+        if (defaultWriteFor != null && !defaultWriteFor.isEmpty()) {
+            args.add("default_write_for=" + String.join(",", validateComponents(defaultWriteFor)));
+        }
         if (description != null && !description.isBlank()) {
             args.add("description=" + cleanValue(description, "description"));
         }
@@ -181,6 +216,13 @@ public class HarnessSourcesWebService {
     public ObjectNode configureSource(String name, Boolean enabled, String mode,
                                       List<String> components, Integer priority,
                                       String prefix, Boolean autoIncludeInSearch) throws IOException {
+        return configureSource(name, enabled, mode, components, priority, prefix, autoIncludeInSearch, null);
+    }
+
+    public ObjectNode configureSource(String name, Boolean enabled, String mode,
+                                      List<String> components, Integer priority,
+                                      String prefix, Boolean autoIncludeInSearch,
+                                      List<String> defaultWriteFor) throws IOException {
         List<String> args = new ArrayList<>(List.of("sources", "config", validateName(name, "name"), "--json"));
         if (enabled != null) args.add("enabled=" + enabled);
         if (mode != null && !mode.isBlank()) {
@@ -196,6 +238,11 @@ public class HarnessSourcesWebService {
         if (priority != null) args.add("priority=" + priority);
         if (prefix != null) args.add("prefix=" + cleanValue(prefix, "prefix"));
         if (autoIncludeInSearch != null) args.add("auto_search=" + autoIncludeInSearch);
+        if (defaultWriteFor != null) {
+            args.add("default_write_for=" + (defaultWriteFor.isEmpty()
+                    ? "none"
+                    : String.join(",", validateComponents(defaultWriteFor))));
+        }
         return runJson(args);
     }
 
@@ -359,7 +406,7 @@ public class HarnessSourcesWebService {
     }
 
     public ObjectNode listPeers() throws IOException {
-        ObjectNode list = runJson(List.of("peer", "list"));
+        ObjectNode list = runCachedReadJson(List.of("peer", "list"));
         if (!list.has("localIdentityInitialized")) {
             Path home = effectiveHome();
             Path idDir = home.resolve("peer").resolve("identity");
@@ -548,7 +595,7 @@ public class HarnessSourcesWebService {
     }
 
     public ObjectNode peerListenerStatus() throws IOException {
-        ObjectNode out = runJson(List.of("peer", "local_status"));
+        ObjectNode out = runCachedReadJson(List.of("peer", "local_status"));
         out.set("availableListenerComponents", MAPPER.valueToTree(AVAILABLE_LISTENER_COMPONENTS));
         String logPath = out.path("logFile").asText("");
         if (!logPath.isBlank()) {
@@ -660,6 +707,7 @@ public class HarnessSourcesWebService {
                 throw new IOException("Interrupted waiting for peer listener startup", e);
             }
         }
+        readCache.clear();
         ObjectNode after = peerListenerStatus();
         if (!after.path("listening").asBoolean(false)) {
             String tail = readManagedLogTail(logFile, 40);
@@ -878,12 +926,67 @@ public class HarnessSourcesWebService {
         return runJson(args);
     }
 
+    private ObjectNode runCachedReadJson(List<String> args) throws IOException {
+        if (!enableReadCache) {
+            return runJsonInternal(args, DEFAULT_TIMEOUT_SECONDS, true);
+        }
+        String key = String.join("\0", args);
+        long now = System.currentTimeMillis();
+        CachedNode cached = readCache.get(key);
+        if (cached != null && now < cached.expiresAtMs()) {
+            return cached.value().deepCopy();
+        }
+        CompletableFuture<ObjectNode> probe = new CompletableFuture<>();
+        CompletableFuture<ObjectNode> existing = inFlightReads.putIfAbsent(key, probe);
+        if (existing != null) {
+            try {
+                return existing.join().deepCopy();
+            } catch (RuntimeException ignored) {
+                // Fall through to execute directly.
+            }
+        }
+        try {
+            ObjectNode result = runJsonInternal(args, DEFAULT_TIMEOUT_SECONDS, true);
+            if (result != null && result.path("ok").asBoolean(true)) {
+                if (readCache.size() >= MAX_READ_CACHE_ENTRIES) {
+                    readCache.clear();
+                }
+                readCache.put(key, new CachedNode(result.deepCopy(), System.currentTimeMillis() + READ_CACHE_TTL_MS));
+            }
+            probe.complete(result);
+            return result.deepCopy();
+        } catch (IOException | RuntimeException failure) {
+            probe.completeExceptionally(failure);
+            throw failure;
+        } finally {
+            inFlightReads.remove(key, probe);
+        }
+    }
+
     private ObjectNode runJson(List<String> args) throws IOException {
         return runJson(args, DEFAULT_TIMEOUT_SECONDS);
     }
 
     private ObjectNode runJson(List<String> args, int timeoutSeconds) throws IOException {
-        CommandOutcome outcome = runner.run(args, timeoutSeconds);
+        // Any direct non-cached call (add/remove/sync/pull/push/listener control) clears the read cache.
+        ObjectNode out = runJsonInternal(args, timeoutSeconds, timeoutSeconds <= DEFAULT_TIMEOUT_SECONDS);
+        readCache.clear();
+        return out;
+    }
+
+    private ObjectNode runJsonInternal(List<String> args, int timeoutSeconds, boolean allowWorker) throws IOException {
+        CommandOutcome outcome = null;
+        if (allowWorker && useWarmWorker && authWorker != null
+                && args != null && !args.isEmpty()
+                && WORKER_ELIGIBLE_ROOTS.contains(args.get(0).trim().toLowerCase(Locale.ROOT))) {
+            HarnessAuthWebService.CliWorkerResult warm = authWorker.runCliCommand(args, timeoutSeconds);
+            if (warm != null) {
+                outcome = new CommandOutcome(warm.exitCode(), warm.stdout(), warm.stderr());
+            }
+        }
+        if (outcome == null) {
+            outcome = runner.run(args, timeoutSeconds);
+        }
         ObjectNode parsed = extractJsonObject(outcome.stdout());
         if (parsed != null) {
             if (!parsed.has("ok")) {

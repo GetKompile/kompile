@@ -21,6 +21,25 @@
 
     <!-- Cost & Usage interactive CLI query runner -->
     <ng-container *ngIf="activeId === 'cost'">
+      <div class="dashboard-chips" role="group" aria-label="Quota & cost presets" data-testid="cost-presets">
+        <button mat-stroked-button type="button" data-testid="cost-preset-overview"
+                [color]="!costQuota && !costBy ? 'primary' : undefined"
+                [class.chip-active]="!costQuota && !costBy"
+                (click)="applyCostPreset('overview')">Overview (24h)</button>
+        <button mat-stroked-button type="button" data-testid="cost-preset-quota-sessions"
+                [color]="costQuota && !costBy ? 'primary' : undefined"
+                [class.chip-active]="costQuota && !costBy"
+                (click)="applyCostPreset('quota-sessions')">Quota by session (7d)</button>
+        <button mat-stroked-button type="button" data-testid="cost-preset-quota-models"
+                [color]="costQuota && costBy === 'model' ? 'primary' : undefined"
+                [class.chip-active]="costQuota && costBy === 'model'"
+                (click)="applyCostPreset('quota-models')">Quota by model (7d)</button>
+        <button mat-stroked-button type="button" data-testid="cost-preset-quota-subagents"
+                [color]="costQuota && costBy === 'subagent' ? 'primary' : undefined"
+                [class.chip-active]="costQuota && costBy === 'subagent'"
+                (click)="applyCostPreset('quota-subagents')">Quota by subagent (7d)</button>
+      </div>
+
       <form class="insights-query" (ngSubmit)="runCostQuery()" data-testid="cost-query-form">
         <mat-form-field appearance="outline" class="window-field">
           <mat-label>Window / Span</mat-label>
@@ -40,11 +59,16 @@
             <mat-option value="">All requests</mat-option>
             <mat-option value="main">Main chats only</mat-option>
             <mat-option value="subagents">Subagents only</mat-option>
+            <mat-option value="judge">Judge only</mat-option>
           </mat-select>
         </mat-form-field>
         <mat-form-field appearance="outline" class="directory-field">
           <mat-label>Project directory</mat-label>
           <input matInput name="costDirectory" [(ngModel)]="workingDirectory" placeholder="Default workspace">
+          <button mat-icon-button matSuffix type="button" (click)="browseProjectDirectory()"
+                  aria-label="Browse project directory" title="Browse host directories">
+            <mat-icon>folder_open</mat-icon>
+          </button>
         </mat-form-field>
         <div class="query-actions">
           <button mat-raised-button color="primary" type="submit" data-testid="cost-run" [disabled]="costLoading">
@@ -53,6 +77,8 @@
           <button mat-stroked-button type="button" data-testid="usage-run" (click)="runUsageQuery()" [disabled]="usageLoading">
             Refresh Vendor Usage
           </button>
+          <mat-checkbox name="costQuota" data-testid="cost-quota"
+                        [(ngModel)]="costQuota" (change)="runCostQuery()">Quota report</mat-checkbox>
           <mat-checkbox name="costAllProjects" data-testid="cost-all-projects"
                         [(ngModel)]="costAllProjects" (change)="runCostQuery()">All projects</mat-checkbox>
         </div>
@@ -106,44 +132,107 @@
       </section>
     </ng-container>
 
-    <!-- CLI /dashboard query runner -->
+    <!-- CLI /dashboard query runner (structured cards, charts & tables matching Cost & Usage) -->
     <ng-container *ngIf="activeId === 'dashboard'">
       <div class="dashboard-chips" role="group" aria-label="CLI dashboard topics" data-testid="dashboard-topic-chips">
         <button *ngFor="let t of dashboardTopics" mat-stroked-button type="button"
                 [color]="dashboardTopic === t.id ? 'primary' : undefined"
                 [class.chip-active]="dashboardTopic === t.id"
                 [attr.data-dashboard-topic]="t.id"
+                [title]="t.about"
                 (click)="selectDashboardTopic(t.id)">
           {{ t.label }}
         </button>
       </div>
+
       <form class="insights-query" (ngSubmit)="runDashboardQuery()" data-testid="dashboard-query-form">
-        <mat-form-field appearance="outline" class="question-field">
-          <mat-label>Arguments / Filter</mat-label>
-          <input matInput name="dashboardArgs" data-testid="dashboard-args"
-                 [(ngModel)]="dashboardArgs" placeholder="e.g. last 7 days, tokens, limit:20">
-          <mat-hint>Runs <code>{{ dashboardCommandPreview }}</code> via the Kompile CLI harness</mat-hint>
+        <mat-form-field *ngIf="activeDashboardTopic.supportsWindow" appearance="outline" class="window-field">
+          <mat-label>Window / Span</mat-label>
+          <mat-select name="dashboardSpan" data-testid="dashboard-span" [(ngModel)]="dashboardSpan"
+                      (selectionChange)="runDashboardQuery()">
+            <mat-option *ngFor="let opt of dashboardWindows" [value]="opt.value">{{ opt.label }}</mat-option>
+          </mat-select>
         </mat-form-field>
-        <mat-form-field appearance="outline" class="window-field">
-          <mat-label>Session ID (optional)</mat-label>
-          <input matInput name="dashboardSession" [(ngModel)]="dashboardSession" placeholder="optional">
+        <mat-form-field *ngIf="dashboardTopic === 'tools'" appearance="outline" class="window-field">
+          <mat-label>View mode</mat-label>
+          <mat-select name="dashboardToolsMode" data-testid="dashboard-tools-mode" [(ngModel)]="dashboardToolsMode"
+                      (selectionChange)="runDashboardQuery()">
+            <mat-option value="">Counts &amp; latency</mat-option>
+            <mat-option value="tokens">Tool tokens</mat-option>
+          </mat-select>
+        </mat-form-field>
+        <mat-form-field *ngIf="dashboardTopic === 'timeline'" appearance="outline" class="window-field">
+          <mat-label>Timeline source</mat-label>
+          <mat-select name="dashboardTimelineMode" data-testid="dashboard-timeline-mode" [(ngModel)]="dashboardTimelineMode"
+                      (selectionChange)="runDashboardQuery()">
+            <mat-option value="tokens">Project token timeline</mat-option>
+            <mat-option value="session">Session activity journal</mat-option>
+          </mat-select>
         </mat-form-field>
         <mat-form-field appearance="outline" class="directory-field">
           <mat-label>Project directory</mat-label>
           <input matInput name="dashboardDirectory" [(ngModel)]="workingDirectory" placeholder="Default workspace">
+          <button mat-icon-button matSuffix type="button" (click)="browseProjectDirectory()"
+                  aria-label="Browse project directory" title="Browse host directories">
+            <mat-icon>folder_open</mat-icon>
+          </button>
         </mat-form-field>
         <div class="query-actions">
           <button mat-raised-button color="primary" type="submit" data-testid="dashboard-run" [disabled]="dashboardLoading">
             Run Dashboard Query
           </button>
+          <button mat-stroked-button type="button" data-testid="dashboard-refresh" (click)="runDashboardQuery()"
+                  [disabled]="dashboardLoading">
+            Refresh
+          </button>
         </div>
       </form>
-      <mat-progress-bar *ngIf="dashboardLoading" mode="indeterminate"></mat-progress-bar>
-      <p *ngIf="dashboardError" class="insights-error" role="alert">{{ dashboardError }}</p>
-      <section *ngIf="dashboardResult?.ok" class="insights-report" data-testid="dashboard-report">
-        <h2 class="report-headline"><code>{{ dashboardResult!.command }}</code></h2>
-        <pre class="report-text">{{ dashboardResult!.text }}</pre>
-        <p *ngIf="dashboardReadAt" class="insights-meta">Read at {{ dashboardReadAt | date:'HH:mm:ss' }}</p>
+
+      <details class="cost-filters-box">
+        <summary>Filters &amp; advanced arguments (<code>{{ dashboardCommandPreview }}</code>)</summary>
+        <div class="insights-query cost-filter-grid">
+          <mat-form-field appearance="outline">
+            <mat-label>Session ID (optional)</mat-label>
+            <input matInput name="dashboardSession" data-testid="dashboard-session"
+                   [(ngModel)]="dashboardSession" placeholder="All project sessions when empty">
+          </mat-form-field>
+          <mat-form-field *ngIf="dashboardTopic === 'tools' || dashboardTopic === 'tokens'" appearance="outline">
+            <mat-label>tool:</mat-label>
+            <input matInput name="dashboardToolFilter" [(ngModel)]="dashboardToolFilter" placeholder="e.g. bash, read">
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="question-field">
+            <mat-label>Extra /dashboard arguments</mat-label>
+            <input matInput name="dashboardArgs" data-testid="dashboard-args"
+                   [(ngModel)]="dashboardArgs" placeholder="e.g. last 7 days, limit:20">
+          </mat-form-field>
+          <div class="query-actions">
+            <button mat-stroked-button color="primary" type="button" (click)="runDashboardQuery()"
+                    [disabled]="dashboardLoading">Apply Filters</button>
+          </div>
+        </div>
+      </details>
+
+      <section class="cost-card" data-testid="dashboard-report-card">
+        <div class="card-head-inline">
+          <h2>{{ activeDashboardTopic.label }} Dashboard (<code>{{ dashboardResult?.command || dashboardCommandPreview }}</code>)</h2>
+          <span *ngIf="dashboardReadAt" class="insights-meta">Read at {{ dashboardReadAt | date:'HH:mm:ss' }}</span>
+        </div>
+        <p class="insights-meta" style="margin-top: 0; margin-bottom: 10px;">{{ activeDashboardTopic.about }}</p>
+        <mat-progress-bar *ngIf="dashboardLoading" mode="indeterminate"></mat-progress-bar>
+        <p *ngIf="dashboardError" class="insights-error" role="alert">{{ dashboardError }}</p>
+        <div *ngIf="dashboardResult?.ok" data-testid="dashboard-report">
+          <app-dashboard-report
+            [topic]="dashboardTopic"
+            [command]="dashboardResult!.command"
+            [text]="dashboardResult!.text"
+            [data]="dashboardResult!.data"
+            [selectedCall]="dashboardCallFilter"
+            (topicSelected)="selectDashboardTopic($event)"
+            (toolFilterSelected)="onDashboardToolFilter($event)"
+            (toolPageSelected)="onDashboardToolPage($event)"
+            (contentPageRequested)="readDashboardContentPage($event)">
+          </app-dashboard-report>
+        </div>
       </section>
     </ng-container>
 
@@ -166,6 +255,10 @@
       <mat-form-field appearance="outline" class="directory-field">
         <mat-label>Project directory</mat-label>
         <input matInput name="workingDirectory" data-testid="insights-directory" [(ngModel)]="workingDirectory">
+        <button mat-icon-button matSuffix type="button" (click)="browseProjectDirectory()"
+                aria-label="Browse project directory" title="Browse host directories">
+          <mat-icon>folder_open</mat-icon>
+        </button>
         <mat-hint>Empty reads the project this chat is bound to</mat-hint>
       </mat-form-field>
       <div class="query-actions">

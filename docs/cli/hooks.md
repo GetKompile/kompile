@@ -35,27 +35,13 @@ Prefix operations with `project` or `global`; mutations and `get` default to
 replaces that entry's handlers with a single command; changing only `timeout`
 updates all its command handlers. You can also edit the JSON files directly.
 
-### MCP tool for agents
+### Managing hooks conversationally with an agent
 
-The `hooks` tool is in the `workflow` tool group:
+You do not need to hand-craft hook JSON — just ask the agent inside chat:
 
-```json
-{
-  "action": "add",
-  "scope": "project",
-  "event": "PreToolUse",
-  "matcher": "^(write|edit)$",
-  "command": "./scripts/check-edit.sh",
-  "timeout": 30,
-  "confirmed": true
-}
-```
+> *"Add a project `PreToolUse` hook on `write` and `edit` that runs `./scripts/check-edit.sh` with a 30-second timeout."*
 
-Actions: `list`, `get`, `add`, `edit` (alias `update`), `delete`, `enable`, `disable`. `id` is
-required except for `list`/`add`. Mutations require `confirmed: true` **after
-explicit user authorization**, plus the `hooks` permission. Delegated children
-may inspect hooks but cannot modify them. The human `/hooks` command supplies
-confirmation for the explicitly requested operation.
+After you confirm, the agent calls the `hooks` tool (`list`, `get`, `add`, `edit`/`update`, `delete`, `enable`, `disable`). Mutations always require explicit user confirmation (`confirmed=true`) plus the `hooks` permission. Delegated children may inspect hooks but cannot modify them. The human `/hooks` command supplies confirmation for the explicitly requested operation.
 
 ## Configuration
 
@@ -66,27 +52,8 @@ Both scopes run, global first; project entries do not override global entries.
 Matching handlers run sequentially in file order. Any before-hook denial stops
 execution, so a later `allow` cannot override it. Configuration is snapshotted
 once per invocation. Updates use atomic replacement and cooperative cross-process
-file locks. Handwritten entries without IDs receive deterministic derived IDs;
-management persists a stable ID when editing them.
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "id": "check-project-edits",
-        "matcher": "^(write|edit)$",
-        "enabled": true,
-        "hooks": [
-          {"type": "command", "command": "./scripts/check-edit.sh", "timeout": 30}
-        ]
-      }
-    ],
-    "PostToolUse": [],
-    "PostToolUseFailure": []
-  }
-}
-```
+file locks. Each entry records a stable `id`, a tool-ID `matcher` regex, `enabled`
+flag, and one or more command handlers (`command`, `timeout`).
 
 Matchers are case-sensitive regular expressions against **Kompile tool IDs**,
 not arguments or Claude's `Bash(...)` permission expressions. Empty/omitted
@@ -99,41 +66,28 @@ same host invocation do not double-fire hooks.
 ## Handler protocol
 
 Commands execute in the working directory using `bash -c` on Unix or
-`cmd.exe /c` on Windows. Input is one JSON object on stdin; tool arguments are
-never interpolated into the command string:
+`cmd.exe /c` on Windows. Kompile passes a single JSON payload on **stdin** (never
+interpolating tool arguments into the shell command string) containing
+`hook_event_name`, `session_id`, `cwd`, `tool_name`, and `tool_input` — plus
+`tool_response` (`title`, `output`, `metadata`) for `PostToolUse`, or `error` and
+`is_interrupt` for `PostToolUseFailure`.
 
-```json
-{
-  "hook_event_name": "PreToolUse",
-  "session_id": "...",
-  "cwd": "/project",
-  "tool_name": "write",
-  "tool_input": {"file_path": "example.txt", "content": "..."}
-}
-```
-
-`PostToolUse` adds `tool_response` (`title`, `output`, `metadata`).
-`PostToolUseFailure` adds `error` and `is_interrupt`.
 Environment: `KOMPILE_PROJECT_DIR`, `CLAUDE_PROJECT_DIR`, `KOMPILE_SESSION_ID`.
 Nested hosts inherit `KOMPILE_HOOK_RUNNING=1` to avoid recursive hook execution.
 Daemon connections carry this marker per client; it never disables hooks for other clients.
 
 - Exit `0`: proceed. Plain stdout is feedback; stdout beginning with `{` or `[` is
-  parsed as protocol JSON. Put diagnostic messages on stderr.
+  parsed as structured hook protocol JSON (`hookSpecificOutput` with
+  `permissionDecision: "allow" | "deny" | "ask"`, `permissionDecisionReason`,
+  `continue: false`, `additionalContext`, or `systemMessage`). Put diagnostic
+  messages on stderr.
 - Exit `2`: block a before-hook and return its stderr reason.
 - Other nonzero exits, invalid configuration/protocol, launch errors and timeouts
   **also fail closed before execution**. This intentionally differs from Claude
   Code's non-blocking treatment of some hook errors.
-- Structured denial:
-
-  ```json
-  {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Approval required"}}
-  ```
-
 - `allow` only proceeds to existing tool permission checks; it never grants extra
   authority. `ask` holds the call with an error for explicit user handling; it does
-  not synthesize a vendor permission dialog. `continue:false` also stops a before-hook.
-  `additionalContext` and `systemMessage` are returned as feedback.
+  not synthesize a vendor permission dialog.
 - Post-hook failures/denials are reported alongside the actual tool result; they
   cannot undo a completed operation or turn success into a tool failure.
 

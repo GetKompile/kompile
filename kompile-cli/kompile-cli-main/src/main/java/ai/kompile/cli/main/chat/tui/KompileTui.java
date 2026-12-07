@@ -36,6 +36,7 @@ import java.io.OutputStream;
 import java.io.PrintStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -174,6 +175,7 @@ public class KompileTui {
         private String displayTool = "";
         private String displaySummary = "";
         private boolean displayError;
+        private Instant displayTimestamp;
 
         private TranscriptEntry(String key, List<String> lines) {
             this.key = key;
@@ -1778,6 +1780,7 @@ public class KompileTui {
             if (block != null) {
                 matched.displayKind = block.kind(); matched.displayTool = block.toolName();
                 matched.displaySummary = block.summary(); matched.displayError = block.error();
+                matched.displayTimestamp = block.timestamp();
             }
             mainTranscriptLineCount += matched.lines.size();
             mainTranscriptSourceLineCount += matched.sourceLines.size();
@@ -1885,10 +1888,17 @@ public class KompileTui {
     private List<String> retainedInlineLines(TranscriptEntry entry) {
         ChatUiConfig.Policy policy = uiConfig.policy(entry.displayError ? "error" : entry.displayKind, entry.displayTool);
         if (policy.inline().equals("none") && !entry.displayError) return List.of();
-        if (policy.inline().equals("full")) return entry.sourceLines;
-        return entry.displaySummary.isBlank()
-                ? entry.sourceLines.stream().filter(line -> !line.isBlank()).findFirst().map(List::of).orElse(List.of())
-                : displayLines(entry.displaySummary);
+        if (policy.inline().equals("full")) {
+            if (entry.displayTimestamp == null || entry.sourceLines.isEmpty()) return entry.sourceLines;
+            return displayLines(renderer.attachMessageTimestamp(
+                    entry.displayKind, String.join("\n", entry.sourceLines), entry.displayTimestamp, false));
+        }
+        String summaryText = entry.displaySummary.isBlank()
+                ? entry.sourceLines.stream().filter(line -> !line.isBlank()).findFirst().orElse("")
+                : entry.displaySummary;
+        if (summaryText.isEmpty()) return List.of();
+        return displayLines(renderer.attachMessageTimestamp(
+                entry.displayKind, summaryText, entry.displayTimestamp, true));
     }
 
     private static List<String> displayLines(String text) { return text == null || text.isEmpty() ? List.of() : splitLines(text); }

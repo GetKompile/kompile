@@ -635,7 +635,15 @@ public final class SourcesTool implements CliTool {
                     case "auto_search", "auto_include_in_search", "autoincludeinsearch" ->
                             params.put("autoIncludeInSearch", Boolean.parseBoolean(v));
                     case "components", "component" -> addCsvArray(params, "components", v);
-                    case "default_write_for", "defaultwritefor" -> addCsvArray(params, "defaultWriteFor", v);
+                    case "default_write_for", "defaultwritefor" -> {
+                        if ("none".equalsIgnoreCase(v.trim()) || "local".equalsIgnoreCase(v.trim())
+                                || "off".equalsIgnoreCase(v.trim()) || "clear".equalsIgnoreCase(v.trim())
+                                || v.trim().isEmpty()) {
+                            params.putArray("defaultWriteFor");
+                        } else {
+                            addCsvArray(params, "defaultWriteFor", v);
+                        }
+                    }
                     default -> params.put(k, v);
                 }
             }

@@ -43,13 +43,9 @@ Before changing anything, ask the agent to summarize what is installed and activ
 
 > **Prompt:** *"Inspect my Kompile setup and explain how subagents, the Enforcer, the Judge, process limits, and LSP are currently configured."*
 
-**What the agent calls:**
+**What the harness does:** Runs `onboarding` (`explain`, section `all`) and returns a clean, secret-free summary of installed harnesses, auth routes, subagents, guardrails, LSP servers, and peers.
 
-```json
-{ "tool": "onboarding", "action": "explain", "section": "all" }
-```
-
-You can also ask about a single subsystem (`section`: `install`, `harnesses`, `auth`, `subagents`, `chat`, `harness`, `processes`, `enforcer`, `mcp`, `lsp`, `federation`, `sources`, or `commands`), or run `onboarding(action="inspect")` for a fast readiness summary.
+You can also ask about a single subsystem (`install`, `harnesses`, `auth`, `subagents`, `chat`, `harness`, `processes`, `enforcer`, `mcp`, `lsp`, `federation`, `sources`, or `commands`), or ask for a fast readiness summary.
 
 ---
 
@@ -63,48 +59,12 @@ You can configure every setting conversationally via **`onboarding(action="confi
 
 > **Prompt:** *"Cap subagents to at most 3 concurrent workers per session (6 globally), set a $2.00 cost budget and 20-minute active runtime limit per worker, ban opus and fable models, enable failover, preload only `read`, `grep`, `glob`, `edit`, and `write`, and preview the changes before applying."*
 
-**Step 1 — Dry-run preview (`dryRun=true`, default):**
+**What happens in two safe steps:**
 
-```json
-{
-  "tool": "onboarding",
-  "action": "configure",
-  "section": "subagents",
-  "dryRun": true,
-  "settings": {
-    "maxConcurrent": 6,
-    "maxConcurrentPerSession": 3,
-    "defaultCostBudgetUsd": 2.0,
-    "defaultWallClockMinutes": 20,
-    "bannedModels": ["*opus*", "*fable*"],
-    "failoverEnabled": true,
-    "preloadTools": ["read", "grep", "glob", "edit", "write"]
-  }
-}
-```
+1. **Dry-run preview (default):** The agent runs `onboarding` in preview mode (`dryRun=true`) and shows you the exact before/after diff for `maxConcurrent` (`6`), `maxConcurrentPerSession` (`3`), `defaultCostBudgetUsd` (`$2.00`), `defaultWallClockMinutes` (`20`), `bannedModels` (`*opus*`, `*fable*`), `failoverEnabled` (`true`), and `preloadTools` (`read`, `grep`, `glob`, `edit`, `write`) — without touching disk yet.
+2. **Apply after you confirm:** Once you reply *"Looks good, apply it"*, the agent commits the confirmed update cleanly to `~/.kompile/config/subagent-config.json` (reloading immediately for the next subagent dispatch).
 
-**Step 2 — After you approve the preview, the agent applies with `dryRun=false, confirmed=true`:**
-
-```json
-{
-  "tool": "onboarding",
-  "action": "configure",
-  "section": "subagents",
-  "dryRun": false,
-  "confirmed": true,
-  "settings": {
-    "maxConcurrent": 6,
-    "maxConcurrentPerSession": 3,
-    "defaultCostBudgetUsd": 2.0,
-    "defaultWallClockMinutes": 20,
-    "bannedModels": ["*opus*", "*fable*"],
-    "failoverEnabled": true,
-    "preloadTools": ["read", "grep", "glob", "edit", "write"]
-  }
-}
-```
-
-*(You can also ask the agent to pass `"applyRecommendedDefaults": true` to apply Kompile's starter subagent defaults in one step.)*
+*(You can also ask the agent to apply Kompile's recommended starter subagent defaults in one step.)*
 
 ### 2B. Complete Subagent Settings Reference
 
@@ -203,22 +163,9 @@ For long-running autonomous sessions, ask your agent to configure `/policy-enfor
 
 > **Prompt:** *"Add a project `PostToolUse` hook on `write` and `edit` that runs `./scripts/check-format.sh` with a 30-second timeout."*
 
-**What the agent calls (only after you confirm):**
+**What the harness does (only after you confirm):** Registers the project `PostToolUse` hook matching `^(write|edit)$` → `./scripts/check-format.sh` (`timeout: 30s`) via the `hooks` tool — no raw JSON needed.
 
-```json
-{
-  "tool": "hooks",
-  "action": "add",
-  "scope": "project",
-  "event": "PostToolUse",
-  "matcher": "^(write|edit)$",
-  "command": "./scripts/check-format.sh",
-  "timeout": 30,
-  "confirmed": true
-}
-```
-
-Hooks are stored cleanly in `.kompile/hooks.json` (`scope="project"`) or `~/.kompile/hooks.json` (`scope="global"`). Notice that the `hooks` tool itself is exempt from hook execution, so you can always ask the agent to `disable` or `delete` a misbehaving hook by ID.
+Hooks are stored cleanly in `.kompile/hooks.json` (project) or `~/.kompile/hooks.json` (global), and you can inspect or toggle them anytime with `/hooks`. Notice that the `hooks` tool itself is exempt from hook execution, so you can always ask the agent to disable or delete a misbehaving hook by ID.
 
 ### 4D. Steer the Judge for the Current Session (`judge_control`)
 

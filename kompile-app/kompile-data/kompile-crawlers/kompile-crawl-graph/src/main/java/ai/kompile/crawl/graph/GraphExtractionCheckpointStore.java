@@ -62,6 +62,16 @@ class GraphExtractionCheckpointStore {
     private static final TypeReference<Map<String, CheckpointEntry>> MAP_TYPE = new TypeReference<>() {};
 
     private final ObjectMapper mapper = JsonUtils.standardMapper();
+    private final Path explicitCheckpointFile;
+
+    GraphExtractionCheckpointStore() {
+        this(null);
+    }
+
+    GraphExtractionCheckpointStore(Path explicitCheckpointFile) {
+        this.explicitCheckpointFile = explicitCheckpointFile == null
+                ? null : explicitCheckpointFile.toAbsolutePath().normalize();
+    }
 
     Set<String> completedChunkKeys(Long factSheetId, GraphExtractionConfig config) {
         String fingerprint = configFingerprint(config);
@@ -202,6 +212,9 @@ class GraphExtractionCheckpointStore {
     }
 
     private Path checkpointFilePath(Long factSheetId) {
+        if (explicitCheckpointFile != null) {
+            return explicitCheckpointFile;
+        }
         String scope = factSheetId != null ? String.valueOf(factSheetId) : "global";
         return KompileHome.resolvedProjectDirectory().toPath()
                 .resolve(DATA_GRAPH_SUBDIR)

@@ -27,6 +27,7 @@ import { CommandConfigDialogComponent, CommandConfigDialogData } from '../comman
 import { CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult, CliAuthDialogTab } from '../cli-auth-dialog/cli-auth-dialog.component';
 import { ChatModelSelectorComponent } from '../chat-model-selector/chat-model-selector.component';
 import { isCostCommand } from '../cost-report/cost-report.component';
+import { isDashboardCommand } from '../dashboard-report/dashboard-report.component';
 import { ChatActivity, chatActivity, IDLE_CHAT_ACTIVITY } from '../chat-activity-indicator/chat-activity-indicator.component';
 import { groupHarnessProcesses, HarnessProcessGroup, HarnessProcessView, harnessAgentIdentity, harnessAgentUsage, harnessAgentDetails, isHarnessAgent } from './harness-processes';
 import { ChatHostContext, ChatHostEvent, ChatHostEventDetail, snapshotChatHostContext } from './chat-host-context';
@@ -106,12 +107,14 @@ const IMPORT_ERROR_SNACKBAR_DURATION_MS = 5_000;
 // Chat defaults and limits.
 const DEFAULT_API_AGENT_TEMPERATURE = 0.7;
 const DEFAULT_API_AGENT_MAX_TOKENS = 4_096;
-const DEFAULT_TIMEOUT_SECONDS = 5 * SECONDS_PER_MINUTE;
+const DEFAULT_TIMEOUT_SECONDS = 0;
 const ESTIMATED_CHARS_PER_TOKEN = 4;
 const DEFAULT_COMPACT_TRIGGER_RATIO = 0.8;
 const VIEWPORT_FILL_TOLERANCE_PX = 50;
 const SESSION_PREVIEW_MAX_CHARS = 50;
 const MAX_RENDER_CACHE_ENTRIES = 500;
+const MAX_RENDER_CACHE_CEILING = 4_000;
+const WORKSPACE_TRANSCRIPT_PAGE_SIZE = 50;
 const MAX_ATTACHMENTS_PER_TURN = 8;
 const MAX_ATTACHMENT_MIB = 5;
 const MAX_TOTAL_ATTACHMENT_MIB = 20;
@@ -203,7 +206,7 @@ interface ChatSession {
 })
 export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, AfterViewChecked, AfterViewInit {
   @Input() workingDirectory?: string;
-  @Input() workspaceChat?: { id: string; name: string };
+  @Input() workspaceChat?: { id: string; name: string; nativeSource?: string | null; framework?: string | null };
   /** Angular template owned by the host. Markdown never supplies templates/components. */
   @Input() toolPresentationTemplate?: TemplateRef<{ $implicit: ToolPresentation; toolCall?: ToolCallView }>;
   private presentationRegistrations: readonly ToolPresentationRegistration[] = [];
@@ -308,7 +311,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.modelSelector?.refreshModels();
   }
 
-  /** Open the CLI-backed Provider Accounts & Sign-In dialog and refresh models if credentials changed. */
+  /** Open the CLI-backed Provider Accounts & Sign-In dialog and refresh models/capabilities if credentials or paths changed. */
   openCliAuth(provider?: string, tab?: CliAuthDialogTab): void {
     if (!this.dialog) {
       this.cliAuthRequested.emit(provider || '');
@@ -321,8 +324,32 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }).afterClosed().subscribe(result => {
       if (result?.changed) {
         this.refreshModelCatalog();
+        this.refreshAgents();
       }
     });
+  }
+
+  get isSetupRequiredError(): boolean {
+    const msg = (this.agentsError || '').toLowerCase();
+    return msg.includes('chat --setup')
+      || msg.includes('no standard chat configuration')
+      || msg.includes('no chat provider configured')
+      || msg.includes('provider/model is incomplete');
+  }
+
+  get externalNativeSourceLabel(): string | null {
+    const src = (this.workspaceChat?.nativeSource || '').trim().toLowerCase();
+    if (!src) return null;
+    const labels: Record<string, string> = {
+      'agy': 'Antigravity',
+      'codex': 'Codex',
+      'claude-code': 'Claude Code',
+      'gemini': 'Gemini CLI',
+      'qwen': 'Qwen Code',
+      'opencode': 'OpenCode',
+      'pi': 'Pi'
+    };
+    return labels[src] || this.workspaceChat!.nativeSource!;
   }
 
   ngOnChanges(): void {
@@ -357,6 +384,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   isLoadingMore = false;
   hasMoreAbove = false;
   hasMoreBelow = false;
+  workspaceTranscriptStartIndex = 0;
+  workspaceTranscriptTotalTurns = 0;
+
+  get remainingOlderTurns(): number {
+    return Math.max(0, this.workspaceTranscriptStartIndex);
+  }
 
   // Track scroll state
   private lastScrollTop = 0;
@@ -509,13 +542,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   graphRagSearchType: string = 'LOCAL';
   graphRagMaxResults: number = 5;
 
-  // Timeout settings (0 = server-owned five-minute safety default)
+  // Timeout settings (0 = unlimited — turns run until the agent finishes or is stopped)
   timeoutSeconds: number = DEFAULT_TIMEOUT_SECONDS;
   timeoutOptions: { label: string; value: number }[] = [
-    { label: 'Default safety limit (5 minutes)', value: 0 },
+    { label: 'Unlimited (no timeout)', value: 0 },
     { label: '1 minute', value: SECONDS_PER_MINUTE },
     { label: '2 minutes', value: 2 * SECONDS_PER_MINUTE },
-    { label: '5 minutes', value: DEFAULT_TIMEOUT_SECONDS },
+    { label: '5 minutes', value: 5 * SECONDS_PER_MINUTE },
     { label: '10 minutes', value: 10 * SECONDS_PER_MINUTE },
     { label: '15 minutes', value: 15 * SECONDS_PER_MINUTE },
     { label: '30 minutes', value: 30 * SECONDS_PER_MINUTE }
@@ -703,6 +736,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.scrollToSource(message, sourceIndex);
       }
     }
+  }
+
+  get harnessBackendMode(): boolean {
+    return isHarnessBackendMode();
   }
 
   ngOnInit(): void {
@@ -893,6 +930,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    */
   private checkAndLoadOlderMessages(): void {
     if (!this.conversationArea) return;
+    if (this.shouldScrollToBottom || this.workspaceTranscriptLoading || this.isStreaming || this.lifecycleBusy) return;
+    if (!this.hasMoreAbove || this.isLoadingMore || this.messages.length === 0) return;
 
     const el = this.conversationArea.nativeElement;
     const scrollTop = el.scrollTop;
@@ -907,11 +946,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
     this.lastScrollTop = scrollTop;
 
-    // Load more older messages when near the top
+    // Load more older messages when scrolling near the top or viewport isn't filled yet
     const nearTop = scrollTop < this.PRELOAD_THRESHOLD;
     const contentDoesntFillViewport = scrollHeight <= clientHeight + VIEWPORT_FILL_TOLERANCE_PX;
 
-    if ((nearTop || contentDoesntFillViewport) && this.hasMoreAbove && !this.isLoadingMore) {
+    if (nearTop || contentDoesntFillViewport) {
       this.ngZone.run(() => {
         this.loadOlderMessages();
       });
@@ -919,16 +958,99 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   /**
-   * Load older messages and prepend them to the display buffer.
-   * Maintains scroll position so user doesn't jump around.
+   * Load the next older page of workspace transcript turns and prepend them
+   * while preserving the user's current scroll position.
    */
-  private loadOlderMessages(): void {
-    // Placeholder for loading older messages from backend
-    // This would typically call a service method to fetch paginated messages
-    // For now, we just mark that we're not loading and there's nothing more above
-    this.isLoadingMore = false;
-    this.hasMoreAbove = false;
+  loadOlderMessages(): void {
+    if (this.managedEmbedding || !this.sessionChat || !this.agentWorkingDirectory()
+        || !this.hasMoreAbove || this.isLoadingMore || this.workspaceTranscriptLoading
+        || this.isStreaming || this.lifecycleBusy || this.harnessViewDestroyed) {
+      return;
+    }
+    const chat = this.sessionChat;
+    const before = this.workspaceTranscriptStartIndex;
+    if (before <= 0) {
+      this.hasMoreAbove = false;
+      this.cdr.markForCheck();
+      return;
+    }
+    const revision = this.lifecycleRevision;
+    this.isLoadingMore = true;
     this.cdr.markForCheck();
+    this.http.get<{ sessionId: string; turns: ProductDisplayTurn[]; totalTurns?: number; startIndex?: number; hasMore?: boolean }>(
+      `${this.agentChatService.backendUrl}/agents/chat/workspace/transcript`,
+      {
+        params: {
+          workingDirectory: this.agentWorkingDirectory()!,
+          sessionId: chat.id,
+          limit: String(WORKSPACE_TRANSCRIPT_PAGE_SIZE),
+          before: String(before)
+        }
+      }
+    ).pipe(takeUntil(this.destroy$)).subscribe({
+      next: transcript => {
+        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed || this.sessionChat?.id !== chat.id) {
+          this.isLoadingMore = false;
+          return;
+        }
+        const container = this.conversationArea?.nativeElement;
+        const prevScrollHeight = container ? container.scrollHeight : 0;
+        const prevScrollTop = container ? container.scrollTop : 0;
+        const older = this.mapTranscriptTurns(transcript.turns || []);
+        if (older.length > 0) {
+          this.messages = [...older, ...this.messages];
+          if (this.currentSession) {
+            this.currentSession.messages = [...this.messages];
+            if (this.currentSession.harnessRunStartIndex != null) {
+              this.currentSession.harnessRunStartIndex += older.length;
+            }
+          }
+        }
+        const nextStart = typeof transcript.startIndex === 'number'
+          ? transcript.startIndex
+          : Math.max(0, before - older.length);
+        if (typeof transcript.totalTurns === 'number') {
+          this.workspaceTranscriptTotalTurns = transcript.totalTurns;
+          if (this.currentSession) this.currentSession.messageCount = transcript.totalTurns;
+        }
+        this.workspaceTranscriptStartIndex = nextStart;
+        this.hasMoreAbove = Boolean(transcript.hasMore) && nextStart > 0 && older.length > 0;
+        this.isLoadingMore = false;
+        this.cdr.detectChanges();
+        if (container && older.length > 0) {
+          const delta = container.scrollHeight - prevScrollHeight;
+          if (delta > 0) {
+            container.scrollTop = prevScrollTop + delta;
+            this.lastScrollTop = container.scrollTop;
+          }
+        }
+      },
+      error: () => {
+        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
+        this.isLoadingMore = false;
+        this.snackBar.open('Failed to load older messages. Scroll up or click to retry.', 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  private mapTranscriptTurns(turns: ProductDisplayTurn[]): UnifiedMessage[] {
+    return turns.map(turn => ({
+      id: this.generateId(),
+      role: turn.role.toLowerCase() === 'user' ? 'user' as const
+        : turn.role.toLowerCase() === 'assistant' ? 'assistant' as const : 'system' as const,
+      content: turn.content,
+      ...(this.hostContext ? { toolUses: projectProductToolPresentations(turn,
+        { sessionId: this.hostContext.chat.id, registrations: this.presentationRegistrations }) } : {}),
+      timestamp: new Date()
+    }));
+  }
+
+  private resetWorkspaceTranscriptPagination(): void {
+    this.hasMoreAbove = false;
+    this.isLoadingMore = false;
+    this.workspaceTranscriptStartIndex = 0;
+    this.workspaceTranscriptTotalTurns = 0;
   }
 
   /**
@@ -979,8 +1101,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
 
-  private workspaceTranscriptLoading = false;
-  private workspaceTranscriptFailed = false;
+  workspaceTranscriptLoading = false;
+  workspaceTranscriptFailed = false;
 
   /** The CLI transcript owns workspace history; browser storage only supplies UI metadata. */
   refreshWorkspaceTranscript(): void {
@@ -1001,12 +1123,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       synced: false
     };
     this.resetHarnessDisplay();
+    this.resetWorkspaceTranscriptPagination();
     this.currentSession = session;
     this.sessions = [session, ...this.sessions.filter(item => item.id !== chat.id)];
     this.messages = [];
     this.currentConversationId = session.conversationId || null;
     this.agentSession = null;
-    if (!sameSession) this.pendingAttachments = [];
+    if (!sameSession) {
+      this.pendingAttachments = [];
+      this.renderedMarkdownCache.clear();
+      this.segmentCache.clear();
+    }
     this.workspaceTranscriptLoading = true;
     this.workspaceTranscriptFailed = false;
     this.updateMonitorSubscription();
@@ -1017,26 +1144,31 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.snackBar.open('Failed to load CLI transcript. Open the chat again to retry.', 'Dismiss', { duration: ERROR_SNACKBAR_DURATION_MS });
       this.cdr.markForCheck();
     };
-    this.http.get<{ sessionId: string; turns: ProductDisplayTurn[] }>(
+    const params: Record<string, string> = {
+      workingDirectory: this.agentWorkingDirectory()!,
+      sessionId: chat.id
+    };
+    if (!this.managedEmbedding) {
+      params['limit'] = String(WORKSPACE_TRANSCRIPT_PAGE_SIZE);
+    }
+    this.http.get<{ sessionId: string; turns: ProductDisplayTurn[]; totalTurns?: number; startIndex?: number; hasMore?: boolean }>(
       `${this.agentChatService.backendUrl}/agents/chat/${this.managedEmbedding ? 'product' : 'workspace'}/transcript`,
-      { params: { workingDirectory: this.agentWorkingDirectory()!, sessionId: chat.id } }
+      { params }
     ).pipe(takeUntil(this.destroy$)).subscribe({
       next: transcript => {
         if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
         // A workspace entry already carries the canonical identity (including legacy web- IDs).
         if (transcript.sessionId !== chat.id) { failed(); return; }
         this.workspaceTranscriptLoading = false;
-        this.messages = transcript.turns.map(turn => ({
-          id: this.generateId(),
-          role: turn.role.toLowerCase() === 'user' ? 'user' as const
-            : turn.role.toLowerCase() === 'assistant' ? 'assistant' as const : 'system' as const,
-          content: turn.content,
-          ...(this.hostContext ? { toolUses: projectProductToolPresentations(turn,
-            { sessionId: this.hostContext.chat.id, registrations: this.presentationRegistrations }) } : {}),
-          timestamp: new Date()
-        }));
+        this.messages = this.mapTranscriptTurns(transcript.turns);
+        const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : this.messages.length;
+        const startIndex = typeof transcript.startIndex === 'number' ? transcript.startIndex : 0;
+        this.workspaceTranscriptTotalTurns = totalTurns;
+        this.workspaceTranscriptStartIndex = startIndex;
+        this.hasMoreAbove = !this.managedEmbedding && Boolean(transcript.hasMore) && startIndex > 0;
+        this.isLoadingMore = false;
         session.messages = [...this.messages];
-        session.messageCount = this.messages.length;
+        session.messageCount = totalTurns;
         this.saveSessions();
         this.shouldScrollToBottom = true;
         this.cdr.markForCheck();
@@ -1051,7 +1183,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   loadSyncedSessions(): void {
-    if (this.managedEmbedding) return;
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
     this.syncedSessionsLoading = true;
     this.chatHistoryService.getSessions().subscribe({
       next: (backendSessions) => {
@@ -1082,6 +1214,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   triggerChatSync(): void {
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
     this.cliTranscriptService.triggerSync().subscribe({
       next: (result) => {
         if (result.triggered) {
@@ -1113,6 +1246,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   private pollSyncStatus(): void {
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
     this.cliTranscriptService.getSyncStatus().subscribe({
       next: (status) => {
         const wasRunning = this.chatSyncStatus?.running;
@@ -1143,6 +1277,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   private loadSyncedSessionsQuiet(): void {
+    if (this.managedEmbedding || isHarnessBackendMode()) return;
     this.chatHistoryService.getSessions().subscribe({
       next: (backendSessions) => {
         this.syncedSessions = backendSessions
@@ -1384,7 +1519,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     try {
       if (this.sessionChat && this.currentSession)
         localStorage.setItem(this.sessionStorageKey + ':active', this.currentSession.id);
-      localStorage.setItem(this.sessionStorageKey, JSON.stringify(this.sessions,
+      // In workspace mode the canonical transcript lives on disk in the CLI and is always
+      // rehydrated from /workspace/transcript; skip serializing message bodies to localStorage
+      // so large transcripts never block the main thread or exhaust storage quota.
+      const toPersist = this.sessionChat
+        ? this.sessions.map(session => ({ ...session, messages: [] }))
+        : this.sessions;
+      localStorage.setItem(this.sessionStorageKey, JSON.stringify(toPersist,
         (key, value) => key === 'attachments' && Array.isArray(value)
           ? value.map((attachment: MessageAttachment) => ({
               ...attachment, base64Data: undefined, previewUrl: undefined, textContent: undefined }))
@@ -1404,6 +1545,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
     this.invalidateLifecycle();
     this.resetHarnessDisplay();
+    this.resetWorkspaceTranscriptPagination();
     this.queuedMessages = []; // a fresh conversation drops locally parked follow-ups
     const session: ChatSession = {
       id: this.generateSessionId(),
@@ -1431,6 +1573,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (session.synced) { this.loadSyncedSession(session); return; }
     this.invalidateLifecycle();
     this.resetHarnessDisplay();
+    this.resetWorkspaceTranscriptPagination();
     this.currentSession = session;
     if (this.sessionChat) this.saveSessions();
     this.messages = [...session.messages];
@@ -2155,6 +2298,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       }
     });
 
+    // Live reasoning traces emitted by MCP grounding/explain/verify tools in harness or server mode.
+    const reasoningTrailsSub = this.agentChatService.getReasoningTrails?.().subscribe(trails => {
+      if (!this.streamIsCurrent(revision)) return;
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
+        lastMsg.reasoningTrails = trails;
+        this.shouldScrollToBottom = true;
+      }
+    });
+
     // Metadata only: title requests never appear as assistant messages or token stats.
     const titleSub = this.agentChatService.getSessionTitle?.().subscribe(event => {
       if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
@@ -2287,6 +2440,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (titleSub) this.activeStreamingSubs.push(titleSub);
     if (liveMessagesSub) this.activeStreamingSubs.push(liveMessagesSub);
     if (toolCallsSub) this.activeStreamingSubs.push(toolCallsSub);
+    if (reasoningTrailsSub) this.activeStreamingSubs.push(reasoningTrailsSub);
 
     // Add placeholder assistant message
     const assistantMessage: UnifiedMessage = {
@@ -2911,6 +3065,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    * (kompile-local / local-staging), the model catalogs for CLI/API agents.
    */
   private refreshContextBudget(): void {
+    if (this.managedEmbedding) {
+      this.contextBudget = null;
+      return;
+    }
     const agent = this.selectedAgent;
     if (!agent) {
       this.contextBudget = null;
@@ -3962,9 +4120,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   private cacheLatest<T>(cache: Map<string, T>, id: string, value: T): void {
     cache.delete(id);
     cache.set(id, value);
-    if (cache.size > MAX_RENDER_CACHE_ENTRIES) {
+    // Keep the cache strictly larger than the currently rendered message list so
+    // change detection never thrashes and re-renders every message on each pass.
+    const limit = Math.min(MAX_RENDER_CACHE_CEILING, Math.max(MAX_RENDER_CACHE_ENTRIES, this.messages.length + 100));
+    while (cache.size > limit) {
       const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
+      if (oldest === undefined) break;
+      cache.delete(oldest);
     }
   }
 
@@ -4125,11 +4287,35 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     return null;
   }
 
+  /**
+   * Run CLI /cost session (or /cost quota session) without touching the user's composer draft or
+   * pending attachments, so the user can inspect this chat's session/model/subagent quota % in one click.
+   */
+  showSessionCostQuota(quotaOnly = false): void {
+    if (this.transcriptReadOnly || (this.lifecycleBusy && !this.isStreaming) || !this.selectedAgent) return;
+    const draft = this.userInput;
+    const attachments = this.pendingAttachments;
+    this.pendingAttachments = [];
+    this.userInput = quotaOnly ? '/cost quota session' : '/cost session';
+    try {
+      this.sendMessage();
+    } finally {
+      this.pendingAttachments = attachments;
+      this.userInput = draft;
+    }
+  }
+
   readonly isCostCommand = isCostCommand;
+  readonly isDashboardCommand = isDashboardCommand;
 
   /** A CLI /cost outcome shown in the transcript: rendered as a report, not as raw system text. */
   isCostReport(message: UnifiedMessage): boolean {
     return message.role === 'system' && isCostCommand(message.commandOutcome?.command);
+  }
+
+  /** A CLI /dashboard or /timeline outcome shown in the transcript: rendered as a dashboard report. */
+  isDashboardReport(message: UnifiedMessage): boolean {
+    return message.role === 'system' && isDashboardCommand(message.commandOutcome?.command);
   }
 
   /** Keep the visible panel in step with a second /usage typed in the composer. */
@@ -4280,7 +4466,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     { command: '/subagent-config', description: 'Configure subagent concurrency, model bans and failover' },
     { command: '/subagent-breakdown', description: "Where a subagent's tokens came from: startup, skills, tool loads, results" },
     { command: '/process-logs', description: 'Browse, tail, page, search, or grep managed process & runtime logs' },
-    { command: '/test-milestones', description: 'Recent session test milestones (auto capture + agent records)' }
+    { command: '/test-milestones', description: 'Recent session test milestones (auto capture + agent records)' },
+    { command: '/gc', description: 'Garbage-collect stores: report/run/compress/chats/purge/memory/pin/unpin/restore' },
+    { command: '/dashboard-disk', description: 'Disk space breakdown under ~/.kompile and cache subdirectories' }
   ];
   slashMenuOpen = false;
   slashSelectedIndex = 0;

@@ -49,4 +49,11 @@ fi
 # server can load libkompile_pipelines and libkompile_c_library if needed.
 export LD_LIBRARY_PATH="${DIST_HOME}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
-exec "${JAVA_BIN}" -Djava.library.path="${DIST_HOME}/lib" -jar "${JAR}" "$@"
+REAL_HOME="$(cd "${HOME}" 2>/dev/null && pwd -P || echo "${HOME}")"
+KOMPILE_TMP_DIR="${KOMPILE_HOME:-${REAL_HOME}/.kompile}/tmp"
+mkdir -p "${KOMPILE_TMP_DIR}" 2>/dev/null || true
+export TMPDIR="${KOMPILE_TMP_DIR}"
+export TMP="${KOMPILE_TMP_DIR}"
+export TEMP="${KOMPILE_TMP_DIR}"
+
+exec "${JAVA_BIN}" -Djava.io.tmpdir="${KOMPILE_TMP_DIR}" -Djava.library.path="${DIST_HOME}/lib" -jar "${JAR}" "$@"

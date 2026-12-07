@@ -2,7 +2,7 @@
 
 A **skill** is a named, reusable prompt template invoked directly as `/<skill-name> [args]` in chat (or expanded programmatically by an agent). Instead of re-explaining your release checklist, migration playbook, test-triage routine, or code-review rubric in every session, you codify it once — or prompt your agent to create and maintain it via **`skill_manager`**.
 
-Kompile loads skills natively without requiring any other vendor's CLI, while remaining fully compatible with project-local Claude Code, Codex, Gemini, Qwen, and OpenCode skill files. Out of the box, Kompile ships first-party skill packages under `skills/` (including **[`kompile-harness` (`SKILL.md`)](./agent-skill.md)** — also published raw at `https://getkompile.github.io/kompile/SKILL.md` so any agent can fetch how to use tools and configure the harness — and **`kompile-orchestrator`**).
+Kompile loads skills natively without requiring any other vendor's CLI, while remaining fully compatible with project-local Claude Code, Codex, Gemini, Qwen, and OpenCode skill files. For a ready-to-fetch agent guide, see **[`kompile-harness` (`SKILL.md`)](./agent-skill.md)** (published raw at `https://getkompile.github.io/kompile/SKILL.md` so any agent can fetch how to use tools and configure the harness).
 
 ---
 
@@ -14,7 +14,7 @@ Kompile resolves skills from **lowest to highest precedence**:
 
 | Priority | Tier | Location | Mutable by `skill_manager`? |
 |---|---|---|---|
-| 1 (lowest) | **Bundled first-party defaults** | `<install>/lib/skills/` (shipped from repo `skills/<name>/SKILL.md`) | Read-only (create an override instead) |
+| 1 (lowest) | **Bundled distribution defaults** | `<install>/lib/skills/` (optional spin/distribution overlay) | Read-only (create an override instead) |
 | 2 | **User vendor skills** | External vendor user skill dirs | Read-only compatibility layer |
 | 3 | **User Kompile skills** | `~/.kompile/skills/` | Yes (`project_scope=false`, default for `create_skill`) |
 | 4 | **Project vendor skills** | Project-local `.claude/`, `.codex/`, `.gemini/`, `.qwen/`, `.opencode/` skill/command files | Read-only (`scan_provider_skills`) |

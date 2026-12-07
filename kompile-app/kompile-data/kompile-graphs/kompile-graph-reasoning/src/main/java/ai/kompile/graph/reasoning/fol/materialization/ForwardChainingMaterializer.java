@@ -183,6 +183,29 @@ public final class ForwardChainingMaterializer {
                                              List<DatalogRule> rules,
                                              InferredFactStore sink,
                                              Function<String, Double> viterbiAnnotator) {
+        return materialize(factStore, rules, sink, viterbiAnnotator,
+                FolDatalogAdapter.DEFAULT_EDB_BINARIZATION_THRESHOLD);
+    }
+
+    /**
+     * Run forward-chaining including soft/fuzzy EDB facts above {@code 0.0} so graded
+     * facts in {@code (0, 0.5)} participate in Viterbi semiring derivation instead of being
+     * dropped by the default {@code 0.5} binarization cutoff.
+     */
+    public MaterializationResult materializeSoft(FactStore factStore,
+                                                 List<DatalogRule> rules,
+                                                 InferredFactStore sink) {
+        return materialize(factStore, rules, sink, FolDatalogAdapter.factValueAnnotator(factStore), 1e-9);
+    }
+
+    /**
+     * Run forward-chaining with an explicit EDB annotator and EDB inclusion threshold in {@code [0, 1]}.
+     */
+    public MaterializationResult materialize(FactStore factStore,
+                                             List<DatalogRule> rules,
+                                             InferredFactStore sink,
+                                             Function<String, Double> viterbiAnnotator,
+                                             double edbThreshold) {
         Objects.requireNonNull(factStore, "factStore must not be null");
         Objects.requireNonNull(rules, "rules must not be null");
         Objects.requireNonNull(sink, "sink must not be null");
@@ -194,10 +217,10 @@ public final class ForwardChainingMaterializer {
         }
 
         String runId = UUID.randomUUID().toString();
-        log.info("ForwardChainingMaterializer run={}: {} rules, {} base facts",
-                runId, rules.size(), factStore.size());
+        log.info("ForwardChainingMaterializer run={}: {} rules, {} base facts (edbThreshold={})",
+                runId, rules.size(), factStore.size(), edbThreshold);
 
-        EdbProvider edb = FolDatalogAdapter.factStoreEdb(factStore);
+        EdbProvider edb = FolDatalogAdapter.factStoreEdb(factStore, edbThreshold);
 
         // Run crisp fixpoint + Viterbi annotation in one pass
         AnnotatedResult<Double> annotatedResult = RecursiveQueryEngine.evaluateAnnotated(
@@ -281,9 +304,10 @@ public final class ForwardChainingMaterializer {
         MaterializationResult result = materialize(factStore, rules, sink);
         // Assert derived facts back into the EDB for follow-on use
         for (InferredFact fact : sink.allLatest()) {
-            if (DEDUCTIVE_BASIS_MARKER.equals(firstRuleId(fact))) {
+            List<String> ruleIds = fact.supportingRuleIds();
+            if (ruleIds != null && ruleIds.contains(DEDUCTIVE_BASIS_MARKER)) {
                 factStore.assertFact(new Fact(fact.atomKey(), fact.value(),
-                        fact.runId(), fact.inferredAt(), true));
+                        fact.runId(), fact.inferredAt(), fact.value() >= 0.99));
             }
         }
         return result;

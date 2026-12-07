@@ -366,8 +366,59 @@ public class GraphFocalViewController {
         map.put("childCount", node.getChildCount());
         map.put("edgeCount", node.getEdgeCount());
         map.put("metadata", node.getMetadata());
+        if (node.getExternalId() != null) {
+            map.put("externalId", node.getExternalId());
+        }
+        if (node.getSourceType() != null) {
+            map.put("sourceType", node.getSourceType());
+        }
+        if (node.getParentId() != null) {
+            map.put("parentId", node.getParentId());
+        }
+        if (node.getPathOrUrl() != null) {
+            map.put("pathOrUrl", node.getPathOrUrl());
+        }
+        if (node.getContentPreview() != null) {
+            map.put("contentPreview", node.getContentPreview());
+        }
+        if (node.getConfidence() != null) {
+            map.put("confidence", node.getConfidence());
+        }
+        if (Boolean.TRUE.equals(node.getStale())) {
+            map.put("stale", true);
+        }
+        if (node.getStaleAt() != null) {
+            map.put("staleAt", node.getStaleAt().toString());
+        }
+        if (Boolean.TRUE.equals(node.getUserPinned())) {
+            map.put("userPinned", true);
+        }
         if (node.getOccurredAt() != null) {
             map.put("occurredAt", node.getOccurredAt().toString());
+        }
+        if (node.getCreatedAt() != null) {
+            map.put("createdAt", node.getCreatedAt().toString());
+        }
+        if (node.getUpdatedAt() != null) {
+            map.put("updatedAt", node.getUpdatedAt().toString());
+        }
+        if (node.getValidUntil() != null) {
+            map.put("validUntil", node.getValidUntil().toString());
+        }
+        if (node.getLastVerifiedAt() != null) {
+            map.put("lastVerifiedAt", node.getLastVerifiedAt().toString());
+        }
+        if (node.getObservedAt() != null) {
+            map.put("observedAt", node.getObservedAt().toString());
+        }
+        if (node.getKgEmbeddingAlgorithm() != null) {
+            map.put("kgEmbeddingAlgorithm", node.getKgEmbeddingAlgorithm().name());
+        }
+        if (node.getKgEmbeddingVersion() != null) {
+            map.put("kgEmbeddingVersion", node.getKgEmbeddingVersion());
+        }
+        if (node.getKgEmbedding() != null || node.getVectorId() != null) {
+            map.put("hasEmbedding", true);
         }
         return map;
     }
@@ -375,13 +426,53 @@ public class GraphFocalViewController {
     private Map<String, Object> edgeToMap(GraphEdge edge) {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("id", edge.getEdgeId());
-        map.put("source", edge.getSourceNode() != null ? edge.getSourceNode().getNodeId() : null);
-        map.put("target", edge.getTargetNode() != null ? edge.getTargetNode().getNodeId() : null);
+        map.put("source", edge.getSourceNode() != null ? edge.getSourceNode().getNodeId() : edge.getSourceNodeId());
+        map.put("target", edge.getTargetNode() != null ? edge.getTargetNode().getNodeId() : edge.getTargetNodeId());
         map.put("type", edge.getEdgeType() != null ? edge.getEdgeType().name() : "USER_DEFINED");
         map.put("weight", edge.getWeight() != null ? edge.getWeight() : 0.0);
+        map.put("bidirectional", Boolean.TRUE.equals(edge.getBidirectional()));
         map.put("label", edge.getLabel());
+        if (edge.getDescription() != null) {
+            map.put("description", edge.getDescription());
+        }
+        if (edge.getRelationType() != null) {
+            map.put("relationType", edge.getRelationType());
+        }
+        if (edge.getProvenanceType() != null) {
+            String pt = edge.getProvenanceType().name();
+            map.put("provenanceType", pt);
+            map.put("inferred", "INFERRED".equals(pt));
+        }
+        if (edge.getProvenance() != null) {
+            map.put("provenance", edge.getProvenance());
+        }
+        if (edge.getConfidence() != null) {
+            map.put("confidence", edge.getConfidence());
+        }
+        if (edge.getSimilarityScore() != null) {
+            map.put("similarityScore", edge.getSimilarityScore());
+        }
+        if (Boolean.TRUE.equals(edge.getStale())) {
+            map.put("stale", true);
+        }
+        if (Boolean.TRUE.equals(edge.getUserPinned())) {
+            map.put("userPinned", true);
+        }
         if (edge.getOccurredAt() != null) {
             map.put("occurredAt", edge.getOccurredAt().toString());
+        }
+        if (edge.getCreatedAt() != null) {
+            map.put("createdAt", edge.getCreatedAt().toString());
+        }
+        if (edge.getComputedAt() != null) {
+            map.put("computedAt", edge.getComputedAt().toString());
+        }
+        if (edge.getValidUntil() != null) {
+            map.put("validUntil", edge.getValidUntil().toString());
+        }
+        Map<String, Object> edgeMetadata = edge.getMetadata();
+        if (edgeMetadata != null && !edgeMetadata.isEmpty()) {
+            map.put("metadata", edgeMetadata);
         }
         return map;
     }

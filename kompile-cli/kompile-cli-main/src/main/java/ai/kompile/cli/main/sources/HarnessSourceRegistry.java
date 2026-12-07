@@ -189,12 +189,13 @@ public final class HarnessSourceRegistry {
                 }
                 String addr = meta.map(m -> m.path("address").asText("")).orElse("");
                 boolean attached = isAttached(cfg, HarnessSourceConfig.TYPE_PEER, peerName);
+                List<String> peerComponents = discoverPeerComponents(meta.orElse(null));
                 out.add(new DiscoveredBackend(
                         "peer-" + sanitizeName(peerName),
                         HarnessSourceConfig.TYPE_PEER,
                         peerName,
                         HarnessSourceConfig.MODE_READ_WRITE,
-                        HarnessComponent.defaultSet().stream().map(HarnessComponent::id).toList(),
+                        peerComponents,
                         "TLS peer " + peerName + (addr.isEmpty() ? "" : " (" + addr + ")"),
                         attached));
             }
@@ -249,6 +250,27 @@ public final class HarnessSourceRegistry {
     /** Creates a local Kompile-home source used for local search and pull/push transfers. */
     public LocalDirHarnessSource localHomeSource() {
         return new LocalDirHarnessSource("local", kompileHome, EnumSet.allOf(HarnessComponent.class), true, true);
+    }
+
+    private static List<String> discoverPeerComponents(ObjectNode peerMeta) {
+        if (peerMeta != null) {
+            EnumSet<HarnessComponent> discovered = EnumSet.noneOf(HarnessComponent.class);
+            for (String field : List.of("remoteComponents", "remoteSearchableComponents")) {
+                if (peerMeta.has(field) && peerMeta.path(field).isArray()) {
+                    peerMeta.path(field).forEach(n -> {
+                        try {
+                            discovered.add(HarnessComponent.parse(n.asText("")));
+                        } catch (IllegalArgumentException ignored) {
+                            // Ignore non-harness sync families (e.g. credentials, judge-records).
+                        }
+                    });
+                }
+            }
+            if (!discovered.isEmpty()) {
+                return discovered.stream().map(HarnessComponent::id).toList();
+            }
+        }
+        return HarnessComponent.defaultSet().stream().map(HarnessComponent::id).toList();
     }
 
     private static boolean isAttached(HarnessSourceConfig cfg, String type, String ref) {

@@ -150,13 +150,16 @@ public class ChatHistoryProperties {
 
     /**
      * Cap total transcript directory size (MB). 0 disables size-based cleanup.
+     * Disabled by default (matching GcConfig): a size cap archives brand-new idle
+     * sessions as soon as the store exceeds the cap.
      */
-    private long cleanupMaxTotalMb = 2048;
+    private long cleanupMaxTotalMb = 0;
 
     /**
      * Maximum number of transcripts to keep (newest first). 0 disables count-based cleanup.
+     * Disabled by default (matching GcConfig).
      */
-    private int cleanupMaxPerSource = 1000;
+    private int cleanupMaxPerSource = 0;
 
     @Autowired
     public ChatHistoryProperties(@Value("${kompile.data.dir:#{null}}") String dataDir) {

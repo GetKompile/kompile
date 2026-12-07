@@ -25,19 +25,40 @@ import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 
 import java.io.IOException;
+import java.lang.ref.SoftReference;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class KompileAdapter implements ChatSourceAdapter {
 
     public static final String ID = "kompile";
+    private static final int MAX_TURNS_CACHE_ENTRIES = 6;
+
+    private record CachedSummary(long mtimeMillis, long sizeBytes, long titleOverrideMtimeMillis,
+                                 ChatSessionSummary summary) { }
+
+    private record CachedTurns(long mtimeMillis, long sizeBytes, SoftReference<List<ChatTurn>> turnsRef) { }
 
     private final Path conversationsDirectory;
+    private final ConcurrentHashMap<Path, CachedSummary> summaryCache = new ConcurrentHashMap<>();
+    private final Object turnsCacheLock = new Object();
+    private final Map<Path, CachedTurns> turnsCache = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Path, CachedTurns> eldest) {
+            return size() > MAX_TURNS_CACHE_ENTRIES;
+        }
+    };
 
     public KompileAdapter() {
         this(KompileHome.homeDirectory().toPath().resolve("conversations"));
@@ -81,19 +102,51 @@ public class KompileAdapter implements ChatSourceAdapter {
         Path dir = conversationsDir();
         if (!Files.isDirectory(dir)) return Collections.emptyList();
         List<ChatSessionSummary> out = new ArrayList<>();
+        Set<Path> seen = new HashSet<>();
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, "*.txt")) {
             for (Path path : stream) {
+                seen.add(path);
                 String name = path.getFileName().toString();
                 String id = name.substring(0, name.length() - 4);
-                KompileTranscriptFormat.Header header = KompileTranscriptFormat.readHeader(path);
-                int count = KompileTranscriptFormat.countTurns(path);
-                out.add(new ChatSessionSummary(
-                        id, ID, header.title(), header.agent(), count,
-                        ChatAdapterSupport.lastModified(path), header.workingDirectory()));
+                long mtimeMillis = 0L;
+                long sizeBytes = -1L;
+                try {
+                    BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class);
+                    mtimeMillis = attrs.lastModifiedTime().toMillis();
+                    sizeBytes = attrs.size();
+                } catch (IOException ignored) {
+                    mtimeMillis = ChatAdapterSupport.lastModified(path);
+                }
+                long titleOverrideMtime = titleOverrideMtimeMillis(path);
+                CachedSummary cached = summaryCache.get(path);
+                if (cached != null && cached.mtimeMillis() == mtimeMillis
+                        && cached.sizeBytes() == sizeBytes
+                        && cached.titleOverrideMtimeMillis() == titleOverrideMtime) {
+                    out.add(cached.summary());
+                    continue;
+                }
+                KompileTranscriptFormat.SummaryMetadata meta = KompileTranscriptFormat.readSummaryMetadata(path);
+                KompileTranscriptFormat.Header header = meta.header();
+                ChatSessionSummary summary = new ChatSessionSummary(
+                        id, ID, header.title(), header.agent(), meta.turnCount(),
+                        mtimeMillis, header.workingDirectory());
+                summaryCache.put(path, new CachedSummary(mtimeMillis, sizeBytes, titleOverrideMtime, summary));
+                out.add(summary);
             }
         }
+        summaryCache.keySet().retainAll(seen);
         out.sort((a, b) -> Long.compare(b.lastModifiedMillis(), a.lastModifiedMillis()));
         return out;
+    }
+
+    private static long titleOverrideMtimeMillis(Path transcriptFile) {
+        Path titleFile = transcriptFile.resolveSibling(transcriptFile.getFileName() + ".title");
+        if (!Files.isRegularFile(titleFile)) return -1L;
+        try {
+            return Files.getLastModifiedTime(titleFile).toMillis();
+        } catch (IOException ignored) {
+            return -1L;
+        }
     }
 
     /**
@@ -151,9 +204,28 @@ public class KompileAdapter implements ChatSourceAdapter {
                 .orElseThrow(() -> new IOException("Invalid session id: " + sessionId));
         Path file = conversationsDir().resolve(safe + ".txt");
         if (!Files.isRegularFile(file)) {
+            synchronized (turnsCacheLock) {
+                turnsCache.remove(file);
+            }
             return Collections.emptyList();
         }
-        return parseTranscript(file);
+        BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
+        long mtime = attrs.lastModifiedTime().toMillis();
+        long size = attrs.size();
+        synchronized (turnsCacheLock) {
+            CachedTurns cached = turnsCache.get(file);
+            if (cached != null && cached.mtimeMillis() == mtime && cached.sizeBytes() == size) {
+                List<ChatTurn> turns = cached.turnsRef().get();
+                if (turns != null) {
+                    return turns;
+                }
+            }
+        }
+        List<ChatTurn> parsed = parseTranscript(file);
+        synchronized (turnsCacheLock) {
+            turnsCache.put(file, new CachedTurns(mtime, size, new SoftReference<>(parsed)));
+        }
+        return parsed;
     }
 
     /** Display-only projection; legacy readTurns/model restoration deliberately excludes this data. */

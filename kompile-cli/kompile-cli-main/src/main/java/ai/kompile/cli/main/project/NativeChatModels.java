@@ -26,11 +26,14 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -66,6 +69,8 @@ public final class NativeChatModels {
     private static final Set<String> SECRET_KEYS = Set.of(
             "apikey", "accesstoken", "refreshtoken", "authorization", "credentials",
             "password", "secret", "clientsecret", "headers", "cookie", "cookies", "token");
+    static final int PROMPT_CACHE_KEY_MAX_CHARS = 64;
+    private static final int ONE_SHOT_UTILITY_PREFIX_CHARS = "utility:".length();
 
     private NativeChatModels() { }
 
@@ -98,7 +103,7 @@ public final class NativeChatModels {
 
     /** Reads settings only: no migration, save, credential refresh, catalog lookup, or inference. */
     public static Selection resolve(Path root, String provider, String model) throws IOException {
-        return resolve(root, provider, model, null);
+        return resolve(root, provider, model, null, null);
     }
 
     /**
@@ -107,13 +112,59 @@ public final class NativeChatModels {
      * are applied only to the detached in-memory configuration used by this request.
      */
     public static Selection resolve(Path root, String provider, String model, String thinking) throws IOException {
+        return resolve(root, provider, model, thinking, null);
+    }
+
+    /**
+     * Resolve a native chat selection with optional request-scoped thinking and prompt-cache
+     * retention overrides ({@code none}, {@code short}, or {@code long}). Omitted/blank values
+     * retain the inherited project/global chat policy.
+     */
+    public static Selection resolve(Path root, String provider, String model, String thinking,
+                                    String promptCacheRetention) throws IOException {
         ChatConfig selected = configuration(root, provider);
         if (model != null && !model.isBlank()) selected.setModel(model.strip());
         if (thinking != null && !thinking.isBlank()) selected.setThinking(thinking.strip());
+        if (promptCacheRetention != null && !promptCacheRetention.isBlank()) {
+            selected.setPromptCacheRetention(normalizePromptCacheRetention(promptCacheRetention));
+        }
         if (selected.getModel() == null || selected.getModel().isBlank()) throw new IOException(
                 "CHAT_MODEL requires an explicit model when no matching provider model is configured");
         try (DirectLlmClient client = new DirectLlmClient(selected, MAPPER, root)) {
             return new Selection(selected, client.resolveRoute(selected.getModel()).protocol());
+        }
+    }
+
+    public static String normalizePromptCacheRetention(String value) {
+        if (value == null || value.isBlank()) return null;
+        String normalized = value.strip().toLowerCase(Locale.ROOT);
+        return switch (normalized) {
+            case "none", "short", "long" -> normalized;
+            default -> throw new IllegalArgumentException(
+                    "Unsupported CHAT_MODEL promptCacheRetention '" + value + "'; use none, short, or long");
+        };
+    }
+
+    /**
+     * Normalize a caller-supplied prompt-cache affinity key so the outgoing provider key never
+     * exceeds OpenAI's 64-character {@code prompt_cache_key} limit. Keys exceeding the effective
+     * budget are deterministically SHA-256 hashed instead of truncated so distinct keys sharing
+     * a long prefix never collide. For {@code streamOneShotJson}, {@link DirectLlmClient}
+     * prepends {@code "utility:"} (8 chars), so the pre-prefix budget is 56 characters.
+     */
+    public static String normalizePromptCacheKey(String key, boolean oneShotJson) {
+        if (key == null || key.isBlank()) return null;
+        String normalized = key.strip();
+        int maxDirectChars = oneShotJson
+                ? PROMPT_CACHE_KEY_MAX_CHARS - ONE_SHOT_UTILITY_PREFIX_CHARS
+                : PROMPT_CACHE_KEY_MAX_CHARS;
+        if (normalized.length() <= maxDirectChars) return normalized;
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            String hex = HexFormat.of().formatHex(digest.digest(normalized.getBytes(StandardCharsets.UTF_8)));
+            return hex.substring(0, maxDirectChars);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
     }
 
@@ -383,6 +434,7 @@ public final class NativeChatModels {
         public String provider() { return config.getProvider(); }
         public String model() { return config.getModel(); }
         public String thinking() { return config.getThinking(); }
+        public String promptCacheRetention() { return config.getPromptCacheRetention(); }
 
         private boolean supports(String operation) {
             return switch (operation) {
@@ -483,6 +535,20 @@ public final class NativeChatModels {
                               List<AttachmentInput> attachments, JsonNode schema,
                               Duration timeout, int maxResponseChars,
                               Consumer<String> chunkConsumer) throws Exception {
+        return call(root, selection, prompt, systemPrompt, attachments, schema, timeout, maxResponseChars,
+                chunkConsumer, null);
+    }
+
+    /**
+     * Bounded isolated call with optional streamed-chunk observer and explicit prompt-cache
+     * session affinity key. Omitting or blanking {@code promptCacheKey} leaves provider
+     * session affinity unset (backwards-compatible default).
+     */
+    public static String call(Path root, Selection selection, String prompt, String systemPrompt,
+                              List<AttachmentInput> attachments, JsonNode schema,
+                              Duration timeout, int maxResponseChars,
+                              Consumer<String> chunkConsumer,
+                              String promptCacheKey) throws Exception {
         if (timeout == null || timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("Positive chat timeout required");
         if (maxResponseChars < 1) throw new IllegalArgumentException("Positive response limit required");
         selection.requireSupported(schema != null ? "json_schema" : attachments.isEmpty() ? "text" : "image");
@@ -511,6 +577,10 @@ public final class NativeChatModels {
                     : fixture.create(selection.config, MAPPER, policy, root)) {
                 // A pipeline stage answers from its prompt: on a CLI route, no tools or MCP servers.
                 client.runToolFree(true, "");
+                String normalizedCacheKey = normalizePromptCacheKey(promptCacheKey, schema != null);
+                if (normalizedCacheKey != null) {
+                    client.setPromptCacheSessionId(normalizedCacheKey);
+                }
                 Thread worker = Thread.currentThread();
                 client.setCancellationCheck(() -> cancelled.get() || owner.isInterrupted() || worker.isInterrupted()
                         || streamedChars.get() > maxResponseChars);

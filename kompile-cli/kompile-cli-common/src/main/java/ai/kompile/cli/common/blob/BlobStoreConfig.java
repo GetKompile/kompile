@@ -84,7 +84,7 @@ public final class BlobStoreConfig {
         public String storagePath;
         /** Optional TLS identity dir (defaults to {@code <kompile-home>/blob-server/identity}). */
         public String identityPath;
-        public List<String> scopes = new ArrayList<>(List.of("chats", "logs"));
+        public List<String> scopes = new ArrayList<>(List.of("chats", "logs", "components"));
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

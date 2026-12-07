@@ -85,6 +85,9 @@ public class OwlReasoningResponse {
     /** Number of instance-level inferred type assertions (is-a) from the OWL RL pass. */
     int inferredTypeCount;
 
+    /** Number of graded (fuzzy, degree &lt; 1.0) inferred type memberships from the OWL RL pass. */
+    int inferredFuzzyTypeCount;
+
     /** Number of inferred transitive-closure relations (has-a) from the OWL RL pass. */
     int inferredRelationCount;
 
@@ -101,12 +104,24 @@ public class OwlReasoningResponse {
     List<String> sampleEntailments;
 
     /**
+     * Structured schema summary of the bound ontology's TBox (classes, hierarchy, disjoints,
+     * object properties with domain/range/characteristics, and data properties).
+     */
+    SchemaSummary schema;
+
+    /**
+     * Structured entailment decisions with step-by-step reasoning traces (rule fired, premises,
+     * conclusion, degree, and participating entities). Bounded for UI responsiveness.
+     */
+    List<EntailmentDecision> entailmentTraces;
+
+    /**
      * {@code true} when the reasoner actually ran (i.e. an ontology was bound).
      * {@code false} means the response is a no-op default (no ontology bound).
      */
     boolean reasonerActive;
 
-    // ── Nested type ──────────────────────────────────────────────────────────────
+    // ── Nested types ─────────────────────────────────────────────────────────────
 
     /**
      * A single inconsistency detected by the OWL RL reasoner.
@@ -117,5 +132,97 @@ public class OwlReasoningResponse {
     public static class InconsistencyEntry {
         /** Human-readable description of the violation. */
         String description;
+        /** OWL RL rule identifier that triggered this violation (e.g. {@code "cax-dw"}). */
+        String ruleId;
+        /** Entity ID involved in the violation, when applicable. */
+        String entityId;
+        /** Display label of the entity involved in the violation. */
+        String entityLabel;
+        /** Severity / soft-truth violation degree in [0, 1]. */
+        Double violationDegree;
+        /** Conflicting premises that triggered the inconsistency. */
+        List<String> premises;
+    }
+
+    /** Structured TBox schema summary for the ontology explorer. */
+    @Value
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class SchemaSummary {
+        List<ClassSummary> classes;
+        List<ObjectPropertySummary> objectProperties;
+        List<DataPropertySummary> dataProperties;
+    }
+
+    /** An OWL class in the bound schema with hierarchy, equivalence, disjoints, and graph count. */
+    @Value
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class ClassSummary {
+        String name;
+        String iri;
+        List<String> superClasses;
+        List<String> equivalentClasses;
+        List<String> disjointWith;
+        List<String> restrictions;
+        int entityCount;
+    }
+
+    /** An OWL object property with domain/range and logical characteristics. */
+    @Value
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class ObjectPropertySummary {
+        String name;
+        String iri;
+        String domain;
+        String range;
+        List<String> characteristics;
+        String inverseOf;
+        List<String> subProperties;
+    }
+
+    /** An OWL data property with domain class and XSD range datatype. */
+    @Value
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class DataPropertySummary {
+        String name;
+        String iri;
+        String domain;
+        String datatype;
+        boolean functional;
+    }
+
+    /**
+     * One entailment decision produced by OWL RL reasoning, paired with the rule that fired and
+     * the exact premises that explain how the decision was reached.
+     */
+    @Value
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class EntailmentDecision {
+        /** Decision category: {@code INFERRED_TYPE}, {@code FUZZY_TYPE}, {@code INFERRED_RELATION}, or {@code INCONSISTENCY}. */
+        String kind;
+        /** OWL RL rule ID (e.g. {@code cax-sco}, {@code cls-oo}, {@code prp-dom}, {@code prp-rng}, {@code prp-trp}, {@code cax-dw}). */
+        String ruleId;
+        /** Human-readable name of the rule/mechanism that fired. */
+        String ruleLabel;
+        /** Subject entity ID (for click-to-focus on the canvas). */
+        String subjectId;
+        /** Subject display label. */
+        String subjectLabel;
+        /** Predicate or relation name (e.g. {@code rdf:type}, {@code CONTAINS}). */
+        String predicate;
+        /** Object entity ID (when the conclusion is a relation between two entities). */
+        String objectId;
+        /** Object class or target entity label. */
+        String objectLabel;
+        /** Plain-English summary of the entailed decision. */
+        String conclusion;
+        /** Confidence / fuzzy membership degree in (0, 1]. */
+        double degree;
+        /** Ordered premise steps (asserted facts + TBox axioms) showing how the conclusion follows. */
+        List<String> premises;
     }
 }

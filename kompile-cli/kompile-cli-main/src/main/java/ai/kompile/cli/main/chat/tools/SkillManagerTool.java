@@ -22,6 +22,11 @@ import ai.kompile.cli.main.chat.skill.SkillConfig;
 import ai.kompile.cli.main.chat.skill.SkillRegistry;
 import ai.kompile.cli.main.chat.skill.SkillPathPolicy;
 import ai.kompile.cli.main.chat.skill.SkillsMarkdownGenerator;
+import ai.kompile.cli.main.sources.HarnessComponent;
+import ai.kompile.cli.main.sources.HarnessSourceConfig;
+import ai.kompile.cli.main.sources.HarnessSourceService;
+import ai.kompile.cli.main.sync.PeerSearchClient;
+import ai.kompile.cli.main.sync.SyncCatalog;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -106,11 +111,26 @@ public class SkillManagerTool implements CliTool {
         descNode.put("description", "Description of what the skill does (for create_skill, update_skill)");
         properties.set("description", descNode);
 
-        // source (for provider scan)
+        // source (for provider scan or configured harness source)
         ObjectNode sourceNode = objectMapper.createObjectNode();
         sourceNode.put("type", "string");
-        sourceNode.put("description", "Provider filter for scan_provider_skills: claude-code|codex|gemini|qwen|opencode");
+        sourceNode.put("description", "Provider filter for scan_provider_skills (claude-code|codex|gemini|qwen|opencode), or configured harness source name (or 'all') for list_skills/get_skill.");
         properties.set("source", sourceNode);
+
+        ObjectNode peerNode = objectMapper.createObjectNode();
+        peerNode.put("type", "string");
+        peerNode.put("description", "Optional paired TLS peer name (or 'all') for list_skills/get_skill.");
+        properties.set("peer", peerNode);
+
+        ObjectNode includeSourcesNode = objectMapper.createObjectNode();
+        includeSourcesNode.put("type", "boolean");
+        includeSourcesNode.put("description", "For list_skills/get_skill: include enabled harness sources supporting skills (auto-enabled when autoIncludeInSearch sources exist; pass false to opt out).");
+        properties.set("include_sources", includeSourcesNode);
+
+        ObjectNode includePeersNode = objectMapper.createObjectNode();
+        includePeersNode.put("type", "boolean");
+        includePeersNode.put("description", "For list_skills/get_skill: also query paired TLS peers (default false).");
+        properties.set("include_peers", includePeersNode);
 
         // query (for provider scan)
         ObjectNode queryNode = objectMapper.createObjectNode();
@@ -207,6 +227,15 @@ public class SkillManagerTool implements CliTool {
     // ── Actions ──────────────────────────────────────────────────────────────
 
     private ToolResult listSkills(JsonNode params) {
+        String explicitSource = params.path("source").asText("").trim();
+        if (!explicitSource.isEmpty() && !"all".equalsIgnoreCase(explicitSource)) {
+            return listSourceSkills(explicitSource);
+        }
+        String explicitPeer = params.path("peer").asText("").trim();
+        if (!explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer)) {
+            return listPeerSkills(explicitPeer);
+        }
+
         SkillRegistry registry = loadRegistry();
         String categoryFilter = params.path("category").asText(null);
 
@@ -217,42 +246,50 @@ public class SkillManagerTool implements CliTool {
             skills = registry.all();
         }
 
-        if (skills.isEmpty()) {
-            return ToolResult.success("No skills found" +
-                    (categoryFilter != null ? " in category: " + categoryFilter : "") + ".");
-        }
-
-        // Group by category for display
-        Map<String, List<SkillConfig>> byCategory = skills.stream()
-                .collect(Collectors.groupingBy(
-                        s -> s.getCategory() != null ? s.getCategory() : "general",
-                        LinkedHashMap::new,
-                        Collectors.toList()));
-
         StringBuilder sb = new StringBuilder();
-        sb.append("Available Skills:\n\n");
+        if (skills.isEmpty()) {
+            sb.append("No local skills found")
+                    .append(categoryFilter != null ? " in category: " + categoryFilter : "")
+                    .append(".\n");
+        } else {
+            // Group by category for display
+            Map<String, List<SkillConfig>> byCategory = skills.stream()
+                    .collect(Collectors.groupingBy(
+                            s -> s.getCategory() != null ? s.getCategory() : "general",
+                            LinkedHashMap::new,
+                            Collectors.toList()));
 
-        int total = 0;
-        int builtInCount = 0;
-        int customCount = 0;
+            sb.append("Available Skills:\n\n");
 
-        for (Map.Entry<String, List<SkillConfig>> entry : byCategory.entrySet()) {
-            sb.append("[").append(entry.getKey()).append("]\n");
-            for (SkillConfig skill : entry.getValue()) {
-                String source = skill.isBuiltIn() ? "(built-in)" : "(custom)";
-                sb.append("  /").append(skill.getName()).append(" ").append(source).append("\n");
-                sb.append("    ").append(skill.getDescription()).append("\n");
-                total++;
-                if (skill.isBuiltIn()) builtInCount++;
-                else customCount++;
+            int total = 0;
+            int builtInCount = 0;
+            int customCount = 0;
+
+            for (Map.Entry<String, List<SkillConfig>> entry : byCategory.entrySet()) {
+                sb.append("[").append(entry.getKey()).append("]\n");
+                for (SkillConfig skill : entry.getValue()) {
+                    String source = skill.isBuiltIn() ? "(built-in)" : "(custom)";
+                    sb.append("  /").append(skill.getName()).append(" ").append(source).append("\n");
+                    sb.append("    ").append(skill.getDescription()).append("\n");
+                    total++;
+                    if (skill.isBuiltIn()) builtInCount++;
+                    else customCount++;
+                }
+                sb.append("\n");
             }
-            sb.append("\n");
+
+            sb.append("Total: ").append(total).append(" skills (")
+                    .append(builtInCount).append(" built-in, ")
+                    .append(customCount).append(" custom)\n");
+            sb.append("Categories: ").append(String.join(", ", registry.categories()));
         }
 
-        sb.append("Total: ").append(total).append(" skills (")
-                .append(builtInCount).append(" built-in, ")
-                .append(customCount).append(" custom)\n");
-        sb.append("Categories: ").append(String.join(", ", registry.categories()));
+        if (shouldQueryPeers(params)) {
+            appendPeerSkillList(sb);
+        }
+        if (shouldQuerySources(params)) {
+            appendSourceSkillList(sb);
+        }
 
         return ToolResult.success(sb.toString());
     }
@@ -262,10 +299,26 @@ public class SkillManagerTool implements CliTool {
         if (name.isBlank()) {
             return errorResult("Parameter 'name' is required for get_skill");
         }
+        String explicitSource = params.path("source").asText("").trim();
+        if (!explicitSource.isEmpty() && !"all".equalsIgnoreCase(explicitSource)) {
+            return getRemoteSkillFromSource(explicitSource, name);
+        }
+        String explicitPeer = params.path("peer").asText("").trim();
+        if (!explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer)) {
+            return getRemoteSkillFromPeer(explicitPeer, name);
+        }
 
         SkillRegistry registry = loadRegistry();
         SkillConfig skill = registry.get(name);
         if (skill == null) {
+            if (shouldQuerySources(params)) {
+                ToolResult remote = getSkillFromAnySource(name);
+                if (remote != null) return remote;
+            }
+            if (shouldQueryPeers(params)) {
+                ToolResult remote = getSkillFromAnyPeer(name);
+                if (remote != null) return remote;
+            }
             return errorResult("Skill not found: " + name + ". Available: " + String.join(", ", registry.names()));
         }
 
@@ -291,6 +344,191 @@ public class SkillManagerTool implements CliTool {
         sb.append(skill.getPromptTemplate());
 
         return ToolResult.success(sb.toString());
+    }
+
+    private static boolean shouldQueryPeers(JsonNode params) {
+        return params.path("include_peers").asBoolean(false)
+                || !params.path("peer").asText("").trim().isEmpty();
+    }
+
+    private static boolean shouldQuerySources(JsonNode params) {
+        if (!params.path("source").asText("").trim().isEmpty()) {
+            return true;
+        }
+        if (params.has("include_sources")) {
+            return params.path("include_sources").asBoolean(false);
+        }
+        if (shouldQueryPeers(params)) {
+            return false;
+        }
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) {
+                return false;
+            }
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            for (HarnessSourceConfig.SourceEntry se : cfg.sources.values()) {
+                if (se != null && se.enabled && se.autoIncludeInSearch && se.allowsRead()
+                        && se.componentSet().contains(HarnessComponent.SKILLS)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) { }
+        return false;
+    }
+
+    private ToolResult listSourceSkills(String sourceId) {
+        try {
+            HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workingDirectory);
+            ObjectNode resp = svc.listItems(sourceId, HarnessComponent.SKILLS, "", null, 0, 500);
+            StringBuilder sb = new StringBuilder();
+            sb.append("Remote Skills [source:").append(sourceId).append("]:\n");
+            JsonNode items = resp.path("items");
+            if (!items.isArray() || items.isEmpty()) {
+                sb.append("  (none)\n");
+            } else {
+                for (JsonNode item : items) {
+                    String path = item.path("path").asText("");
+                    sb.append("  /").append(skillNameFromRelativePath(path)).append(" (").append(path).append(")\n");
+                }
+            }
+            return ToolResult.success(sb.toString());
+        } catch (Exception e) {
+            return errorResult("Failed to list skills from source '" + sourceId + "': " + e.getMessage());
+        }
+    }
+
+    private ToolResult listPeerSkills(String peerName) {
+        try {
+            List<ObjectNode> items = PeerSearchClient.listFromPeer(
+                    KompileHome.homeDirectory().toPath(), peerName, SyncCatalog.SKILLS);
+            StringBuilder sb = new StringBuilder();
+            sb.append("Remote Skills [peer:").append(peerName).append("]:\n");
+            if (items.isEmpty()) {
+                sb.append("  (none)\n");
+            } else {
+                for (ObjectNode item : items) {
+                    String path = item.path("path").asText("");
+                    sb.append("  /").append(skillNameFromRelativePath(path)).append(" (").append(path).append(")\n");
+                }
+            }
+            return ToolResult.success(sb.toString());
+        } catch (Exception e) {
+            return errorResult("Failed to list skills from peer '" + peerName + "': " + e.getMessage());
+        }
+    }
+
+    private void appendPeerSkillList(StringBuilder sb) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            for (String peerName : PeerSearchClient.listTlsPeers(home)) {
+                try {
+                    List<ObjectNode> items = PeerSearchClient.listFromPeer(home, peerName, SyncCatalog.SKILLS);
+                    if (items.isEmpty()) continue;
+                    sb.append("\n[peer:").append(peerName).append(" skills]\n");
+                    for (ObjectNode item : items) {
+                        String path = item.path("path").asText("");
+                        sb.append("  /").append(skillNameFromRelativePath(path)).append(" (").append(path).append(")\n");
+                    }
+                } catch (Exception ignored) { }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void appendSourceSkillList(StringBuilder sb) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) return;
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            HarnessSourceService svc = new HarnessSourceService(home, workingDirectory);
+            for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
+                HarnessSourceConfig.SourceEntry se = e.getValue();
+                if (se == null || !se.enabled || !se.allowsRead()
+                        || !se.componentSet().contains(HarnessComponent.SKILLS)) continue;
+                try {
+                    ObjectNode resp = svc.listItems(e.getKey(), HarnessComponent.SKILLS, "", null, 0, 500);
+                    JsonNode items = resp.path("items");
+                    if (!items.isArray() || items.isEmpty()) continue;
+                    sb.append("\n[source:").append(e.getKey()).append(" skills]\n");
+                    for (JsonNode item : items) {
+                        String path = item.path("path").asText("");
+                        sb.append("  /").append(skillNameFromRelativePath(path)).append(" (").append(path).append(")\n");
+                    }
+                } catch (Exception ignored) { }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private ToolResult getRemoteSkillFromSource(String sourceId, String name) {
+        String clean = name.startsWith("/") ? name.substring(1) : name;
+        HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workingDirectory);
+        for (String candidate : skillPathCandidates(clean)) {
+            try {
+                ObjectNode resp = svc.read(sourceId, HarnessComponent.SKILLS, candidate, 1, 2000);
+                return ToolResult.success("Skill [source:" + sourceId + "]: /" + clean + " (" + candidate + ")\n\n"
+                        + resp.path("content").asText(""));
+            } catch (Exception ignored) { }
+        }
+        return errorResult("Skill '" + name + "' not found in source '" + sourceId + "'.");
+    }
+
+    private ToolResult getRemoteSkillFromPeer(String peerName, String name) {
+        String clean = name.startsWith("/") ? name.substring(1) : name;
+        Path home = KompileHome.homeDirectory().toPath();
+        for (String candidate : skillPathCandidates(clean)) {
+            try {
+                ObjectNode resp = PeerSearchClient.readFromPeer(
+                        home, peerName, SyncCatalog.SKILLS, candidate, "global", 1, 2000);
+                return ToolResult.success("Skill [peer:" + peerName + "]: /" + clean + " (" + candidate + ")\n\n"
+                        + resp.path("content").asText(""));
+            } catch (Exception ignored) { }
+        }
+        return errorResult("Skill '" + name + "' not found on peer '" + peerName + "'.");
+    }
+
+    private ToolResult getSkillFromAnySource(String name) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) return null;
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
+                HarnessSourceConfig.SourceEntry se = e.getValue();
+                if (se == null || !se.enabled || !se.allowsRead()
+                        || !se.componentSet().contains(HarnessComponent.SKILLS)) continue;
+                ToolResult candidate = getRemoteSkillFromSource(e.getKey(), name);
+                if (!candidate.isError()) return candidate;
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    private ToolResult getSkillFromAnyPeer(String name) {
+        try {
+            for (String peerName : PeerSearchClient.listTlsPeers(KompileHome.homeDirectory().toPath())) {
+                ToolResult candidate = getRemoteSkillFromPeer(peerName, name);
+                if (!candidate.isError()) return candidate;
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    private static List<String> skillPathCandidates(String clean) {
+        if (clean.endsWith(".md")) {
+            return List.of(clean);
+        }
+        return List.of(clean + ".md", clean + "/SKILL.md");
+    }
+
+    private static String skillNameFromRelativePath(String path) {
+        if (path == null || path.isEmpty()) return "";
+        String norm = path.replace('\\', '/');
+        if (norm.endsWith("/SKILL.md")) {
+            return norm.substring(0, norm.length() - "/SKILL.md".length());
+        }
+        if (norm.endsWith(".md")) {
+            return norm.substring(0, norm.length() - 3);
+        }
+        return norm;
     }
 
     private ToolResult createSkill(JsonNode params) throws IOException {
@@ -320,6 +558,30 @@ public class SkillManagerTool implements CliTool {
         String tools = params.path("tools").asText(null);
         String modelHint = params.path("model_hint").asText(null);
         boolean projectScope = params.path("project_scope").asBoolean(false);
+        String layout = params.path("layout").asText("flat");
+        if (!layout.equals("flat") && !layout.equals("package")) {
+            return errorResult("layout must be flat or package");
+        }
+
+        String markdown = buildSkillMarkdown(name, displayName, description, category, tools, modelHint, promptTemplate);
+        String targetSource = resolveSkillWriteSource(params, projectScope);
+        if (targetSource != null) {
+            String relPath = layout.equals("package") ? (name + "/SKILL.md") : (name + ".md");
+            try {
+                HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workingDirectory);
+                svc.write(targetSource, HarnessComponent.SKILLS, relPath, markdown);
+                return ToolResult.success("Skill created successfully:\n" +
+                        "  Name: /" + name + "\n" +
+                        "  Category: " + category + "\n" +
+                        "  Description: " + description + "\n" +
+                        "  Source: " + targetSource + "\n" +
+                        "  Path: " + relPath + "\n\n" +
+                        "Use /" + name + " in chat to invoke this skill.");
+            } catch (Exception e) {
+                return errorResult(HarnessSourceService.offlineStorageGuidance(
+                        HarnessComponent.SKILLS, targetSource, e.getMessage()));
+            }
+        }
 
         Path targetDir;
         if (projectScope) {
@@ -328,10 +590,6 @@ public class SkillManagerTool implements CliTool {
             targetDir = KompileHome.homeDirectory().toPath().resolve("skills");
         }
 
-        String layout = params.path("layout").asText("flat");
-        if (!layout.equals("flat") && !layout.equals("package")) {
-            return errorResult("layout must be flat or package");
-        }
         Path packaged = SkillPathPolicy.resolvePackage(targetDir, name);
         if (SkillPathPolicy.existing(targetDir, name) != null
                 || Files.exists(packaged.getParent(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
@@ -341,24 +599,7 @@ public class SkillManagerTool implements CliTool {
         Files.createDirectories(targetDir);
         if (layout.equals("package")) Files.createDirectory(packaged.getParent());
 
-        StringBuilder content = new StringBuilder();
-        content.append("---\n");
-        content.append("name: ").append(name).append("\n");
-        if (displayName != null && !displayName.isBlank()) {
-            content.append("display_name: ").append(displayName).append("\n");
-        }
-        content.append("description: ").append(description).append("\n");
-        content.append("category: ").append(category).append("\n");
-        if (tools != null && !tools.isBlank()) {
-            content.append("tools: ").append(tools).append("\n");
-        }
-        if (modelHint != null && !modelHint.isBlank()) {
-            content.append("model: ").append(modelHint).append("\n");
-        }
-        content.append("---\n");
-        content.append(promptTemplate);
-
-        Files.writeString(skillFile, content.toString(),
+        Files.writeString(skillFile, markdown,
                 java.nio.file.StandardOpenOption.CREATE_NEW,
                 java.nio.file.StandardOpenOption.WRITE);
 
@@ -382,6 +623,11 @@ public class SkillManagerTool implements CliTool {
         SkillRegistry builtInCheck = new SkillRegistry();
         if (builtInCheck.get(name) != null) {
             return errorResult("Cannot update built-in skill: " + name);
+        }
+
+        String targetSource = resolveSkillWriteSource(params, params.path("project_scope").asBoolean(false));
+        if (targetSource != null) {
+            return updateRemoteSkill(targetSource, name, params);
         }
 
         Path existingFile = findMutableSkill(params, name);
@@ -455,6 +701,11 @@ public class SkillManagerTool implements CliTool {
             return errorResult("Cannot delete built-in skill: " + name);
         }
 
+        String targetSource = resolveSkillWriteSource(params, params.path("project_scope").asBoolean(false));
+        if (targetSource != null) {
+            return deleteRemoteSkill(targetSource, name);
+        }
+
         Path entry = findMutableSkill(params, name);
         if (entry == null) {
             return errorResult("Custom skill not found in selected .kompile scope: " + name
@@ -486,6 +737,113 @@ public class SkillManagerTool implements CliTool {
         }
         Path project = SkillPathPolicy.existing(projectRoot, name);
         return project != null ? project : SkillPathPolicy.existing(userRoot, name);
+    }
+
+    private String resolveSkillWriteSource(JsonNode params, boolean projectScope) {
+        if (projectScope) return null;
+        String explicitSource = params.path("source").asText("").trim();
+        if ("local".equalsIgnoreCase(explicitSource)) return null;
+        if (!explicitSource.isEmpty() && !"all".equalsIgnoreCase(explicitSource)) return explicitSource;
+        return HarnessSourceService.resolveDefaultWriteSource(
+                KompileHome.homeDirectory().toPath(), HarnessComponent.SKILLS);
+    }
+
+    private static String buildSkillMarkdown(String name, String displayName, String description,
+                                             String category, String tools, String modelHint,
+                                             String promptTemplate) {
+        StringBuilder content = new StringBuilder();
+        content.append("---\n");
+        content.append("name: ").append(name).append("\n");
+        if (displayName != null && !displayName.isBlank() && !displayName.equals(name)) {
+            content.append("display_name: ").append(displayName).append("\n");
+        }
+        content.append("description: ").append(description).append("\n");
+        content.append("category: ").append(category).append("\n");
+        if (tools != null && !tools.isBlank()) {
+            content.append("tools: ").append(tools).append("\n");
+        }
+        if (modelHint != null && !modelHint.isBlank()) {
+            content.append("model: ").append(modelHint).append("\n");
+        }
+        content.append("---\n");
+        content.append(promptTemplate);
+        return content.toString();
+    }
+
+    private ToolResult updateRemoteSkill(String sourceId, String name, JsonNode params) {
+        try {
+            HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workingDirectory);
+            String matchedPath = null;
+            String existingRaw = null;
+            for (String candidate : skillPathCandidates(name)) {
+                try {
+                    ObjectNode resp = svc.read(sourceId, HarnessComponent.SKILLS, candidate, 1, 5000);
+                    matchedPath = candidate;
+                    existingRaw = resp.path("content").asText("");
+                    break;
+                } catch (Exception ignored) { }
+            }
+            if (matchedPath == null) {
+                return errorResult("Custom skill '" + name + "' not found in source '" + sourceId + "'.");
+            }
+            Path tmp = Files.createTempFile("kompile-remote-skill-", ".md");
+            SkillConfig current;
+            try {
+                Files.writeString(tmp, existingRaw);
+                current = new CustomSkillLoader(workingDirectory).parseSkillFile(tmp);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+            String description = params.has("description") ? params.path("description").asText()
+                    : (current != null ? current.getDescription() : "Custom skill");
+            String category = params.has("category") ? params.path("category").asText()
+                    : (current != null ? current.getCategory() : "custom");
+            String displayName = params.has("display_name") ? params.path("display_name").asText()
+                    : (current != null ? current.getDisplayName() : null);
+            String promptTemplate = params.has("prompt_template") ? params.path("prompt_template").asText()
+                    : (current != null ? current.getPromptTemplate() : "");
+            String modelHint = params.has("model_hint") ? params.path("model_hint").asText()
+                    : (current != null ? current.getModelHint() : null);
+            String tools = params.has("tools") ? params.path("tools").asText(null)
+                    : (current != null && current.getAllowedTools() != null && !current.getAllowedTools().isEmpty()
+                    ? String.join(", ", current.getAllowedTools()) : null);
+            String markdown = buildSkillMarkdown(name, displayName, description, category, tools, modelHint, promptTemplate);
+            svc.write(sourceId, HarnessComponent.SKILLS, matchedPath, markdown);
+            return ToolResult.success("Skill updated successfully:\n" +
+                    "  Name: /" + name + "\n" +
+                    "  Category: " + category + "\n" +
+                    "  Description: " + description + "\n" +
+                    "  Source: " + sourceId + "\n" +
+                    "  Path: " + matchedPath);
+        } catch (Exception e) {
+            return errorResult(HarnessSourceService.offlineStorageGuidance(
+                    HarnessComponent.SKILLS, sourceId, e.getMessage()));
+        }
+    }
+
+    private ToolResult deleteRemoteSkill(String sourceId, String name) {
+        try {
+            HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workingDirectory);
+            Exception lastError = null;
+            for (String candidate : skillPathCandidates(name)) {
+                try {
+                    ObjectNode resp = svc.deleteItem(sourceId, HarnessComponent.SKILLS, candidate);
+                    if (resp.path("deleted").asBoolean(false)) {
+                        return ToolResult.success("Skill deleted: /" + name + "\n  Removed from source: " + sourceId + " (" + candidate + ")");
+                    }
+                } catch (Exception e) {
+                    lastError = e;
+                }
+            }
+            if (lastError != null) {
+                return errorResult(HarnessSourceService.offlineStorageGuidance(
+                        HarnessComponent.SKILLS, sourceId, lastError.getMessage()));
+            }
+            return errorResult("Custom skill '" + name + "' not found in source '" + sourceId + "'.");
+        } catch (Exception e) {
+            return errorResult(HarnessSourceService.offlineStorageGuidance(
+                    HarnessComponent.SKILLS, sourceId, e.getMessage()));
+        }
     }
 
     private ToolResult generateMarkdown(JsonNode params) {

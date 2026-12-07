@@ -1629,6 +1629,16 @@ build_sdx_android_jni_bridge || exit 1
   exit 1
 }
 
+HARNESS_AOT_LIB="${KOMPILE_MOBILE_HARNESS_SO:-$REPO_ROOT/kompile-cli/kompile-cli-mobile-aot/target/android-aot/jni/arm64-v8a/libkompile_harness_android.so}"
+HARNESS_AOT_HDR="${KOMPILE_MOBILE_HARNESS_HDR:-$REPO_ROOT/kompile-cli/kompile-cli-mobile-aot/include/kompile_harness.h}"
+if [[ -s "$HARNESS_AOT_LIB" && -s "$HARNESS_AOT_HDR" ]]; then
+  "$SCRIPT_DIR/tools/build-harness-jni.sh" \
+    --android-ndk "$ANDROID_NDK_ARG" \
+    --harness-library "$HARNESS_AOT_LIB" \
+    --harness-header "$HARNESS_AOT_HDR" \
+    --output-dir "$JNI_OUTPUT_DIR"
+fi
+
 # Source provider AARs may carry stale provider-independent Java/tokenizer
 # layers. Validate provider-owned bindings and native payload here; Gradle's
 # canonical normalization and the final APK audit validate the refreshed layers.

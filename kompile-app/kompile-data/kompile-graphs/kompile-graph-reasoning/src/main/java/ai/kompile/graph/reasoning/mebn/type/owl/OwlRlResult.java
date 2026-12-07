@@ -53,17 +53,20 @@ public final class OwlRlResult {
     private final List<GraphRelation> inferredRelations;
     private final Map<String, String> inferredTypes;
     private final Map<String, List<String>> inferredTypeCandidates;
+    private final Map<String, Map<String, Double>> inferredFuzzyTypes;
     private final List<OwlInconsistency> inconsistencies;
 
     private OwlRlResult(
             List<GraphRelation> inferredRelations,
             Map<String, List<String>> inferredTypeCandidates,
+            Map<String, Map<String, Double>> inferredFuzzyTypes,
             List<OwlInconsistency> inconsistencies) {
         this.inferredRelations = Collections.unmodifiableList(
                 Objects.requireNonNull(inferredRelations, "inferredRelations"));
         this.inferredTypeCandidates = immutableTypeCandidates(
                 Objects.requireNonNull(inferredTypeCandidates, "inferredTypeCandidates"));
         this.inferredTypes     = Collections.unmodifiableMap(firstTypeView(this.inferredTypeCandidates));
+        this.inferredFuzzyTypes = immutableFuzzyTypes(inferredFuzzyTypes, this.inferredTypeCandidates);
         this.inconsistencies   = Collections.unmodifiableList(
                 Objects.requireNonNull(inconsistencies,   "inconsistencies"));
     }
@@ -96,6 +99,20 @@ public final class OwlRlResult {
     /** Total inferred type memberships across all entities. */
     public int inferredTypeCount() {
         return inferredTypeCandidates.values().stream().mapToInt(List::size).sum();
+    }
+
+    /**
+     * Graded (fuzzy) inferred type memberships: {@code entityId → (classIri → degree ∈ (0.0, 1.0])}.
+     * Includes crisp OWL entailments at degree {@code 1.0} plus fuzzy entailments propagated from
+     * soft {@link ai.kompile.graph.reasoning.model.FuzzyTypeMembership}s and relation confidences.
+     */
+    public Map<String, Map<String, Double>> inferredFuzzyTypes() {
+        return inferredFuzzyTypes;
+    }
+
+    /** Total graded (fuzzy) inferred type entries across all entities. */
+    public int inferredFuzzyTypeCount() {
+        return inferredFuzzyTypes.values().stream().mapToInt(Map::size).sum();
     }
 
     /**
@@ -145,12 +162,29 @@ public final class OwlRlResult {
         return new OwlRlResult(
                 List.copyOf(inferredRelations),
                 copyTypeCandidates(inferredTypes),
+                Map.of(),
+                List.copyOf(inconsistencies));
+    }
+
+    /**
+     * Build an {@link OwlRlResult} carrying both crisp multi-type entailments and graded fuzzy
+     * type entailments ({@code entityId → (classIri → degree)}).
+     */
+    public static OwlRlResult ofWithFuzzyTypes(
+            List<GraphRelation> inferredRelations,
+            Map<String, ? extends Collection<String>> inferredTypes,
+            Map<String, ? extends Map<String, Double>> inferredFuzzyTypes,
+            List<OwlInconsistency> inconsistencies) {
+        return new OwlRlResult(
+                List.copyOf(inferredRelations),
+                copyTypeCandidates(inferredTypes),
+                inferredFuzzyTypes == null ? Map.of() : copyFuzzyTypes(inferredFuzzyTypes),
                 List.copyOf(inconsistencies));
     }
 
     /** Convenience factory for an empty (no inferences, no violations) result. */
     public static OwlRlResult empty() {
-        return new OwlRlResult(List.of(), Map.of(), List.of());
+        return new OwlRlResult(List.of(), Map.of(), Map.of(), List.of());
     }
 
     @Override
@@ -194,5 +228,53 @@ public final class OwlRlResult {
             }
         });
         return firstTypes;
+    }
+
+    private static Map<String, Map<String, Double>> copyFuzzyTypes(
+            Map<String, ? extends Map<String, Double>> inferredFuzzyTypes) {
+        Map<String, Map<String, Double>> copy = new LinkedHashMap<>();
+        inferredFuzzyTypes.forEach((entityId, degrees) -> {
+            if (entityId == null || degrees == null) return;
+            Map<String, Double> clean = new LinkedHashMap<>();
+            degrees.forEach((classIri, deg) -> {
+                if (classIri != null && deg != null && Double.isFinite(deg) && deg > 0.0) {
+                    clean.put(classIri, Math.min(1.0, deg));
+                }
+            });
+            if (!clean.isEmpty()) {
+                copy.put(entityId, Collections.unmodifiableMap(clean));
+            }
+        });
+        return copy;
+    }
+
+    private static Map<String, Map<String, Double>> immutableFuzzyTypes(
+            Map<String, Map<String, Double>> explicitFuzzy,
+            Map<String, List<String>> crispCandidates) {
+        Map<String, Map<String, Double>> merged = new LinkedHashMap<>();
+        crispCandidates.forEach((entityId, iris) -> {
+            Map<String, Double> perEntity = merged.computeIfAbsent(entityId, ignored -> new LinkedHashMap<>());
+            for (String iri : iris) {
+                perEntity.put(iri, 1.0);
+            }
+        });
+        if (explicitFuzzy != null) {
+            explicitFuzzy.forEach((entityId, degrees) -> {
+                if (entityId == null || degrees == null) return;
+                Map<String, Double> perEntity = merged.computeIfAbsent(entityId, ignored -> new LinkedHashMap<>());
+                degrees.forEach((iri, deg) -> {
+                    if (iri != null && deg != null && Double.isFinite(deg) && deg > 0.0) {
+                        perEntity.merge(iri, Math.min(1.0, deg), Math::max);
+                    }
+                });
+            });
+        }
+        Map<String, Map<String, Double>> frozen = new LinkedHashMap<>();
+        merged.forEach((entityId, degrees) -> {
+            if (!degrees.isEmpty()) {
+                frozen.put(entityId, Collections.unmodifiableMap(degrees));
+            }
+        });
+        return Collections.unmodifiableMap(frozen);
     }
 }

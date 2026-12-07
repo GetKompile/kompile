@@ -202,6 +202,7 @@ public final class ModelContextWindows {
             case "codex" -> List.of("openai-codex", "openai");
             case "claude" -> List.of("anthropic");
             case "gemini" -> List.of("google");
+            case "gemini-code-assist", "agy" -> List.of("gemini", "google");
             default -> List.of();
         };
         for (String alias : aliases) {

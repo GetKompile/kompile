@@ -61,6 +61,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -524,7 +525,8 @@ final class ProjectLocalLearningSubprocessExecutor {
                     + " on the classpath. Add the kompile-app-subprocess-learning dependency "
                     + "or set " + EXECUTABLE_PROPERTY + "/" + JAR_PROPERTY + " explicitly.", e);
         }
-        if (learningBackendPreference(childClasspath) == BackendPreference.INHERIT) {
+        if (learningBackendPreference(childClasspath) == BackendPreference.INHERIT
+                && !classpathProvidesNd4jBackend(childClasspath)) {
             // A fat-jar parent may carry no ND4J backend at all (the CLI declares it test-scoped),
             // and Nd4j.<clinit> then kills the child with NoAvailableBackendException. Resolve the
             // backend closure for the child the same way ManagedSubprocessLauncher does for its
@@ -674,11 +676,46 @@ final class ProjectLocalLearningSubprocessExecutor {
         return home == null || home.isBlank() ? List.of() : List.of("-Duser.home=" + home);
     }
 
+    private static final String BACKEND_SERVICES_ENTRY =
+            "META-INF/services/org.nd4j.linalg.factory.Nd4jBackend";
+
+    /**
+     * Returns true when any entry on {@code childClasspath} (including a shaded companion jar such
+     * as {@code kompile-local-runtime.jar}) already registers an {@code Nd4jBackend} implementation.
+     * That lets the learning child inherit the harness's loaded backend without injecting CPU jars.
+     */
+    static boolean classpathProvidesNd4jBackend(String childClasspath) {
+        if (childClasspath == null || childClasspath.isBlank()) {
+            return false;
+        }
+        for (String entry : childClasspath.split(Pattern.quote(File.pathSeparator))) {
+            if (entry == null || entry.isBlank()) continue;
+            Path path = Path.of(entry.trim());
+            if (Files.isDirectory(path)) {
+                if (Files.isRegularFile(path.resolve(BACKEND_SERVICES_ENTRY))) {
+                    return true;
+                }
+                continue;
+            }
+            if (Files.isRegularFile(path) && path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")) {
+                try (JarFile jar = new JarFile(path.toFile())) {
+                    if (jar.getEntry(BACKEND_SERVICES_ENTRY) != null) {
+                        return true;
+                    }
+                } catch (IOException ignored) {
+                    // Unreadable jar entry; keep scanning remaining classpath entries.
+                }
+            }
+        }
+        return false;
+    }
+
     private static BackendPreference learningBackendPreference(String childClasspath) {
         if (childClasspath == null || childClasspath.isBlank()) {
             return BackendPreference.INHERIT;
         }
-        for (String entry : childClasspath.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+        for (String entry : childClasspath.split(Pattern.quote(File.pathSeparator))) {
+            if (entry == null || entry.isBlank()) continue;
             String name = Path.of(entry).getFileName().toString();
             if ((name.startsWith("nd4j-native-") && !name.startsWith("nd4j-native-api-"))
                     || name.equals("nd4j-native.jar")) {

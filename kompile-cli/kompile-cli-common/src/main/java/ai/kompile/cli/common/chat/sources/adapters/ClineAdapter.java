@@ -20,6 +20,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -74,6 +75,26 @@ public class ClineAdapter implements ChatSourceAdapter {
 
     protected List<Path> taskRoots() {
         Set<Path> out = new LinkedHashSet<>();
+        Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            Path p = override.get();
+            if (Files.isDirectory(p.resolve("tasks"))) {
+                out.add(p.resolve("tasks"));
+            } else {
+                for (String ext : EXTENSION_IDS) {
+                    Path directExt = p.resolve(ext).resolve("tasks");
+                    if (Files.isDirectory(directExt)) out.add(directExt);
+                    Path fromUser = p.resolve("globalStorage").resolve(ext).resolve("tasks");
+                    if (Files.isDirectory(fromUser)) out.add(fromUser);
+                    Path fromEditor = p.resolve("User").resolve("globalStorage").resolve(ext).resolve("tasks");
+                    if (Files.isDirectory(fromEditor)) out.add(fromEditor);
+                }
+                if (out.isEmpty() && Files.isDirectory(p)) {
+                    out.add(p);
+                }
+            }
+            return new ArrayList<>(out);
+        }
         Path config = ChatAdapterSupport.userConfigDir();
         for (String variant : CODE_VARIANTS) {
             Path globalStorage = config.resolve(variant).resolve("User").resolve("globalStorage");

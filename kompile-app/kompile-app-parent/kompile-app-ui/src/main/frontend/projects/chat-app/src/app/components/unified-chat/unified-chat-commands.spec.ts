@@ -21,6 +21,7 @@ import { UnifiedChatComponent } from './unified-chat.component';
 import { CommandConfigDialogComponent, CommandConfigDialogData } from '../command-config-dialog/command-config-dialog.component';
 import { ChatModelSelectorComponent } from '../chat-model-selector/chat-model-selector.component';
 import { CostReportComponent } from '../cost-report/cost-report.component';
+import { DashboardReportComponent } from '../dashboard-report/dashboard-report.component';
 
 /** Fixture-mounted TestBed harness (mirrors unified-chat-rag.spec.ts) for DOM assertions. */
 function createMenuTestBed() {
@@ -548,7 +549,7 @@ describe('UnifiedChat session configuration modal', () => {
     spies = createMenuTestBed();
     await TestBed.configureTestingModule({
       imports: [FormsModule, NoopAnimationsModule, HttpClientTestingModule, MatMenuModule, ChatModelSelectorComponent,
-        CostReportComponent],
+        CostReportComponent, DashboardReportComponent],
       declarations: [UnifiedChatComponent],
       providers: spies.providers,
       schemas: [CUSTOM_ELEMENTS_SCHEMA]
@@ -565,12 +566,16 @@ describe('UnifiedChat session configuration modal', () => {
     else localStorage.setItem('unified_chat_sessions', savedStorage);
   });
 
-  it('places model/vendor dropdowns directly above the conversation and reuses CLI dispatch without consuming a draft', async () => {
+  it('places model/vendor dropdowns below the composer and reuses CLI dispatch without consuming a draft', async () => {
     fixture.detectChanges();
     await fixture.whenStable();
     const element: HTMLElement = fixture.nativeElement;
     const conversation = element.querySelector('[data-testid="conversation-area"]')!;
-    expect(conversation.previousElementSibling?.tagName.toLowerCase()).toBe('app-chat-model-selector');
+    const inputArea = element.querySelector('.input-area')!;
+    const bottomConfig = element.querySelector('[data-testid="chat-bottom-config"]')!;
+    expect(conversation.previousElementSibling?.classList.contains('active-chat-title')).toBeTrue();
+    expect(inputArea.nextElementSibling).toBe(bottomConfig);
+    expect(bottomConfig.querySelector('app-chat-model-selector')).not.toBeNull();
     expect(element.querySelector('select[aria-label="Model vendor"]')).not.toBeNull();
     const modelSelect = element.querySelector('select[aria-label="Chat model"]') as HTMLSelectElement;
     component.userInput = 'Unfinished draft';
@@ -736,6 +741,8 @@ describe('UnifiedChat session configuration modal', () => {
     service.harnessActivity = { backgroundable: false, turnActive: false, tasks: [], processes: [
       { id: 'native-child', description: 'review', state: 'COMPLETED', details: { kind: 'subagent', vendor: 'openai', model: 'child-model',
         input_tokens: '100', output_tokens: '20' }, transcript: [
+        { key: 'prompt', kind: 'user', toolName: '', summary: '', error: false, running: false,
+          sections: [{ id: 'body', kind: 'user', title: '', content: '**User prompt** with `code` <script>bad()</script>' }] },
         { key: 'thought', kind: 'thinking', toolName: '', summary: '', error: false, running: false,
           sections: [{ id: 'body', kind: 'thinking', title: '', content: 'Check **carefully**' }] },
         { key: 'text', kind: 'assistant', toolName: '', summary: '', error: false, running: false,
@@ -748,6 +755,8 @@ describe('UnifiedChat session configuration modal', () => {
     (component as any).cdr.markForCheck(); fixture.detectChanges();
     const panel: HTMLElement = fixture.nativeElement.querySelector('[data-testid="harness-activity"]');
     const transcript = panel.querySelector('[data-testid="child-transcript"]')!;
+    expect(transcript.querySelector('[data-kind="user"] strong')!.textContent).toBe('User prompt');
+    expect(transcript.querySelector('[data-kind="user"] code')!.textContent).toBe('code');
     expect(transcript.querySelector('.thinking-block summary')!.textContent).toContain('Thinking');
     expect(transcript.querySelector('[data-kind="assistant"] strong')!.textContent).toBe('Child answer');
     expect(transcript.querySelector('.child-error')!.textContent).toContain('bash test failed');
@@ -1214,6 +1223,55 @@ describe('UnifiedChat session configuration modal', () => {
       component.userInput = '/co';
       component.slashMenuOpen = true;
       expect(component.slashSuggestions.map(item => item.command)).toContain('/cost');
+    });
+
+    it('renders /dashboard outcomes as DashboardReportComponent in chat bubbles and live output', () => {
+      fixture.detectChanges();
+      const dashText = [
+        'Judge: 5 checks across 2 sessions; 0 flagged',
+        'Tools: 18 calls across 2 sessions; 0 errors',
+        'Tests: 2 modules; 100% passing'
+      ].join('\n');
+      const dashOutcome: CommandOutcome = {
+        command: '/dashboard summary',
+        status: 'COMPLETED',
+        text: dashText,
+        ok: true,
+        exit: 0,
+        data: { menu: 'dashboard', topic: 'summary' }
+      };
+      component.messages = [
+        { id: 'd1', role: 'system', kind: 'notice', content: dashText, timestamp: new Date(), commandOnly: true, commandOutcome: dashOutcome }
+      ] as any[];
+      render();
+      const bubble: HTMLElement = fixture.nativeElement.querySelector('[data-testid="message-bubble"]');
+      expect(bubble.classList).toContain('cost-report-message');
+      expect(bubble.querySelector('app-dashboard-report [data-testid="dash-summary-grid"]')).not.toBeNull();
+
+      component.liveCommandOutput = { command: '/dashboard-summary', text: dashText, ok: true };
+      render();
+      const panel: HTMLElement = fixture.nativeElement.querySelector('[data-testid="live-command-output"]');
+      expect(panel.querySelector('app-dashboard-report [data-testid="dash-summary-grid"]')).not.toBeNull();
+    });
+
+    it('runs /cost session and /cost quota session from showSessionCostQuota without disturbing composer draft', () => {
+      fixture.detectChanges();
+      const sent: string[] = [];
+      spyOn(component, 'sendMessage').and.callFake(() => {
+        sent.push(component.userInput);
+        return Promise.resolve();
+      });
+      component.selectedAgent = { id: 'coder', name: 'Coder' } as any;
+      component.userInput = 'Draft in progress';
+      const attachments = [{ name: 'a.txt' }] as any[];
+      component.pendingAttachments = attachments;
+
+      component.showSessionCostQuota(false);
+      component.showSessionCostQuota(true);
+
+      expect(sent).toEqual(['/cost session', '/cost quota session']);
+      expect(component.userInput).toBe('Draft in progress');
+      expect(component.pendingAttachments).toBe(attachments);
     });
   });
 });

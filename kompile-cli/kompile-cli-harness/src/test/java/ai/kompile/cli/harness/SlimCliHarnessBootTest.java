@@ -16,6 +16,7 @@ import ai.kompile.cli.main.chat.config.ModelDiscovery;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.tools.AmbientGardenTool;
 import ai.kompile.cli.main.chat.tools.AmbientMemoryGardener;
+import ai.kompile.cli.main.chat.tools.CliTool;
 import ai.kompile.cli.main.chat.tools.CodeGraphTool;
 import ai.kompile.cli.main.chat.tools.FallbackKnowledgeStatusTool;
 import ai.kompile.cli.main.chat.tools.SemanticMemoryEngine;
@@ -27,12 +28,22 @@ import ai.kompile.cli.main.chat.tools.ToolResult;
 import ai.kompile.cli.main.codeindex.CodeGraphLearningProvider;
 import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.main.extensions.OptionalToolAvailability;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -85,18 +96,27 @@ class SlimCliHarnessBootTest {
                 mapper, null, new AgentRegistry(), perms, null,
                 null, null, null, null, tempDir, null);
 
-        // Core harness tools work
+        // Core harness tools & hooks work
         assertNotNull(registry.get("read"));
         assertNotNull(registry.get("edit"));
         assertNotNull(registry.get("bash"));
         assertNotNull(registry.get("memory"));
+        assertNotNull(registry.get("hooks"));
         assertNotNull(registry.get("code_search"));
         assertNotNull(registry.get("code_graph"));
+
+        // Hooks tool executes cleanly on slim classpath (list project+global hooks)
+        ObjectNode listHooks = mapper.createObjectNode();
+        listHooks.put("action", "list");
+        ToolResult hooksResult = registry.get("hooks").execute(listHooks, ctx);
+        assertFalse(hooksResult.isError(), "hooks tool failed on slim classpath: " + hooksResult.getOutput());
 
         // Heavy local runtime tools omitted
         assertNull(registry.get("rag_search"));
         assertNull(registry.get("crawl_source"));
         assertNull(registry.get("graph_embeddings"));
+        assertNull(registry.get("graph_psl"));
+        assertNull(registry.get("graph_extraction"));
         assertNull(registry.get("pipeline"));
         assertNull(registry.get("model_runtime"));
 
@@ -160,5 +180,125 @@ class SlimCliHarnessBootTest {
         assertNotNull(cmd.getSubcommands().get("mcp-stdio"));
         assertNotNull(cmd.getSubcommands().get("sync"));
         assertNotNull(cmd.getSubcommands().get("doctor"));
+    }
+
+    @Test
+    void remoteUrlEnablesCrawlAndGraphToolsOverPureJdkHttpOnSlimClasspath(@TempDir Path tempDir) throws Exception {
+        assertFalse(InstalledCliExtensions.isLocalRuntimePresent());
+
+        AtomicInteger crawlStartHits = new AtomicInteger();
+        AtomicInteger singleSourceHits = new AtomicInteger();
+        AtomicInteger sourceTypesHits = new AtomicInteger();
+        AtomicInteger jobResultHits = new AtomicInteger();
+        AtomicInteger verifyHits = new AtomicInteger();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/unified-crawl/start", exchange -> {
+            crawlStartHits.incrementAndGet();
+            writeJson(exchange, 202, """
+                    {"jobId":"remote-job-42","status":"STARTED","factSheetId":1,"sourceCount":1}
+                    """);
+        });
+        server.createContext("/api/unified-crawl/single-source", exchange -> {
+            singleSourceHits.incrementAndGet();
+            writeJson(exchange, 200, """
+                    {"dryRun":true,"completed":true,"persisted":false,"status":"DRY_RUN","entityCount":2,"relationCount":1}
+                    """);
+        });
+        server.createContext("/api/unified-crawl/source-types", exchange -> {
+            sourceTypesHits.incrementAndGet();
+            writeJson(exchange, 200, "[\"FILE\",\"DIRECTORY\",\"URL\"]");
+        });
+        server.createContext("/api/unified-crawl/jobs/remote-job-42", exchange -> {
+            jobResultHits.incrementAndGet();
+            writeJson(exchange, 200, """
+                    {"jobId":"remote-job-42","status":"COMPLETED","terminal":true,"factSheetId":1}
+                    """);
+        });
+        server.createContext("/api/kb-grounding/verify", exchange -> {
+            verifyHits.incrementAndGet();
+            writeJson(exchange, 200, """
+                    {"verdict":"SUPPORTED","confidence":0.92,"calibratedConfidence":0.90,"naturalLanguageSummary":"Verified remotely."}
+                    """);
+        });
+        server.start();
+        try {
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            PermissionService perms = new PermissionService();
+            perms.setAutoApproveAll(true);
+            ToolContext ctx = new ToolContext("slim-remote-session", null, perms, tempDir, null);
+
+            ToolRegistry registry = ToolRegistryFactory.create(
+                    mapper, baseUrl, new AgentRegistry(), perms, null,
+                    null, null, null, null, tempDir, null);
+
+            List<String> expectedRemoteTools = List.of(
+                    "crawl_documents", "crawl_source", "crawl_discover", "crawl_control", "crawl_result",
+                    "rag_search", "graph_search", "knowledge_search", "knowledge_status", "knowledge_graph",
+                    "ask_graph_verify", "ask_graph_query", "ask_graph_explain", "ask_graph_mebn",
+                    "graph_reason", "graph_psl", "graph_extraction", "graph_import", "graph_export");
+            for (String toolId : expectedRemoteTools) {
+                CliTool tool = registry.get(toolId);
+                assertNotNull(tool, "Remote URL must enable " + toolId + " on slim classpath");
+                JsonNode schema = tool.parameterSchema();
+                assertNotNull(schema, "parameterSchema() must succeed on slim classpath for " + toolId);
+            }
+
+            // Local-only tools remain omitted without local-runtime
+            assertNull(registry.get("model_runtime"));
+            assertNull(registry.get("pipeline"));
+            assertNull(registry.get("graph_reasoning_query"));
+
+            // Live HTTP round-trip: crawl_documents
+            ObjectNode docsParams = mapper.createObjectNode();
+            docsParams.put("name", "Remote PDF crawl");
+            ArrayNode documents = docsParams.putArray("documents");
+            documents.addObject().put("path", "/data/input_documents/spec.pdf");
+            ToolResult docsResult = registry.get("crawl_documents").execute(docsParams, ctx);
+            assertFalse(docsResult.isError(), "crawl_documents failed: " + docsResult.getOutput());
+            assertEquals(1, crawlStartHits.get());
+            assertEquals("remote-job-42", docsResult.getMetadata().get("jobId"));
+
+            // Live HTTP round-trip: crawl_source (dryRun)
+            ObjectNode srcParams = mapper.createObjectNode();
+            srcParams.put("path", "/data/input_documents/spec.pdf");
+            srcParams.put("dryRun", true);
+            ToolResult srcResult = registry.get("crawl_source").execute(srcParams, ctx);
+            assertFalse(srcResult.isError(), "crawl_source failed: " + srcResult.getOutput());
+            assertEquals(1, singleSourceHits.get());
+
+            // Live HTTP round-trip: crawl_discover (sources)
+            ObjectNode discParams = mapper.createObjectNode();
+            discParams.put("section", "sources");
+            ToolResult discResult = registry.get("crawl_discover").execute(discParams, ctx);
+            assertFalse(discResult.isError(), "crawl_discover failed: " + discResult.getOutput());
+            assertEquals(1, sourceTypesHits.get());
+
+            // Live HTTP round-trip: crawl_result
+            ObjectNode resParams = mapper.createObjectNode();
+            resParams.put("jobId", "remote-job-42");
+            ToolResult resResult = registry.get("crawl_result").execute(resParams, ctx);
+            assertFalse(resResult.isError(), "crawl_result failed: " + resResult.getOutput());
+            assertEquals(1, jobResultHits.get());
+
+            // Live HTTP round-trip: ask_graph_verify
+            ObjectNode verifyParams = mapper.createObjectNode();
+            verifyParams.put("atom", "dependsOn(ServiceA, QueueB)");
+            ToolResult verifyResult = registry.get("ask_graph_verify").execute(verifyParams, ctx);
+            assertFalse(verifyResult.isError(), "ask_graph_verify failed: " + verifyResult.getOutput());
+            assertEquals(1, verifyHits.get());
+            assertTrue(verifyResult.getOutput().contains("SUPPORTED"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void writeJson(HttpExchange exchange, int status, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(bytes);
+        }
     }
 }

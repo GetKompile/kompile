@@ -17,14 +17,18 @@ import ai.kompile.core.graphrag.model.Graph;
 import ai.kompile.core.graphrag.model.schema.GraphSchema;
 import org.springframework.ai.document.Document;
 
+import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -45,8 +49,12 @@ public final class HeadlessUnifiedCorpusExtractor implements AutoCloseable {
     private final GraphExtractionOrchestrator orchestrator;
     private final PipelineStepTracker pipelineStepTracker;
     private final ExecutorService extractionPool;
-    private final List<UnifiedCrawlJob.LlmCallRecord> llmCalls = new CopyOnWriteArrayList<>();
-    private final List<Map<String, Object>> traceEvents = new CopyOnWriteArrayList<>();
+    private final List<UnifiedCrawlJob.LlmCallRecord> llmCalls =
+            Collections.synchronizedList(new ArrayList<>());
+    private final List<Map<String, Object>> traceEvents =
+            Collections.synchronizedList(new ArrayList<>());
+    private final AtomicReference<UnifiedCrawlJob> activeJob = new AtomicReference<>();
+    private final AtomicBoolean cancelled = new AtomicBoolean(false);
 
     public HeadlessUnifiedCorpusExtractor(CliAgentRunner cliAgentRunner) {
         this(cliAgentRunner, null, Math.max(1, Math.min(4,
@@ -144,6 +152,40 @@ public final class HeadlessUnifiedCorpusExtractor implements AutoCloseable {
     }
 
     /**
+     * Enable durable chunk-level checkpointing at a project-scoped file so interrupted or failed
+     * local crawls skip already-extracted chunks when retried with the same extraction config.
+     */
+    public HeadlessUnifiedCorpusExtractor setCheckpointFile(Path checkpointFile) {
+        this.orchestrator.graphExtractionCheckpointStore = checkpointFile == null
+                ? null : new GraphExtractionCheckpointStore(checkpointFile);
+        return this;
+    }
+
+    /**
+     * Cooperatively and preemptively cancel an in-flight local extraction. Transitions the inner
+     * {@link UnifiedCrawlJob} to {@code CANCELLING}, cancels in-flight LLM futures for this job,
+     * and interrupts pooled extraction workers.
+     */
+    public void cancel() {
+        cancelled.set(true);
+        UnifiedCrawlJob job = activeJob.get();
+        if (job != null) {
+            UnifiedCrawlJob.Status current;
+            do {
+                current = job.getStatus().get();
+                if (current == UnifiedCrawlJob.Status.COMPLETED
+                        || current == UnifiedCrawlJob.Status.FAILED
+                        || current == UnifiedCrawlJob.Status.CANCELLED
+                        || current == UnifiedCrawlJob.Status.CANCELLING) {
+                    break;
+                }
+            } while (!job.getStatus().compareAndSet(current, UnifiedCrawlJob.Status.CANCELLING));
+            llmDispatcher.cancelActiveCalls(job.getJobId());
+        }
+        extractionPool.shutdownNow();
+    }
+
+    /**
      * Extract a semantic graph from already loaded/chunked corpus documents.
      */
     public Result extract(List<Document> documents,
@@ -205,7 +247,7 @@ public final class HeadlessUnifiedCorpusExtractor implements AutoCloseable {
                     .filter(backend -> backend.getType() == ProcessingRouteConfig.ProcessingBackendType.CHAT_MODEL
                             || backend.getCapabilities() == null || backend.getCapabilities().isEmpty()
                             || backend.getCapabilities().contains("llm"))
-                    .sorted(java.util.Comparator.comparingInt(ProcessingRouteConfig.ProcessingBackend::getPriority));
+                    .sorted(Comparator.comparingInt(ProcessingRouteConfig.ProcessingBackend::getPriority));
             if (!processingRoute.isFallbackEnabled()) candidates = candidates.limit(1);
             selectedBackend = candidates.findFirst().orElse(null);
         }
@@ -258,8 +300,47 @@ public final class HeadlessUnifiedCorpusExtractor implements AutoCloseable {
                 .name("Headless local corpus graph")
                 .factSheetId(factSheetId)
                 .build();
-        orchestrator.extractGraphFromDocuments(
-                corpus, extractionConfig, graph, job, extractionPool, persistedSchemaSeed);
+        activeJob.set(job);
+        try {
+            if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                job.getStatus().set(UnifiedCrawlJob.Status.CANCELLED);
+                job.setCompletedAt(Instant.now());
+                return new Result(
+                        graph,
+                        List.of("Local corpus extraction cancelled"),
+                        0,
+                        0,
+                        true,
+                        snapshotList(llmCalls),
+                        snapshotList(traceEvents),
+                        job.getFrozenGraphSchema(),
+                        GraphSchemaMetadataProjector.schemaFingerprint(job.getFrozenGraphSchema()));
+            }
+            orchestrator.extractGraphFromDocuments(
+                    corpus, extractionConfig, graph, job, extractionPool, persistedSchemaSeed);
+        } finally {
+            activeJob.compareAndSet(job, null);
+            llmDispatcher.cancelActiveCalls(effectiveJobId);
+        }
+
+        if (cancelled.get() || job.isCancellationRequested() || Thread.currentThread().isInterrupted()) {
+            job.getStatus().set(UnifiedCrawlJob.Status.CANCELLED);
+            job.setCompletedAt(Instant.now());
+            List<String> errors = new ArrayList<>(job.getErrors());
+            if (errors.isEmpty()) {
+                errors.add("Local corpus extraction cancelled");
+            }
+            return new Result(
+                    graph,
+                    List.copyOf(errors),
+                    job.getGraphChunksProcessed().get(),
+                    job.getGraphExtractionParseFailures().get(),
+                    true,
+                    snapshotList(llmCalls),
+                    snapshotList(traceEvents),
+                    job.getFrozenGraphSchema(),
+                    GraphSchemaMetadataProjector.schemaFingerprint(job.getFrozenGraphSchema()));
+        }
 
         llmDispatcher.throwIfServingFailed();
         boolean failed = job.getErrorCount().get() > 0
@@ -273,10 +354,16 @@ public final class HeadlessUnifiedCorpusExtractor implements AutoCloseable {
                 job.getGraphChunksProcessed().get(),
                 job.getGraphExtractionParseFailures().get(),
                 failed,
-                List.copyOf(llmCalls),
-                List.copyOf(traceEvents),
+                snapshotList(llmCalls),
+                snapshotList(traceEvents),
                 job.getFrozenGraphSchema(),
                 GraphSchemaMetadataProjector.schemaFingerprint(job.getFrozenGraphSchema()));
+    }
+
+    private static <T> List<T> snapshotList(List<T> synchronizedList) {
+        synchronized (synchronizedList) {
+            return List.copyOf(synchronizedList);
+        }
     }
 
     private void applyRuntimeConfig(UnifiedCrawlRequest.RuntimeConfig config) {

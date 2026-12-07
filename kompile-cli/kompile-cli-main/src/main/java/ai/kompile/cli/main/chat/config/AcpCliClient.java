@@ -186,6 +186,13 @@ public final class AcpCliClient implements AutoCloseable {
     public String send(String model, String prompt, List<AcpContent> attachments,
                        Consumer<PassthroughStreamParser.PassthroughEvent> onEvent)
             throws TurnNotStartedException, TurnFailedException {
+        return send(model, prompt, attachments, onEvent, null);
+    }
+
+    public String send(String model, String prompt, List<AcpContent> attachments,
+                       Consumer<PassthroughStreamParser.PassthroughEvent> onEvent,
+                       Consumer<AcpSessionUpdate> onSessionUpdate)
+            throws TurnNotStartedException, TurnFailedException {
         ensureConnected();
         if (model != null && !model.isBlank()) {
             try {
@@ -198,12 +205,18 @@ public final class AcpCliClient implements AutoCloseable {
                 // Target ACP agent may ignore or manage its own model selection.
             }
         }
+        Consumer<AcpSessionUpdate> installed = updateListener;
+        Consumer<AcpSessionUpdate> combinedUpdates = onSessionUpdate == null ? installed
+                : installed == null ? onSessionUpdate : update -> {
+                    installed.accept(update);
+                    onSessionUpdate.accept(update);
+                };
         try {
             AcpClientSession.TurnResult result = session.prompt(
                     prompt,
                     attachments,
                     AgyAcpEvents.forwardingTo(onEvent),
-                    updateListener,
+                    combinedUpdates,
                     cancellationCheck,
                     0L);
             if (result.sessionId() != null && !result.sessionId().isBlank()) {

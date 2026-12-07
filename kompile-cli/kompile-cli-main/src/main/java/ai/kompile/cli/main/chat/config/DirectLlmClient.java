@@ -18,6 +18,8 @@ package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpContent;
+import ai.kompile.cli.common.agent.acp.AcpSessionUpdate;
+import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.chat.LocalServingRuntimePool;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
@@ -148,6 +150,9 @@ public class DirectLlmClient implements AutoCloseable {
     private volatile Map<String, String> subagentEnvironment = Map.of();
     // The Claude Code binary this client and its one-shot requests start; null = the registry's.
     private volatile String claudeBinaryOverride;
+    // Testing seams for the agy CLI route and its one-shot requests.
+    private volatile String agyBinaryOverride;
+    private volatile Map<String, String> agyExtraEnvironment = Map.of();
     // The environment Claude's context policy reads; null = this JVM's, which the process inherits.
     private volatile Map<String, String> claudePolicyEnvironment;
     // Where the Claude Code route shows its tasks, and who hears of the turns it starts itself.
@@ -161,8 +166,10 @@ public class DirectLlmClient implements AutoCloseable {
     // Set only on isolated utility clients; ordinary provider request policy is unchanged.
     private int utilityMaxOutputTokens;
     private volatile int contextWindowTokens;
-    // The limits Claude Code last reported enforcing, with the model its turn ran.
+    // The limits native CLI transports last reported enforcing, with the model each turn ran.
     private volatile ClaudeModelLimits claudeModelLimits;
+    private volatile ClaudeModelLimits agyModelLimits;
+    private volatile ClaudeModelLimits acpModelLimits;
     private volatile String promptCacheSessionId;
     private volatile String transcriptSessionId;
 
@@ -516,6 +523,16 @@ public class DirectLlmClient implements AutoCloseable {
     /** Testing seam: the Claude Code binary this client and its one-shot requests start. */
     void setClaudeBinaryOverride(String binary) {
         claudeBinaryOverride = binary;
+    }
+
+    /** Testing seam: the agy binary this client and its one-shot requests start. */
+    public void setAgyBinaryOverride(String binary) {
+        agyBinaryOverride = binary;
+    }
+
+    /** Testing seam: extra environment variables handed to the agy process this client starts. */
+    public void setAgyExtraEnvironment(Map<String, String> environment) {
+        agyExtraEnvironment = environment == null ? Map.of() : Map.copyOf(environment);
     }
 
     /**
@@ -1817,12 +1834,15 @@ public class DirectLlmClient implements AutoCloseable {
     /**
      * Close or open the memory mandate's tool gate for tools the provider runs itself. Routes
      * whose tools Kompile runs gate them in the chat loop, and Claude Code gates its own in its
-     * PreToolUse hook; OpenCode's guard plugin reads this state.
+     * PreToolUse hook; OpenCode's guard plugin and Antigravity's (agy) hooks/MCP server read this
+     * state.
      */
     public void setMemoryToolGate(boolean closed) {
         memoryToolGateClosed = closed;
         OpenCodeServeClient client = openCodeServeClient;
         if (client != null) client.setMemoryToolGate(closed);
+        AgyCliClient agy = agyServeClient;
+        if (agy != null) agy.setMemoryToolGate(closed);
     }
 
     private OpenCodeServeClient openCodeClient() {
@@ -2213,9 +2233,46 @@ public class DirectLlmClient implements AutoCloseable {
         return Objects.equals(reported.model(), model) ? reported.limits() : null;
     }
 
+    /**
+     * The limits agy last reported enforcing via ACP {@code usage_update} for this model,
+     * or null before agy reported any or off its route.
+     */
+    public ModelContextResolver.ModelLimits agyReportedLimits(String modelOverride) {
+        ClaudeModelLimits reported = agyModelLimits;
+        if (reported == null || resolveRoute(modelOverride).protocol() != WireProtocol.AGY_CLI) {
+            return null;
+        }
+        String model = modelOverride != null && !modelOverride.isBlank() ? modelOverride : config.getModel();
+        return Objects.equals(reported.model(), model) ? reported.limits() : null;
+    }
+
+    /**
+     * The limits the active native transport (Claude Code, agy, or generic ACP) last reported
+     * enforcing for this model, or null when none has been reported.
+     */
+    public ModelContextResolver.ModelLimits reportedNativeLimits(String modelOverride) {
+        WireProtocol protocol = resolveRoute(modelOverride).protocol();
+        if (protocol == WireProtocol.CLAUDE_CLI) return claudeReportedLimits(modelOverride);
+        if (protocol == WireProtocol.AGY_CLI) return agyReportedLimits(modelOverride);
+        if (protocol == WireProtocol.ACP_CLI) {
+            ClaudeModelLimits reported = acpModelLimits;
+            if (reported == null) return null;
+            String model = modelOverride != null && !modelOverride.isBlank() ? modelOverride : config.getModel();
+            return Objects.equals(reported.model(), model) ? reported.limits() : null;
+        }
+        return null;
+    }
+
+    /** Restore a validated agy native-session report before the next agy turn starts. */
+    public void restoreAgyReportedLimits(String model, ModelContextResolver.ModelLimits limits) {
+        if (limits == null || limits.contextWindow() <= 0
+                || resolveRoute(model).protocol() != WireProtocol.AGY_CLI) return;
+        agyModelLimits = new ClaudeModelLimits(model, limits);
+    }
+
     /** Resolve the working budget, retaining raw native model limits separately for persistence. */
     public ModelContextResolver.ModelLimits contextBudgetLimits(ModelContextResolver resolver, String modelOverride) {
-        var reported = claudeReportedLimits(modelOverride);
+        var reported = reportedNativeLimits(modelOverride);
         var limits = resolver.resolveLimits(config, modelOverride, reported);
         // A provider that already rejected a smaller request bounds the working
         // budget whatever the catalog claims: the auto-compact ratio is applied
@@ -2279,6 +2336,24 @@ public class DirectLlmClient implements AutoCloseable {
         return client == null ? null : client.nativeSession();
     }
 
+    /** The live Antigravity CLI (agy) conversation id, or null when none has started. */
+    public String agyNativeSession() {
+        AgyCliClient client = agyServeClient;
+        return client == null ? null : client.nativeSessionId();
+    }
+
+    /**
+     * Reattach the agy client to a previously recorded native conversation id so
+     * restarts continue the same agy conversation instead of starting an empty one.
+     */
+    public void resumeAgyNativeSession(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return;
+        synchronized (historyLock) {
+            agyClient().resumeSession(sessionId);
+            agyNeedsSeed = false;
+        }
+    }
+
     /**
      * The MCP servers of the Claude Code process serving this session, or null
      * when no process serves it yet.
@@ -2333,9 +2408,13 @@ public class DirectLlmClient implements AutoCloseable {
                 recordStreamFailure(result, e, "[Error: ");
                 return result;
             }
+            boolean toolFree = claudeMode.toolFree();
             // Kompile's instructions extend agy's own system prompt (ACP systemPrompt.append) on a
-            // login Google allows a harness on; a personal sign-in gets none.
-            client.setSystemPromptAppend(personalLogin ? null : systemPrompt);
+            // login Google allows a harness on; a personal sign-in gets none. Utility prompts that
+            // already carry their instruction verbatim do not repeat it in systemPrompt.append.
+            boolean duplicatedSystem = systemPrompt != null && !systemPrompt.isBlank()
+                    && userMessage != null && userMessage.startsWith(systemPrompt);
+            client.setSystemPromptAppend(personalLogin || duplicatedSystem ? null : systemPrompt);
             StringBuilder prompt = new StringBuilder();
             if (continuationPrompt != null) {
                 // A continuation resumes the same conversation whose turn already
@@ -2344,6 +2423,10 @@ public class DirectLlmClient implements AutoCloseable {
                 // records the user's prompt with the recovered answer.
                 agyNeedsSeed = false;
                 prompt.append(continuationPrompt);
+            } else if (toolFree) {
+                // Isolated utility request (title generation, one-shot): send only the utility
+                // prompt with no restored chat seed, compaction reload, or history recording.
+                prompt.append(userMessage == null ? "" : userMessage);
             } else {
                 // On a personal Google login agy is the agent and the user prompts it directly:
                 // Kompile sends what the user typed (reminders after it) and keeps its own copy of
@@ -2363,22 +2446,33 @@ public class DirectLlmClient implements AutoCloseable {
                 prompt.append(message == null ? "" : ReminderManager.moveReminderBlockToEnd(message));
             }
             String text = client.send(effectiveModel, prompt.toString(), agyAttachments,
-                    agyEvents(result, streamed));
+                    agyEvents(result, streamed),
+                    usage -> onAgyContextUsage(effectiveModel, result, usage));
             result.text = text;
             if (streamed.length() == 0) {
                 printStreamingChunk(text);
             }
-            appendOpenCodeHistory(userMessage, attachments, text);
-            agyNeedsSeed = false;
+            if (!toolFree) {
+                appendOpenCodeHistory(userMessage, attachments, text);
+                agyNeedsSeed = false;
+            }
             result.agyNativeSession = client.nativeSessionId();
         } catch (AgyCliClient.TurnNotStartedException e) {
             // The provider never answered; the connectivity retry loop may replay.
             recordStreamFailure(result, e, "[Error: ");
         } catch (Exception e) {
             // A turn that began holds partial provider-side state in its own
-            // conversation; keep the result non-replayable.
+            // conversation; keep the result non-replayable and still preserve the
+            // agy conversation id if one was opened before the failure/cancellation.
             result.providerSideEffectsObserved = true;
-            if (streamed.length() > 0) result.text = streamed.toString();
+            if (streamed.length() > 0) {
+                String partial = AgyAcpSession.stripTerminalWarningBanner(streamed.toString());
+                if (!partial.isEmpty()) result.text = partial;
+            }
+            AgyCliClient activeClient = agyServeClient;
+            if (activeClient != null && activeClient.nativeSessionId() != null) {
+                result.agyNativeSession = activeClient.nativeSessionId();
+            }
             recordStreamFailure(result, e, "[Error: ");
         }
         return result;
@@ -2409,6 +2503,44 @@ public class DirectLlmClient implements AutoCloseable {
         return blocks;
     }
 
+    /** Record live ACP {@code usage_update} occupancy and context window for an agy turn. */
+    void onAgyContextUsage(String effectiveModel, StreamResult result, AgyAcpSession.ContextUsage usage) {
+        if (usage == null) return;
+        recordNativeAcpContextUsage(effectiveModel, result, usage.usedTokens(), usage.contextWindowTokens(), false);
+    }
+
+    private void onAcpSessionUpdate(String effectiveModel, StreamResult result, AcpSessionUpdate update) {
+        if (update instanceof AcpSessionUpdate.UsageUpdated usage) {
+            recordNativeAcpContextUsage(effectiveModel, result, usage.usedTokens(), usage.contextSizeTokens(), true);
+        }
+    }
+
+    private void recordNativeAcpContextUsage(String effectiveModel, StreamResult result,
+                                             long usedTokens, long contextWindowTokens, boolean genericAcp) {
+        ProviderActivityListener listener = providerActivityListener;
+        if (contextWindowTokens > 0L) {
+            int window = (int) Math.min(contextWindowTokens, Integer.MAX_VALUE);
+            ClaudeModelLimits limits = new ClaudeModelLimits(
+                    effectiveModel, new ModelContextResolver.ModelLimits(window, 0));
+            if (genericAcp) {
+                acpModelLimits = limits;
+            } else {
+                agyModelLimits = limits;
+            }
+            if (listener != null) {
+                listener.onModelLimits(window, 0);
+            }
+        }
+        if (usedTokens > 0L) {
+            if (result != null) {
+                result.lastRequestInputTokens = usedTokens;
+            }
+            if (listener != null) {
+                listener.onContextUsage(usedTokens);
+            }
+        }
+    }
+
     /** Maps one agy turn's stream events to the chat's activity and usage surfaces. */
     private Consumer<PassthroughStreamParser.PassthroughEvent> agyEvents(
             StreamResult result, StringBuilder streamed) {
@@ -2426,6 +2558,10 @@ public class DirectLlmClient implements AutoCloseable {
                 printStreamingChunk(chunk.text());
                 return;
             }
+            if (event instanceof PassthroughStreamParser.ThinkingChunk thinking) {
+                printThinkingChunk(thinking.text());
+                return;
+            }
             if (event instanceof PassthroughStreamParser.ToolUse toolUse) {
                 result.providerSideEffectsObserved = true;
                 String[] call = unwrapAgyMcpBridgeCall(toolUse.name(), toolUse.input());
@@ -2440,7 +2576,6 @@ public class DirectLlmClient implements AutoCloseable {
                         pendingBridgeNames.computeIfAbsent(rawName, key -> new ArrayDeque<>()).addLast(name);
                     }
                     listener.onToolStart(callId, name, input);
-                    listener.onActivity("agy: " + name);
                 }
                 return;
             }
@@ -2469,7 +2604,6 @@ public class DirectLlmClient implements AutoCloseable {
                 if (listener != null) {
                     listener.onTokenUsage(turn.inputTokens(), turn.outputTokens(),
                             turn.cacheReadTokens(), turn.cacheCreationTokens());
-                    listener.onActivity("agy: turn completed");
                 }
             }
         };
@@ -2513,22 +2647,30 @@ public class DirectLlmClient implements AutoCloseable {
                 client = agyServeClient;
                 if (client == null) {
                     client = new AgyCliClient(workingDirectory.toString());
-                    client.setProcessPanel(claudeTaskProcesses);
+                    client.setBinaryOverride(agyBinaryOverride);
+                    client.setExtraLaunchEnvironment(agyExtraEnvironment);
                     client.setCancellationCheck(this::isCancelled);
-                    client.setSubagentDepth(subagentDepth);
-                    client.setSubagentEnvironment(subagentEnvironment);
-                    client.setSkipPermissions(true);
-                    client.setWorkerPreloadTools(workerPreloadTools);
-                    try {
-                        // Antigravity reads the shared user-wide mcp_config.json, a worker's
-                        // agy as well: over ACP it loads no workspace config. The entry is the
-                        // same for every session; this client's launch carries its identity.
-                        if (McpToolInjection.injectTools(workingDirectory, "agy") != null) {
-                            client.setMcpServerEnvironment(McpToolInjection.agyServerEnvironment(null));
+                    if (claudeMode.toolFree()) {
+                        client.setToolFree(true, claudeMode.preferredEffort());
+                        client.setSkipPermissions(false);
+                    } else {
+                        client.setProcessPanel(claudeTaskProcesses);
+                        client.setSubagentDepth(subagentDepth);
+                        client.setSubagentEnvironment(subagentEnvironment);
+                        client.setSkipPermissions(true);
+                        client.setWorkerPreloadTools(workerPreloadTools);
+                        client.setMemoryToolGate(memoryToolGateClosed);
+                        try {
+                            // Antigravity reads the shared user-wide mcp_config.json, a worker's
+                            // agy as well: over ACP it loads no workspace config. The entry is the
+                            // same for every session; this client's launch carries its identity.
+                            if (McpToolInjection.injectTools(workingDirectory, "agy") != null) {
+                                client.setMcpServerEnvironment(McpToolInjection.agyServerEnvironment(null));
+                            }
+                        } catch (Exception injectionFailure) {
+                            System.err.println("  [MCP] Antigravity tool injection failed: "
+                                    + injectionFailure.getMessage());
                         }
-                    } catch (Exception injectionFailure) {
-                        System.err.println("  [MCP] Antigravity tool injection failed: "
-                                + injectionFailure.getMessage());
                     }
                     agyServeClient = client;
                 }
@@ -2607,7 +2749,8 @@ public class DirectLlmClient implements AutoCloseable {
                 prompt.append(userMessage == null ? "" : ReminderManager.moveReminderBlockToEnd(userMessage));
             }
             String text = client.send(effectiveModel, prompt.toString(), acpAttachments,
-                    agyEvents(result, streamed));
+                    agyEvents(result, streamed),
+                    update -> onAcpSessionUpdate(effectiveModel, result, update));
             result.text = text;
             if (streamed.length() == 0 && text != null && !text.isEmpty()) {
                 printStreamingChunk(text);
@@ -2979,6 +3122,8 @@ public class DirectLlmClient implements AutoCloseable {
                 // A one-shot request answers from its prompt: no tools on any route.
                 isolated.claudeMode = oneShotClaudeMode();
                 isolated.claudeBinaryOverride = claudeBinaryOverride;
+                isolated.agyBinaryOverride = agyBinaryOverride;
+                isolated.agyExtraEnvironment = agyExtraEnvironment;
                 String cacheSessionId = activePromptCacheSessionId();
                 if (cacheSessionId != null) {
                     // Keep utility calls on a distinct affinity shard even when the
@@ -3052,6 +3197,8 @@ public class DirectLlmClient implements AutoCloseable {
             isolated.setCancelSignal(cancelSignal);
             isolated.claudeMode = oneShotClaudeMode();
             isolated.claudeBinaryOverride = claudeBinaryOverride;
+            isolated.agyBinaryOverride = agyBinaryOverride;
+            isolated.agyExtraEnvironment = agyExtraEnvironment;
             String cacheSessionId = activePromptCacheSessionId();
             if (cacheSessionId != null) {
                 isolated.setPromptCacheSessionId("utility:" + cacheSessionId);

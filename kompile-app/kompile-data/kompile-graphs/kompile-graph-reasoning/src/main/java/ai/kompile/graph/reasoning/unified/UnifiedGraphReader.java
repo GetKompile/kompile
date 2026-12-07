@@ -944,6 +944,7 @@ final class UnifiedGraphReader {
                 Map<String, Object> entityAttributes = attributes(
                         m, UnifiedGraphFormat.ENTRY_ENTITIES, lineNumber);
                 mergeExplicitTypeMemberships(entityAttributes, m.get("typeMemberships"), type);
+                mergeExplicitFuzzyTypes(entityAttributes, m.get("fuzzyTypes"));
                 SimpleGraphEntity entity = new SimpleGraphEntity(
                         id,
                         type,
@@ -1503,6 +1504,52 @@ final class UnifiedGraphReader {
         }
         if (!additional.isEmpty()) {
             attributes.put("additionalTypes", List.copyOf(additional));
+        }
+    }
+
+    private static void mergeExplicitFuzzyTypes(
+            Map<String, Object> attributes, Object rawFuzzyTypes) throws IOException {
+        if (rawFuzzyTypes == null) {
+            return;
+        }
+        if (!(rawFuzzyTypes instanceof List<?> fuzzyList)) {
+            throw new IOException("Entity fuzzyTypes must be an array");
+        }
+        if (fuzzyList.isEmpty()) {
+            return;
+        }
+        // Only merge into attributes if ontology.typeCandidates is absent (otherwise attributes already carries them).
+        if (attributes.containsKey("ontology.typeCandidates")) {
+            return;
+        }
+        List<Map<String, Object>> cleaned = new ArrayList<>();
+        for (Object item : fuzzyList) {
+            if (!(item instanceof Map<?, ?> rawMap)) {
+                throw new IOException("Entity fuzzyTypes entries must be objects");
+            }
+            Object t = rawMap.get("type");
+            if (!(t instanceof String typeName) || typeName.isBlank()) {
+                throw new IOException("Entity fuzzyTypes entry missing non-empty type");
+            }
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("type", typeName.trim());
+            Object deg = rawMap.get("degree") != null ? rawMap.get("degree") : rawMap.get("confidence");
+            if (deg instanceof Number number) {
+                double clamped = Math.max(0.0, Math.min(1.0, number.doubleValue()));
+                entry.put("degree", clamped);
+                entry.put("confidence", clamped);
+            }
+            Object src = rawMap.get("source");
+            if (src instanceof String s && !s.isBlank()) {
+                entry.put("source", s.trim());
+            }
+            if (Boolean.TRUE.equals(rawMap.get("asserted"))) {
+                entry.put("asserted", true);
+            }
+            cleaned.add(Map.copyOf(entry));
+        }
+        if (!cleaned.isEmpty()) {
+            attributes.put("ontology.typeCandidates", List.copyOf(cleaned));
         }
     }
 

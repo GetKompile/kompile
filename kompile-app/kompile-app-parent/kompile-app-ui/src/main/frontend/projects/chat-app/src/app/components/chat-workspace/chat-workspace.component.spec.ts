@@ -15,6 +15,7 @@ import { ChatWorkspaceComponent, WorkspaceChatPaneComponent, WorkspaceProject } 
 import { UnifiedChatComponent } from '../unified-chat/unified-chat.component';
 import { LocalAgentChatService } from '@shared/services/local-agent-chat.service';
 import { AgentService } from '@shared/services/agent.service';
+import { MainPanelNavigationService } from '@shared/services/main-panel-navigation.service';
 import { ChatActivityIndicatorComponent, ChatActivity, IDLE_CHAT_ACTIVITY } from '../chat-activity-indicator/chat-activity-indicator.component';
 
 @Component({ selector: 'app-unified-chat', standalone: false, template: '',
@@ -137,35 +138,37 @@ describe('Chat workspace', () => {
     fixture.destroy();
   }));
 
-  it('opens and dismisses mobile folders without destroying a busy chat', () => {
+  it('opens and dismisses mobile chats explorer via bottom nav service without destroying a busy chat', () => {
     const workspace = fixture.componentInstance;
+    const nav = TestBed.inject(MainPanelNavigationService);
     workspace.open(projects[0], projects[0].chats[0]);
     fixture.detectChanges();
     const pane = fixture.debugElement.query(By.directive(StubChat)).componentInstance as StubChat;
     pane.lifecycleBusy = true;
-    const toggle = fixture.nativeElement.querySelector('.mobile-folder-toolbar button') as HTMLButtonElement;
-    toggle.click();
+    nav.toggleMobileChats();
     fixture.detectChanges();
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(workspace.foldersOpen).toBeTrue();
     expect(fixture.nativeElement.querySelector('aside').classList.contains('mobile-open')).toBeTrue();
     fixture.nativeElement.querySelector('.workspace').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     fixture.detectChanges();
-    expect(toggle.getAttribute('aria-expanded')).toBe('false');
-    toggle.click();
+    expect(workspace.foldersOpen).toBeFalse();
+    expect(nav.mobileChatsOpen).toBeFalse();
+    nav.setMobileChatsOpen(true);
     fixture.detectChanges();
-    fixture.nativeElement.querySelector('.folder-backdrop').click();
+    (fixture.nativeElement.querySelector('aside .close-folders') as HTMLButtonElement).click();
     fixture.detectChanges();
     expect(workspace.foldersOpen).toBeFalse();
     expect(fixture.debugElement.query(By.directive(StubChat)).componentInstance).toBe(pane);
-    toggle.click();
+    nav.setMobileChatsOpen(true);
     fixture.detectChanges();
     workspace.open(projects[1], projects[1].chats[0]);
     fixture.detectChanges();
     expect(workspace.foldersOpen).toBeFalse();
+    expect(nav.mobileChatsOpen).toBeFalse();
   });
 
   for (const width of [320, 375, 768, 1280]) {
-    it(`fits folders and scrolling tabs at ${width}px without consuming the chat width`, () => {
+    it(`fits unified left history/tabs on desktop and full-width bottom-driven chats explorer on mobile at ${width}px`, () => {
       const workspace = fixture.componentInstance;
       workspace.open(projects[0], { id: 'long-chat', name: 'A very long chat title '.repeat(12) });
       workspace.open(projects[1], projects[1].chats[0]);
@@ -175,24 +178,27 @@ describe('Chat workspace', () => {
         const aside = layout.root.querySelector('aside') as HTMLElement;
         const toolbar = layout.root.querySelector('.mobile-folder-toolbar') as HTMLElement;
         const main = layout.root.querySelector('main') as HTMLElement;
-        const nav = layout.root.querySelector('nav') as HTMLElement;
-        expect(layout.view.getComputedStyle(aside).display).toBe(width <= 768 ? 'none' : 'block');
-        expect(layout.view.getComputedStyle(toolbar).display).toBe(width <= 768 ? 'flex' : 'none');
+        const nav = aside.querySelector('nav') as HTMLElement;
+        const workspaceEl = layout.root.querySelector('.workspace') as HTMLElement;
+        const launcher = layout.root.querySelector('.terminal-launcher') as HTMLElement;
+        expect(nav).not.toBeNull();
+        // Desktop tools sit below the workspace; on mobile the redundant launcher and top folder toolbar are hidden.
+        expect(workspaceEl.nextElementSibling).toBe(launcher);
+        expect(layout.view.getComputedStyle(aside).display).toBe(width <= 768 ? 'none' : 'flex');
+        expect(layout.view.getComputedStyle(toolbar).display).toBe('none');
+        expect(layout.view.getComputedStyle(launcher).display).toBe(width <= 768 ? 'none' : 'flex');
         expect(main.getBoundingClientRect().width).toBeGreaterThan(width <= 768 ? width - 2 : width - 320);
         expect(layout.root.scrollWidth).toBeLessThanOrEqual(width);
-        // One row of one-line tabs at every width: a long chat name is clipped, never wrapped into the chat's height.
-        expect(nav.getBoundingClientRect().height).toBeLessThan(width <= 768 ? 80 : 60);
-        const longName = nav.querySelector('.tab-name') as HTMLElement;
-        expect(longName.getBoundingClientRect().width).toBeLessThanOrEqual(width <= 768 ? width * 0.6 + 1 : 360);
-        expect(longName.scrollWidth).toBeGreaterThan(longName.clientWidth);
         if (width <= 768) {
           aside.classList.add('mobile-open');
           expect(aside.getBoundingClientRect().width).toBeLessThanOrEqual(width);
-          expect(layout.view.getComputedStyle(aside).display).toBe('block');
+          expect(layout.view.getComputedStyle(aside).display).toBe('flex');
           const close = aside.querySelector('.close-folders') as HTMLElement;
           expect(close.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
           expect((nav.querySelector('.close-chat') as HTMLElement).getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
         }
+        const longName = nav.querySelector('.tab-name') as HTMLElement;
+        expect(longName.scrollWidth).toBeGreaterThan(longName.clientWidth);
       } finally { layout.dispose(); }
     });
   }
@@ -235,7 +241,8 @@ describe('Chat workspace', () => {
       expect(details.open).toBeFalse();
     };
     collapse(claude); collapse(kompile);
-    expect(sections[0].querySelectorAll('.native-folder')[1].open).toBeTrue();
+    // Empty vendor folders are hidden by default; project 2's non-empty vendors remain open independently.
+    expect(sections[0].querySelectorAll('.native-folder').length).toBe(1);
     expect(sections[1].querySelector('.native-folder').open).toBeTrue();
     expect(sections[1].querySelector('.kompile-folder').open).toBeTrue();
     workspace.titleSearch = 'original';
@@ -348,7 +355,13 @@ describe('Chat workspace', () => {
     http.expectOne(r => r.url.endsWith('/projects/p1/native-folders/claude-code')).flush({ source: 'claude-code', name: 'Claude Code', chats: [] });
     fixture.detectChanges();
     expect(sections[0].textContent).not.toContain('Loading');
+    // Empty vendor folder is tucked behind the empty-vendors toggle by default, and reveals its empty note on click.
+    expect(sections[0].textContent).toContain('Show 1 empty vendor');
+    expect(sections[0].textContent).not.toContain('No chats for this project.');
+    (sections[0].querySelector('.empty-vendors-toggle') as HTMLButtonElement).click();
+    fixture.detectChanges();
     expect(sections[0].textContent).toContain('No chats for this project.');
+    expect(sections[0].textContent).toContain('Hide empty vendors');
   });
 
   it('loads project vendor folders automatically on initial workspace load', () => {
@@ -649,5 +662,110 @@ describe('Chat workspace', () => {
     workspace.panes.first.view = { lifecycleBusy: false } as any;
     workspace.close('c1'); expect(workspace.opened.length).toBe(0);
     expect(workspace.projects[0].chats.length).toBe(1);
+  });
+
+  it('deduplicates native vendor sources, strips kompile from native folders, and collapses empty/offline projects', () => {
+    const extra = TestBed.createComponent(ChatWorkspaceComponent);
+    extra.detectChanges();
+    http.expectOne(r => r.url.endsWith('/agents/chat/workspace')).flush({
+      enabled: true,
+      projects: [
+        { id: 'p-empty', name: '.kompile', workingDirectory: '/home/user/.kompile', chats: [], available: true },
+        { id: 'p-live', name: 'bazzite', workingDirectory: '/home/user', chats: [{ id: 'c-live', name: 'Memory Test' }], available: true },
+        { id: 'p-dup', name: 'bazzite', workingDirectory: '/home/user/', chats: [{ id: 'c-live', name: 'Memory Test' }], available: true },
+        { id: 'p-off', name: 'gone', workingDirectory: '/tmp/gone', chats: [], available: false }
+      ]
+    });
+    http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([
+      { source: 'kompile', name: 'Kompile' },
+      { source: 'claude-code', name: 'Claude Code' },
+      { source: 'claude-code', name: 'Claude Code' },
+      { source: 'codex', name: 'Codex' }
+    ]);
+    // Only deduplicated, non-offline projects are probed, and kompile/duplicate sources are never probed.
+    http.expectOne(r => r.url.endsWith('/projects/p-empty/native-folders/claude-code')).flush({ source: 'claude-code', name: 'Claude Code', chats: [] });
+    http.expectOne(r => r.url.endsWith('/projects/p-empty/native-folders/codex')).flush({ source: 'codex', name: 'Codex', chats: [] });
+    http.expectOne(r => r.url.endsWith('/projects/p-live/native-folders/claude-code')).flush({ source: 'claude-code', name: 'Claude Code', chats: [] });
+    http.expectOne(r => r.url.endsWith('/projects/p-live/native-folders/codex')).flush({ source: 'codex', name: 'Codex', chats: [] });
+    extra.detectChanges();
+
+    expect(extra.componentInstance.projects.map(p => p.id)).toEqual(['p-empty', 'p-live', 'p-off']);
+    expect(extra.componentInstance.nativeFolders['p-live'].map(f => f.source)).toEqual(['claude-code', 'codex']);
+    const details = Array.from(extra.nativeElement.querySelectorAll('details.project-group-details')) as HTMLDetailsElement[];
+    expect(details.length).toBe(3);
+    // Every project (empty, populated, or offline) starts collapsed by default so large chat histories stay scannable.
+    expect(details[0].open).toBeFalse();
+    expect(details[1].open).toBeFalse();
+    expect(details[2].open).toBeFalse();
+
+    // Searching auto-expands matching projects and collapses them again once cleared.
+    extra.componentInstance.titleSearch = 'memory';
+    extra.detectChanges();
+    expect(details[0].open).toBeFalse();
+    expect(details[1].open).toBeTrue();
+    expect(details[2].open).toBeFalse();
+    extra.componentInstance.titleSearch = '';
+    extra.detectChanges();
+    expect(details[1].open).toBeFalse();
+
+    // Manually expanding a project remembers its open state.
+    details[1].open = true;
+    details[1].dispatchEvent(new Event('toggle'));
+    extra.detectChanges();
+    expect(details[1].open).toBeTrue();
+    // Only one Kompile vendor folder is shown across the sidebar (inside the populated project).
+    expect(extra.nativeElement.querySelectorAll('.kompile-folder').length).toBe(1);
+    extra.destroy();
+  });
+
+  it('removes an idle project from the sidebar via DELETE and refuses while busy', async () => {
+    const workspace = fixture.componentInstance;
+    workspace.open(projects[0], projects[0].chats[0]); fixture.detectChanges();
+    await Promise.resolve();
+    workspace.panes.first.view = { lifecycleBusy: true } as any;
+    workspace.removeProject(projects[0]);
+    http.expectNone(r => r.method === 'DELETE');
+
+    workspace.panes.first.view = { lifecycleBusy: false } as any;
+    workspace.removeProject(projects[0]);
+    const req = http.expectOne(r => r.method === 'DELETE' && r.url.endsWith('/agents/chat/workspace/projects/p1'));
+    req.flush(null);
+    fixture.detectChanges();
+    expect(workspace.projects.map(p => p.id)).toEqual(['p2']);
+    expect(workspace.opened.length).toBe(0);
+    expect(workspace.activeId).toBe('');
+  });
+
+  it('lists auto-discovered .kompile code folders and lets the user browse and load any host folder', () => {
+    const workspace = fixture.componentInstance;
+    workspace.discoveredProjects = [
+      { name: 'One', workingDirectory: '/projects/one', source: 'code-index', registered: true },
+      { name: 'dl4j', workingDirectory: '/code/dl4j', source: 'code-index', registered: false }
+    ];
+    fixture.detectChanges();
+
+    const section = fixture.nativeElement.querySelector('[data-testid="discovered-projects-section"]') as HTMLDetailsElement;
+    expect(section).not.toBeNull();
+    expect(workspace.unregisteredDiscoveredProjects.map(p => p.name)).toEqual(['dl4j']);
+
+    // Clicking a discovered folder loads it via POST /projects.
+    const discoveredBtn = section.querySelector('.discovered-item') as HTMLButtonElement;
+    discoveredBtn.click();
+    const addReq = http.expectOne(r => r.method === 'POST' && r.url.endsWith('/agents/chat/workspace/projects'));
+    expect(addReq.request.body).toEqual({ workingDirectory: '/code/dl4j' });
+    addReq.flush({ id: 'p3', name: 'dl4j', workingDirectory: '/code/dl4j', chats: [{ id: 'c3', name: 'DL4J chat' }], available: true });
+    flushVendorRequests('p3');
+    fixture.detectChanges();
+    expect(workspace.projects.some(p => p.id === 'p3')).toBeTrue();
+    expect(workspace.unregisteredDiscoveredProjects).toEqual([]);
+
+    // Host folder browser lists directories and allows loading the browsed folder.
+    workspace.projectForm = 'existing';
+    fixture.detectChanges();
+    workspace.browseFolder('/code');
+    const browseReq = http.expectOne(r => r.method === 'GET' && r.url.includes('/agents/chat/workspace/browse'));
+    browseReq.flush({ path: '/code', parent: '/', directories: [{ name: 'my-app', path: '/code/my-app', gitRepo: true }] });
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="folder-browser"]')?.textContent).toContain('my-app');
   });
 });

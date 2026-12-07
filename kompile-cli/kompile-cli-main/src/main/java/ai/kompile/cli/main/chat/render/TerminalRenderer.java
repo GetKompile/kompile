@@ -24,6 +24,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.jline.terminal.Terminal;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -228,7 +233,12 @@ public class TerminalRenderer {
      * carry enough context to remain useful on its own.
      */
     public String renderToolCallComplete(String toolName, String rawInput, ToolResult result) {
-        return renderToolCallComplete(toolName, rawInput, result, true);
+        return renderToolCallComplete(toolName, rawInput, result, true, 0L);
+    }
+
+    /** Render a completed tool call with its measured duration (omitted when {@code <= 0}). */
+    public String renderToolCallComplete(String toolName, String rawInput, ToolResult result, long durationMs) {
+        return renderToolCallComplete(toolName, rawInput, result, true, durationMs);
     }
 
     /** Background transcripts are inspected in the activity monitor, not the parent chat. */
@@ -242,11 +252,26 @@ public class TerminalRenderer {
 
     /** Render only the stable completion row for a managed live tool block. */
     public String renderToolCallSummary(String toolName, String rawInput, ToolResult result) {
-        return renderToolCallComplete(toolName, rawInput, result, false);
+        return renderToolCallComplete(toolName, rawInput, result, false, 0L);
+    }
+
+    /** Render only the stable completion row with its measured duration (omitted when {@code <= 0}). */
+    public String renderToolCallSummary(String toolName, String rawInput, ToolResult result, long durationMs) {
+        return renderToolCallComplete(toolName, rawInput, result, false, durationMs);
+    }
+
+    /** Compact duration label for inline tool rows; empty when unmeasured ({@code <= 0}). */
+    public static String formatToolDuration(long durationMs) {
+        if (durationMs <= 0) return "";
+        if (durationMs < 1_000) return durationMs + "ms";
+        if (durationMs < 60_000) return String.format(java.util.Locale.ROOT, "%.1fs", durationMs / 1000.0);
+        long minutes = durationMs / 60_000;
+        long seconds = (durationMs % 60_000) / 1_000;
+        return seconds > 0 ? minutes + "m " + seconds + "s" : minutes + "m";
     }
 
     private String renderToolCallComplete(String toolName, String rawInput, ToolResult result,
-                                          boolean includeDetail) {
+                                          boolean includeDetail, long durationMs) {
         String icon = TOOL_ICONS.getOrDefault(stripMcpPrefix(toolName), "▸");
         ToolRow row = toolRow(toolName, rawInput, result, result.isOutputStreamed());
         StringBuilder sb = new StringBuilder("  ").append(icon).append(" ")
@@ -263,6 +288,10 @@ public class TerminalRenderer {
         }
         if (row.metadata() != null) {
             sb.append(" ").append(dim(row.metadata()));
+        }
+        String timing = formatToolDuration(durationMs);
+        if (!timing.isEmpty()) {
+            sb.append(" ").append(dim("· " + timing));
         }
         if (row.preview() != null) {
             sb.append(" ").append(dim("· " + row.preview()));
@@ -836,7 +865,7 @@ public class TerminalRenderer {
      */
     public String renderSubagentToolCall(String toolName, String rawInput, ToolResult result) {
         String cleanName = stripMcpPrefix(toolName);
-        String rendered = renderToolCallComplete(toolName, rawInput, result, false).stripLeading();
+        String rendered = renderToolCallComplete(toolName, rawInput, result, false, 0L).stripLeading();
         StringBuilder detailed = new StringBuilder("  ").append(magenta("│")).append("  ")
                 .append(rendered.replace("\n", "\n  │  "));
 
@@ -1797,6 +1826,10 @@ public class TerminalRenderer {
                 name = name.substring(lastSep + 2);
             }
         }
+        // Antigravity declares preloaded Kompile tools as mcp_kompile_<tool>
+        if (name.startsWith("mcp_kompile_")) {
+            name = name.substring("mcp_kompile_".length());
+        }
         // opencode grants MCP tools as kompile_<tool>
         if (name.startsWith("kompile_")) {
             name = name.substring("kompile_".length());
@@ -2068,6 +2101,83 @@ public class TerminalRenderer {
             sb.append("\n").append(indent).append("... (").append(lines.length - maxLines).append(" more lines)");
         }
         return sb.toString();
+    }
+
+    private static final DateTimeFormatter MESSAGE_TIME_FORMAT =
+            DateTimeFormatter.ofPattern("HH:mm:ss");
+    private static final DateTimeFormatter MESSAGE_DATE_TIME_FORMAT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    /**
+     * Formats a message timestamp as {@code [HH:mm:ss]} when on {@code today} in {@code zone},
+     * or {@code [yyyy-MM-dd HH:mm:ss]} for messages from another day. Returns empty string if null.
+     */
+    public static String formatMessageTimestamp(Instant instant, ZoneId zone, LocalDate today) {
+        if (instant == null) {
+            return "";
+        }
+        ZoneId effectiveZone = zone != null ? zone : ZoneId.systemDefault();
+        ZonedDateTime zdt = instant.atZone(effectiveZone);
+        LocalDate referenceDate = today != null ? today : LocalDate.now(effectiveZone);
+        String formatted = zdt.toLocalDate().equals(referenceDate)
+                ? MESSAGE_TIME_FORMAT.format(zdt)
+                : MESSAGE_DATE_TIME_FORMAT.format(zdt);
+        return "[" + formatted + "]";
+    }
+
+    /** Formats a message timestamp in the local system timezone relative to today. */
+    public static String formatMessageTimestamp(Instant instant) {
+        if (instant == null) {
+            return "";
+        }
+        ZoneId zone = ZoneId.systemDefault();
+        return formatMessageTimestamp(instant, zone, LocalDate.now(zone));
+    }
+
+    /** Renders a dimmed message timestamp for the given instant, or empty string if null. */
+    public String renderMessageTimestamp(Instant instant, ZoneId zone, LocalDate today) {
+        String formatted = formatMessageTimestamp(instant, zone, today);
+        return formatted.isEmpty() ? "" : dim(formatted);
+    }
+
+    /** Renders a dimmed message timestamp for the given instant, or empty string if null. */
+    public String renderMessageTimestamp(Instant instant) {
+        String formatted = formatMessageTimestamp(instant);
+        return formatted.isEmpty() ? "" : dim(formatted);
+    }
+
+    /** Renders a dimmed message timestamp for the current time. */
+    public String renderMessageTimestamp() {
+        return renderMessageTimestamp(Instant.now());
+    }
+
+    /**
+     * Attaches a formatted message timestamp to a rendered message block according to its kind,
+     * keeping markdown formatting, code boxes, and headers aligned.
+     */
+    public String attachMessageTimestamp(String kind, String text, Instant timestamp, boolean singleLine) {
+        if (timestamp == null || text == null || text.isEmpty() || kind == null) {
+            return text;
+        }
+        String stamp = renderMessageTimestamp(timestamp);
+        if (stamp.isEmpty()) {
+            return text;
+        }
+        return switch (kind) {
+            case "assistant" -> singleLine ? stamp + " " + text : stamp + "\n" + text;
+            case "thinking" -> {
+                int nl = text.indexOf('\n');
+                if (nl < 0) {
+                    yield text + " " + stamp;
+                }
+                yield text.substring(0, nl) + " " + stamp + text.substring(nl);
+            }
+            case "user" -> stamp + " " + text;
+            case "notice" -> text.startsWith("  ")
+                    ? "  " + stamp + " " + text.substring(2)
+                    : stamp + " " + text;
+            default -> text;
+        };
     }
 
     // ========================================================================

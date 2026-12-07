@@ -1,0 +1,304 @@
+<div class="dashboard-report" data-testid="dashboard-report-view" [attr.data-topic]="model.topic">
+  <div class="dr-header-row">
+    <div class="dr-headline-group">
+      <div *ngIf="model.headline" class="dr-headline" data-testid="dashboard-headline">{{ model.headline }}</div>
+      <div *ngIf="model.scope" class="dr-scope">{{ model.scope }}</div>
+    </div>
+    <div *ngIf="model.hasVisualContent && text" class="dr-toolbar" role="group" aria-label="Dashboard view">
+      <button type="button" data-testid="dashboard-view-visual" [class.on]="view === 'visual'"
+              [attr.aria-pressed]="view === 'visual'" (click)="setView('visual')">Visual</button>
+      <button type="button" data-testid="dashboard-view-raw" [class.on]="view === 'raw'"
+              [attr.aria-pressed]="view === 'raw'" (click)="setView('raw')">Raw CLI</button>
+    </div>
+  </div>
+
+  <ng-container *ngIf="showVisual; else rawCliView">
+    <!-- Warnings -->
+    <p *ngFor="let warn of model.warnings" class="dr-warning" role="alert">{{ warn }}</p>
+
+    <!-- Summary Overview Grid (clickable cards jump to each topic) -->
+    <div *ngIf="model.summaryCards.length" class="dr-summary-grid" data-testid="dash-summary-grid">
+      <button type="button" class="dr-summary-card" *ngFor="let card of model.summaryCards"
+              [attr.data-summary-topic]="card.topic" [attr.data-tone]="card.tone"
+              (click)="onSelectSummaryTopic(card.topic)">
+        <div class="dr-summary-head">
+          <span class="dr-summary-label">{{ card.label }}</span>
+          <span class="dr-dot" [attr.data-tone]="card.tone"></span>
+        </div>
+        <div class="dr-summary-body">{{ card.headline }}</div>
+      </button>
+    </div>
+
+    <!-- Top KPI Metrics Strip -->
+    <div *ngIf="model.kpis.length" class="dr-kpi-grid" data-testid="dash-kpis">
+      <div *ngFor="let kpi of model.kpis" class="dr-kpi" [attr.data-tone]="kpi.tone || 'muted'">
+        <div class="dr-kpi-label">{{ kpi.label }}</div>
+        <div class="dr-kpi-value">{{ kpi.value }}</div>
+        <div *ngIf="kpi.detail" class="dr-kpi-detail">{{ kpi.detail }}</div>
+      </div>
+    </div>
+
+    <!-- Filesystem Storage Meter (/dashboard disk) -->
+    <section *ngIf="model.storageMeter as meter" class="dr-section" data-testid="dash-storage-meter">
+      <div class="dr-section-head">
+        <h3>{{ meter.label }}<span *ngIf="meter.mount" class="dr-hint"> · {{ meter.mount }}</span></h3>
+        <span class="dr-meta-strong">{{ meter.freeText }} free of {{ meter.totalText }}</span>
+      </div>
+      <div class="dr-meter-lg" role="meter" aria-valuemin="0" aria-valuemax="100"
+           [attr.aria-valuenow]="meter.usedPercent" [class.high]="meter.usedPercent >= 85">
+        <span [style.width.%]="meter.usedPercent"></span>
+      </div>
+      <div class="dr-meter-caption">
+        <span>{{ meter.usedPercent }}% used<ng-container *ngIf="meter.usedText"> ({{ meter.usedText }})</ng-container></span>
+        <a routerLink="/storage" class="dr-link">Open Storage &amp; GC manager →</a>
+      </div>
+    </section>
+
+    <!-- Token Mix Stacked Split Bar (/dashboard tokens) -->
+    <figure *ngIf="model.split as split" class="dr-fig" data-testid="dash-split">
+      <figcaption>{{ split.caption }}</figcaption>
+      <div class="dr-split" role="img" [attr.aria-label]="splitLabel(split.parts)">
+        <ng-container *ngFor="let part of split.parts">
+          <span *ngIf="part.value > 0" class="dr-seg" [attr.data-slot]="part.slot"
+                [style.flex-grow]="part.value"
+                [attr.title]="part.label + ': ' + part.display + ' (' + percent(part.share) + ')'"></span>
+        </ng-container>
+      </div>
+      <ul class="dr-legend">
+        <li *ngFor="let part of split.parts">
+          <span class="dr-swatch" [attr.data-slot]="part.slot"></span>
+          <span class="dr-legend-name">{{ part.label }}</span>
+          <span class="dr-legend-value">{{ part.display }}</span>
+          <span class="dr-legend-share">{{ percent(part.share) }}</span>
+        </li>
+      </ul>
+    </figure>
+
+    <!-- Vertical Column Chart (/dashboard timeline tokens) -->
+    <figure *ngIf="model.columns as cols" class="dr-fig" data-testid="dash-columns">
+      <figcaption>{{ cols.caption }}<span class="dr-hint"> · peak {{ cols.peak.display }} at {{ cols.peak.label }}</span></figcaption>
+      <div class="dr-cols">
+        <span *ngFor="let bar of cols.bars" class="dr-col-slot" tabindex="0"
+              [attr.title]="barTitle(bar)" [attr.aria-label]="barTitle(bar)">
+          <span class="dr-col" [style.height.%]="colHeight(bar.value, cols.max)"></span>
+        </span>
+      </div>
+      <div class="dr-col-axis">
+        <span>{{ cols.bars[0].label }}</span>
+        <span>{{ cols.bars[cols.bars.length - 1].label }}</span>
+      </div>
+    </figure>
+
+    <!-- Interactive D3 Chart (tools, tokens, judge, tests, crawl, graph) -->
+    <div *ngIf="model.chart" class="dr-chart-wrap" data-testid="dash-chart">
+      <app-tool-call-chart [chart]="model.chart"></app-tool-call-chart>
+    </div>
+
+    <!-- Ranked Horizontal Bar Charts (models, disk directories, caches) -->
+    <figure *ngFor="let group of model.bars" class="dr-fig" data-testid="dash-bars">
+      <figcaption>{{ group.caption }}</figcaption>
+      <div class="dr-bars">
+        <div *ngFor="let bar of group.bars" class="dr-bar-row" tabindex="0"
+             [attr.title]="barTitle(bar)" [attr.aria-label]="barTitle(bar)">
+          <span class="dr-bar-label">{{ bar.label }}</span>
+          <span class="dr-bar-plot">
+            <span class="dr-bar" [style.width.%]="barWidth(bar.value, group.max)"></span>
+            <span class="dr-bar-value">{{ bar.display }}</span>
+          </span>
+          <span class="dr-bar-detail">{{ bar.detail }}</span>
+        </div>
+      </div>
+      <p *ngIf="group.folded" class="dr-note">Other folds {{ group.folded }} smaller rows; switch to Raw CLI for every line.</p>
+    </figure>
+
+    <!-- Tasks & Subagent Runs (/dashboard tasks) -->
+    <section *ngIf="model.tasks as tasks" class="dr-section" data-testid="dash-tasks">
+      <div class="dr-kpi-grid">
+        <div class="dr-kpi" data-tone="info"><div class="dr-kpi-label">Total Tasks</div><div class="dr-kpi-value">{{ tasks.total }}</div></div>
+        <div class="dr-kpi" [attr.data-tone]="tasks.inProgress ? 'warn' : 'muted'"><div class="dr-kpi-label">In Progress</div><div class="dr-kpi-value">{{ tasks.inProgress }}</div></div>
+        <div class="dr-kpi" data-tone="muted"><div class="dr-kpi-label">Pending</div><div class="dr-kpi-value">{{ tasks.pending }}</div></div>
+        <div class="dr-kpi" [attr.data-tone]="tasks.completed ? 'ok' : 'muted'"><div class="dr-kpi-label">Completed</div><div class="dr-kpi-value">{{ tasks.completed }}</div></div>
+        <div class="dr-kpi" data-tone="info"><div class="dr-kpi-label">Subagent Runs</div><div class="dr-kpi-value">{{ tasks.subagentRuns.length }}</div></div>
+      </div>
+
+      <div *ngIf="tasks.total > 0" class="dr-task-progress">
+        <div class="dr-meter-lg" role="meter" aria-valuemin="0" aria-valuemax="100" [attr.aria-valuenow]="taskCompletionPercent()">
+          <span [style.width.%]="taskCompletionPercent()"></span>
+        </div>
+        <span class="dr-hint">{{ taskCompletionPercent() }}% completed</span>
+      </div>
+
+      <div *ngIf="tasks.items.length" class="dr-table-wrap">
+        <h3 class="dr-subheading">Tasks</h3>
+        <table class="dr-table" data-testid="dash-tasks-table">
+          <thead>
+            <tr><th>STATUS</th><th>ID</th><th>SUBJECT</th><th>PRIORITY</th><th *ngIf="tasks.items[0].sessionId">SESSION</th></tr>
+          </thead>
+          <tbody>
+            <tr *ngFor="let item of tasks.items">
+              <td><span class="dr-badge" [attr.data-tone]="statusTone(item.status)">{{ item.status }}</span></td>
+              <td class="mono">#{{ item.id }}</td>
+              <td class="wrap-cell">{{ item.subject }}</td>
+              <td><span class="dr-badge" [attr.data-tone]="item.priority === 'high' ? 'warn' : 'muted'">{{ item.priority }}</span></td>
+              <td *ngIf="tasks.items[0].sessionId" class="mono muted">{{ item.sessionId || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p *ngIf="!tasks.items.length" class="dr-note">No persisted todo items found in the selected scope.</p>
+
+      <div *ngIf="tasks.subagentRuns.length" class="dr-table-wrap">
+        <h3 class="dr-subheading">Subagent Runs</h3>
+        <table class="dr-table" data-testid="dash-subagents-table">
+          <thead>
+            <tr>
+              <th>RUN</th><th>AGENT</th><th>STATUS</th>
+              <th class="num">REQ</th><th class="num">INPUT</th><th class="num">OUTPUT</th>
+              <th class="num">TOTAL</th><th class="num">COST</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr *ngFor="let run of tasks.subagentRuns">
+              <td class="mono">{{ run.taskId }}</td>
+              <td>{{ run.agentName }}<span *ngIf="run.model" class="dr-hint"> · {{ run.model }}</span></td>
+              <td><span class="dr-badge" [attr.data-tone]="statusTone(run.status)">{{ run.status }}</span></td>
+              <td class="num">{{ run.requests ?? '—' }}</td>
+              <td class="num">{{ compactTokens(run.inputTokens) }}</td>
+              <td class="num">{{ compactTokens(run.outputTokens) }}</td>
+              <td class="num">{{ compactTokens(run.totalTokens) }}</td>
+              <td class="num">{{ formatUsd(run.costUsd) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Processes & Agents (/dashboard processes) -->
+    <section *ngIf="model.processes as proc" class="dr-section" data-testid="dash-processes">
+      <div class="dr-kpi-grid">
+        <div *ngFor="let kpi of proc.summary" class="dr-kpi" [attr.data-tone]="kpi.tone || 'muted'">
+          <div class="dr-kpi-label">{{ kpi.label }}</div>
+          <div class="dr-kpi-value">{{ kpi.value }}</div>
+        </div>
+      </div>
+
+      <div class="dr-section-head">
+        <h3>Managed Processes</h3>
+        <a routerLink="/processes" class="dr-link">Open Processes manager →</a>
+      </div>
+      <div *ngIf="proc.rows.length" class="dr-table-wrap">
+        <table class="dr-table" data-testid="dash-processes-table">
+          <thead>
+            <tr><th>ID</th><th>STATE</th><th>KIND</th><th class="num">PID</th><th class="num">DURATION</th><th>COMMAND / DESCRIPTION</th></tr>
+          </thead>
+          <tbody>
+            <tr *ngFor="let p of proc.rows">
+              <td class="mono">{{ p.id }}</td>
+              <td><span class="dr-badge" [attr.data-tone]="statusTone(p.state)">{{ p.state }}</span></td>
+              <td><span class="dr-badge" data-tone="muted">{{ p.kind }}</span></td>
+              <td class="num">{{ p.pid ?? '—' }}</td>
+              <td class="num">{{ p.duration || '—' }}</td>
+              <td class="wrap-cell">{{ p.description }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p *ngIf="!proc.rows.length" class="dr-note">No background processes recorded for this project.</p>
+
+      <div *ngIf="proc.agents.length" class="dr-table-wrap">
+        <h3 class="dr-subheading">Coordinated Agents</h3>
+        <table class="dr-table">
+          <thead><tr><th>AGENT</th><th>TYPE</th><th>STATUS</th><th class="num">PID</th><th>TASK</th></tr></thead>
+          <tbody>
+            <tr *ngFor="let a of proc.agents">
+              <td class="mono">{{ a.name }}</td>
+              <td>{{ a.type }}</td>
+              <td><span class="dr-badge" [attr.data-tone]="a.alive ? 'ok' : 'muted'">{{ a.alive ? 'alive' : 'stopped' }}</span></td>
+              <td class="num">{{ a.pid || '—' }}</td>
+              <td class="wrap-cell">{{ a.task }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div *ngIf="proc.instances.length" class="dr-table-wrap">
+        <h3 class="dr-subheading">Registered Instances</h3>
+        <table class="dr-table">
+          <thead><tr><th>NAME</th><th>TYPE</th><th>STATUS</th><th class="num">PORT</th><th class="num">PID</th></tr></thead>
+          <tbody>
+            <tr *ngFor="let inst of proc.instances">
+              <td class="mono">{{ inst.name }}</td>
+              <td>{{ inst.type }}</td>
+              <td><span class="dr-badge" [attr.data-tone]="inst.alive ? 'ok' : 'muted'">{{ inst.alive ? 'alive' : 'stopped' }}</span></td>
+              <td class="num">{{ inst.port || '—' }}</td>
+              <td class="num">{{ inst.pid || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Session Activity Timeline Events (/dashboard timeline session:...) -->
+    <section *ngIf="model.timelineEvents.length" class="dr-section" data-testid="dash-timeline-events">
+      <h3 class="dr-subheading">Activity Events</h3>
+      <ul class="dr-events">
+        <li *ngFor="let ev of model.timelineEvents" class="dr-event-row">
+          <span class="dr-event-time mono">{{ ev.timestamp }}</span>
+          <span class="dr-badge" data-tone="info">{{ ev.actor }}</span>
+          <span class="dr-badge" data-tone="muted">{{ ev.eventType }}</span>
+          <span class="dr-badge" [attr.data-tone]="ev.tone">{{ ev.outcome }}</span>
+          <span class="dr-event-details">
+            <span *ngFor="let d of ev.details" class="dr-detail-chip">{{ d }}</span>
+          </span>
+          <span class="dr-event-id mono">{{ ev.eventId }}</span>
+        </li>
+      </ul>
+    </section>
+
+    <!-- Structured Tool Usage Drill-Down (tools / tokens) -->
+    <div *ngIf="model.usage as usage" class="dr-usage-wrap" data-testid="dash-tool-usage">
+      <h3 class="dr-subheading">Tool Token Breakdown</h3>
+      <app-tool-usage-details [usage]="usage" [selectedCall]="selectedCall"
+        (toolSelected)="toolFilterSelected.emit({ kind: 'tool', value: $event })"
+        (sessionSelected)="toolFilterSelected.emit({ kind: 'session', value: $event })"
+        (callSelected)="toolFilterSelected.emit({ kind: 'call', value: $event })"
+        (pageSelected)="toolPageSelected.emit($event)"
+        (contentPageRequested)="contentPageRequested.emit($event)">
+      </app-tool-usage-details>
+    </div>
+
+    <!-- Parsed Data Tables (models, subagents, modules, tools, judge, messages, crawls, graphs) -->
+    <div *ngFor="let tbl of model.tables" class="dr-table-wrap" data-testid="dash-table">
+      <h3 *ngIf="tbl.heading" class="dr-subheading">{{ tbl.heading }}</h3>
+      <table class="dr-table">
+        <thead>
+          <tr>
+            <th *ngFor="let col of tbl.columns; let c = index" [class.num]="tbl.numericColumns[c]" scope="col">{{ col }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr *ngFor="let row of tbl.rows" [class.total]="row.total">
+            <td *ngFor="let cell of row.cells; let c = index" [class.num]="tbl.numericColumns[c]" [class.mono]="c === 0">
+              <span *ngIf="cellTone(cell) as tone; else plainCell" class="dr-badge" [attr.data-tone]="tone">{{ cell }}</span>
+              <ng-template #plainCell>{{ cell }}</ng-template>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Notes / unparsed detail lines -->
+    <div *ngIf="model.notes.length" class="dr-notes">
+      <p *ngFor="let note of model.notes" class="dr-note">{{ note }}</p>
+    </div>
+
+    <!-- Compact Coverage Footer -->
+    <div *ngIf="model.coverage.length" class="dr-coverage">
+      <span *ngFor="let cov of model.coverage">{{ cov }}</span>
+    </div>
+  </ng-container>
+
+  <ng-template #rawCliView>
+    <pre class="dr-raw" data-testid="dashboard-raw-text">{{ text }}</pre>
+  </ng-template>
+</div>

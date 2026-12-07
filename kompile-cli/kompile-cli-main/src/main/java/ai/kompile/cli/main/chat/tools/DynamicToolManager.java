@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -120,9 +121,9 @@ public class DynamicToolManager {
                         "graph_forecast", "graph_psl", "graph_simulate", "ask_graph_mebn")));
 
         GROUPS.put("graph_write", new ToolGroup("graph_write",
-                "Assert, retract, subscribe, import, or export graph state",
+                "Assert, retract, subscribe, import, export, or configure/run graph extraction",
                 Set.of("ask_graph_assert", "ask_graph_retract", "ask_graph_subscribe",
-                        "graph_import", "graph_export")));
+                        "graph_import", "graph_export", "graph_extraction")));
 
         GROUPS.put("evaluation", new ToolGroup("evaluation",
                 "Test milestones and their trends, performance harnesses, and agent evaluation",
@@ -413,7 +414,7 @@ public class DynamicToolManager {
             long registered = group.toolIds.stream()
                     .filter(allTools::containsKey).count();
             if (registered == 0) {
-                if (ai.kompile.cli.main.extensions.OptionalToolAvailability.OPTIONAL_RUNTIME_GROUPS.contains(name)) {
+                if (OptionalToolAvailability.OPTIONAL_RUNTIME_GROUPS.contains(name)) {
                     unavailableRuntimeGroups.add(name);
                 }
                 continue;
@@ -442,9 +443,14 @@ public class DynamicToolManager {
         }
 
         if (!unavailableRuntimeGroups.isEmpty()) {
-            sb.append("\nInactive optional runtime groups (require ")
-                    .append(ai.kompile.cli.main.extensions.OptionalToolAvailability.LOCAL_RUNTIME_INSTALL_HINT)
-                    .append(" or --url <server-url>): ")
+            boolean hasGraphGroup = unavailableRuntimeGroups.stream().anyMatch(g -> g.startsWith("graph_"));
+            sb.append("\nInactive optional runtime groups (require ");
+            if (hasGraphGroup) {
+                sb.append(OptionalToolAvailability.CONTEXTUAL_INTELLIGENCE_INSTALL_HINT)
+                        .append(", ");
+            }
+            sb.append(OptionalToolAvailability.LOCAL_RUNTIME_INSTALL_HINT)
+                    .append(", or --url <server-url>): ")
                     .append(String.join(", ", unavailableRuntimeGroups)).append("\n");
         }
 

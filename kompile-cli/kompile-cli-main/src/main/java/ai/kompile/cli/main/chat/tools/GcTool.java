@@ -51,7 +51,7 @@ public class GcTool implements CliTool {
     private static final Set<String> ACTIONS = Set.of("report", "run", "purge", "restore", "pin", "unpin");
     private static final Set<String> EXTRA_TARGETS = Set.of("search-index", "memory", "drafts");
     private static final Set<String> IRREVERSIBLE_PURGE_TARGETS = Set.of("trash", "journals");
-    private static final List<String> DEFAULT_PURGE_TARGETS = List.of("trash", "journals", "search-index");
+    private static final List<String> DEFAULT_PURGE_TARGETS = List.of("journals", "search-index");
 
     private final ObjectMapper mapper;
 
@@ -63,8 +63,8 @@ public class GcTool implements CliTool {
             /gc                       sizes every store and reports what a run would reclaim (dry run)
             /gc run [targets] [--yes]          clean default targets (chats, logs, temp, session-tmp, process-output, aux-state, compress)
             /gc compress [--yes]               losslessly compress pre-existing archives & legacy stores in place
-            /gc chats [--older-than N] [--yes] archive+pack old sessions only
-            /gc purge [targets] [--grace N] [--yes] IRREVERSIBLE: delete packed archives past grace, compact journals/search-index
+            /gc chats [--older-than N] [--yes] archive+pack old sessions only (reversible)
+            /gc purge [targets] [--grace N] [--yes] compact journals/search-index (never deletes conversations unless 'trash --delete-conversations' is passed)
             /gc memory [apply]        report or apply the memory dedupe plan
             /gc pin|unpin|restore <session-id>""";
 
@@ -96,22 +96,25 @@ public class GcTool implements CliTool {
                 boolean purge = sub.equals("purge");
                 params.put("action", purge ? "purge" : "run");
                 boolean apply = false;
+                boolean deleteConversations = false;
                 List<String> targets = new ArrayList<>();
                 long grace = -1;
                 for (int i = 1; i < parts.length; i++) {
                     String token = parts[i].toLowerCase(Locale.ROOT);
                     if (token.equals("--yes") || token.equals("apply") || token.equals("-y")) apply = true;
+                    else if (token.equals("--delete-conversations")) deleteConversations = true;
                     else if (token.startsWith("--grace=")) grace = parseDays(token.substring("--grace=".length()));
                     else if (token.equals("--grace") && i + 1 < parts.length) grace = parseDays(parts[++i]);
                     else targets.add(token);
                 }
                 if (purge && targets.remove("chats") && targets.isEmpty()) {
                     // Chats go through run; dropping the only target must not widen the purge to every store.
-                    return new Command(null, "/gc purge does not take chats: /gc chats archives old chats, and "
-                            + "/gc purge deletes packed archives past the grace period. Nothing was run.", false);
+                    return new Command(null, "/gc purge does not take chats: /gc chats archives+packs old chats, and "
+                            + "/gc purge compacts journals/search-index (pass 'trash --delete-conversations' to permanently delete archives). Nothing was run.", false);
                 }
                 if (!targets.isEmpty()) targets.forEach(params.putArray("targets")::add);
                 if (grace > 0) params.put("grace_days", grace);
+                if (deleteConversations) params.put("allow_conversation_deletion", true);
                 params.put("apply", apply);
                 notice = !apply;
             }
@@ -164,9 +167,10 @@ public class GcTool implements CliTool {
     @Override
     public String description() {
         return "Garbage-collect the Kompile home. Actions: report (dry run, always safe), run "
-                + "(clean default targets: chats, logs, temp, session-tmp, process-output, aux-state), purge "
-                + "(IRREVERSIBLE: delete packed chat archives past the grace period and compact "
-                + "journals/search-index), restore <sessionId>, pin/unpin <sessionId>. session-tmp cleans "
+                + "(clean default targets: chats, logs, temp, session-tmp, process-output, aux-state, compress), purge "
+                + "(compact journals/search-index by default; never permanently deletes conversations unless "
+                + "targets=['trash'] AND allow_conversation_deletion=true are both explicitly passed), restore <sessionId> "
+                + "(restores and auto-pins), pin/unpin <sessionId>. session-tmp cleans "
                 + "per-session scratch dirs (conversations/<id>/tmp) written by the /tmp write-ban "
                 + "redirect: pass session_id to empty one session's scratch now, otherwise scratch "
                 + "idle past sessionTmpMaxIdleDays is swept (the current session is protected). "
@@ -177,7 +181,7 @@ public class GcTool implements CliTool {
     @Override
     public String compactHint() {
         return "gc action=report|run|purge|restore|pin|unpin [targets=...] [apply=true] — "
-                + "report is the safe default; apply=true is required for real deletion";
+                + "report is the safe default; conversations are compressed, never deleted unless allow_conversation_deletion=true";
     }
 
     @Override
@@ -197,6 +201,8 @@ public class GcTool implements CliTool {
                 + "logs, temp, session-tmp, process-output, aux-state, compress, search-index, memory, drafts); "
                 + "omitted = default targets for the action");
         addBooleanProp(props, "apply", "Required true for run/purge to change anything; false = dry run (default)");
+        addBooleanProp(props, "allow_conversation_deletion",
+                "Explicitly allow irreversible deletion of archived conversations when targeting trash (default false; without it, conversations are only compressed)");
         addIntegerProp(props, "older_than_days", "Archive sessions idle longer than this (chats target)");
         addIntegerProp(props, "grace_days", "Purge only archives retired more than this many days ago (>=1)");
         addStringProp(props, "session_id", "Session id for restore/pin/unpin; for run/purge with "
@@ -271,7 +277,8 @@ public class GcTool implements CliTool {
      *   <li>{@code purge=false} ({@code run}): rejects irreversible purge targets ({@code trash},
      *       {@code journals}); omitting {@code targets} runs only {@code GcService} default targets.</li>
      *   <li>{@code purge=true} ({@code purge}): omitting {@code targets} defaults to
-     *       {@code [trash, journals, search-index]}.</li>
+     *       {@code [journals, search-index]}. Targeting {@code trash} with {@code apply=true}
+     *       refuses permanent deletion unless {@link GcOptions#isAllowConversationDeletion()} is true.</li>
      *   <li>Extra targets ({@code search-index}, {@code memory}, {@code drafts}) are filtered out
      *       before invoking {@link GcService#run}, so naming them alone never throws.</li>
      * </ul>
@@ -286,6 +293,13 @@ public class GcTool implements CliTool {
         } else {
             validateTargets(service, requestedTargets, purge);
             effective = requestedTargets;
+        }
+
+        if (apply && effective != null && effective.contains("trash") && !options.isAllowConversationDeletion()) {
+            throw new IllegalArgumentException(
+                    "Refusing to permanently delete archived conversations without --delete-conversations "
+                            + "(allow_conversation_deletion=true). Conversations are preserved by default; "
+                            + "use /gc compress --yes to losslessly compress archives.");
         }
 
         List<String> serviceTargets = null;
@@ -350,7 +364,8 @@ public class GcTool implements CliTool {
         if (id.isEmpty()) return ToolResult.error("session_id is required for restore");
         Path conversations = kompileHome.resolve("conversations");
         ai.kompile.cli.common.chat.aggregate.ChatTranscriptRetention.restore(conversations.toFile(), id);
-        return ToolResult.success("gc restore", "Restored session " + id + " from trash.");
+        return ToolResult.success("gc restore",
+                "Restored and pinned session " + id + " from trash (excluded from future archival until unpinned).");
     }
 
     private ToolResult setPinned(JsonNode params, Path kompileHome, boolean pinned) throws IOException {
@@ -375,6 +390,7 @@ public class GcTool implements CliTool {
                         ? params.path("older_than_days").asLong() : config.chatMaxAgeDays)
                 .trashGraceDays(params != null && params.hasNonNull("grace_days")
                         ? Math.max(1, params.path("grace_days").asLong()) : config.trashGraceDays)
+                .allowConversationDeletion(params != null && params.path("allow_conversation_deletion").asBoolean(false))
                 .explicitSessionTmpId(explicitSession.isEmpty() ? null : explicitSession)
                 .currentSessionId(context.getSessionId());
         return builder.build();
@@ -382,8 +398,9 @@ public class GcTool implements CliTool {
 
     /**
      * search-index: projection rows and dead SQLite pages of {@code .search-index.db}.
-     * On apply, moves the existing bloated DB aside, rebuilds a fresh compact DB from source
-     * files, and deletes the backup on success (restoring on failure) so space is actually reclaimed.
+     * On apply, builds a fresh compact DB into a private staging file (leaving the live DB readable
+     * throughout) and atomically swaps it into place on success so concurrent MCP/CLI readers are
+     * never locked out.
      */
     public static GcResult runSearchIndexGc(Path kompileHome, boolean dryRun, List<String> notes) throws IOException {
         Path conversations = kompileHome.resolve("conversations");
@@ -395,32 +412,34 @@ public class GcTool implements CliTool {
             return new GcResult("search-index", dryRun, 0, 0, 0, allNotes, List.of());
         }
         if (dryRun) {
-            allNotes.add("rebuildable SQLite projection; apply compacts into a fresh DB to reclaim dead pages");
+            allNotes.add("rebuildable SQLite projection; apply compacts into a fresh staging DB and swaps atomically");
             return new GcResult("search-index", true, before, 0, 0, allNotes, List.of());
         }
-        Path backup = conversations.resolve(SEARCH_INDEX + ".gc-backup-" + java.util.UUID.randomUUID());
-        boolean movedAside = false;
+        String suffix = ".gc-rebuild-" + java.util.UUID.randomUUID();
+        Path staging = conversations.resolve(SEARCH_INDEX + suffix);
+        Path stagingJournal = conversations.resolve(SEARCH_INDEX + suffix + "-journal");
         try {
+            new ConversationSearchIndex(conversations).rebuildCompactInto(staging);
+            Files.deleteIfExists(stagingJournal);
             try {
-                Files.move(database, backup, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                Files.move(staging, database,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
-                Files.move(database, backup);
+                Files.move(staging, database, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             }
-            movedAside = true;
             Files.deleteIfExists(conversations.resolve(SEARCH_INDEX + "-journal"));
-            new ConversationSearchIndex(conversations).rebuild();
-            Files.deleteIfExists(backup);
             long after = Files.isRegularFile(database) ? Files.size(database) : 0;
             long reclaimed = Math.max(0L, before - after);
             allNotes.add("rebuilt compact projection: " + GcReport.formatBytes(before)
                     + " -> " + GcReport.formatBytes(after));
             return new GcResult("search-index", false, before, reclaimed, 1, allNotes, List.of());
         } catch (Exception failure) {
-            if (movedAside && Files.exists(backup) && !Files.exists(database)) {
-                try { Files.move(backup, database); } catch (IOException ignored) { /* best effort */ }
-            }
             return new GcResult("search-index", false, before, 0, 0, allNotes,
                     List.of("rebuild skipped: " + failure.getMessage()));
+        } finally {
+            try { Files.deleteIfExists(staging); } catch (IOException ignored) { /* best effort */ }
+            try { Files.deleteIfExists(stagingJournal); } catch (IOException ignored) { /* best effort */ }
         }
     }
 

@@ -9,6 +9,8 @@
  */
 package ai.kompile.cli.main.extensions;
 
+import ai.kompile.cli.common.routing.CompanionModuleDetector;
+
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -25,8 +27,12 @@ public final class OptionalToolAvailability {
 
     public static final String LOCAL_RUNTIME_INSTALL_HINT =
             "kompile install local-runtime (or kompile sync <peer> --artifacts local-runtime)";
+    public static final String CONTEXTUAL_INTELLIGENCE_INSTALL_HINT =
+            "kompile install contextual-intelligence (then launch with 'kompile web --app contextual-intelligence')";
     public static final String MODEL_SERVING_INSTALL_HINT =
-            "kompile install model-serving (or kompile sync <peer> --artifacts serving)";
+            "kompile install pipeline-serving (alias: kompile install model-serving, or kompile install model-staging)";
+    public static final String CRAWL_MANAGER_INSTALL_HINT =
+            "kompile install crawl-manager";
 
     /** Extension IDs that require the heavy local runtime (ND4J / graph / crawl / loaders / pipelines). */
     public static final Set<String> LOCAL_RUNTIME_EXTENSION_IDS = Set.of(
@@ -62,7 +68,7 @@ public final class OptionalToolAvailability {
                 "ask_graph_synthesize", "ask_graph_subscribe", "ask_graph_claim", "graph_reason",
                 "graph_reasoning_query", "graph_import", "graph_export", "graph_aggregate",
                 "graph_forecast", "graph_centrality", "graph_bayes", "graph_embeddings",
-                "graph_simulate", "process_mining"}) {
+                "graph_psl", "graph_simulate", "graph_extraction", "process_mining"}) {
             m.put(id, "builtin.graph");
         }
         // builtin.crawl
@@ -107,9 +113,69 @@ public final class OptionalToolAvailability {
                     + "'). Install it with '" + LOCAL_RUNTIME_INSTALL_HINT + "' or '" + MODEL_SERVING_INSTALL_HINT
                     + "', or connect to a remote Kompile server with --url <server-url>.");
         }
+        if ("builtin.graph".equals(family)) {
+            boolean ciInstalled = CompanionModuleDetector.detect().contextualIntelligenceInstalled();
+            if (ciInstalled) {
+                return Optional.of("Tool '" + toolId + "' requires a running Contextual Intelligence app or local runtime ('"
+                        + family + "'). Contextual Intelligence is installed — launch it with "
+                        + "'kompile web --app contextual-intelligence', set KOMPILE_CONTEXTUAL_INTELLIGENCE_URL, "
+                        + "or connect with --url <server-url>.");
+            }
+            return Optional.of("Tool '" + toolId + "' requires the Contextual Intelligence companion or local runtime ('"
+                    + family + "'). Install it with '" + CONTEXTUAL_INTELLIGENCE_INSTALL_HINT
+                    + "' or '" + LOCAL_RUNTIME_INSTALL_HINT + "', or connect with --url <server-url>.");
+        }
+        if ("builtin.crawl".equals(family)) {
+            boolean crawlInstalled = CompanionModuleDetector.detect().crawlManagerInstalled();
+            if (crawlInstalled) {
+                return Optional.of("Tool '" + toolId + "' requires either folder-local crawl ('"
+                        + LOCAL_RUNTIME_INSTALL_HINT + "') or the running job-pool Crawl Manager ('" + family
+                        + "'). Crawl Manager is installed — launch it with 'kompile web --app crawl-manager', "
+                        + "set KOMPILE_CRAWL_MANAGER_URL, or connect with --url <server-url>.");
+            }
+            return Optional.of("Tool '" + toolId + "' requires either folder-local crawl ('"
+                    + LOCAL_RUNTIME_INSTALL_HINT + "') or the job-pool Crawl Manager companion ('"
+                    + CRAWL_MANAGER_INSTALL_HINT + "'), or connect with --url <server-url>.");
+        }
         return Optional.of("Tool '" + toolId + "' requires the local embeddings/graph/crawl runtime ('" + family
                 + "') or a connected Kompile server. Install it with '" + LOCAL_RUNTIME_INSTALL_HINT
                 + "' or connect with --url <server-url>.");
+    }
+
+    /** Convenience string overload that always returns a non-null actionable message. */
+    public static String unavailableOrDefault(String toolId) {
+        return unavailableMessage(toolId).orElse(
+                "Tool '" + toolId + "' requires the local runtime. Install it with '"
+                        + LOCAL_RUNTIME_INSTALL_HINT + "' or connect with --url <server-url>.");
+    }
+
+    /**
+     * Actionable guidance when a user or agent attempts to activate an optional runtime tool group
+     * ({@code graph_query}, {@code graph_analysis}, {@code graph_write}, {@code crawl}) that
+     * registered no tools in the current session.
+     */
+    public static Optional<String> unavailableGroupMessage(String groupName) {
+        if (groupName == null || !OPTIONAL_RUNTIME_GROUPS.contains(groupName)) {
+            return Optional.empty();
+        }
+        if (groupName.startsWith("graph_")) {
+            boolean ciInstalled = CompanionModuleDetector.detect().contextualIntelligenceInstalled();
+            if (ciInstalled) {
+                return Optional.of("Tool group '" + groupName
+                        + "' requires a running Contextual Intelligence app or local runtime. "
+                        + "Contextual Intelligence is installed — launch it with "
+                        + "'kompile web --app contextual-intelligence', set KOMPILE_CONTEXTUAL_INTELLIGENCE_URL, "
+                        + "or connect with --url <server-url>.");
+            }
+            return Optional.of("Tool group '" + groupName
+                    + "' requires the Contextual Intelligence companion or local runtime. Install it with '"
+                    + CONTEXTUAL_INTELLIGENCE_INSTALL_HINT + "' or '" + LOCAL_RUNTIME_INSTALL_HINT
+                    + "', or connect with --url <server-url>.");
+        }
+        return Optional.of("Tool group '" + groupName
+                + "' requires the Crawl Manager companion, local crawl/ingest runtime, or a connected Kompile server. Install it with '"
+                + CRAWL_MANAGER_INSTALL_HINT + "' or '" + LOCAL_RUNTIME_INSTALL_HINT
+                + "', or connect with --url <server-url>.");
     }
 
     /** Summarize inactive extension families for a set of skipped optional tool IDs. */

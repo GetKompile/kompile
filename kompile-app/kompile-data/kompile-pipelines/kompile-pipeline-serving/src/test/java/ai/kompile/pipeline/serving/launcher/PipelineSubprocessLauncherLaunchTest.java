@@ -4,6 +4,7 @@ import ai.kompile.app.subprocess.SubprocessPlacement;
 import ai.kompile.app.subprocess.SubprocessProtocolChannel;
 import ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition;
 import ai.kompile.pipeline.serving.protocol.PipelineRuntimeProtocol;
+import ai.kompile.pipeline.serving.subprocess.PipelineServingSubprocessMain;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,9 +41,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 class PipelineSubprocessLauncherLaunchTest {
     private static final String EXECUTABLE_PROPERTY = "kompile.pipeline.serving.executable";
     private static final String JAR_PROPERTY = "kompile.pipeline.serving.jar";
+    private static final String CLASSPATH_PROPERTY = "kompile.pipeline.serving.classpath";
     private static final String FORWARDED_PROPERTY = "org.nd4j.test.forwarded";
     private static final List<String> CHANGED_PROPERTIES =
-            List.of("user.home", EXECUTABLE_PROPERTY, JAR_PROPERTY, FORWARDED_PROPERTY);
+            List.of("user.home", EXECUTABLE_PROPERTY, JAR_PROPERTY, CLASSPATH_PROPERTY, FORWARDED_PROPERTY);
     /** What the child writes to fd 1, as libnd4j's printf does. */
     private static final String NATIVE_TEXT = "native text written to fd 1";
 
@@ -210,6 +213,48 @@ class PipelineSubprocessLauncherLaunchTest {
         Files.setLastModifiedTime(Files.createFile(first), FileTime.fromMillis(3_000_000L));
         assertEquals(second, PipelineSubprocessLauncher.findDevelopmentExecJar(start),
                 "a tie goes to the later name, whichever is listed first");
+    }
+
+    @Test
+    void resolvesDistributionPipelineServingJarWithoutExecSuffix() throws Exception {
+        assumeTrue(System.getenv("KOMPILE_PIPELINE_SERVING_EXECUTABLE") == null);
+        assumeTrue(System.getenv("KOMPILE_PIPELINE_SERVING_JAR") == null);
+        Path distRoot = Files.createDirectories(dir.resolve("dist"));
+        Path libDir = Files.createDirectories(distRoot.resolve("lib"));
+        Path distJar = Files.createFile(libDir.resolve("kompile-pipeline-serving.jar"));
+
+        PipelineSubprocessLauncher launcher = new PipelineSubprocessLauncher();
+        PipelineSubprocessLauncher.LauncherArtifact resolved =
+                launcher.resolveLauncher("", false, dir, distRoot.toString());
+
+        assertFalse(resolved.nativeExecutable());
+        assertFalse(resolved.classpathMode());
+        assertEquals(distJar.toAbsolutePath().normalize(), resolved.path());
+    }
+
+    @Test
+    void prefersHarnessLocalRuntimeClasspathAndCapsDefaultJvmHeap() throws Exception {
+        assumeTrue(System.getenv("KOMPILE_PIPELINE_SERVING_EXECUTABLE") == null);
+        assumeTrue(System.getenv("KOMPILE_PIPELINE_SERVING_JAR") == null);
+        String installDir = System.getenv("KOMPILE_INSTALL_DIR");
+        assumeTrue(installDir == null
+                || !Files.isExecutable(Path.of(installDir, "bin", "kompile-pipeline-serving")));
+        Path libDir = Files.createDirectories(dir.resolve("dist/lib"));
+        Path cliJar = Files.createFile(libDir.resolve("kompile-cli.jar"));
+        Path runtimeJar = Files.createFile(libDir.resolve("kompile-local-runtime.jar"));
+        String harnessCp = cliJar + File.pathSeparator + runtimeJar;
+        System.setProperty(CLASSPATH_PROPERTY, harnessCp);
+
+        PipelineSubprocessLauncher launcher = new PipelineSubprocessLauncher();
+        List<String> command = launcher.buildCommand(definition(null), argsFile);
+
+        int cpFlag = command.indexOf("-cp");
+        assertTrue(cpFlag > 0, command.toString());
+        assertEquals(harnessCp, command.get(cpFlag + 1));
+        assertEquals(PipelineServingSubprocessMain.class.getName(), command.get(cpFlag + 2));
+        assertFalse(command.contains("-jar"), command.toString());
+        assertTrue(command.stream().anyMatch(flag -> flag.startsWith("-Xmx")),
+                "JVM pipeline child should have a default heap cap: " + command);
     }
 
     private Path executable(String body) throws IOException {

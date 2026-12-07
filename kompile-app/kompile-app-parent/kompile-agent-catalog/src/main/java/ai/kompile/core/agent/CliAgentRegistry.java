@@ -148,6 +148,8 @@ public final class CliAgentRegistry {
     public static class InstallDef {
         public String command;
         public String windowsCommand;
+        public String updateCommand;
+        public String windowsUpdateCommand;
         public List<String> binDirs;
         public List<String> windowsBinDirs;
         public Map<String, String> environment;
@@ -155,7 +157,7 @@ public final class CliAgentRegistry {
 
         AgentInstallSpec toSpec() {
             return new AgentInstallSpec(command, windowsCommand, binDirs, windowsBinDirs,
-                    environment, loginHint);
+                    environment, loginHint, updateCommand, windowsUpdateCommand);
         }
     }
 }

@@ -122,6 +122,9 @@ public final class ChatModelPipelineRunner {
             if (entry.getValue().isRequired() && !input.containsKey(entry.getKey()))
                 throw new IOException("Missing required CHAT_MODEL input: " + entry.getKey());
         }
+        String runPromptCacheKey = optionalNonBlankInputString(input, "promptCacheKey");
+        String runPromptCacheRetention = NativeChatModels.normalizePromptCacheRetention(
+                optionalNonBlankInputString(input, "promptCacheRetention"));
         var plan = ChatPipelineComposition.containsChat(definition) ? ChatPipelineComposition.plan(definition)
                 : new ChatPipelineComposition.Plan(List.of(new ChatPipelineComposition.Stage(
                         "chat", List.of("pipeline_input"), Map.of(), definition)), "chat");
@@ -135,8 +138,11 @@ public final class ChatModelPipelineRunner {
             if (single.getModelBindings() != null) options.put("modelBindings", single.getModelBindings());
             if (single.getModelDefinitions() != null) options.put("modelDefinitions", single.getModelDefinitions());
             if (single.getModelSetId() != null) options.put("modelSetId", single.getModelSetId());
+            Map<String, Object> stageProcessor = new LinkedHashMap<>(single.getProcessor());
+            if (runPromptCacheKey != null) stageProcessor.put("promptCacheKey", runPromptCacheKey);
+            if (runPromptCacheRetention != null) stageProcessor.put("promptCacheRetention", runPromptCacheRetention);
             var pipeline = new LocalCrawlCapabilities.ResolvedPipeline(single.getPipelineId(), "LLM", "auto", "no-op",
-                    0, 0, options, single.getProcessor());
+                    0, 0, options, Map.copyOf(stageProcessor));
             preflightInput(root, pipeline, ChatPipelineComposition.input(stage, preview), product);
             pipelines.put(stage.name(), pipeline);
             preview.put(stage.name(), Map.of("text", "intermediate text"));
@@ -168,6 +174,14 @@ public final class ChatModelPipelineRunner {
 
     private static void checkInterrupted() throws InterruptedException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException("CHAT_MODEL cancelled");
+    }
+
+    private static String optionalNonBlankInputString(Map<String, Object> input, String key) {
+        if (input == null || !input.containsKey(key) || input.get(key) == null) return null;
+        if (!(input.get(key) instanceof String text) || text.isBlank()) {
+            throw new IllegalArgumentException("CHAT_MODEL input." + key + " must be a non-empty string");
+        }
+        return text.strip();
     }
 
     /** Source-only validation; parse-plan registration, checksum and human approval are enforced upstream. */
@@ -688,7 +702,8 @@ public final class ChatModelPipelineRunner {
                 schema == null ? null : MAPPER.valueToTree(schema),
                 Duration.ofMinutes(longOption(pipeline, "timeoutMinutes", 30, 1, 1440)),
                 intOption(pipeline, "maxResponseChars", DEFAULT_MAX_RESPONSE_CHARS, 1_000, 20_000_000),
-                chunkConsumer);
+                chunkConsumer,
+                stringOption(pipeline, "promptCacheKey", null));
     }
 
     private static NativeChatModels.Selection resolveChatSelection(
@@ -760,7 +775,8 @@ public final class ChatModelPipelineRunner {
         }
         if (isActiveChatMarker(directModel)) directModel = null;
         return NativeChatModels.resolve(projectRoot, provider, directModel,
-                stringOption(pipeline, "thinking", null));
+                stringOption(pipeline, "thinking", null),
+                stringOption(pipeline, "promptCacheRetention", null));
     }
 
     /** Resolve non-secret dry-run metadata without opening a network connection or local model. */

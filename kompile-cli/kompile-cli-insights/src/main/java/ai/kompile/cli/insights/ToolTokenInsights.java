@@ -142,7 +142,7 @@ public final class ToolTokenInsights {
         buckets.labels().forEach(labels::add);
 
         Map<String, double[]> series = new LinkedHashMap<>();
-        TextTable toolTable = new TextTable("tool", "calls", "args tokens", "payload tokens",
+        TextTable toolTable = new TextTable("tool", "calls", "p50", "p95", "max", "args tokens", "payload tokens",
                 "unmeasured", "partial", "trend").maxCell(Integer.MAX_VALUE);
         ArrayNode perTool = usage.putArray("perTool");
         for (Map.Entry<String, Counts> entry : ranked(tools, limit)) {
@@ -154,10 +154,10 @@ public final class ToolTokenInsights {
             for (double value : trend) Charts.addNumber(values, value);
             perTool.add(row);
             series.put(entry.getKey(), trend);
-            toolTable.row(entry.getKey(), c.calls, c.arguments, c.payload, c.unmeasured,
-                    c.partial, Sparkline.of(trend));
+            toolTable.row(entry.getKey(), c.calls, c.p50Text(), c.p95Text(), c.maxText(), c.arguments, c.payload,
+                    c.unmeasured, c.partial, Sparkline.of(trend));
         }
-        TextTable sessionTable = new TextTable("session", "calls", "args tokens", "payload tokens",
+        TextTable sessionTable = new TextTable("session", "calls", "p50", "p95", "args tokens", "payload tokens",
                 "unmeasured", "partial").maxCell(Integer.MAX_VALUE);
         ArrayNode perSession = usage.putArray("perSession");
         for (Map.Entry<String, Counts> entry : ranked(sessions, limit)) {
@@ -165,22 +165,29 @@ public final class ToolTokenInsights {
             ObjectNode row = c.json();
             row.setAll(enrichment.session(entry.getKey()));
             perSession.add(row);
-            sessionTable.row(entry.getKey(), c.calls, c.arguments, c.payload, c.unmeasured, c.partial);
+            sessionTable.row(entry.getKey(), c.calls, c.p50Text(), c.p95Text(), c.arguments, c.payload,
+                    c.unmeasured, c.partial);
         }
-        TextTable callTable = new TextTable("invocation", "session", "tool", "start", "duration",
+        TextTable callTable = new TextTable("invocation", "session", "tool", "input", "start", "duration",
                 "outcome", "disposition", "args status/count", "payload status/count")
-                .maxCell(Integer.MAX_VALUE).left(1, 2, 3, 5, 6, 7, 8);
+                .maxCell(Integer.MAX_VALUE).left(1, 2, 3, 4, 6, 7, 8, 9);
         ArrayNode details = usage.putArray("calls");
         for (ToolCallUsage u : calls.stream().skip(offset).limit(limit).toList()) {
             ObjectNode row = u.toJsonNode(MAPPER);
             row.put("tool", toolName(u));
             row.put("title", enrichment.session(u.sessionId()).path("title").asText());
+            String inputSummary = enrichment.inputSummary(u.sessionId(), u.invocationId());
+            if (inputSummary != null && !inputSummary.isBlank()) {
+                row.put("inputSummary", inputSummary);
+            }
             if (callId != null && callId.equals(u.invocationId())) {
                 row.set("detail", enrichment.call(u.sessionId(), u.invocationId()));
                 if (session == null) usage.set("selectedSession", enrichment.session(u.sessionId()));
             }
             details.add(row);
-            callTable.row(u.invocationId(), u.sessionId(), toolName(u), Instant.ofEpochMilli(u.startedEpochMs()),
+            callTable.row(u.invocationId(), u.sessionId(), toolName(u),
+                    inputSummary == null || inputSummary.isBlank() ? "-" : Format.clamp(inputSummary, 60),
+                    Instant.ofEpochMilli(u.startedEpochMs()),
                     u.durationMs() == null ? "-" : Format.duration(u.durationMs()), u.outcome(), u.disposition(),
                     measurementText(u.argumentsMeasurement()), measurementText(u.payloadMeasurement()));
         }
@@ -203,7 +210,14 @@ public final class ToolTokenInsights {
                 .append(", output ").append(models.path("outputTokens").asLong())
                 .append(", cache read ").append(models.path("cacheReadTokens").asLong())
                 .append(", cache write ").append(models.path("cacheWriteTokens").asLong())
-                .append(", unreported ").append(models.path("unreportedExecutions").asLong()).append('\n');
+                .append(", unreported ").append(models.path("unreportedExecutions").asLong());
+        if (models.path("pricedExecutions").asLong() > 0) {
+            text.append(String.format(java.util.Locale.ROOT, ", priced cost $%.4f (%d priced / %d unpriced)",
+                    models.path("costUsd").asDouble(),
+                    models.path("pricedExecutions").asLong(),
+                    models.path("unpricedExecutions").asLong()));
+        }
+        text.append('\n');
         text.append("Totals include only fully MEASURED nonnull counts; partial counts are excluded. "
                 + "Local arguments/payload tokens are not billed model tokens. "
                 + "Model usage is never inferred from payload; cache/reasoning counts are separate, "
@@ -232,6 +246,10 @@ public final class ToolTokenInsights {
 
     private static final class Counts {
         long calls, arguments, payload, unmeasured, partial, degraded;
+        long[] durations = new long[32];
+        int timed;
+        long durationTotal;
+        private long[] sortedCache;
         final long[] bucketCalls, bucketMeasured, bucketTokens;
         Counts(int buckets) {
             bucketCalls = new long[buckets];
@@ -246,6 +264,14 @@ public final class ToolTokenInsights {
             else if (p != null && p.status() == TokenMeasurement.MeasurementStatus.PARTIAL) partial++;
             else unmeasured++;
             if (u.accountingDegraded()) degraded++;
+            if (u.durationMs() != null && u.durationMs() >= 0) {
+                if (timed == durations.length) {
+                    durations = java.util.Arrays.copyOf(durations, timed * 2);
+                }
+                durations[timed++] = u.durationMs();
+                durationTotal += u.durationMs();
+                sortedCache = null;
+            }
             if (bucket >= 0) {
                 bucketCalls[bucket]++;
                 if (measured(p)) {
@@ -253,6 +279,19 @@ public final class ToolTokenInsights {
                     bucketTokens[bucket] += p.tokens();
                 }
             }
+        }
+        private long[] sortedDurations() {
+            if (sortedCache == null) {
+                sortedCache = java.util.Arrays.copyOf(durations, timed);
+                java.util.Arrays.sort(sortedCache);
+            }
+            return sortedCache;
+        }
+        String p50Text() { return timed == 0 ? "-" : Format.duration(Values.percentile(sortedDurations(), 50)); }
+        String p95Text() { return timed == 0 ? "-" : Format.duration(Values.percentile(sortedDurations(), 95)); }
+        String maxText() {
+            long[] sorted = sortedDurations();
+            return sorted.length == 0 ? "-" : Format.duration(sorted[sorted.length - 1]);
         }
         double[] trend() {
             double[] values = new double[bucketCalls.length];
@@ -269,6 +308,14 @@ public final class ToolTokenInsights {
             node.put("unmeasuredPayloadCalls", unmeasured);
             node.put("partialPayloadCalls", partial);
             node.put("degradedCalls", degraded);
+            node.put("timedCalls", timed);
+            if (timed > 0) {
+                long[] sorted = sortedDurations();
+                node.put("durationMsTotal", durationTotal);
+                node.put("durationMsP50", Values.percentile(sorted, 50));
+                node.put("durationMsP95", Values.percentile(sorted, 95));
+                node.put("durationMsMax", sorted[sorted.length - 1]);
+            }
             return node;
         }
     }
@@ -347,12 +394,21 @@ public final class ToolTokenInsights {
         ledger.put("uniqueExecutions", scoped.size());
         ledger.put("conflictingEvents", conflicts);
         long unreported = 0;
+        long priced = 0;
+        long unpriced = 0;
+        double costUsd = 0.0;
         String[] fields = {"inputTokens", "outputTokens", "reasoningTokens", "cacheReadTokens", "cacheWriteTokens"};
         long[] totals = new long[fields.length], missing = new long[fields.length];
         for (ModelUsageEvent e : scoped) {
             boolean absent = e.reporting() == ModelUsageEvent.UsageReporting.NOT_REPORTED
                     || e.reporting() == ModelUsageEvent.UsageReporting.UNINSTRUMENTED;
             if (absent) unreported++;
+            else if (e.costUsd() != null && Double.isFinite(e.costUsd()) && e.costUsd() >= 0.0) {
+                priced++;
+                costUsd += e.costUsd();
+            } else {
+                unpriced++;
+            }
             Long[] values = {e.inputTokens(), e.outputTokens(), e.reasoningTokens(), e.cacheReadTokens(), e.cacheWriteTokens()};
             for (int i = 0; i < fields.length; i++) {
                 if (absent || values[i] == null) missing[i]++;
@@ -361,6 +417,11 @@ public final class ToolTokenInsights {
         }
         ledger.put("unreportedExecutions", unreported);
         ledger.put("providerReportedExecutions", scoped.size() - unreported);
+        ledger.put("pricedExecutions", priced);
+        ledger.put("unpricedExecutions", unpriced);
+        if (priced > 0) {
+            ledger.put("costUsd", costUsd);
+        }
         ObjectNode unreportedFields = ledger.putObject("unreportedCounts");
         for (int i = 0; i < fields.length; i++) {
             ledger.put(fields[i], totals[i]);

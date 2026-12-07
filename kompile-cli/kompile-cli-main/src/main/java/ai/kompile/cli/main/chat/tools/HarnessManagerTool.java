@@ -34,7 +34,7 @@ import java.util.Set;
 public final class HarnessManagerTool implements CliTool {
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
-    private static final Set<String> ACTIONS = Set.of("detect", "list", "detect_conversations", "install");
+    private static final Set<String> ACTIONS = Set.of("detect", "list", "detect_conversations", "install", "update", "uninstall");
 
     private final CoordinationStateManager coordination;
 
@@ -55,14 +55,14 @@ public final class HarnessManagerTool implements CliTool {
     @Override
     public String description() {
         return "Auto-detect installed external agent harnesses (Claude Code, Codex, Gemini, OpenCode, Antigravity, Pi), "
-                + "discover external harness conversation stores, and download/install harnesses using their official vendor installers. "
-                + "action=detect|list|detect_conversations|install. "
-                + "Installing a harness requires confirmed=true and explicit operator authorization.";
+                + "discover external harness conversation stores, and download/install/update/uninstall Kompile-managed harnesses under ~/.kompile/harnesses/. "
+                + "action=detect|list|detect_conversations|install|update|uninstall. "
+                + "Mutating actions (install/update/uninstall) require confirmed=true and explicit operator authorization.";
     }
 
     @Override
     public String compactHint() {
-        return "Detect/install agent harnesses (claude, codex, gemini, opencode, agy, pi) and detect importable conversation stores. install requires confirmed=true.";
+        return "Detect/install/update/uninstall agent harnesses (claude, codex, gemini, opencode, agy, pi) under ~/.kompile/harnesses/ and detect importable conversation stores. Mutations require confirmed=true.";
     }
 
     @Override
@@ -88,11 +88,12 @@ public final class HarnessManagerTool implements CliTool {
         }
         String action = params.path("action").asText("").trim();
         if (!ACTIONS.contains(action)) {
-            return ToolResult.error("Unknown action: " + action + " (expected: detect, list, detect_conversations, install)");
+            return ToolResult.error("Unknown action: " + action
+                    + " (expected: detect, list, detect_conversations, install, update, uninstall)");
         }
-        boolean write = "install".equals(action);
+        boolean write = "install".equals(action) || "update".equals(action) || "uninstall".equals(action);
         if (write && context.isSupervisedChild()) {
-            return ToolResult.error("Delegated children cannot download or install agent harnesses.");
+            return ToolResult.error("Delegated children cannot install, update, or remove agent harnesses.");
         }
         context.checkPermission(write ? "bash" : "webfetch", "Harness manager: " + action);
 
@@ -120,6 +121,32 @@ public final class HarnessManagerTool implements CliTool {
                 ObjectNode res = svc.installHarness(harness, params.path("force").asBoolean(false), null);
                 yield res.path("ok").asBoolean(false)
                         ? ToolResult.success("harness_manager: install " + harness, res.toPrettyString())
+                        : ToolResult.error(res.toPrettyString());
+            }
+            case "update" -> {
+                if (!params.path("confirmed").asBoolean(false)) {
+                    yield ToolResult.error("Updating a harness requires confirmed=true with explicit operator authorization.");
+                }
+                String harness = params.path("harness").asText("").trim();
+                if (harness.isEmpty()) {
+                    yield ToolResult.error("'harness' is required for action=update.");
+                }
+                ObjectNode res = svc.updateHarness(harness, null);
+                yield res.path("ok").asBoolean(false)
+                        ? ToolResult.success("harness_manager: update " + harness, res.toPrettyString())
+                        : ToolResult.error(res.toPrettyString());
+            }
+            case "uninstall" -> {
+                if (!params.path("confirmed").asBoolean(false)) {
+                    yield ToolResult.error("Uninstalling a harness requires confirmed=true with explicit operator authorization.");
+                }
+                String harness = params.path("harness").asText("").trim();
+                if (harness.isEmpty()) {
+                    yield ToolResult.error("'harness' is required for action=uninstall.");
+                }
+                ObjectNode res = svc.uninstallHarness(harness);
+                yield res.path("ok").asBoolean(false)
+                        ? ToolResult.success("harness_manager: uninstall " + harness, res.toPrettyString())
                         : ToolResult.error(res.toPrettyString());
             }
             default -> ToolResult.error("Unknown action: " + action);

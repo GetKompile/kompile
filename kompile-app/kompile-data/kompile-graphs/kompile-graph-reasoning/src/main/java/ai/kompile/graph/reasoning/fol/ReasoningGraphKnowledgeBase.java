@@ -16,6 +16,10 @@
 package ai.kompile.graph.reasoning.fol;
 
 import ai.kompile.graph.reasoning.mebn.logic.KnowledgeBase;
+import ai.kompile.graph.reasoning.mebn.type.TypeHierarchy;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.mebn.type.owl.TableMemberOntologyBridge;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.ReasoningGraph;
@@ -26,6 +30,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -64,6 +70,7 @@ import java.util.Set;
 public final class ReasoningGraphKnowledgeBase implements KnowledgeBase {
 
     private final ReasoningGraph graph;
+    private final TypeHierarchy typeHierarchy;
 
     /**
      * Lazily-built type→entityIds index (lower-cased type key → set of entity ids).
@@ -73,6 +80,12 @@ public final class ReasoningGraphKnowledgeBase implements KnowledgeBase {
     private Map<String, Set<String>> typeToEntityIds;
 
     /**
+     * Lazily-built type→(entityId→degree) index covering crisp ({@code 1.0}) and fuzzy
+     * ({@code (0, 1]}) type memberships, expanded through {@link #typeHierarchy} ancestors.
+     */
+    private Map<String, Map<String, Double>> typeToEntityDegrees;
+
+    /**
      * Lazily-built entityId→entity index, built in the same single pass as
      * {@link #typeToEntityIds} so callers like {@link FolInferenceService#scopedEntities}
      * can map id sets back to {@link GraphEntity} objects without re-scanning the graph.
@@ -80,12 +93,38 @@ public final class ReasoningGraphKnowledgeBase implements KnowledgeBase {
     private Map<String, GraphEntity> entityById;
 
     /**
-     * Construct a knowledge base backed by the given graph.
+     * Construct a knowledge base backed by the given graph without hierarchy expansion.
      *
      * @param graph the graph to query; must not be {@code null}
      */
     public ReasoningGraphKnowledgeBase(ReasoningGraph graph) {
+        this(graph, null);
+    }
+
+    /**
+     * Construct a knowledge base backed by the given graph and an optional {@link TypeHierarchy}
+     * for {@code isA} subsumption expansion across both crisp and fuzzy type memberships.
+     *
+     * @param graph         the graph to query; must not be {@code null}
+     * @param typeHierarchy optional type hierarchy for subsumption; may be {@code null}
+     */
+    public ReasoningGraphKnowledgeBase(ReasoningGraph graph, TypeHierarchy typeHierarchy) {
         this.graph = Objects.requireNonNull(graph, "graph must not be null");
+        this.typeHierarchy = typeHierarchy;
+    }
+
+    /**
+     * Convenience factory that resolves a {@link TypeHierarchy} from the graph's declared
+     * or schema-projected ontology when any {@code subClassOf} axioms are present.
+     */
+    public static ReasoningGraphKnowledgeBase withOntology(ReasoningGraph graph) {
+        Objects.requireNonNull(graph, "graph must not be null");
+        OwlOntology ontology = TableMemberOntologyBridge.declaredOntology(graph)
+                .orElseGet(() -> TableMemberOntologyBridge.ontologyFromGraph(graph));
+        boolean hasSubClass = ontology.classes().values().stream()
+                .anyMatch(c -> !c.subClassOfIris().isEmpty());
+        TypeHierarchy hierarchy = hasSubClass ? ontology.toTypeRegistry().buildFor(graph) : null;
+        return new ReasoningGraphKnowledgeBase(graph, hierarchy);
     }
 
     /** The underlying graph (for advanced callers that need raw access). */
@@ -93,29 +132,68 @@ public final class ReasoningGraphKnowledgeBase implements KnowledgeBase {
         return graph;
     }
 
+    /** The optional type hierarchy used for subsumption expansion, or {@code null}. */
+    public TypeHierarchy typeHierarchy() {
+        return typeHierarchy;
+    }
+
     // ─── Memoized type index ─────────────────────────────────────────────────────
 
     /**
-     * Build the type→entityIds and entityById indexes in a single pass over all entities.
-     * Each entity's {@link GraphEntity#typeMemberships()} is called exactly once.
-     * All type keys are lower-cased to reproduce the case-insensitive semantics of
-     * the original linear scan.
+     * Build the type→entityIds, type→entityDegrees, and entityById indexes in a single pass
+     * over all entities. When {@link #typeHierarchy} is present, both crisp and fuzzy
+     * memberships propagate up {@code isA} ancestor chains (keeping max degree per type).
      */
     private void buildTypeIndex() {
         List<GraphEntity> all = new ArrayList<>(graph.entities());
-        Map<String, Set<String>> idx  = new HashMap<>(32);
-        Map<String, GraphEntity>  byId = new HashMap<>(all.size() * 2);
+        Map<String, Set<String>> idx = new HashMap<>(32);
+        Map<String, Map<String, Double>> degIdx = new HashMap<>(32);
+        Map<String, GraphEntity> byId = new HashMap<>(all.size() * 2);
         for (GraphEntity e : all) {
             byId.put(e.id(), e);
             for (String membership : e.typeMemberships()) {
-                String key = membership.toLowerCase(Locale.ROOT);
-                idx.computeIfAbsent(key, k -> new HashSet<>()).add(e.id());
+                indexCrispType(idx, degIdx, membership, e.id());
+                if (typeHierarchy != null) {
+                    for (String ancestor : typeHierarchy.ancestors(membership)) {
+                        indexCrispType(idx, degIdx, ancestor, e.id());
+                    }
+                }
+            }
+            for (FuzzyTypeMembership fm : e.fuzzyTypeMemberships()) {
+                indexFuzzyType(degIdx, fm.type(), e.id(), fm.degree());
+                if (typeHierarchy != null) {
+                    for (String ancestor : typeHierarchy.ancestors(fm.type())) {
+                        indexFuzzyType(degIdx, ancestor, e.id(), fm.degree());
+                    }
+                }
             }
         }
-        // Make value sets unmodifiable so callers cannot mutate the index.
+        // Make value sets/maps unmodifiable so callers cannot mutate the index.
         idx.replaceAll((k, v) -> Collections.unmodifiableSet(v));
+        degIdx.replaceAll((k, v) -> Collections.unmodifiableMap(v));
         this.typeToEntityIds = Collections.unmodifiableMap(idx);
-        this.entityById      = Collections.unmodifiableMap(byId);
+        this.typeToEntityDegrees = Collections.unmodifiableMap(degIdx);
+        this.entityById = Collections.unmodifiableMap(byId);
+    }
+
+    private static void indexCrispType(Map<String, Set<String>> idx,
+                                       Map<String, Map<String, Double>> degIdx,
+                                       String typeName,
+                                       String entityId) {
+        if (typeName == null || typeName.isBlank()) return;
+        String key = typeName.toLowerCase(Locale.ROOT);
+        idx.computeIfAbsent(key, k -> new LinkedHashSet<>()).add(entityId);
+        degIdx.computeIfAbsent(key, k -> new LinkedHashMap<>()).put(entityId, 1.0);
+    }
+
+    private static void indexFuzzyType(Map<String, Map<String, Double>> degIdx,
+                                       String typeName,
+                                       String entityId,
+                                       double degree) {
+        if (typeName == null || typeName.isBlank() || degree <= 0.0) return;
+        String key = typeName.toLowerCase(Locale.ROOT);
+        degIdx.computeIfAbsent(key, k -> new LinkedHashMap<>())
+                .merge(entityId, Math.min(1.0, degree), Math::max);
     }
 
     /** Ensure the index is built (idempotent; builds at most once per instance). */
@@ -126,14 +204,8 @@ public final class ReasoningGraphKnowledgeBase implements KnowledgeBase {
     }
 
     /**
-     * Return all {@link GraphEntity} objects whose {@link GraphEntity#typeMemberships()}
-     * contain {@code typeName} (case-insensitive), using the memoized index.
-     *
-     * <p>This is the fast path used by {@link FolInferenceService#scopedEntities} to avoid
-     * re-scanning all entities and re-building type memberships for every FOL rule.</p>
-     *
-     * @param typeName the type to look up (case-insensitive)
-     * @return a list of matching entities in graph-insertion order; empty if none match
+     * Return all {@link GraphEntity} objects whose crisp memberships (or {@link #typeHierarchy}
+     * subtypes) match {@code typeName} (case-insensitive), using the memoized index.
      */
     public List<GraphEntity> getEntitiesOfTypeObjects(String typeName) {
         if (typeName == null || typeName.isBlank()) return List.of();
@@ -145,6 +217,27 @@ public final class ReasoningGraphKnowledgeBase implements KnowledgeBase {
         for (String id : ids) {
             GraphEntity e = entityById.get(id);
             if (e != null) result.add(e);
+        }
+        return result;
+    }
+
+    /**
+     * Return all {@link GraphEntity} objects whose crisp or fuzzy membership degree in
+     * {@code typeName} (including {@link #typeHierarchy} subtypes) is at least {@code minDegree}.
+     */
+    public List<GraphEntity> getEntitiesOfTypeObjects(String typeName, double minDegree) {
+        if (typeName == null || typeName.isBlank()) return List.of();
+        ensureTypeIndex();
+        Map<String, Double> degrees = typeToEntityDegrees.getOrDefault(
+                typeName.toLowerCase(Locale.ROOT), Map.of());
+        if (degrees.isEmpty()) return List.of();
+        double floor = Math.max(0.0, Math.min(1.0, minDegree));
+        List<GraphEntity> result = new ArrayList<>();
+        for (Map.Entry<String, Double> entry : degrees.entrySet()) {
+            if (entry.getValue() >= floor && entry.getValue() > 0.0) {
+                GraphEntity e = entityById.get(entry.getKey());
+                if (e != null) result.add(e);
+            }
         }
         return result;
     }
@@ -262,6 +355,32 @@ public final class ReasoningGraphKnowledgeBase implements KnowledgeBase {
         Set<String> indexed = typeToEntityIds.getOrDefault(
                 typeName.toLowerCase(Locale.ROOT), Set.of());
         return indexed.isEmpty() ? Set.of() : new HashSet<>(indexed);
+    }
+
+    @Override
+    public Set<String> getEntitiesOfType(String typeName, double minDegree) {
+        if (typeName == null || typeName.isBlank()) return Set.of();
+        ensureTypeIndex();
+        Map<String, Double> degrees = typeToEntityDegrees.getOrDefault(
+                typeName.toLowerCase(Locale.ROOT), Map.of());
+        if (degrees.isEmpty()) return Set.of();
+        double floor = Math.max(0.0, Math.min(1.0, minDegree));
+        Set<String> out = new LinkedHashSet<>();
+        for (Map.Entry<String, Double> entry : degrees.entrySet()) {
+            if (entry.getValue() >= floor && entry.getValue() > 0.0) {
+                out.add(entry.getKey());
+            }
+        }
+        return out;
+    }
+
+    @Override
+    public double getEntityTypeDegree(String entityId, String typeName) {
+        if (entityId == null || typeName == null || typeName.isBlank()) return 0.0;
+        ensureTypeIndex();
+        Map<String, Double> degrees = typeToEntityDegrees.get(typeName.toLowerCase(Locale.ROOT));
+        if (degrees == null) return 0.0;
+        return degrees.getOrDefault(entityId, 0.0);
     }
 
     @Override

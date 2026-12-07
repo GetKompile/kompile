@@ -130,4 +130,20 @@ class ToolJournalCompactorTest {
             assertEquals(1, new ToolCallUsageJournal(file, mapper).snapshot().byInvocationId().size());
         } finally { pool.shutdownNow(); }
     }
+
+    @Test void compactorDryRunAndApplyDoNotBlockActiveSharedRetentionWriters() throws Exception {
+        purged("gone");
+        journal("all-tool-calls.jsonl", "{\"sessionId\":\"gone\"}\n{\"sessionId\":\"live\"}\n");
+        // Ensure .retention.lock already exists (as on every live installation) and is held
+        // in shared mode by an active chat writer.
+        ToolJournalFiles.sharedRetention(root, () -> {
+            assertTrue(Files.exists(root.resolve(".retention.lock")));
+            var preview = new ToolJournalCompactor(root).compact(true);
+            assertEquals(1, preview.removedRecords());
+            var applied = new ToolJournalCompactor(root).compact(false);
+            assertEquals(1, applied.removedRecords());
+            return null;
+        });
+        assertEquals("{\"sessionId\":\"live\"}\n", Files.readString(root.resolve("tool-calls/all-tool-calls.jsonl")));
+    }
 }

@@ -94,47 +94,30 @@ either alone or both together:
   services?" The graph adds relationship context that vector search alone
   would miss.
 
+## Where it runs: `local-runtime` vs. `kompile-app`
+
+- **Single machine / local RAG & `.kgraph` (no server needed):** Install **`local-runtime`** (`kompile install local-runtime`). It bundles `kompile-embedding-anserini` (`io.anserini:anserini` dense SameDiff encoders + Lucene), 18+ document/source loaders, and `.kgraph` reasoning directly into the CLI and `mcp-stdio` harness — persisting knowledge bases under `<project>/data/crawls/` for `rag_search`, `knowledge_search`, `crawl_documents`, and `ask_graph_*`.
+- **Larger distributed systems & team collaboration (`kompile-app`):** Deploy the 3-process server stack (`kompile-server` `:8080`, `kompile-chat` `:8081`, `kompile-crawl-manager` `:8082`) when multiple users or remote agents share external vector/graph stores (`pgvector`, Chroma, Vespa, Neo4j), scheduled or clustered multi-node crawls, inbound messaging channels, or server-side query transformers and rerankers.
+
 ## The three ways to interact
 
-### 1. Web UI (http://localhost:8080)
-
-The server's Angular frontend gives you:
-
-| Screen | What you do there |
-|--------|------------------|
-| **Chat** | Ask questions, get RAG-augmented answers, switch between RAG and agent mode |
-| **Knowledge** | Create crawl jobs, manage the knowledge graph, organize fact sheets |
-| **Code Projects** | Register code repos, trigger indexing, browse the code graph |
-| **Tools** | Configure MCP servers, invoke tools, view audit logs |
-| **KClaw** | Run AI agents in the browser with live tool injection |
-| **Settings** | Configure everything: vector store, chunking, embeddings, LLM, guardrails |
-| **Developer** | ND4J status, subprocess logs, benchmarks, model debug |
-
-See [Web UI](../server/web-ui.md) for details.
-
-### 2. CLI
-
-The command line for everything else:
+### 1. CLI & Local Web Harness (no server needed)
 
 ```bash
-kompile chat                     # Chat with an LLM
-kompile crawl start <source>     # Ingest documents
-kompile graph search "query"     # Query the knowledge graph
-kompile code-index search "fn"   # Search indexed code
-kompile mcp-stdio                # Serve MCP tools to an agent
-kompile build app                # Generate a custom application
-kompile model download <repo>    # Download a model
+kompile chat                     # Terminal harness (or `kompile chat --web` for local browser UI)
+kompile install local-runtime    # Adds local Anserini RAG, 18+ loaders, .kgraph reasoning & local LLMs
+kompile code-index search "fn"   # Local semantic code search
+kompile mcp-stdio                # Serve MCP tools + local RAG/graph/memory to external agents
 ```
 
-See [CLI Reference](../cli/README.md) for the full command set.
+See [CLI Overview](/cli/) and [The Web Harness](./web-harness.md).
 
-### 3. MCP tools (for AI agents)
+### 2. MCP tools (local stdio/daemon or shared `kompile-app` SSE)
 
-When you run `kompile project open`, it writes `.mcp.json` so agents
-auto-discover Kompile's tools. An agent using Kompile's MCP tools can:
+With `kompile mcp-stdio` (or `kompile serve`), any MCP-compatible agent gets local tools immediately with no server — and with `local-runtime` installed, that includes local document crawling, hybrid RAG, and `.kgraph` reasoning. Connect an optional SSE endpoint when targeting a shared `kompile-app` deployment:
 
 - Search your documents (`rag_search`, `knowledge_search`)
-- Query the knowledge graph (`graph_search`, `knowledge_graph`)
+- Query and reason over knowledge graphs (`graph_search`, `knowledge_graph`, `ask_graph_verify`)
 - Search code (`code_search`, `code_graph`)
 - Read and write files (`read`, `write`, `edit`, `patch`)
 - Run commands (`bash`, `process`)
@@ -142,8 +125,17 @@ auto-discover Kompile's tools. An agent using Kompile's MCP tools can:
 - Delegate to sub-agents (`task`, `multi_task`, `quorum_task`)
 - Manage persistent memory (`semantic_memory`, `memory`)
 
-See [MCP Integration](../mcp/README.md) for tool profiles and transport
-modes.
+See [MCP Integration](/mcp/) for tool profiles and transport modes.
+
+### 3. `kompile-app` Multi-User Web UI (`:8080` / `:8081` / `:8082`)
+
+When running the distributed `kompile-app` server stack for a team, the Angular frontends expose dedicated persona consoles (see [App Persona Boundary](../architecture/app-persona-boundary.md) and [Web UI](../server/web-ui.md)):
+
+| Screen | What you do there |
+|--------|------------------|
+| **Chat** (`:8081`) | Multi-user RAG chat with source attribution over shared team indices and fact sheets |
+| **Knowledge / Crawl Manager** (`:8082`) | Scheduled & clustered crawl jobs, shared knowledge graphs, collaborative fact sheets |
+| **Admin / KClaw / Developer** (`:8080`) | Browser agent hub, inbound team channels, MCP audit logs, ND4J/GPU diagnostics, cluster settings |
 
 ## How crawls feed everything
 

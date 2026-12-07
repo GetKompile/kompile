@@ -20,6 +20,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 
 import java.io.IOException;
@@ -68,6 +69,16 @@ public class AiderAdapter implements ChatSourceAdapter {
 
     protected List<Path> historyFiles() {
         Set<Path> out = new LinkedHashSet<>();
+        Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            Path p = override.get();
+            if (Files.isRegularFile(p)) {
+                out.add(p);
+            } else if (Files.isDirectory(p)) {
+                Path candidate = p.resolve(HISTORY_NAME);
+                if (Files.exists(candidate)) out.add(candidate);
+            }
+        }
         String envPath = System.getenv("AIDER_CHAT_HISTORY_FILE");
         if (envPath != null && !envPath.isBlank()) {
             Path p = Paths.get(envPath);

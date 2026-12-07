@@ -55,6 +55,23 @@ public final class ToolUsageAccounting {
         return accounting;
     }
 
+    /** True for Kompile's own MCP tools already accounted at the MCP server boundary. */
+    public static boolean isKompileMcpTool(String toolName) {
+        return toolName != null && (toolName.startsWith("mcp__kompile__")
+                || toolName.startsWith("mcp_kompile_")
+                || toolName.startsWith("kompile_"));
+    }
+
+    /** Parse a raw tool input string into a JsonNode for argument token measurement (never throws). */
+    public static JsonNode parseArgumentsNode(String rawInput) {
+        if (rawInput == null || rawInput.isBlank()) return JsonUtils.standardMapper().createObjectNode();
+        try {
+            return JsonUtils.standardMapper().readTree(rawInput);
+        } catch (Exception nonJson) {
+            return JsonUtils.standardMapper().getNodeFactory().textNode(rawInput);
+        }
+    }
+
     /** Open accounting for one call; null when the call has no session to account it under. */
     public Invocation begin(String sessionId, String toolName, String agentName, String source,
                             JsonNode arguments, String clientRequestId) {
@@ -77,6 +94,7 @@ public final class ToolUsageAccounting {
         private boolean open;
         private volatile boolean detached;
         private boolean finished;
+        private volatile ToolCallUsage finalized;
 
         private Invocation(ToolInvocationContext context) {
             this.context = context;
@@ -84,6 +102,10 @@ public final class ToolUsageAccounting {
 
         public String invocationId() {
             return context.invocationId();
+        }
+
+        public ToolCallUsage finalizedUsage() {
+            return finalized;
         }
 
         public void open() {
@@ -104,21 +126,22 @@ public final class ToolUsageAccounting {
             detached = true;
         }
 
-        /** Finalize once; later calls are ignored. Never throws. */
-        public void finish(ToolResult result, ToolResult rawResult, ToolCallUsage.ExecutionOutcome outcome) {
+        /** Finalize once; later calls are ignored. Never throws. Returns the finalized usage when written. */
+        public ToolCallUsage finish(ToolResult result, ToolResult rawResult, ToolCallUsage.ExecutionOutcome outcome) {
             close();
-            if (finished) return;
+            if (finished) return finalized;
             finished = true;
             long now = System.currentTimeMillis();
             if (detached && outcome == ToolCallUsage.ExecutionOutcome.EXECUTED) {
-                accounting.finalizeBackgroundAcknowledgement(context, result, now);
-                return;
+                finalized = accounting.finalizeBackgroundAcknowledgement(context, result, now);
+                return finalized;
             }
             boolean cancelled = outcome == ToolCallUsage.ExecutionOutcome.CANCELLED;
-            accounting.finalizeCall(context, result, rawResult, outcome,
+            finalized = accounting.finalizeCall(context, result, rawResult, outcome,
                     cancelled ? ToolCallUsage.ResponseDisposition.SUPPRESSED
                             : ToolCallUsage.ResponseDisposition.DELIVERED,
                     result == null || result.isError(), now, List.copyOf(events));
+            return finalized;
         }
     }
 }

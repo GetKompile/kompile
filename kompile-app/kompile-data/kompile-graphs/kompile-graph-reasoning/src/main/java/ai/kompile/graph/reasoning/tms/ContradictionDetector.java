@@ -11,10 +11,15 @@ package ai.kompile.graph.reasoning.tms;
 
 import ai.kompile.graph.reasoning.fol.Fact;
 import ai.kompile.graph.reasoning.fol.FactStore;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlClass;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlDataProperty;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlObjectProperty;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
 import ai.kompile.graph.reasoning.psl.GroundRule;
 import ai.kompile.graph.reasoning.psl.HlMrfMapInference;
 import ai.kompile.graph.reasoning.query.PredicateNames;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -79,6 +84,112 @@ public final class ContradictionDetector {
      */
     public static Set<String> defaultFunctionalPredicates() {
         return DEFAULT_FUNCTIONAL_PREDICATES;
+    }
+
+    /**
+     * Combine {@link #defaultFunctionalPredicates()} with every functional object or data property
+     * declared in {@code ontology}.
+     */
+    public static Set<String> functionalPredicates(OwlOntology ontology) {
+        if (ontology == null) {
+            return DEFAULT_FUNCTIONAL_PREDICATES;
+        }
+        Set<String> combined = new LinkedHashSet<>(DEFAULT_FUNCTIONAL_PREDICATES);
+        for (OwlObjectProperty prop : ontology.objectProperties().values()) {
+            if (prop.isFunctional() && prop.localName() != null && !prop.localName().isBlank()) {
+                combined.add(prop.localName());
+            }
+        }
+        for (OwlDataProperty prop : ontology.dataProperties().values()) {
+            if (prop.isFunctional() && prop.localName() != null && !prop.localName().isBlank()) {
+                combined.add(prop.localName());
+            }
+        }
+        return Set.copyOf(combined);
+    }
+
+    /**
+     * Build a symmetric, subclass-closed map of mutually disjoint class predicate keys from
+     * {@code ontology}. If {@code Person disjointWith Organization} and {@code Employee subClassOf Person},
+     * then both {@code PERSON} and {@code EMPLOYEE} are marked disjoint with {@code ORGANIZATION}.
+     */
+    public static Map<String, Set<String>> disjointClassKeys(OwlOntology ontology) {
+        if (ontology == null || ontology.classes().isEmpty()) {
+            return Map.of();
+        }
+        // Build localName -> transitive descendants (including self)
+        Map<String, Set<String>> childrenByParent = new HashMap<>();
+        Set<String> allClasses = new LinkedHashSet<>();
+        for (OwlClass cls : ontology.classes().values()) {
+            String name = cls.localName();
+            if (name == null || name.isBlank()) continue;
+            String key = PredicateNames.key(name);
+            allClasses.add(key);
+            for (String parentIri : cls.subClassOfIris()) {
+                String parentName = resolveClassLocalName(parentIri, ontology);
+                if (!parentName.isBlank()) {
+                    String parentKey = PredicateNames.key(parentName);
+                    allClasses.add(parentKey);
+                    childrenByParent.computeIfAbsent(parentKey, k -> new LinkedHashSet<>()).add(key);
+                }
+            }
+            for (String eqIri : cls.equivalentClassIris()) {
+                String eqName = resolveClassLocalName(eqIri, ontology);
+                if (!eqName.isBlank()) {
+                    String eqKey = PredicateNames.key(eqName);
+                    allClasses.add(eqKey);
+                    childrenByParent.computeIfAbsent(key, k -> new LinkedHashSet<>()).add(eqKey);
+                    childrenByParent.computeIfAbsent(eqKey, k -> new LinkedHashSet<>()).add(key);
+                }
+            }
+        }
+
+        Map<String, Set<String>> disjoint = new HashMap<>();
+        for (OwlClass cls : ontology.classes().values()) {
+            String name = cls.localName();
+            if (name == null || name.isBlank() || cls.disjointWithIris().isEmpty()) continue;
+            String keyA = PredicateNames.key(name);
+            Set<String> subA = transitiveClosure(keyA, childrenByParent);
+            for (String disjointIri : cls.disjointWithIris()) {
+                String otherName = resolveClassLocalName(disjointIri, ontology);
+                if (otherName.isBlank()) continue;
+                String keyB = PredicateNames.key(otherName);
+                Set<String> subB = transitiveClosure(keyB, childrenByParent);
+                for (String a : subA) {
+                    for (String b : subB) {
+                        if (a.equals(b)) continue;
+                        disjoint.computeIfAbsent(a, k -> new LinkedHashSet<>()).add(b);
+                        disjoint.computeIfAbsent(b, k -> new LinkedHashSet<>()).add(a);
+                    }
+                }
+            }
+        }
+        return disjoint;
+    }
+
+    private static Set<String> transitiveClosure(String root, Map<String, Set<String>> edges) {
+        Set<String> visited = new LinkedHashSet<>();
+        ArrayDeque<String> queue = new ArrayDeque<>();
+        visited.add(root);
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            String cur = queue.poll();
+            for (String next : edges.getOrDefault(cur, Set.of())) {
+                if (visited.add(next)) {
+                    queue.add(next);
+                }
+            }
+        }
+        return visited;
+    }
+
+    private static String resolveClassLocalName(String iri, OwlOntology ontology) {
+        if (iri == null || iri.isBlank()) return "";
+        OwlClass declared = ontology.classes().get(iri);
+        if (declared != null && declared.localName() != null) {
+            return declared.localName();
+        }
+        return OwlClass.of(iri).build().localName();
     }
 
     /**
@@ -224,8 +335,34 @@ public final class ContradictionDetector {
      */
     public static List<Pair<Fact, Fact>> findFactContradictions(FactStore factStore,
                                                                 Set<String> functionalPredicates) {
+        return findFactContradictions(factStore, functionalPredicates, null);
+    }
+
+    /**
+     * Find all pairs of contradicting facts in {@code factStore}, additionally consulting
+     * {@code ontology} for {@code owl:FunctionalProperty} and {@code owl:disjointWith} axioms.
+     */
+    public static List<Pair<Fact, Fact>> findFactContradictions(FactStore factStore,
+                                                                OwlOntology ontology) {
+        return findFactContradictions(factStore, functionalPredicates(ontology), ontology);
+    }
+
+    /**
+     * Find all pairs of contradicting facts in {@code factStore} using caller-supplied
+     * functional predicates and optional {@link OwlOntology} disjointness + functional axioms.
+     */
+    public static List<Pair<Fact, Fact>> findFactContradictions(FactStore factStore,
+                                                                Set<String> functionalPredicates,
+                                                                OwlOntology ontology) {
         Objects.requireNonNull(factStore, "factStore must not be null");
-        Set<String> functionalKeys = functionalKeys(functionalPredicates);
+        Set<String> mergedFunctional = new LinkedHashSet<>();
+        if (functionalPredicates != null) {
+            mergedFunctional.addAll(functionalPredicates);
+        }
+        if (ontology != null) {
+            mergedFunctional.addAll(functionalPredicates(ontology));
+        }
+        Set<String> functionalKeys = functionalKeys(mergedFunctional);
 
         // Parse every atom ONCE up front — O(n) total, never inside a pair loop.
         List<Fact> facts = new ArrayList<>(factStore.allFacts());
@@ -332,7 +469,56 @@ public final class ContradictionDetector {
             }
         }
 
+        // ── OWL DISJOINT TYPE CONTRADICTIONS ─────────────────────────────────────────
+        // Two hard+highTruth unary type assertions A(x) and B(x) contradict when A and B
+        // (or any of their superclasses) are declared owl:disjointWith in the ontology.
+        if (ontology != null) {
+            Map<String, Set<String>> disjointMap = disjointClassKeys(ontology);
+            if (!disjointMap.isEmpty()) {
+                Map<String, List<Integer>> unaryBySubject = new HashMap<>();
+                for (int i = 0; i < n; i++) {
+                    Fact f = facts.get(i);
+                    if (!f.hard() || !highTruth(f)) continue;
+                    ParsedAtom pa = parsed[i];
+                    if (pa.negated() || pa.args().size() != 1) continue;
+                    String typeKey = resolveDisjointTypeKey(pa, disjointMap);
+                    if (typeKey == null) continue;
+                    unaryBySubject.computeIfAbsent(pa.args().get(0).toLowerCase(Locale.ROOT),
+                            k -> new ArrayList<>()).add(i);
+                }
+                for (List<Integer> group : unaryBySubject.values()) {
+                    int gs = group.size();
+                    if (gs < 2) continue;
+                    for (int gi = 0; gi < gs; gi++) {
+                        for (int gj = gi + 1; gj < gs; gj++) {
+                            int i = group.get(gi), j = group.get(gj);
+                            String typeI = resolveDisjointTypeKey(parsed[i], disjointMap);
+                            String typeJ = resolveDisjointTypeKey(parsed[j], disjointMap);
+                            if (typeI != null && typeJ != null
+                                    && disjointMap.getOrDefault(typeI, Set.of()).contains(typeJ)) {
+                                long key = ((long) i << 32) | j;
+                                if (emitted.add(key)) {
+                                    result.add(new Pair<>(facts.get(i), facts.get(j)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         return result;
+    }
+
+    private static String resolveDisjointTypeKey(ParsedAtom pa, Map<String, Set<String>> disjointMap) {
+        String key = pa.predicateKey();
+        if (disjointMap.containsKey(key)) return key;
+        String canonical = pa.predicate();
+        if (canonical != null && canonical.startsWith("TYPE_") && canonical.length() > 5) {
+            String stripped = PredicateNames.key(canonical.substring(5));
+            if (disjointMap.containsKey(stripped)) return stripped;
+        }
+        return null;
     }
 
     /**

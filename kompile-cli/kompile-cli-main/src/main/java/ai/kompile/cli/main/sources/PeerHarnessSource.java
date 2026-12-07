@@ -226,13 +226,17 @@ public final class PeerHarnessSource implements HarnessSource {
             if (hasTls) {
                 node.put("address", p.path("address").asText());
                 // Verify live reachability via inventory or lightweight search.
-                ObjectNode probeReq = MAPPER.createObjectNode().put("query", "__kompile_probe__").put("limit", 1);
-                probeReq.putArray("components").add(components.iterator().next().syncCatalogName());
-                PeerSearchClient.SearchResult r = PeerSearchClient.search(kompileHome, workDir, peerName, false, probeReq);
-                if (!r.peerErrors().isEmpty()) {
-                    node.put("ok", false).put("error", r.peerErrors().values().iterator().next());
-                } else {
+                if (components.isEmpty()) {
                     node.put("ok", true);
+                } else {
+                    ObjectNode probeReq = MAPPER.createObjectNode().put("query", "__kompile_probe__").put("limit", 1);
+                    probeReq.putArray("components").add(components.iterator().next().syncCatalogName());
+                    PeerSearchClient.SearchResult r = PeerSearchClient.search(kompileHome, workDir, peerName, false, probeReq);
+                    if (!r.peerErrors().isEmpty()) {
+                        node.put("ok", false).put("error", r.peerErrors().values().iterator().next());
+                    } else {
+                        node.put("ok", true);
+                    }
                 }
             } else {
                 node.put("ok", false).put("error", "Peer has no tls:// address (SSH-only)");

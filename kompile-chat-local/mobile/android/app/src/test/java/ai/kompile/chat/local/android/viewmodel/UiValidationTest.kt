@@ -323,8 +323,10 @@ class UiValidationTest {
         ).readText()
 
         assertTrue(mainActivity.contains("chatViewModel: ChatViewModel by viewModels()"))
-        assertTrue(mainActivity.contains("AppNavigation(vm = chatViewModel)"))
-        assertTrue(navigation.contains("fun AppNavigation(vm: ChatViewModel)"))
+        assertTrue(mainActivity.contains("harnessViewModel: HarnessViewModel by viewModels()"))
+        assertTrue(mainActivity.contains("AppNavigation(vm = chatViewModel, harnessVm = harnessViewModel)"))
+        assertTrue(navigation.contains("fun AppNavigation("))
+        assertTrue(navigation.contains("vm: ChatViewModel"))
         assertTrue(navigation.contains("startDestination = ROUTE_CHAT"))
         val launchEffectStart = navigation.indexOf("LaunchedEffect(vm, navController)")
         val restoredLaunchChat = navigation.indexOf("openChat()", launchEffectStart)

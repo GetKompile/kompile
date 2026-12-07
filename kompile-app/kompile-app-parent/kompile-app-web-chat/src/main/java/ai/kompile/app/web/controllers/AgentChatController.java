@@ -65,7 +65,8 @@ public class AgentChatController {
     private static final long MAX_SSE_TIMEOUT = TimeUnit.MINUTES.toMillis(30);
     private static final int MAX_HARNESS_TIMEOUT_SECONDS = 1_800;
     private static final long HARNESS_SSE_GRACE_MS = TimeUnit.SECONDS.toMillis(30);
-    private static final long MAX_HARNESS_SSE_TIMEOUT = TimeUnit.MINUTES.toMillis(31);
+    /** No server-side SSE timeout: HarnessReplayBuffer's 15s heartbeat detects dead sockets. */
+    private static final long MAX_HARNESS_SSE_TIMEOUT = -1L;
 
     private final AgentChatService chatService;
     private final AgentRegistryService agentRegistryService;
@@ -176,12 +177,7 @@ public class AgentChatController {
     }
 
     static long harnessSseTimeout(int requestedSeconds) {
-        int effectiveSeconds = requestedSeconds <= 0
-                ? (int) TimeUnit.MILLISECONDS.toSeconds(DEFAULT_SSE_TIMEOUT)
-                : Math.min(requestedSeconds, MAX_HARNESS_TIMEOUT_SECONDS);
-        return Math.min(
-                TimeUnit.SECONDS.toMillis(effectiveSeconds) + HARNESS_SSE_GRACE_MS,
-                MAX_HARNESS_SSE_TIMEOUT);
+        return MAX_HARNESS_SSE_TIMEOUT;
     }
 
     private void requireProvisionedAccess(
