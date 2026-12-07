@@ -114,18 +114,20 @@ For a step-by-step walkthrough of pairing a laptop and workstation over a VPN to
 
 | Order | Page | What you'll learn |
 |---|---|---|
-| **1** | **[Installation & Updates](./installation.md)** | `cli-harness` vs. `local-runtime` vs. `full`, release channels (`prerelease`/`stable`), and self-updates |
-| **2** | **[Projects](./projects.md)** | How `<project>/.kompile/`, `.mcp.json`, and optional `kompile.project.json` organize folder-based projects |
-| **3** | **[How a Session Works](./how-it-works.md)** | What a real session looks like: sign-in & model selection → chat or resume → how an agent turn runs |
-| **4** | **[CLI vs. Web Harness](./cli-vs-web.md)** | Side-by-side comparison of terminal `kompile chat` and multi-project browser `kompile chat --web` |
-| **5** | **[Standard Daily Workflow](./daily-workflow.md)** | Quota/cost visibility, reusable skills, staging edits with `draft`, and controlling subagents |
+| **1** | **[Installation & Updates](./installation.md)** | `cli-harness`, standalone companion overlays, `local-runtime`, `full`, release channels (`prerelease`/`stable`), and self-updates |
+| **2** | **[Modular Companion Apps](./companion-modules.md)** | Add Contextual Intelligence (`:8083`), Crawl Manager (`:8082`), Model Staging (`:8090`), Pipeline Serving, or `local-runtime` on demand |
+| **3** | **[Projects](./projects.md)** | How `<project>/.kompile/`, `.mcp.json`, and optional `kompile.project.json` organize folder-based projects |
+| **4** | **[How a Session Works](./how-it-works.md)** | What a real session looks like: sign-in & model selection → chat or resume → how an agent turn runs |
+| **5** | **[CLI vs. Web Harness](./cli-vs-web.md)** | Side-by-side comparison of terminal `kompile chat` and multi-project browser `kompile chat --web` |
+| **6** | **[Standard Daily Workflow](./daily-workflow.md)** | Quota/cost visibility, reusable skills, staging edits with `draft`, and controlling subagents |
 
 Browse **[Hands-On Walkthroughs](./walkthroughs.md)** for full step-by-step guides (subagents, customizing guardrails, peers, PDFs & `.kgraph`, Spins, and Extensions).
 
 ---
 
-## Need a shared team server or clustered RAG?
+## Want dedicated Graph Explorer, Crawl Manager, Model Staging, or a shared team server?
 
-Solo coding, folder-based persistence, the browser UI (`kompile chat --web`), local RAG, `.kgraph` reasoning, local models, and peer-to-peer memory/transcript sharing all run on `cli-harness` + `local-runtime`.
+Solo coding, folder-based persistence, the slim browser UI (`kompile chat --web` on `:8081`), local RAG, `.kgraph` reasoning, local models, and peer-to-peer memory/transcript sharing all run on `cli-harness` + `local-runtime`.
 
-When you need a **multi-user or distributed server deployment** — shared external databases (`pgvector`, Chroma, Vespa, Neo4j), clustered multi-node crawls, enterprise OAuth connectors, team messaging channels, or custom compiled Spring Boot RAG apps — head to **[Kompile Server (`kompile-app`)](../server/README.md)** and **[Distributed Crawl Cluster](../architecture/distributed-crawl-cluster.md)**.
+- **Need a standalone companion UI/service without running the full server?** Overlay **[Contextual Intelligence (`:8083`)](./companion-modules.md#quickstart-1-contextual-intelligence-8083)** (Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL entailment, extraction controls), **[Crawl Manager (`:8082`)](./companion-modules.md#quickstart-2-crawl-manager-8082--shared-graph-authority)**, **[Model Staging (`:8090`)](./companion-modules.md#model-staging-8090)**, or **[Pipeline Serving](./companion-modules.md#pipeline-serving-pipeline-serving)** individually with `kompile install <component>`.
+- **Need a multi-user or distributed server deployment?** When you need the full `:8080` admin console, shared external databases (`pgvector`, Chroma, Vespa, Neo4j), clustered multi-node crawls, enterprise OAuth connectors, team messaging channels, or custom compiled Spring Boot RAG apps, head to **[Kompile Server (`kompile-app`)](../server/README.md)** and **[Distributed Crawl Cluster](../architecture/distributed-crawl-cluster.md)**.

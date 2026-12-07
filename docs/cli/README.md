@@ -48,6 +48,7 @@ The `kompile` CLI is the main entry point for everything: interactive coding cha
 | `kompile graph` | Knowledge graph operations (nodes, edges, traverse, search) |
 | `kompile code-index` | Local code search with live re-indexing |
 | `kompile perf` | Model performance analytics and leaderboards |
-| `kompile install` / `uninstall` | Manage dependencies (`local-runtime`, GraalVM, Maven, Python) |
+| `kompile web` | Launch installed web apps (`kompile web --app contextual-intelligence\|crawl-manager`) |
+| `kompile install` / `uninstall` | Install standalone companions (`contextual-intelligence`, `crawl-manager`, `local-runtime`, `model-staging`, `pipeline-serving`) or dev dependencies (GraalVM, Maven, Python) |
 | `kompile bootstrap` | Initialize `~/.kompile` directory |
 | `kompile info` | Show system and environment information |

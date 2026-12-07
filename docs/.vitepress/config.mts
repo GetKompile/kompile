@@ -99,6 +99,7 @@ export default defineConfig({
         items: [
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
+          { text: 'Modular Companion Apps', link: '/getting-started/companion-modules' },
           { text: 'How a Session Works', link: '/getting-started/how-it-works' },
           { text: 'CLI vs. Web Harness', link: '/getting-started/cli-vs-web' },
           { text: 'Standard Daily Workflow', link: '/getting-started/daily-workflow' },

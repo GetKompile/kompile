@@ -107,6 +107,7 @@ export const MCP_TOOLS: Record<string, string> = {
   ask_graph_assert: 'Assert new facts into a knowledge graph fact sheet',
   ask_graph_retract: 'Retract asserted facts from a knowledge graph fact sheet',
   ask_graph_subscribe: 'Subscribe to live knowledge graph mutations and updates',
+  graph_extraction: 'Inspect and control entity/relationship extraction config, schema presets, fallback policies, and multi-agent extraction',
   graph_import: 'Import portable .kgraph bundles into the active knowledge base',
   graph_export: 'Export a knowledge graph fact sheet as a portable .kgraph bundle',
   graph_aggregate: 'Compute aggregations and summary statistics across graph entities and relations',

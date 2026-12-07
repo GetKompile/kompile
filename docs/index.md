@@ -37,10 +37,10 @@ features:
     details: Not needed for cloud or API coding — optionally overlay local-runtime to run embeddings, OCR, and LLMs on your own hardware (CPU, Apple Silicon, NVIDIA CUDA, AMD ROCm/ZLUDA, or Vulkan) or share GPU models over kompile-peer.
     link: /local-models/
     linkText: Explore local models
-  - title: Modular Persona Architecture
-    details: Start lean with the backend-agnostic cli-harness and overlay local-runtime, kompile-server, kompile-chat, or kompile-crawl-manager only when you need them.
-    link: /architecture/app-persona-boundary
-    linkText: Architecture overview
+  - title: Modular Companion Architecture
+    details: Start lean with the backend-agnostic cli-harness (:8081 slim web chat) and overlay contextual-intelligence (:8083), crawl-manager (:8082), local-runtime, model-staging (:8090), pipeline-serving, or kompile-server (:8080) only when you need them.
+    link: /getting-started/companion-modules
+    linkText: Modular companions quickstart
   - title: Self-Updating Release Channels
     details: Track prerelease candidates by default or pin to stable releases with kompile update channel, backed by SHA-256 verification and non-blocking startup update checks.
     link: /getting-started/installation#update-an-installed-distribution
@@ -67,13 +67,14 @@ Kompile is deliberately opinionated — it is built for tight, safeguarded agent
 - **Not a "build-your-own harness" toolkit (like Pi).** Instead of handing you minimal primitives and asking you to wire your own safety rails, Kompile ships pre-built, opinionated guardrails out of the box — deterministic pre-tool enforcement, fail-closed LSP verification, draft staging, edit locks, subagent admission/budget caps, and evidence-backed judging.
 - **Built to withstand sudden behavioral drift.** Model quality fluctuates in the real world — whether from silent provider cost-saving / quantization, post-compaction drift, accidental hallucinations, or reckless shell commands. Kompile's opinionated safeguards ([The Enforcer](/concepts/enforcer), [The Judge](/concepts/judge), [Auditing & Provenance](/concepts/auditing), and `/model failover`) assume those dips will happen and keep your repository, builds, and quotas protected when they do. Read the full rationale in **[Why Kompile Is Opinionated](/concepts/opinionated-harness)**.
 
-## Three ways to run Kompile
+## Modular ways to run Kompile
 
 | Surface | What it gives you | Start with |
 | --- | --- | --- |
-| **Slim CLI Harness (`cli-harness`)** | Native `kompile` binary, interactive AI chat, MCP stdio tools, agent passthrough, and self-updates — **no Java, GPU drivers, or chip classifiers required**. | `install.sh` / `install.ps1` (default) |
-| **Local ML Runtime (`local-runtime`)** | Optional overlay that adds local embeddings, dense search, and graph reasoning on your own CPU/GPU. | `kompile install local-runtime` |
-| **Full Platform (`full` / GPU variants)** | Optional multi-process server stack (`kompile-server`, `kompile-chat`, `kompile-crawl-manager`, `kompile-model-staging`) with a bundled Java runtime. | `install.sh --variant full` |
+| **Slim CLI & Web Harness (`cli-harness`)** | Native `kompile` binary (or portable `any` JVM), interactive terminal & slim Web Chat (`:8081`), MCP stdio tools, agent passthrough, and self-updates — **no Java, GPU drivers, or chip classifiers required**. | `install.sh` / `install.ps1` *(default)* |
+| **Standalone Companions (`contextual-intelligence`, `crawl-manager`, `model-staging`, `pipeline-serving`)** | Overlay only what you need onto `cli-harness`: **Contextual Intelligence** (`:8083` Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL entailment, extraction controls), **Crawl Manager** (`:8082` crawl pool & `:8096` graph authority), **Model Staging** (`:8090`), or **Pipeline Serving**. Auto-detected by CLI, MCP, and Web Chat. | `kompile install <component>` ([Quickstart](/getting-started/companion-modules)) |
+| **Local ML Runtime (`local-runtime`)** | Optional hardware-matched overlay that adds folder-local embeddings, dense search, OCR/VLMs, `.kgraph` reasoning, and local GGUF LLMs on your own CPU/GPU. | `kompile install local-runtime` |
+| **Full Platform (`full` / GPU variants)** | Optional multi-process server stack (`kompile-server :8080`, `kompile-chat :8081`, `kompile-crawl-manager :8082`, `kompile-contextual-intelligence :8083`, `kompile-model-staging :8090`) with a bundled Java runtime. | `install.sh --variant full` |
 
 ### Do I need to care about hardware classifiers (`cuda`, `zluda`, `avx2`, `mps`, …)?
 

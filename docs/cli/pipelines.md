@@ -2,6 +2,9 @@
 
 Kompile uses one unified pipeline contract for VLM, OCR, LLM, embedding, reranking, graph-extraction, and custom processing steps. The harness owns runtime startup, model loading, process reuse, cancellation, and cleanup — you describe what you want in chat (or validate existing definitions with `kompile pipeline`), without hand-writing large pipeline JSON files.
 
+> [!TIP]
+> **Installing the isolated pipeline runner:** On a slim `cli-harness` install, add the standalone Pipeline Serving companion anytime with `kompile install pipeline-serving` (alias: `kompile install model-serving`). See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md#pipeline-serving-pipeline-serving)**.
+
 ---
 
 ## Managing pipelines through the harness
