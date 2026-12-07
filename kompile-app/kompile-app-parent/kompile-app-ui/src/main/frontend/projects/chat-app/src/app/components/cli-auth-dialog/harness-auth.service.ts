@@ -62,8 +62,10 @@ export interface CliHarnessStatus {
   description?: string;
   installed: boolean;
   managedByKompile: boolean;
-  installLocation: 'kompile-managed' | 'custom' | 'external' | 'not-installed' | string;
+  installLocation: 'kompile-managed' | 'custom' | 'external' | 'desktop-app' | 'not-installed' | string;
   binaryPath?: string;
+  desktopAppPath?: string;
+  desktopInstalled?: boolean;
   configuredBinaryPath?: string;
   configuredDataDir?: string;
   resolvedDataDir?: string;

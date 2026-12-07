@@ -368,4 +368,97 @@ class HarnessInstallerTest {
         assertEquals(agyExe.toAbsolutePath().toString(),
                 HarnessInstaller.findBinary("agy", expanded, false));
     }
+
+    @Test
+    void discoverAntigravityDesktopInstallFindsWindowsMacAndLinuxAppInstalls(@TempDir Path tmp) throws Exception {
+        // 1. Windows per-user Squirrel/Electron install (%LOCALAPPDATA%\Antigravity\app-2.38.0\Antigravity.exe)
+        Path localAppData = Files.createDirectories(tmp.resolve("win-localappdata"));
+        Path squirrelApp = Files.createDirectories(localAppData.resolve("Antigravity").resolve("app-2.38.0"));
+        Path winExe = squirrelApp.resolve("Antigravity.exe");
+        Files.writeString(winExe, "stub");
+        Path pkgDir = Files.createDirectories(squirrelApp.resolve("resources").resolve("app"));
+        Files.writeString(pkgDir.resolve("package.json"), "{\"name\":\"antigravity\",\"version\":\"2.38.0\"}");
+
+        String foundWin = HarnessInstaller.discoverAntigravityDesktopInstall(
+                Map.of("LOCALAPPDATA", localAppData.toString()), tmp.toString(), true, null);
+        assertEquals(winExe.toAbsolutePath().toString(), foundWin);
+        assertEquals("desktop 2.38.0", HarnessInstaller.readDesktopAppVersion(Path.of(foundWin)));
+
+        // 2. Windows system-wide install (%ProgramFiles%\Antigravity\Antigravity.exe)
+        Path progFiles = Files.createDirectories(tmp.resolve("win-progfiles"));
+        Path sysApp = Files.createDirectories(progFiles.resolve("Antigravity"));
+        Path sysExe = sysApp.resolve("Antigravity.exe");
+        Files.writeString(sysExe, "stub");
+
+        String foundSysWin = HarnessInstaller.discoverAntigravityDesktopInstall(
+                Map.of("ProgramFiles", progFiles.toString()), tmp.toString(), true, null);
+        assertEquals(sysExe.toAbsolutePath().toString(), foundSysWin);
+
+        // 3. macOS user Applications .app bundle (~/Applications/Antigravity.app)
+        Path macHome = Files.createDirectories(tmp.resolve("mac-home"));
+        Path macApp = Files.createDirectories(macHome.resolve("Applications").resolve("Antigravity.app"));
+        Path macBin = Files.createDirectories(macApp.resolve("Contents").resolve("MacOS")).resolve("Antigravity");
+        Files.writeString(macBin, "#!/bin/sh\n");
+        macBin.toFile().setExecutable(true);
+
+        String foundMac = HarnessInstaller.discoverAntigravityDesktopInstall(
+                Map.of(), macHome.toString(), false, null);
+        assertEquals(macApp.toAbsolutePath().normalize().toString(), foundMac);
+
+        // 4. Linux tarball install (~/Antigravity/Antigravity)
+        Path linuxHome = Files.createDirectories(tmp.resolve("linux-home"));
+        Path linuxBin = Files.createDirectories(linuxHome.resolve("Antigravity")).resolve("Antigravity");
+        Files.writeString(linuxBin, "#!/bin/sh\n");
+        linuxBin.toFile().setExecutable(true);
+
+        String foundLinux = HarnessInstaller.discoverAntigravityDesktopInstall(
+                Map.of(), linuxHome.toString(), false, null);
+        assertEquals(linuxBin.toAbsolutePath().toString(), foundLinux);
+    }
+
+    @Test
+    void discoverDesktopInstallFindsCodexAndClaudeDesktopApps(@TempDir Path tmp) throws Exception {
+        // 1. Codex Desktop macOS .app bundle
+        Path macHome = Files.createDirectories(tmp.resolve("mac-home"));
+        Path codexApp = Files.createDirectories(macHome.resolve("Applications").resolve("Codex.app"));
+        Path codexMacBin = Files.createDirectories(codexApp.resolve("Contents").resolve("MacOS")).resolve("Codex");
+        Files.writeString(codexMacBin, "#!/bin/sh\n");
+        codexMacBin.toFile().setExecutable(true);
+
+        String foundCodexMac = HarnessInstaller.discoverDesktopInstall(
+                "codex", Map.of(), macHome.toString(), false, null);
+        assertEquals(codexApp.toAbsolutePath().normalize().toString(), foundCodexMac);
+
+        // 2. Codex Desktop Windows install (%LOCALAPPDATA%\Programs\OpenAI\Codex\Codex.exe)
+        Path localAppData = Files.createDirectories(tmp.resolve("win-localappdata"));
+        Path codexWinExe = Files.createDirectories(localAppData.resolve("Programs").resolve("OpenAI").resolve("Codex"))
+                .resolve("Codex.exe");
+        Files.writeString(codexWinExe, "stub");
+
+        String foundCodexWin = HarnessInstaller.discoverDesktopInstall(
+                "codex", Map.of("LOCALAPPDATA", localAppData.toString()), tmp.toString(), true, null);
+        assertEquals(codexWinExe.toAbsolutePath().toString(), foundCodexWin);
+
+        // 3. Claude Desktop macOS .app bundle
+        Path claudeApp = Files.createDirectories(macHome.resolve("Applications").resolve("Claude.app"));
+        Path claudeMacBin = Files.createDirectories(claudeApp.resolve("Contents").resolve("MacOS")).resolve("Claude");
+        Files.writeString(claudeMacBin, "#!/bin/sh\n");
+        claudeMacBin.toFile().setExecutable(true);
+
+        String foundClaudeMac = HarnessInstaller.discoverDesktopInstall(
+                "claude", Map.of(), macHome.toString(), false, null);
+        assertEquals(claudeApp.toAbsolutePath().normalize().toString(), foundClaudeMac);
+
+        // 4. Claude Desktop Windows Squirrel install (%LOCALAPPDATA%\AnthropicClaude\app-1.2.3\claude.exe)
+        Path claudeSquirrel = Files.createDirectories(localAppData.resolve("AnthropicClaude").resolve("app-1.2.3"));
+        Path claudeWinExe = claudeSquirrel.resolve("claude.exe");
+        Files.writeString(claudeWinExe, "stub");
+
+        String foundClaudeWin = HarnessInstaller.discoverDesktopInstall(
+                "claude", Map.of("LOCALAPPDATA", localAppData.toString()), tmp.toString(), true, null);
+        assertEquals(claudeWinExe.toAbsolutePath().toString(), foundClaudeWin);
+
+        // 5. Unknown harness returns null
+        assertNull(HarnessInstaller.discoverDesktopInstall("gemini", Map.of(), macHome.toString(), false, null));
+    }
 }

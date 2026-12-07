@@ -23,7 +23,14 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -38,11 +45,17 @@ public class ChatWorkspaceController {
     private static final long REMOTE_TRANSCRIPT_TARGET_TTL_MS = 60_000L;
     private static final int DEFAULT_TRANSCRIPT_PAGE_LIMIT = 50;
     private static final int MAX_TRANSCRIPT_PAGE_LIMIT = 500;
+    private static final long NATIVE_FOLDER_CACHE_TTL_MS = 20_000L;
+    private static final int MAX_NATIVE_FOLDER_CACHE_ENTRIES = 128;
+
+    private record CachedNativeFolder(NativeFolder folder, long expiresAtMs) { }
 
     private final ChatWorkspaceStore store;
     private final KompileAdapter transcripts;
     private final ChatSourceRegistry sources;
     private final Path kompileHome;
+    private final Map<String, CachedNativeFolder> nativeFolderCache = new ConcurrentHashMap<>();
+    private final Map<String, CompletableFuture<NativeFolder>> nativeFolderInFlight = new ConcurrentHashMap<>();
     private final Object remoteTranscriptTargetLock = new Object();
     private volatile long remoteTranscriptTargetCheckedAtMs;
     private volatile long remoteTranscriptTargetFileMtime = Long.MIN_VALUE;
@@ -57,7 +70,11 @@ public class ChatWorkspaceController {
             this(source, name, chats, error, null, null);
         }
     }
-    public record NativeRequest(String source, String sessionId) { }
+    public record NativeRequest(String source, String sessionId, String workingDirectory, String projectId) {
+        public NativeRequest(String source, String sessionId) {
+            this(source, sessionId, null, null);
+        }
+    }
     public record NativeSelection(ChatWorkspaceStore.Project project, ChatWorkspaceStore.Chat chat) { }
     public record DiscoveredProject(String name, String workingDirectory, String source,
                                     boolean registered, long lastActivityMillis) { }
@@ -121,9 +138,17 @@ public class ChatWorkspaceController {
         return List.copyOf(unique.values());
     }
 
+    /** Clear cached vendor folder scans (e.g., after custom vendor paths or credentials change). */
+    public void invalidateNativeFolderCache() {
+        nativeFolderCache.clear();
+    }
+
     /** Each vendor is requested independently, so slow stores cannot block other folders. */
     @GetMapping("/projects/{projectId}/native-folders/{source}")
-    public NativeFolder projectNativeFolder(@PathVariable String projectId, @PathVariable String source) {
+    public NativeFolder projectNativeFolder(
+            @PathVariable String projectId,
+            @PathVariable String source,
+            @RequestParam(name = "refresh", defaultValue = "false") boolean refresh) {
         requireWorkspace();
         final ChatSourceAdapter adapter;
         final ChatWorkspaceStore.Project project;
@@ -141,20 +166,64 @@ public class ChatWorkspaceController {
             return new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
                     "Project folder is unavailable on disk");
         }
+        String cacheKey = directory + "\0" + adapter.id();
+        long now = System.currentTimeMillis();
+        if (!refresh) {
+            CachedNativeFolder cached = nativeFolderCache.get(cacheKey);
+            if (cached != null && now < cached.expiresAtMs()) {
+                return cached.folder();
+            }
+        } else {
+            nativeFolderCache.remove(cacheKey);
+        }
+        CompletableFuture<NativeFolder> probe = new CompletableFuture<>();
+        CompletableFuture<NativeFolder> existing = refresh ? null : nativeFolderInFlight.putIfAbsent(cacheKey, probe);
+        if (existing != null) {
+            try {
+                return existing.join();
+            } catch (RuntimeException ignored) {
+                // Fall through to compute directly if the coalesced call failed unexpectedly.
+            }
+        }
+        try {
+            NativeFolder folder = computeProjectNativeFolder(adapter, directory);
+            if (folder.error() == null) {
+                if (nativeFolderCache.size() >= MAX_NATIVE_FOLDER_CACHE_ENTRIES) {
+                    nativeFolderCache.clear();
+                }
+                nativeFolderCache.put(cacheKey, new CachedNativeFolder(folder, System.currentTimeMillis() + NATIVE_FOLDER_CACHE_TTL_MS));
+            }
+            probe.complete(folder);
+            return folder;
+        } catch (RuntimeException failure) {
+            probe.completeExceptionally(failure);
+            throw failure;
+        } finally {
+            nativeFolderInFlight.remove(cacheKey, probe);
+        }
+    }
+
+    /** Convenience overload for unit tests invoking the controller directly. */
+    NativeFolder projectNativeFolder(String projectId, String source) {
+        return projectNativeFolder(projectId, source, false);
+    }
+
+    private NativeFolder computeProjectNativeFolder(ChatSourceAdapter adapter, Path directory) {
         String configuredPath = ExternalVendorPathsStore.configuredDataDir(adapter.id())
                 .map(Path::toString).orElse(null);
+        String resolvedPath = configuredPath;
         try {
             boolean authoritative = adapter.isWorkingDirectoryScopeAuthoritative();
             var sessions = adapter.list(directory).stream()
                     .filter(s -> !s.sessionId().startsWith("subagent-"))
                     .filter(s -> authoritative || belongsToProject(adapter, s, directory))
                     .toList();
-            return new NativeFolder(adapter.id(), adapter.displayName(), sessions, null, null, configuredPath);
+            return new NativeFolder(adapter.id(), adapter.displayName(), sessions, null, resolvedPath, configuredPath);
         } catch (IOException | RuntimeException unavailable) {
             String message = unavailable.getMessage();
             return new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
                     message == null || message.isBlank() ? "Cannot read vendor chats" : message,
-                    null, configuredPath);
+                    resolvedPath, configuredPath);
         }
     }
 
@@ -185,21 +254,52 @@ public class ChatWorkspaceController {
         }
     }
 
-    /** Reuse resume's native readers; browsing never imports or rewrites a transcript. */
+    /** Reuse resume's native readers in parallel; browsing never imports or rewrites a transcript. */
     @GetMapping("/native-folders") public List<NativeFolder> nativeFolders() {
         requireWorkspace();
-        List<NativeFolder> folders = new ArrayList<>();
-        for (var adapter : sources.all()) {
-            if (!NATIVE_FRAMEWORKS.containsKey(adapter.id())) continue;
-            try {
-                var sessions = adapter.list().stream()
-                        .filter(s -> !s.sessionId().startsWith("subagent-")).toList();
-                folders.add(new NativeFolder(adapter.id(), adapter.displayName(), sessions, null));
-            } catch (IOException | RuntimeException unavailable) {
-                folders.add(new NativeFolder(adapter.id(), adapter.displayName(), List.of(), unavailable.getMessage()));
-            }
+        List<ChatSourceAdapter> nativeAdapters = sources.all().stream()
+                .filter(a -> NATIVE_FRAMEWORKS.containsKey(a.id()))
+                .toList();
+        if (nativeAdapters.isEmpty()) {
+            return List.of();
         }
-        return List.copyOf(folders);
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(nativeAdapters.size(), 6), r -> {
+            Thread t = new Thread(r, "kompile-native-folders");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            List<CompletableFuture<NativeFolder>> futures = nativeAdapters.stream()
+                    .map(adapter -> CompletableFuture.supplyAsync(() -> {
+                        String configuredPath = ExternalVendorPathsStore.configuredDataDir(adapter.id())
+                                .map(Path::toString).orElse(null);
+                        try {
+                            var sessions = adapter.list().stream()
+                                    .filter(s -> !s.sessionId().startsWith("subagent-")).toList();
+                            return new NativeFolder(adapter.id(), adapter.displayName(), sessions, null, null, configuredPath);
+                        } catch (IOException | RuntimeException unavailable) {
+                            return new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
+                                    unavailable.getMessage(), null, configuredPath);
+                        }
+                    }, pool))
+                    .toList();
+            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            List<NativeFolder> folders = new ArrayList<>(nativeAdapters.size());
+            for (int i = 0; i < nativeAdapters.size(); i++) {
+                ChatSourceAdapter adapter = nativeAdapters.get(i);
+                long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+                try {
+                    folders.add(futures.get(i).get(remainingMs, TimeUnit.MILLISECONDS));
+                } catch (Exception timedOut) {
+                    futures.get(i).cancel(true);
+                    folders.add(new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
+                            "Timed out reading vendor chats"));
+                }
+            }
+            return List.copyOf(folders);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @PostMapping("/native/open") public NativeSelection openNative(@RequestBody NativeRequest request) {
@@ -208,12 +308,31 @@ public class ChatWorkspaceController {
             if (request == null || request.sessionId() == null || request.sessionId().isBlank())
                 throw new IllegalArgumentException("Select a native chat session");
             var adapter = nativeAdapter(request.source());
-            // Especially important for path-valued native IDs: only open sessions the reader lists.
-            var session = adapter.list().stream().filter(s -> s.sessionId().equals(request.sessionId())
-                    && !s.sessionId().startsWith("subagent-")).findFirst()
+            Path fallbackDir = resolveNativeFallbackDirectory(request);
+            // Prefer project-scoped listing when a project directory is supplied so we avoid
+            // scanning unrelated projects, falling back to global listing if needed.
+            var session = (fallbackDir != null
+                    ? adapter.list(fallbackDir).stream()
+                            .filter(s -> s.sessionId().equals(request.sessionId())
+                                    && !s.sessionId().startsWith("subagent-"))
+                            .findFirst()
+                    : Optional.<ChatSessionSummary>empty())
+                    .or(() -> {
+                        try {
+                            return adapter.list().stream()
+                                    .filter(s -> s.sessionId().equals(request.sessionId())
+                                            && !s.sessionId().startsWith("subagent-"))
+                                    .findFirst();
+                        } catch (IOException ignored) {
+                            return Optional.empty();
+                        }
+                    })
                     .orElseThrow(() -> new IllegalArgumentException("Unknown native chat session"));
-            Path directory = adapter.resolveWorkingDirectory(session.sessionId())
-                    .orElseThrow(() -> new IllegalArgumentException("Native session has no working directory")).toRealPath();
+            Path resolved = adapter.resolveWorkingDirectory(session.sessionId()).orElse(fallbackDir);
+            if (resolved == null) {
+                throw new IllegalArgumentException("Native session has no working directory");
+            }
+            Path directory = resolved.toRealPath();
             // Opens in Kompile chat, which carries the vendor's turns over on its first turn; choosing the
             // vendor's framework in the model menu resumes the original vendor session instead.
             var chat = inKompileChat(directory, store.referenceNativeChat(directory, adapter.id(), session.sessionId(),
@@ -224,6 +343,26 @@ public class ChatWorkspaceController {
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         }
+    }
+
+    private Path resolveNativeFallbackDirectory(NativeRequest request) {
+        if (request == null) return null;
+        try {
+            if (request.workingDirectory() != null && !request.workingDirectory().isBlank()) {
+                return store.resolveRegisteredDirectory(request.workingDirectory());
+            }
+            if (request.projectId() != null && !request.projectId().isBlank()) {
+                var match = store.read().projects().stream()
+                        .filter(p -> p.id().equals(request.projectId()))
+                        .findFirst();
+                if (match.isPresent()) {
+                    return store.resolveRegisteredDirectory(match.get().workingDirectory());
+                }
+            }
+        } catch (IOException | IllegalArgumentException ignored) {
+            // Fall through to adapter-resolved working directory.
+        }
+        return null;
     }
 
     /** A vendor chat recorded before Kompile chat was the default starts there too, until it takes a turn. */

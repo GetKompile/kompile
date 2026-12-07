@@ -190,6 +190,9 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
     this.stopPolling();
     if (this.autoRefresh) {
       this.pollHandle = setInterval(() => {
+        if (document.visibilityState === 'hidden') {
+          return;
+        }
         if (!this.loading && !this.killing) {
           this.loadProcesses(true);
           if (this.selectedTabIndex === 1 && !this.loadingSubagents) {

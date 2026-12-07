@@ -34,11 +34,13 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /**
@@ -76,7 +78,7 @@ public class AgyAdapter implements ChatSourceAdapter {
         return "Antigravity CLI";
     }
 
-    /** Root of the CLI's state: override, {@code AGY_HOME}, or {@code ~/.gemini/antigravity-cli}. */
+    /** Root of the primary Antigravity state: override, {@code AGY_HOME}, {@code ~/.gemini/antigravity-cli}, or Desktop {@code ~/.gemini/antigravity}. */
     protected Path rootDir() {
         Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
         if (override.isPresent()) {
@@ -100,6 +102,41 @@ public class AgyAdapter implements ChatSourceAdapter {
         return primary;
     }
 
+    /**
+     * All Antigravity state roots to merge (both CLI {@code ~/.gemini/antigravity-cli} and
+     * Desktop {@code ~/.gemini/antigravity} when both exist, or both subdirs if the user
+     * pointed a custom override at {@code ~/.gemini}). Subclasses overriding {@link #rootDir()}
+     * stay isolated to their overridden root.
+     */
+    protected List<Path> allStateRoots() {
+        Path primary = rootDir().toAbsolutePath().normalize();
+        List<Path> roots = new ArrayList<>(2);
+        // If user pointed at parent ~/.gemini, expand to antigravity-cli and/or antigravity subdirs.
+        Path subCli = primary.resolve("antigravity-cli");
+        Path subDesktop = primary.resolve("antigravity");
+        if (Files.isDirectory(subCli) || Files.isDirectory(subDesktop)) {
+            if (Files.isDirectory(subCli)) {
+                roots.add(subCli);
+            }
+            if (Files.isDirectory(subDesktop)) {
+                roots.add(subDesktop);
+            }
+            return roots;
+        }
+        roots.add(primary);
+        // When running with default ~/.gemini/antigravity-cli, also merge Desktop ~/.gemini/antigravity.
+        Path defaultCli = ChatAdapterSupport.userHome().resolve(".gemini").resolve("antigravity-cli")
+                .toAbsolutePath().normalize();
+        if (primary.equals(defaultCli)) {
+            Path desktop = ChatAdapterSupport.userHome().resolve(".gemini").resolve("antigravity")
+                    .toAbsolutePath().normalize();
+            if (Files.isDirectory(desktop) && !roots.contains(desktop)) {
+                roots.add(desktop);
+            }
+        }
+        return roots;
+    }
+
     protected Path summariesDb() {
         return rootDir().resolve("conversation_summaries.db");
     }
@@ -118,17 +155,90 @@ public class AgyAdapter implements ChatSourceAdapter {
 
     @Override
     public SourceInfo discover() {
-        boolean hasDb = Files.isRegularFile(summariesDb());
-        boolean hasBrain = Files.isDirectory(brainDir());
-        boolean hasMetadata = Files.isRegularFile(metadataCache());
-        if (!hasDb && !hasBrain && !hasMetadata) {
-            return SourceInfo.unavailable(id(), displayName(), rootDir().toString(),
-                    "no conversation summaries or brain transcripts found (is the agy CLI installed and used?)");
+        boolean foundAny = false;
+        for (Path root : allStateRoots()) {
+            if (Files.isRegularFile(root.resolve("conversation_summaries.db"))
+                    || Files.isDirectory(root.resolve("brain"))
+                    || Files.isRegularFile(root.resolve("cache").resolve("conversation_metadata.json"))
+                    || hasDesktopConversations(root)) {
+                foundAny = true;
+                break;
+            }
         }
-        try {
-            return SourceInfo.available(id(), displayName(), rootDir().toString(), list().size());
-        } catch (IOException e) {
-            return SourceInfo.available(id(), displayName(), rootDir().toString(), 0);
+        if (!foundAny) {
+            return SourceInfo.unavailable(id(), displayName(), rootDir().toString(),
+                    "no conversation summaries, brain transcripts, or desktop conversations found (is Antigravity CLI or Desktop installed and used?)");
+        }
+        return SourceInfo.available(id(), displayName(), rootDir().toString(), fastCountSessions());
+    }
+
+    /** Fast session count across CLI + Desktop roots without opening/reading transcript JSONL bodies. */
+    private int fastCountSessions() {
+        Set<String> ids = new HashSet<>();
+        for (Path root : allStateRoots()) {
+            Path db = root.resolve("conversation_summaries.db");
+            if (Files.isRegularFile(db)) {
+                try (Connection conn = openReadOnlySqlite(db);
+                     Statement stmt = conn.createStatement();
+                     ResultSet rs = stmt.executeQuery(
+                             "SELECT conversation_id FROM conversation_summaries "
+                                     + "WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '') "
+                                     + "AND COALESCE(nesting_depth, 0) = 0")) {
+                    while (rs.next()) {
+                        String id = rs.getString(1);
+                        if (id != null && !id.isBlank()) {
+                            ids.add(id);
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // Best-effort fast SQLite count.
+                }
+            }
+            Path brain = root.resolve("brain");
+            if (Files.isDirectory(brain)) {
+                try (Stream<Path> dirs = Files.list(brain)) {
+                    dirs.filter(Files::isDirectory).forEach(dir -> {
+                        String id = dir.getFileName().toString();
+                        if (!ids.contains(id) && Files.isRegularFile(transcriptFile(dir))) {
+                            ids.add(id);
+                        }
+                    });
+                } catch (IOException ignored) {
+                    // Best effort
+                }
+            }
+            Path convDir = root.resolve("conversations");
+            if (Files.isDirectory(convDir)) {
+                try (Stream<Path> files = Files.list(convDir)) {
+                    files.filter(Files::isRegularFile).forEach(file -> {
+                        String name = file.getFileName().toString();
+                        if (name.endsWith(".pb") && name.length() > 3) {
+                            ids.add(name.substring(0, name.length() - 3));
+                        }
+                    });
+                } catch (IOException ignored) {
+                    // Best effort
+                }
+            }
+        }
+        return ids.size();
+    }
+
+    private static boolean hasDesktopConversations(Path root) {
+        Path convDir = root.resolve("conversations");
+        if (!Files.isDirectory(convDir)) {
+            return false;
+        }
+        try (Stream<Path> files = Files.list(convDir)) {
+            return files.anyMatch(p -> {
+                if (!Files.isRegularFile(p)) {
+                    return false;
+                }
+                String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                return name.endsWith(".pb") || name.endsWith(".db");
+            });
+        } catch (IOException ignored) {
+            return false;
         }
     }
 
@@ -136,40 +246,69 @@ public class AgyAdapter implements ChatSourceAdapter {
     public List<ChatSessionSummary> list() throws IOException {
         Map<String, ChatSessionSummary> merged = new LinkedHashMap<>();
 
-        // 1. Live SQLite catalog (most complete & freshest metadata, including workspace URIs).
-        for (ChatSessionSummary summary : readSummariesDb()) {
-            merged.put(summary.sessionId(), summary);
-        }
+        for (Path root : allStateRoots()) {
+            boolean isDesktopRoot = "antigravity".equalsIgnoreCase(
+                    root.getFileName() == null ? "" : root.getFileName().toString());
 
-        // 2. Legacy metadata cache (fills in older sessions not present in SQLite).
-        for (ChatSessionSummary summary : readLegacyMetadataSummaries()) {
-            merged.putIfAbsent(summary.sessionId(), summary);
-        }
+            // 1. Live SQLite catalog (most complete & freshest metadata, including workspace URIs).
+            for (ChatSessionSummary summary : readSummariesDb(root)) {
+                merged.putIfAbsent(summary.sessionId(), summary);
+            }
 
-        // 3. Brain transcript directories not yet indexed in either catalog.
-        Map<String, String> lastBySession = invertLastConversations();
-        Path brain = brainDir();
-        if (Files.isDirectory(brain)) {
-            try (Stream<Path> dirs = Files.list(brain)) {
-                for (Path dir : dirs.filter(Files::isDirectory).toList()) {
-                    String id = dir.getFileName().toString();
-                    if (merged.containsKey(id)) {
-                        continue;
+            // 2. Legacy metadata cache (fills in older sessions not present in SQLite).
+            for (ChatSessionSummary summary : readLegacyMetadataSummaries(root)) {
+                merged.putIfAbsent(summary.sessionId(), summary);
+            }
+
+            // 3. Brain transcript directories not yet indexed in either catalog.
+            Map<String, String> lastBySession = invertLastConversations(root);
+            Path brain = root.resolve("brain");
+            if (Files.isDirectory(brain)) {
+                try (Stream<Path> dirs = Files.list(brain)) {
+                    for (Path dir : dirs.filter(Files::isDirectory).toList()) {
+                        String id = dir.getFileName().toString();
+                        if (merged.containsKey(id)) {
+                            continue;
+                        }
+                        Path transcript = transcriptFile(dir);
+                        if (!Files.isRegularFile(transcript)) {
+                            continue;
+                        }
+                        long updated = ChatAdapterSupport.lastModified(transcript);
+                        String title = extractTitleFromTranscript(transcript);
+                        if (title == null || title.isBlank()) {
+                            title = (isDesktopRoot ? "(antigravity desktop) " : "(agy) ") + id;
+                        }
+                        String workspace = lastBySession.get(id);
+                        merged.put(id, new ChatSessionSummary(id, id(), title, id(), -1, updated, workspace));
                     }
-                    Path transcript = transcriptFile(dir);
-                    if (!Files.isRegularFile(transcript)) {
-                        continue;
-                    }
-                    long updated = ChatAdapterSupport.lastModified(transcript);
-                    String title = extractTitleFromTranscript(transcript);
-                    if (title == null || title.isBlank()) {
-                        title = "(agy) " + id;
-                    }
-                    String workspace = lastBySession.get(id);
-                    merged.put(id, new ChatSessionSummary(id, id(), title, id(), -1, updated, workspace));
+                } catch (IOException ignored) {
+                    // Best-effort supplemental scan.
                 }
-            } catch (IOException ignored) {
-                // Best-effort supplemental scan.
+            }
+
+            // 4. Antigravity Desktop / CLI raw conversation files (conversations/<uuid>.pb) not yet indexed.
+            Path convDir = root.resolve("conversations");
+            if (Files.isDirectory(convDir)) {
+                try (Stream<Path> files = Files.list(convDir)) {
+                    for (Path file : files.filter(Files::isRegularFile).toList()) {
+                        String fileName = file.getFileName().toString();
+                        if (!fileName.endsWith(".pb")) {
+                            continue;
+                        }
+                        String id = fileName.substring(0, fileName.length() - 3);
+                        if (id.isBlank() || merged.containsKey(id)) {
+                            continue;
+                        }
+                        long updated = ChatAdapterSupport.lastModified(file);
+                        String workspace = lastBySession.get(id);
+                        String shortId = id.length() > 8 ? id.substring(0, 8) : id;
+                        String title = (isDesktopRoot ? "(antigravity desktop) " : "(agy) ") + shortId;
+                        merged.put(id, new ChatSessionSummary(id, id(), title, id(), -1, updated, workspace));
+                    }
+                } catch (IOException ignored) {
+                    // Best-effort supplemental scan.
+                }
             }
         }
 
@@ -225,38 +364,40 @@ public class AgyAdapter implements ChatSourceAdapter {
             return Optional.empty();
         }
 
-        // 1. Live SQLite catalog.
-        Optional<Path> fromDb = resolveWorkingDirectoryFromDb(sessionId);
-        if (fromDb.isPresent()) {
-            return fromDb;
-        }
+        for (Path root : allStateRoots()) {
+            // 1. Live SQLite catalog.
+            Optional<Path> fromDb = resolveWorkingDirectoryFromDb(root, sessionId);
+            if (fromDb.isPresent()) {
+                return fromDb;
+            }
 
-        // 2. Legacy metadata cache.
-        Map<String, JsonNode> conversations = readConversationMetadata();
-        JsonNode entry = conversations.get(sessionId);
-        if (entry == null) {
-            for (Map.Entry<String, JsonNode> candidate : conversations.entrySet()) {
-                if (candidate.getKey().startsWith(sessionId)
-                        || sessionId.startsWith(candidate.getKey())) {
-                    entry = candidate.getValue();
-                    break;
+            // 2. Legacy metadata cache.
+            Map<String, JsonNode> conversations = readConversationMetadata(root);
+            JsonNode entry = conversations.get(sessionId);
+            if (entry == null) {
+                for (Map.Entry<String, JsonNode> candidate : conversations.entrySet()) {
+                    if (candidate.getKey().startsWith(sessionId)
+                            || sessionId.startsWith(candidate.getKey())) {
+                        entry = candidate.getValue();
+                        break;
+                    }
                 }
             }
-        }
-        if (entry != null) {
-            String workspace = entry.path("summary").path("WorkspaceUri").asText("");
-            Path path = workspaceToPath(workspace);
-            if (path != null) {
-                return Optional.of(path);
+            if (entry != null) {
+                String workspace = entry.path("summary").path("WorkspaceUri").asText("");
+                Path path = workspaceToPath(workspace);
+                if (path != null) {
+                    return Optional.of(path);
+                }
             }
-        }
 
-        // 3. Reverse lookup from last_conversations.json.
-        String fallback = invertLastConversations().get(sessionId);
-        if (fallback != null && !fallback.isBlank()) {
-            Path path = workspaceToPath(fallback);
-            if (path != null) {
-                return Optional.of(path);
+            // 3. Reverse lookup from last_conversations.json.
+            String fallback = invertLastConversations(root).get(sessionId);
+            if (fallback != null && !fallback.isBlank()) {
+                Path path = workspaceToPath(fallback);
+                if (path != null) {
+                    return Optional.of(path);
+                }
             }
         }
         return Optional.empty();
@@ -264,8 +405,8 @@ public class AgyAdapter implements ChatSourceAdapter {
 
     // ── SQLite catalog reader ────────────────────────────────────────────
 
-    private List<ChatSessionSummary> readSummariesDb() {
-        Path db = summariesDb();
+    private List<ChatSessionSummary> readSummariesDb(Path root) {
+        Path db = root.resolve("conversation_summaries.db");
         if (!Files.isRegularFile(db)) {
             return Collections.emptyList();
         }
@@ -297,7 +438,7 @@ public class AgyAdapter implements ChatSourceAdapter {
                 int steps = rs.getInt("step_count");
                 long updated = parseTimestampMillis(rs.getString("last_modified_time"));
                 if (updated == 0L) {
-                    updated = conversationModifiedFallback(id);
+                    updated = conversationModifiedFallback(root, id);
                 }
                 Path workspacePath = primaryWorkspaceFromJsonArray(rs.getString("workspace_uris"));
                 String workspaceText = workspacePath == null ? null : workspacePath.toString();
@@ -309,8 +450,8 @@ public class AgyAdapter implements ChatSourceAdapter {
         return out;
     }
 
-    private Optional<Path> resolveWorkingDirectoryFromDb(String sessionId) {
-        Path db = summariesDb();
+    private Optional<Path> resolveWorkingDirectoryFromDb(Path root, String sessionId) {
+        Path db = root.resolve("conversation_summaries.db");
         if (!Files.isRegularFile(db)) {
             return Optional.empty();
         }
@@ -351,26 +492,28 @@ public class AgyAdapter implements ChatSourceAdapter {
     }
 
     private Path findTranscriptFile(String sessionId) {
-        Path brain = brainDir();
-        if (!Files.isDirectory(brain)) {
-            return null;
-        }
-        Path exact = transcriptFile(brain.resolve(sessionId));
-        if (Files.isRegularFile(exact)) {
-            return exact;
-        }
-        try (Stream<Path> dirs = Files.list(brain)) {
-            for (Path dir : dirs.filter(Files::isDirectory).toList()) {
-                String name = dir.getFileName().toString();
-                if (name.startsWith(sessionId) || sessionId.startsWith(name)) {
-                    Path candidate = transcriptFile(dir);
-                    if (Files.isRegularFile(candidate)) {
-                        return candidate;
+        for (Path root : allStateRoots()) {
+            Path brain = root.resolve("brain");
+            if (!Files.isDirectory(brain)) {
+                continue;
+            }
+            Path exact = transcriptFile(brain.resolve(sessionId));
+            if (Files.isRegularFile(exact)) {
+                return exact;
+            }
+            try (Stream<Path> dirs = Files.list(brain)) {
+                for (Path dir : dirs.filter(Files::isDirectory).toList()) {
+                    String name = dir.getFileName().toString();
+                    if (name.startsWith(sessionId) || sessionId.startsWith(name)) {
+                        Path candidate = transcriptFile(dir);
+                        if (Files.isRegularFile(candidate)) {
+                            return candidate;
+                        }
                     }
                 }
+            } catch (IOException ignored) {
+                // Best effort across roots.
             }
-        } catch (IOException ignored) {
-            return null;
         }
         return null;
     }
@@ -430,8 +573,8 @@ public class AgyAdapter implements ChatSourceAdapter {
 
     // ── Legacy cache readers ─────────────────────────────────────────────
 
-    private List<ChatSessionSummary> readLegacyMetadataSummaries() {
-        Map<String, JsonNode> conversations = readConversationMetadata();
+    private List<ChatSessionSummary> readLegacyMetadataSummaries(Path root) {
+        Map<String, JsonNode> conversations = readConversationMetadata(root);
         List<ChatSessionSummary> out = new ArrayList<>();
         for (Map.Entry<String, JsonNode> entry : conversations.entrySet()) {
             String id = entry.getKey();
@@ -447,21 +590,21 @@ public class AgyAdapter implements ChatSourceAdapter {
                     summary.path("StepCount").asInt(0));
             long updated = updatedAtMillis(entry.getValue(), summary);
             if (updated == 0L) {
-                updated = conversationModifiedFallback(id);
+                updated = conversationModifiedFallback(root, id);
             }
             out.add(new ChatSessionSummary(id, id(), title, id(), steps, updated, workspacePathText));
         }
         return out;
     }
 
-    private Map<String, JsonNode> readConversationMetadata() {
-        Path metadata = metadataCache();
+    private Map<String, JsonNode> readConversationMetadata(Path root) {
+        Path metadata = root.resolve("cache").resolve("conversation_metadata.json");
         if (!Files.isRegularFile(metadata)) {
             return Collections.emptyMap();
         }
         try {
-            JsonNode root = ChatAdapterSupport.MAPPER.readTree(metadata.toFile());
-            JsonNode conversations = root.path("conversations");
+            JsonNode rootNode = ChatAdapterSupport.MAPPER.readTree(metadata.toFile());
+            JsonNode conversations = rootNode.path("conversations");
             if (!conversations.isObject()) {
                 return Collections.emptyMap();
             }
@@ -473,24 +616,24 @@ public class AgyAdapter implements ChatSourceAdapter {
         }
     }
 
-    private Map<String, String> readLastConversations() {
-        Path last = lastConversations();
+    private Map<String, String> readLastConversations(Path root) {
+        Path last = root.resolve("cache").resolve("last_conversations.json");
         if (!Files.isRegularFile(last)) {
             return Collections.emptyMap();
         }
         try {
-            JsonNode root = ChatAdapterSupport.MAPPER.readTree(last.toFile());
+            JsonNode rootNode = ChatAdapterSupport.MAPPER.readTree(last.toFile());
             Map<String, String> out = new LinkedHashMap<>();
-            root.fields().forEachRemaining(field -> out.put(field.getKey(), field.getValue().asText()));
+            rootNode.fields().forEachRemaining(field -> out.put(field.getKey(), field.getValue().asText()));
             return out;
         } catch (Exception e) {
             return Collections.emptyMap();
         }
     }
 
-    private Map<String, String> invertLastConversations() {
+    private Map<String, String> invertLastConversations(Path root) {
         Map<String, String> inverted = new LinkedHashMap<>();
-        for (Map.Entry<String, String> entry : readLastConversations().entrySet()) {
+        for (Map.Entry<String, String> entry : readLastConversations(root).entrySet()) {
             if (entry.getValue() != null && !entry.getValue().isBlank()) {
                 inverted.putIfAbsent(entry.getValue(), entry.getKey());
             }
@@ -600,13 +743,17 @@ public class AgyAdapter implements ChatSourceAdapter {
         }
     }
 
-    private long conversationModifiedFallback(String sessionId) {
-        Path transcript = transcriptFile(brainDir().resolve(sessionId));
+    private long conversationModifiedFallback(Path root, String sessionId) {
+        Path transcript = transcriptFile(root.resolve("brain").resolve(sessionId));
         if (Files.isRegularFile(transcript)) {
             return ChatAdapterSupport.lastModified(transcript);
         }
-        Path db = rootDir().resolve("conversations").resolve(sessionId + ".db");
-        return Files.isRegularFile(db) ? ChatAdapterSupport.lastModified(db) : 0L;
+        Path db = root.resolve("conversations").resolve(sessionId + ".db");
+        if (Files.isRegularFile(db)) {
+            return ChatAdapterSupport.lastModified(db);
+        }
+        Path pb = root.resolve("conversations").resolve(sessionId + ".pb");
+        return Files.isRegularFile(pb) ? ChatAdapterSupport.lastModified(pb) : 0L;
     }
 
     /** Why live turns cannot be read when brain transcript.jsonl is absent. */

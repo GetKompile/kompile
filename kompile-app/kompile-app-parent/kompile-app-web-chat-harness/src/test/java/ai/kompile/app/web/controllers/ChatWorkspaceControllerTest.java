@@ -2,14 +2,23 @@ package ai.kompile.app.web.controllers;
 
 import ai.kompile.cli.common.ChatWorkspaceStore;
 import ai.kompile.cli.common.WebChatContext;
+import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
+import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
+import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.SourceInfo;
 import ai.kompile.cli.common.chat.sources.adapters.KompileAdapter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.web.server.ResponseStatusException;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ChatWorkspaceControllerTest {
@@ -604,5 +613,94 @@ class ChatWorkspaceControllerTest {
                 () -> controller.transcript(temp.toString(), "large-chat", 0, null)).getStatusCode().value());
         assertEquals(400, assertThrows(ResponseStatusException.class,
                 () -> controller.transcript(temp.toString(), "large-chat", 3, -1)).getStatusCode().value());
+    }
+
+    @Test void projectNativeFolderCachesPopulatesResolvedPathAndInvalidates() throws Exception {
+        Path root = Files.createDirectory(temp.resolve("cached-project"));
+        AtomicInteger scans = new AtomicInteger();
+        ChatSourceAdapter adapter = new ChatSourceAdapter() {
+            @Override public String id() { return "codex"; }
+            @Override public String displayName() { return "Codex"; }
+            @Override public SourceInfo discover() {
+                return SourceInfo.available("codex", "Codex", temp.resolve(".codex").toString(), 1);
+            }
+            @Override public List<ChatSessionSummary> list() { return List.of(); }
+            @Override public List<ChatSessionSummary> list(Path dir) {
+                scans.incrementAndGet();
+                return List.of(new ChatSessionSummary("s1", "codex", "First", "codex", 1, 100L, dir.toString()));
+            }
+            @Override public Optional<Path> resolveWorkingDirectory(String id) { return Optional.of(root); }
+            @Override public List<ChatTurn> readTurns(String id) { return List.of(); }
+        };
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace.json")),
+                new KompileAdapter(temp.resolve("conversations")),
+                ChatSourceRegistry.of(List.of(adapter)));
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+
+        var first = controller.projectNativeFolder(project.id(), "codex", false);
+        assertEquals(1, first.chats().size());
+        assertEquals(1, scans.get());
+
+        // Second call hits the 20s TTL cache
+        var cached = controller.projectNativeFolder(project.id(), "codex", false);
+        assertEquals(1, cached.chats().size());
+        assertEquals(1, scans.get());
+
+        // refresh=true bypasses cache
+        controller.projectNativeFolder(project.id(), "codex", true);
+        assertEquals(2, scans.get());
+
+        // invalidateNativeFolderCache() forces a fresh scan on next non-refresh read
+        controller.invalidateNativeFolderCache();
+        controller.projectNativeFolder(project.id(), "codex", false);
+        assertEquals(3, scans.get());
+    }
+
+    @Test void openNativeUsesFallbackWorkingDirectoryAndProjectIdForSessionsWithoutEmbeddedCwd() throws Exception {
+        Path root = Files.createDirectory(temp.resolve("agy-desktop-project"));
+        Path unregistered = Files.createDirectory(temp.resolve("unregistered-dir"));
+        ChatSourceAdapter agyDesktop = new ChatSourceAdapter() {
+            @Override public String id() { return "agy"; }
+            @Override public String displayName() { return "Antigravity"; }
+            @Override public SourceInfo discover() {
+                return SourceInfo.available("agy", "Antigravity", temp.resolve(".gemini/antigravity").toString(), 1);
+            }
+            @Override public List<ChatSessionSummary> list() {
+                return List.of(new ChatSessionSummary("pb-session-1", "agy", "(antigravity desktop) pb-session", "agy", 0, 100L, null));
+            }
+            @Override public Optional<Path> resolveWorkingDirectory(String id) {
+                return Optional.empty();
+            }
+            @Override public List<ChatTurn> readTurns(String id) throws IOException {
+                return List.of();
+            }
+        };
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace.json")),
+                new KompileAdapter(temp.resolve("conversations")),
+                ChatSourceRegistry.of(List.of(agyDesktop)));
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+
+        // Without fallback workingDirectory or projectId, an unattributed .pb session still fails closed with 400.
+        assertEquals(400, assertThrows(ResponseStatusException.class,
+                () -> controller.openNative(new ChatWorkspaceController.NativeRequest("agy", "pb-session-1"))).getStatusCode().value());
+
+        // With projectId fallback, opening attaches cleanly to the registered project.
+        var openedByProject = controller.openNative(
+                new ChatWorkspaceController.NativeRequest("agy", "pb-session-1", null, project.id()));
+        assertEquals(project.id(), openedByProject.project().id());
+        assertEquals("agy", openedByProject.chat().nativeSource());
+        assertEquals("pb-session-1", openedByProject.chat().nativeSessionId());
+
+        // With registered workingDirectory fallback, opening also succeeds.
+        var openedByDir = controller.openNative(
+                new ChatWorkspaceController.NativeRequest("agy", "pb-session-1", root.toString(), null));
+        assertEquals(project.id(), openedByDir.project().id());
+
+        // Unregistered workingDirectory is rejected with 400 (cannot escape workspace boundary).
+        assertEquals(400, assertThrows(ResponseStatusException.class,
+                () -> controller.openNative(new ChatWorkspaceController.NativeRequest(
+                        "agy", "pb-session-1", unregistered.toString(), null))).getStatusCode().value());
     }
 }

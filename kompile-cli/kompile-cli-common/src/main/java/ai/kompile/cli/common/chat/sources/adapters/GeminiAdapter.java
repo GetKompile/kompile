@@ -96,6 +96,11 @@ public class GeminiAdapter implements ChatSourceAdapter {
                 ? null : workingDirectory.toAbsolutePath().normalize());
     }
 
+    @Override
+    public boolean isWorkingDirectoryScopeAuthoritative() {
+        return true;
+    }
+
     private List<ChatSessionSummary> listInternal(Path workingDirectory) throws IOException {
         Path root = rootDir();
         if (!Files.isDirectory(root)) {

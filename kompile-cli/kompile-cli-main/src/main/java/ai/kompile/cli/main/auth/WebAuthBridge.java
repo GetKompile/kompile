@@ -12,6 +12,7 @@ import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import ai.kompile.cli.common.gc.GcReport;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.MainCommand;
 import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
 import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
@@ -30,8 +31,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import picocli.CommandLine;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -329,6 +332,8 @@ public final class WebAuthBridge {
                     payload = buildStatus(store, registry, probes);
                 } else if ("action".equals(op)) {
                     payload = handleAction(frame.path("request"), store, registry);
+                } else if ("cli".equals(op)) {
+                    payload = runCliSubcommand(frame.path("request"));
                 } else {
                     payload = errorNode("Unsupported worker op: " + op);
                 }
@@ -348,6 +353,63 @@ public final class WebAuthBridge {
             }
         }
         return 0;
+    }
+
+    private static final Set<String> WORKER_CLI_ROOTS = Set.of("processes", "sources", "explain", "peer");
+
+    /**
+     * Execute an allowlisted CLI subcommand ({@code processes}, {@code sources}, {@code explain})
+     * inside the already-warm worker JVM, capturing stdout/stderr without cold JVM startup.
+     */
+    static ObjectNode runCliSubcommand(JsonNode request) {
+        JsonNode argsNode = request == null ? null : request.path("args");
+        if (argsNode == null || !argsNode.isArray() || argsNode.isEmpty()) {
+            return errorNode("CLI worker request requires non-empty args array.");
+        }
+        List<String> args = new ArrayList<>(argsNode.size());
+        for (JsonNode item : argsNode) {
+            if (item == null || !item.isTextual()) {
+                return errorNode("CLI worker args must be strings.");
+            }
+            args.add(item.asText());
+        }
+        String rootCmd = args.get(0).trim().toLowerCase(Locale.ROOT);
+        if (!WORKER_CLI_ROOTS.contains(rootCmd)) {
+            return errorNode("Subcommand '" + rootCmd + "' is not allowed on the persistent web worker.");
+        }
+        PrintStream prevOut = System.out;
+        PrintStream prevErr = System.err;
+        ByteArrayOutputStream outBuf = new ByteArrayOutputStream(4096);
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream(1024);
+        int exitCode;
+        try (PrintStream capOut = new PrintStream(outBuf, true, StandardCharsets.UTF_8);
+             PrintStream capErr = new PrintStream(errBuf, true, StandardCharsets.UTF_8)) {
+            System.setOut(capOut);
+            System.setErr(capErr);
+            CommandLine cmd = new CommandLine(new MainCommand());
+            cmd.setOut(new PrintWriter(capOut, true));
+            cmd.setErr(new PrintWriter(capErr, true));
+            exitCode = cmd.execute(args.toArray(String[]::new));
+            capOut.flush();
+            capErr.flush();
+        } catch (Throwable failure) {
+            exitCode = 1;
+            String msg = messageOf(failure);
+            try {
+                errBuf.write(msg.getBytes(StandardCharsets.UTF_8));
+            } catch (IOException ignored) {
+                // Best effort
+            }
+        } finally {
+            System.setOut(prevOut);
+            System.setErr(prevErr);
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", exitCode == 0);
+        out.put("exitCode", exitCode);
+        out.put("stdout", outBuf.toString(StandardCharsets.UTF_8));
+        out.put("stderr", errBuf.toString(StandardCharsets.UTF_8));
+        return out;
     }
 
     private static List<SourceInfo> discoverVendorChatSourcesParallel() {
@@ -373,15 +435,19 @@ public final class WebAuthBridge {
                         }
                     }, pool))
                     .toList();
+            // Shared wall-clock deadline so N slow adapters cannot stack sequentially into N * 5s.
+            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
             List<SourceInfo> out = new ArrayList<>(adapters.size());
             for (int i = 0; i < adapters.size(); i++) {
                 ChatSourceAdapter adapter = adapters.get(i);
+                long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
                 try {
-                    SourceInfo info = futures.get(i).get(5, TimeUnit.SECONDS);
+                    SourceInfo info = futures.get(i).get(remainingMs, TimeUnit.MILLISECONDS);
                     if (info != null) {
                         out.add(info);
                     }
                 } catch (Exception timedOut) {
+                    futures.get(i).cancel(true);
                     out.add(SourceInfo.unavailable(adapter.id(), adapter.displayName(), "", "discovery timed out"));
                 }
             }
@@ -434,12 +500,16 @@ public final class WebAuthBridge {
             CompletableFuture<List<SourceInfo>> vendorChatsFuture =
                     CompletableFuture.supplyAsync(probes::vendorChatSources, probePool);
 
-            agyProbe = awaitProbe(agyFuture, new NativeCliAuth.AgyAccountState(false, null), 15);
-            claudeProbe = awaitProbe(claudeFuture,
-                    new LiveModelDiscovery.ClaudeCodeLogin(false, null, null, false), 15);
-            agyAccountsProbe = awaitProbe(agyAccountsFuture, null, 15);
-            harnessesProbe = awaitProbe(harnessesFuture, List.of(), 8);
-            vendorChatsProbe = awaitProbe(vendorChatsFuture, List.of(), 8);
+            // Shared wall-clock deadline (15s total) so stalled probes never stack into 61s.
+            long startedNanos = System.nanoTime();
+            long overallDeadlineNanos = startedNanos + TimeUnit.SECONDS.toNanos(15);
+            long fastDeadlineNanos = startedNanos + TimeUnit.SECONDS.toNanos(8);
+            harnessesProbe = awaitProbeUntil(harnessesFuture, List.of(), fastDeadlineNanos, 8);
+            vendorChatsProbe = awaitProbeUntil(vendorChatsFuture, List.of(), fastDeadlineNanos, 8);
+            agyProbe = awaitProbeUntil(agyFuture, new NativeCliAuth.AgyAccountState(false, null), overallDeadlineNanos, 15);
+            claudeProbe = awaitProbeUntil(claudeFuture,
+                    new LiveModelDiscovery.ClaudeCodeLogin(false, null, null, false), overallDeadlineNanos, 15);
+            agyAccountsProbe = awaitProbeUntil(agyAccountsFuture, null, overallDeadlineNanos, 15);
         } finally {
             probePool.shutdownNow();
         }
@@ -1156,6 +1226,10 @@ public final class WebAuthBridge {
                 if (hs.binaryPath() != null && !hs.binaryPath().isBlank()) {
                     item.put("binaryPath", hs.binaryPath());
                 }
+                if (hs.desktopAppPath() != null && !hs.desktopAppPath().isBlank()) {
+                    item.put("desktopAppPath", hs.desktopAppPath());
+                    item.put("desktopInstalled", true);
+                }
                 if (pathCfg != null && pathCfg.binaryPath() != null) {
                     item.put("configuredBinaryPath", pathCfg.binaryPath());
                 }
@@ -1274,7 +1348,16 @@ public final class WebAuthBridge {
                     out.put("resolvedBinaryPath", hs.binaryPath());
                     String ver = hs.version() != null && !hs.version().isBlank() ? " (" + hs.version() + ")" : "";
                     probeSummary.add("binary: " + hs.binaryPath() + ver);
-                } else {
+                }
+                if (hs.desktopAppPath() != null && !hs.desktopAppPath().isBlank()) {
+                    out.put("desktopAppPath", hs.desktopAppPath());
+                    out.put("desktopInstalled", true);
+                    String ver = (hs.binaryPath() == null || hs.binaryPath().isBlank())
+                            && hs.version() != null && !hs.version().isBlank() ? " (" + hs.version() + ")" : "";
+                    probeSummary.add("desktop app: " + hs.desktopAppPath() + ver);
+                }
+                if ((hs.binaryPath() == null || hs.binaryPath().isBlank())
+                        && (hs.desktopAppPath() == null || hs.desktopAppPath().isBlank())) {
                     probeSummary.add("no '" + agentOpt.get().getCommand() + "' executable detected yet");
                 }
                 if (hs.version() != null && !hs.version().isBlank()) {
@@ -1692,12 +1775,14 @@ public final class WebAuthBridge {
         }
     }
 
-    private static <T> ProbeResult<T> awaitProbe(CompletableFuture<T> future, T fallback, long timeoutSeconds) {
+    private static <T> ProbeResult<T> awaitProbeUntil(
+            CompletableFuture<T> future, T fallback, long deadlineNanos, long budgetSeconds) {
+        long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
         try {
-            return new ProbeResult<>(future.get(timeoutSeconds, TimeUnit.SECONDS), null);
+            return new ProbeResult<>(future.get(remainingMs, TimeUnit.MILLISECONDS), null);
         } catch (TimeoutException timedOut) {
             future.cancel(true);
-            return new ProbeResult<>(fallback, "timed out after " + timeoutSeconds + "s");
+            return new ProbeResult<>(fallback, "timed out after " + budgetSeconds + "s");
         } catch (Throwable failure) {
             future.cancel(true);
             Throwable cause = failure.getCause() != null ? failure.getCause() : failure;

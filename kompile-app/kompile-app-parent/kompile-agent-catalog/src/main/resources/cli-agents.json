@@ -122,8 +122,8 @@
     "install": {
       "command": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
       "windowsCommand": "irm https://antigravity.google/cli/install.ps1 | iex",
-      "binDirs": ["~/.local/bin", "~/.antigravity/bin", "/Applications/Antigravity.app/Contents/Resources/app/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"],
-      "windowsBinDirs": ["${LOCALAPPDATA}/agy/bin", "${LOCALAPPDATA}/Programs/Antigravity/bin", "${LOCALAPPDATA}/Programs/Antigravity/resources/app/bin", "${LOCALAPPDATA}/Programs/Antigravity", "${APPDATA}/npm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.antigravity/bin", "~/.local/bin"],
+      "binDirs": ["~/.local/bin", "~/.antigravity/bin", "/Applications/Antigravity.app/Contents/Resources/app/bin", "~/Applications/Antigravity.app/Contents/Resources/app/bin", "/Applications/Google Antigravity.app/Contents/Resources/app/bin", "/usr/share/antigravity/bin", "/opt/Antigravity/bin", "/opt/antigravity/bin", "/opt/google/antigravity/bin", "~/.local/share/antigravity/bin", "~/Antigravity/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"],
+      "windowsBinDirs": ["${LOCALAPPDATA}/agy/bin", "${LOCALAPPDATA}/Programs/Antigravity/bin", "${LOCALAPPDATA}/Programs/Antigravity/resources/app/bin", "${LOCALAPPDATA}/Programs/Antigravity", "${LOCALAPPDATA}/Programs/Google/Antigravity/bin", "${LOCALAPPDATA}/Programs/Google/Antigravity/resources/app/bin", "${ProgramFiles}/Antigravity/bin", "${ProgramFiles}/Antigravity/resources/app/bin", "${ProgramFiles}/Google/Antigravity/bin", "${ProgramFiles}/Google/Antigravity/resources/app/bin", "${APPDATA}/npm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.antigravity/bin", "~/.local/bin"],
       "loginHint": "kompile auth login agy"
     }
   },

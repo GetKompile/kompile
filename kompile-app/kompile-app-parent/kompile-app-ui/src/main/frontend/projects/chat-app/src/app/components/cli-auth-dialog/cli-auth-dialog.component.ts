@@ -385,8 +385,8 @@ export interface CliAuthDialogResult {
                 <p *ngIf="h.description" class="known-accounts">{{ h.description }}</p>
               </div>
               <span class="status-pill"
-                [class.connected]="h.installed"
-                [class.missing]="!h.installed">
+                [class.connected]="h.installed || h.desktopInstalled"
+                [class.missing]="!h.installed && !h.desktopInstalled">
                 {{ harnessStatusLabel(h) }}
               </span>
             </div>
@@ -395,7 +395,10 @@ export interface CliAuthDialogResult {
               <div *ngIf="h.installed && h.binaryPath">
                 <small>Binary: <code>{{ h.binaryPath }}</code></small>
               </div>
-              <div *ngIf="!h.installed && h.managedDir">
+              <div *ngIf="h.desktopAppPath">
+                <small>Desktop app: <code>{{ h.desktopAppPath }}</code></small>
+              </div>
+              <div *ngIf="!h.installed && !h.desktopAppPath && h.managedDir">
                 <small>Managed install dir: <code>{{ h.managedDir }}</code></small>
               </div>
               <div *ngIf="h.resolvedDataDir">
@@ -1417,7 +1420,9 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
 
   harnessStatusLabel(harness: CliHarnessStatus): string {
     if (!harness.installed) {
-      return 'Not Installed';
+      return harness.desktopInstalled || harness.installLocation === 'desktop-app'
+        ? 'Desktop App'
+        : 'Not Installed';
     }
     if (harness.installLocation === 'custom') {
       return 'Custom Path';

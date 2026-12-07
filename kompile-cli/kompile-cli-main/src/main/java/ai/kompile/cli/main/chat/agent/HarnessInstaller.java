@@ -12,6 +12,7 @@ import ai.kompile.cli.common.util.NativeCliProcess;
 import ai.kompile.core.agent.AgentInstallSpec;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -112,7 +113,32 @@ public final class HarnessInstaller {
             String loginHint,
             boolean canInstall,
             boolean canUpdate,
-            boolean canUninstall) {
+            boolean canUninstall,
+            String desktopAppPath) {
+
+        public HarnessStatus(
+                String id,
+                String name,
+                String displayName,
+                String command,
+                String description,
+                boolean installed,
+                boolean managedByKompile,
+                String installLocation,
+                String binaryPath,
+                String managedDir,
+                long sizeBytes,
+                String version,
+                String installCommand,
+                String updateCommand,
+                String loginHint,
+                boolean canInstall,
+                boolean canUpdate,
+                boolean canUninstall) {
+            this(id, name, displayName, command, description, installed, managedByKompile,
+                    installLocation, binaryPath, managedDir, sizeBytes, version, installCommand,
+                    updateCommand, loginHint, canInstall, canUpdate, canUninstall, null);
+        }
     }
 
     /** Structured outcome of an install, update, or uninstall operation. */
@@ -248,6 +274,16 @@ public final class HarnessInstaller {
         if (!installed) {
             managed = false;
         }
+        String desktopAppPath = null;
+        String cmdLower = agent.getCommand() == null ? "" : agent.getCommand().trim().toLowerCase(Locale.ROOT);
+        if ("agy".equals(cmdLower) || "codex".equals(cmdLower) || "claude".equals(cmdLower)) {
+            Optional<Path> configuredOverride = ExternalVendorPathsStore.configuredBinaryPath(agent.getName());
+            if (configuredOverride.isEmpty()) {
+                configuredOverride = ExternalVendorPathsStore.configuredBinaryPath(agent.getCommand());
+            }
+            desktopAppPath = discoverDesktopInstall(
+                    cmdLower, System.getenv(), System.getProperty("user.home"), windows, configuredOverride.orElse(null));
+        }
         long sizeBytes = Files.isDirectory(managedDir, LinkOption.NOFOLLOW_LINKS)
                 ? directorySize(managedDir) : 0L;
         String version = "";
@@ -255,10 +291,12 @@ public final class HarnessInstaller {
             version = probeVersionRaw(binary);
         } else if (installed && managed) {
             version = readReceiptVersion(managedDir);
+        } else if (!installed && desktopAppPath != null) {
+            version = readDesktopAppVersion(Path.of(desktopAppPath));
         }
-        String installLocation = !installed
-                ? "not-installed"
-                : (configuredBinary != null ? "custom" : (managed ? "kompile-managed" : "external"));
+        String installLocation = installed
+                ? (configuredBinary != null ? "custom" : (managed ? "kompile-managed" : "external"))
+                : (desktopAppPath != null ? "desktop-app" : "not-installed");
         boolean canInstall = installCmd != null && !installCmd.isBlank();
         boolean canUpdate = installed && updateCmd != null && !updateCmd.isBlank();
         boolean canUninstall = Files.isDirectory(managedDir, LinkOption.NOFOLLOW_LINKS);
@@ -281,7 +319,8 @@ public final class HarnessInstaller {
                 loginHint,
                 canInstall,
                 canUpdate,
-                canUninstall);
+                canUninstall,
+                desktopAppPath);
     }
 
     /**
@@ -853,17 +892,361 @@ public final class HarnessInstaller {
             }
         }
 
-        // 3. Antigravity app install locations on Windows/macOS/Linux.
+        // 3. Antigravity app / IDE install locations on Windows/macOS/Linux.
         if ("agy".equals(cmd)) {
-            if (windows && localAppData != null && !localAppData.isBlank()) {
-                out.add(Path.of(localAppData, "Programs", "Antigravity", "resources", "app", "bin"));
-                out.add(Path.of(localAppData, "Programs", "Antigravity", "bin"));
-                out.add(Path.of(localAppData, "Programs", "Antigravity"));
+            if (windows) {
+                if (localAppData != null && !localAppData.isBlank()) {
+                    addAntigravityBinCandidates(Path.of(localAppData, "Programs", "Antigravity"), out);
+                    addAntigravityBinCandidates(Path.of(localAppData, "Programs", "Google", "Antigravity"), out);
+                    addAntigravityBinCandidates(Path.of(localAppData, "Antigravity"), out);
+                    addVersionedSubdirs(Path.of(localAppData, "Antigravity"), "resources/app/bin", out);
+                    addVersionedSubdirs(Path.of(localAppData, "Antigravity"), "bin", out);
+                }
+                for (String pfKey : List.of("ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)")) {
+                    String pf = env == null ? null : env.get(pfKey);
+                    if (pf != null && !pf.isBlank()) {
+                        addAntigravityBinCandidates(Path.of(pf, "Antigravity"), out);
+                        addAntigravityBinCandidates(Path.of(pf, "Google", "Antigravity"), out);
+                    }
+                }
+            } else {
+                out.add(homePath.resolve("Applications").resolve("Antigravity.app")
+                        .resolve("Contents").resolve("Resources").resolve("app").resolve("bin"));
+                out.add(homePath.resolve("Applications").resolve("Google Antigravity.app")
+                        .resolve("Contents").resolve("Resources").resolve("app").resolve("bin"));
+                out.add(Path.of("/Applications/Antigravity.app/Contents/Resources/app/bin"));
+                out.add(Path.of("/Applications/Google Antigravity.app/Contents/Resources/app/bin"));
+                addAntigravityBinCandidates(Path.of("/usr/share/antigravity"), out);
+                addAntigravityBinCandidates(Path.of("/opt/Antigravity"), out);
+                addAntigravityBinCandidates(Path.of("/opt/antigravity"), out);
+                addAntigravityBinCandidates(Path.of("/opt/google/antigravity"), out);
+                addAntigravityBinCandidates(homePath.resolve(".local").resolve("share").resolve("antigravity"), out);
+                addAntigravityBinCandidates(homePath.resolve("Antigravity"), out);
+                addAntigravityBinCandidates(homePath.resolve("Applications").resolve("Antigravity"), out);
             }
             out.add(homePath.resolve(".antigravity").resolve("bin"));
             out.add(homePath.resolve(".gemini").resolve("antigravity-cli").resolve("bin"));
         }
         return new ArrayList<>(out);
+    }
+
+    private static void addAntigravityBinCandidates(Path appRoot, Set<Path> out) {
+        if (appRoot == null) {
+            return;
+        }
+        out.add(appRoot.resolve("resources").resolve("app").resolve("bin"));
+        out.add(appRoot.resolve("bin"));
+        out.add(appRoot);
+    }
+
+    /**
+     * Discover an installed Desktop App / IDE binary or macOS {@code .app} bundle for supported
+     * harnesses ({@code agy}, {@code codex}, {@code claude}) across Windows, macOS, and Linux.
+     * Kept distinct from {@link #locate(AgentProvider)} so GUI desktop executables are never
+     * accidentally invoked as headless CLIs.
+     */
+    static String discoverDesktopInstall(String command, Map<String, String> env, String home,
+                                         boolean windows, Path configuredPath) {
+        if (command == null || command.isBlank()) {
+            return null;
+        }
+        String cmd = command.trim().toLowerCase(Locale.ROOT);
+        if ("agy".equals(cmd)) {
+            return discoverAntigravityDesktopInstall(env, home, windows, configuredPath);
+        }
+        if ("codex".equals(cmd)) {
+            return discoverCodexDesktopInstall(env, home, windows, configuredPath);
+        }
+        if ("claude".equals(cmd)) {
+            return discoverClaudeDesktopInstall(env, home, windows, configuredPath);
+        }
+        return null;
+    }
+
+    private static String discoverCodexDesktopInstall(Map<String, String> env, String home,
+                                                      boolean windows, Path configuredPath) {
+        List<Path> candidates = new ArrayList<>();
+        if (configuredPath != null) {
+            candidates.add(configuredPath);
+        }
+        Path homePath = (home == null || home.isBlank()) ? null : Path.of(home);
+        if (windows) {
+            String localAppData = env == null ? null : env.get("LOCALAPPDATA");
+            if (localAppData != null && !localAppData.isBlank()) {
+                candidates.add(Path.of(localAppData, "Programs", "OpenAI", "Codex"));
+                candidates.add(Path.of(localAppData, "Programs", "Codex"));
+                addSquirrelAppDirs(Path.of(localAppData, "Codex"), candidates);
+            }
+            for (String pfKey : List.of("ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)")) {
+                String pf = env == null ? null : env.get(pfKey);
+                if (pf != null && !pf.isBlank()) {
+                    candidates.add(Path.of(pf, "OpenAI", "Codex"));
+                    candidates.add(Path.of(pf, "Codex"));
+                }
+            }
+        } else {
+            if (homePath != null) {
+                candidates.add(homePath.resolve("Applications").resolve("Codex.app"));
+                candidates.add(homePath.resolve("Codex"));
+            }
+            candidates.add(Path.of("/Applications/Codex.app"));
+            candidates.add(Path.of("/opt/Codex"));
+        }
+        for (Path root : candidates) {
+            String found = findNamedDesktopExecutableAt(root, "Codex", "codex", windows);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static String discoverClaudeDesktopInstall(Map<String, String> env, String home,
+                                                       boolean windows, Path configuredPath) {
+        List<Path> candidates = new ArrayList<>();
+        if (configuredPath != null) {
+            candidates.add(configuredPath);
+        }
+        Path homePath = (home == null || home.isBlank()) ? null : Path.of(home);
+        if (windows) {
+            String localAppData = env == null ? null : env.get("LOCALAPPDATA");
+            if (localAppData != null && !localAppData.isBlank()) {
+                addSquirrelAppDirs(Path.of(localAppData, "AnthropicClaude"), candidates);
+                candidates.add(Path.of(localAppData, "Programs", "Claude"));
+                candidates.add(Path.of(localAppData, "Programs", "Anthropic", "Claude"));
+            }
+            for (String pfKey : List.of("ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)")) {
+                String pf = env == null ? null : env.get(pfKey);
+                if (pf != null && !pf.isBlank()) {
+                    candidates.add(Path.of(pf, "Claude"));
+                    candidates.add(Path.of(pf, "Anthropic", "Claude"));
+                }
+            }
+        } else {
+            if (homePath != null) {
+                candidates.add(homePath.resolve("Applications").resolve("Claude.app"));
+            }
+            candidates.add(Path.of("/Applications/Claude.app"));
+            candidates.add(Path.of("/opt/Claude"));
+            candidates.add(Path.of("/usr/share/claude-desktop"));
+        }
+        for (Path root : candidates) {
+            String found = findNamedDesktopExecutableAt(root, "Claude", "claude", windows);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static void addSquirrelAppDirs(Path squirrelRoot, List<Path> candidates) {
+        if (squirrelRoot == null || !Files.isDirectory(squirrelRoot)) {
+            return;
+        }
+        try (Stream<Path> entries = Files.list(squirrelRoot)) {
+            entries.filter(Files::isDirectory)
+                    .filter(d -> d.getFileName().toString().toLowerCase(Locale.ROOT).startsWith("app-"))
+                    .sorted(Comparator.reverseOrder())
+                    .limit(4)
+                    .forEach(candidates::add);
+        } catch (IOException ignored) {
+            // Best effort
+        }
+        candidates.add(squirrelRoot);
+    }
+
+    private static String findNamedDesktopExecutableAt(Path candidate, String properName, String lowerName, boolean windows) {
+        if (candidate == null || !Files.exists(candidate)) {
+            return null;
+        }
+        if (Files.isRegularFile(candidate)) {
+            String fileLower = candidate.getFileName().toString().toLowerCase(Locale.ROOT);
+            if ((fileLower.equals(lowerName + ".exe") || fileLower.equals(lowerName) || fileLower.equals(lowerName + "-desktop"))
+                    && isRunnableBinary(candidate.toFile(), candidate.getFileName().toString(), windows)) {
+                return candidate.toAbsolutePath().normalize().toString();
+            }
+            return null;
+        }
+        if (!Files.isDirectory(candidate)) {
+            return null;
+        }
+        String dirName = candidate.getFileName() == null ? "" : candidate.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (dirName.endsWith(".app")
+                && (Files.isRegularFile(candidate.resolve("Contents").resolve("MacOS").resolve(properName))
+                || Files.isDirectory(candidate.resolve("Contents").resolve("Resources")))) {
+            return candidate.toAbsolutePath().normalize().toString();
+        }
+        List<Path> probes = windows
+                ? List.of(
+                        candidate.resolve(properName + ".exe"),
+                        candidate.resolve(lowerName + ".exe"))
+                : List.of(
+                        candidate.resolve(properName),
+                        candidate.resolve(lowerName + "-desktop"),
+                        candidate.resolve("Contents").resolve("MacOS").resolve(properName));
+        for (Path probe : probes) {
+            File f = probe.toFile();
+            if (f.isFile() && isRunnableBinary(f, f.getName(), windows)) {
+                return f.getAbsolutePath();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Discover an installed Antigravity Desktop App / Antigravity IDE binary or macOS {@code .app}
+     * bundle across Windows, macOS, and Linux. Kept distinct from {@link #locate(AgentProvider)} so
+     * GUI desktop executables are never accidentally invoked as the headless {@code agy} CLI.
+     */
+    public static String discoverAntigravityDesktopInstall() {
+        Optional<Path> configured = ExternalVendorPathsStore.configuredBinaryPath("agy");
+        return discoverAntigravityDesktopInstall(
+                System.getenv(), System.getProperty("user.home"), isWindows(), configured.orElse(null));
+    }
+
+    static String discoverAntigravityDesktopInstall(Map<String, String> env, String home,
+                                                    boolean windows, Path configuredPath) {
+        if (configuredPath != null) {
+            String fromConfigured = findDesktopExecutableAt(configuredPath, windows);
+            if (fromConfigured != null) {
+                return fromConfigured;
+            }
+        }
+        Path homePath = (home == null || home.isBlank()) ? null : Path.of(home);
+        List<Path> candidateRoots = new ArrayList<>();
+        if (windows) {
+            String localAppData = env == null ? null : env.get("LOCALAPPDATA");
+            if (localAppData != null && !localAppData.isBlank()) {
+                candidateRoots.add(Path.of(localAppData, "Programs", "Antigravity"));
+                candidateRoots.add(Path.of(localAppData, "Programs", "Google", "Antigravity"));
+                Path squirrelRoot = Path.of(localAppData, "Antigravity");
+                if (Files.isDirectory(squirrelRoot)) {
+                    try (Stream<Path> entries = Files.list(squirrelRoot)) {
+                        entries.filter(Files::isDirectory)
+                                .filter(d -> d.getFileName().toString().toLowerCase(Locale.ROOT).startsWith("app-"))
+                                .sorted(Comparator.reverseOrder())
+                                .limit(4)
+                                .forEach(candidateRoots::add);
+                    } catch (IOException ignored) {
+                        // Best effort
+                    }
+                    candidateRoots.add(squirrelRoot);
+                }
+            }
+            for (String pfKey : List.of("ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)")) {
+                String pf = env == null ? null : env.get(pfKey);
+                if (pf != null && !pf.isBlank()) {
+                    candidateRoots.add(Path.of(pf, "Antigravity"));
+                    candidateRoots.add(Path.of(pf, "Google", "Antigravity"));
+                }
+            }
+        } else {
+            // macOS .app bundles (user and system Applications)
+            if (homePath != null) {
+                candidateRoots.add(homePath.resolve("Applications").resolve("Antigravity.app"));
+                candidateRoots.add(homePath.resolve("Applications").resolve("Google Antigravity.app"));
+            }
+            candidateRoots.add(Path.of("/Applications/Antigravity.app"));
+            candidateRoots.add(Path.of("/Applications/Google Antigravity.app"));
+            // Linux system packages, tarballs, and user installs
+            candidateRoots.add(Path.of("/usr/share/antigravity"));
+            candidateRoots.add(Path.of("/opt/Antigravity"));
+            candidateRoots.add(Path.of("/opt/antigravity"));
+            candidateRoots.add(Path.of("/opt/google/antigravity"));
+            if (homePath != null) {
+                candidateRoots.add(homePath.resolve(".local").resolve("share").resolve("antigravity"));
+                candidateRoots.add(homePath.resolve("Antigravity"));
+                candidateRoots.add(homePath.resolve("Applications").resolve("Antigravity"));
+                candidateRoots.add(homePath.resolve(".local").resolve("bin"));
+                candidateRoots.add(homePath.resolve(".antigravity").resolve("bin"));
+                candidateRoots.add(homePath.resolve(".local").resolve("share").resolve("flatpak").resolve("exports").resolve("bin"));
+            }
+            candidateRoots.add(Path.of("/usr/bin"));
+            candidateRoots.add(Path.of("/usr/local/bin"));
+            candidateRoots.add(Path.of("/var/lib/flatpak/exports/bin"));
+            candidateRoots.add(Path.of("/snap/bin"));
+        }
+
+        for (Path root : candidateRoots) {
+            String found = findDesktopExecutableAt(root, windows);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static String findDesktopExecutableAt(Path candidate, boolean windows) {
+        if (candidate == null || !Files.exists(candidate)) {
+            return null;
+        }
+        if (Files.isRegularFile(candidate)) {
+            String lower = candidate.getFileName().toString().toLowerCase(Locale.ROOT);
+            if (lower.startsWith("antigravity") && isRunnableBinary(candidate.toFile(), candidate.getFileName().toString(), windows)) {
+                return candidate.toAbsolutePath().normalize().toString();
+            }
+            return null;
+        }
+        if (!Files.isDirectory(candidate)) {
+            return null;
+        }
+        // macOS .app bundle
+        String dirName = candidate.getFileName() == null ? "" : candidate.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (dirName.endsWith(".app") && (Files.isRegularFile(candidate.resolve("Contents").resolve("MacOS").resolve("Antigravity"))
+                || Files.isDirectory(candidate.resolve("Contents").resolve("Resources")))) {
+            return candidate.toAbsolutePath().normalize().toString();
+        }
+        List<Path> probes = windows
+                ? List.of(
+                        candidate.resolve("Antigravity.exe"),
+                        candidate.resolve("antigravity.exe"),
+                        candidate.resolve("bin").resolve("antigravity.cmd"),
+                        candidate.resolve("bin").resolve("antigravity.exe"),
+                        candidate.resolve("resources").resolve("app").resolve("bin").resolve("antigravity.cmd"))
+                : List.of(
+                        candidate.resolve("Antigravity"),
+                        candidate.resolve("antigravity"),
+                        candidate.resolve("bin").resolve("antigravity"),
+                        candidate.resolve("Contents").resolve("MacOS").resolve("Antigravity"),
+                        candidate.resolve("Contents").resolve("Resources").resolve("app").resolve("bin").resolve("antigravity"),
+                        candidate.resolve("resources").resolve("app").resolve("bin").resolve("antigravity"));
+        for (Path probe : probes) {
+            File f = probe.toFile();
+            if (f.isFile() && isRunnableBinary(f, f.getName(), windows)) {
+                return f.getAbsolutePath();
+            }
+        }
+        return null;
+    }
+
+    /** Passively read Antigravity Desktop version from package.json without launching a GUI process. */
+    static String readDesktopAppVersion(Path desktopPath) {
+        if (desktopPath == null) {
+            return "";
+        }
+        Path base = Files.isDirectory(desktopPath) ? desktopPath : desktopPath.getParent();
+        if (base == null) {
+            return "";
+        }
+        List<Path> manifests = List.of(
+                base.resolve("resources").resolve("app").resolve("package.json"),
+                base.resolve("Contents").resolve("Resources").resolve("app").resolve("package.json"),
+                base.resolve("package.json"));
+        for (Path manifest : manifests) {
+            if (!Files.isRegularFile(manifest)) {
+                continue;
+            }
+            try {
+                JsonNode node = MAPPER.readTree(manifest.toFile());
+                String ver = node.path("version").asText("").trim();
+                if (!ver.isEmpty()) {
+                    return "desktop " + ver;
+                }
+            } catch (Exception ignored) {
+                // Best effort
+            }
+        }
+        return "";
     }
 
     private static void addVersionedSubdirs(Path parent, String childRelative, Set<Path> out) {
