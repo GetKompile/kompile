@@ -73,51 +73,49 @@ class Cuda131ContractTest(unittest.TestCase):
         self.assertEqual("nd4j-cuda-12.9", values(dist_config("cuda"))[0])
         self.assertNotEqual(0, dist_config("cuda", "--cuda-version", "99.0").returncode)
 
-    def test_no_unattested_13_helpers_but_old_helpers_still_work(self):
+    def test_cuda_helpers_work_across_all_supported_lines(self):
         for version in ("12.6", "12.9", "13.1"):
             for helper in ("compile", "cudnn"):
                 with self.subTest(version=version, helper=helper):
                     result = dist_config("cli-only", "--platform", "linux-x86_64",
                                          "--backend-profile", f"cuda-{version}-{helper}")
-                    if version == "13.1":
-                        self.assertNotEqual(0, result.returncode)
-                        self.assertIn("Unsupported backend profile", result.stderr)
-                    else:
-                        self.assertEqual(0, result.returncode, result.stderr)
-                        self.assertEqual(f"linux-x86_64-{helper}", values(result)[3])
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertEqual(f"linux-x86_64-{helper}", values(result)[3])
 
-    def test_catalog_and_resolvers_keep_13_plain(self):
+    def test_catalog_and_resolvers_support_13_plain_cudnn_and_compile(self):
         result = shell(r'''
 source "$1"
-for platform in linux-arm64-cuda-13.1 linux-x86_64-cuda-13.1; do
+for platform in linux-arm64-cuda-13.1 linux-arm64-cuda-13.1-compile linux-arm64-cuda-13.1-cudnn linux-x86_64-cuda-13.1 linux-x86_64-cuda-13.1-compile linux-x86_64-cuda-13.1-cudnn; do
     kompile_validate_platform "$platform"
     _resolve_backend_from_platform "$platform"
     _resolve_javacpp_platform "$platform"
     _resolve_sdk_classifier "$platform"
 done
-if kompile_validate_platform linux-arm64-cuda-13.1-compile; then exit 90; fi
-if kompile_validate_platform linux-arm64-cuda-13.1-cudnn; then exit 91; fi
 ''', "contract", COMMON)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual([
             "cuda|13.1|cuda-13.1", "linux-arm64", "linux-arm64",
+            "cuda|13.1|cuda-13.1-compile", "linux-arm64", "linux-arm64-compile",
+            "cuda|13.1|cuda-13.1-cudnn", "linux-arm64", "linux-arm64-cudnn",
             "cuda|13.1|cuda-13.1", "linux-x86_64", "linux-x86_64",
-        ], result.stdout.splitlines()[:6])
+            "cuda|13.1|cuda-13.1-compile", "linux-x86_64", "linux-x86_64-compile",
+            "cuda|13.1|cuda-13.1-cudnn", "linux-x86_64", "linux-x86_64-cudnn",
+        ], result.stdout.splitlines())
 
     def test_sdk_collection_selects_13_artifacts_and_current_group(self):
         source = COMMON.read_text()
         selection = source.split("  local -a sdk_artifact_ids\n", 1)[1].split(
             '  for namespace in "${sdk_namespaces[@]}";', 1)[0]
         # This isolated case block performs only array/variable assignments.
-        result = shell('select_sdk() {\nlocal platform=linux-arm64-cuda-13.1\n' + selection +
+        result = shell('select_sdk() {\nlocal platform=linux-arm64-cuda-13.1-compile\n' + selection +
                        '\nprintf "%s\\n" "${sdk_artifact_ids[@]}" "${sdk_namespaces[@]}"\n}\nselect_sdk')
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual([
             "nd4j-cuda-13.1", "nd4j-cuda-13.1-preset", "nd4j-cuda-13.1-platform",
             "org/eclipse/deeplearning4j",
         ], result.stdout.splitlines())
-        self.assertIn("cuda-13.1) backend_artifact=nd4j-cuda-13.1 ;;", source)
-        self.assertIn("*cuda-13.1) args+=(--cuda-version 13.1) ;;", source)
+        self.assertIn("cuda-13.1*) backend_artifact=nd4j-cuda-13.1 ;;", source)
+        self.assertIn("*cuda-13.1*) args+=(--cuda-version 13.1) ;;", source)
 
     def test_cli_only_does_not_require_separate_sdx_packages(self):
         validator = ROOT / "kompile-dist/src/main/build/validate-sdx-assets.sh"
@@ -128,7 +126,7 @@ if kompile_validate_platform linux-arm64-cuda-13.1-cudnn; then exit 91; fi
                        "contract", validator)
         self.assertEqual(0, result.returncode, result.stderr)
 
-    def test_pom_profile_pins_redist_without_classifier_extension(self):
+    def test_pom_profile_pins_redist_and_helpers_across_cuda_lines(self):
         ns = {"m": "http://maven.apache.org/POM/4.0.0"}
         pom = ET.parse(ROOT / "pom.xml")
         profiles = {p.findtext("m:id", namespaces=ns): p
@@ -143,8 +141,11 @@ if kompile_validate_platform linux-arm64-cuda-13.1-cudnn; then exit 91; fi
         self.assertEqual("", props.findtext("m:javacpp.platform.extension", namespaces=ns))
         self.assertEqual("${javacpp.platform}-cuda-13.1", props.findtext(
             "m:kompile.distribution.platform.classifier", namespaces=ns))
-        self.assertNotIn("backend-cuda-13.1-compile", profiles)
-        for version in ("12.6", "12.9"):
+        compile_props = profiles["backend-cuda-13.1-compile"].find("m:properties", ns)
+        self.assertEqual("-compile", compile_props.findtext("m:javacpp.platform.extension", namespaces=ns))
+        self.assertEqual("${javacpp.platform}-cuda-13.1-compile", compile_props.findtext(
+            "m:kompile.distribution.platform.classifier", namespaces=ns))
+        for version in ("12.6", "12.9", "13.1"):
             for suffix in ("", "-cudnn", "-compile"):
                 self.assertIn(f"backend-cuda-{version}{suffix}", profiles)
 

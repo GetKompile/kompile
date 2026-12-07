@@ -31,6 +31,10 @@ on:
         description: Comma-separated platform ids to build (linux-x86_64, linux-arm64, windows-x86_64, macosx-arm64, or any for cli-harness/contextual-intelligence)
         type: string
         default: linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64
+      backend_profile:
+        description: Optional backend profile passed to build-dist.sh --backend-profile (e.g. cuda-13.1-compile, cuda-12.9-compile, cpu-compile)
+        type: string
+        default: ''
       variants:
         description: Comma-separated DL4J release classifiers, or all; builds one distribution per classifier instead of distribution and platforms
         type: string
@@ -75,6 +79,11 @@ on:
         required: true
         type: string
         default: linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64
+      backend_profile:
+        description: Optional backend profile passed to build-dist.sh --backend-profile (e.g. cuda-13.1-compile)
+        required: false
+        type: string
+        default: ''
       variants:
         description: Comma-separated DL4J release classifiers, or all (replaces distribution and platforms)
         required: false
@@ -103,6 +112,7 @@ jobs:
       version: ${{ steps.request.outputs.version }}
       distribution: ${{ steps.request.outputs.distribution }}
       platforms: ${{ steps.request.outputs.platforms }}
+      backend_profile: ${{ steps.request.outputs.backend_profile }}
       matrix: ${{ steps.request.outputs.matrix }}
       variants: ${{ steps.plan.outputs.variants }}
       variant_matrix: ${{ steps.plan.outputs.variant_matrix }}
@@ -120,10 +130,16 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
           REQUESTED_DISTRIBUTION: ${{ inputs.distribution }}
           REQUESTED_PLATFORMS: ${{ inputs.platforms }}
+          REQUESTED_BACKEND_PROFILE: ${{ inputs.backend_profile }}
         run: |
           set -euo pipefail
           if [[ ! "${REQUESTED_VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
             echo "Invalid version: ${REQUESTED_VERSION}" >&2
+            exit 2
+          fi
+          BACKEND_PROFILE="${REQUESTED_BACKEND_PROFILE//[[:space:]]/}"
+          if [ -n "${BACKEND_PROFILE}" ] && [[ ! "${BACKEND_PROFILE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "Invalid backend_profile: ${BACKEND_PROFILE}" >&2
             exit 2
           fi
           case "${REQUESTED_DISTRIBUTION}" in
@@ -191,8 +207,9 @@ jobs:
           echo "version=${REQUESTED_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "distribution=${REQUESTED_DISTRIBUTION}" >> "${GITHUB_OUTPUT}"
           echo "platforms=${platforms}" >> "${GITHUB_OUTPUT}"
+          echo "backend_profile=${BACKEND_PROFILE}" >> "${GITHUB_OUTPUT}"
           echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
-          echo "Java distribution request: ${REQUESTED_DISTRIBUTION} on ${platforms}"
+          echo "Java distribution request: ${REQUESTED_DISTRIBUTION} on ${platforms}${BACKEND_PROFILE:+ (backend=${BACKEND_PROFILE})}"
 
       - name: Check out the classifier matrix and build scripts
         if: inputs.variants != ''
@@ -301,6 +318,7 @@ jobs:
           VERSION: ${{ needs.validate.outputs.version }}
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
+          BACKEND_PROFILE: ${{ needs.validate.outputs.backend_profile }}
           CYPRESS_INSTALL_BINARY: "0"
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
           npm_config_audit: "false"
@@ -320,17 +338,22 @@ jobs:
           export GRAALVM_HOME="${JAVA_HOME}"
           export KOMPILE_JAVA="${JAVA_HOME}/bin/java"
           export OUTPUT_DIR="${RUNNER_TEMP}/kompile-java-dist"
-          ./build-dist.sh "${VARIANT}" \
-            --jars-only \
-            --skip-maven-install \
-            --version "${VERSION}" \
-            --platform "${PLATFORM}" \
+          DIST_ARGS=(
+            "${VARIANT}"
+            --jars-only
+            --skip-maven-install
+            --version "${VERSION}"
+            --platform "${PLATFORM}"
             --output-dir "${OUTPUT_DIR}"
-          classifier="${VARIANT}-${PLATFORM}"
-          base="kompile-dist-${VERSION}-${classifier}"
-          archive="${OUTPUT_DIR}/${base}.zip"
-          checksum="${archive}.sha256"
+          )
+          if [ -n "${BACKEND_PROFILE}" ]; then
+            DIST_ARGS+=(--backend-profile "${BACKEND_PROFILE}")
+          fi
+          ./build-dist.sh "${DIST_ARGS[@]}"
+          archive="$(find "${OUTPUT_DIR}" -maxdepth 1 -type f -name "kompile-dist-${VERSION}-${VARIANT}-*.zip" | head -n 1)"
           test -f "${archive}"
+          base="$(basename "${archive}" .zip)"
+          checksum="${archive}.sha256"
           test -f "${checksum}"
           echo "archive=${archive}" >> "${GITHUB_OUTPUT}"
           echo "checksum=${checksum}" >> "${GITHUB_OUTPUT}"

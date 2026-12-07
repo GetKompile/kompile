@@ -569,6 +569,15 @@ select_download_url() {
     local lanes=("${RELEASE_PLATFORM}")
     if [ "${variant}" = "contextual-intelligence" ]; then
         lanes=("any" "${RELEASE_PLATFORM}")
+    elif [ "${variant}" = "local-runtime" ]; then
+        # Prefer the -compile (Triton/optimized) lane by default where published,
+        # falling back to the plain lane when a backend has no -compile artifact.
+        case "${RELEASE_PLATFORM}" in
+            *-compile|*-cudnn|*-zluda*)
+                lanes=("${RELEASE_PLATFORM}") ;;
+            *)
+                lanes=("${RELEASE_PLATFORM}-compile" "${RELEASE_PLATFORM}") ;;
+        esac
     elif [ "${variant}" = "cli-harness" ] && [ -z "${BACKEND_PROFILE}" ]; then
         case "${HARNESS_TIER}" in
             native) lanes=("${RELEASE_PLATFORM}") ;;
@@ -640,6 +649,13 @@ else
     DOWNLOAD_URL="${_DL_REST#*|}"
     ARCHIVE_NAME="kompile-dist-${VERSION}-${VARIANT}-${SELECTED_LANE}.${ARCHIVE_EXT}"
     DISTRIBUTION_CLASSIFIER="${VARIANT}-${SELECTED_LANE}"
+    if [ "${VARIANT}" = "local-runtime" ] && [ "${SELECTED_LANE}" = "${RELEASE_PLATFORM}-compile" ]; then
+        case "${BACKEND_PROFILE}" in
+            ""|cpu) BACKEND_PROFILE="cpu-compile" ;;
+            *-compile) ;;
+            *) BACKEND_PROFILE="${BACKEND_PROFILE}-compile" ;;
+        esac
+    fi
 fi
 if [ "${UPDATE_MODE}" = true ] && [ "${ARCHIVE_EXT}" != "zip" ]; then
     echo "Managed updates require a ZIP archive so link-free extraction can be validated safely" >&2
