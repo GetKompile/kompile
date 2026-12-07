@@ -13,11 +13,6 @@ import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatChipsModule } from '@angular/material/chips';
 import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
-import {
-  WorkspaceFolderDialogComponent,
-  WorkspaceFolderDialogData,
-  WorkspaceFolderDialogResult
-} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
@@ -26,6 +21,11 @@ import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatTabsModule } from '@angular/material/tabs';
 import { finalize } from 'rxjs/operators';
+import {
+  WorkspaceFolderDialogComponent,
+  WorkspaceFolderDialogData,
+  WorkspaceFolderDialogResult
+} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import {
   BlobStoresResponse,
   DiscoveredBackend,

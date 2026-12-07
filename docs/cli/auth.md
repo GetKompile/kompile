@@ -66,6 +66,42 @@ kompile auth list
 kompile auth logout anthropic work
 ```
 
+## Configuring integrations from the chat harness
+
+You can configure all external integrations (Google, Microsoft, Notion, Reddit, Atlassian, Slack, Discord, Email/IMAP, Obsidian/NoteSync, and all 11 ERP connectors) directly inside `kompile chat` or the Web Chat Harness (`kompile chat --web`) without switching to separate admin or crawl web apps:
+
+### Web Chat Harness (`kompile chat --web`)
+
+Open **Connections → Provider Accounts & Sign-In** (or type `/integrations login <provider>`, `/integrations erp`, or `/integrations obsidian-token <name>` in Web Chat). The dialog is organized into four tabs backed by `kompile auth`:
+
+- **LLM Providers** — native CLI logins (`agy`, `claude-code`), OAuth, and API keys for chat models.
+- **Integrations** — Google (Gmail/Drive/Docs), Microsoft (OneDrive/Outlook), Notion, Reddit, Atlassian (Jira/Confluence), Slack, Discord (Bot Token), and Email (IMAP App Password):
+  - **OAuth App Registration card** — register and clear `clientId`, masked `clientSecret`, and Azure `tenantId` (`~/.kompile/config/oauth-clients.json`) with setup hints and a copyable redirect URI (`http://127.0.0.1:1456/oauth/callback` for exact-redirect providers).
+  - **Interactive OAuth sign-in** — if an OAuth app registration is missing when starting sign-in, the dialog prompts inline (secret masked) before opening the authorization URL.
+  - **Static tokens** — store Notion Internal Integration tokens, Atlassian API tokens, Slack bot/user tokens, Discord bot tokens, or IMAP app passwords locally in `CredentialStore` (resolved automatically by local `crawl_documents` runs).
+- **Obsidian** — manage local Obsidian vault profiles (`~/.kompile/config/obsidian-vaults.json`, with optional Local REST API tokens stored encrypted in `CredentialStore` under `obsidian-rest`), plus live **Crawl Manager NoteSync Server** toggles (`obsidianEnabled`, `obsidianFileWatchEnabled`, `notionEnabled`, `schedulerEnabled`, `schedulerCheckIntervalMs`) and per-connection **Test / Pull / Sync** controls via `/api/agents/chat/integrations/*`.
+- **ERP** — create and remove named local ERP connections across all 11 supported profiles (`SAP_NETWEAVER`, `ODATA`, `DYNAMICS365`, `NETSUITE`, `ODOO`, `SALESFORCE`, `ORACLE_FUSION`, `ORACLE_EBS`, `JD_EDWARDS`, `INFOR_MONGOOSE`, `ACUMATICA`).
+
+### CLI Chat REPL (`/integrations`)
+
+```text
+/integrations                                     # Readiness across OAuth, tokens, Obsidian, ERP & NoteSync
+/integrations guide reddit                        # Redirect URI, required fields & setup instructions
+/integrations client reddit                       # Masked terminal prompt for OAuth clientId/clientSecret
+/integrations login reddit                        # OAuth login (prompts for client registration if missing)
+/integrations token discord                       # Masked prompt for local Discord bot token (or email/slack/notion/atlassian)
+/integrations erp                                 # Interactive named ERP connection wizard
+/integrations obsidian set work path=/notes/work watch=true interval=15
+/integrations obsidian-token work                 # Masked prompt for Obsidian Local REST API token
+/integrations sync-config obsidian=true watch=true
+/integrations sync-connections 1
+/integrations sync-trigger 7 --pull-only --yes
+```
+
+### Non-secret MCP tool (`integrations`)
+
+Agents inside the harness can call the **`integrations`** MCP tool (`status`, `oauth_guide`, `obsidian_list`, `obsidian_configure`, `obsidian_remove`, `erp_list`, `sync_config`, `sync_connections`, `sync_test`, `sync_trigger`) to check integration readiness before running `crawl_documents`, configure non-secret Obsidian vault paths, and manage Crawl Manager NoteSync. By design, secrets, passwords, and tokens are never accepted or returned by MCP tool calls.
+
 ## Channel providers
 
 The quickest path is interactive: `kompile auth channel login` with no arguments walks through

@@ -71,6 +71,18 @@
             <version>${nd4j.version}</version>
             <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
         </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>javacpp</artifactId>
+            <version>${javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>openblas</artifactId>
+            <version>${openblas.version}-${javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
 
 
         <!-- SameDiff ONNX Import -->
@@ -78,6 +90,16 @@
             <groupId>org.eclipse.deeplearning4j</groupId>
             <artifactId>samediff-import-onnx</artifactId>
             <version>${nd4j.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>onnx-platform</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.bytedeco</groupId>
+                    <artifactId>javacpp-platform</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <!-- Utilities -->

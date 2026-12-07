@@ -91,6 +91,7 @@ SDX_ASSETS_DIR="${KOMPILE_SDX_ASSETS_DIR:-}"
 CUDA_VERSION="${KOMPILE_CUDA_VERSION:-12.9}"
 INSTALL_MAVEN=true
 ARCHIVE_FORMAT="${KOMPILE_ARCHIVE_FORMAT:-both}"   # both | zip | tar.gz
+MAVEN_THREADS="${KOMPILE_MAVEN_THREADS:-1C}"
 BACKEND_PROFILE_OVERRIDE=""
 SDK_CLASSIFIER_OVERRIDE=""
 DISTRIBUTION_CLASSIFIER_OVERRIDE=""
@@ -345,6 +346,20 @@ case "${VARIANT}" in
         ND4J_BACKEND="nd4j-native"
         KOMPILE_BACKEND_PROFILE="cpu"
         ;;
+    contextual-intelligence)
+        # Downloadable backend-agnostic companion overlay for slim cli-harness / local-runtime
+        # installs: supplies lib/kompile-contextual-intelligence.jar + bin/kompile-contextual-intelligence
+        # (graphs, schemas, ontologies, OWL entailment traces, probabilistic/logical reasoning).
+        JARS_ONLY=true
+        CLI_NATIVE=false
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        CONTEXTUAL_INTELLIGENCE_COMPANION=true
+        ;;
     cli-remote)
         # Model-free remote request CLI only. No chat handoff, no backend, no
         # local serving: the executable talks to remote Chat Completions over
@@ -596,6 +611,15 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
     echo ""
 
     BUILD_CMD=("${MVN}" clean install -DskipTests "${MAVEN_BUILD_ARGS[@]}")
+    if [ -n "${MAVEN_THREADS}" ]; then
+        if [[ ! "${MAVEN_THREADS}" =~ ^[0-9]+(\.[0-9]+)?C?$ ]]; then
+            echo "ERROR: invalid KOMPILE_MAVEN_THREADS value: ${MAVEN_THREADS}" >&2
+            exit 1
+        fi
+        if [ "${MAVEN_THREADS}" != "1" ]; then
+            BUILD_CMD+=(-T "${MAVEN_THREADS}")
+        fi
+    fi
     JAVA_BUILD_MODULES=""
     JAVA_BUILD_ALSO_MAKE=false
     case "${VARIANT}" in

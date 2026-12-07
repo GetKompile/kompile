@@ -22,11 +22,6 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
-import {
-  WorkspaceFolderDialogComponent,
-  WorkspaceFolderDialogData,
-  WorkspaceFolderDialogResult
-} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
@@ -37,6 +32,11 @@ import { ToolCallChartComponent } from '@shared/components/tool-call-chart/tool-
 import { ToolUsageDetailsComponent } from '../tool-usage-details/tool-usage-details.component';
 import { CostReportComponent } from '../cost-report/cost-report.component';
 import { DashboardReportComponent } from '../dashboard-report/dashboard-report.component';
+import {
+  WorkspaceFolderDialogComponent,
+  WorkspaceFolderDialogData,
+  WorkspaceFolderDialogResult
+} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import {
   HarnessReportCommandResult, InsightsSettings, InsightsSettingsView, InsightsTopicReport, LocalAgentChatService
 } from '@shared/services/local-agent-chat.service';

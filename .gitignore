@@ -92,6 +92,10 @@ convert_pytorch*.py
 .kompile/
 **/.kompile/
 
+# External agent local state
+.qwen/
+**/.qwen/
+
 # State the stack writes when it is run against the repo checkout itself. Generated projects
 # (kompile-fpna-v*) keep their own copies of these and those ARE tracked — the rules below are
 # root-anchored so they only exclude the dev box's working state, not a project's contents.

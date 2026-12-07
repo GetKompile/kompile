@@ -128,6 +128,7 @@ class MainPersonaBoundaryTest {
     void classifiesEverythingItMounts() {
         Set<String> classified = new TreeSet<>();
         classified.addAll(PersonaSurfaces.ADMIN);
+        classified.addAll(PersonaSurfaces.GRAPH_EXTRACTION);
         classified.addAll(PersonaSurfaces.SHARED);
         classified.addAll(PersonaSurfaces.LIBRARY_UNSCOPED);
         classified.addAll(PersonaSurfaces.LIBRARY_OVERLAPS);
@@ -152,6 +153,8 @@ class MainPersonaBoundaryTest {
     void doesNotMountCrawlSurface() {
         SortedSet<String> leaked = PersonaApiSurface.matching(mounted, PersonaSurfaces.CRAWL);
         leaked.removeAll(PersonaSurfaces.LIBRARY_OVERLAPS);
+        // kompile-app-web-graph-extraction is shared between Crawl, Contextual Intelligence, and Admin.
+        leaked.removeAll(PersonaSurfaces.GRAPH_EXTRACTION);
         assertTrue(leaked.isEmpty(),
                 "The admin console is serving crawl-manager APIs. kompile-app-web-crawl has "
                         + "re-entered its classpath: " + leaked);

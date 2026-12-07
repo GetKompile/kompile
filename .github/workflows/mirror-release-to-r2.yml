@@ -10,7 +10,10 @@
 # Assets stream through the runner one at a time, so disk use is bounded by the
 # largest asset. Every download must match the size GitHub lists, and an asset
 # with a <asset>.sha256 sidecar must match that digest before it is uploaded.
-# A listing then confirms every asset is in the bucket at its release size.
+# When a previous manifest.json and bucket listing already hold an asset and
+# its <asset>.sha256 sidecar at the exact same size and digest, only the tiny
+# sidecar is fetched and the unchanged asset is reused in place. A final
+# listing then confirms every asset is in the bucket at its release size.
 # manifest.json (tag, commit, and name/size/sha256 per asset) is uploaded only
 # after that, so its presence means the whole release landed. Objects already
 # under the prefix are overwritten, never deleted.
@@ -130,43 +133,100 @@ jobs:
             exit 1
           fi
 
+          # Inspect what is already under this release prefix so assets with a
+          # .sha256 sidecar whose size and verified digest match both the bucket
+          # and the prior manifest do not need to be re-downloaded or re-uploaded.
+          declare -A REMOTE_BEFORE=() PRIOR_SIZE=() PRIOR_SHA256=()
+          r2 s3api list-objects-v2 --bucket "${R2_BUCKET}" --prefix "${PREFIX}/" --delimiter / \
+            --query 'Contents[].[Key, Size]' --output text > "${WORK}/listing-before.tsv"
+          while IFS=$'\t' read -r KEY BYTES; do
+            if [ "${KEY}" != None ]; then
+              REMOTE_BEFORE[${KEY#"${PREFIX}/"}]="${BYTES}"
+            fi
+          done < "${WORK}/listing-before.tsv"
+          if [ -n "${REMOTE_BEFORE[manifest.json]:-}" ] \
+              && r2 s3 cp "s3://${R2_BUCKET}/${PREFIX}/manifest.json" "${WORK}/prior-manifest.json" \
+                --only-show-errors --no-progress 2>/dev/null \
+              && jq -e '.assets | type == "array"' "${WORK}/prior-manifest.json" >/dev/null 2>&1; then
+            while IFS=$'\t' read -r PNAME PBYTES PSHA; do
+              PRIOR_SIZE[${PNAME}]="${PBYTES}"
+              PRIOR_SHA256[${PNAME}]="${PSHA,,}"
+            done < <(jq -r '.assets[]
+              | select((.name | type == "string") and (.size | type == "number") and (.sha256 | type == "string"))
+              | [.name, (.size | tostring), .sha256] | @tsv' "${WORK}/prior-manifest.json")
+          fi
+
           ROWS="${WORK}/rows.tsv"
           : > "${ROWS}"
+          UPLOADED=0
+          SKIPPED=0
           for NAME in "${NAMES[@]}"; do
             # A sidecar travels with the asset it describes.
             if [[ "${NAME}" == *.sha256 && -n "${SIZE[${NAME%.sha256}]:-}" ]]; then
               continue
             fi
-            FILES=("${NAME}")
             if [ -n "${SIZE[${NAME}.sha256]:-}" ]; then
-              FILES+=("${NAME}.sha256")
-            fi
-            for FILE in "${FILES[@]}"; do
+              SIDECAR="${NAME}.sha256"
               gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
-                --pattern "${FILE}" --dir "${WORK}/assets"
-              BYTES="$(stat -c %s "${WORK}/assets/${FILE}")"
-              if [ "${BYTES}" != "${SIZE[${FILE}]}" ]; then
-                echo "ERROR: ${FILE} downloaded as ${BYTES} bytes; the release lists ${SIZE[${FILE}]}." >&2
+                --pattern "${SIDECAR}" --dir "${WORK}/assets"
+              BYTES="$(stat -c %s "${WORK}/assets/${SIDECAR}")"
+              if [ "${BYTES}" != "${SIZE[${SIDECAR}]}" ]; then
+                echo "ERROR: ${SIDECAR} downloaded as ${BYTES} bytes; the release lists ${SIZE[${SIDECAR}]}." >&2
                 exit 1
               fi
-              DIGEST[${FILE}]="$(sha256sum "${WORK}/assets/${FILE}" | cut -d' ' -f1)"
-            done
-            if [ "${#FILES[@]}" -eq 2 ]; then
+              DIGEST[${SIDECAR}]="$(sha256sum "${WORK}/assets/${SIDECAR}" | cut -d' ' -f1)"
               EXPECTED=""
               LISTED=""
-              read -r EXPECTED LISTED < "${WORK}/assets/${NAME}.sha256" || true
+              read -r EXPECTED LISTED < "${WORK}/assets/${SIDECAR}" || true
               LISTED="${LISTED%$'\r'}"
               LISTED="${LISTED#\*}"
-              if [ "${EXPECTED,,}" != "${DIGEST[${NAME}]}" ] || [ "${LISTED##*/}" != "${NAME}" ]; then
-                echo "ERROR: ${NAME} does not match ${NAME}.sha256." >&2
+              if [[ ! "${EXPECTED,,}" =~ ^[0-9a-f]{64}$ ]] || [ "${LISTED##*/}" != "${NAME}" ]; then
+                echo "ERROR: ${NAME} does not match ${SIDECAR}." >&2
                 exit 1
               fi
+              if [ "${REMOTE_BEFORE[${NAME}]:-}" = "${SIZE[${NAME}]}" ] \
+                  && [ "${PRIOR_SIZE[${NAME}]:-}" = "${SIZE[${NAME}]}" ] \
+                  && [ "${PRIOR_SHA256[${NAME}]:-}" = "${EXPECTED,,}" ] \
+                  && [ "${REMOTE_BEFORE[${SIDECAR}]:-}" = "${SIZE[${SIDECAR}]}" ] \
+                  && [ "${PRIOR_SIZE[${SIDECAR}]:-}" = "${SIZE[${SIDECAR}]}" ] \
+                  && [ "${PRIOR_SHA256[${SIDECAR}]:-}" = "${DIGEST[${SIDECAR}]}" ]; then
+                DIGEST[${NAME}]="${EXPECTED,,}"
+                printf '%s\t%s\t%s\n' "${NAME}" "${SIZE[${NAME}]}" "${DIGEST[${NAME}]}" >> "${ROWS}"
+                printf '%s\t%s\t%s\n' "${SIDECAR}" "${SIZE[${SIDECAR}]}" "${DIGEST[${SIDECAR}]}" >> "${ROWS}"
+                rm -f "${WORK}/assets/${SIDECAR}"
+                SKIPPED=$((SKIPPED + 2))
+                continue
+              fi
+              gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+                --pattern "${NAME}" --dir "${WORK}/assets"
+              BYTES="$(stat -c %s "${WORK}/assets/${NAME}")"
+              if [ "${BYTES}" != "${SIZE[${NAME}]}" ]; then
+                echo "ERROR: ${NAME} downloaded as ${BYTES} bytes; the release lists ${SIZE[${NAME}]}." >&2
+                exit 1
+              fi
+              DIGEST[${NAME}]="$(sha256sum "${WORK}/assets/${NAME}" | cut -d' ' -f1)"
+              if [ "${EXPECTED,,}" != "${DIGEST[${NAME}]}" ]; then
+                echo "ERROR: ${NAME} does not match ${SIDECAR}." >&2
+                exit 1
+              fi
+              FILES=("${NAME}" "${SIDECAR}")
+            else
+              gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+                --pattern "${NAME}" --dir "${WORK}/assets"
+              BYTES="$(stat -c %s "${WORK}/assets/${NAME}")"
+              if [ "${BYTES}" != "${SIZE[${NAME}]}" ]; then
+                echo "ERROR: ${NAME} downloaded as ${BYTES} bytes; the release lists ${SIZE[${NAME}]}." >&2
+                exit 1
+              fi
+              DIGEST[${NAME}]="$(sha256sum "${WORK}/assets/${NAME}" | cut -d' ' -f1)"
+              FILES=("${NAME}")
             fi
             for FILE in "${FILES[@]}"; do
               r2 s3 cp "${WORK}/assets/${FILE}" "s3://${R2_BUCKET}/${PREFIX}/${FILE}" \
                 --only-show-errors --no-progress
               printf '%s\t%s\t%s\n' "${FILE}" "${SIZE[${FILE}]}" "${DIGEST[${FILE}]}" >> "${ROWS}"
               rm -f "${WORK}/assets/${FILE}"
+              UPLOADED=$((UPLOADED + 1))
             done
           done
 
@@ -222,4 +282,4 @@ jobs:
             echo "ERROR: ${R2_BUCKET}/${PREFIX}/manifest.json is ${REMOTE_BYTES} bytes, expected ${BYTES}." >&2
             exit 1
           fi
-          echo "Mirrored ${#NAMES[@]} assets of ${RELEASE_TAG} and manifest.json to ${R2_BUCKET}/${PREFIX}/"
+          echo "Mirrored ${#NAMES[@]} assets of ${RELEASE_TAG} (${UPLOADED} uploaded, ${SKIPPED} unchanged) and manifest.json to ${R2_BUCKET}/${PREFIX}/"
