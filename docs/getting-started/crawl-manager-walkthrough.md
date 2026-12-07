@@ -44,11 +44,9 @@ flowchart LR
 
 | Requirement | Status | Details |
 |---|---|---|
-| **Kompile `cli-harness`** | **Required** | Provides `kompile install crawl-manager`, `kompile web --app crawl-manager`, and `kompile crawl` |
-| **Java 21 runtime** | **Required** | Host JDK 21, Kompile-managed JDK, or `full` dist `runtime/` (standalone overlay sets `BUNDLE_RUNTIME=false`) |
-| **Platform match** | **Automatic** | Published per OS/arch (`linux-x86_64`, `linux-arm64`, `macosx-arm64`, `windows-x86_64`) with CPU `nd4j-native` included — no separate `local-runtime` required for CPU crawls |
-| **Memory & disk** | **Recommended** | ≥ 4 GB RAM (8 GB+ for large PDF/embedding batches; tune heap via `KOMPILE_CRAWL_HEAP=8g`) and disk space for documents, Lucene/vector indices, and `.kgraph` snapshots |
-| **Ports `8082` & `8096`** | **Default** | `:8082` HTTP UI/API (`--port <port>` to override) and `:8096` internal graph-matrix authority |
+| **Kompile CLI (`cli-harness`)** | **Required** | Provides `kompile install crawl-manager`, `kompile web --app crawl-manager`, and `kompile crawl` |
+| **Memory & disk** | **Recommended** | ≥ 4 GB RAM (8 GB+ for large PDF/embedding batches; tune memory via `KOMPILE_CRAWL_HEAP=8g`) and disk space for documents, search indices, and `.kgraph` snapshots |
+| **Ports `8082` & `8096`** | **Default** | `:8082` web UI/API (`--port <port>` to override) and `:8096` internal graph-matrix authority |
 | **LLM credentials or Model Staging (`:8090`)** | **Optional** | Needed for LLM entity/relation extraction (`--graph`) or VLM OCR on scanned PDFs |
 | **External DBs / OAuth connectors** | **Optional** | Only needed if targeting shared external stores (`pgvector`, Chroma, Vespa, Neo4j) or cloud sources (Confluence, Jira, Slack, Google Drive, S3) |
 

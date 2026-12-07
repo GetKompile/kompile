@@ -37,10 +37,8 @@ flowchart LR
 
 | Requirement | Status | Details |
 |---|---|---|
-| **Kompile `cli-harness`** | **Required** | Provides `kompile install model-staging` and `kompile manage start kompile-model-staging` |
-| **Java 21 runtime** | **Required** | Host JDK 21, Kompile-managed JDK, or `full` dist `runtime/` (standalone overlay sets `BUNDLE_RUNTIME=false`) |
-| **Platform match** | **Automatic** | Published per OS/arch (`linux-x86_64`, `linux-arm64`, `macosx-arm64`, `windows-x86_64`) with CPU `nd4j-native` included (GPU acceleration via GPU `full` dist or `lib/backends/<backend>`) |
-| **Disk space & RAM / VRAM** | **Model-dependent** | Plan for 2× the raw weight size during conversion (raw download + `.sdz`/`.sdnb` output) and RAM/VRAM matching your target model size |
+| **Kompile CLI (`cli-harness`)** | **Required** | Provides `kompile install model-staging` and `kompile manage start kompile-model-staging` |
+| **Disk space & memory** | **Model-dependent** | Plan for 2× the raw weight size during conversion (raw download + `.sdz`/`.sdnb` output) and memory matching your target model size |
 | **Port `8090`** | **Default** | Override with `--port <port>` on install or start |
 | **HuggingFace token (`HF_TOKEN`)** | **Optional** | Needed only for gated or private HuggingFace repositories |
 | **`kompile-server` (`:8080`) / Crawl Manager (`:8082`)** | **Optional** | Only needed if you want promoted models hot-reloaded into server personas or referenced by Crawl Manager |

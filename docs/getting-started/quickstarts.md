@@ -51,7 +51,7 @@ Bring an API key from a router or fast open-weight host and set it up through **
 | **[OpenRouter](./openrouter.md)** | `kompile auth login` → OpenRouter, then `kompile chat --setup` | `kompile chat --provider openrouter --model <org/model>` | Live `/v1/models` catalog, routed prompt caching + session affinity header, live `/usage` key telemetry, single-key multi-model workflows & judges |
 | **[Fireworks AI](./fireworks.md)** | `kompile auth login` → Fireworks, then `kompile chat --setup` | `kompile chat --provider fireworks --model <model>` | Live `/inference/v1/models` catalog, fast open-weight coding loops, low-latency parallel `multi_task` / `quorum_task` workers & background judges |
 | **[Together AI](./together.md)** | `kompile auth login` → Together, then `kompile chat --setup` | `kompile chat --provider together --model <model>` | Live `/v1/models` catalog, cost-effective open-weight reasoning/coding models, mixed-fleet workflow teams with frontier leads |
-| **[Local Models (`local-runtime`)](/local-models/)** | `kompile install local-runtime` → `kompile chat --setup` | `kompile chat --provider kompile-local` | First-party ND4J/DL4J CPU/GPU inference, HuggingFace GGUF downloads, lease-pooled VRAM safety, dense RAG/graph reasoning, and `kompile-peer` GPU sharing |
+| **[Local Models (`local-runtime`)](/local-models/)** | `kompile install local-runtime` → `kompile chat --setup` | `kompile chat --provider kompile-local` | Built-in local model inference, HuggingFace GGUF downloads, local RAG & `.kgraph` reasoning, and peer model sharing |
 
 ---
 

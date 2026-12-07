@@ -1,55 +1,52 @@
 # Modular Companion Apps Quickstart
 
-Kompile installs by default as a slim, zero-ML **`cli-harness`** (terminal chat, MCP server, LSP/code index, and the slim Web Harness on **`:8081`**). You never have to install the full enterprise server just to browse a knowledge graph, schedule crawls, stage models, or serve pipelines.
+Kompile installs by default with the core **`cli-harness`** (terminal chat, MCP server, code index/LSP, and the Web Harness on **`:8081`**). You never have to install the full enterprise server just to browse a knowledge graph, schedule crawls, stage models, or serve pipelines.
 
-Instead, every capability ships as an independent **companion overlay** that you can add to an existing `cli-harness` install with a single `kompile install <component>` command — and remove or upgrade independently.
+Instead, every capability ships as an independent **companion add-on** that you can add to an existing install with a single `kompile install <component>` command — and upgrade independently.
 
 ---
 
 ## Which component do I need?
 
-| Component | Install Command | Default Port / Binary | Packaging & Core Requirements | What It Gives You & Walkthrough |
-|---|---|---|---|---|
-| **Slim CLI & Web Harness** *(default)* | `install.sh` / `install.ps1` | `kompile` / `:8081` (`kompile chat --web`) | Slim native binary (or portable `any` JVM); zero ML | Interactive coding harness, MCP stdio server, multi-project Web Chat UI, embedded terminal, LSP, Enforcer, Judge, subagents, peers |
-| **Contextual Intelligence** | `kompile install contextual-intelligence` | `:8083` (`kompile web --app contextual-intelligence`) | Backend-agnostic `any` archive; requires Java 21 + local ND4J backend (`local-runtime` or `lib/backends/*` via `-Dloader.path`) | Dedicated Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), Ontologies & OWL RL Entailment Traces, Entity Extraction Controls, PSL/MEBN/FOL Reasoning, Simulation — **[Walkthrough](./contextual-intelligence-walkthrough.md)** |
-| **Crawl Manager** | `kompile install crawl-manager` | `:8082` (`kompile web --app crawl-manager`) | Platform-specific archive (CPU `nd4j-native` included); requires Java 21 | Managed document & connector crawl pool, ingestion/indexing UI, schedules, chunk/vector inspection, and live Graph-Matrix authority (`:8096`) — **[Walkthrough](./crawl-manager-walkthrough.md)** |
-| **Local ML Runtime** | `kompile install local-runtime` | In-process library (`lib/kompile-local-runtime.jar`) | Hardware-matched (CPU / CUDA / ZLUDA / MPS / Vulkan); requires Java 21 | Folder-local embeddings, dense RAG, OCR/VLMs, local `.kgraph` extraction, and local GGUF LLM inference (`kompile local-models`) — **[Walkthrough](./local-runtime-walkthrough.md)** |
-| **Model Staging** | `kompile install model-staging` | `:8090` (`bin/kompile-model-staging`) | Platform-specific archive (CPU `nd4j-native` included); requires Java 21 | Standalone model download, `ONNX`/`TF`/`Keras`/`GGUF`/`SafeTensors` → `.sdz` conversion, quantization, and model registry UI/API — **[Walkthrough](./model-staging-walkthrough.md)** |
-| **Pipeline Serving** | `kompile install pipeline-serving` *(alias: `model-serving`)* | `bin/kompile-pipeline-serving` | Platform-specific archive (CPU `nd4j-native` included); requires Java 21 | Request-scoped isolated execution worker for `UnifiedPipelineDefinition` chains (`pipeline` MCP tool) — **[Walkthrough](./pipeline-serving-walkthrough.md)** |
-| **Full Platform (`kompile-server`)** | `install.sh --variant full` | `:8080` (`bin/kompile-server`) + all personas | Full multi-process distribution (includes bundled Java runtime) | Admin console (`/data`, `/developer`, `/agents`, `/enforcer`, GPU/subprocess ops), team channels, external DB connectors (`pgvector`, Neo4j, Vespa) |
+| Component | Install Command | Default Port / Binary | What It Gives You & Walkthrough |
+|---|---|---|---|
+| **CLI & Web Harness** *(default)* | `install.sh` / `install.ps1` | `kompile` / `:8081` (`kompile chat --web`) | Interactive coding harness, MCP server, multi-project Web Chat UI, embedded terminal, LSP, Enforcer, Judge, subagents, peers |
+| **Contextual Intelligence** | `kompile install contextual-intelligence` | `:8083` (`kompile web --app contextual-intelligence`) | Dedicated Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), Ontologies & OWL RL Entailment Traces, Entity Extraction Controls, PSL/MEBN/FOL Reasoning, Simulation — **[Walkthrough](./contextual-intelligence-walkthrough.md)** |
+| **Crawl Manager** | `kompile install crawl-manager` | `:8082` (`kompile web --app crawl-manager`) | Managed document & connector crawl pool, ingestion/indexing UI, schedules, chunk/vector inspection, and live Graph-Matrix authority (`:8096`) — **[Walkthrough](./crawl-manager-walkthrough.md)** |
+| **Local Runtime** | `kompile install local-runtime` | Built-in local engine | Folder-local embeddings, dense RAG, OCR/VLMs, local `.kgraph` extraction, and local GGUF LLM inference (`kompile local-models`) — **[Walkthrough](./local-runtime-walkthrough.md)** |
+| **Model Staging** | `kompile install model-staging` | `:8090` (`bin/kompile-model-staging`) | Standalone model download, format conversion (`ONNX`/`TF`/`Keras`/`GGUF`/`SafeTensors` → `.sdz`), quantization, and model registry UI/API — **[Walkthrough](./model-staging-walkthrough.md)** |
+| **Pipeline Serving** | `kompile install pipeline-serving` *(alias: `model-serving`)* | `bin/kompile-pipeline-serving` | Isolated execution worker for `UnifiedPipelineDefinition` chains (`pipeline` MCP tool) — **[Walkthrough](./pipeline-serving-walkthrough.md)** |
+| **Full Platform (`kompile-server`)** | `install.sh --variant full` | `:8080` (`bin/kompile-server`) + all personas | Admin console (`/data`, `/developer`, `/agents`, `/enforcer`), team channels, external DB connectors (`pgvector`, Neo4j, Vespa) |
 
 > [!TIP]
-> **Every companion can also be overlaid directly via `install.sh`:**
+> **Every companion can also be added directly via `install.sh`:**
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --variant contextual-intelligence
 > ```
-> Valid companion variants are `contextual-intelligence`, `crawl-manager`, `local-runtime`, `model-staging`, and `pipeline-serving`. Overlay mode preserves your existing `cli-harness` install, config, and credentials.
+> Valid companion variants are `contextual-intelligence`, `crawl-manager`, `local-runtime`, `model-staging`, and `pipeline-serving`. Overlay mode preserves your existing install, config, and credentials.
 
 ---
 
 ## Quickstart 1: Contextual Intelligence (`:8083`)
 
-Use **Contextual Intelligence** when you want a dedicated browser workspace and HTTP reasoning engine for knowledge graphs, Fact Sheets, GraphRAG QA, OWL RL ontology entailment traces, entity extraction controls, and simulation — without running the full `:8080` admin console.
+Use **Contextual Intelligence** when you want a dedicated browser workspace and reasoning service for knowledge graphs, Fact Sheets, GraphRAG QA, OWL RL ontology entailment traces, entity extraction controls, and simulation — without running the full `:8080` admin console.
 
 ### 1. Install and launch
 
 ```bash
-# Downloads the backend-agnostic contextual-intelligence-any archive (~245 MB)
+# 1. Install local-runtime if you haven't already (provides local graph/reasoning compute)
+kompile install local-runtime
+
+# 2. Install Contextual Intelligence
 kompile install contextual-intelligence
 
-# Check installation status at any time
-kompile install contextual-intelligence --status
-
-# Launch the Contextual Intelligence web app on http://localhost:8083
+# 3. Launch on http://localhost:8083
 kompile web --app contextual-intelligence
 # Shorthand alias:
 kompile web --app ci
 ```
 
-You can also run the installed launcher directly (`bin/kompile-contextual-intelligence`) or pass `--port <port>` to `kompile web --app contextual-intelligence`.
-
-> [!NOTE]
-> **Local ND4J backend requirement:** Contextual Intelligence ships as a backend-agnostic `PropertiesLauncher` archive without ND4J native binaries baked in. To run it locally, install `local-runtime` (`kompile install local-runtime`) or run inside a `full` distribution with `lib/backends/*` — `kompile web --app contextual-intelligence` automatically wires `lib/kompile-local-runtime.jar` onto `-Dloader.path`. See the full **[Contextual Intelligence Walkthrough](./contextual-intelligence-walkthrough.md)** for details.
+You can check status anytime with `kompile install contextual-intelligence --status`, run the launcher directly (`bin/kompile-contextual-intelligence`), or pass `--port <port>` to `kompile web --app contextual-intelligence`. See the full **[Contextual Intelligence Walkthrough](./contextual-intelligence-walkthrough.md)** for details.
 
 ### 2. Explore the Contextual Intelligence UI (`http://localhost:8083`)
 
@@ -160,7 +157,7 @@ You do not need to memorize environment variables or edit config files to combin
 
 Across `kompile chat`, `kompile mcp-stdio`, and `kompile chat --web` (`:8081`), companion endpoints are resolved in this exact order:
 
-1. **JVM system property**: `-Dkompile.contextual-intelligence.url=...` / `-Dkompile.crawl-manager.url=...`
+1. **Configuration property**: `-Dkompile.contextual-intelligence.url=...` / `-Dkompile.crawl-manager.url=...`
 2. **Environment variable**: `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` / `KOMPILE_CRAWL_MANAGER_URL`
 3. **Managed configuration**: `contextualIntelligenceUrl` / `crawlUrl` in `~/.kompile/config/` or `<project>/config/`
 4. **Managed instance registry**: `~/.kompile/instances/` (written automatically when launched via `kompile web --app ...`)
@@ -180,9 +177,9 @@ If you or an AI agent invoke an optional tool (`graph_search`, `graph_extraction
 
 ## Per-module walkthroughs (what it does, how it works, what it requires)
 
-- **[Walkthrough: Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)** — Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), OWL RL entailment, entity extraction controls, and `-Dloader.path` / `:8096` shared authority wiring
+- **[Walkthrough: Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)** — Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), OWL RL entailment, entity extraction controls, and `:8096` shared authority wiring
 - **[Walkthrough: Crawl Manager (`:8082`)](./crawl-manager-walkthrough.md)** — crawl pool, schedules, chunk/vector inspection, subprocess isolation, and shared `:8096` graph-matrix authority
-- **[Walkthrough: Local Runtime (`local-runtime`)](./local-runtime-walkthrough.md)** — hardware-matched folder-local dense RAG, `.kgraph` reasoning, 18+ loaders, and local GGUF LLMs with zero server
+- **[Walkthrough: Local Runtime (`local-runtime`)](./local-runtime-walkthrough.md)** — folder-local dense RAG, `.kgraph` reasoning, 18+ loaders, and local open-weight models with zero server
 - **[Walkthrough: Model Staging (`:8090`)](./model-staging-walkthrough.md)** — HuggingFace downloads, `ONNX`/`TF`/`GGUF`/`SafeTensors` → `.sdz` conversion, 23-pass optimizer, PEFT/abliteration, and OpenAI `/v1` serving
 - **[Walkthrough: Pipeline Serving (`pipeline-serving`)](./pipeline-serving-walkthrough.md)** — isolated execution of versioned `SequencePipeline`, `GraphPipeline`, `VLM_DOCUMENT`, and `CHAT_MODEL` pipelines
 

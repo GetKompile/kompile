@@ -38,11 +38,9 @@ flowchart LR
 
 | Requirement | Status | Details |
 |---|---|---|
-| **Kompile `cli-harness`** | **Required** | Provides `kompile install pipeline-serving`, `kompile pipeline`, and the `pipeline` MCP tool |
-| **Java 21 runtime** | **Required** | Host JDK 21, Kompile-managed JDK, or `full` dist `runtime/` (standalone overlay sets `BUNDLE_RUNTIME=false`) |
-| **Platform match** | **Automatic** | Published per OS/arch (`linux-x86_64`, `linux-arm64`, `macosx-arm64`, `windows-x86_64`) with CPU `nd4j-native` included (GPU acceleration via GPU `full` dist or `lib/backends/<backend>`) |
-| **Model bindings (tensor pipelines only)** | **Conditional** | Local tensor pipelines (`text-model-text`, `vision-multimodel`, `VLM_DOCUMENT`) need model weights via `model_runtime` (`local-runtime` / Model Staging) or an existing `localPath` on disk. `CHAT_MODEL`-only pipelines require only a configured Kompile chat provider |
-| **RAM / VRAM** | **Model-dependent** | Sized to the largest bound step in your pipeline (isolated inside the worker process so main harness memory stays bounded) |
+| **Kompile CLI (`cli-harness`)** | **Required** | Provides `kompile install pipeline-serving`, `kompile pipeline`, and the `pipeline` MCP tool |
+| **Model bindings (local model pipelines only)** | **Conditional** | Local model pipelines (`text-model-text`, `vision-multimodel`, `VLM_DOCUMENT`) need model weights via `model_runtime` (`local-runtime` / Model Staging) or an existing `localPath` on disk. `CHAT_MODEL`-only pipelines require only a configured Kompile chat provider |
+| **Memory** | **Model-dependent** | Sized to the largest bound step in your pipeline (isolated inside the worker process so main harness memory stays bounded) |
 
 ---
 

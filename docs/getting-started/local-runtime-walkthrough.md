@@ -1,8 +1,8 @@
 # Walkthrough: Local Runtime (`local-runtime`)
 
-**Local Runtime** (`kompile-local-runtime`) is Kompile's hardware-matched in-process ML, embedding, document-crawling, and `.kgraph` reasoning overlay. It turns a slim, zero-ML `cli-harness` install into a self-contained single-machine AI, RAG, and knowledge-graph engine — **with no background server required**.
+**Local Runtime** (`kompile-local-runtime`) is Kompile's local ML, embedding, document-crawling, and `.kgraph` reasoning add-on. It turns a default `cli-harness` install into a self-contained single-machine AI, RAG, and knowledge-graph engine — **with no background server required**.
 
-It also serves as the ND4J native compute layer automatically loaded on `-Dloader.path` by **[Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)** when both are installed.
+It also provides the local compute engine automatically used by **[Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)** when both are installed.
 
 ---
 
@@ -24,16 +24,16 @@ Once `lib/kompile-local-runtime.jar` is present in your Kompile install root, Ko
 
 ```mermaid
 flowchart LR
-    CLI["Slim cli-harness\n(kompile chat / mcp-stdio / chat --web)"] -->|"auto-loads on startup"| LR["lib/kompile-local-runtime.jar\n(Hardware-matched ND4J / DL4J backend)"]
+    CLI["Kompile CLI & Web Harness\n(kompile chat / mcp-stdio / chat --web)"] -->|"auto-loads on startup"| LR["local-runtime\n(Auto-configured for your machine)"]
     LR --> DATA["Project Folder Storage\n<project>/data/crawls/ (BM25 + dense)\n<project>/.kompile/graph.kgraph"]
-    LR --> LLM["Local Models\nkompile local-models (GGUF / VLM)\nLease-pooled VRAM safety"]
-    LR -.->|"-Dloader.path\n(auto-wired by kompile web --app ci)"| CI["Contextual Intelligence (:8083)\n(when installed)"]
+    LR --> LLM["Local Models\nkompile local-models (GGUF / VLM)"]
+    LR -.->|"local compute"| CI["Contextual Intelligence (:8083)\n(when installed)"]
 ```
 
-1. **Hardware auto-detection (`RemoteInstallProbe`)**: Running `kompile install local-runtime` inspects your OS, CPU SIMD flags, and GPU drivers and downloads the matching backend profile (`cpu`, `cpu-avx2`, `cuda-12.6`, `cuda-12.9`, `cuda-13.1`, `vulkan`, `zluda`, `zluda-rocm-7.2.4`, `hexagon`, or `tpu`).
-2. **Zero-config activation**: The overlay stages `<install-root>/lib/kompile-local-runtime.jar` plus `.local-runtime-info.json`. Every subsequent `kompile chat`, `kompile chat --web`, `kompile mcp-stdio`, or `kompile web --app contextual-intelligence` run detects the sentinel resource automatically and enables the five extension families.
+1. **Automatic setup**: Running `kompile install local-runtime` automatically selects and installs the right package for your machine — no manual configuration needed.
+2. **Zero-config activation**: Once installed, every `kompile chat`, `kompile chat --web`, `kompile mcp-stdio`, or `kompile web --app contextual-intelligence` run detects `local-runtime` automatically and activates all five extension families.
 3. **Folder-local persistence**: Crawls write chunks and hybrid lexical/dense indices into `<project>/data/crawls/` and knowledge graphs into `<project>/.kompile/graph.kgraph` (`COMPACT_V3`, exportable as `PORTABLE_V2` `.kgraph` archives).
-4. **Remote-only toggle without uninstalling**: Set `KOMPILE_CLI_REMOTE_ONLY=true` (or `-Dkompile.cli.remoteOnly=true`) for any single session to hide `local-runtime` extensions and test pure slim/remote behavior.
+4. **Remote-only toggle without uninstalling**: Set `KOMPILE_CLI_REMOTE_ONLY=true` for any single session to disable local extensions temporarily without uninstalling.
 
 ---
 
@@ -41,11 +41,10 @@ flowchart LR
 
 | Requirement | Status | Details |
 |---|---|---|
-| **Kompile `cli-harness`** | **Required** | Installed via `install.sh` / `install.ps1` |
-| **Java 21 runtime** | **Required** | Host JDK 21, JBang/managed JDK, or `full` dist `runtime/` (overlay does not bundle a JRE) |
-| **Matching hardware drivers (GPU profiles only)** | **Conditional** | CPU profiles (`cpu`, `cpu-avx2`, Apple Silicon) need no extra drivers. NVIDIA `cuda-12.x` requires a compatible NVIDIA driver; AMD `zluda` requires ROCm (`7.2.4` default or `10.0.0`); `vulkan` requires a Vulkan runtime |
-| **Disk space & RAM / VRAM** | **Recommended** | ≥ 4 GB free RAM for CPU embeddings/crawls; 8–16 GB+ RAM/VRAM if running local GGUF LLMs or VLM OCR models (`smoldocling-256m`, Qwen, etc.) |
-| **Internet / Mirror** | **Install-time only** | Needed to fetch the overlay and any HuggingFace weights; once staged, crawls, embeddings, `.kgraph` reasoning, and local LLMs run **100% offline** |
+| **Kompile CLI (`cli-harness`)** | **Required** | Installed via `install.sh` / `install.ps1` |
+| **Disk space & memory** | **Recommended** | ≥ 4 GB free RAM for embeddings and document crawls; 8–16 GB+ memory if running local open-weight LLMs or scanned-PDF OCR models |
+| **Internet / Mirror** | **Install-time only** | Needed to download `local-runtime` and any HuggingFace weights; once staged, crawls, embeddings, `.kgraph` reasoning, and local LLMs run **100% offline** |
+| **Hardware acceleration options** | **Automatic** | Auto-detected during install; for explicit hardware profiles see **[Local Models & `local-runtime`](/local-models/)** |
 
 ---
 

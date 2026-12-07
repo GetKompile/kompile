@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
   --variant contextual-intelligence
 
-# install a full/GPU distribution instead of the slim harness
+# install the full server platform instead of the default harness
 curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- \
   --variant full --dir ~/.kompile
 ```
@@ -41,27 +41,20 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
   -Version 0.1.0-rc.3 -Native -NoModifyPath
 ```
 
-**Variants:** Without `--variant`, the installer automatically selects `cli-harness` (defaulting to
-the portable `cli-harness-any` JBang zero-JDK archive, with `--native` / `-Native` available to opt
-into the native binary), and falls back to `full` then `cli-only` on older releases.
+**Variants:** Without `--variant`, the installer installs `cli-harness` (the core CLI and Web Harness). Use `--native` / `-Native` if you prefer a standalone native binary.
 
-Standalone **companion overlay variants** can be installed on top of an existing `cli-harness`
-install (via either `kompile install <component>` or `install.sh --variant <component>` — see
-**[Modular Companion Apps Quickstart](./companion-modules.md)**):
+Standalone **companion add-ons** can be installed anytime on top of an existing install via `kompile install <component>` or `install.sh --variant <component>` (see **[Modular Companion Apps Quickstart](./companion-modules.md)**):
 
-- `contextual-intelligence` — backend-agnostic `any` archive (`:8083`, `kompile web --app contextual-intelligence`) for Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL entailment, and entity extraction controls
-- `crawl-manager` — platform-specific archive (`:8082`, `kompile web --app crawl-manager`) for scheduled/batch document & connector crawl pools and shared `:8096` graph-matrix authority
-- `local-runtime` — hardware-matched library overlay for folder-local embeddings, dense search, OCR/VLMs, `.kgraph` reasoning, and local GGUF LLMs
-- `model-staging` — standalone model download, conversion, and quantization server (`:8090`, `bin/kompile-model-staging`)
-- `pipeline-serving` *(alias: `model-serving`)* — isolated `UnifiedPipelineDefinition` execution worker (`bin/kompile-pipeline-serving`)
+- `contextual-intelligence` — `:8083` (`kompile web --app contextual-intelligence`) for Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL entailment, and entity extraction controls
+- `crawl-manager` — `:8082` (`kompile web --app crawl-manager`) for scheduled/batch document & connector crawl pools and shared `:8096` graph-matrix authority
+- `local-runtime` — folder-local embeddings, dense search, OCR/VLMs, `.kgraph` reasoning, and local models (auto-configured for your machine)
+- `model-staging` — `:8090` (`bin/kompile-model-staging`) for model downloads, format conversion, and quantization
+- `pipeline-serving` *(alias: `model-serving`)* — `bin/kompile-pipeline-serving` for isolated `UnifiedPipelineDefinition` runs
 
-Full platform variants include `full` (CLI + all server/persona JARs + bundled Java runtime),
-`cli-only` (CLI + chat handoff JAR), `hosted`, `cpu-intel`, `cpu-arm`, `cuda`, and `amd-zluda`.
-The ZLUDA variant defaults to ROCm 7.2.4; select ROCm 10 explicitly with
-`--variant amd-zluda --backend-profile zluda-rocm-10.0.0`.
+For shared team deployments, pass `--variant full` (includes all server personas). Hardware-specific build variants (`cpu-intel`, `cpu-arm`, `cuda`, `amd-zluda`) are covered in **[Local Models & `local-runtime`](/local-models/)**.
 
 Common flags (`install.sh`): `--channel <prerelease|stable>` (`--prerelease` / `--stable`), `--version <v>`,
-`--variant <name>`, `--native`, `--jvm`, `--dir <path>`, `--no-modify-path` (`KOMPILE_MODIFY_PATH=0`),
+`--variant <name>`, `--native`, `--dir <path>`, `--no-modify-path` (`KOMPILE_MODIFY_PATH=0`),
 `--doctor` (run `kompile doctor` after install).
 
 ## Update an installed distribution
@@ -222,7 +215,7 @@ published as `tar.gz`, which the install script prefers on Linux and macOS. For 
 
 | Platform / Companion | Example archive |
 |---|---|
-| Portable CLI Harness (any OS/arch, zero JDK) | `kompile-dist-0.1.0-rc.3-cli-harness-any.zip` |
+| Portable CLI Harness (any OS/arch) | `kompile-dist-0.1.0-rc.3-cli-harness-any.zip` |
 | Contextual Intelligence Companion (any OS/arch) | `kompile-dist-0.1.0-rc.3-contextual-intelligence-any.tar.gz` (`.zip` also published) |
 | Crawl Manager Companion | `kompile-dist-0.1.0-rc.3-crawl-manager-linux-x86_64.zip` (`linux-arm64`, `macosx-arm64`, `windows-x86_64`) |
 | Model Staging Companion | `kompile-dist-0.1.0-rc.3-model-staging-linux-x86_64.zip` (`linux-arm64`, `macosx-arm64`, `windows-x86_64`) |

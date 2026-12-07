@@ -1,6 +1,6 @@
 # Start Here: Quick Start
 
-Kompile is a **folder-first** AI coding harness and local knowledge runtime that runs on your own hardware. Any directory on your machine — a code repository, a docs folder, or a research workspace — works as a Kompile project immediately with no database server, Java runtime, or GPU drivers required.
+Kompile is a **folder-first** AI coding harness and local knowledge runtime that runs on your own machine. Any directory — a code repository, a docs folder, or a research workspace — works as a Kompile project immediately with zero server setup.
 
 This guide follows the natural progression of using Kompile: from your first lines of code in a folder, to making the harness repeatable and backed by local docs, to taming huge conversations, to working remotely across machines with shared memories.
 
@@ -73,7 +73,7 @@ Because Kompile's internals are exposed through first-class MCP tools (`onboardi
 Safety rails are built in: configuration tools default to a dry-run preview (`dryRun=true`), require your explicit confirmation before changing guardrails or hooks, never expose raw secrets, and block subagents from weakening your rules. See **[Customizing the Harness Using an Agent](./customize-harness-with-agent.md)** for full examples. *(Prefer interactive terminal menus or direct slash commands? Use `kompile configure`, `/memory`, `/skills`, `/enforcer`, `draft`, `/cost`, and `/usage`.)*
 
 ### Bring your docs and local models into the folder (`local-runtime`)
-When you also want to search PDFs, Office docs, Markdown, or URLs — or run local LLMs on your own CPU/GPU — install the **`local-runtime`** add-on (one command, still zero servers):
+When you also want to search PDFs, Office docs, Markdown, or URLs — or run local LLMs on your own machine — install the **`local-runtime`** add-on (one command, still zero servers):
 
 ```bash
 kompile install local-runtime
@@ -130,4 +130,4 @@ Browse **[Hands-On Walkthroughs](./walkthroughs.md)** for full step-by-step guid
 Solo coding, folder-based persistence, the slim browser UI (`kompile chat --web` on `:8081`), local RAG, `.kgraph` reasoning, local models, and peer-to-peer memory/transcript sharing all run on `cli-harness` + `local-runtime`.
 
 - **Need a standalone companion UI/service without running the full server?** Overlay **[Contextual Intelligence (`:8083`)](./companion-modules.md#quickstart-1-contextual-intelligence-8083)** (Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL entailment, extraction controls), **[Crawl Manager (`:8082`)](./companion-modules.md#quickstart-2-crawl-manager-8082--shared-graph-authority)**, **[Model Staging (`:8090`)](./companion-modules.md#model-staging-8090)**, or **[Pipeline Serving](./companion-modules.md#pipeline-serving-pipeline-serving)** individually with `kompile install <component>`.
-- **Need a multi-user or distributed server deployment?** When you need the full `:8080` admin console, shared external databases (`pgvector`, Chroma, Vespa, Neo4j), clustered multi-node crawls, enterprise OAuth connectors, team messaging channels, or custom compiled Spring Boot RAG apps, head to **[Kompile Server (`kompile-app`)](../server/README.md)** and **[Distributed Crawl Cluster](../architecture/distributed-crawl-cluster.md)**.
+- **Need a multi-user or distributed server deployment?** When you need the full `:8080` admin console, shared external databases (`pgvector`, Chroma, Vespa, Neo4j), clustered multi-node crawls, enterprise OAuth connectors, team messaging channels, or custom deployable RAG apps, head to **[Kompile Server (`kompile-app`)](../server/README.md)** and **[Distributed Crawl Cluster](../architecture/distributed-crawl-cluster.md)**.
