@@ -451,6 +451,34 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
         return title.isBlank() || "(untitled)".equals(title) ? sessionId : title;
     }
 
+    @Override
+    public Optional<SessionFingerprint> sessionFingerprint(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        Optional<Path> file = nativeTranscriptFile(sessionId);
+        if (file.isEmpty()) {
+            file = findSessionFile(sessionId);
+        }
+        if (file.isPresent() && Files.isRegularFile(file.get())) {
+            long mtime = Files.getLastModifiedTime(file.get()).toMillis();
+            long size = Files.size(file.get());
+            return Optional.of(new SessionFingerprint(mtime + ":" + size, mtime));
+        }
+        Optional<DesktopSession> desktop = findDesktopSession(sessionId);
+        if (desktop.isPresent()) {
+            Path transcript = desktop.get().transcriptFile();
+            if (transcript != null && Files.isRegularFile(transcript)) {
+                long mtime = Files.getLastModifiedTime(transcript).toMillis();
+                long size = Files.size(transcript);
+                return Optional.of(new SessionFingerprint("d:" + mtime + ":" + size, mtime));
+            }
+            long modified = desktop.get().summary().lastModifiedMillis();
+            return Optional.of(new SessionFingerprint("ds:" + modified, modified));
+        }
+        return Optional.empty();
+    }
+
     protected Optional<Path> findSessionFile(String sessionId) throws IOException {
         Path dir = rootDir();
         if (!Files.isDirectory(dir)) {

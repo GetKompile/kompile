@@ -702,5 +702,73 @@ class ChatWorkspaceControllerTest {
         assertEquals(400, assertThrows(ResponseStatusException.class,
                 () -> controller.openNative(new ChatWorkspaceController.NativeRequest(
                         "agy", "pb-session-1", unregistered.toString(), null))).getStatusCode().value());
+
+        // Reading transcript & polling status for a Desktop session without embedded workspace URI also succeeds.
+        assertTrue(controller.transcript(root.toString(), openedByProject.chat().id()).turns().isEmpty());
+        var status = controller.transcriptStatus(root.toString(), openedByProject.chat().id());
+        assertEquals(openedByProject.chat().id(), status.sessionId());
+        assertEquals("agy", status.source());
+    }
+
+    @Test void transcriptStatusDetectsLiveUpdatesForKompileCliAndExternalVendorChats() throws Exception {
+        Path root = Files.createDirectory(temp.resolve("live-poll-project"));
+        Path conversations = Files.createDirectories(temp.resolve("conversations"));
+        Path vendorFile = temp.resolve("codex-rollout.jsonl");
+        Files.writeString(vendorFile, "turn 1");
+
+        ChatSourceAdapter liveVendor = new ChatSourceAdapter() {
+            @Override public String id() { return "codex"; }
+            @Override public String displayName() { return "Codex"; }
+            @Override public SourceInfo discover() {
+                return SourceInfo.available("codex", "Codex", temp.toString(), 1);
+            }
+            @Override public List<ChatSessionSummary> list() {
+                return List.of(new ChatSessionSummary("codex-live-1", "codex", "Live Codex", "codex", 1, 100L, root.toString()));
+            }
+            @Override public Optional<Path> resolveWorkingDirectory(String id) { return Optional.of(root); }
+            @Override public List<ChatTurn> readTurns(String id) throws IOException {
+                return List.of(new ChatTurn("assistant", Files.readString(vendorFile)));
+            }
+            @Override public Optional<SessionFingerprint> sessionFingerprint(String id) throws IOException {
+                long mtime = Files.getLastModifiedTime(vendorFile).toMillis();
+                return Optional.of(new SessionFingerprint(mtime + ":" + Files.size(vendorFile), mtime));
+            }
+        };
+
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of(liveVendor)));
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+
+        // 1. Kompile CLI chat: fingerprint advances when transcript grows, and live owner.pid marks CLI active.
+        var cliChat = controller.createChat(project.id(), new ChatWorkspaceController.ChatRequest("Monitored CLI"));
+        Path cliTranscript = conversations.resolve(cliChat.id() + ".txt");
+        Files.writeString(cliTranscript, "CWD: " + root.toRealPath() + "\n> hello\n");
+        var beforeCli = controller.transcriptStatus(root.toString(), cliChat.id());
+        assertEquals("kompile", beforeCli.source());
+
+        // Write a live owner.pid marker for our current JVM process so CLI ownership is detected.
+        Path markerDir = Files.createDirectories(conversations.resolve(cliChat.id()));
+        Files.writeString(markerDir.resolve("owner.pid"), Long.toString(ProcessHandle.current().pid()));
+        Files.writeString(cliTranscript, "CWD: " + root.toRealPath() + "\n> hello\n\n< streaming from terminal CLI\n");
+
+        var afterCli = controller.transcriptStatus(root.toString(), cliChat.id());
+        assertNotEquals(beforeCli.fingerprint(), afterCli.fingerprint());
+        assertTrue(afterCli.externallyActive());
+        assertEquals("CLI active", afterCli.activeReason());
+        assertTrue(controller.workspace().activeCliSessions().contains(cliChat.id()));
+
+        // 2. External vendor chat: fingerprint advances when vendor transcript file grows.
+        var openedVendor = controller.openNative(
+                new ChatWorkspaceController.NativeRequest("codex", "codex-live-1", root.toString(), project.id()));
+        var beforeVendor = controller.transcriptStatus(root.toString(), openedVendor.chat().id());
+        assertEquals("codex", beforeVendor.source());
+        assertTrue(beforeVendor.externallyActive());
+        assertEquals("Updating in Codex", beforeVendor.activeReason());
+
+        Files.writeString(vendorFile, "turn 1\nturn 2 appended externally");
+        var afterVendor = controller.transcriptStatus(root.toString(), openedVendor.chat().id());
+        assertNotEquals(beforeVendor.fingerprint(), afterVendor.fingerprint());
     }
 }

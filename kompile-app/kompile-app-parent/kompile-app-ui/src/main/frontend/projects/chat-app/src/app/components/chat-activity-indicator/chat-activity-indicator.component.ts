@@ -17,6 +17,7 @@ export function chatActivity(state: {
   transcriptLoading?: boolean;
   harness?: HarnessActivity | null;
   message?: { content: string; isStreaming?: boolean; toolUses?: { tool: string; status?: string }[] };
+  externalLabel?: string | null;
 }): ChatActivity {
   const harness = state.harness;
   const running = (entry: HarnessActivityEntry) =>
@@ -45,7 +46,12 @@ export function chatActivity(state: {
     else phase = 'Thinking';
   } else if (state.loading && harness?.turnActive !== false) phase = 'Working';
 
-  if (!phase && !counts.length) return IDLE_CHAT_ACTIVITY;
+  if (!phase && !counts.length) {
+    if (state.externalLabel) {
+      return { active: true, label: state.externalLabel, tone: 'agent' };
+    }
+    return IDLE_CHAT_ACTIVITY;
+  }
   return { active: true, label: phase ? [phase, ...counts].join(' · ') : `Running ${counts.join(' · ')}`,
     tone: !phase && !commands.length && (children.length > 0 || watchers > 0) ? 'agent' : 'work' };
 }

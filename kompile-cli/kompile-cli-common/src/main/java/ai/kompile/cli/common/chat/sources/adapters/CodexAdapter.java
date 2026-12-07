@@ -633,6 +633,41 @@ public class CodexAdapter implements ChatSourceAdapter {
         return sessionId;
     }
 
+    @Override
+    public Optional<SessionFingerprint> sessionFingerprint(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        long maxMtime = 0L;
+        StringBuilder token = new StringBuilder();
+        Optional<Path> rollout = findRollout(sessionId);
+        if (rollout.isPresent() && Files.isRegularFile(rollout.get())) {
+            long mtime = Files.getLastModifiedTime(rollout.get()).toMillis();
+            long size = Files.size(rollout.get());
+            maxMtime = Math.max(maxMtime, mtime);
+            token.append("r:").append(mtime).append(':').append(size);
+        }
+        for (Path db : stateDatabases()) {
+            if (Files.isRegularFile(db)) {
+                long dbMtime = Files.getLastModifiedTime(db).toMillis();
+                long dbSize = Files.size(db);
+                token.append("|d:").append(dbMtime).append(':').append(dbSize);
+                Path wal = db.resolveSibling(db.getFileName().toString() + "-wal");
+                if (Files.isRegularFile(wal)) {
+                    long walMtime = Files.getLastModifiedTime(wal).toMillis();
+                    long walSize = Files.size(wal);
+                    token.append("|w:").append(walMtime).append(':').append(walSize);
+                    if (rollout.isEmpty()) {
+                        maxMtime = Math.max(maxMtime, walMtime);
+                    }
+                }
+            }
+        }
+        return token.length() == 0
+                ? Optional.empty()
+                : Optional.of(new SessionFingerprint(token.toString(), maxMtime));
+    }
+
     protected Optional<Path> findRollout(String sessionId) throws IOException {
         Optional<Path> indexed = findIndexedRollout(sessionId);
         if (indexed.isPresent()) {
