@@ -183,7 +183,7 @@ jobs:
   publish:
     name: Publish ${{ needs.resolve.outputs.component }} to release
     needs: [resolve, build]
-    if: ${{ !cancelled() && inputs.publish }}
+    if: ${{ success() && inputs.publish }}
     runs-on: ubuntu-24.04
     environment: release
     outputs:

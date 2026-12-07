@@ -198,10 +198,19 @@
                     <classifier>${javacpp.platform}</classifier>
                 </dependency>
             </dependencies>
+        </profile>
+        <profile>
+            <id>native</id>
+            <activation>
+                <property>
+                    <name>kompile.dist</name>
+                </property>
+            </activation>
             <build>
                 <plugins>
                     <!-- SameDiff importer hooks are discovered through ClassGraph on the JVM. The
-                         native pipeline runtime carries the baked scan once for every model step. -->
+                         native pipeline runtime carries the baked scan once for every model step,
+                         and owns its side-loaded dependency payload. -->
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-dependency-plugin</artifactId>
@@ -224,25 +233,6 @@
                                     </artifactItems>
                                 </configuration>
                             </execution>
-                        </executions>
-                    </plugin>
-                </plugins>
-            </build>
-        </profile>
-        <profile>
-            <id>native</id>
-            <activation>
-                <property>
-                    <name>kompile.dist</name>
-                </property>
-            </activation>
-            <build>
-                <plugins>
-                    <!-- Each native worker owns its side-loaded dependency payload. -->
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-dependency-plugin</artifactId>
-                        <executions>
                             <execution>
                                 <id>unpack-native-libs</id>
                                 <phase>prepare-package</phase>

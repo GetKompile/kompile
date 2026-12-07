@@ -461,7 +461,9 @@ fi
 # Local request-scoped runtimes require a packaged numerical backend. A cli-only
 # build remains remote-only unless a backend profile is selected explicitly; with
 # one selected it carries the same model/pipeline worker closure in the chosen form.
-if [ -n "${ND4J_BACKEND}" ]; then
+# Single-service companion overlays (crawl-manager, model-staging, pipeline-serving)
+# package only their own artifact rather than pulling in the model/pipeline worker pair.
+if [ -n "${ND4J_BACKEND}" ] && { [ "${COMPANION_OVERLAY}" != true ] || [ "${LOCAL_RUNTIME_COMPANION}" = true ]; }; then
     LOCAL_RUNTIME=true
 fi
 
