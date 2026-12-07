@@ -58,7 +58,7 @@ class HarnessSourcesControllerTest {
         ObjectNode status = controller.status();
         assertTrue(status.path("ok").asBoolean());
         assertEquals(9, status.path("availableComponents").size());
-        assertEquals(5, status.path("availableTypes").size());
+        assertEquals(6, status.path("availableTypes").size());
 
         ObjectNode search = controller.search("needle", "memories,transcripts", "all", true, 25);
         assertEquals(1, search.path("hitCount").asInt());

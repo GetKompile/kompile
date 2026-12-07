@@ -89,7 +89,7 @@ public final class McpHttpSubagentHost {
     }
 
     /** One session's server side: takes client messages, answers through its sink. */
-    interface Engine {
+    public interface Engine {
         void dispatch(JsonNode message);
 
         void close();

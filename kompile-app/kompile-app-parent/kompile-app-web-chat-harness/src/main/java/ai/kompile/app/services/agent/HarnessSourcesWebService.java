@@ -64,7 +64,7 @@ public class HarnessSourcesWebService {
             "agents", "config", "extensions", "transcripts", "judge-records");
 
     public static final List<String> AVAILABLE_TYPES = List.of(
-            "peer", "blob-store", "github-releases", "local-dir", "external-harness");
+            "peer", "blob-store", "github-releases", "local-dir", "external-harness", "integration");
 
     private static final Set<String> VALID_MODES = Set.of("read-write", "read-only", "write-only");
     private static final Set<String> VALID_CATALOG_KINDS = Set.of(

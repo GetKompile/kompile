@@ -146,13 +146,25 @@ public class MemoryTool implements CliTool {
                     .withZone(ZoneId.systemDefault());
 
     private final Path claudeHome;
+    private final ExternalHarnessMemoryDiscovery harnessDiscovery;
 
     public MemoryTool() {
-        this(Paths.get(System.getProperty("user.home"), ".claude"));
+        this(Paths.get(System.getProperty("user.home"), ".claude"),
+                new ExternalHarnessMemoryDiscovery());
     }
 
     MemoryTool(Path claudeHome) {
+        this(claudeHome, new ExternalHarnessMemoryDiscovery(
+                claudeHome.toAbsolutePath().normalize().getParent(), claudeHome, Map.of()));
+    }
+
+    MemoryTool(ExternalHarnessMemoryDiscovery harnessDiscovery) {
+        this(harnessDiscovery.resolveClaudeHome(), harnessDiscovery);
+    }
+
+    private MemoryTool(Path claudeHome, ExternalHarnessMemoryDiscovery harnessDiscovery) {
         this.claudeHome = claudeHome.toAbsolutePath().normalize();
+        this.harnessDiscovery = harnessDiscovery;
     }
 
     @Override
@@ -162,12 +174,12 @@ public class MemoryTool implements CliTool {
     public String description() {
         return "Persistent memory across chat sessions. Four layers: "
                 + "(1) UNIFIED SEARCH + FLAT FILES — 'search' performs ranked, token-aware retrieval across project/global Kompile "
-                + "memory and Claude/Codex/Gemini/Qwen/OpenCode project memory together; "
+                + "memory and third-party harness memory (Hermes, Claude Code, Codex, Antigravity/agy, Gemini, Qwen, OpenCode) together; "
                 + "'read', 'write', 'append', and 'list' manage raw markdown files under "
                 + ".kompile/memory/ (project) or ~/.kompile/memory/ (global). "
                 + "(2) TYPED MEMORIES — 'save' with memoryType=user|feedback|project|reference, "
                 + "name, description, content; 'forget' by name; 'recall' with query and optional "
-                + "memoryType filter; 'types' to browse by type. Typed memories are individual "
+                + "memoryType or include_harnesses=true filter; 'types' to browse by type. Typed memories are individual "
                 + "files with YAML frontmatter and are auto-indexed in MEMORY.md. Use for user "
                 + "preferences, workflow feedback, project facts, and external references. "
                 + "'save' merges into an existing near-duplicate of the same type instead of adding "
@@ -175,9 +187,12 @@ public class MemoryTool implements CliTool {
                 + "unless apply=true; backs up first) and repairs the MEMORY.md index; 'merge' with "
                 + "names[] (files or memory names) and the consolidated content collapses memories "
                 + "that say the same thing in different words, which compact cannot detect. "
-                + "(3) PROVIDER MEMORY — 'read_claude' directly reads this project's Claude Code "
-                + "auto-memory from ~/.claude/projects/<project>/memory/; 'scan_providers' reads "
-                + "project memory files from Claude/Codex/Gemini/Qwen/OpenCode locations. "
+                + "(3) THIRD-PARTY HARNESS MEMORY — 'discover_harnesses' lists detected external harness memory roots and files "
+                + "(hermes, claude-code/claude, codex, agy/antigravity, gemini, qwen, opencode); "
+                + "'read_harness' reads a specific file from any discovered harness; "
+                + "'import_harness' imports a discovered external harness memory file into Kompile's typed memory; "
+                + "'scan_providers' reads matching memory files across harnesses; "
+                + "'read_claude' directly reads this project's Claude Code auto-memory. "
                 + "(4) KNOWLEDGE GRAPH — 'create_entity' with entities[{name,entityType,observations[]}], "
                 + "'create_relation' with relations[{from,to,relationType}], 'add_observation' with "
                 + "observations[{entityName,contents[]}], 'delete_entity' with names[], "
@@ -197,7 +212,7 @@ public class MemoryTool implements CliTool {
         addStringProp(props, "action",
                 "Action. Flat: read|write|append|list|search. "
                         + "Typed: save|forget|recall|types|compact|merge|stats|prune|sync_index|changelog. "
-                        + "Provider memory: read_claude|scan_providers. "
+                        + "Third-party harness memory: discover_harnesses|read_harness|import_harness|scan_providers|read_claude. "
                         + "Graph: create_entity|create_relation|add_observation|"
                         + "delete_entity|delete_relation|delete_observation|"
                         + "read_graph|search_nodes|open_nodes");
@@ -205,14 +220,20 @@ public class MemoryTool implements CliTool {
         addStringProp(props, "file",
                 "File name for flat ops. Required for write/append — pass a topic file like "
                         + "'debugging.md', or 'MEMORY.md' to deliberately edit the index; for a new "
-                        + "memory use action='save' instead. Defaults to MEMORY.md for read. Also "
-                        + "selects a Claude Code auto-memory file for read_claude (default: MEMORY.md).");
+                        + "memory use action='save' instead. Defaults to MEMORY.md for read/read_claude, "
+                        + "or selects a discovered file path for read_harness/import_harness.");
         addStringProp(props, "content", "Content to write/append/save");
         addStringProp(props, "query",
                 "Search query. Multi-word queries are tokenized and ranked; 'search' searches Kompile "
-                        + "and all provider memory together; also used by recall/search_nodes/scan_providers. "
-                        + "Use top_k to bound results.");
-        addStringProp(props, "source", "Provider filter for scan_providers: claude-code|codex|gemini|qwen|opencode");
+                        + "and all provider memory (Hermes, Claude, Codex, Antigravity/agy, Gemini, Qwen, OpenCode) together; "
+                        + "also used by recall/search_nodes/scan_providers. Use top_k to bound results.");
+        addStringProp(props, "harness",
+                "Third-party harness filter for discover_harnesses/read_harness/import_harness/scan_providers/recall: "
+                        + "hermes|claude-code|claude|codex|agy|antigravity|gemini|qwen|opencode");
+        ObjectNode includeHarnesses = props.putObject("include_harnesses");
+        includeHarnesses.put("type", "boolean");
+        includeHarnesses.put("description",
+                "For recall: true also includes matching third-party harness memories (Hermes, Claude, Codex, Antigravity/agy, etc.)");
         addStringProp(props, "memoryType",
                 "Memory type for save/recall/types: user|feedback|project|reference");
         addStringProp(props, "name",
@@ -248,7 +269,8 @@ public class MemoryTool implements CliTool {
         includeSources.put("description", "For search/recall/list/read: query enabled harness sources supporting memories "
                 + "(mixing configured TLS peers, blob stores, and local dirs; auto-enabled when autoIncludeInSearch sources exist, pass false to opt out)");
         addStringProp(props, "source",
-                "Optional configured harness source name (or 'all') for search/recall/list/read/write/save/forget across peers, blob stores, or local dirs.");
+                "Optional remote harness source name (peers/blob stores/local dirs) OR third-party harness filter "
+                        + "(hermes|claude-code|claude|codex|agy|antigravity|gemini|qwen|opencode) for discover_harnesses/read_harness/import_harness/scan_providers.");
         ObjectNode staleDays = props.putObject("stale_days");
         staleDays.put("type", "integer");
         staleDays.put("minimum", 1);
@@ -450,6 +472,9 @@ public class MemoryTool implements CliTool {
                         int topK = boundedTopK(params.path("top_k").asInt(DEFAULT_RECALL_RESULTS),
                                 DEFAULT_RECALL_RESULTS);
                         String q = params.path("query").asText("").trim();
+                        if (shouldQueryHarnesses(params)) {
+                            localResult = appendHarnessMemoryResults(localResult, q, topK, params, context.getWorkingDirectory());
+                        }
                         if (shouldQueryPeers(params)) {
                             localResult = appendPeerMemoryResults(localResult, q,
                                     params.path("memoryType").asText("").trim().toLowerCase(Locale.ROOT),
@@ -478,7 +503,18 @@ public class MemoryTool implements CliTool {
                 case "changelog":
                     return changelogMemory(memDir, scope, params);
 
-                // Project-local provider memory discovery for cross-CLI MCP use
+                // Third-party harness memory discovery (Hermes, Claude, Codex, Antigravity/agy, Gemini, Qwen, OpenCode)
+                case "discover_harnesses":
+                case "list_harnesses":
+                case "harnesses":
+                    return discoverHarnessMemories(params, context.getWorkingDirectory());
+                case "read_harness":
+                case "read_provider":
+                case "read_external":
+                    return readHarnessMemory(params, context.getWorkingDirectory());
+                case "import_harness":
+                case "import_provider":
+                    return importHarnessMemory(memDir, params, scope, context.getWorkingDirectory(), context.getSessionId());
                 case "scan_providers":
                 case "scan_provider":
                     return scanProviderMemories(params, context.getWorkingDirectory());
@@ -721,14 +757,13 @@ public class MemoryTool implements CliTool {
             hits.putIfAbsent(hit.file, hit);
         }
 
-        for (ProviderSpec spec : providerMemorySpecs()) {
-            List<Path> providerFiles = collectProviderFiles(workDir, spec);
-            if ("claude-code".equals(spec.source)) {
-                providerFiles.addAll(collectClaudeMemoryFiles(workDir));
-            }
-            for (Path file : new LinkedHashSet<>(providerFiles)) {
-                SearchHit hit = searchFile(file, queryLower, spec.source);
-                if (hit != null) hits.putIfAbsent(hit.file, hit);
+        for (ExternalHarnessMemoryDiscovery.HarnessSummary summary : harnessDiscovery.discoverAll(workDir, "")) {
+            for (ExternalHarnessMemoryDiscovery.DiscoveredFile df : summary.files()) {
+                SearchHit hit = searchFile(df.absolutePath(), queryLower, summary.harness());
+                if (hit != null) {
+                    String dedupKey = summary.harness() + ":" + df.displayPath();
+                    hits.putIfAbsent(dedupKey, hit);
+                }
             }
         }
 
@@ -762,8 +797,25 @@ public class MemoryTool implements CliTool {
                 || !params.path("peer").asText("").trim().isEmpty();
     }
 
+    private static boolean shouldQueryHarnesses(JsonNode params) {
+        if (params.path("include_harnesses").asBoolean(false)) {
+            return true;
+        }
+        String harness = params.path("harness").asText("").trim();
+        if (!harness.isEmpty()) {
+            return true;
+        }
+        String source = params.path("source").asText("").trim();
+        return !source.isEmpty() && ExternalHarnessMemoryDiscovery.isKnownHarness(source);
+    }
+
     private static boolean shouldQuerySources(JsonNode params) {
-        if (!params.path("source").asText("").trim().isEmpty()) {
+        String source = params.path("source").asText("").trim();
+        if (!source.isEmpty()) {
+            if (ExternalHarnessMemoryDiscovery.isKnownHarness(source)
+                    && !isConfiguredRemoteSource(source)) {
+                return false;
+            }
             return true;
         }
         if (params.has("include_sources")) {
@@ -773,6 +825,19 @@ public class MemoryTool implements CliTool {
             return false;
         }
         return hasAutoMemorySources();
+    }
+
+    private static boolean isConfiguredRemoteSource(String name) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) {
+                return false;
+            }
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            return cfg.sources.containsKey(name);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static boolean hasAutoMemorySources() {
@@ -1407,30 +1472,253 @@ public class MemoryTool implements CliTool {
     }
 
     // ========================================================================
-    // Provider memory scanning (project-local files plus Claude Code auto-memory)
+    // Third-party harness memory discovery (Hermes, Claude, Codex, Antigravity/agy, Gemini, Qwen, OpenCode)
     // ========================================================================
 
+    private String resolveHarnessFilter(JsonNode params) {
+        String h = params.path("harness").asText("").trim();
+        if (!h.isEmpty()) return ExternalHarnessMemoryDiscovery.normalizeHarness(h);
+        String s = params.path("source").asText("").trim();
+        return s.isEmpty() ? "" : ExternalHarnessMemoryDiscovery.normalizeHarness(s);
+    }
+
+    ToolResult discoverHarnessMemories(JsonNode params, Path workDir) {
+        String filter = resolveHarnessFilter(params);
+        if (!filter.isEmpty() && !ExternalHarnessMemoryDiscovery.isKnownHarness(filter)) {
+            return ToolResult.error("Unknown third-party harness '" + filter + "'. Supported: "
+                    + String.join(", ", ExternalHarnessMemoryDiscovery.SUPPORTED_HARNESSES)
+                    + " (aliases: claude, antigravity).");
+        }
+        List<ExternalHarnessMemoryDiscovery.HarnessSummary> summaries =
+                harnessDiscovery.discoverAll(workDir, filter);
+
+        int detectedHarnesses = 0;
+        int totalFiles = 0;
+        StringBuilder sb = new StringBuilder();
+        sb.append("Third-party harness memory discovery (project: ")
+                .append(workDir.toAbsolutePath().normalize()).append(")\n\n");
+
+        Map<String, Integer> countsByHarness = new LinkedHashMap<>();
+        for (ExternalHarnessMemoryDiscovery.HarnessSummary s : summaries) {
+            countsByHarness.put(s.harness(), s.files().size());
+            totalFiles += s.files().size();
+            if (!s.files().isEmpty()) {
+                detectedHarnesses++;
+                sb.append("## ").append(s.label()).append(" (`").append(s.harness()).append("`) — ")
+                        .append(s.files().size()).append(" file(s)\n");
+                for (Path root : s.detectedRoots()) {
+                    sb.append("  root: ").append(root).append("\n");
+                }
+                for (ExternalHarnessMemoryDiscovery.DiscoveredFile f : s.files()) {
+                    sb.append("  - [").append(f.origin()).append("] ")
+                            .append(f.displayPath())
+                            .append(" (").append(f.sizeBytes()).append(" bytes)\n");
+                }
+                sb.append("\n");
+            }
+        }
+        if (detectedHarnesses == 0) {
+            sb.append("No third-party harness memory files detected");
+            if (!filter.isEmpty()) sb.append(" for harness=").append(filter);
+            sb.append(".\nChecked harnesses: ")
+                    .append(String.join(", ", ExternalHarnessMemoryDiscovery.SUPPORTED_HARNESSES))
+                    .append(".");
+        } else {
+            sb.append("Tip: call memory action='read_harness' harness='<id>' file='<displayPath>' to read a file, "
+                    + "or action='import_harness' to import it into Kompile typed memory.");
+        }
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("detectedHarnesses", detectedHarnesses);
+        meta.put("totalFiles", totalFiles);
+        meta.put("harnesses", countsByHarness);
+        meta.put("project", workDir.toAbsolutePath().normalize().toString());
+        return ToolResult.success("memory: discover_harnesses (" + detectedHarnesses + " harness(es), "
+                + totalFiles + " file(s))", sb.toString(), meta);
+    }
+
+    ToolResult readHarnessMemory(JsonNode params, Path workDir) {
+        String harness = resolveHarnessFilter(params);
+        if (harness.isEmpty()) {
+            return ToolResult.error("harness (or source) is required for 'read_harness'. Supported: "
+                    + String.join(", ", ExternalHarnessMemoryDiscovery.SUPPORTED_HARNESSES)
+                    + " (aliases: claude, antigravity).");
+        }
+        if (!ExternalHarnessMemoryDiscovery.isKnownHarness(harness)) {
+            return ToolResult.error("Unknown third-party harness '" + harness + "'. Supported: "
+                    + String.join(", ", ExternalHarnessMemoryDiscovery.SUPPORTED_HARNESSES));
+        }
+
+        ExternalHarnessMemoryDiscovery.HarnessSummary summary = harnessDiscovery.discoverHarness(workDir, harness);
+        if (summary.files().isEmpty()) {
+            return ToolResult.success("No memory files found for harness '" + harness + "' (project: "
+                    + workDir.toAbsolutePath().normalize() + ")");
+        }
+
+        String requested = params.path("file").asText("").trim();
+        ExternalHarnessMemoryDiscovery.DiscoveredFile match = selectDiscoveredFile(summary.files(), requested);
+        if (match == null) {
+            StringBuilder available = new StringBuilder();
+            for (ExternalHarnessMemoryDiscovery.DiscoveredFile f : summary.files()) {
+                if (available.length() > 0) available.append(", ");
+                available.append(f.displayPath());
+            }
+            return ToolResult.error("Memory file '" + requested + "' not found in harness '" + harness
+                    + "'. Available: " + available);
+        }
+
+        String content = readProviderFile(match.absolutePath());
+        if (content == null) {
+            return ToolResult.error("Unable to read harness memory file: " + match.displayPath());
+        }
+        return ToolResult.success("memory: " + summary.label() + " " + match.displayPath(),
+                trimForScan(content, MAX_MEMORY_FILE_SIZE),
+                Map.of("source", summary.harness(),
+                        "harness", summary.harness(),
+                        "origin", match.origin(),
+                        "file", match.displayPath(),
+                        "path", match.absolutePath().toString(),
+                        "project", workDir.toAbsolutePath().normalize().toString()));
+    }
+
+    ToolResult importHarnessMemory(Path memDir, JsonNode params, String scope, Path workDir, String sessionId)
+            throws IOException {
+        String harness = resolveHarnessFilter(params);
+        if (harness.isEmpty()) {
+            return ToolResult.error("harness (or source) is required for 'import_harness'. Supported: "
+                    + String.join(", ", ExternalHarnessMemoryDiscovery.SUPPORTED_HARNESSES));
+        }
+        if (!ExternalHarnessMemoryDiscovery.isKnownHarness(harness)) {
+            return ToolResult.error("Unknown third-party harness '" + harness + "'. Supported: "
+                    + String.join(", ", ExternalHarnessMemoryDiscovery.SUPPORTED_HARNESSES));
+        }
+
+        ExternalHarnessMemoryDiscovery.HarnessSummary summary = harnessDiscovery.discoverHarness(workDir, harness);
+        if (summary.files().isEmpty()) {
+            return ToolResult.error("No memory files found for harness '" + harness + "' to import.");
+        }
+
+        String requested = params.path("file").asText("").trim();
+        ExternalHarnessMemoryDiscovery.DiscoveredFile match = selectDiscoveredFile(summary.files(), requested);
+        if (match == null) {
+            return ToolResult.error("Memory file '" + requested + "' not found in harness '" + harness + "'.");
+        }
+
+        String rawContent = readProviderFile(match.absolutePath());
+        if (rawContent == null || rawContent.isBlank()) {
+            return ToolResult.error("Harness memory file is empty or unreadable: " + match.displayPath());
+        }
+
+        String memoryType = params.path("memoryType").asText("reference").trim().toLowerCase(Locale.ROOT);
+        if (!MEMORY_TYPES.contains(memoryType)) {
+            memoryType = "reference";
+        }
+        String defaultName = harness + "-" + match.displayPath()
+                .replaceAll("\\.[^.]+$", "")
+                .replaceAll("[^A-Za-z0-9]+", "-")
+                .replaceAll("^-+|-+$", "");
+        String name = params.path("name").asText("").trim();
+        if (name.isEmpty()) name = defaultName;
+        String description = params.path("description").asText("").trim();
+        if (description.isEmpty()) {
+            description = "Imported from " + summary.label() + " (" + match.displayPath() + ")";
+        }
+
+        ObjectMapper om = JsonUtils.standardMapper();
+        ObjectNode saveParams = om.createObjectNode();
+        saveParams.put("memoryType", memoryType);
+        saveParams.put("name", name);
+        saveParams.put("description", description);
+        saveParams.put("content", trimForScan(rawContent, MAX_MEMORY_FILE_SIZE));
+        ArrayNode tags = saveParams.putArray("tags");
+        tags.add("imported");
+        tags.add(harness);
+        if (params.has("tags") && params.get("tags").isArray()) {
+            for (JsonNode t : params.get("tags")) {
+                String tv = t.asText("").trim();
+                if (!tv.isEmpty() && !"imported".equals(tv) && !harness.equals(tv)) tags.add(tv);
+            }
+        }
+        return saveTypedMemory(memDir, saveParams, scope, sessionId);
+    }
+
+    private ToolResult appendHarnessMemoryResults(
+            ToolResult localResult, String query, int topK, JsonNode params, Path workDir) {
+        if (query == null || query.isBlank()) return localResult;
+        String filter = resolveHarnessFilter(params);
+        String queryLower = query.toLowerCase(Locale.ROOT);
+        List<SearchHit> hits = new ArrayList<>();
+        for (ExternalHarnessMemoryDiscovery.HarnessSummary s : harnessDiscovery.discoverAll(workDir, filter)) {
+            for (ExternalHarnessMemoryDiscovery.DiscoveredFile df : s.files()) {
+                SearchHit hit = searchFile(df.absolutePath(), queryLower, s.harness());
+                if (hit != null) {
+                    hits.add(new SearchHit(df.displayPath(), s.harness(), hit.snippet, hit.lines, hit.score, hit.lastModified));
+                }
+            }
+        }
+        if (hits.isEmpty()) return localResult;
+        hits.sort(Comparator.comparingInt((SearchHit h) -> h.score).reversed()
+                .thenComparingLong(h -> -h.lastModified)
+                .thenComparing(h -> h.file));
+        if (hits.size() > topK) hits = new ArrayList<>(hits.subList(0, topK));
+
+        StringBuilder sb = new StringBuilder(localResult.getOutput() == null ? "" : localResult.getOutput());
+        sb.append("\n\n## Third-party harness memories (").append(hits.size()).append(" match(es))\n");
+        for (SearchHit hit : hits) {
+            sb.append("\n").append(hit.source).append("/").append(hit.file).append(":\n");
+            sb.append(hit.snippet);
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        if (localResult.getMetadata() != null) meta.putAll(localResult.getMetadata());
+        meta.put("harnessMatches", hits.size());
+        return ToolResult.success(localResult.getTitle(), sb.toString(), meta);
+    }
+
+    private static ExternalHarnessMemoryDiscovery.DiscoveredFile selectDiscoveredFile(
+            List<ExternalHarnessMemoryDiscovery.DiscoveredFile> files, String requested) {
+        if (files.isEmpty()) return null;
+        if (requested == null || requested.isBlank()) {
+            // Prefer MEMORY.md if present; otherwise return the first (project/newest) discovered file.
+            for (ExternalHarnessMemoryDiscovery.DiscoveredFile f : files) {
+                if ("MEMORY.md".equalsIgnoreCase(f.absolutePath().getFileName().toString())) {
+                    return f;
+                }
+            }
+            return files.get(0);
+        }
+        String normReq = requested.replace('\\', '/').trim();
+        for (ExternalHarnessMemoryDiscovery.DiscoveredFile f : files) {
+            if (f.displayPath().equals(normReq) || f.displayPath().equalsIgnoreCase(normReq)) {
+                return f;
+            }
+        }
+        for (ExternalHarnessMemoryDiscovery.DiscoveredFile f : files) {
+            String base = f.absolutePath().getFileName().toString();
+            if (base.equals(normReq) || base.equalsIgnoreCase(normReq)
+                    || f.displayPath().endsWith("/" + normReq)) {
+                return f;
+            }
+        }
+        return null;
+    }
+
     ToolResult scanProviderMemories(JsonNode params, Path workDir) {
-        String sourceFilter = params.path("source").asText("").trim().toLowerCase();
+        String sourceFilter = resolveHarnessFilter(params);
         String query = params.path("query").asText("").trim().toLowerCase();
 
         List<ProviderFile> matches = new ArrayList<>();
-        for (ProviderSpec spec : providerMemorySpecs()) {
-            if (!sourceFilter.isEmpty() && !spec.source.equals(sourceFilter)) continue;
-            List<Path> providerFiles = collectProviderFiles(workDir, spec);
-            if ("claude-code".equals(spec.source)) {
-                providerFiles.addAll(collectClaudeMemoryFiles(workDir));
-            }
-            for (Path file : new LinkedHashSet<>(providerFiles)) {
-                String content = readProviderFile(file);
+        for (ExternalHarnessMemoryDiscovery.HarnessSummary summary : harnessDiscovery.discoverAll(workDir, sourceFilter)) {
+            for (ExternalHarnessMemoryDiscovery.DiscoveredFile df : summary.files()) {
+                String content = readProviderFile(df.absolutePath());
                 if (content == null || content.isBlank()) continue;
-                String haystack = (spec.source + " " + file + " " + content).toLowerCase();
+                String haystack = (summary.harness() + " " + df.displayPath() + " " + df.absolutePath() + " " + content)
+                        .toLowerCase(Locale.ROOT);
                 if (!query.isEmpty() && !haystack.contains(query)) continue;
                 Path normalizedWorkDir = workDir.toAbsolutePath().normalize();
-                Path normalizedFile = file.toAbsolutePath().normalize();
+                Path normalizedFile = df.absolutePath().toAbsolutePath().normalize();
                 Path displayPath = normalizedFile.startsWith(normalizedWorkDir)
-                        ? normalizedWorkDir.relativize(normalizedFile) : normalizedFile;
-                matches.add(new ProviderFile(spec.source, spec.label, displayPath, content));
+                        ? normalizedWorkDir.relativize(normalizedFile) : Path.of(df.displayPath());
+                matches.add(new ProviderFile(summary.harness(), summary.label(), displayPath, content));
             }
         }
 
@@ -1441,7 +1729,7 @@ public class MemoryTool implements CliTool {
 
         matches.sort(Comparator.comparing((ProviderFile f) -> f.source).thenComparing(f -> f.path.toString()));
         StringBuilder sb = new StringBuilder();
-        sb.append("Project provider memory scan: ").append(workDir).append("\n\n");
+        sb.append("Third-party harness memory scan: ").append(workDir).append("\n\n");
         for (ProviderFile match : matches) {
             sb.append("## ").append(match.source).append(" - ").append(match.path).append("\n");
             sb.append(trimForScan(match.content, 12_000)).append("\n\n");
@@ -1450,42 +1738,6 @@ public class MemoryTool implements CliTool {
         return ToolResult.success("memory: scan_providers " + matches.size() + " file(s)",
                 sb.toString(),
                 Map.of("count", matches.size(), "project", workDir.toString()));
-    }
-
-    private List<ProviderSpec> providerMemorySpecs() {
-        return List.of(
-                new ProviderSpec("claude-code", "Claude Code", List.of(
-                        "CLAUDE.md", ".claude/CLAUDE.md", ".claude/memory")),
-                new ProviderSpec("codex", "Codex", List.of(
-                        "AGENTS.md", ".codex/AGENTS.md", ".codex/instructions.md", ".codex/memory")),
-                new ProviderSpec("gemini", "Gemini CLI", List.of(
-                        "GEMINI.md", ".gemini/GEMINI.md", ".gemini/memory")),
-                new ProviderSpec("qwen", "Qwen Code", List.of(
-                        "QWEN.md", ".qwen/QWEN.md", ".qwen/memory")),
-                new ProviderSpec("opencode", "OpenCode", List.of(
-                        ".opencode/AGENTS.md", ".opencode/memory", ".opencode/instructions.md"))
-        );
-    }
-
-    private List<Path> collectProviderFiles(Path workDir, ProviderSpec spec) {
-        Set<Path> files = new LinkedHashSet<>();
-        for (String rel : spec.paths) {
-            Path candidate = workDir.resolve(rel).normalize();
-            if (!candidate.startsWith(workDir.normalize())) continue;
-            if (Files.isRegularFile(candidate) && isProviderMemoryFile(candidate)) {
-                files.add(candidate);
-            } else if (Files.isDirectory(candidate)) {
-                try (Stream<Path> stream = Files.walk(candidate, 4)) {
-                    stream.filter(Files::isRegularFile)
-                            .filter(this::isProviderMemoryFile)
-                            .sorted()
-                            .forEach(files::add);
-                } catch (IOException ignored) {
-                    // Ignore unreadable provider directories.
-                }
-            }
-        }
-        return new ArrayList<>(files);
     }
 
     ToolResult readClaudeMemory(JsonNode params, Path workDir) {
@@ -1508,22 +1760,7 @@ public class MemoryTool implements CliTool {
     }
 
     Path resolveClaudeMemoryDir(Path workDir) {
-        String projectKey = workDir.toAbsolutePath().normalize().toString()
-                .replaceAll("[^A-Za-z0-9]", "-");
-        return claudeHome.resolve("projects").resolve(projectKey).resolve(MEMORY_DIR).normalize();
-    }
-
-    private List<Path> collectClaudeMemoryFiles(Path workDir) {
-        Path memoryDir = resolveClaudeMemoryDir(workDir);
-        if (!Files.isDirectory(memoryDir)) return new ArrayList<>();
-        try (Stream<Path> stream = Files.list(memoryDir)) {
-            return new ArrayList<>(stream.filter(Files::isRegularFile)
-                    .filter(this::isProviderMemoryFile)
-                    .sorted()
-                    .toList());
-        } catch (IOException ignored) {
-            return new ArrayList<>();
-        }
+        return harnessDiscovery.resolveClaudeProjectMemoryDir(workDir);
     }
 
     private boolean isProviderMemoryFile(Path file) {

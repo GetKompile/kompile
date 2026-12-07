@@ -44,10 +44,15 @@ public final class ManagedCredential {
     }
 
     public static ManagedCredential apiKey(String key) {
+        return apiKey(key, Map.of());
+    }
+
+    /** Static API/integration token credential with optional non-secret string metadata (e.g. email, host, siteUrl). */
+    public static ManagedCredential apiKey(String key, Map<String, String> metadata) {
         if (key == null || key.isBlank()) {
             throw new IllegalArgumentException("API key must not be blank");
         }
-        return new ManagedCredential(API_KEY, key, null, null, 0L, Map.of());
+        return new ManagedCredential(API_KEY, key, null, null, 0L, metadata);
     }
 
     public static ManagedCredential oauth(String access, String refresh, long expires) {

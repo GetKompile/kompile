@@ -2,15 +2,16 @@
 
 Kompile supports non-interactive, pipe-friendly streaming execution for scripts, CI pipelines, editor integrations, and automation — comparable to **`claude -p`**, **`opencode run`**, and **`codex exec`**, while preserving Kompile's MCP tools, Enforcer, persistent memory, and session transcripts.
 
-You have two entry points backed by the same streaming engine:
+You have three entry points backed by the same streaming engine:
 
 | Command | Best for | Output modes |
 | --- | --- | --- |
+| **`kompile -p "..."`** | Fastest one-shot shorthand (direct equivalent to `claude -p`, delegates to `kompile exec`) | Default `text`, `-q` / `--quiet`, `--json` (JSONL) |
 | **`kompile exec`** | Quick one-shot prompts, stdin piping, and shell scripts (uses your saved chat defaults) | Default `text`, `-q` / `--quiet`, `--json` (JSONL) |
 | **`kompile chat --prompt ...`** | Full overrides (`--provider`, `--auth`, `--thinking`, `--attachment`, `--role`, `--workflow`) or **passthrough streaming** over `claude`, `codex`, `opencode`, `gemini`, `agy`, `pi`, or `qwen` | `--output-format text`, `--output-format stream-json` (or `--json`) |
 
 ::: warning Watch Out for `-p` on `kompile chat`
-Unlike `claude -p`, on `kompile chat` the short flag `-p` is `--port`. Always pass `--prompt "..."` (or positional prompt arguments) to `kompile chat`, or use **`kompile exec "..."`**.
+Top-level **`kompile -p "..."`** runs a one-shot agentic prompt (equivalent to `claude -p`). On the **`kompile chat`** subcommand, `-p` remains `--port`, so pass `--prompt "..."` to `kompile chat` — or use **`kompile -p "..."`** / **`kompile exec "..."`**.
 :::
 
 ---
@@ -19,12 +20,12 @@ Unlike `claude -p`, on `kompile chat` the short flag `-p` is `--port`. Always pa
 
 | Task | `claude` | `opencode` | `codex` | Kompile |
 | --- | --- | --- | --- | --- |
-| One-shot prompt | `claude -p "..."` | `opencode run "..."` | `codex exec "..."` | `kompile exec "..."` |
-| Pipe stdin | `cat f \| claude -p "..."` | `cat f \| opencode run` | `cat f \| codex exec -` | `cat f \| kompile exec` *(or `kompile exec -`)* |
-| Streaming JSONL | `claude -p "..." --output-format stream-json` | `opencode run --format json "..."` | `codex exec --json "..."` | `kompile exec --json "..."` *(or `kompile chat --prompt "..." --output-format stream-json`)* |
-| Final text only | `claude -p "..." --output-format text` | `opencode run "..."` | `codex exec -o out.md "..."` | `kompile exec -q "..."` *(or `--output-last-message out.md`)* |
-| Continue last session | `claude -c -p "..."` | `opencode run -c "..."` | `codex exec resume --last "..."` | `kompile exec -c "..."` |
-| Resume specific session | `claude -r <id> -p "..."` | `opencode run -s <id> "..."` | `codex exec resume <id> "..."` | `kompile exec -r <id> "..."` |
+| One-shot prompt | `claude -p "..."` | `opencode run "..."` | `codex exec "..."` | `kompile -p "..."` *(or `kompile exec "..."`)* |
+| Pipe stdin | `cat f \| claude -p "..."` | `cat f \| opencode run` | `cat f \| codex exec -` | `cat f \| kompile -p -` *(or `cat f \| kompile exec`)* |
+| Streaming JSONL | `claude -p "..." --output-format stream-json` | `opencode run --format json "..."` | `codex exec --json "..."` | `kompile -p "..." --json` *(or `kompile exec --json "..."`)* |
+| Final text only | `claude -p "..." --output-format text` | `opencode run "..."` | `codex exec -o out.md "..."` | `kompile -p "..." -q` *(or `--output-last-message out.md`)* |
+| Continue last session | `claude -c -p "..."` | `opencode run -c "..."` | `codex exec resume --last "..."` | `kompile -p "..." -c` *(or `kompile exec -c "..."`)* |
+| Resume specific session | `claude -r <id> -p "..."` | `opencode run -s <id> "..."` | `codex exec resume <id> "..."` | `kompile -p "..." -r <id>` *(or `kompile exec -r <id> "..."`)* |
 | Run *another* CLI behind one JSONL schema | — | — | — | `kompile chat --mode passthrough --agent claude --prompt "..." --output-format stream-json` |
 
 ---

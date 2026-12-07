@@ -38,6 +38,8 @@ public final class AcpAgentPresets {
         Map<String, Preset> map = new LinkedHashMap<>();
         register(map, new Preset("kompile", "Kompile ACP", "kompile", List.of("acp"),
                 "Kompile CLI chat running as an ACP v1 agent"));
+        register(map, new Preset("hermes", "Hermes Agent ACP", "hermes", List.of("acp"),
+                "Nous Research Hermes Agent ACP server"));
         register(map, new Preset("agy", "Antigravity ACP", "agy", List.of("acp"),
                 "Google Antigravity CLI ACP server"));
         register(map, new Preset("opencode", "OpenCode ACP", "opencode", List.of("acp"),

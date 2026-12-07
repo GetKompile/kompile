@@ -116,8 +116,8 @@ public final class LocalExternalSourceLoaderRegistry {
                 sourceType, locator, properties, targetDirectory, maxDocuments, SourceCredentialResolver.create());
     }
 
-    /** Package-private overload so tests can inject a fake credential resolver. */
-    static MaterializedFiles materializeFiles(
+    /** Overload allowing callers and tests to supply a profile-scoped credential resolver. */
+    public static MaterializedFiles materializeFiles(
             String sourceType,
             String locator,
             Map<String, Object> properties,
@@ -225,8 +225,8 @@ public final class LocalExternalSourceLoaderRegistry {
                 SourceCredentialResolver.create());
     }
 
-    /** Package-private overload so tests can inject a fake credential resolver. */
-    static MaterializedSource materialize(
+    /** Overload allowing callers and tests to supply a profile-scoped credential resolver. */
+    public static MaterializedSource materialize(
             String sourceType,
             String locator,
             Map<String, Object> properties,

@@ -31,6 +31,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -78,7 +79,7 @@ public final class HarnessSourceService {
         ArrayNode arr = out.putArray("sources");
         ObjectNode defaultWriteTargets = out.putObject("defaultWriteTargets");
         for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
-            arr.add(entryToJson(e.getKey(), e.getValue()));
+            arr.add(entryToJson(e.getKey(), e.getValue(), false));
             HarnessSourceConfig.SourceEntry se = e.getValue();
             if (se != null && se.allowsWrite() && se.defaultWriteFor != null) {
                 for (String comp : se.defaultWriteFor) {
@@ -88,20 +89,33 @@ public final class HarnessSourceService {
                 }
             }
         }
+        Map<String, HarnessSourceConfig.SourceEntry> effective = registry.effectiveSources(cfg);
+        Set<String> autoDetectedNames = new LinkedHashSet<>();
+        for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : effective.entrySet()) {
+            if (cfg.sources.containsKey(e.getKey())) continue;
+            autoDetectedNames.add(e.getKey());
+            arr.add(entryToJson(e.getKey(), e.getValue(), true));
+        }
+        out.put("autoDetectedCount", autoDetectedNames.size());
         if (defaultWriteTargets.size() > 0) {
             out.put("offlineStorageNotice", activeRemoteStorageNotice(defaultWriteTargets));
         }
         ArrayNode discArr = out.putArray("discovered");
         int unattached = 0;
         for (HarnessSourceRegistry.DiscoveredBackend d : discovered) {
-            if (!d.alreadyAttached()) unattached++;
+            boolean autoActive = !d.alreadyAttached()
+                    && (HarnessSourceConfig.TYPE_EXTERNAL_HARNESS.equalsIgnoreCase(d.type())
+                    || HarnessSourceConfig.TYPE_INTEGRATION.equalsIgnoreCase(d.type()))
+                    && autoDetectedNames.contains(d.suggestedName());
+            if (!d.alreadyAttached() && !autoActive) unattached++;
             ObjectNode dn = discArr.addObject()
                     .put("suggestedName", d.suggestedName())
                     .put("type", d.type())
                     .put("ref", d.ref())
                     .put("mode", d.mode())
                     .put("detail", d.detail())
-                    .put("alreadyAttached", d.alreadyAttached());
+                    .put("alreadyAttached", d.alreadyAttached())
+                    .put("autoDetected", autoActive);
             dn.set("components", MAPPER.valueToTree(d.components()));
         }
         out.put("discoveredUnattachedCount", unattached);
@@ -145,7 +159,8 @@ public final class HarnessSourceService {
         }
         String normMode = HarnessSourceConfig.normalizeMode(mode);
         if (HarnessSourceConfig.TYPE_EXTERNAL_HARNESS.equals(normType)
-                || HarnessSourceConfig.TYPE_GITHUB_RELEASES.equals(normType)) {
+                || HarnessSourceConfig.TYPE_GITHUB_RELEASES.equals(normType)
+                || HarnessSourceConfig.TYPE_INTEGRATION.equals(normType)) {
             normMode = HarnessSourceConfig.MODE_READ_ONLY;
         }
 
@@ -189,6 +204,8 @@ public final class HarnessSourceService {
             if (autoIncludeInSearch == null) {
                 entry.autoIncludeInSearch = false;
             }
+        } else if (HarnessSourceConfig.TYPE_INTEGRATION.equals(normType)) {
+            entry.components = new ArrayList<>(List.of(HarnessComponent.MEMORIES.id()));
         }
         if (defaultWriteFor != null && !defaultWriteFor.isEmpty()) {
             entry.defaultWriteFor = normalizeDefaultWriteFor(defaultWriteFor, entry);
@@ -788,7 +805,8 @@ public final class HarnessSourceService {
                 String writeTag = (s.has("defaultWriteFor") && s.path("defaultWriteFor").isArray()
                         && !s.path("defaultWriteFor").isEmpty())
                         ? " defaultWriteFor=" + s.path("defaultWriteFor") : "";
-                sb.append(String.format(Locale.ROOT, "  - %-18s [%-16s | %-10s | p=%d] ref=%s components=%s%s%s%n",
+                String autoTag = s.path("autoDetected").asBoolean(false) ? " (auto-detected)" : "";
+                sb.append(String.format(Locale.ROOT, "  - %-18s [%-16s | %-10s | p=%d] ref=%s components=%s%s%s%s%n",
                         s.path("name").asText(),
                         s.path("type").asText(),
                         s.path("mode").asText(),
@@ -796,6 +814,7 @@ public final class HarnessSourceService {
                         s.path("ref").asText(),
                         s.path("components"),
                         writeTag,
+                        autoTag,
                         s.path("enabled").asBoolean(true) ? "" : " (disabled)"));
             }
         }
@@ -807,7 +826,7 @@ public final class HarnessSourceService {
         if (unattached > 0) {
             sb.append("\nDiscovered attachable backends (").append(unattached).append(" unattached):\n");
             for (JsonNode d : status.path("discovered")) {
-                if (d.path("alreadyAttached").asBoolean(false)) continue;
+                if (d.path("alreadyAttached").asBoolean(false) || d.path("autoDetected").asBoolean(false)) continue;
                 sb.append("  + ").append(d.path("suggestedName").asText())
                         .append(" (type=").append(d.path("type").asText())
                         .append(", ref=").append(d.path("ref").asText()).append(") — ")
@@ -848,8 +867,12 @@ public final class HarnessSourceService {
         HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
         HarnessSourceConfig.SourceEntry entry = cfg.sources.get(sourceId);
         if (entry == null) {
-            throw new IllegalArgumentException("Unknown source: " + sourceId
-                    + " (configured: " + cfg.sources.keySet() + ")");
+            Map<String, HarnessSourceConfig.SourceEntry> effective = registry.effectiveSources(cfg);
+            entry = effective.get(sourceId);
+            if (entry == null) {
+                throw new IllegalArgumentException("Unknown source: " + sourceId
+                        + " (available: " + effective.keySet() + ")");
+            }
         }
         return registry.open(sourceId, entry);
     }
@@ -887,6 +910,19 @@ public final class HarnessSourceService {
             }
             return clean;
         }
+        if (comp == HarnessComponent.MEMORIES
+                && (HarnessSourceConfig.TYPE_EXTERNAL_HARNESS.equals(src.type())
+                || HarnessSourceConfig.TYPE_INTEGRATION.equals(src.type()))) {
+            String clean = sourcePath.replace('\\', '/');
+            String safe = clean.replaceAll("[^a-zA-Z0-9._-]+", "_")
+                    .replaceAll("^_+", "")
+                    .replaceAll("_+$", "");
+            if (safe.isEmpty()) safe = "memory";
+            if (!safe.toLowerCase(Locale.ROOT).endsWith(".md")) {
+                safe = safe + ".md";
+            }
+            return "imported-" + HarnessSourceRegistry.sanitizeName(src.id()) + "-" + safe;
+        }
         return sourcePath;
     }
 
@@ -900,6 +936,10 @@ public final class HarnessSourceService {
     }
 
     private static ObjectNode entryToJson(String name, HarnessSourceConfig.SourceEntry e) {
+        return entryToJson(name, e, false);
+    }
+
+    private static ObjectNode entryToJson(String name, HarnessSourceConfig.SourceEntry e, boolean autoDetected) {
         ObjectNode o = MAPPER.createObjectNode()
                 .put("name", name)
                 .put("enabled", e.enabled)
@@ -907,7 +947,8 @@ public final class HarnessSourceService {
                 .put("ref", e.ref == null ? "" : e.ref)
                 .put("mode", e.mode == null ? HarnessSourceConfig.MODE_READ_WRITE : e.mode)
                 .put("priority", e.priority)
-                .put("autoIncludeInSearch", e.autoIncludeInSearch);
+                .put("autoIncludeInSearch", e.autoIncludeInSearch)
+                .put("autoDetected", autoDetected);
         if (e.prefix != null && !e.prefix.isEmpty()) o.put("prefix", e.prefix);
         if (e.description != null && !e.description.isEmpty()) o.put("description", e.description);
         o.set("components", MAPPER.valueToTree(e.components));

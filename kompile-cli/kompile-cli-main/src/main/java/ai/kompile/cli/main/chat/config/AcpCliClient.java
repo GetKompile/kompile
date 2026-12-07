@@ -21,6 +21,7 @@ import ai.kompile.cli.common.agent.acp.AcpContent;
 import ai.kompile.cli.common.agent.acp.AcpEvent;
 import ai.kompile.cli.common.agent.acp.AcpProtocol;
 import ai.kompile.cli.common.agent.acp.AcpSessionUpdate;
+import ai.kompile.cli.main.CliProcessLauncher;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
 import ai.kompile.cli.main.chat.agent.AgyAcpEvents;
 
@@ -65,6 +66,7 @@ public final class AcpCliClient implements AutoCloseable {
     private volatile List<String> args = List.of();
     private volatile Map<String, String> extraEnv = Map.of();
     private volatile List<AcpProtocol.McpServerConfig> mcpServers = List.of();
+    private volatile boolean mcpServersExplicit = false;
     private volatile boolean exposeClientFs = true;
     private volatile boolean exposeClientTerminal = true;
     private volatile boolean skipPermissions = true;
@@ -124,6 +126,7 @@ public final class AcpCliClient implements AutoCloseable {
 
     public void setMcpServers(List<AcpProtocol.McpServerConfig> mcpServers) {
         this.mcpServers = mcpServers == null ? List.of() : List.copyOf(mcpServers);
+        this.mcpServersExplicit = true;
     }
 
     public void setExposeClientFs(boolean expose) {
@@ -265,7 +268,10 @@ public final class AcpCliClient implements AutoCloseable {
         AcpProtocol.ClientCapabilities caps = new AcpProtocol.ClientCapabilities(
                 exposeClientFs, exposeClientFs, exposeClientTerminal);
         // Avoid injecting kompile mcp-stdio into kompile acp itself (which already has native Kompile tools).
-        List<AcpProtocol.McpServerConfig> effectiveMcps = isSelfKompileAcp() ? List.of() : mcpServers;
+        List<AcpProtocol.McpServerConfig> resolvedMcps = mcpServersExplicit
+                ? mcpServers
+                : defaultKompileMcpServers(workingDirectory);
+        List<AcpProtocol.McpServerConfig> effectiveMcps = isSelfKompileAcp() ? List.of() : resolvedMcps;
         return new AcpClientSession.Launch(
                 command,
                 args,
@@ -278,6 +284,65 @@ public final class AcpCliClient implements AutoCloseable {
                 exposeClientFs ? localHandlers : null,
                 exposeClientTerminal ? localHandlers : null,
                 null);
+    }
+
+    /** Optional Streamable HTTP MCP URL (e.g. {@code http://127.0.0.1:8787/mcp}) passed via ACP {@code session/new}. */
+    public static final String ACP_MCP_URL_ENV = "KOMPILE_ACP_MCP_URL";
+    public static final String ACP_MCP_URL_PROP = "kompile.acp.mcpUrl";
+    /** Optional Bearer token sent with {@link #ACP_MCP_URL_ENV}. */
+    public static final String ACP_MCP_TOKEN_ENV = "KOMPILE_ACP_MCP_TOKEN";
+    public static final String ACP_MCP_TOKEN_PROP = "kompile.acp.mcpToken";
+    /** Set to {@code true} to skip attaching Kompile's MCP memory server to external ACP sessions. */
+    public static final String ACP_MCP_DISABLE_ENV = "KOMPILE_ACP_MCP_DISABLE";
+    public static final String ACP_MCP_DISABLE_PROP = "kompile.acp.mcpDisable";
+
+    /**
+     * Builds the default Kompile MCP server entry attached to external ACP {@code session/new}
+     * requests (such as {@code hermes acp}, {@code opencode acp}, or {@code claude-code-acp}).
+     *
+     * <p>When {@code KOMPILE_ACP_MCP_URL} (or {@code -Dkompile.acp.mcpUrl}) is set, attaches that
+     * standard HTTP/SSE MCP endpoint (for example {@code kompile serve --port 8787}). Otherwise
+     * launches {@code kompile mcp-stdio --work-dir <dir> --schema-level=compact} over stdio.</p>
+     */
+    public static List<AcpProtocol.McpServerConfig> defaultKompileMcpServers(Path workingDirectory) {
+        String disabled = envOrProp(ACP_MCP_DISABLE_PROP, ACP_MCP_DISABLE_ENV);
+        if ("true".equalsIgnoreCase(disabled) || "1".equals(disabled)) {
+            return List.of();
+        }
+        String httpUrl = envOrProp(ACP_MCP_URL_PROP, ACP_MCP_URL_ENV);
+        if (httpUrl != null && !httpUrl.isBlank()) {
+            String token = envOrProp(ACP_MCP_TOKEN_PROP, ACP_MCP_TOKEN_ENV);
+            Map<String, String> headers = (token != null && !token.isBlank())
+                    ? Map.of("Authorization", "Bearer " + token.trim())
+                    : Map.of();
+            String trimmed = httpUrl.trim();
+            AcpProtocol.McpServerConfig cfg = trimmed.endsWith("/sse")
+                    ? AcpProtocol.McpServerConfig.sse("kompile", trimmed, headers)
+                    : AcpProtocol.McpServerConfig.http("kompile", trimmed, headers);
+            return List.of(cfg);
+        }
+        Path wd = (workingDirectory == null ? Path.of(".") : workingDirectory).toAbsolutePath().normalize();
+        List<String> mcpArgs = List.of("mcp-stdio", "--work-dir", wd.toString(), "--schema-level=compact");
+        List<String> cmd;
+        try {
+            cmd = CliProcessLauncher.commandFor(mcpArgs);
+        } catch (IOException e) {
+            cmd = new ArrayList<>();
+            cmd.add("kompile");
+            cmd.addAll(mcpArgs);
+        }
+        if (cmd.isEmpty()) {
+            return List.of();
+        }
+        return List.of(AcpProtocol.McpServerConfig.stdio(
+                "kompile", cmd.get(0), cmd.subList(1, cmd.size()), Map.of()));
+    }
+
+    private static String envOrProp(String prop, String env) {
+        String v = System.getProperty(prop);
+        if (v != null && !v.isBlank()) return v.trim();
+        v = System.getenv(env);
+        return (v != null && !v.isBlank()) ? v.trim() : null;
     }
 
     private boolean isSelfKompileAcp() {

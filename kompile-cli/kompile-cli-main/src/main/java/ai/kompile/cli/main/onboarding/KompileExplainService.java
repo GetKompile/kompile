@@ -473,6 +473,9 @@ public final class KompileExplainService {
                 node.put("peerFingerprint", PeerTls.fingerprint(idDir.resolve("identity.p12"), idDir.resolve("password")));
             } catch (Exception ignored) { }
         }
+        Optional<ObjectNode> activeListener = PeerService.inspectActiveListener(home);
+        node.put("listenerRunning", activeListener.isPresent());
+        activeListener.ifPresent(l -> node.set("listener", l));
 
         SyncPeerStore store = new SyncPeerStore(home);
         ArrayNode peersArr = node.putArray("peers");
@@ -1025,6 +1028,12 @@ public final class KompileExplainService {
             sb.append('\n').append(BOLD).append("  11. Federation, Peers & Blob Stores").append(RESET).append('\n');
             sb.append("     Peer identity:  ").append(badge(n.path("peerIdentityInitialized").asBoolean()))
                     .append(n.hasNonNull("peerFingerprint") ? " (" + n.path("peerFingerprint").asText().substring(0, 16) + "…)" : "").append('\n');
+            boolean listening = n.path("listenerRunning").asBoolean(false);
+            JsonNode listener = n.path("listener");
+            sb.append("     Peer listener:  ").append(listening
+                    ? GREEN + "listening " + listener.path("bind").asText("127.0.0.1") + ":" + listener.path("port").asInt(0)
+                    + (listener.path("pid").asLong(0) > 0 ? " (pid " + listener.path("pid").asLong() + ")" : "") + RESET
+                    : DIM + "stopped" + RESET).append('\n');
             sb.append("     Peers:          ").append(n.path("peers").size()).append(" total (")
                     .append(n.path("tlsPeerCount").asInt()).append(" TLS)  |  Blob stores: ")
                     .append(n.path("blobStores").size()).append('\n');
@@ -1034,10 +1043,12 @@ public final class KompileExplainService {
             JsonNode n = report.path("sources");
             sb.append('\n').append(BOLD).append("  12. Harness Sources (Peers, Blob Stores, Local Dirs & External Harnesses)").append(RESET).append('\n');
             sb.append("     Configured:     ").append(n.path("configuredCount").asInt(0))
+                    .append("  |  Auto-detected: ").append(n.path("autoDetectedCount").asInt(0))
                     .append("  |  Discovered unattached: ").append(n.path("discoveredUnattachedCount").asInt(0)).append('\n');
             for (JsonNode s : n.path("sources")) {
                 sb.append("     - ").append(s.path("name").asText())
-                        .append(" [").append(s.path("type").asText()).append(" | ").append(s.path("mode").asText()).append("]")
+                        .append(" [").append(s.path("type").asText()).append(" | ").append(s.path("mode").asText())
+                        .append(s.path("autoDetected").asBoolean(false) ? " | auto-detected" : "").append("]")
                         .append(" ref=").append(s.path("ref").asText())
                         .append(" components=").append(s.path("components")).append('\n');
             }

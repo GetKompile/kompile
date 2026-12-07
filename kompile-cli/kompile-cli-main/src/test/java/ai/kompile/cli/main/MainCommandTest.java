@@ -31,6 +31,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MainCommandTest {
@@ -128,5 +129,32 @@ class MainCommandTest {
                 System.setProperty("kompile.install.dir", previousInstallDir);
             }
         }
+    }
+
+    @Test
+    void topLevelPromptShorthandParsesAndDelegatesWithoutBreakingSubcommands(@TempDir Path workDir) {
+        MainCommand main = new MainCommand();
+        CommandLine cli = new CommandLine(main);
+        CommandLine.ParseResult parsed = cli.parseArgs(
+                "-p", "Summarize the repo",
+                "--json",
+                "--model", "gpt-5.4",
+                "-C", workDir.toString());
+        assertFalse(parsed.hasSubcommand());
+        assertEquals("Summarize the repo", main.prompt);
+        assertTrue(main.json);
+        assertEquals("gpt-5.4", main.model);
+        assertEquals(workDir.toString(), main.cwd);
+
+        // Conflicting --quiet + --json exercises ExecCommand.run(...) validation cleanly.
+        int exit = new CommandLine(new MainCommand()).execute("-p", "hello", "-q", "--json");
+        assertEquals(2, exit);
+
+        // Subcommand '-p' (chat --port) remains completely unaffected by top-level '-p'.
+        CommandLine chatCli = new CommandLine(new MainCommand());
+        CommandLine.ParseResult chatParsed = chatCli.parseArgs("chat", "-p", "8081");
+        assertTrue(chatParsed.hasSubcommand());
+        assertEquals("chat", chatParsed.subcommand().commandSpec().name());
+        assertTrue(chatParsed.subcommand().hasMatchedOption("-p"));
     }
 }

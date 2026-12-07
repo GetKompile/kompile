@@ -54,6 +54,8 @@ import ai.kompile.cli.main.chat.config.ModelCatalogSelection;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
 import ai.kompile.cli.main.chat.config.SetupWizard;
 import ai.kompile.cli.main.config.ToolGatewayWizard;
+import ai.kompile.cli.main.sources.HarnessSourceRegistry;
+import ai.kompile.cli.main.sync.PeerConnectivityInspector;
 import ai.kompile.cli.main.chat.enforcer.DirectionJudge;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerMenuWizard;
@@ -3909,11 +3911,46 @@ public class ChatCommandRouter {
             statusMap.put("Local tools", toolRegistry.ids().size() + " available");
         }
 
+        appendPeerAndExternalSourceStatus(statusMap);
+
         System.out.println(ascii.panel("Status", ascii.keyValueList(statusMap), AsciiRenderer.ROUNDED, "blue"));
         System.out.println();
         ChatMemory chatMemory = repl.getChatMemory();
         if (chatMemory != null) {
             System.out.println(chatMemory.getStatus());
+        }
+    }
+
+    private void appendPeerAndExternalSourceStatus(LinkedHashMap<String, String> statusMap) {
+        Path khome = KompileHome.homeDirectory().toPath();
+        Path workDir = Path.of(System.getProperty("user.dir", ".")).toAbsolutePath().normalize();
+        try {
+            PeerConnectivityInspector.Snapshot peerSnap = PeerConnectivityInspector.inspect(khome, true);
+            String summary = peerSnap.formatCompactSummary();
+            if (peerSnap.listener().listening() || peerSnap.reachableCount() > 0) {
+                statusMap.put("Peers", renderer.green(summary));
+            } else if (peerSnap.unreachableCount() > 0) {
+                statusMap.put("Peers", renderer.yellow(summary));
+            } else {
+                statusMap.put("Peers", renderer.dim(summary));
+            }
+        } catch (Exception ignored) {
+            // Peer inspection is best-effort for /status.
+        }
+        try {
+            HarnessSourceRegistry sourceRegistry = new HarnessSourceRegistry(khome, workDir);
+            List<String> labels = new ArrayList<>();
+            for (HarnessSourceRegistry.DiscoveredBackend d : sourceRegistry.discoverExternalHarnesses(null)) {
+                labels.add(d.suggestedName() + " (" + String.join("+", d.components()) + ")");
+            }
+            for (HarnessSourceRegistry.DiscoveredBackend d : sourceRegistry.discoverIntegrations(null)) {
+                labels.add(d.suggestedName() + " (" + d.type() + ")");
+            }
+            if (!labels.isEmpty()) {
+                statusMap.put("External sources", renderer.cyan(String.join(", ", labels)));
+            }
+        } catch (Exception ignored) {
+            // External harness & integration discovery is best-effort for /status.
         }
     }
 

@@ -194,6 +194,62 @@ class NotionDocumentLoaderTest {
     }
 
     @Test
+    void discoversWorkspacePagesViaSearchWhenLocatorIsBlank() throws Exception {
+        String pageId = "1234567890abcdef1234567890abcdef";
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/search", exchange -> respond(exchange,
+                "{\"has_more\":false,\"results\":[{\"object\":\"page\",\"id\":\"" + pageId + "\"}]}"));
+        server.createContext("/v1/pages/" + pageId, exchange -> respond(exchange,
+                "{\"id\":\"" + pageId + "\",\"properties\":{\"Name\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Workspace Home\"}]}}}"));
+        server.createContext("/v1/blocks/" + pageId + "/children", exchange -> respond(exchange,
+                "{\"has_more\":false,\"results\":[{\"id\":\"b1\",\"type\":\"paragraph\",\"paragraph\":{\"rich_text\":[{\"plain_text\":\"Discovered automatically\"}]}}]}"));
+        server.start();
+        NotionDocumentLoader loader = new NotionDocumentLoader(null, new ObjectMapper(),
+                HttpClient.newHttpClient(), "http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
+
+        var documents = loader.load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.NOTION)
+                .pathOrUrl("")
+                .metadata(Map.of("apiToken", "secret-token"))
+                .build());
+
+        assertEquals(1, documents.size());
+        assertTrue(documents.get(0).getText().contains("Workspace Home"));
+        assertTrue(documents.get(0).getText().contains("Discovered automatically"));
+    }
+
+    @Test
+    void fallsBackToDatabaseQueryWhenPageEndpointReturns404() throws Exception {
+        String dbId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        String rowPage = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/pages/" + dbId, exchange -> {
+            byte[] err = "{\"object\":\"error\",\"status\":404,\"code\":\"object_not_found\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(404, err.length);
+            exchange.getResponseBody().write(err);
+            exchange.close();
+        });
+        server.createContext("/v1/databases/" + dbId + "/query", exchange -> respond(exchange,
+                "{\"has_more\":false,\"results\":[{\"id\":\"" + rowPage + "\"}]}"));
+        server.createContext("/v1/pages/" + rowPage, exchange -> respond(exchange,
+                "{\"id\":\"" + rowPage + "\",\"properties\":{\"Name\":{\"type\":\"title\",\"title\":[{\"plain_text\":\"Database Row\"}]}}}"));
+        server.createContext("/v1/blocks/" + rowPage + "/children", exchange -> respond(exchange,
+                "{\"has_more\":false,\"results\":[]}"));
+        server.start();
+        NotionDocumentLoader loader = new NotionDocumentLoader(null, new ObjectMapper(),
+                HttpClient.newHttpClient(), "http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
+
+        var documents = loader.load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.NOTION)
+                .pathOrUrl(dbId)
+                .metadata(Map.of("apiToken", "secret-token"))
+                .build());
+
+        assertEquals(1, documents.size());
+        assertTrue(documents.get(0).getText().contains("Database Row"));
+    }
+
+    @Test
     void convertsCommonBlockTypes() throws Exception {
         ObjectMapper mapper = new ObjectMapper();
         String markdown = NotionDocumentLoader.blocksToMarkdown(List.of(

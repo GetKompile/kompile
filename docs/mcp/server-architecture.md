@@ -34,21 +34,23 @@ kompile mcp-stdio --work-dir /path/to/project --profile=full --schema-level=comp
 - **Optional server bridge**: Pass `--url http://localhost:8080` (and/or `--graph-url`) to route distributed RAG, graph, and crawl tools to a running Kompile server while keeping local file/code/LSP tools fast on disk.
 - **Session diagnostic isolation**: `--transcript-id <id>` binds diagnostics, activity logs, and automatic test milestone attribution back to the parent chat session.
 
-### 2. Shared Unix-Socket Daemon (`kompile serve` + `--daemon`)
+### 2. CLI MCP HTTP Server & Shared Daemon (`kompile serve`)
 
-When running many concurrent external agent sessions on one machine, launching a separate JVM per agent wastes memory (~120 MB JVM overhead + ~100 MB duplicated classloading per process).
+`kompile serve` supports two modes directly from the slim CLI (no full `kompile-app` server required):
 
-Passing `--daemon` to `kompile mcp-stdio` bridges stdio cleanly onto a single shared daemon listening on **`~/.kompile/runtime/kompile.sock`**:
-
-```bash
-# Auto-managed on demand, or inspect/tune directly:
-kompile serve --idle-timeout 30 --max-sessions 10 --detach
-kompile daemon
-```
-
-- Protected by an exclusive file lock (`daemonLockFile`) so only one daemon runs per Kompile home.
-- Auto-shuts down after 30 minutes with zero active sessions (`--idle-timeout 0` disables idle shutdown).
-- Keeps warm caches, shared coordination state, and multiplexed connections across sessions.
+1. **Standard MCP HTTP server (`--port`)** — serves both official MCP HTTP transports simultaneously on one port:
+   - **Streamable HTTP (`2025-03-26` / `2025-06-18`)**: `POST /mcp` (`initialize` returns `Mcp-Session-Id` and `MCP-Protocol-Version`), `GET /mcp` (standalone SSE notification stream), `DELETE /mcp` (session close) — plus `/mcp/sse` dual-mode compatibility.
+   - **Legacy HTTP+SSE (`2024-11-05`)**: `GET /sse` (emits `event: endpoint`) + `POST /message?sessionId=<id>`.
+   - **Health & security**: `GET /health`, loopback `Origin` DNS-rebinding guard, and optional Bearer auth via `--token-env <ENV_VAR>`.
+   ```bash
+   kompile serve --port 8787 --work-dir /path/to/project --schema-level compact
+   kompile serve --port 8787 --work-dir /path/to/project --token-env KOMPILE_MCP_TOKEN --detach
+   ```
+2. **Shared Unix-Socket Daemon (no `--port`, opt-in via `kompile mcp-stdio --daemon`)** — multiplexes multiple local `mcp-stdio` clients onto one shared process listening on **`~/.kompile/runtime/kompile.sock`** (auto-started on demand by `--daemon`, auto-stops after 30 minutes idle, inspectable with `kompile daemon`):
+   ```bash
+   kompile serve --idle-timeout 30 --max-sessions 10 --detach
+   kompile daemon
+   ```
 
 ### 3. Server HTTP / SSE & Streamable HTTP (`kompile-app-mcp`)
 

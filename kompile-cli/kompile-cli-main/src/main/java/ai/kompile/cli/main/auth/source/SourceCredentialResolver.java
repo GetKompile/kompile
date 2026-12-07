@@ -75,22 +75,36 @@ public final class SourceCredentialResolver {
     private final RemoteOAuthLookup remoteOAuthLookup;
     private final ChannelConnectionLookup channelLookup;
     private final LocalApiKeyLookup localApiKeyLookup;
+    private final CredentialStore localCredentialStore;
 
     public SourceCredentialResolver() {
-        this(
-                provider -> {
-                    OAuthProviderFlow.RequestAuth auth = new OAuthCredentialManager(
-                            CredentialStore.create(), new OAuthProviderRegistry()).resolve(provider);
-                    return auth == null ? null : auth.token();
-                },
-                (provider, key) -> {
-                    ManagedCredential credential = CredentialStore.create().read(provider);
-                    Object value = credential == null ? null : credential.getMetadata(key);
-                    return value instanceof String text ? text : null;
-                },
-                provider -> new SourceControlPlaneClient(KompileHttpClient.routed()).oauthCredential(provider),
-                name -> new ChannelControlPlaneClient("").credential(name),
-                provider -> CredentialStore.create().resolveApiKey(provider, null, System::getenv));
+        this(CredentialStore.create(), true);
+    }
+
+    /** Profile-scoped resolver backed by a specific {@link CredentialStore} without hitting host control-plane auth. */
+    public static SourceCredentialResolver forStore(CredentialStore store) {
+        return new SourceCredentialResolver(store, false);
+    }
+
+    private SourceCredentialResolver(CredentialStore store, boolean allowRemoteControlPlane) {
+        this.localCredentialStore = store;
+        this.localOAuthLookup = provider -> {
+            OAuthProviderFlow.RequestAuth auth = new OAuthCredentialManager(
+                    store, new OAuthProviderRegistry()).resolve(provider);
+            return auth == null ? null : auth.token();
+        };
+        this.localOAuthMetadataLookup = (provider, key) -> {
+            ManagedCredential credential = store.read(provider);
+            Object value = credential == null ? null : credential.getMetadata(key);
+            return value instanceof String text ? text : null;
+        };
+        this.remoteOAuthLookup = allowRemoteControlPlane
+                ? provider -> new SourceControlPlaneClient(KompileHttpClient.routed()).oauthCredential(provider)
+                : provider -> null;
+        this.channelLookup = allowRemoteControlPlane
+                ? name -> new ChannelControlPlaneClient("").credential(name)
+                : name -> { throw new IllegalStateException("Channel control plane not enabled"); };
+        this.localApiKeyLookup = provider -> store.resolveApiKey(provider, null, System::getenv);
     }
 
     /**
@@ -117,6 +131,7 @@ public final class SourceCredentialResolver {
         this.remoteOAuthLookup = remoteOAuthLookup;
         this.channelLookup = channelLookup;
         this.localApiKeyLookup = localApiKeyLookup == null ? provider -> null : localApiKeyLookup;
+        this.localCredentialStore = null;
     }
 
     public static SourceCredentialResolver create() {
@@ -313,7 +328,8 @@ public final class SourceCredentialResolver {
     public void resolveStoredCredentials(String type, Map<String, Object> properties) {
         if (ErpConnectionCredentials.isErp(type)) {
             try {
-                ErpConnectionCredentials.resolve(CredentialStore.create(), type, properties);
+                CredentialStore store = localCredentialStore != null ? localCredentialStore : CredentialStore.create();
+                ErpConnectionCredentials.resolve(store, type, properties);
             } catch (java.io.IOException e) {
                 throw new IllegalStateException("Could not read the named ERP connection. Run 'kompile auth source erp'.");
             }
@@ -343,6 +359,7 @@ public final class SourceCredentialResolver {
                 String localPassword = resolveLocalApiKey("email");
                 if (localPassword != null) {
                     properties.put("password", localPassword);
+                    copyStoredMetadataIfPresent("email", List.of("host", "port", "username", "security"), properties);
                 }
                 return; // BASIC/APP_PASSWORD auth: stored local password or explicit request password.
             }
@@ -351,12 +368,26 @@ public final class SourceCredentialResolver {
                 return; // Never send a Google/Microsoft token to an unrecognized host.
             }
         }
+        // Atlassian (Jira/Confluence) static API tokens require Basic auth (email + apiToken), not Bearer + cloudId.
+        if (("JIRA".equals(type) || "CONFLUENCE".equals(type)) && isStoredStaticApiKey("atlassian")) {
+            String apiToken = resolveLocalApiKey("atlassian");
+            if (apiToken != null) {
+                properties.put("apiToken", apiToken);
+                copyStoredMetadataIfPresent("atlassian", List.of("email", "username", "siteUrl"), properties);
+                return;
+            }
+        }
         OAuthFill fill = attemptOAuthFill(provider, type);
         if (fill.accessToken() != null) {
             properties.put(oauthTokenFieldFor(type), fill.accessToken());
             for (Map.Entry<String, Object> entry : fill.metadata().entrySet()) {
                 properties.putIfAbsent(entry.getKey(), entry.getValue());
             }
+            return;
+        }
+        if ("REDDIT".equals(type) && !Boolean.FALSE.equals(properties.get("allowPublicFallback"))
+                && !"false".equalsIgnoreCase(String.valueOf(properties.get("allowPublicFallback")))) {
+            // Public subreddits and posts work read-only without Reddit OAuth; personal feeds still require OAuth in RedditDocumentLoader.
             return;
         }
         if (fill.controlPlaneFailure() != null) {
@@ -382,6 +413,34 @@ public final class SourceCredentialResolver {
                     + ") does not match the connected channel's " + key + " (" + value
                     + "); use the channel's own value or drop properties.fromChannelConnection.");
         }
+    }
+
+    private boolean isStoredStaticApiKey(String provider) {
+        if (localCredentialStore == null) {
+            return false;
+        }
+        try {
+            ManagedCredential cred = localCredentialStore.read(provider);
+            return cred != null && cred.isApiKey();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void copyStoredMetadataIfPresent(String provider, List<String> keys, Map<String, Object> properties) {
+        if (localCredentialStore == null) {
+            return;
+        }
+        try {
+            ManagedCredential cred = localCredentialStore.read(provider);
+            if (cred == null) return;
+            for (String key : keys) {
+                String value = cred.getMetadata(key);
+                if (value != null && !value.isBlank()) {
+                    properties.putIfAbsent(key, value.trim());
+                }
+            }
+        } catch (Exception ignored) { }
     }
 
     private String resolveLocalApiKey(String provider) {
@@ -421,7 +480,7 @@ public final class SourceCredentialResolver {
         }
         try {
             JsonNode credential = remoteOAuthLookup.lookup(provider);
-            if (credential.path("hasToken").asBoolean(false)) {
+            if (credential != null && credential.path("hasToken").asBoolean(false)) {
                 Map<String, Object> metadata = new LinkedHashMap<>();
                 JsonNode remoteMeta = credential.path("metadata");
                 for (String key : oauthMetadataKeysFor(type)) {

@@ -653,6 +653,7 @@ public class McpSocketSession implements Runnable {
         register(map, new ai.kompile.cli.main.chat.tools.HarnessManagerTool(coordinator), om, wd);
         register(map, new ai.kompile.cli.main.chat.tools.OnboardingTool(coordinator), om, wd);
         register(map, new SourcesTool(), om, wd);
+        register(map, new ai.kompile.cli.main.chat.tools.IntegrationsTool(), om, wd);
 
         // Test milestone
         register(map, new TestMilestoneTool(), om, wd);

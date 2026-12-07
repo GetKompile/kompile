@@ -15,11 +15,12 @@ import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 export interface HarnessSourceEntry {
   name: string;
   enabled: boolean;
-  type: 'peer' | 'blob-store' | 'github-releases' | 'local-dir' | 'external-harness' | string;
+  type: 'peer' | 'blob-store' | 'github-releases' | 'local-dir' | 'external-harness' | 'integration' | string;
   ref: string;
   mode: 'read-write' | 'read-only' | 'write-only' | string;
   priority: number;
   autoIncludeInSearch: boolean;
+  autoDetected?: boolean;
   prefix?: string;
   description?: string;
   components: string[];
@@ -83,6 +84,7 @@ export interface DiscoveredBackend {
   mode: string;
   detail: string;
   alreadyAttached: boolean;
+  autoDetected?: boolean;
   components: string[];
 }
 
@@ -90,6 +92,7 @@ export interface SourcesStatusResponse {
   ok: boolean;
   configFile?: string;
   configuredCount: number;
+  autoDetectedCount?: number;
   discoveredUnattachedCount: number;
   sources: HarnessSourceEntry[];
   discovered: DiscoveredBackend[];

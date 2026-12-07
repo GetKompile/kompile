@@ -130,7 +130,9 @@ public class SemanticMemoryEngine {
         addWatchDir(projectDirectory.resolve(".kompile").resolve("memory"));
         Path home = Paths.get(System.getProperty("user.home"));
         addWatchDir(home.resolve(".kompile").resolve("memory"));
-        addWatchDir(new MemoryTool().resolveClaudeMemoryDir(projectDirectory));
+        for (Path externalDir : new ExternalHarnessMemoryDiscovery().semanticWatchDirs(projectDirectory)) {
+            addWatchDir(externalDir);
+        }
 
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "semantic-memory-refresh");

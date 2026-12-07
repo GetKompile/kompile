@@ -21,8 +21,12 @@ import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.sources.HarnessSourceService;
+import ai.kompile.cli.main.sync.PeerConnectivityInspector;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import picocli.CommandLine;
 
 import java.io.IOException;
@@ -83,12 +87,16 @@ public class StatusCommand implements Callable<Integer> {
         for (InstanceInfo info : infos) {
             instances.add(inspectInstance(info));
         }
+        Path kompileHome = KompileHome.homeDirectory().toPath();
+        Path workDir = Path.of(System.getProperty("user.dir", ".")).toAbsolutePath().normalize();
+        PeerConnectivityInspector.Snapshot peers = PeerConnectivityInspector.inspect(kompileHome, !noBackend);
+        Map<String, Object> sources = inspectSources(kompileHome, workDir);
 
-        Map<String, Object> report = buildReport(daemon, instances, removed);
+        Map<String, Object> report = buildReport(daemon, instances, removed, peers, sources);
         if (json) {
             System.out.println(MAPPER.writeValueAsString(report));
         } else {
-            printText(daemon, instances, removed);
+            printText(daemon, instances, removed, peers, sources);
         }
 
         boolean hasFailure = "stale".equals(daemon.status)
@@ -205,14 +213,55 @@ public class StatusCommand implements Callable<Integer> {
         }
     }
 
+    private Map<String, Object> inspectSources(Path kompileHome, Path workDir) {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        try {
+            ObjectNode status = new HarnessSourceService(kompileHome, workDir).status();
+            summary.put("configuredCount", status.path("configuredCount").asInt(0));
+            summary.put("autoDetectedCount", status.path("autoDetectedCount").asInt(0));
+            summary.put("discoveredUnattachedCount", status.path("discoveredUnattachedCount").asInt(0));
+            List<Map<String, Object>> items = new ArrayList<>();
+            for (JsonNode s : status.path("sources")) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("name", s.path("name").asText(""));
+                item.put("type", s.path("type").asText(""));
+                item.put("mode", s.path("mode").asText(""));
+                item.put("ref", s.path("ref").asText(""));
+                item.put("enabled", s.path("enabled").asBoolean(true));
+                item.put("autoDetected", s.path("autoDetected").asBoolean(false));
+                List<String> comps = new ArrayList<>();
+                if (s.path("components").isArray()) {
+                    s.path("components").forEach(c -> comps.add(c.asText("")));
+                }
+                item.put("components", comps);
+                if (s.hasNonNull("description") && !s.path("description").asText("").isBlank()) {
+                    item.put("description", s.path("description").asText(""));
+                }
+                items.add(item);
+            }
+            summary.put("sources", items);
+        } catch (Exception e) {
+            summary.put("configuredCount", 0);
+            summary.put("autoDetectedCount", 0);
+            summary.put("discoveredUnattachedCount", 0);
+            summary.put("sources", List.of());
+            summary.put("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+        }
+        return summary;
+    }
+
     private Map<String, Object> buildReport(DaemonSnapshot daemon,
                                             List<InstanceSnapshot> instances,
-                                            List<InstanceInfo> removed) {
+                                            List<InstanceInfo> removed,
+                                            PeerConnectivityInspector.Snapshot peers,
+                                            Map<String, Object> sources) {
         Map<String, Object> report = new LinkedHashMap<>();
         report.put("generatedAt", Instant.now());
         report.put("daemon", daemon.toMap());
         report.put("counts", counts(instances));
         report.put("instances", instances.stream().map(InstanceSnapshot::toMap).toList());
+        report.put("peers", peers.toMap());
+        report.put("sources", sources);
         if (!removed.isEmpty()) {
             report.put("removed", removed.stream().map(this::instanceInfoMap).toList());
         }
@@ -241,7 +290,11 @@ public class StatusCommand implements Callable<Integer> {
         return map;
     }
 
-    private void printText(DaemonSnapshot daemon, List<InstanceSnapshot> instances, List<InstanceInfo> removed) {
+    private void printText(DaemonSnapshot daemon,
+                           List<InstanceSnapshot> instances,
+                           List<InstanceInfo> removed,
+                           PeerConnectivityInspector.Snapshot peers,
+                           Map<String, Object> sources) {
         System.out.println("Kompile Status");
         System.out.printf("daemon:   %-8s", daemon.status);
         if (daemon.pid != null) {
@@ -262,30 +315,87 @@ public class StatusCommand implements Callable<Integer> {
         System.out.println();
         if (instances.isEmpty()) {
             System.out.println("instances: none registered");
-            return;
-        }
-
-        System.out.printf("%-24s %-12s %-10s %-11s %-8s %-6s %s%n",
-                "NAME", "TYPE", "STATUS", "HEALTH", "PID", "PORT", "PROJECT");
-        for (InstanceSnapshot instance : instances) {
+        } else {
             System.out.printf("%-24s %-12s %-10s %-11s %-8s %-6s %s%n",
-                    shorten(instance.name, 24),
-                    shorten(instance.type, 12),
-                    instance.status,
-                    instance.health,
-                    instance.pid > 0 ? Long.toString(instance.pid) : "-",
-                    instance.port > 0 ? Integer.toString(instance.port) : "-",
-                    displayProject(instance.projectDir));
-        }
+                    "NAME", "TYPE", "STATUS", "HEALTH", "PID", "PORT", "PROJECT");
+            for (InstanceSnapshot instance : instances) {
+                System.out.printf("%-24s %-12s %-10s %-11s %-8s %-6s %s%n",
+                        shorten(instance.name, 24),
+                        shorten(instance.type, 12),
+                        instance.status,
+                        instance.health,
+                        instance.pid > 0 ? Long.toString(instance.pid) : "-",
+                        instance.port > 0 ? Integer.toString(instance.port) : "-",
+                        displayProject(instance.projectDir));
+            }
 
-        for (InstanceSnapshot instance : instances) {
-            String summary = backendSummary(instance.backend);
-            if (!summary.isBlank()) {
-                System.out.printf("  %s backend: %s%n", instance.name, summary);
-                if (verbose) {
-                    printVerboseBackend(instance.backend);
+            for (InstanceSnapshot instance : instances) {
+                String summary = backendSummary(instance.backend);
+                if (!summary.isBlank()) {
+                    System.out.printf("  %s backend: %s%n", instance.name, summary);
+                    if (verbose) {
+                        printVerboseBackend(instance.backend);
+                    }
                 }
             }
+        }
+
+        printPeerSection(peers);
+        printSourcesSection(sources);
+    }
+
+    private void printPeerSection(PeerConnectivityInspector.Snapshot peers) {
+        System.out.println();
+        String idText = peers.identityInitialized()
+                ? "ready" + (peers.shortFingerprint().isEmpty() ? "" : " (" + peers.shortFingerprint() + ")")
+                : "not initialized";
+        PeerConnectivityInspector.ListenerInfo l = peers.listener();
+        String listenerText = l.listening()
+                ? "listening " + (l.bind().isBlank() ? "127.0.0.1" : l.bind()) + ":" + l.port()
+                + (l.pid() > 0 ? " pid=" + l.pid() : "")
+                : "stopped";
+        System.out.printf("peers:    identity=%s  listener=%s  paired=%d%n",
+                idText, listenerText, peers.peers().size());
+        if (!peers.peers().isEmpty()) {
+            System.out.printf("  %-18s %-6s %-12s %-8s %s%n",
+                    "PEER", "TYPE", "STATE", "LATENCY", "ADDRESS");
+            for (PeerConnectivityInspector.PeerEntry p : peers.peers()) {
+                String latency = p.latencyMs() >= 0 ? (p.latencyMs() + "ms") : "-";
+                System.out.printf("  %-18s %-6s %-12s %-8s %s%n",
+                        shorten(p.name(), 18),
+                        p.transport(),
+                        p.state(),
+                        latency,
+                        safe(p.address()));
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void printSourcesSection(Map<String, Object> sources) {
+        List<Map<String, Object>> list = sources.get("sources") instanceof List<?> raw
+                ? (List<Map<String, Object>>) raw : List.of();
+        int configured = sources.get("configuredCount") instanceof Number n ? n.intValue() : 0;
+        int autoDetected = sources.get("autoDetectedCount") instanceof Number n ? n.intValue() : 0;
+        System.out.println();
+        if (list.isEmpty()) {
+            System.out.println("sources:  none configured or auto-detected");
+            return;
+        }
+        System.out.printf("sources:  %d active (%d configured, %d auto-detected)%n",
+                list.size(), configured, autoDetected);
+        for (Map<String, Object> item : list) {
+            String name = String.valueOf(item.getOrDefault("name", ""));
+            String type = String.valueOf(item.getOrDefault("type", ""));
+            boolean isAuto = Boolean.TRUE.equals(item.get("autoDetected"));
+            List<?> comps = item.get("components") instanceof List<?> c ? c : List.of();
+            String desc = item.get("description") != null ? " — " + item.get("description") : "";
+            System.out.printf("  - %-18s [%-16s%s] components=%s%s%n",
+                    shorten(name, 18),
+                    type,
+                    isAuto ? ", auto-detected" : "",
+                    comps,
+                    desc);
         }
     }
 

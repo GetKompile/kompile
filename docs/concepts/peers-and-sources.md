@@ -7,7 +7,7 @@ Kompile connects all of these through two complementary primitives:
 > [!TIP]
 > **Looking for a step-by-step setup tutorial?** Follow **[Walkthrough: Connecting Two Peers & Sharing Remote Memories, Transcripts, and Tools (CLI & Web)](../getting-started/peer-walkthroughs.md)** to pair a main workstation and a laptop behind a VPN, pull memories/skills/extensions, and offload writes remotely.
 
-- **Unified Harness Sources (`kompile sources`, `/sources`, `sources` MCP, Web `/#/sources`)** — one registry (`~/.kompile/config/sources.json`, zero secrets) that lets you search, read, write, pull, push, and install harness components and runtime artifacts across **TLS peers, object/blob stores, GitHub Releases, local directories, and external CLIs**.
+- **Unified Harness Sources (`kompile sources`, `/sources`, `sources` MCP, Web `/#/sources`)** — one registry (`~/.kompile/config/sources.json`, zero secrets) that lets you search, read, write, pull, push, and install harness components and runtime artifacts across **TLS peers, object/blob stores, GitHub Releases, local directories, external CLIs, and workspace integrations (Obsidian, Reddit, Notion, Slack, Discord, Jira, Confluence, Google, OneDrive, Email)**.
 - **Encrypted CLI-to-CLI Peers (`kompile peer`, `peer` MCP)** — direct pinned-TLS connections (`tls://host:port`, default `:7337`) between Kompile machines for **zero-copy federated search**, **scoped state & runtime artifact sync**, **shared GPU model serving**, **agent-to-agent messaging**, and **advisory remote judging** — with no SSH or central cloud server required.
 
 ---
@@ -21,7 +21,8 @@ flowchart LR
     REG -->|"type=blob-store"| BLOB["Blob Store\n(S3 / R2 / MinIO / FS / kompile-http)"]
     REG -->|"type=github-releases"| GH["GitHub Releases\n(owner/repo Artifact Catalog)"]
     REG -->|"type=local-dir"| DIR["Local / Mounted Directory\n(NFS, SMB, Shared Folder)"]
-    REG -->|"type=external-harness"| EXT["External CLI Stores\n(Claude, Codex, agy, OpenCode, ...)"]
+    REG -->|"type=external-harness"| EXT["External CLI Stores\n(Hermes, Claude, Codex, agy, OpenCode, ...)"]
+    REG -->|"type=integration"| INT["Workspace Integrations\n(Obsidian, Reddit, Notion, Slack, Jira, ...)"]
 
     PEER --> P1["Federated Search & Read\n(Zero File Transfer)"]
     PEER --> P2["State & Runtime Artifact Sync\n(--allow-artifacts)"]
@@ -35,7 +36,7 @@ flowchart LR
 
 Every surface shares the exact same grammar and backend: `kompile sources` in the terminal (alias `kompile source`; bare command opens an interactive wizard), `/sources` inside chat, the `sources` MCP tool, and the **`/#/sources`** tab in the Web Harness.
 
-### Five supported source backends
+### Six supported source backends
 
 | Type | `ref=<target>` | Read / Write | Primary Use |
 |---|---|---|---|
@@ -43,7 +44,8 @@ Every surface shares the exact same grammar and backend: `kompile sources` in th
 | **`blob-store`** | Configured blob store name (S3/R2/MinIO, mounted filesystem, or `kompile-http` TLS blob server) | Read / Write | Team-wide memories, skills, roles, archived transcripts (`blobs/components/<component>/`), and private artifact mirrors |
 | **`github-releases`** | `owner/repo` (or GitHub URL) | Read-only | Installing `local-runtime`, `backend-libs`, packaged `.zip` extensions, and distributions via `ArtifactSourceCatalog` |
 | **`local-dir`** | Directory path (e.g., `/mnt/shared-kompile`) | Read / Write | Shared NAS/NFS folders, team git-synced skill directories, or local air-gapped mirrors |
-| **`external-harness`** | Adapter ID (`claude-code`, `codex`, `agy`, `opencode`, …) | Read-only | Searching, reading, and pulling transcripts directly from external coding CLIs |
+| **`external-harness`** | Adapter ID (`hermes`, `claude-code`, `codex`, `agy`, `gemini`, `qwen`, `opencode`) | Read-only (auto-detected) | Automatically surfaces memories and transcripts from third-party agent CLIs for browsing, search, and namespaced pulls |
+| **`integration`** | `<provider>[:<locator>]` (`obsidian:work`, `reddit:r/LocalLLaMA`, `notion` or `notion:<page-or-db-id>`, `slack:<channel>`, `discord:<guildId>[/<channelIds>]`, `jira:https://<site>.atlassian.net\|<PROJ>`, `confluence:https://<site>.atlassian.net/wiki\|<SPACE>`, `gmail:label:inbox`, `gdrive:folder:<id>`, `onedrive:folder:<id>`, `email:<user>@<host>`, `erp:<type>:<name>`) | Read-only (auto-detected when configured/connected) | Browsing, searching, reading, and pulling notes/posts/pages from Obsidian vaults (local or REST API), public/OAuth Reddit, Notion workspace search/databases, and connected workspace/ERP integrations without storing secrets in `sources.json` |
 
 ### Nine portable component families (`HarnessComponent`)
 
@@ -67,6 +69,9 @@ kompile sources add team-s3 type=blob-store ref=r2-archive components=memories,s
 kompile sources add gpu-box type=peer ref=gpu-box mode=read-write
 kompile sources add team-dir type=local-dir ref=/mnt/shared-kompile mode=read-only
 kompile sources add upstream type=github-releases ref=GetKompile/kompile
+kompile sources add work-vault type=integration ref=obsidian:work
+kompile sources add ml-reddit type=integration ref=reddit:r/LocalLLaMA
+kompile sources add team-notion type=integration ref=notion:<page-or-database-id>
 
 # Verify connectivity and read/write capabilities
 kompile sources test

@@ -79,7 +79,7 @@ public final class AtlassianOAuthFlow implements OAuthProviderFlow {
 
     @Override
     public boolean supportsApiKey() {
-        return false;
+        return true;
     }
 
     @Override
