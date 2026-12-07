@@ -282,7 +282,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                   </button>
                   <small class="empty-folder-note" *ngIf="!folder.loading && !nativeChats(folder).length && !folder.error && titleSearch.trim()" role="status">No matching chat titles.</small>
                   <button mat-button type="button" class="chat native-chat" *ngFor="let chat of nativeChats(folder); trackBy: trackNativeChat"
-                    [disabled]="saving" (click)="openNative(folder, chat)" [title]="chat.title || chat.sessionId">
+                    [disabled]="saving" (click)="openNative(folder, chat, project)" [title]="chat.title || chat.sessionId">
                     <span class="chat-title">{{ chat.title || chat.sessionId }}</span>
                   </button>
                 </details>
@@ -1124,13 +1124,16 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   trackVendor(_index: number, folder: NativeSource): string { return folder.source; }
   trackWorkspaceChat(_index: number, chat: WorkspaceChat): string { return chat.id; }
   trackNativeChat(_index: number, chat: NativeChat): string { return chat.sessionId; }
-  openNative(folder: NativeFolder, native: NativeChat): void {
+  openNative(folder: NativeFolder, native: NativeChat, project?: WorkspaceProject): void {
     if (!this.enabled || this.saving) return;
     // open() enforces the pane limit after resolving the reference, allowing an existing pane to reopen.
     this.saving = true; this.error = ''; this.titleRevision++;
-    this.subscriptions.add(this.http.post<{ project: WorkspaceProject; chat: WorkspaceChat }>(`${this.url}/native/open`, {
+    const payload: { source: string; sessionId: string; projectId?: string; workingDirectory?: string } = {
       source: folder.source, sessionId: native.sessionId
-    }).subscribe({
+    };
+    if (project?.id) payload.projectId = project.id;
+    if (project?.workingDirectory) payload.workingDirectory = project.workingDirectory;
+    this.subscriptions.add(this.http.post<{ project: WorkspaceProject; chat: WorkspaceChat }>(`${this.url}/native/open`, payload).subscribe({
       next: selected => {
         let project = this.projects.find(p => p.id === selected.project.id);
         if (project) project.chats = selected.project.chats;

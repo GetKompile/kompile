@@ -33,6 +33,7 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -41,6 +42,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -67,6 +70,11 @@ public class AgyAdapter implements ChatSourceAdapter {
 
     private static final String USER_REQUEST_OPEN = "<USER_REQUEST>";
     private static final String USER_REQUEST_CLOSE = "</USER_REQUEST>";
+    private static final String DESKTOP_STATE_KEY = "jetskiStateSync.agentManagerInitState";
+    private static final Pattern BRAIN_URI_UUID = Pattern.compile(
+            "/brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/");
+
+    record DesktopCatalogEntry(String id, String title, int stepCount, long updatedAtMillis, String workspacePath) { }
 
     @Override
     public String id() {
@@ -75,7 +83,7 @@ public class AgyAdapter implements ChatSourceAdapter {
 
     @Override
     public String displayName() {
-        return "Antigravity CLI";
+        return "Antigravity";
     }
 
     /** Root of the primary Antigravity state: override, {@code AGY_HOME}, {@code ~/.gemini/antigravity-cli}, or Desktop {@code ~/.gemini/antigravity}. */
@@ -151,6 +159,27 @@ public class AgyAdapter implements ChatSourceAdapter {
 
     protected Path lastConversations() {
         return rootDir().resolve("cache").resolve("last_conversations.json");
+    }
+
+    /**
+     * Antigravity Desktop global VS Code state DB ({@code Antigravity/User/globalStorage/state.vscdb})
+     * holding the {@code jetskiStateSync.agentManagerInitState} protobuf with conversation titles,
+     * step counts, timestamps, and workspace URIs. Returns empty when {@link #rootDir()} is overridden
+     * to a custom test directory unless a subclass explicitly overrides this method.
+     */
+    protected Optional<Path> desktopStateDb() {
+        Path primary = rootDir().toAbsolutePath().normalize();
+        Path defaultCli = ChatAdapterSupport.userHome().resolve(".gemini").resolve("antigravity-cli")
+                .toAbsolutePath().normalize();
+        Path defaultDesktop = ChatAdapterSupport.userHome().resolve(".gemini").resolve("antigravity")
+                .toAbsolutePath().normalize();
+        Path defaultGemini = ChatAdapterSupport.userHome().resolve(".gemini").toAbsolutePath().normalize();
+        if (!primary.equals(defaultCli) && !primary.equals(defaultDesktop) && !primary.equals(defaultGemini)) {
+            return Optional.empty();
+        }
+        Path candidate = ChatAdapterSupport.userConfigDir()
+                .resolve("Antigravity").resolve("User").resolve("globalStorage").resolve("state.vscdb");
+        return Files.isRegularFile(candidate) ? Optional.of(candidate) : Optional.empty();
     }
 
     @Override
@@ -245,13 +274,14 @@ public class AgyAdapter implements ChatSourceAdapter {
     @Override
     public List<ChatSessionSummary> list() throws IOException {
         Map<String, ChatSessionSummary> merged = new LinkedHashMap<>();
+        Map<String, DesktopCatalogEntry> desktopCatalog = readDesktopStateVscdbSummaries();
 
         for (Path root : allStateRoots()) {
             boolean isDesktopRoot = "antigravity".equalsIgnoreCase(
                     root.getFileName() == null ? "" : root.getFileName().toString());
 
             // 1. Live SQLite catalog (most complete & freshest metadata, including workspace URIs).
-            for (ChatSessionSummary summary : readSummariesDb(root)) {
+            for (ChatSessionSummary summary : readSummariesDb(root, desktopCatalog)) {
                 merged.putIfAbsent(summary.sessionId(), summary);
             }
 
@@ -274,13 +304,26 @@ public class AgyAdapter implements ChatSourceAdapter {
                         if (!Files.isRegularFile(transcript)) {
                             continue;
                         }
+                        DesktopCatalogEntry desktop = desktopCatalog.get(id);
                         long updated = ChatAdapterSupport.lastModified(transcript);
-                        String title = extractTitleFromTranscript(transcript);
+                        if (desktop != null && desktop.updatedAtMillis() > updated) {
+                            updated = desktop.updatedAtMillis();
+                        }
+                        String title = desktop != null ? cleanTitle(desktop.title()) : null;
+                        if (title == null) {
+                            title = extractTitleFromTranscript(transcript);
+                        }
+                        if (title == null) {
+                            title = extractTitleFromBrainArtifacts(dir);
+                        }
                         if (title == null || title.isBlank()) {
                             title = (isDesktopRoot ? "(antigravity desktop) " : "(agy) ") + id;
                         }
-                        String workspace = lastBySession.get(id);
-                        merged.put(id, new ChatSessionSummary(id, id(), title, id(), -1, updated, workspace));
+                        String workspace = firstNonBlankString(
+                                desktop == null ? null : desktop.workspacePath(),
+                                lastBySession.get(id));
+                        int steps = desktop != null && desktop.stepCount() > 0 ? desktop.stepCount() : -1;
+                        merged.put(id, new ChatSessionSummary(id, id(), title, id(), steps, updated, workspace));
                     }
                 } catch (IOException ignored) {
                     // Best-effort supplemental scan.
@@ -300,16 +343,56 @@ public class AgyAdapter implements ChatSourceAdapter {
                         if (id.isBlank() || merged.containsKey(id)) {
                             continue;
                         }
+                        DesktopCatalogEntry desktop = desktopCatalog.get(id);
                         long updated = ChatAdapterSupport.lastModified(file);
-                        String workspace = lastBySession.get(id);
-                        String shortId = id.length() > 8 ? id.substring(0, 8) : id;
-                        String title = (isDesktopRoot ? "(antigravity desktop) " : "(agy) ") + shortId;
-                        merged.put(id, new ChatSessionSummary(id, id(), title, id(), -1, updated, workspace));
+                        if (desktop != null && desktop.updatedAtMillis() > updated) {
+                            updated = desktop.updatedAtMillis();
+                        }
+                        String workspace = firstNonBlankString(
+                                desktop == null ? null : desktop.workspacePath(),
+                                lastBySession.get(id));
+                        String title = desktop != null ? cleanTitle(desktop.title()) : null;
+                        Path brainSessionDir = root.resolve("brain").resolve(id);
+                        if (title == null && Files.isDirectory(brainSessionDir)) {
+                            Path transcript = transcriptFile(brainSessionDir);
+                            if (Files.isRegularFile(transcript)) {
+                                title = extractTitleFromTranscript(transcript);
+                            }
+                            if (title == null) {
+                                title = extractTitleFromBrainArtifacts(brainSessionDir);
+                            }
+                        }
+                        if (title == null) {
+                            String shortId = id.length() > 8 ? id.substring(0, 8) : id;
+                            title = (isDesktopRoot ? "(antigravity desktop) " : "(agy) ") + shortId;
+                        }
+                        int steps = desktop != null && desktop.stepCount() > 0 ? desktop.stepCount() : -1;
+                        merged.put(id, new ChatSessionSummary(id, id(), title, id(), steps, updated, workspace));
                     }
                 } catch (IOException ignored) {
                     // Best-effort supplemental scan.
                 }
             }
+        }
+
+        // 5. Any Desktop trajectory present in Antigravity's state.vscdb catalog not already discovered above.
+        for (DesktopCatalogEntry entry : desktopCatalog.values()) {
+            if (merged.containsKey(entry.id())) {
+                continue;
+            }
+            String title = cleanTitle(entry.title());
+            if (title == null && entry.workspacePath() == null) {
+                continue;
+            }
+            if (title == null) {
+                String shortId = entry.id().length() > 8 ? entry.id().substring(0, 8) : entry.id();
+                title = "(antigravity desktop) " + shortId;
+            }
+            merged.put(entry.id(), new ChatSessionSummary(
+                    entry.id(), id(), title, id(),
+                    entry.stepCount() > 0 ? entry.stepCount() : -1,
+                    entry.updatedAtMillis(),
+                    entry.workspacePath()));
         }
 
         List<ChatSessionSummary> out = new ArrayList<>(merged.values());
@@ -400,12 +483,29 @@ public class AgyAdapter implements ChatSourceAdapter {
                 }
             }
         }
+        // 4. Antigravity Desktop global state.vscdb catalog (jetskiStateSync.agentManagerInitState).
+        Map<String, DesktopCatalogEntry> desktopCatalog = readDesktopStateVscdbSummaries();
+        DesktopCatalogEntry exact = desktopCatalog.get(sessionId);
+        if (exact == null) {
+            for (DesktopCatalogEntry candidate : desktopCatalog.values()) {
+                if (candidate.id().startsWith(sessionId) || sessionId.startsWith(candidate.id())) {
+                    exact = candidate;
+                    break;
+                }
+            }
+        }
+        if (exact != null && exact.workspacePath() != null && !exact.workspacePath().isBlank()) {
+            Path path = workspaceToPath(exact.workspacePath());
+            if (path != null) {
+                return Optional.of(path);
+            }
+        }
         return Optional.empty();
     }
 
     // ── SQLite catalog reader ────────────────────────────────────────────
 
-    private List<ChatSessionSummary> readSummariesDb(Path root) {
+    private List<ChatSessionSummary> readSummariesDb(Path root, Map<String, DesktopCatalogEntry> desktopCatalog) {
         Path db = root.resolve("conversation_summaries.db");
         if (!Files.isRegularFile(db)) {
             return Collections.emptyList();
@@ -428,9 +528,23 @@ public class AgyAdapter implements ChatSourceAdapter {
                 if ((parentId != null && !parentId.isBlank()) || nestingDepth > 0) {
                     continue;
                 }
+                DesktopCatalogEntry desktop = desktopCatalog.get(id);
                 String title = cleanTitle(rs.getString("title"));
                 if (title == null) {
                     title = cleanTitle(rs.getString("preview"));
+                }
+                if (title == null && desktop != null) {
+                    title = cleanTitle(desktop.title());
+                }
+                if (title == null) {
+                    Path brainDir = root.resolve("brain").resolve(id);
+                    Path transcript = transcriptFile(brainDir);
+                    if (Files.isRegularFile(transcript)) {
+                        title = extractTitleFromTranscript(transcript);
+                    }
+                    if (title == null) {
+                        title = extractTitleFromBrainArtifacts(brainDir);
+                    }
                 }
                 if (title == null) {
                     title = "(agy) " + id;
@@ -441,7 +555,9 @@ public class AgyAdapter implements ChatSourceAdapter {
                     updated = conversationModifiedFallback(root, id);
                 }
                 Path workspacePath = primaryWorkspaceFromJsonArray(rs.getString("workspace_uris"));
-                String workspaceText = workspacePath == null ? null : workspacePath.toString();
+                String workspaceText = workspacePath != null
+                        ? workspacePath.toString()
+                        : (desktop != null ? desktop.workspacePath() : null);
                 out.add(new ChatSessionSummary(id, id(), title, id(), steps, updated, workspaceText));
             }
         } catch (Exception ignored) {
@@ -700,7 +816,387 @@ public class AgyAdapter implements ChatSourceAdapter {
         if (newline >= 0) {
             trimmed = trimmed.substring(0, newline).trim();
         }
-        return trimmed.isEmpty() ? null : trimmed;
+        if (trimmed.isEmpty()
+                || trimmed.startsWith("<memory_context>")
+                || trimmed.startsWith("<USER_REQUEST>")
+                || trimmed.startsWith("<kompile_reminders>")
+                || trimmed.startsWith("[DEFAULT TASK BOOKKEEPING]")
+                || trimmed.startsWith("[ENFORCER RULES]")) {
+            return null;
+        }
+        return trimmed;
+    }
+
+    private static String firstNonBlankString(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Best-effort fallback title for Antigravity Desktop conversations whose metadata is not in
+     * SQLite: reads the first markdown heading from {@code task.md}, {@code implementation_plan.md},
+     * or {@code walkthrough.md}.
+     */
+    private static String extractTitleFromBrainArtifacts(Path brainSessionDir) {
+        if (brainSessionDir == null || !Files.isDirectory(brainSessionDir)) {
+            return null;
+        }
+        for (String name : List.of("task.md", "implementation_plan.md", "walkthrough.md")) {
+            Path doc = brainSessionDir.resolve(name);
+            if (!Files.isRegularFile(doc)) {
+                continue;
+            }
+            try (BufferedReader reader = Files.newBufferedReader(doc, StandardCharsets.UTF_8)) {
+                String line;
+                int lines = 0;
+                while ((line = reader.readLine()) != null && lines++ < 6) {
+                    String trimmed = line.trim();
+                    if (trimmed.startsWith("#")) {
+                        String heading = trimmed.replaceFirst("^#+\\s*", "").trim();
+                        String cleaned = cleanTitle(heading);
+                        if (cleaned != null) {
+                            return cleaned;
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+                // Best-effort heading scan.
+            }
+        }
+        return null;
+    }
+
+    // ── Antigravity Desktop state.vscdb protobuf catalog reader ──────────
+
+    private Map<String, DesktopCatalogEntry> readDesktopStateVscdbSummaries() {
+        Optional<Path> db = desktopStateDb();
+        if (db.isEmpty() || !ChatAdapterSupport.sqliteAvailable()) {
+            return Collections.emptyMap();
+        }
+        try (Connection conn = openReadOnlySqlite(db.get());
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT value FROM ItemTable WHERE key = ? LIMIT 1")) {
+            ps.setString(1, DESKTOP_STATE_KEY);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Collections.emptyMap();
+                }
+                String encoded = rs.getString(1);
+                if (encoded == null || encoded.isBlank()) {
+                    return Collections.emptyMap();
+                }
+                byte[] decoded = Base64.getDecoder().decode(encoded.trim());
+                return parseAgentManagerInitState(decoded);
+            }
+        } catch (Exception ignored) {
+            return Collections.emptyMap();
+        }
+    }
+
+    /**
+     * Zero-dependency protobuf wire decoder for Antigravity Desktop's
+     * {@code jetskiStateSync.agentManagerInitState} blob. Extracts trajectory summaries from
+     * field 1 (id, title, stepCount, updated timestamp, workspace URIs) and artifact summary
+     * fallback titles from field 16 (brain artifact URI + summary sentence).
+     */
+    static Map<String, DesktopCatalogEntry> parseAgentManagerInitState(byte[] data) {
+        if (data == null || data.length == 0) {
+            return Collections.emptyMap();
+        }
+        Map<String, DesktopCatalogEntry> out = new LinkedHashMap<>();
+        Map<String, String> artifactFallbackTitles = new LinkedHashMap<>();
+        int pos = 0;
+        while (pos < data.length) {
+            long[] tag = readVarint(data, pos);
+            if (tag == null) break;
+            int field = (int) (tag[0] >>> 3);
+            int wire = (int) (tag[0] & 0x7);
+            pos = (int) tag[1];
+            if (wire == 2) {
+                long[] len = readVarint(data, pos);
+                if (len == null) break;
+                int start = (int) len[1];
+                int end = start + (int) len[0];
+                if (end < start || end > data.length) break;
+                if (field == 1) {
+                    parseTrajectoryContainer(data, start, end, out);
+                } else if (field == 16) {
+                    parseArtifactFallbackEntry(data, start, end, artifactFallbackTitles);
+                }
+                pos = end;
+            } else {
+                pos = skipWireField(data, pos, wire);
+                if (pos < 0) break;
+            }
+        }
+        for (Map.Entry<String, String> fallback : artifactFallbackTitles.entrySet()) {
+            out.putIfAbsent(fallback.getKey(), new DesktopCatalogEntry(
+                    fallback.getKey(), fallback.getValue(), -1, 0L, null));
+        }
+        return out;
+    }
+
+    private static void parseTrajectoryContainer(
+            byte[] data, int start, int end, Map<String, DesktopCatalogEntry> out) {
+        int pos = start;
+        while (pos < end) {
+            long[] tag = readVarint(data, pos);
+            if (tag == null) break;
+            int field = (int) (tag[0] >>> 3);
+            int wire = (int) (tag[0] & 0x7);
+            pos = (int) tag[1];
+            if (wire == 2) {
+                long[] len = readVarint(data, pos);
+                if (len == null) break;
+                int s = (int) len[1];
+                int e = s + (int) len[0];
+                if (e < s || e > end) break;
+                if (field == 1) {
+                    DesktopCatalogEntry entry = parseTrajectoryEntry(data, s, e);
+                    if (entry != null && !entry.id().isBlank()) {
+                        out.putIfAbsent(entry.id(), entry);
+                    }
+                }
+                pos = e;
+            } else {
+                pos = skipWireField(data, pos, wire);
+                if (pos < 0) break;
+            }
+        }
+    }
+
+    private static DesktopCatalogEntry parseTrajectoryEntry(byte[] data, int start, int end) {
+        String id = null;
+        String title = null;
+        int steps = -1;
+        long updatedMs = 0L;
+        String workspacePath = null;
+        int pos = start;
+        while (pos < end) {
+            long[] tag = readVarint(data, pos);
+            if (tag == null) break;
+            int field = (int) (tag[0] >>> 3);
+            int wire = (int) (tag[0] & 0x7);
+            pos = (int) tag[1];
+            if (wire == 2) {
+                long[] len = readVarint(data, pos);
+                if (len == null) break;
+                int s = (int) len[1];
+                int e = s + (int) len[0];
+                if (e < s || e > end) break;
+                if (field == 1) {
+                    id = new String(data, s, e - s, StandardCharsets.UTF_8).trim();
+                } else if (field == 2) {
+                    // Metadata submessage: 1=title, 2=stepCount, 3=updatedTs, 7=createdTs, 9=workspace
+                    int mp = s;
+                    while (mp < e) {
+                        long[] mtag = readVarint(data, mp);
+                        if (mtag == null) break;
+                        int mfield = (int) (mtag[0] >>> 3);
+                        int mwire = (int) (mtag[0] & 0x7);
+                        mp = (int) mtag[1];
+                        if (mwire == 0) {
+                            long[] val = readVarint(data, mp);
+                            if (val == null) break;
+                            if (mfield == 2) {
+                                steps = (int) val[0];
+                            }
+                            mp = (int) val[1];
+                        } else if (mwire == 2) {
+                            long[] mlen = readVarint(data, mp);
+                            if (mlen == null) break;
+                            int ms = (int) mlen[1];
+                            int me = ms + (int) mlen[0];
+                            if (me < ms || me > e) break;
+                            if (mfield == 1 && title == null) {
+                                title = cleanTitle(new String(data, ms, me - ms, StandardCharsets.UTF_8));
+                            } else if ((mfield == 3 || mfield == 7) && updatedMs == 0L) {
+                                long ts = parseProtobufTimestampMillis(data, ms, me);
+                                if (ts > 0L) {
+                                    updatedMs = ts;
+                                }
+                            } else if (mfield == 9) {
+                                Path ws = parseProtobufWorkspace(data, ms, me);
+                                if (ws != null && (workspacePath == null || !isKompileGuardDir(ws))) {
+                                    workspacePath = ws.toString();
+                                }
+                            }
+                            mp = me;
+                        } else {
+                            mp = skipWireField(data, mp, mwire);
+                            if (mp < 0) break;
+                        }
+                    }
+                }
+                pos = e;
+            } else {
+                pos = skipWireField(data, pos, wire);
+                if (pos < 0) break;
+            }
+        }
+        return id == null || id.isBlank() ? null : new DesktopCatalogEntry(id, title, steps, updatedMs, workspacePath);
+    }
+
+    private static void parseArtifactFallbackEntry(
+            byte[] data, int start, int end, Map<String, String> fallbackTitles) {
+        String uri = null;
+        String summary = null;
+        int pos = start;
+        while (pos < end) {
+            long[] tag = readVarint(data, pos);
+            if (tag == null) break;
+            int field = (int) (tag[0] >>> 3);
+            int wire = (int) (tag[0] & 0x7);
+            pos = (int) tag[1];
+            if (wire == 2) {
+                long[] len = readVarint(data, pos);
+                if (len == null) break;
+                int s = (int) len[1];
+                int e = s + (int) len[0];
+                if (e < s || e > end) break;
+                if (field == 1) {
+                    uri = new String(data, s, e - s, StandardCharsets.UTF_8);
+                } else if (field == 2) {
+                    int sp = s;
+                    while (sp < e) {
+                        long[] stag = readVarint(data, sp);
+                        if (stag == null) break;
+                        int sfield = (int) (stag[0] >>> 3);
+                        int swire = (int) (stag[0] & 0x7);
+                        sp = (int) stag[1];
+                        if (swire == 2) {
+                            long[] slen = readVarint(data, sp);
+                            if (slen == null) break;
+                            int ss = (int) slen[1];
+                            int se = ss + (int) slen[0];
+                            if (se < ss || se > e) break;
+                            if (sfield == 2) {
+                                summary = new String(data, ss, se - ss, StandardCharsets.UTF_8);
+                            }
+                            sp = se;
+                        } else {
+                            sp = skipWireField(data, sp, swire);
+                            if (sp < 0) break;
+                        }
+                    }
+                }
+                pos = e;
+            } else {
+                pos = skipWireField(data, pos, wire);
+                if (pos < 0) break;
+            }
+        }
+        if (uri != null && summary != null && !summary.isBlank()) {
+            Matcher matcher = BRAIN_URI_UUID.matcher(uri);
+            if (matcher.find()) {
+                String uuid = matcher.group(1);
+                String firstSentence = summary.trim();
+                int dot = firstSentence.indexOf(". ");
+                if (dot > 8 && dot < 100) {
+                    firstSentence = firstSentence.substring(0, dot);
+                } else if (firstSentence.length() > 96) {
+                    firstSentence = firstSentence.substring(0, 96).trim() + "…";
+                }
+                String cleaned = cleanTitle(firstSentence);
+                if (cleaned != null) {
+                    fallbackTitles.putIfAbsent(uuid, cleaned);
+                }
+            }
+        }
+    }
+
+    private static long parseProtobufTimestampMillis(byte[] data, int start, int end) {
+        int pos = start;
+        while (pos < end) {
+            long[] tag = readVarint(data, pos);
+            if (tag == null) break;
+            int field = (int) (tag[0] >>> 3);
+            int wire = (int) (tag[0] & 0x7);
+            pos = (int) tag[1];
+            if (wire == 0) {
+                long[] val = readVarint(data, pos);
+                if (val == null) break;
+                if (field == 1 && val[0] > 0L) {
+                    return val[0] < 100_000_000_000L ? val[0] * 1000L : val[0];
+                }
+                pos = (int) val[1];
+            } else {
+                pos = skipWireField(data, pos, wire);
+                if (pos < 0) break;
+            }
+        }
+        return 0L;
+    }
+
+    private static Path parseProtobufWorkspace(byte[] data, int start, int end) {
+        int pos = start;
+        Path fallback = null;
+        while (pos < end) {
+            long[] tag = readVarint(data, pos);
+            if (tag == null) break;
+            int field = (int) (tag[0] >>> 3);
+            int wire = (int) (tag[0] & 0x7);
+            pos = (int) tag[1];
+            if (wire == 2) {
+                long[] len = readVarint(data, pos);
+                if (len == null) break;
+                int s = (int) len[1];
+                int e = s + (int) len[0];
+                if (e < s || e > end) break;
+                if (field == 1 || field == 2) {
+                    Path candidate = workspaceToPath(new String(data, s, e - s, StandardCharsets.UTF_8));
+                    if (candidate != null) {
+                        if (!isKompileGuardDir(candidate)) {
+                            return candidate;
+                        }
+                        if (fallback == null) {
+                            fallback = candidate;
+                        }
+                    }
+                }
+                pos = e;
+            } else {
+                pos = skipWireField(data, pos, wire);
+                if (pos < 0) break;
+            }
+        }
+        return fallback;
+    }
+
+    private static long[] readVarint(byte[] data, int pos) {
+        long result = 0L;
+        int shift = 0;
+        while (pos < data.length && shift < 64) {
+            int b = data[pos++] & 0xFF;
+            result |= (long) (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) {
+                return new long[] { result, pos };
+            }
+            shift += 7;
+        }
+        return null;
+    }
+
+    private static int skipWireField(byte[] data, int pos, int wire) {
+        return switch (wire) {
+            case 0 -> {
+                long[] v = readVarint(data, pos);
+                yield v == null ? -1 : (int) v[1];
+            }
+            case 1 -> pos + 8 <= data.length ? pos + 8 : -1;
+            case 2 -> {
+                long[] len = readVarint(data, pos);
+                if (len == null) yield -1;
+                int next = (int) len[1] + (int) len[0];
+                yield next >= len[1] && next <= data.length ? next : -1;
+            }
+            case 5 -> pos + 4 <= data.length ? pos + 4 : -1;
+            default -> -1;
+        };
     }
 
     private static long updatedAtMillis(JsonNode entry, JsonNode summary) {

@@ -71,7 +71,7 @@ public class CodexAdapter implements ChatSourceAdapter {
 
     @Override
     public String displayName() {
-        return "OpenAI Codex";
+        return "Codex";
     }
 
     public static Path configuredCodexHome() {
@@ -105,15 +105,77 @@ public class CodexAdapter implements ChatSourceAdapter {
         return codexHome().resolve("history.jsonl");
     }
 
-    protected Optional<Path> stateDatabase() {
-        String configured = System.getenv("CODEX_SQLITE_HOME");
-        if (configured != null && !configured.isBlank()) {
-            Optional<Path> database = findStateDatabase(Path.of(configured));
-            if (database.isPresent()) {
-                return database;
+    /**
+     * All Codex state homes to fuse transparently (CLI {@code ~/.codex} plus any Desktop/MSIX
+     * companion store that contains a state database or rollout sessions). Subclasses overriding
+     * {@link #codexHome()} stay isolated to their overridden home.
+     */
+    protected List<Path> allCodexHomes() {
+        Path primary = codexHome().toAbsolutePath().normalize();
+        List<Path> homes = new ArrayList<>();
+        homes.add(primary);
+        Path defaultHome = ChatAdapterSupport.userHome().resolve(".codex").toAbsolutePath().normalize();
+        if (!primary.equals(defaultHome)) {
+            return homes;
+        }
+        // Check Desktop companion config dir (e.g. %APPDATA%/Codex, ~/Library/Application Support/Codex, ~/.config/Codex).
+        addCodexHomeIfPresent(homes, ChatAdapterSupport.userConfigDir().resolve("Codex"));
+        // Check Windows Store MSIX virtualized .codex stores (%LOCALAPPDATA%\Packages\OpenAI.Codex_*\LocalCache\...).
+        if (ChatAdapterSupport.isWindows()) {
+            Path packages = ChatAdapterSupport.windowsLocalAppData().resolve("Packages");
+            if (Files.isDirectory(packages)) {
+                try (Stream<Path> dirs = Files.list(packages)) {
+                    for (Path pkg : dirs.filter(Files::isDirectory).toList()) {
+                        String name = pkg.getFileName() == null ? "" : pkg.getFileName().toString().toLowerCase(Locale.ROOT);
+                        if (name.startsWith("openai.codex")) {
+                            addCodexHomeIfPresent(homes, pkg.resolve("LocalCache").resolve("Roaming").resolve(".codex"));
+                            addCodexHomeIfPresent(homes, pkg.resolve("LocalCache").resolve("Local").resolve(".codex"));
+                            addCodexHomeIfPresent(homes, pkg.resolve("LocalCache").resolve("Roaming").resolve("Codex"));
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Best-effort MSIX probe.
+                }
             }
         }
-        return findStateDatabase(codexHome());
+        return homes;
+    }
+
+    private static void addCodexHomeIfPresent(List<Path> homes, Path candidate) {
+        if (candidate == null || !Files.isDirectory(candidate)) {
+            return;
+        }
+        Path normalized = candidate.toAbsolutePath().normalize();
+        if (homes.contains(normalized)) {
+            return;
+        }
+        if (findStateDatabase(normalized).isPresent()
+                || Files.isDirectory(normalized.resolve("sessions"))
+                || Files.isRegularFile(normalized.resolve("history.jsonl"))) {
+            homes.add(normalized);
+        }
+    }
+
+    protected List<Path> stateDatabases() {
+        List<Path> dbs = new ArrayList<>();
+        String configured = System.getenv("CODEX_SQLITE_HOME");
+        if (configured != null && !configured.isBlank()) {
+            findStateDatabase(Path.of(configured)).ifPresent(dbs::add);
+        }
+        for (Path home : allCodexHomes()) {
+            findStateDatabase(home).ifPresent(db -> {
+                Path norm = db.toAbsolutePath().normalize();
+                if (!dbs.contains(norm)) {
+                    dbs.add(norm);
+                }
+            });
+        }
+        return dbs;
+    }
+
+    protected Optional<Path> stateDatabase() {
+        List<Path> dbs = stateDatabases();
+        return dbs.isEmpty() ? Optional.empty() : Optional.of(dbs.get(0));
     }
 
     private static Optional<Path> findStateDatabase(Path root) {
@@ -208,6 +270,7 @@ public class CodexAdapter implements ChatSourceAdapter {
         Map<String, ChatSessionSummary> summaries = new LinkedHashMap<>();
         Set<String> rolloutSessionIds = new HashSet<>();
 
+        String targetOriginUrl = workingDirectory == null ? null : readGitOriginUrl(workingDirectory);
         for (Path path : rolloutFilesNewestFirst()) {
             RolloutMeta meta;
             try {
@@ -222,7 +285,7 @@ public class CodexAdapter implements ChatSourceAdapter {
             rolloutSessionIds.add(sessionId);
             if (!meta.interactive()
                     || (workingDirectory != null
-                    && !workingDirectoryMatches(meta.workingDirectory(), workingDirectory))) {
+                    && !matchesWorkingDirectoryOrWorktree(meta.workingDirectory(), null, workingDirectory, targetOriginUrl))) {
                 continue;
             }
             HistorySummary historySummary = history.get(sessionId);
@@ -237,7 +300,7 @@ public class CodexAdapter implements ChatSourceAdapter {
                     id(),
                     meta.turnCount(),
                     ChatAdapterSupport.lastModified(path),
-                    meta.workingDirectory()));
+                    cleanWorkingDirectory(meta.workingDirectory())));
         }
 
         // Older Codex installations may only have history.jsonl. Preserve those sessions for
@@ -268,62 +331,237 @@ public class CodexAdapter implements ChatSourceAdapter {
         if (!ChatAdapterSupport.sqliteAvailable()) {
             return Optional.empty();
         }
-        Optional<Path> database = stateDatabase();
-        if (database.isEmpty()) {
+        List<Path> databases = stateDatabases();
+        if (databases.isEmpty()) {
             return Optional.empty();
         }
 
-        String sql = "SELECT t.id, t.title, t.first_user_message, t.preview, t.cwd, "
-                + "t.source, t.thread_source, "
-                + "COALESCE(NULLIF(t.updated_at_ms, 0), t.updated_at * 1000, "
-                + "NULLIF(t.created_at_ms, 0), t.created_at * 1000, 0) AS modified "
-                + "FROM threads t "
-                + "WHERE COALESCE(t.archived, 0) = 0 "
-                + "AND (? IS NULL OR t.cwd = ?) "
-                + "ORDER BY modified DESC, t.id DESC";
-        try (Connection connection = openStateDatabase(database.get());
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            if (workingDirectory == null) {
-                statement.setNull(1, Types.VARCHAR);
-                statement.setNull(2, Types.VARCHAR);
-            } else {
-                String directory = workingDirectory.toString();
-                statement.setString(1, directory);
-                statement.setString(2, directory);
-            }
+        String targetOriginUrl = workingDirectory == null ? null : readGitOriginUrl(workingDirectory);
+        Map<String, ChatSessionSummary> merged = new LinkedHashMap<>();
+        boolean anyReadable = false;
 
-            List<ChatSessionSummary> summaries = new ArrayList<>();
-            try (ResultSet rows = statement.executeQuery()) {
-                while (rows.next()) {
-                    if (!isInteractive(
-                            rows.getString("source"),
-                            null,
-                            rows.getString("thread_source"))) {
-                        continue;
+        for (Path database : databases) {
+            try (Connection connection = openStateDatabase(database)) {
+                Set<String> cols = readTableColumns(connection, "threads");
+                if (!cols.contains("id")) {
+                    continue;
+                }
+                String sql = "SELECT t.id, t.title, t.first_user_message, t.preview, t.cwd, "
+                        + "t.source, "
+                        + (cols.contains("thread_source") ? "t.thread_source" : "NULL AS thread_source") + ", "
+                        + (cols.contains("originator") ? "t.originator" : "NULL AS originator") + ", "
+                        + (cols.contains("name") ? "t.name" : "NULL AS name") + ", "
+                        + (cols.contains("git_origin_url") ? "t.git_origin_url" : "NULL AS git_origin_url") + ", "
+                        + "COALESCE(NULLIF(t.updated_at_ms, 0), t.updated_at * 1000, "
+                        + "NULLIF(t.created_at_ms, 0), t.created_at * 1000, 0) AS modified "
+                        + "FROM threads t "
+                        + "WHERE COALESCE(t.archived, 0) = 0 "
+                        + "ORDER BY modified DESC, t.id DESC";
+                try (PreparedStatement statement = connection.prepareStatement(sql);
+                     ResultSet rows = statement.executeQuery()) {
+                    anyReadable = true;
+                    while (rows.next()) {
+                        if (!isInteractive(
+                                rows.getString("source"),
+                                rows.getString("originator"),
+                                rows.getString("thread_source"))) {
+                            continue;
+                        }
+                        String sessionId = rows.getString("id");
+                        if (sessionId == null || sessionId.isBlank()) {
+                            continue;
+                        }
+                        String rawCwd = rows.getString("cwd");
+                        String gitOriginUrl = rows.getString("git_origin_url");
+                        if (workingDirectory != null
+                                && !matchesWorkingDirectoryOrWorktree(rawCwd, gitOriginUrl, workingDirectory, targetOriginUrl)) {
+                            continue;
+                        }
+                        String cleanedCwd = cleanWorkingDirectory(rawCwd);
+                        String title = nativePickerTitle(
+                                firstNonBlank(rows.getString("name"), rows.getString("title")),
+                                rows.getString("first_user_message"),
+                                rows.getString("preview"));
+                        long modified = rows.getLong("modified");
+                        ChatSessionSummary existing = merged.get(sessionId);
+                        if (existing == null || modified > existing.lastModifiedMillis()) {
+                            merged.put(sessionId, new ChatSessionSummary(
+                                    sessionId,
+                                    id(),
+                                    title,
+                                    id(),
+                                    -1,
+                                    modified,
+                                    cleanedCwd));
+                        }
                     }
-                    String sessionId = rows.getString("id");
-                    if (sessionId == null || sessionId.isBlank()) {
-                        continue;
-                    }
-                    String title = nativePickerTitle(
-                            rows.getString("title"),
-                            rows.getString("first_user_message"),
-                            rows.getString("preview"));
-                    summaries.add(new ChatSessionSummary(
-                            sessionId,
-                            id(),
-                            title,
-                            id(),
-                            -1,
-                            rows.getLong("modified"),
-                            rows.getString("cwd")));
+                }
+            } catch (SQLException | RuntimeException ignore) {
+                // Older Codex versions may not have the indexed thread schema. Fall back to rollouts.
+            }
+        }
+        if (!anyReadable) {
+            return Optional.empty();
+        }
+        List<ChatSessionSummary> out = new ArrayList<>(merged.values());
+        out.sort(Comparator.comparingLong(ChatSessionSummary::lastModifiedMillis).reversed());
+        return Optional.of(out);
+    }
+
+    private static Set<String> readTableColumns(Connection connection, String table) throws SQLException {
+        Set<String> cols = new HashSet<>();
+        try (Statement stmt = connection.createStatement();
+             ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+            while (rs.next()) {
+                String name = rs.getString("name");
+                if (name != null) {
+                    cols.add(name.toLowerCase(Locale.ROOT));
                 }
             }
-            return Optional.of(summaries);
-        } catch (SQLException | RuntimeException ignore) {
-            // Older Codex versions may not have the indexed thread schema. Fall back to rollouts.
-            return Optional.empty();
         }
+        return cols;
+    }
+
+    private static String cleanWorkingDirectory(String rawCwd) {
+        if (rawCwd == null || rawCwd.isBlank()) {
+            return rawCwd;
+        }
+        String stripped = ChatAdapterSupport.stripWindowsExtendedPrefix(rawCwd.trim());
+        Path mainRepo = resolveWorktreeMainRepo(stripped);
+        return mainRepo != null ? mainRepo.toString() : stripped;
+    }
+
+    private static boolean matchesWorkingDirectoryOrWorktree(
+            String rawCwd,
+            String gitOriginUrl,
+            Path workingDirectory,
+            String targetOriginUrl) {
+        if (workingDirectoryMatches(rawCwd, workingDirectory)) {
+            return true;
+        }
+        if (rawCwd == null || rawCwd.isBlank()) {
+            return false;
+        }
+        String stripped = ChatAdapterSupport.stripWindowsExtendedPrefix(rawCwd.trim());
+        // Check symlink / canonical real-path match when both paths exist on disk.
+        try {
+            Path sessionPath = Path.of(stripped);
+            if (Files.isDirectory(sessionPath) && Files.isDirectory(workingDirectory)) {
+                if (sessionPath.toRealPath().equals(workingDirectory.toRealPath())) {
+                    return true;
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Fall through to worktree matching.
+        }
+        // Codex Desktop creates local git worktrees under ~/.codex/worktrees/<hash>/<repo>.
+        Path mainRepo = resolveWorktreeMainRepo(stripped);
+        if (mainRepo != null && ChatAdapterSupport.pathsEqual(mainRepo.toString(), workingDirectory)) {
+            return true;
+        }
+        // If a Codex Desktop worktree was already pruned on disk, fall back to git origin URL match.
+        String normCwd = stripped.replace('\\', '/').toLowerCase(Locale.ROOT);
+        if (normCwd.contains("/.codex/worktrees/") && targetOriginUrl != null && !targetOriginUrl.isBlank()) {
+            String normalizedRowOrigin = normalizeGitUrl(gitOriginUrl);
+            if (!normalizedRowOrigin.isEmpty() && normalizedRowOrigin.equals(targetOriginUrl)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * If {@code candidateDir} is a git worktree whose {@code .git} file points to
+     * {@code <mainRepo>/.git/worktrees/<name>}, returns {@code <mainRepo>}; otherwise {@code null}.
+     */
+    static Path resolveWorktreeMainRepo(String candidateDir) {
+        if (candidateDir == null || candidateDir.isBlank()) {
+            return null;
+        }
+        String norm = candidateDir.replace('\\', '/').toLowerCase(Locale.ROOT);
+        if (!norm.contains("/worktrees/")) {
+            return null;
+        }
+        try {
+            Path dotGit = Path.of(candidateDir).resolve(".git");
+            if (!Files.isRegularFile(dotGit)) {
+                return null;
+            }
+            String content = Files.readString(dotGit, StandardCharsets.UTF_8).trim();
+            if (!content.toLowerCase(Locale.ROOT).startsWith("gitdir:")) {
+                return null;
+            }
+            String gitDirRaw = content.substring("gitdir:".length()).trim();
+            Path gitDir = Path.of(ChatAdapterSupport.stripWindowsExtendedPrefix(gitDirRaw));
+            if (!gitDir.isAbsolute()) {
+                gitDir = Path.of(candidateDir).resolve(gitDir).normalize();
+            }
+            // Expected layout: <mainRepo>/.git/worktrees/<worktreeName>
+            Path worktreesDir = gitDir.getParent();
+            if (worktreesDir != null && "worktrees".equalsIgnoreCase(
+                    worktreesDir.getFileName() == null ? "" : worktreesDir.getFileName().toString())) {
+                Path mainGitDir = worktreesDir.getParent();
+                if (mainGitDir != null && ".git".equalsIgnoreCase(
+                        mainGitDir.getFileName() == null ? "" : mainGitDir.getFileName().toString())) {
+                    Path mainRepo = mainGitDir.getParent();
+                    if (mainRepo != null) {
+                        return mainRepo.toAbsolutePath().normalize();
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Not a readable worktree pointer.
+        }
+        return null;
+    }
+
+    private static String readGitOriginUrl(Path repoDir) {
+        try {
+            Path config = repoDir.resolve(".git").resolve("config");
+            if (!Files.isRegularFile(config)) {
+                return null;
+            }
+            boolean inOrigin = false;
+            for (String line : Files.readAllLines(config, StandardCharsets.UTF_8)) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("[")) {
+                    inOrigin = trimmed.equalsIgnoreCase("[remote \"origin\"]");
+                } else if (inOrigin && trimmed.toLowerCase(Locale.ROOT).startsWith("url")) {
+                    int eq = trimmed.indexOf('=');
+                    if (eq > 0) {
+                        String normalized = normalizeGitUrl(trimmed.substring(eq + 1));
+                        return normalized.isEmpty() ? null : normalized;
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Optional origin matching.
+        }
+        return null;
+    }
+
+    static String normalizeGitUrl(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        if (s.endsWith(".git")) {
+            s = s.substring(0, s.length() - 4);
+        }
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        // Normalize git@github.com:org/repo -> github.com/org/repo and https://github.com/org/repo -> github.com/org/repo
+        if (s.startsWith("https://")) {
+            s = s.substring("https://".length());
+        } else if (s.startsWith("http://")) {
+            s = s.substring("http://".length());
+        } else if (s.startsWith("ssh://git@")) {
+            s = s.substring("ssh://git@".length());
+        } else if (s.startsWith("git@")) {
+            s = s.substring("git@".length()).replace(':', '/');
+        }
+        return s;
     }
 
     @Override
@@ -356,11 +594,30 @@ public class CodexAdapter implements ChatSourceAdapter {
 
     @Override
     public Optional<Path> resolveWorkingDirectory(String sessionId) throws IOException {
+        if (sessionId != null && !sessionId.isBlank() && ChatAdapterSupport.sqliteAvailable()) {
+            for (Path database : stateDatabases()) {
+                try (Connection connection = openStateDatabase(database);
+                     PreparedStatement statement = connection.prepareStatement(
+                             "SELECT cwd FROM threads WHERE id = ? LIMIT 1")) {
+                    statement.setString(1, sessionId);
+                    try (ResultSet rs = statement.executeQuery()) {
+                        if (rs.next()) {
+                            String cleaned = cleanWorkingDirectory(rs.getString(1));
+                            if (cleaned != null && !cleaned.isBlank()) {
+                                return Optional.of(Path.of(cleaned));
+                            }
+                        }
+                    }
+                } catch (SQLException | RuntimeException ignored) {
+                    // Fall through to rollout scan.
+                }
+            }
+        }
         Optional<Path> rollout = findRollout(sessionId);
         if (rollout.isEmpty()) {
             return Optional.empty();
         }
-        String directory = readRolloutMeta(rollout.get()).workingDirectory();
+        String directory = cleanWorkingDirectory(readRolloutMeta(rollout.get()).workingDirectory());
         return directory == null || directory.isBlank()
                 ? Optional.empty()
                 : Optional.of(Path.of(directory));
@@ -579,9 +836,28 @@ public class CodexAdapter implements ChatSourceAdapter {
 
         String sourceKind = normalizeSourceKind(source);
         if (!sourceKind.isEmpty()) {
-            return "cli".equals(sourceKind)
+            if ("cli".equals(sourceKind)
                     || "vscode".equals(sourceKind)
-                    || "vs_code".equals(sourceKind);
+                    || "vs_code".equals(sourceKind)
+                    || "desktop".equals(sourceKind)
+                    || "codex_desktop".equals(sourceKind)
+                    || "codex-desktop".equals(sourceKind)
+                    || "codex_app".equals(sourceKind)
+                    || "codex-app".equals(sourceKind)
+                    || "app".equals(sourceKind)
+                    || "gui".equals(sourceKind)
+                    || "electron".equals(sourceKind)
+                    || "ide".equals(sourceKind)
+                    || "web".equals(sourceKind)) {
+                return true;
+            }
+            // Codex Desktop (Electron/macOS/Windows) communicates over codex app-server and
+            // may stamp source=app_server while recording an interactive desktop/IDE originator.
+            if (("app_server".equals(sourceKind) || "app-server".equals(sourceKind) || "appserver".equals(sourceKind))
+                    && isInteractiveDesktopOriginator(originator)) {
+                return true;
+            }
+            return false;
         }
 
         // Rollouts from older Codex releases may not record SessionSource. Keep those legacy
@@ -589,9 +865,30 @@ public class CodexAdapter implements ChatSourceAdapter {
         return !fingerprint.contains("codex_exec")
                 && !fingerprint.matches(".*(?:^|[^a-z])exec(?:[^a-z]|$).*")
                 && !fingerprint.contains("mcp")
-                && !fingerprint.contains("app_server")
-                && !fingerprint.contains("appserver")
-                && !fingerprint.contains("app-server");
+                && (!fingerprint.contains("app_server")
+                        && !fingerprint.contains("appserver")
+                        && !fingerprint.contains("app-server")
+                        || isInteractiveDesktopOriginator(originator));
+    }
+
+    private static boolean isInteractiveDesktopOriginator(String originator) {
+        if (originator == null || originator.isBlank()) {
+            return false;
+        }
+        String norm = originator.trim().toLowerCase(Locale.ROOT);
+        if (norm.contains("exec") || norm.contains("mcp") || norm.contains("subagent") || norm.contains("sub_agent")) {
+            return false;
+        }
+        return norm.contains("desktop")
+                || norm.contains("vscode")
+                || norm.contains("vs_code")
+                || norm.contains("cursor")
+                || norm.contains("windsurf")
+                || norm.contains("electron")
+                || norm.contains("codex_app")
+                || norm.contains("codex-app")
+                || norm.contains("gui")
+                || norm.contains("ide");
     }
 
     private static String normalizeSourceKind(String source) {

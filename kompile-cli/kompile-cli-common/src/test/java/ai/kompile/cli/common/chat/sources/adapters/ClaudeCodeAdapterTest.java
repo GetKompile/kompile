@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -485,6 +486,62 @@ class ClaudeCodeAdapterTest {
         ClaudeCodeAdapter adapter = new TestClaudeCodeAdapter(projects);
 
         assertTrue(adapter.list().isEmpty());
+    }
+
+    @Test
+    void fusesClaudeDesktopLocalSessionsWithCliProjectsAndReadsTurns() throws Exception {
+        Path projectDir = Files.createDirectories(tempDir.resolve("repo-alpha"));
+        Path cliProjects = tempDir.resolve("projects");
+        Path encodedProject = Files.createDirectories(
+                cliProjects.resolve(ClaudeCodeAdapter.encodeProjectDirectory(projectDir.toString())));
+        Files.writeString(encodedProject.resolve("cli-session-1.jsonl"), """
+                {"type":"user","message":{"role":"user","content":"CLI question"},"cwd":"%s","sessionId":"cli-session-1"}
+                """.formatted(projectDir.toString().replace("\\", "\\\\")), StandardCharsets.UTF_8);
+
+        Path desktopRoot = Files.createDirectories(tempDir.resolve("claude-desktop/local-agent-mode-sessions/acct/org"));
+        Files.writeString(desktopRoot.resolve("local_desk-2.json"), """
+                {
+                  "sessionId": "desk-session-2",
+                  "title": "Desktop Cowork Refactor",
+                  "userSelectedFolders": ["%s"],
+                  "lastActivityAt": 1780000000000
+                }
+                """.formatted(projectDir.toString().replace("\\", "\\\\")), StandardCharsets.UTF_8);
+        Path auditDir = Files.createDirectories(desktopRoot.resolve("local_desk-2"));
+        Files.writeString(auditDir.resolve("audit.jsonl"), """
+                {"type":"user","message":{"role":"user","content":"Refactor auth flow"}}
+                {"type":"assistant","message":{"role":"assistant","content":"Done refactoring"}}
+                """, StandardCharsets.UTF_8);
+        // Duplicate referencing cli-session-1 must deduplicate cleanly
+        Files.writeString(desktopRoot.resolve("local_dup.json"), """
+                {
+                  "cliSessionId": "cli-session-1",
+                  "title": "Duplicate Desktop Mirror",
+                  "cwd": "%s",
+                  "lastActivityAt": 1770000000000
+                }
+                """.formatted(projectDir.toString().replace("\\", "\\\\")), StandardCharsets.UTF_8);
+
+        ClaudeCodeAdapter adapter = new TestClaudeCodeAdapter(cliProjects) {
+            @Override
+            protected List<Path> desktopSessionRoots() {
+                return List.of(tempDir.resolve("claude-desktop/local-agent-mode-sessions"));
+            }
+        };
+
+        assertEquals("Claude", adapter.displayName());
+        List<ChatSessionSummary> matched = adapter.list(projectDir);
+        assertEquals(2, matched.size(), "Expected CLI + Desktop sessions deduplicated: " + matched);
+        assertTrue(matched.stream().anyMatch(s -> "cli-session-1".equals(s.sessionId())));
+        assertTrue(matched.stream().anyMatch(s -> "desk-session-2".equals(s.sessionId())
+                && "Desktop Cowork Refactor".equals(s.title())));
+
+        assertEquals(Optional.of(projectDir.toAbsolutePath().normalize()),
+                adapter.resolveWorkingDirectory("desk-session-2").map(p -> p.toAbsolutePath().normalize()));
+        List<ChatTurn> turns = adapter.readTurns("desk-session-2");
+        assertEquals(2, turns.size());
+        assertEquals("Refactor auth flow", turns.get(0).content());
+        assertEquals("Done refactoring", turns.get(1).content());
     }
 
     private static class TestClaudeCodeAdapter extends ClaudeCodeAdapter {
