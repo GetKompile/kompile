@@ -16,6 +16,7 @@ import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,6 +24,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -305,6 +308,201 @@ class HarnessAuthWebServiceTest {
         assertTrue(second.path("ok").asBoolean());
         assertEquals(1, workerAttempts.get());
         assertEquals(2, oneShotAttempts.get());
+    }
+
+    @Test
+    void mutationFollowedByForcedStatusRefreshDoesNotTriggerDoubleProbe() throws Exception {
+        PipedOutputStream cliStdoutWriter = new PipedOutputStream();
+        PipedInputStream cliStdout = new PipedInputStream(cliStdoutWriter);
+        PipedOutputStream hostStdinWriter = new PipedOutputStream();
+        PipedInputStream cliStdin = new PipedInputStream(hostStdinWriter);
+
+        AtomicInteger statusCalls = new AtomicInteger();
+        FakeInteractiveProcess proc = new FakeInteractiveProcess(cliStdout, hostStdinWriter);
+        Thread fakeWorker = new Thread(() -> {
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(cliStdin, StandardCharsets.UTF_8));
+                 PrintWriter out = new PrintWriter(cliStdoutWriter, true, StandardCharsets.UTF_8)) {
+                out.println("{\"type\":\"ready\"}");
+                String line;
+                while ((line = in.readLine()) != null) {
+                    var frame = JsonUtils.standardMapper().readTree(line);
+                    String id = frame.path("id").asText("");
+                    String op = frame.path("op").asText("");
+                    if ("shutdown".equals(op)) {
+                        out.println("{\"type\":\"bye\",\"ok\":true}");
+                        proc.finish(0);
+                        return;
+                    }
+                    if ("status".equals(op)) {
+                        int n = statusCalls.incrementAndGet();
+                        out.println("{\"id\":\"" + id + "\",\"ok\":true,\"response\":{\"ok\":true,\"seq\":" + n + ",\"providers\":[]}}");
+                    } else if ("action".equals(op)) {
+                        out.println("{\"id\":\"" + id + "\",\"ok\":true,\"response\":{\"ok\":true}}");
+                    }
+                }
+            } catch (IOException ignored) {
+                proc.finish(1);
+            }
+        }, "fake-auth-worker-no-double-probe");
+        fakeWorker.setDaemon(true);
+        fakeWorker.start();
+
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                cmd -> proc,
+                true,
+                true);
+
+        // Initial status = 1 call
+        assertEquals(1, service.status().path("seq").asInt());
+        assertEquals(1, statusCalls.get());
+
+        // Mutation invalidates cache lazily without spawning a racing background probe
+        assertTrue(service.saveApiKey("openai", "work", "sk-test", true).path("ok").asBoolean());
+        Thread.sleep(60);
+        assertEquals(1, statusCalls.get(), "Mutation alone must not eagerly fire a racing status probe");
+
+        // Immediate UI refresh triggers exactly one status call (total = 2, not 3)
+        ObjectNode refreshed = service.status(true);
+        assertEquals(2, refreshed.path("seq").asInt());
+        assertEquals(2, statusCalls.get());
+    }
+
+    @Test
+    void warmWorkerRunsCliCommandsAndFeedsProcessesAndSourcesReadCaches() throws Exception {
+        PipedOutputStream cliStdoutWriter = new PipedOutputStream();
+        PipedInputStream cliStdout = new PipedInputStream(cliStdoutWriter);
+        PipedOutputStream hostStdinWriter = new PipedOutputStream();
+        PipedInputStream cliStdin = new PipedInputStream(hostStdinWriter);
+
+        AtomicInteger cliWorkerCalls = new AtomicInteger();
+        AtomicInteger fallbackSpawns = new AtomicInteger();
+        FakeInteractiveProcess proc = new FakeInteractiveProcess(cliStdout, hostStdinWriter);
+        Thread fakeWorker = new Thread(() -> {
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(cliStdin, StandardCharsets.UTF_8));
+                 PrintWriter out = new PrintWriter(cliStdoutWriter, true, StandardCharsets.UTF_8)) {
+                out.println("{\"type\":\"ready\"}");
+                String line;
+                while ((line = in.readLine()) != null) {
+                    var frame = JsonUtils.standardMapper().readTree(line);
+                    String id = frame.path("id").asText("");
+                    String op = frame.path("op").asText("");
+                    if ("shutdown".equals(op)) {
+                        out.println("{\"type\":\"bye\",\"ok\":true}");
+                        proc.finish(0);
+                        return;
+                    }
+                    if ("cli".equals(op)) {
+                        int n = cliWorkerCalls.incrementAndGet();
+                        String stdout = "{\"ok\":true,\"seq\":" + n + ",\"processes\":[],\"sources\":[]}";
+                        ObjectNode resp = JsonUtils.standardMapper().createObjectNode()
+                                .put("exitCode", 0)
+                                .put("stdout", stdout)
+                                .put("stderr", "");
+                        ObjectNode envelope = JsonUtils.standardMapper().createObjectNode()
+                                .put("id", id)
+                                .put("ok", true);
+                        envelope.set("response", resp);
+                        out.println(JsonUtils.standardMapper().writeValueAsString(envelope));
+                    }
+                }
+            } catch (IOException ignored) {
+                proc.finish(1);
+            }
+        }, "fake-auth-worker-cli");
+        fakeWorker.setDaemon(true);
+        fakeWorker.start();
+
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                cmd -> proc,
+                true,
+                true);
+
+        HarnessProcessesWebService processes = new HarnessProcessesWebService((args, timeout) -> {
+            fallbackSpawns.incrementAndGet();
+            return new HarnessProcessesWebService.CommandOutcome(0, "{\"ok\":true,\"fallback\":true}", "");
+        }, true, true);
+        processes.setAuthWorker(service);
+
+        ObjectNode p1 = processes.list(null, "all", "all");
+        ObjectNode p2 = processes.list(null, "all", "all");
+        assertEquals(1, p1.path("seq").asInt());
+        assertEquals(1, p2.path("seq").asInt(), "Second identical list() within TTL must hit read cache");
+        assertEquals(1, cliWorkerCalls.get());
+        assertEquals(0, fallbackSpawns.get(), "Warm worker should avoid cold fallback subprocesses");
+
+        // Mutation invalidates read cache so next list() hits worker again
+        processes.cleanup(null);
+        ObjectNode p3 = processes.list(null, "all", "all");
+        assertTrue(p3.path("seq").asInt() > 1);
+        assertEquals(0, fallbackSpawns.get());
+
+        HarnessSourcesWebService sources = new HarnessSourcesWebService(
+                (args, timeout) -> {
+                    fallbackSpawns.incrementAndGet();
+                    return new HarnessSourcesWebService.CommandOutcome(0, "{\"ok\":true,\"fallback\":true}", "");
+                },
+                (args, log) -> null,
+                Path.of(System.getProperty("java.io.tmpdir")),
+                true,
+                true);
+        sources.setAuthWorker(service);
+
+        int callsBeforeSources = cliWorkerCalls.get();
+        ObjectNode s1 = sources.status();
+        ObjectNode s2 = sources.status();
+        assertEquals(s1.path("seq").asInt(), s2.path("seq").asInt(), "Second status() within TTL must hit read cache");
+        assertEquals(callsBeforeSources + 1, cliWorkerCalls.get());
+        assertEquals(0, fallbackSpawns.get());
+    }
+
+    @Test
+    void runCliCommandMarksCliOpUnsupportedWhenOlderWorkerRejectsIt() throws Exception {
+        PipedOutputStream cliStdoutWriter = new PipedOutputStream();
+        PipedInputStream cliStdout = new PipedInputStream(cliStdoutWriter);
+        PipedOutputStream hostStdinWriter = new PipedOutputStream();
+        PipedInputStream cliStdin = new PipedInputStream(hostStdinWriter);
+
+        AtomicInteger cliAttempts = new AtomicInteger();
+        FakeInteractiveProcess proc = new FakeInteractiveProcess(cliStdout, hostStdinWriter);
+        Thread fakeWorker = new Thread(() -> {
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(cliStdin, StandardCharsets.UTF_8));
+                 PrintWriter out = new PrintWriter(cliStdoutWriter, true, StandardCharsets.UTF_8)) {
+                out.println("{\"type\":\"ready\"}");
+                String line;
+                while ((line = in.readLine()) != null) {
+                    var frame = JsonUtils.standardMapper().readTree(line);
+                    String id = frame.path("id").asText("");
+                    String op = frame.path("op").asText("");
+                    if ("shutdown".equals(op)) {
+                        out.println("{\"type\":\"bye\",\"ok\":true}");
+                        proc.finish(0);
+                        return;
+                    }
+                    if ("cli".equals(op)) {
+                        cliAttempts.incrementAndGet();
+                        out.println("{\"id\":\"" + id + "\",\"ok\":false,\"response\":{\"ok\":false,\"error\":\"Unsupported worker op: cli\"}}");
+                    }
+                }
+            } catch (IOException ignored) {
+                proc.finish(1);
+            }
+        }, "fake-auth-worker-legacy");
+        fakeWorker.setDaemon(true);
+        fakeWorker.start();
+
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                cmd -> proc,
+                true,
+                true);
+
+        assertNull(service.runCliCommand(List.of("processes", "list", "--json"), 10));
+        assertEquals(1, cliAttempts.get());
+        // Second call short-circuits immediately without hitting the legacy worker again
+        assertNull(service.runCliCommand(List.of("sources", "status", "--json"), 10));
+        assertEquals(1, cliAttempts.get());
     }
 
     private static final class FakeFailingProcess extends Process {

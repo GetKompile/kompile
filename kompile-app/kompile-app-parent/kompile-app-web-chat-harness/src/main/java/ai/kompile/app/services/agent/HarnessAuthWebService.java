@@ -82,10 +82,16 @@ public class HarnessAuthWebService implements AutoCloseable {
     private final Object statusCacheLock = new Object();
     private volatile CachedStatus cachedStatus;
     private volatile CompletableFuture<ObjectNode> inFlightStatus;
+    private long statusInvalidatedAtMs;
+    private long inFlightStartedAtMs;
     private final Object workerLock = new Object();
     private AuthWorker worker;
     private volatile boolean workerUnsupported;
+    private volatile boolean cliOpUnsupported;
     private volatile boolean closed;
+
+    /** Result returned by the warm persistent CLI worker for an allowlisted subcommand. */
+    public record CliWorkerResult(int exitCode, String stdout, String stderr) { }
     private final AtomicInteger workerSeq = new AtomicInteger();
     private final ExecutorService background = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "kompile-web-auth-warm");
@@ -194,11 +200,16 @@ public class HarnessAuthWebService implements AutoCloseable {
 
     private CompletableFuture<ObjectNode> getOrStartStatusRefresh(boolean forceRefresh) {
         synchronized (statusCacheLock) {
-            if (!forceRefresh && inFlightStatus != null && !inFlightStatus.isDone()) {
+            // Coalesce onto an already in-flight refresh unless it predates a mutation invalidation.
+            // Prevents the double full-probe storm when an action invalidates cache right before
+            // the UI requests GET /status?refresh=true.
+            if (inFlightStatus != null && !inFlightStatus.isDone()
+                    && (!forceRefresh || inFlightStartedAtMs >= statusInvalidatedAtMs)) {
                 return inFlightStatus;
             }
             CompletableFuture<ObjectNode> future = new CompletableFuture<>();
             inFlightStatus = future;
+            inFlightStartedAtMs = System.currentTimeMillis();
             background.submit(() -> {
                 try {
                     ObjectNode result = fetchStatusNow();
@@ -224,6 +235,7 @@ public class HarnessAuthWebService implements AutoCloseable {
         synchronized (statusCacheLock) {
             cachedStatus = null;
             inFlightStatus = null;
+            statusInvalidatedAtMs = System.currentTimeMillis();
         }
         if (warmAgain && enableStatusCache && !closed) {
             triggerBackgroundStatusRefresh();
@@ -240,6 +252,39 @@ public class HarnessAuthWebService implements AutoCloseable {
         return runSingleJson(List.of("auth", "--web-status"), null, 45);
     }
 
+    /**
+     * Execute an allowlisted CLI subcommand ({@code processes}, {@code sources}, {@code explain})
+     * via the warm persistent CLI worker JVM. Returns {@code null} when the worker is unavailable
+     * or an older CLI does not support the {@code cli} op, so callers fall back cleanly to one-shot
+     * subprocess execution.
+     */
+    public CliWorkerResult runCliCommand(List<String> args, int timeoutSeconds) {
+        if (args == null || args.isEmpty() || !usePersistentWorker || workerUnsupported || cliOpUnsupported || closed) {
+            return null;
+        }
+        ObjectNode req = MAPPER.createObjectNode();
+        ArrayNode arr = req.putArray("args");
+        for (String arg : args) {
+            arr.add(arg);
+        }
+        ObjectNode resp = runViaWorker("cli", req, timeoutSeconds);
+        if (resp == null) {
+            return null;
+        }
+        String err = resp.path("error").asText("");
+        if (!resp.has("exitCode") && (err.contains("Unsupported worker op") || err.contains("Unknown worker op"))) {
+            cliOpUnsupported = true;
+            return null;
+        }
+        if (!resp.has("exitCode")) {
+            return null;
+        }
+        return new CliWorkerResult(
+                resp.path("exitCode").asInt(1),
+                resp.path("stdout").asText(""),
+                resp.path("stderr").asText(""));
+    }
+
     private ObjectNode runActionJson(ObjectNode req, int timeoutSeconds, boolean allowWorker) throws IOException {
         ObjectNode out = null;
         if (allowWorker && usePersistentWorker && !workerUnsupported) {
@@ -248,7 +293,9 @@ public class HarnessAuthWebService implements AutoCloseable {
         if (out == null) {
             out = runSingleJson(List.of("auth", "--web-action"), req, timeoutSeconds);
         }
-        invalidateStatusCache(true);
+        // Clear stale cache without eagerly starting a competing background probe that races
+        // with the UI's immediate GET /status?refresh=true follow-up.
+        invalidateStatusCache(false);
         return out;
     }
 

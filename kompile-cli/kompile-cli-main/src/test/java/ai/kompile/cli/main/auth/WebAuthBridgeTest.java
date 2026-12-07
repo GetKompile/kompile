@@ -456,4 +456,45 @@ class WebAuthBridgeTest {
         assertEquals("work", findProvider((ObjectNode) frames.get(3).path("response"), "openai").path("activeAccount").asText());
         assertEquals("bye", frames.get(4).path("type").asText());
     }
+
+    @Test
+    void persistentWorkerLoopHandlesCliSubcommandAndRejectsDisallowedRoots() throws Exception {
+        CredentialStore store = new CredentialStore(tempDir.resolve("worker-cli-auth.json"));
+        String input = "{\"id\":\"c1\",\"op\":\"cli\",\"request\":{\"args\":[\"chat\",\"--help\"]}}\n"
+                + "{\"id\":\"c2\",\"op\":\"cli\",\"request\":{\"args\":[]}}\n"
+                + "{\"id\":\"c3\",\"op\":\"cli\",\"request\":{\"args\":[\"processes\",\"--help\"]}}\n"
+                + "{\"id\":\"c4\",\"op\":\"shutdown\"}\n";
+        StringWriter output = new StringWriter();
+
+        int exit = WebAuthBridge.runWorkerLoop(
+                new BufferedReader(new StringReader(input)),
+                new PrintWriter(output, true),
+                store,
+                new OAuthProviderRegistry(),
+                fakeProbes(false, null, true));
+
+        assertEquals(0, exit);
+        List<JsonNode> frames = output.toString().lines()
+                .filter(line -> !line.isBlank())
+                .map(line -> {
+                    try { return MAPPER.readTree(line); }
+                    catch (Exception e) { throw new RuntimeException(e); }
+                })
+                .toList();
+
+        assertEquals("ready", frames.get(0).path("type").asText());
+        // c1: disallowed root command is rejected
+        assertEquals("c1", frames.get(1).path("id").asText());
+        assertFalse(frames.get(1).path("ok").asBoolean());
+        assertTrue(frames.get(1).path("response").path("error").asText().contains("not allowed"), frames.get(1).toString());
+        // c2: empty args rejected
+        assertEquals("c2", frames.get(2).path("id").asText());
+        assertFalse(frames.get(2).path("ok").asBoolean());
+        // c3: allowlisted root runs in-process without corrupting NDJSON framing
+        assertEquals("c3", frames.get(3).path("id").asText());
+        assertTrue(frames.get(3).path("ok").asBoolean(), frames.get(3).toString());
+        assertEquals(0, frames.get(3).path("response").path("exitCode").asInt());
+        assertTrue(frames.get(3).path("response").path("stdout").asText().contains("processes"), frames.get(3).toString());
+        assertEquals("bye", frames.get(4).path("type").asText());
+    }
 }

@@ -147,14 +147,15 @@ public class CodexAdapter implements ChatSourceAdapter {
 
     @Override
     public SourceInfo discover() {
-        boolean available = Files.isDirectory(sessionsDir())
-                || Files.isRegularFile(historyFile())
-                || stateDatabase().isPresent();
-        if (!available) {
+        boolean hasSessions = Files.isDirectory(sessionsDir());
+        boolean hasHistory = Files.isRegularFile(historyFile());
+        Optional<Path> db = stateDatabase();
+        if (!hasSessions && !hasHistory && db.isEmpty()) {
             return SourceInfo.unavailable(id(), displayName(), codexHome().toString(), "not found");
         }
         try {
-            return SourceInfo.available(id(), displayName(), codexHome().toString(), list().size());
+            // Fast local-only discovery: prefer the indexed SQLite DB and NEVER spawn `codex app-server`.
+            return SourceInfo.available(id(), displayName(), codexHome().toString(), listInternal(null, false).size());
         } catch (IOException e) {
             return SourceInfo.unavailable(
                     id(), displayName(), codexHome().toString(), "sessions unreadable: " + e.getMessage());
@@ -162,18 +163,23 @@ public class CodexAdapter implements ChatSourceAdapter {
     }
 
     @Override
+    public boolean isWorkingDirectoryScopeAuthoritative() {
+        return true;
+    }
+
+    @Override
     public List<ChatSessionSummary> list() throws IOException {
-        return listInternal(null);
+        return listInternal(null, true);
     }
 
     @Override
     public List<ChatSessionSummary> list(Path workingDirectory) throws IOException {
         return listInternal(workingDirectory == null
                 ? null
-                : workingDirectory.toAbsolutePath().normalize());
+                : workingDirectory.toAbsolutePath().normalize(), true);
     }
 
-    private List<ChatSessionSummary> listInternal(Path workingDirectory) throws IOException {
+    private List<ChatSessionSummary> listInternal(Path workingDirectory, boolean allowAppServer) throws IOException {
         // The indexed state DB is the same projection the app-server reads, and
         // real stores hold thousands of threads (this machine: 1.1 GB). Spawning
         // `codex app-server` cold for every resume listing costs seconds of
@@ -185,9 +191,11 @@ public class CodexAdapter implements ChatSourceAdapter {
             return indexed.get();
         }
 
-        Optional<List<ChatSessionSummary>> nativeThreads = listAppServerThreads(workingDirectory);
-        if (nativeThreads.isPresent()) {
-            return nativeThreads.get();
+        if (allowAppServer) {
+            Optional<List<ChatSessionSummary>> nativeThreads = listAppServerThreads(workingDirectory);
+            if (nativeThreads.isPresent()) {
+                return nativeThreads.get();
+            }
         }
 
         // history.jsonl has no working-directory field. For project-scoped resume loading,

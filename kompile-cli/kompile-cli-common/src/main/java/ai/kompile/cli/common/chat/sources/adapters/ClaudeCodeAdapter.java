@@ -128,6 +128,11 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 : workingDirectory.toAbsolutePath().normalize());
     }
 
+    @Override
+    public boolean isWorkingDirectoryScopeAuthoritative() {
+        return true;
+    }
+
     private List<ChatSessionSummary> list(int limit, Path workingDirectory) throws IOException {
         Path dir = rootDir();
         if (limit == 0 || !Files.isDirectory(dir)) {
