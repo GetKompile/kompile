@@ -21,7 +21,7 @@ flowchart LR
 
 ## Step 0: Check your tier & how PDF routing works
 
-Kompile keeps the default `cli-harness` lightweight (zero ND4J, DL4J, PDF/Office loaders, or Spring dependencies):
+Kompile keeps the default install lightweight and adds local PDF parsing and `.kgraph` reasoning via `local-runtime`:
 
 | Installed Tier | Local Offline PDF Crawling & `.kgraph` | Remote Server (`kompile chat --url` / `kompile crawl --url`) | Remote MCP Stdio (`kompile mcp-stdio --url`) |
 | --- | --- | --- | --- |

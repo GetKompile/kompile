@@ -37,7 +37,7 @@
 
 ## For End Users: Install & Use
 
-Kompile installs by default as a slim, backend-agnostic **`cli-harness`** — **no Java runtime, GPU drivers, or hardware classifiers required**.
+Kompile installs in one command with both the terminal CLI and browser Web Harness ready to use.
 
 ### 1. Install
 
@@ -66,7 +66,7 @@ Inside `kompile chat`, type `/` to open tab completion and numbered interactive 
 - **Coding agents & subscriptions:** [Codex](https://getkompile.github.io/kompile/getting-started/codex) · [Claude](https://getkompile.github.io/kompile/getting-started/claude) · [Antigravity (`agy`)](https://getkompile.github.io/kompile/getting-started/antigravity) · [GitHub Copilot](https://getkompile.github.io/kompile/getting-started/github-copilot) · [OpenCode](https://getkompile.github.io/kompile/getting-started/opencode)
 - **Inference routers & open-weight APIs:** [OpenRouter](https://getkompile.github.io/kompile/getting-started/openrouter) · [Fireworks AI](https://getkompile.github.io/kompile/getting-started/fireworks) · [Together AI](https://getkompile.github.io/kompile/getting-started/together)
 - **Modular companion apps (optional overlays):** `kompile install contextual-intelligence` (`:8083` Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL), `kompile install crawl-manager` (`:8082`), `kompile install model-staging` (`:8090`), `kompile install pipeline-serving` — see [Modular Companion Apps](https://getkompile.github.io/kompile/getting-started/companion-modules)
-- **Self-hosted local models (optional overlay):** `kompile install local-runtime` — auto-detects CPU/GPU backend; see [Local Models](https://getkompile.github.io/kompile/local-models/)
+- **Self-hosted local models (optional add-on):** `kompile install local-runtime` — auto-configured for your machine; see [Local Models](https://getkompile.github.io/kompile/local-models/)
 - **Full multi-process platform (optional):** `curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --variant full`
 
 ### 4. Stay updated
@@ -85,11 +85,11 @@ kompile doctor                    # Verify installation, PATH, and configured ba
 
 | Feature | What you get | Guide |
 |---|---|---|
-| **Fast Native CLI Harness** | Single self-contained native binary (Linux, macOS, Windows) with portable JVM fallback, zero-flag installation, release channels, and built-in self-update | [Explore the CLI](https://getkompile.github.io/kompile/cli/) |
+| **Fast CLI & Web Harness** | One-command install on Linux, macOS, and Windows with terminal and browser workspaces, release channels, and built-in self-update | [Explore the CLI](https://getkompile.github.io/kompile/cli/) |
 | **Knowledge Graphs & Grounded Reasoning** | Crawl PDFs, codebases, Slack, Confluence, Jira, and Office docs into portable `.kgraph` knowledge graphs with OWL-RL/fuzzy types, Datalog, PSL, MEBN, KGE, and verifiable derivation trails | [Graphs & Reasoning](https://getkompile.github.io/kompile/concepts/graphs-and-reasoning) |
 | **MCP Tooling & Agent Passthrough** | Inject RAG search, graph reasoning, semantic code index, fail-closed LSP checks, `diff_index`, and persistent memory into Claude Code, Codex, Antigravity (`agy`), Copilot, OpenCode, or Kompile's own agentic chat | [Connect your agents](https://getkompile.github.io/kompile/mcp/) |
-| **Optional Local Models & GPU Acceleration** | Not needed for cloud/API coding — optionally overlay `local-runtime` to run embeddings, OCR, and LLMs on your own hardware (CPU, Apple Silicon, NVIDIA CUDA, AMD ROCm/ZLUDA, or Vulkan) or share GPU models over `kompile-peer` | [Explore local models](https://getkompile.github.io/kompile/local-models/) |
-| **Modular Companion Architecture** | Start lean with the backend-agnostic `cli-harness` (`:8081` slim web chat) and overlay `contextual-intelligence` (`:8083`), `crawl-manager` (`:8082`), `local-runtime`, `model-staging` (`:8090`), `pipeline-serving`, or `kompile-server` (`:8080`) only when you need them | [Modular companions quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules) |
+| **Optional Local Models** | Use cloud APIs or subscriptions out of the box, or add `local-runtime` anytime to run embeddings, OCR, and open-weight LLMs directly on your own machine or across paired peers | [Explore local models](https://getkompile.github.io/kompile/local-models/) |
+| **Modular Companion Architecture** | Start with the core CLI & Web Harness (`:8081`) and add `contextual-intelligence` (`:8083`), `crawl-manager` (`:8082`), `local-runtime`, `model-staging` (`:8090`), `pipeline-serving`, or `kompile-server` (`:8080`) only when you need them | [Modular companions quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules) |
 | **Self-Updating Release Channels** | Track `prerelease` candidates by default or pin to `stable` with `kompile update channel`, backed by SHA-256 verification and non-blocking startup update checks | [Manage updates](https://getkompile.github.io/kompile/getting-started/installation#update-an-installed-distribution) |
 
 ---
@@ -98,25 +98,10 @@ kompile doctor                    # Verify installation, PATH, and configured ba
 
 | Surface | What it gives you | Start with |
 |---|---|---|
-| **Slim CLI & Web Harness (`cli-harness`)** | Native `kompile` binary (or portable `any` JVM), interactive terminal & slim Web Chat (`:8081`), MCP stdio tools, agent passthrough, LSP/code-index, and self-updates — **no Java, GPU drivers, or chip classifiers required** | `install.sh` / `install.ps1` *(default)* |
-| **Standalone Companions** | Overlay individual apps onto `cli-harness`: **Contextual Intelligence** (`:8083` Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL, extraction controls), **Crawl Manager** (`:8082`), **Model Staging** (`:8090`), or **Pipeline Serving** — auto-detected by CLI, MCP, and Web Chat | `kompile install <component>` ([Quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules)) |
-| **Local ML Runtime (`local-runtime`)** | Optional hardware-matched overlay that adds folder-local embeddings, dense search, OCR/VLMs, `.kgraph` reasoning, and local GGUF LLMs on your own CPU/GPU | `kompile install local-runtime` |
-| **Full Platform (`full` / GPU variants)** | Optional multi-process server stack (`kompile-server :8080`, `kompile-chat :8081`, `kompile-crawl-manager :8082`, `kompile-contextual-intelligence :8083`, `kompile-model-staging :8090`) with a bundled Java runtime | `install.sh --variant full` |
-
-### Do I need to care about hardware classifiers (`cuda`, `zluda`, `avx2`, `mps`, …)?
-
-**If you just want to download the coding harness and write code: no.** The default `cli-harness` download only matches your OS and CPU architecture (`linux-x86_64`, `macosx-arm64`, `windows-x86_64`, or portable `any` JVM fallback) and works immediately with cloud APIs, subscriptions, passthrough CLIs, and external local endpoints (Ollama, vLLM, LM Studio).
-
-Hardware classifiers only apply when opting into **`local-runtime`** or **`full`** to run Eclipse DL4J / ND4J compute directly on your machine:
-
-| Classifier family | What it is | When you need it |
-|---|---|---|
-| **None (`cli-harness`)** | OS + arch only (`linux-x86_64`, `macosx-arm64`, `windows-x86_64`) | **Default for coding.** Cloud/API models, subscriptions, passthrough CLIs, MCP tools, LSP, and code index. |
-| **CPU (`base`, `avx2`, `avx512`, `onednn`, `armcompute`, `compile`)** | CPU SIMD (`AVX2`/`AVX-512`), Intel oneDNN / ARM Compute kernels, and graph compilation | Running local embeddings or models on machines without a dedicated GPU. |
-| **NVIDIA GPU (`cuda-12.9`, `-cudnn`, `-compile`)** | Native NVIDIA CUDA 12.9 compute backend | Local GPU inference, OCR, and embeddings on NVIDIA cards. |
-| **AMD GPU (`zluda-rocm-*`)** | [ZLUDA](https://github.com/vosen/ZLUDA) translation layer over AMD ROCm (`rocm-7.2.4` / `rocm-10.0.0`) | Running Kompile's CUDA compute backend on AMD Radeon / Instinct GPUs. |
-| **Apple Silicon & Vulkan (`mps`, `vulkan`)** | Apple Metal Performance Shaders (`macosx-arm64-mps`) or cross-vendor Vulkan compute | Local GPU acceleration on Apple Silicon Macs or Vulkan-capable GPUs (Linux, Windows, Android). |
-| **Mobile & Specialized (`android-arm64`, `hexagon`, `tpu`)** | Android ARM64, Qualcomm Hexagon NPU, and Google TPU backends | Mobile APKs / embeddable libraries or dedicated accelerator hosts. |
+| **CLI & Web Harness (`cli-harness`)** | Interactive terminal & Web Chat (`:8081`), MCP stdio tools, agent passthrough, LSP/code-index, and self-updates — works immediately with cloud APIs, subscriptions, and local endpoints | `install.sh` / `install.ps1` *(default)* |
+| **Standalone Companions** | Add individual apps onto `cli-harness`: **Contextual Intelligence** (`:8083` Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL, extraction controls), **Crawl Manager** (`:8082`), **Model Staging** (`:8090`), or **Pipeline Serving** — auto-detected by CLI, MCP, and Web Chat | `kompile install <component>` ([Quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules)) |
+| **Local Runtime (`local-runtime`)** | Optional add-on for folder-local embeddings, dense search, OCR/VLMs, `.kgraph` reasoning, and local open-weight models — auto-configured for your machine | `kompile install local-runtime` |
+| **Full Platform (`full`)** | Optional multi-process server stack (`kompile-server :8080`, `kompile-chat :8081`, `kompile-crawl-manager :8082`, `kompile-contextual-intelligence :8083`, `kompile-model-staging :8090`) for shared team deployments | `install.sh --variant full` |
 
 ---
 

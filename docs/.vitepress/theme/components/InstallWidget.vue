@@ -144,7 +144,7 @@ onMounted(async () => {
             No stable release published yet — switch to <strong>prerelease</strong> for the latest RC.
           </span>
           <span v-else>
-            Installs portable <code>cli-harness</code> (JBang zero-JDK launcher) with SHA-256 verification and automatic PATH setup.
+            Installs the Kompile CLI &amp; Web Harness with SHA-256 verification and automatic PATH setup.
           </span>
         </div>
 

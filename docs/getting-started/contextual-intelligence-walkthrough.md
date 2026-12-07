@@ -28,18 +28,18 @@ Contextual Intelligence gives both humans (via its Angular SPA) and AI agents (v
 
 ```mermaid
 flowchart LR
-    USER["Browser (:8083)\n/explore /ask /fact-sheets\n/build /ontology /reasoning /audit"] --> CI["kompile-contextual-intelligence (:8083)\nBackend-agnostic PropertiesLauncher JAR"]
-    CHAT["Slim CLI / Web Chat (:8081)\n& kompile mcp-stdio"] -->|"CompanionModuleDetector\nauto-detects :8083\n+ live MCP reasoning traces"| CI
-    LR["local-runtime\n(lib/kompile-local-runtime.jar)"] -.->|"-Dloader.path\n(ND4J native backend)"| CI
+    USER["Browser (:8083)\n/explore /ask /fact-sheets\n/build /ontology /reasoning /audit"] --> CI["kompile-contextual-intelligence (:8083)"]
+    CHAT["CLI / Web Chat (:8081)\n& kompile mcp-stdio"] -->|"CompanionModuleDetector\nauto-detects :8083\n+ live MCP reasoning traces"| CI
+    LR["local-runtime"] -.->|"local compute runtime"| CI
     CI -->|"Attaches when dataDir + indexPath match"| GM["Shared Graph-Matrix Authority (:8096)\n(owned by Crawl Manager :8082)"]
-    CI -->|"Fallback if :8082 is not running"| SUB["Local Graph Subprocess\n(--subprocess=...)"]
+    CI -->|"Fallback if :8082 is not running"| SUB["Local Graph Worker"]
 ```
 
-1. **Backend-agnostic packaging (`PropertiesLauncher`)**: Unlike platform-specific distributions, Contextual Intelligence ships as a single cross-platform **`contextual-intelligence-any`** archive (`lib/kompile-contextual-intelligence.jar` + `bin/kompile-contextual-intelligence`) with zero ND4J native binaries baked in. At launch, `kompile web --app contextual-intelligence` automatically places `lib/kompile-local-runtime.jar` (or `lib/backends/*` from a full dist) onto `-Dloader.path`.
-2. **Automatic discovery by CLI, MCP & Slim Web Chat (`:8081`)**: `CompanionModuleDetector` resolves Contextual Intelligence in order: `-Dkompile.contextual-intelligence.url` → `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` → managed config (`contextualIntelligenceUrl`) → `~/.kompile/instances/` → localhost probe (`http://localhost:8083`). When `:8083` is running:
-   - Slim Web Chat (`:8081`) adds a **Contextual Intelligence** external link in the top navigation shell (`AppShellComponent`) via `/api/service-endpoints`.
+1. **Lightweight cross-platform add-on**: Contextual Intelligence ships as a single cross-platform package (`kompile install contextual-intelligence`) and automatically picks up your installed `local-runtime` when launched via `kompile web --app contextual-intelligence`.
+2. **Automatic discovery by CLI, MCP & Web Chat (`:8081`)**: `CompanionModuleDetector` resolves Contextual Intelligence in order: `-Dkompile.contextual-intelligence.url` → `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` → managed config (`contextualIntelligenceUrl`) → `~/.kompile/instances/` → localhost probe (`http://localhost:8083`). When `:8083` is running:
+   - Web Chat (`:8081`) adds a **Contextual Intelligence** external link in the top navigation shell (`AppShellComponent`) via `/api/service-endpoints`.
    - Graph reasoning MCP calls (`graph_search`, `graph_extraction`, `ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`, `graph_reason`) route to `:8083` and stream **live MCP reasoning traces** directly onto assistant messages in Web Chat.
-3. **Shared Graph-Matrix Authority (`:8096`)**: When Contextual Intelligence (`:8083`) and Crawl Manager (`:8082`) point at the same canonical `dataDir` and `indexPath`, Contextual Intelligence attaches to Crawl Manager's live `:8096` graph-matrix authority instead of spawning a duplicate subprocess. If `:8082` is not running, `:8083` cleanly manages its own local subprocess.
+3. **Shared Graph-Matrix Authority (`:8096`)**: When Contextual Intelligence (`:8083`) and Crawl Manager (`:8082`) point at the same canonical `dataDir` and `indexPath`, Contextual Intelligence attaches to Crawl Manager's live `:8096` graph-matrix authority instead of spawning a duplicate subprocess. If `:8082` is not running, `:8083` cleanly manages its own local worker.
 
 ---
 
@@ -47,10 +47,9 @@ flowchart LR
 
 | Requirement | Status | Details |
 |---|---|---|
-| **Kompile `cli-harness`** | **Required** | Installed via `install.sh` / `install.ps1` (provides `kompile install` and `kompile web`) |
-| **Java 21 runtime** | **Required** | Host JDK 21, Kompile-managed JDK, or `full` dist `runtime/` (the companion overlay does not bundle a JRE) |
-| **ND4J compute backend (`local-runtime` or `lib/backends/*`)** | **Required for local runtime** | `ContextualIntelligenceApplication` loads its ND4J compute backend from `lib/kompile-local-runtime.jar` (`kompile install local-runtime`) or `lib/backends/*` via `-Dloader.path` |
-| **Memory & disk** | **Recommended** | ≥ 4 GB RAM (8 GB+ for larger graphs or dense embeddings; override heap with `KOMPILE_CI_HEAP=8g`) and ~250 MB disk for the overlay archive |
+| **Kompile CLI (`cli-harness`)** | **Required** | Installed via `install.sh` / `install.ps1` (provides `kompile install` and `kompile web`) |
+| **`local-runtime`** | **Required for local execution** | Install once with `kompile install local-runtime` so Contextual Intelligence has local graph/reasoning compute available |
+| **Memory & disk** | **Recommended** | ≥ 4 GB RAM (8 GB+ for larger graphs or dense embeddings; override memory with `KOMPILE_CI_HEAP=8g`) and ~250 MB disk |
 | **Port `8083`** | **Default** | Configurable via `kompile web --app contextual-intelligence --port <port>` |
 | **LLM provider credentials (or local model)** | **Optional** | Needed only for LLM-driven entity extraction (`graph_extraction action=extract`), GraphRAG answer synthesis (`/ask`), or chat-backed extraction presets |
 | **Crawl Manager (`:8082`)** | **Optional** | Pair when you want scheduled/batch ingestion sharing the `:8096` graph-matrix authority |
@@ -62,22 +61,22 @@ flowchart LR
 ### Step 1: Install `local-runtime` and `contextual-intelligence`
 
 ```bash
-# 1. Ensure you have a local ND4J backend installed (auto-detects CPU/CUDA/ZLUDA/MPS/Vulkan)
+# 1. Install local-runtime if you haven't already (provides local graph/reasoning compute)
 kompile install local-runtime
 
-# 2. Install the backend-agnostic Contextual Intelligence overlay
+# 2. Install Contextual Intelligence
 kompile install contextual-intelligence
 
 # 3. Verify installation status
 kompile install contextual-intelligence --status
 ```
 
-*(Air-gapped or custom mirror? Pass `--url <mirror-url>` or `--local /path/to/kompile-contextual-intelligence.jar`.)*
+*(Air-gapped or custom mirror? Pass `--url <mirror-url>` or `--local <path-to-artifact>`.)*
 
 ### Step 2: Launch Contextual Intelligence on `:8083`
 
 ```bash
-# Launches on http://localhost:8083, wires -Dloader.path automatically, and opens your browser
+# Launches on http://localhost:8083 and opens your browser
 kompile web --app contextual-intelligence
 # Short alias:
 kompile web --app ci
