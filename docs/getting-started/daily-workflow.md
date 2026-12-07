@@ -30,13 +30,13 @@ kompile chat               # Terminal TUI (runs SetupWizard on first launch)
 kompile chat --web         # Multi-project browser workspace on :8081
 ```
 
-Once your first chat connects, set up the three project foundations that pay off on every future turn:
+Once your first chat connects, set up the three project foundations that pay off on every future turn (see **[Projects](./projects.md)** for where project files live):
 
-1. **Initialize project configuration**: Run `kompile configure init` (or `/setup` inside chat) so project-scoped settings live in `.kompile/`.
-2. **Build the local code index**: Run `kompile code-index` (or prompt the agent to call `local_code_index action=index`). This lets the agent jump straight to symbols and semantic matches via `code_search` / `code_graph` instead of burning tokens scanning directories.
-3. **Seed `AGENTS.md`**: Ask the agent itself to inspect your build system, test commands, and layout and draft a concise `AGENTS.md` at the repo root:
+1. **Initialize project configuration**: Run `kompile configure init` (or `/setup` inside chat) to create project-scoped settings inside your repository's `.kompile/` folder (separate from your global defaults in `~/.kompile/`).
+2. **Build the [Local Code Index](../coding/code-index.md)**: Run `kompile code-index` (or prompt the agent to call `local_code_index action=index`). This lets the agent jump straight to symbols and semantic matches via `code_search` / `code_graph` instead of burning tokens scanning directories.
+3. **Seed `AGENTS.md` (standing repo instructions)**: `AGENTS.md` is a Markdown file at your repository root that Kompile loads automatically on every turn. Ask the agent itself to inspect your build system, test commands, and layout and draft a concise one:
    > *"Inspect this repository's build tool, test commands, module layout, and coding conventions, then draft a concise `AGENTS.md` for future sessions."*
-4. **Check your baseline**: Run `kompile explain` (or `/explain` inside chat) to verify active providers, LSP servers, subagent defaults, and installed harnesses in one zero-secret snapshot.
+4. **Check your baseline**: Run `kompile explain` (or `/explain` inside chat) to verify active providers, [LSP](../coding/lsp.md) language servers, [Subagent](../concepts/subagents.md) defaults, and installed harnesses in one zero-secret snapshot.
 
 ---
 
