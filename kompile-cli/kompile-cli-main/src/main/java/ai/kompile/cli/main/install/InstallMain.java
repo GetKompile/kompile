@@ -38,6 +38,7 @@ import java.util.concurrent.Callable;
         InstallHeaders.class,
         InstallPythonWrappers.class,
         InstallLocalRuntime.class,
+        InstallContextualIntelligence.class,
         InstallDistribution.class,
         InstallKompileApp.class,
         InstallModelStaging.class,

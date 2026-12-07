@@ -431,6 +431,9 @@ final class SyncArtifactDeployer {
         m.put(SyncCatalog.ARTIFACT_CHAT_HARNESS, List.of(new ArtifactSpec(
                 SyncCatalog.ARTIFACT_CHAT_HARNESS, "lib/kompile-chat-harness.jar",
                 "kompile-app/kompile-app-parent/kompile-app-chat-harness", "-exec.jar", null, false, false)));
+        m.put(SyncCatalog.ARTIFACT_CONTEXTUAL_INTELLIGENCE, List.of(new ArtifactSpec(
+                SyncCatalog.ARTIFACT_CONTEXTUAL_INTELLIGENCE, "lib/kompile-contextual-intelligence.jar",
+                "kompile-app/kompile-app-parent/kompile-app-contextual-intelligence", "-exec.jar", null, false, false)));
         m.put(SyncCatalog.ARTIFACT_SERVING, List.of(
                 new ArtifactSpec(
                         SyncCatalog.ARTIFACT_SERVING, "lib/kompile-model-serving.jar",

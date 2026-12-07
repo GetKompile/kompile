@@ -16,8 +16,10 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionContext;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionLoader;
+import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.KompileService;
 import ai.kompile.cli.common.routing.KompileServiceEndpoints;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
@@ -151,10 +153,12 @@ public class ToolRegistryFactory {
         String crawlBaseUrl = crawlRoutingUrl == null || crawlRoutingUrl.isBlank()
                 ? null
                 : KompileServiceEndpoints.resolve(KompileService.CRAWL, crawlRoutingUrl).baseUrl();
+        String contextualIntelligenceUrl = CompanionModuleDetector.resolveContextualIntelligenceForCli(
+                baseUrl, InstalledCliExtensions.isLocalRuntimePresent(), CompanionModuleDetector.detect());
 
         ToolExtensionLoader sharedTools = ToolExtensionLoader.builtins(new ToolExtensionContext(
-                objectMapper, baseUrl, graphBaseUrl, crawlBaseUrl, resolvedWorkingDirectory,
-                ToolExtensionContext.Surface.CHAT));
+                objectMapper, baseUrl, graphBaseUrl, crawlBaseUrl, contextualIntelligenceUrl,
+                resolvedWorkingDirectory, ToolExtensionContext.Surface.CHAT));
 
         // File I/O tools
         registry.register(new ReadTool());

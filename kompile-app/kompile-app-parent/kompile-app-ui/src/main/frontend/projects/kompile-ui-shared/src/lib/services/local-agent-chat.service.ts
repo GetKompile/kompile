@@ -166,6 +166,11 @@ export interface ToolUsageTotals {
   unmeasuredPayloadCalls: number;
   partialPayloadCalls: number;
   degradedCalls?: number;
+  timedCalls?: number;
+  durationMsTotal?: number | null;
+  durationMsP50?: number | null;
+  durationMsP95?: number | null;
+  durationMsMax?: number | null;
 }
 
 export interface InvocationContentPage {
@@ -205,6 +210,7 @@ export interface ToolUsageCall {
     structured?: InvocationContentPage;
   };
   tool: string;
+  inputSummary?: string;
   requestedToolName?: string;
   resolvedToolName?: string;
   startedEpochMs?: number;
@@ -238,7 +244,14 @@ export interface ToolUsageReport {
   labels?: string[];
   truncated?: boolean;
   malformedLines?: number;
-  modelExecutions?: { inputTokens?: number; outputTokens?: number; [key: string]: unknown };
+  modelExecutions?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    pricedExecutions?: number;
+    unpricedExecutions?: number;
+    costUsd?: number | null;
+    [key: string]: unknown;
+  };
   measurementBuckets?: Record<string, unknown>;
 }
 
@@ -490,6 +503,7 @@ export class LocalAgentChatService extends BaseService {
   private result$ = new Subject<ResultEvent>();
   private filesModified$ = new Subject<string[]>();
   private sources$ = new Subject<RetrievedSource[]>();
+  private reasoningTrails$ = new Subject<ReasoningTrailDto[]>();
   private chatStats$ = new Subject<ChatStats>();
   private sessionTitle$ = new Subject<{ sessionId: string; title: string }>();
   private compaction$ = new Subject<CompactionEvent>();
@@ -1150,8 +1164,8 @@ export class LocalAgentChatService extends BaseService {
       graphRagConversationId: options.graphRagConversationId,
       // Folder context injection
       folderId: options.folderId,
-      // Timeout configuration (0 = server-owned safety default)
-      timeoutSeconds: options.timeoutSeconds ?? 300,
+      // Timeout configuration (0 = server-owned unlimited/inactivity default)
+      timeoutSeconds: options.timeoutSeconds ?? 0,
       // Attachments
       // Keep previews and other UI-only fields out of the wire payload. In particular,
       // previewUrl duplicates every image's base64 data and can otherwise double request memory.
@@ -1533,10 +1547,9 @@ export class LocalAgentChatService extends BaseService {
               case 'reasoning_trace':
                 console.debug('[LocalAgentChat] Reasoning trace received:', parsed);
                 if (this.currentStreamingMessage) {
-                  if (!this.currentStreamingMessage.reasoningTrails) {
-                    this.currentStreamingMessage.reasoningTrails = [];
-                  }
-                  this.currentStreamingMessage.reasoningTrails.push(parsed as ReasoningTrailDto);
+                  const nextTrails = [...(this.currentStreamingMessage.reasoningTrails ?? []), parsed as ReasoningTrailDto];
+                  this.currentStreamingMessage.reasoningTrails = nextTrails;
+                  this.reasoningTrails$.next(nextTrails);
                 }
                 break;
 
@@ -2218,6 +2231,11 @@ export class LocalAgentChatService extends BaseService {
 
   getSources(): Observable<RetrievedSource[]> {
     return this.sources$.asObservable();
+  }
+
+  /** Live reasoning trails emitted by MCP grounding/explain/verify tools for the streaming turn. */
+  getReasoningTrails(): Observable<ReasoningTrailDto[]> {
+    return this.reasoningTrails$.asObservable();
   }
 
   getSessionTitle(): Observable<{ sessionId: string; title: string }> {

@@ -144,9 +144,10 @@ while [ $# -gt 0 ]; do
             echo "  --stable                Install stable non-prerelease releases only"
             echo "  --variant VARIANT       Distribution variant (default: auto)"
             echo "                          Auto installs 'cli-harness' first, falling back to 'full' then 'cli-only'."
-            echo "                          Options: cli-harness, full, local, cli-only, local-runtime, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+            echo "                          Options: cli-harness, full, local, cli-only, local-runtime, contextual-intelligence, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
             echo "                          'cli-harness' is the slim backend-agnostic CLI + chat webapp (no ND4J/GPU payload)."
             echo "                          'local-runtime' overlays local ML/embeddings/graph support onto a slim cli-harness install."
+            echo "                          'contextual-intelligence' overlays the standalone Graphs, Ontologies & Reasoning app (:8083)."
             echo "                          'local' contains the CLI and native folder-local MCP/model workers."
             echo "                          The 'full' variant includes server jars and a bundled Java runtime."
             echo "  --jvm, --portable       Prefer the portable JVM/JBang archive (cli-harness-any; default)"
@@ -563,7 +564,9 @@ resolve_download_url() {
 select_download_url() {
     local variant="$1" extension lane candidate
     local lanes=("${RELEASE_PLATFORM}")
-    if [ "${variant}" = "cli-harness" ] && [ -z "${BACKEND_PROFILE}" ]; then
+    if [ "${variant}" = "contextual-intelligence" ]; then
+        lanes=("any" "${RELEASE_PLATFORM}")
+    elif [ "${variant}" = "cli-harness" ] && [ -z "${BACKEND_PROFILE}" ]; then
         case "${HARNESS_TIER}" in
             native) lanes=("${RELEASE_PLATFORM}") ;;
             jvm)    lanes=("any") ;;
@@ -807,7 +810,7 @@ validate_staged_distribution() {
     [ "${actual_variant}" = "${VARIANT}" ] \
         || { error "Archive variant mismatch: expected ${VARIANT}, got ${actual_variant}"; return 1; }
     if [ "${actual_platform}" != "${PLATFORM}" ]; then
-        if ! { [ "${VARIANT}" = "cli-harness" ] && { [ "${actual_platform}" = "any" ] || [ "${actual_platform}" = "noarch" ]; }; }; then
+        if ! { { [ "${VARIANT}" = "cli-harness" ] || [ "${VARIANT}" = "contextual-intelligence" ]; } && { [ "${actual_platform}" = "any" ] || [ "${actual_platform}" = "noarch" ]; }; }; then
             error "Archive platform mismatch: expected ${PLATFORM}, got ${actual_platform}"
             return 1
         fi
@@ -1137,8 +1140,8 @@ else
     PRESERVED_MANIFEST=""
     PRESERVED_VERSION=""
     PRESERVED_VARIANT=""
-    if [ "${VARIANT}" = "local-runtime" ]; then
-        step "Overlaying local-runtime companion into ${INSTALL_DIR} (preserving base CLI install)"
+    if [ "${VARIANT}" = "local-runtime" ] || [ "${VARIANT}" = "contextual-intelligence" ]; then
+        step "Overlaying ${VARIANT} companion into ${INSTALL_DIR} (preserving base CLI install)"
         if [ -f "${INSTALL_DIR}/.dist-info.json" ]; then
             PRESERVED_DIST_INFO="${TEMP_DIR}/base-dist-info.json"
             cp -p "${INSTALL_DIR}/.dist-info.json" "${PRESERVED_DIST_INFO}"
@@ -1183,8 +1186,9 @@ else
         cp -p "${PRESERVED_MCP_CONFIG}" "${INSTALL_DIR}/data/mcp-config.json"
     fi
     if [ -n "${PRESERVED_DIST_INFO}" ]; then
+        OVERLAY_DIST_INFO="${INSTALL_DIR}/.${VARIANT}-dist-info.json"
         if [ -f "${INSTALL_DIR}/.dist-info.json" ]; then
-            cp -p "${INSTALL_DIR}/.dist-info.json" "${INSTALL_DIR}/.local-runtime-dist-info.json"
+            cp -p "${INSTALL_DIR}/.dist-info.json" "${OVERLAY_DIST_INFO}"
         fi
         cp -p "${PRESERVED_DIST_INFO}" "${INSTALL_DIR}/.dist-info.json"
         if [ -n "${PRESERVED_VERSION}" ]; then
@@ -1193,8 +1197,8 @@ else
         if [ -n "${PRESERVED_VARIANT}" ]; then
             cp -p "${PRESERVED_VARIANT}" "${INSTALL_DIR}/.variant"
         fi
-        if command -v python3 >/dev/null 2>&1 && [ -f "${INSTALL_DIR}/.local-runtime-dist-info.json" ]; then
-            python3 - "${INSTALL_DIR}/.dist-info.json" "${INSTALL_DIR}/.local-runtime-dist-info.json" <<'PY' 2>/dev/null || true
+        if command -v python3 >/dev/null 2>&1 && [ -f "${OVERLAY_DIST_INFO}" ]; then
+            python3 - "${INSTALL_DIR}/.dist-info.json" "${OVERLAY_DIST_INFO}" <<'PY' 2>/dev/null || true
 import json, sys
 from pathlib import Path
 base_p, ov_p = Path(sys.argv[1]), Path(sys.argv[2])
@@ -1211,11 +1215,10 @@ PY
         fi
     fi
     if [ -n "${PRESERVED_MANIFEST}" ]; then
-        # Keep the local-runtime overlay manifest separate from the base distribution
-        # manifest so 'kompile update' verifies base integrity and never deletes
-        # overlaid local-runtime JARs/backends when updating cli-harness.
+        # Keep the overlay manifest separate from the base distribution manifest so
+        # 'kompile update' verifies base integrity and never deletes overlaid companion JARs.
         if [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
-            cp -p "${INSTALL_DIR}/manifest.sha256" "${INSTALL_DIR}/.local-runtime-manifest.sha256"
+            cp -p "${INSTALL_DIR}/manifest.sha256" "${INSTALL_DIR}/.${VARIANT}-manifest.sha256"
         fi
         cp -p "${PRESERVED_MANIFEST}" "${INSTALL_DIR}/manifest.sha256"
         if [ -f "${INSTALL_DIR}/.dist-info.json" ] && DIST_INFO_SHA=$(sha256_file "${INSTALL_DIR}/.dist-info.json"); then
@@ -1381,7 +1384,7 @@ fi
 
 # Persist explicitly selected release channel on fresh installs so 'kompile update'
 # and startup update checks stay on the chosen channel.
-if [ "${UPDATE_MODE}" != true ] && [ "${VARIANT}" != "local-runtime" ] && [ "${CHANNEL_EXPLICIT}" = true ]; then
+if [ "${UPDATE_MODE}" != true ] && [ "${VARIANT}" != "local-runtime" ] && [ "${VARIANT}" != "contextual-intelligence" ] && [ "${CHANNEL_EXPLICIT}" = true ]; then
     UPDATE_CONFIG_FILE="${HOME}/.kompile/config/update.json"
     mkdir -p "$(dirname "${UPDATE_CONFIG_FILE}")" 2>/dev/null || true
     if command -v python3 >/dev/null 2>&1 && [ -f "${UPDATE_CONFIG_FILE}" ]; then
@@ -1441,6 +1444,11 @@ elif [ "${VARIANT}" = "cli-harness" ]; then
 elif [ "${VARIANT}" = "local-runtime" ]; then
     echo "Note: installed the local-runtime companion (lib/kompile-local-runtime.jar)."
     echo "bin/kompile detects it automatically on the next invocation."
+    echo ""
+elif [ "${VARIANT}" = "contextual-intelligence" ]; then
+    echo "Note: installed the Contextual Intelligence app (lib/kompile-contextual-intelligence.jar)."
+    echo "Launch with: kompile web --app contextual-intelligence  (or bin/kompile-contextual-intelligence)"
+    echo "For local ND4J graph/reasoning compute, ensure local-runtime is installed: kompile install local-runtime"
     echo ""
 elif [ "${VARIANT}" = "local" ]; then
     echo "Note: installed the native local-execution variant. It includes project-local"

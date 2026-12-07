@@ -38,12 +38,14 @@
              own is not on its classpath. See docs/architecture/app-persona-boundary.md. -->
         <module>kompile-app-web-shared</module>
         <module>kompile-app-web-graph</module>
+        <module>kompile-app-web-reasoning</module>
+        <module>kompile-app-web-contextual-intelligence</module>
         <module>kompile-app-web-chat-harness</module>
         <module>kompile-app-web-chat</module>
         <module>kompile-app-web-crawl</module>
         <module>kompile-app-web-admin</module>
         <!-- Angular workspace: one shared library plus one SPA per persona, attached as the
-             classified jars -chat / -crawl / -admin. See docs/architecture/ui-persona-boundary.md. -->
+             classified jars -chat / -crawl / -admin / -contextual-intelligence. -->
         <module>kompile-app-ui</module>
         <!-- Runnable processes. kompile-app-main is the admin console (:8080) and stays
              a LIBRARY — its exec jar is opt-in behind -Dkompile.uber. End-user apps follow
@@ -51,6 +53,7 @@
         <module>kompile-app-chat-harness</module>
         <module>kompile-app-chat</module>
         <module>kompile-app-crawl-manager</module>
+        <module>kompile-app-contextual-intelligence</module>
         <module>kompile-app-main</module>
     </modules>
 </project>

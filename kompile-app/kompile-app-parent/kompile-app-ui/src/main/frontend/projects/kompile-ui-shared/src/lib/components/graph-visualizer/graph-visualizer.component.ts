@@ -62,6 +62,7 @@ import { Citation } from '../../models/api-models';
 import {
   D3VisualizationData,
   D3Node,
+  D3Link,
   GraphNode,
   GraphEdge,
   SourceWeight,
@@ -73,6 +74,7 @@ import {
   CreateEdgeRequest,
   WeightedSearchPreview,
   NODE_COLORS,
+  getEdgeTypeColor,
   TemporalBounds,
   ReasoningLayers,
   NodeReasoningOverlay,
@@ -303,6 +305,12 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
                   matTooltip="Toggle Reasoning Layers (ontology, PSL, MEBN, provenance, opinions, neural scores)">
             <mat-icon>{{reasoningLayersLoading ? 'hourglass_empty' : 'schema'}}</mat-icon>
           </button>
+          <button mat-icon-button
+                  [color]="showEdgeLabels ? 'accent' : ''"
+                  (click)="showEdgeLabels = !showEdgeLabels"
+                  matTooltip="Toggle Edge Labels on Canvas">
+            <mat-icon>label</mat-icon>
+          </button>
           <button mat-icon-button (click)="toggleSidePanel()" matTooltip="Toggle Side Panel">
             <mat-icon>{{showSidePanel ? 'chevron_right' : 'chevron_left'}}</mat-icon>
           </button>
@@ -311,16 +319,18 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
 
       <!-- Main Content -->
       <div class="main-content">
-        <!-- Graph Canvas -->
+        <!-- Graph Canvas (kept mounted across reloads so WebGL context & node positions survive) -->
         <div class="canvas-container">
-          <mat-spinner *ngIf="loading" diameter="50"></mat-spinner>
+          <div class="canvas-loading-overlay" *ngIf="loading">
+            <mat-spinner diameter="44"></mat-spinner>
+          </div>
           <app-graph-canvas
             #graphCanvas
-            *ngIf="!loading"
             [data]="graphData"
             [forceConfig]="forceConfig"
             [linkMode]="linkMode"
             [showLegend]="true"
+            [showEdgeLabels]="showEdgeLabels"
             [posteriorOverlay]="posteriorOverlay"
             [priorOverlay]="priorOverlay"
             [mebnMfragMap]="mebnMfragMap"
@@ -341,6 +351,7 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
             [processEvidenceEdgeIds]="processEvidenceEdgeIds"
             [focusNodeId]="focusRequest"
             (nodeSelected)="onNodeSelected($event)"
+            (edgeSelected)="onEdgeSelected($event)"
             (nodeDoubleClicked)="onNodeDoubleClicked($event)"
             (edgeCreated)="onEdgeCreated($event)"
             (nodeContextMenu)="onNodeContextMenu($event)"
@@ -368,13 +379,53 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
               <div class="panel-content">
                 <div *ngIf="selectedNode" class="node-details">
                   <h3>{{selectedNode.title || selectedNode.label}}</h3>
+                  <div class="detail-badges">
+                    <span class="type-badge" [class]="selectedNode.type.toLowerCase()">{{selectedNode.type}}</span>
+                    <span class="prop-pill entity-type" *ngIf="selectedNode.metadata?.['entity_type']">
+                      {{selectedNode.metadata?.['entity_type']}}
+                    </span>
+                    <span class="prop-pill pinned" *ngIf="selectedNode.userPinned" matTooltip="Pinned by user">Pinned</span>
+                    <span class="prop-pill stale" *ngIf="selectedNode.stale" [matTooltip]="selectedNode.staleAt ? 'Stale since ' + selectedNode.staleAt : 'Marked stale'">Stale</span>
+                    <span class="prop-pill composite" *ngIf="selectedNode.isComposite || selectedNode.subGraphId">Composite</span>
+                    <span class="prop-pill embedded" *ngIf="selectedNode.kgEmbeddingAlgorithm || selectedNode.hasEmbedding"
+                          [matTooltip]="selectedNode.kgEmbeddingVersion != null ? 'Embedding v' + selectedNode.kgEmbeddingVersion : 'Vector embedding present'">
+                      {{selectedNode.kgEmbeddingAlgorithm || 'Embedded'}}<ng-container *ngIf="selectedNode.kgEmbeddingVersion != null"> v{{selectedNode.kgEmbeddingVersion}}</ng-container>
+                    </span>
+                  </div>
                   <div class="detail-row">
-                    <span class="label">Type:</span>
-                    <span class="value type-badge" [class]="selectedNode.type.toLowerCase()">{{selectedNode.type}}</span>
+                    <span class="label">ID:</span>
+                    <span class="value detail-mono">{{selectedNode.id}}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedNode.externalId && selectedNode.externalId !== selectedNode.id">
+                    <span class="label">External ID:</span>
+                    <span class="value detail-mono">{{selectedNode.externalId}}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedNode.confidence != null">
+                    <span class="label">Confidence:</span>
+                    <div class="confidence-meter">
+                      <div class="confidence-bar-track">
+                        <div class="confidence-bar-fill"
+                             [style.width.%]="selectedNode.confidence * 100"
+                             [style.background-color]="getConfidenceColor(selectedNode.confidence)"></div>
+                      </div>
+                      <span class="confidence-pct">{{(selectedNode.confidence * 100) | number:'1.0-1'}}%</span>
+                    </div>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedNode.sourceType">
+                    <span class="label">Source Type:</span>
+                    <span class="value">{{selectedNode.sourceType}}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedNode.pathOrUrl">
+                    <span class="label">Path / URL:</span>
+                    <span class="value detail-mono detail-break">{{selectedNode.pathOrUrl}}</span>
                   </div>
                   <div class="detail-row" *ngIf="selectedNode.description">
                     <span class="label">Description:</span>
                     <span class="value">{{selectedNode.description}}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedNode.contentPreview && selectedNode.contentPreview !== selectedNode.description">
+                    <span class="label">Preview:</span>
+                    <span class="value detail-preview">{{selectedNode.contentPreview}}</span>
                   </div>
                   <div class="detail-row" *ngIf="selectedNode.childCount !== undefined">
                     <span class="label">Children:</span>
@@ -383,6 +434,35 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
                   <div class="detail-row" *ngIf="selectedNode.edgeCount !== undefined">
                     <span class="label">Connections:</span>
                     <span class="value">{{selectedNode.edgeCount}}</span>
+                  </div>
+                  <div class="detail-section" *ngIf="hasCodeProperties(selectedNode)">
+                    <div class="detail-section-title">Code Symbol</div>
+                    <div class="detail-kv" *ngIf="selectedNode.symbolType"><span>Kind</span><strong>{{selectedNode.symbolType}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedNode.language"><span>Language</span><strong>{{selectedNode.language}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedNode.fqn || selectedNode.fullyQualifiedName">
+                      <span>FQN</span><strong class="detail-mono detail-break">{{selectedNode.fqn || selectedNode.fullyQualifiedName}}</strong>
+                    </div>
+                    <div class="detail-kv" *ngIf="selectedNode.filePath || selectedNode.file">
+                      <span>File</span>
+                      <strong class="detail-mono detail-break">
+                        {{selectedNode.filePath || selectedNode.file}}<ng-container *ngIf="selectedNode.startLine != null || selectedNode.line != null">:{{selectedNode.startLine ?? selectedNode.line}}<ng-container *ngIf="selectedNode.endLine != null && selectedNode.endLine !== selectedNode.startLine">-{{selectedNode.endLine}}</ng-container></ng-container>
+                      </strong>
+                    </div>
+                    <div class="detail-kv" *ngIf="selectedNode.signature">
+                      <span>Signature</span><code class="detail-code">{{selectedNode.signature}}</code>
+                    </div>
+                    <div class="detail-kv" *ngIf="selectedNode.docComment">
+                      <span>Doc</span><span class="detail-doc">{{selectedNode.docComment}}</span>
+                    </div>
+                  </div>
+                  <div class="detail-section" *ngIf="hasNodeTimestamps(selectedNode)">
+                    <div class="detail-section-title">Timestamps &amp; Validity</div>
+                    <div class="detail-kv" *ngIf="selectedNode.occurredAt"><span>Occurred</span><strong>{{selectedNode.occurredAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedNode.observedAt"><span>Observed</span><strong>{{selectedNode.observedAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedNode.createdAt"><span>Created</span><strong>{{selectedNode.createdAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedNode.updatedAt"><span>Updated</span><strong>{{selectedNode.updatedAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedNode.lastVerifiedAt"><span>Verified</span><strong>{{selectedNode.lastVerifiedAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedNode.validUntil"><span>Valid Until</span><strong>{{selectedNode.validUntil}}</strong></div>
                   </div>
                   <div class="detail-row" *ngIf="selectedNode.metadata">
                     <span class="label">Metadata:</span>
@@ -728,9 +808,96 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
                     </div>
                   </mat-expansion-panel>
                 </div>
-                <div *ngIf="!selectedNode" class="no-selection">
+                <div *ngIf="!selectedNode && selectedEdge" class="edge-details">
+                  <h3>{{selectedEdge.relationType || selectedEdge.label || formatEdgeType(selectedEdge.type)}}</h3>
+                  <div class="detail-badges">
+                    <span class="type-badge" [style.background-color]="getEdgeColor(selectedEdge.type)">
+                      {{formatEdgeType(selectedEdge.type)}}
+                    </span>
+                    <span class="prop-pill relation-semantic" *ngIf="selectedEdge.relationType && selectedEdge.relationType !== selectedEdge.type">
+                      {{selectedEdge.relationType}}
+                    </span>
+                    <span class="prop-pill inferred" *ngIf="selectedEdge.inferred || selectedEdge.provenanceType === 'INFERRED'">
+                      Inferred (OWL)
+                    </span>
+                    <span class="prop-pill ambiguous" *ngIf="selectedEdge.provenanceType === 'AMBIGUOUS'">
+                      Ambiguous
+                    </span>
+                    <span class="prop-pill extracted" *ngIf="selectedEdge.provenanceType === 'EXTRACTED'">
+                      Extracted
+                    </span>
+                    <span class="prop-pill direction">
+                      {{selectedEdge.bidirectional === false ? 'Directed' : 'Bidirectional'}}
+                    </span>
+                    <span class="prop-pill pinned" *ngIf="selectedEdge.userPinned">Pinned</span>
+                    <span class="prop-pill stale" *ngIf="selectedEdge.stale">Stale</span>
+                  </div>
+                  <div class="edge-endpoints">
+                    <button type="button" class="endpoint-btn" (click)="selectNodeById(getLinkEndpointId(selectedEdge.source))">
+                      {{getNodeLabel(getLinkEndpointId(selectedEdge.source))}}
+                    </button>
+                    <mat-icon class="relation-arrow">{{selectedEdge.bidirectional === false ? 'arrow_forward' : 'sync_alt'}}</mat-icon>
+                    <button type="button" class="endpoint-btn" (click)="selectNodeById(getLinkEndpointId(selectedEdge.target))">
+                      {{getNodeLabel(getLinkEndpointId(selectedEdge.target))}}
+                    </button>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedEdge.id">
+                    <span class="label">Edge ID:</span>
+                    <span class="value detail-mono detail-break">{{selectedEdge.id}}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedEdge.weight != null">
+                    <span class="label">Weight:</span>
+                    <span class="value">{{selectedEdge.weight | number:'1.2-3'}}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedEdge.confidence != null">
+                    <span class="label">Confidence:</span>
+                    <div class="confidence-meter">
+                      <div class="confidence-bar-track">
+                        <div class="confidence-bar-fill"
+                             [style.width.%]="selectedEdge.confidence * 100"
+                             [style.background-color]="getConfidenceColor(selectedEdge.confidence)"></div>
+                      </div>
+                      <span class="confidence-pct">{{(selectedEdge.confidence * 100) | number:'1.0-1'}}%</span>
+                    </div>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedEdge.similarityScore != null">
+                    <span class="label">Similarity:</span>
+                    <span class="value">{{(selectedEdge.similarityScore * 100) | number:'1.1-1'}}%</span>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedEdge.provenance">
+                    <span class="label">Provenance:</span>
+                    <span class="value">{{selectedEdge.provenance}}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedEdge.description">
+                    <span class="label">Description:</span>
+                    <span class="value">{{selectedEdge.description}}</span>
+                  </div>
+                  <div class="detail-section" *ngIf="hasEdgeTimestamps(selectedEdge)">
+                    <div class="detail-section-title">Timestamps &amp; Validity</div>
+                    <div class="detail-kv" *ngIf="selectedEdge.occurredAt"><span>Occurred</span><strong>{{selectedEdge.occurredAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedEdge.observedAt"><span>Observed</span><strong>{{selectedEdge.observedAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedEdge.createdAt"><span>Created</span><strong>{{selectedEdge.createdAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedEdge.computedAt"><span>Computed</span><strong>{{selectedEdge.computedAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedEdge.lastVerifiedAt"><span>Verified</span><strong>{{selectedEdge.lastVerifiedAt}}</strong></div>
+                    <div class="detail-kv" *ngIf="selectedEdge.validUntil"><span>Valid Until</span><strong>{{selectedEdge.validUntil}}</strong></div>
+                  </div>
+                  <div class="detail-row" *ngIf="selectedEdge.metadata">
+                    <span class="label">Metadata:</span>
+                    <pre class="value metadata">{{selectedEdge.metadata | json}}</pre>
+                  </div>
+                  <mat-expansion-panel *ngIf="getSelectedEdgeReasoning() as edgeReasoning" class="reasoning-section" [expanded]="true">
+                    <mat-expansion-panel-header>
+                      <mat-panel-title>
+                        <mat-icon class="section-icon">schema</mat-icon>
+                        Edge Reasoning Layers
+                      </mat-panel-title>
+                    </mat-expansion-panel-header>
+                    <ng-container *ngTemplateOutlet="reasoningNodeDetails; context: {$implicit: edgeReasoning}"></ng-container>
+                  </mat-expansion-panel>
+                </div>
+                <div *ngIf="!selectedNode && !selectedEdge" class="no-selection">
                   <mat-icon>touch_app</mat-icon>
-                  <p>Click a node to view details</p>
+                  <p>Click a node or edge to view details</p>
                 </div>
               </div>
             </mat-tab>
@@ -817,20 +984,29 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
                 <p class="hint" *ngIf="!selectedNode">Select a node to see its relations</p>
 
                 <div class="relations-list" *ngIf="nodeRelations && nodeRelations.length > 0">
-                  <div class="relation-item" *ngFor="let rel of nodeRelations">
+                  <div class="relation-item" *ngFor="let rel of nodeRelations; trackBy: trackByRelation">
                     <div class="relation-main-row">
                       <div class="relation-nodes">
                         <span>{{getNodeLabel(rel.sourceNodeId)}}</span>
-                        <mat-icon class="relation-arrow">arrow_forward</mat-icon>
+                        <mat-icon class="relation-arrow" [matTooltip]="rel.bidirectional ? 'Bidirectional' : 'Directed'">
+                          {{rel.bidirectional ? 'sync_alt' : 'arrow_forward'}}
+                        </mat-icon>
                         <span>{{getNodeLabel(rel.targetNodeId)}}</span>
                       </div>
                       <span class="relation-type-badge" [class]="rel.edgeType.toLowerCase()">
-                        {{formatEdgeType(rel.edgeType)}}
+                        {{rel.relationType || formatEdgeType(rel.edgeType)}}
                       </span>
-                      <span class="relation-weight">{{rel.weight | number:'1.2-2'}}</span>
+                      <span class="relation-weight" matTooltip="Edge weight">{{rel.weight | number:'1.2-2'}}</span>
                       <button mat-icon-button color="warn" (click)="deleteRelation(rel)" matTooltip="Delete relation">
                         <mat-icon>delete</mat-icon>
                       </button>
+                    </div>
+                    <div class="relation-meta-row" *ngIf="rel.confidence != null || rel.provenanceType || rel.inferred || rel.occurredAt || rel.description">
+                      <span class="prop-pill inferred" *ngIf="rel.inferred || rel.provenanceType === 'INFERRED'">Inferred</span>
+                      <span class="prop-pill ambiguous" *ngIf="rel.provenanceType === 'AMBIGUOUS'">Ambiguous</span>
+                      <span class="prop-pill" *ngIf="rel.confidence != null">Conf {{(rel.confidence * 100) | number:'1.0-0'}}%</span>
+                      <span class="relation-time" *ngIf="rel.occurredAt">{{rel.occurredAt}}</span>
+                      <span class="relation-desc" *ngIf="rel.description">{{rel.description}}</span>
                     </div>
                     <div class="relation-reasoning" *ngIf="getRelationReasoning(rel) as edgeReasoning">
                       <div class="reasoning-chip-row">
@@ -1300,7 +1476,9 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
             <!-- Ontology / OWL Reasoning Tab -->
             <mat-tab label="Ontology">
               <div class="panel-content">
-                <app-graph-ontology-panel [factSheetId]="factSheetId">
+                <app-graph-ontology-panel
+                  [factSheetId]="factSheetId"
+                  (focusNode)="selectNodeById($event)">
                 </app-graph-ontology-panel>
               </div>
             </mat-tab>
@@ -1443,31 +1621,51 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
             </div>
             <div class="reasoning-type-candidates" *ngIf="reasoning.ontology.typeCandidates?.length">
               <div class="reasoning-type-candidate" *ngFor="let candidate of reasoning.ontology.typeCandidates">
-                <div>
-                  <strong>{{candidate.type}}</strong>
+                <div class="reasoning-item-main">
+                  <div class="reasoning-item-head">
+                    <strong>{{candidate.type}}</strong>
+                    <span class="reasoning-score-inline" *ngIf="candidate.confidence != null">{{(candidate.confidence * 100) | number:'1.0-0'}}%</span>
+                  </div>
+                  <div class="confidence-bar-track compact-bar" *ngIf="candidate.confidence != null">
+                    <div class="confidence-bar-fill"
+                         [style.width.%]="candidate.confidence * 100"
+                         [style.background-color]="getConfidenceColor(candidate.confidence)"></div>
+                  </div>
                   <small *ngIf="candidate.source || candidate.basis">
                     {{candidate.source}}{{candidate.source && candidate.basis ? ' / ' : ''}}{{candidate.basis}}
                   </small>
+                  <div class="reasoning-chip-row evidence-row" *ngIf="candidate.evidence?.length">
+                    <span class="reasoning-chip evidence" *ngFor="let ev of candidate.evidence">{{ev}}</span>
+                  </div>
                 </div>
-                <span *ngIf="candidate.confidence != null">{{candidate.confidence | number:'1.2-2'}}</span>
               </div>
             </div>
             <div class="reasoning-inferred-list" *ngIf="reasoning.ontology.typeHierarchy?.length">
               <div class="reasoning-inferred-row hierarchy" *ngFor="let hierarchy of reasoning.ontology.typeHierarchy">
-                <div>
-                  <strong>{{formatTypeHierarchy(hierarchy)}}</strong>
+                <div class="reasoning-item-main">
+                  <div class="reasoning-item-head">
+                    <strong>{{formatTypeHierarchy(hierarchy)}}</strong>
+                    <span *ngIf="hierarchy.confidence != null">{{hierarchy.confidence | number:'1.2-2'}}</span>
+                  </div>
                   <small *ngIf="formatTypeHierarchyBasis(hierarchy)">{{formatTypeHierarchyBasis(hierarchy)}}</small>
+                  <div class="reasoning-chip-row evidence-row" *ngIf="hierarchy.evidence?.length">
+                    <span class="reasoning-chip evidence" *ngFor="let ev of hierarchy.evidence">{{ev}}</span>
+                  </div>
                 </div>
-                <span *ngIf="hierarchy.confidence != null">{{hierarchy.confidence | number:'1.2-2'}}</span>
               </div>
             </div>
             <div class="reasoning-inferred-list" *ngIf="reasoning.ontology.inferredRelations?.length">
               <div class="reasoning-inferred-row" *ngFor="let relation of reasoning.ontology.inferredRelations">
-                <div>
-                  <strong>{{formatInferredRelation(relation)}}</strong>
+                <div class="reasoning-item-main">
+                  <div class="reasoning-item-head">
+                    <strong>{{formatInferredRelation(relation)}}</strong>
+                    <span *ngIf="relation.confidence != null">{{relation.confidence | number:'1.2-2'}}</span>
+                  </div>
                   <small *ngIf="formatInferredRelationBasis(relation)">{{formatInferredRelationBasis(relation)}}</small>
+                  <div class="reasoning-chip-row evidence-row" *ngIf="relation.evidence?.length">
+                    <span class="reasoning-chip evidence" *ngFor="let ev of relation.evidence">{{ev}}</span>
+                  </div>
                 </div>
-                <span *ngIf="relation.confidence != null">{{relation.confidence | number:'1.2-2'}}</span>
               </div>
             </div>
             <div class="reasoning-violations" *ngIf="reasoning.ontology.violations?.length">
@@ -1483,6 +1681,9 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
             </div>
             <div class="reasoning-kv" *ngIf="reasoning.psl.ruleId">
               <span>Rule</span><strong>{{reasoning.psl.ruleId}}</strong>
+            </div>
+            <div class="reasoning-kv" *ngIf="reasoning.psl.groundingId">
+              <span>Grounding</span><strong class="detail-mono">{{reasoning.psl.groundingId}}</strong>
             </div>
             <p class="reasoning-rule" *ngIf="reasoning.psl.ruleText">{{reasoning.psl.ruleText}}</p>
             <div class="reasoning-kv" *ngIf="reasoning.psl.incompatibility != null">
@@ -1540,7 +1741,7 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
               <span>Version</span><strong>{{reasoning.neuralScores.embeddingVersion}}</strong>
             </div>
             <div class="reasoning-bars" *ngIf="reasoning.neuralScores.scores">
-              <div *ngFor="let score of objectEntries(reasoning.neuralScores.scores)">
+              <div *ngFor="let score of objectEntries(reasoning.neuralScores.scores); trackBy: trackByEntryKey">
                 <span>{{score.key}}</span><strong>{{score.value | number:'1.3-3'}}</strong>
               </div>
             </div>
@@ -1724,6 +1925,196 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
       position: relative;
       min-height: 0;
       background: var(--bg-body, #f8f9fa);
+    }
+
+    .canvas-loading-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(248, 250, 252, 0.55);
+      backdrop-filter: blur(1px);
+      z-index: 30;
+      pointer-events: all;
+    }
+
+    :host-context(body.dark-theme) .canvas-loading-overlay {
+      background: rgba(15, 19, 24, 0.55);
+    }
+
+    .detail-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+      align-items: center;
+    }
+
+    .prop-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 10px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--bg-body, #eef2f6);
+      color: var(--text-secondary, #475569);
+    }
+
+    .prop-pill.entity-type { background: rgba(102, 126, 234, 0.14); color: #4f46e5; }
+    .prop-pill.pinned { background: rgba(245, 158, 11, 0.16); color: #b45309; }
+    .prop-pill.stale { background: rgba(148, 163, 184, 0.25); color: #64748b; border: 1px dashed #94a3b8; }
+    .prop-pill.composite { background: rgba(14, 165, 233, 0.16); color: #0369a1; }
+    .prop-pill.embedded { background: rgba(20, 184, 166, 0.16); color: #0f766e; }
+    .prop-pill.inferred { background: rgba(179, 136, 255, 0.22); color: #6d28d9; }
+    .prop-pill.ambiguous { background: rgba(255, 179, 0, 0.2); color: #b45309; }
+    .prop-pill.extracted { background: rgba(34, 197, 94, 0.14); color: #15803d; }
+    .prop-pill.relation-semantic { background: rgba(59, 130, 246, 0.14); color: #1d4ed8; }
+    .prop-pill.direction { background: rgba(100, 116, 139, 0.14); color: #475569; }
+
+    .detail-mono {
+      font-family: var(--font-family-monospace, 'JetBrains Mono', monospace);
+      font-size: 11px;
+    }
+
+    .detail-break {
+      word-break: break-all;
+    }
+
+    .detail-preview {
+      font-size: 12px;
+      color: var(--text-secondary, #697386);
+      white-space: pre-wrap;
+      max-height: 110px;
+      overflow-y: auto;
+      display: block;
+    }
+
+    .confidence-meter {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    .confidence-bar-track {
+      flex: 1;
+      height: 6px;
+      border-radius: 3px;
+      background: var(--border-color, #e3e8ee);
+      overflow: hidden;
+    }
+
+    .confidence-bar-fill {
+      height: 100%;
+      border-radius: 3px;
+      transition: width 0.2s ease;
+    }
+
+    .confidence-pct {
+      font-size: 12px;
+      font-weight: 600;
+      min-width: 40px;
+      text-align: right;
+    }
+
+    .detail-section {
+      margin: 12px 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--bg-body, #f8fafc);
+      border: 1px solid var(--border-color, #e3e8ee);
+    }
+
+    .detail-section-title {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      color: var(--text-secondary, #697386);
+      margin-bottom: 6px;
+    }
+
+    .detail-kv {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 12px;
+      padding: 2px 0;
+    }
+
+    .detail-kv span {
+      color: var(--text-tertiary, #8792a2);
+      flex-shrink: 0;
+    }
+
+    .detail-code {
+      font-family: var(--font-family-monospace, 'JetBrains Mono', monospace);
+      font-size: 11px;
+      word-break: break-word;
+    }
+
+    .detail-doc {
+      font-size: 12px;
+      color: var(--text-secondary, #475569);
+      white-space: pre-wrap;
+    }
+
+    .edge-details h3 {
+      margin: 0 0 8px 0;
+      font-size: 15px;
+      font-weight: 600;
+      text-transform: capitalize;
+    }
+
+    .edge-endpoints {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+      padding: 8px;
+      border-radius: 8px;
+      background: var(--bg-body, #f8fafc);
+      border: 1px solid var(--border-color, #e3e8ee);
+    }
+
+    .endpoint-btn {
+      background: var(--bg-surface, #ffffff);
+      border: 1px solid var(--border-color, #cbd5e1);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-primary, #1a1f36);
+      cursor: pointer;
+    }
+
+    .endpoint-btn:hover {
+      border-color: #667eea;
+      color: #667eea;
+    }
+
+    .relation-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--text-secondary, #697386);
+    }
+
+    .relation-time {
+      font-family: var(--font-family-monospace, 'JetBrains Mono', monospace);
+      font-size: 10px;
+    }
+
+    .relation-desc {
+      flex-basis: 100%;
+      color: var(--text-secondary, #697386);
     }
 
     .side-panel {
@@ -2554,6 +2945,13 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
       color: #d97706;
     }
 
+    .reasoning-chip.evidence {
+      background: rgba(15, 118, 110, 0.1);
+      color: #0f766e;
+      font-family: var(--font-family-monospace, 'JetBrains Mono', monospace);
+      font-size: 9.5px;
+    }
+
     .reasoning-type-candidates {
       display: flex;
       flex-direction: column;
@@ -2569,6 +2967,37 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
       border-radius: 4px;
       background: rgba(15, 118, 110, 0.08);
       font-size: 11px;
+    }
+
+    .reasoning-item-main {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .reasoning-item-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .reasoning-score-inline {
+      flex: 0 0 auto;
+      color: #0f766e;
+      font-family: var(--font-family-monospace, 'JetBrains Mono', monospace);
+      font-weight: 600;
+    }
+
+    .compact-bar {
+      height: 4px;
+      margin-top: 1px;
+    }
+
+    .evidence-row {
+      margin-top: 3px;
     }
 
     .reasoning-type-candidate div {
@@ -3342,8 +3771,13 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
   building = false;
   graphData: D3VisualizationData | null = null;
   selectedNode: D3Node | null = null;
+  selectedEdge: D3Link | null = null;
+  showEdgeLabels = false;
   showSidePanel = true;
   linkMode = false;
+  private nodeLabelIndex = new Map<string, string>();
+  private nodeLabelIndexSource: D3VisualizationData | null = null;
+  private objectEntriesCache = new WeakMap<Record<string, number>, Array<{ key: string; value: number }>>();
   buildStatus: GraphBuildStatus | null = null;
   graphStatistics: FactSheetGraphStatistics | null = null;
   selectedTabIndex = 0;
@@ -3624,6 +4058,7 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
             const sig = this.graphSignature(data);
             if (sig === this.lastGraphSignature) return; // unchanged → skip re-render (no layout jank)
             this.lastGraphSignature = sig;
+            this.applyBackendMetadata(data, true);
             this.fullGraphData = mergeVisualization(data, this.expansions);
             this.mergeAvailableGraphTypes(data);
             this.renderFiltered();
@@ -3712,12 +4147,9 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
       .subscribe({
         next: (data) => {
           if (load !== this.loadSequence) return; // a later load supersedes this one
-          // Capture store totals from backend metadata (used to show "N of M" in the stats bar)
-          const meta = data.statistics as any;
-          this.totalAvailableNodes = meta?.totalAvailableNodes ?? null;
-          this.totalAvailableEdges = meta?.totalAvailableEdges ?? null;
-          this.nodeTypeCounts = meta?.nodeTypeCounts ?? {};
-          this.edgeTypeCounts = meta?.edgeTypeCounts ?? {};
+          // Capture store totals & per-type counts from backend metadata (with fallbacks for
+          // FactSheet/Matrix/Statistics schemas and client-side fallback when omitted).
+          this.applyBackendMetadata(data);
           // Cache full data for timeline snapshots, with the neighborhoods fetched for this sheet
           this.fullGraphData = mergeVisualization(data, this.expansions);
           this.mergeAvailableGraphTypes(data);
@@ -3750,6 +4182,43 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
     const n = data?.nodes?.length ?? 0;
     const e = data?.links?.length ?? data?.edges?.length ?? 0;
     return n + ':' + e;
+  }
+
+  /**
+   * Normalize store totals and per-type counts across Matrix (`nodeTypeCounts`/`edgeTypeCounts`),
+   * FactSheet (`nodeTypes`/`edgeTypes`), and GraphStatistics (`nodesByType`/`edgesByType`),
+   * computing counts from the returned nodes/links if metadata omits them.
+   */
+  private applyBackendMetadata(data: D3VisualizationData, preserveTotalsIfAbsent = false): void {
+    const meta = data?.statistics as any;
+    if (!preserveTotalsIfAbsent || meta?.totalAvailableNodes !== undefined) {
+      this.totalAvailableNodes = meta?.totalAvailableNodes ?? null;
+    }
+    if (!preserveTotalsIfAbsent || meta?.totalAvailableEdges !== undefined) {
+      this.totalAvailableEdges = meta?.totalAvailableEdges ?? null;
+    }
+
+    const rawNodeCounts = meta?.nodeTypeCounts ?? meta?.nodeTypes ?? meta?.nodesByType;
+    if (rawNodeCounts && Object.keys(rawNodeCounts).length > 0) {
+      this.nodeTypeCounts = { ...rawNodeCounts };
+    } else {
+      const computed: { [type: string]: number } = {};
+      for (const n of data?.nodes || []) {
+        if (n.type) computed[n.type] = (computed[n.type] || 0) + 1;
+      }
+      this.nodeTypeCounts = computed;
+    }
+
+    const rawEdgeCounts = meta?.edgeTypeCounts ?? meta?.edgeTypes ?? meta?.edgesByType;
+    if (rawEdgeCounts && Object.keys(rawEdgeCounts).length > 0) {
+      this.edgeTypeCounts = { ...rawEdgeCounts };
+    } else {
+      const computed: { [type: string]: number } = {};
+      for (const l of data?.links || []) {
+        if (l.type) computed[l.type] = (computed[l.type] || 0) + 1;
+      }
+      this.edgeTypeCounts = computed;
+    }
   }
 
   loadProcessCandidates(): void {
@@ -4158,105 +4627,95 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
   }
 
   applyFilters(data: D3VisualizationData, searchQuery?: string): D3VisualizationData {
-    let nodes = data.nodes.filter(n => this.filter.nodeTypes.includes(n.type));
-    let links = data.links.slice();
+    // Precompute O(1) lookup structures & filter bounds once before iterating
+    const allowedNodeTypes = new Set(this.filter.nodeTypes);
+    const hasTemporal = this.temporalFilterActive && !!(this.timeFrom || this.timeTo);
+    const temporalFrom = hasTemporal && this.timeFrom ? this.timeFrom + 'T00:00:00' : null;
+    const temporalTo = hasTemporal && this.timeTo ? this.timeTo + 'T23:59:59' : null;
 
-    // Apply temporal filter on links with occurredAt
-    if (this.temporalFilterActive && (this.timeFrom || this.timeTo)) {
-      const fromDate = this.timeFrom ? this.timeFrom + 'T00:00:00' : null;
-      const toDate = this.timeTo ? this.timeTo + 'T23:59:59' : null;
-      links = links.filter(l => {
-        if (!l.occurredAt) return true; // keep links without timestamps
-        if (fromDate && l.occurredAt < fromDate) return false;
-        if (toDate && l.occurredAt > toDate) return false;
-        return true;
-      });
-    }
+    const snapshotActive = !!(this.snapshotMode && this.temporalBounds?.earliest && this.temporalBounds?.latest);
+    const snapshotCutoff = snapshotActive ? this.getSnapshotCutoffDate() : '';
+    const snapshotWindowStart = (snapshotActive && snapshotCutoff && !this.snapshotCumulative)
+      ? this.getSnapshotWindowStart()
+      : '';
 
-    // Apply timeline snapshot filter
-    if (this.snapshotMode && this.temporalBounds?.earliest && this.temporalBounds?.latest) {
-      const cutoff = this.getSnapshotCutoffDate();
-      if (cutoff) {
+    const normalizedQuery = searchQuery ? searchQuery.toLowerCase() : '';
+    const filterByStrength = this.strengthBandFilter.size < this.allStrengthBands.length && this.strengthBandMap.size > 0;
+    const hasCreationWindow = !!(this.creationTimeFrom || this.creationTimeTo);
+    const creationFrom = this.creationTimeFrom ? this.creationTimeFrom + 'T00:00:00' : null;
+    const creationTo = this.creationTimeTo ? this.creationTimeTo + 'T23:59:59' : null;
+    const filterByProvenance = this.provenanceFilter !== 'ALL';
+
+    // Single-pass node filter (avoids 5 intermediate array allocations on large graphs)
+    const nodes: D3Node[] = [];
+    const nodeIds = new Set<string>();
+    for (const n of data.nodes) {
+      if (!allowedNodeTypes.has(n.type)) continue;
+
+      if (snapshotCutoff && n.occurredAt) {
         if (this.snapshotCumulative) {
-          // Cumulative: show everything up to cutoff
-          links = links.filter(l => {
-            if (!l.occurredAt) return true;
-            return l.occurredAt <= cutoff;
-          });
-          nodes = nodes.filter(n => {
-            if (!n.occurredAt) return true;
-            return n.occurredAt <= cutoff;
-          });
-        } else {
-          // Window: show only events in current step's time window
-          // Keep items without timestamps so they are not silently dropped
-          const windowStart = this.getSnapshotWindowStart();
-          links = links.filter(l => {
-            if (!l.occurredAt) return true;
-            return l.occurredAt >= windowStart && l.occurredAt <= cutoff;
-          });
-          nodes = nodes.filter(n => {
-            if (!n.occurredAt) return true;
-            return n.occurredAt >= windowStart && n.occurredAt <= cutoff;
-          });
+          if (n.occurredAt > snapshotCutoff) continue;
+        } else if (n.occurredAt < snapshotWindowStart || n.occurredAt > snapshotCutoff) {
+          continue;
         }
       }
-    }
 
-    if (searchQuery) {
-      const query = searchQuery.toLowerCase();
-      nodes = nodes.filter(n =>
-        (n.label || '').toLowerCase().includes(query) ||
-        (n.title || '').toLowerCase().includes(query) ||
-        (n.description || '').toLowerCase().includes(query)
-      );
-    }
+      if (normalizedQuery) {
+        const match =
+          (n.label ? n.label.toLowerCase().includes(normalizedQuery) : false) ||
+          (n.title ? n.title.toLowerCase().includes(normalizedQuery) : false) ||
+          (n.description ? n.description.toLowerCase().includes(normalizedQuery) : false);
+        if (!match) continue;
+      }
 
-    // Phase-2: strength-band filter (only exclude nodes that have a KNOWN band that's unchecked)
-    if (this.strengthBandFilter.size < this.allStrengthBands.length && this.strengthBandMap.size > 0) {
-      nodes = nodes.filter(n => {
+      if (filterByStrength) {
         const band = this.strengthBandMap.get(n.id) as StrengthBand | undefined;
-        if (!band) return true; // unknown band — keep
-        return this.strengthBandFilter.has(band);
-      });
-    }
+        if (band && !this.strengthBandFilter.has(band)) continue;
+      }
 
-    // Phase-2: creation-time window filter on _extractedAt or createdAt metadata
-    if (this.creationTimeFrom || this.creationTimeTo) {
-      const fromDate = this.creationTimeFrom ? this.creationTimeFrom + 'T00:00:00' : null;
-      const toDate = this.creationTimeTo ? this.creationTimeTo + 'T23:59:59' : null;
-      nodes = nodes.filter(n => {
+      if (hasCreationWindow) {
         const meta = n.metadata as Record<string, string> | undefined;
-        const ts = meta?.['_extractedAt'] || meta?.['createdAt'] || n.occurredAt;
-        if (!ts) return true; // no timestamp — keep
-        if (fromDate && ts < fromDate) return false;
-        if (toDate && ts > toDate) return false;
-        return true;
-      });
-    }
+        const ts = meta?.['_extractedAt'] || meta?.['createdAt'] || n.createdAt || n.occurredAt;
+        if (ts) {
+          if (creationFrom && ts < creationFrom) continue;
+          if (creationTo && ts > creationTo) continue;
+        }
+      }
 
-    // Phase-2: provenance type filter
-    if (this.provenanceFilter !== 'ALL') {
-      nodes = nodes.filter(n => {
+      if (filterByProvenance) {
         const meta = n.metadata as Record<string, unknown> | undefined;
         const isDerived =
           meta?.['_derived'] === true ||
           (typeof meta?.['_source'] === 'string' && (meta['_source'] as string).toLowerCase().includes('derived')) ||
           (typeof meta?.['_provenance'] === 'string' && (meta['_provenance'] as string).toLowerCase().includes('derived'));
-        if (this.provenanceFilter === 'DERIVED_ONLY') return isDerived;
-        if (this.provenanceFilter === 'OBSERVED_ONLY') return !isDerived;
-        return true;
-      });
+        if (this.provenanceFilter === 'DERIVED_ONLY' && !isDerived) continue;
+        if (this.provenanceFilter === 'OBSERVED_ONLY' && isDerived) continue;
+      }
+
+      nodes.push(n);
+      nodeIds.add(n.id);
     }
 
-    // Keep only links where both endpoint nodes are still visible. D3/Sigma callers may
-    // mutate source/target from ids into node objects, so normalize before membership checks.
-    const nodeIds = new Set(nodes.map(n => n.id));
-    links = links.filter(l => {
+    // Single-pass link filter: temporal + snapshot + visible endpoints
+    const links: D3Link[] = [];
+    for (const l of data.links) {
+      if (hasTemporal && l.occurredAt) {
+        if (temporalFrom && l.occurredAt < temporalFrom) continue;
+        if (temporalTo && l.occurredAt > temporalTo) continue;
+      }
+      if (snapshotCutoff && l.occurredAt) {
+        if (this.snapshotCumulative) {
+          if (l.occurredAt > snapshotCutoff) continue;
+        } else if (l.occurredAt < snapshotWindowStart || l.occurredAt > snapshotCutoff) {
+          continue;
+        }
+      }
       const sourceId = this.linkEndpointId(l.source);
       const targetId = this.linkEndpointId(l.target);
-      return !!sourceId && !!targetId && nodeIds.has(sourceId) && nodeIds.has(targetId);
-    });
+      if (sourceId && targetId && nodeIds.has(sourceId) && nodeIds.has(targetId)) {
+        links.push(l);
+      }
+    }
 
     // Update snapshot stats
     if (this.snapshotMode) {
@@ -4300,6 +4759,9 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
   /** Shows node as the selected node, with its relations; null clears the selection. */
   private selectNode(node: D3Node | null): void {
     this.selectedNode = node;
+    if (node) {
+      this.selectedEdge = null;
+    }
     this.attributionResult = null;
     this.attributionError = null;
     this.predictionResult = null;
@@ -4310,6 +4772,28 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
       this.loadNodeRelations(node.id);
     } else {
       this.nodeRelations = [];
+    }
+  }
+
+  onEdgeSelected(edge: D3Link | null): void {
+    this.selectedEdge = edge;
+    if (edge) {
+      this.selectedNode = null;
+      this.nodeRelations = [];
+      this.showSidePanel = true;
+      if (this.selectedTabIndex === 0) {
+        this.selectedTabIndex = 1; // Jump to Details tab so edge properties are immediately visible
+      }
+    }
+  }
+
+  selectNodeById(nodeId: string | null | undefined): void {
+    if (!nodeId || !this.graphData) return;
+    const found = this.graphData.nodes.find(n => n.id === nodeId)
+      || this.fullGraphData?.nodes.find(n => n.id === nodeId);
+    if (found) {
+      this.selectNode(found);
+      this.focusRequest = found.id;
     }
   }
 
@@ -4472,6 +4956,16 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
     }
     if (this.focalViewActive && this.focalData) {
       this.graphData = this.applyFilters(this.focalData);
+    }
+    this.rebuildNodeLabelIndex();
+  }
+
+  private rebuildNodeLabelIndex(): void {
+    this.nodeLabelIndex.clear();
+    this.nodeLabelIndexSource = this.graphData;
+    if (!this.graphData) return;
+    for (const node of this.graphData.nodes) {
+      this.nodeLabelIndex.set(node.id, node.label || node.title || node.id);
     }
   }
 
@@ -4805,13 +5299,57 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
     return NODE_COLORS[type] || '#64748b';
   }
 
+  /** The color the canvas draws an edge of this type in. */
+  getEdgeColor(type: EdgeType): string {
+    return getEdgeTypeColor(type);
+  }
+
+  getLinkEndpointId(endpoint: string | D3Node | GraphNode | null | undefined): string {
+    return this.linkEndpointId(endpoint) || '';
+  }
+
+  hasCodeProperties(node: D3Node | null): boolean {
+    if (!node) return false;
+    return !!(
+      node.symbolType || node.language || node.fqn || node.fullyQualifiedName ||
+      node.filePath || node.file || node.signature || node.docComment ||
+      node.startLine != null || node.line != null
+    );
+  }
+
+  hasNodeTimestamps(node: D3Node | null): boolean {
+    if (!node) return false;
+    return !!(
+      node.occurredAt || node.observedAt || node.createdAt ||
+      node.updatedAt || node.lastVerifiedAt || node.validUntil
+    );
+  }
+
+  hasEdgeTimestamps(edge: D3Link | null): boolean {
+    if (!edge) return false;
+    return !!(
+      edge.occurredAt || edge.observedAt || edge.createdAt ||
+      edge.computedAt || edge.lastVerifiedAt || edge.validUntil
+    );
+  }
+
+  trackByRelation(_index: number, rel: GraphEdge): string | number {
+    return rel.edgeId || rel.id || `${rel.sourceNodeId}:${rel.targetNodeId}:${rel.edgeType}`;
+  }
+
+  trackByEntryKey(_index: number, entry: { key: string; value: number }): string {
+    return entry.key;
+  }
+
   /**
-   * Get node label by ID
+   * Get node label by ID (O(1) via nodeLabelIndex; auto-rebuilds if graphData reference changed).
    */
   getNodeLabel(nodeId: string): string {
-    if (!this.graphData) return nodeId;
-    const node = this.graphData.nodes.find(n => n.id === nodeId);
-    return node ? (node.label || node.title || nodeId) : nodeId;
+    if (!nodeId || !this.graphData) return nodeId;
+    if (this.nodeLabelIndexSource !== this.graphData) {
+      this.rebuildNodeLabelIndex();
+    }
+    return this.nodeLabelIndex.get(nodeId) ?? nodeId;
   }
 
   /**
@@ -5056,11 +5594,29 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
     return this.reasoningEdgeMap.get(this.reasoningEdgeCompositeKey(relation.sourceNodeId, relation.targetNodeId, relation.edgeType)) || null;
   }
 
+  getSelectedEdgeReasoning(): EdgeReasoningOverlay | null {
+    if (!this.selectedEdge) return null;
+    if (this.selectedEdge.id) {
+      const direct = this.reasoningEdgeMap.get(this.selectedEdge.id);
+      if (direct) return direct;
+    }
+    const src = this.linkEndpointId(this.selectedEdge.source);
+    const tgt = this.linkEndpointId(this.selectedEdge.target);
+    if (src && tgt && this.selectedEdge.type) {
+      return this.reasoningEdgeMap.get(this.reasoningEdgeCompositeKey(src, tgt, this.selectedEdge.type)) || null;
+    }
+    return null;
+  }
+
   objectEntries(obj: Record<string, number> | null | undefined): Array<{ key: string; value: number }> {
     if (!obj) return [];
-    return Object.entries(obj)
+    const cached = this.objectEntriesCache.get(obj);
+    if (cached) return cached;
+    const entries = Object.entries(obj)
       .filter((entry): entry is [string, number] => Number.isFinite(entry[1]))
       .map(([key, value]) => ({ key, value }));
+    this.objectEntriesCache.set(obj, entries);
+    return entries;
   }
 
   formatConformance(value: boolean | null | undefined): string {
@@ -5132,13 +5688,12 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
     }
 
     for (const edge of this.reasoningLayers.edges || []) {
-      if (edge.edgeId) edgeMap.set(edge.edgeId, edge);
+      const visual = this.toVisualReasoningOverlay(edge);
       if (edge.edgeId) {
-        const visual = this.toVisualReasoningOverlay(edge);
+        edgeMap.set(edge.edgeId, edge);
         if (visual) edgeVisualMap.set(edge.edgeId, visual);
       }
       if (edge.sourceNodeId && edge.targetNodeId && edge.edgeType) {
-        const visual = this.toVisualReasoningOverlay(edge);
         for (const key of this.reasoningEdgeCompositeKeys(edge.sourceNodeId, edge.targetNodeId, edge.edgeType)) {
           edgeMap.set(key, edge);
           if (visual) edgeVisualMap.set(key, visual);
@@ -5491,10 +6046,21 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
       .pipe(catchError(() => of(null)), takeUntil(this.destroy$))
       .subscribe(resp => {
         if (resp?.results) {
-          Object.entries(resp.results).forEach(([atomKey, summary]) => {
-            this.verifiedNodeIds.add(atomKey);
-            this.strengthBandMap = new Map(this.strengthBandMap).set(atomKey, confidenceToStrengthBand(summary.confidence));
-          });
+          // Mark every queried ID in this batch as processed so missing/unverifiable IDs
+          // do not trigger an infinite 500ms polling loop.
+          for (const id of batch) {
+            this.verifiedNodeIds.add(id);
+          }
+          const entries = Object.entries(resp.results);
+          if (entries.length > 0) {
+            // Clone the Map ONCE per batch (O(N)) instead of once per entry (O(N^2)).
+            const nextMap = new Map(this.strengthBandMap);
+            for (const [atomKey, summary] of entries) {
+              this.verifiedNodeIds.add(atomKey);
+              nextMap.set(atomKey, confidenceToStrengthBand(summary.confidence));
+            }
+            this.strengthBandMap = nextMap;
+          }
           if (newIds.length > BATCH_MAX) {
             this.scheduleVisibleNodeVerify();
           }
@@ -5538,11 +6104,23 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
     // In parallel: fetch a unified ReasoningTrail via POST /api/explain.
     // A bare node id is routed as HYBRID by ExplainController; fallback GROUNDING
     // fires only if HYBRID produces no trail (handled server-side by the orchestrator).
-    const explainReq: UnifiedExplainRequest = { target: nodeId, mode: 'HYBRID' };
+    const explainReq: UnifiedExplainRequest = {
+      target: nodeId,
+      factSheetId: this.factSheetId,
+      mode: 'HYBRID'
+    };
     this.kbGrounding.unifiedExplain(explainReq)
       .pipe(takeUntil(this.destroy$), catchError(() => of(null)))
       .subscribe(resp => {
-        this.explainTrail = resp?.trail ?? null;
+        if (resp?.trail) {
+          this.explainTrail = {
+            ...resp.trail,
+            attributionIndex: resp.trail.attributionIndex ?? resp.attributionIndex,
+            traceGaps: resp.trail.traceGaps ?? resp.traceGaps
+          };
+        } else {
+          this.explainTrail = null;
+        }
         this.explainTrailLoading = false;
       });
   }

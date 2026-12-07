@@ -93,7 +93,7 @@ const reasoningLayers: ReasoningLayers = {
         declaredType: 'Person',
         inferredTypes: ['Agent'],
         typeCandidates: [
-          { type: 'Agent', confidence: 0.91, source: 'psl', basis: 'domain' },
+          { type: 'Agent', confidence: 0.91, source: 'psl', basis: 'domain', evidence: ['MANAGES(n3, n2)', 'dom(MANAGES)=Agent'] },
           { type: 'Organization', confidence: 0.38, source: 'neural', basis: 'label' }
         ],
         typeHierarchy: [
@@ -103,7 +103,8 @@ const reasoningLayers: ReasoningLayers = {
             depth: 1,
             confidence: 0.93,
             source: 'crawl-schema',
-            basis: 'entity_type/entity_category'
+            basis: 'entity_type/entity_category',
+            evidence: ['RedWine rdfs:subClassOf Wine']
           }
         ],
         inferredRelations: [
@@ -113,7 +114,8 @@ const reasoningLayers: ReasoningLayers = {
             targetType: 'Wine',
             confidence: 0.93,
             inferenceSource: 'crawl-schema',
-            basis: 'entity_type/entity_category'
+            basis: 'entity_type/entity_category',
+            evidence: ['schema-hierarchy']
           }
         ],
         conformant: false,
@@ -121,6 +123,7 @@ const reasoningLayers: ReasoningLayers = {
       },
       psl: {
         ruleId: 'r1',
+        groundingId: 'grd-42',
         truthValue: 0.82,
         incompatibility: 0.12,
         bindings: ['A=n2', 'B=n3']
@@ -168,6 +171,7 @@ describe('GraphVisualizerComponent reasoning layers', () => {
   let component: GraphVisualizerComponent;
   let graphServiceSpy: jasmine.SpyObj<GraphService>;
   let processEngineSpy: jasmine.SpyObj<ProcessEngineService>;
+  let groundingSpy: jasmine.SpyObj<KbGroundingService>;
 
   beforeEach(async () => {
     graphServiceSpy = jasmine.createSpyObj<GraphService>('GraphService', [
@@ -251,12 +255,27 @@ describe('GraphVisualizerComponent reasoning layers', () => {
 
     const dialogSpy = jasmine.createSpyObj<MatDialog>('MatDialog', ['open']);
     const attributionSpy = jasmine.createSpyObj<AttributionService>('AttributionService', ['explainQuick', 'predictQuick']);
-    const groundingSpy = jasmine.createSpyObj<KbGroundingService>('KbGroundingService', ['batchVerify']);
+    attributionSpy.explainQuick.and.returnValue(of({ nodeId: 'n3', chains: [] } as any));
+    groundingSpy = jasmine.createSpyObj<KbGroundingService>('KbGroundingService', ['batchVerify', 'unifiedExplain']);
     groundingSpy.batchVerify.and.returnValue(of({
       results: {},
       totalCount: 0,
       factSheetId: 42,
       timestamp: '2026-06-29T00:00:00Z'
+    }));
+    groundingSpy.unifiedExplain.and.returnValue(of({
+      targetId: 'n3',
+      inferenceMode: 'HYBRID',
+      confidence: 0.88,
+      trail: {
+        targetId: 'n3',
+        question: 'Explain n3',
+        confidence: 0.88,
+        inferenceMode: 'HYBRID'
+      },
+      traceGaps: [
+        { question: 'Missing department link?', reason: 'No worksIn edge found' }
+      ]
     }));
 
     await TestBed.configureTestingModule({
@@ -362,6 +381,27 @@ describe('GraphVisualizerComponent reasoning layers', () => {
     expect(text).toContain('RedWine -> Wine');
     expect(text).toContain('RedWine IS_A Wine');
     expect(text).toContain('crawl-schema / entity_type/entity_category');
+    expect(text).toContain('MANAGES(n3, n2)');
+    expect(text).toContain('RedWine rdfs:subClassOf Wine');
+    expect(text).toContain('schema-hierarchy');
+    expect(text).toContain('grd-42');
+  }));
+
+  it('passes factSheetId and merges traceGaps when explaining a selected node', fakeAsync(() => {
+    create();
+    tick();
+    component.selectedNode = graphData.nodes[1];
+
+    component.loadAttribution();
+    tick();
+
+    expect(groundingSpy.unifiedExplain).toHaveBeenCalledWith(jasmine.objectContaining({
+      target: 'n3',
+      factSheetId: 42,
+      mode: 'HYBRID'
+    }));
+    expect(component.explainTrail?.traceGaps?.length).toBe(1);
+    expect(component.explainTrail?.traceGaps?.[0]?.question).toBe('Missing department link?');
   }));
 
   it('maps edge overlays and respects per-layer toggles', fakeAsync(() => {

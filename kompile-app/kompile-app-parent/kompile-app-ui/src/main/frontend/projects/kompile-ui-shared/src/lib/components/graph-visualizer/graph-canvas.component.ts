@@ -31,6 +31,7 @@ import {
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { MatIconModule } from '@angular/material/icon';
+import { MatTooltipModule } from '@angular/material/tooltip';
 import { Subject, takeUntil } from 'rxjs';
 import Sigma from 'sigma';
 import Graph from 'graphology';
@@ -47,6 +48,7 @@ import {
   NODE_SIZES,
   EDGE_COLORS,
   EDGE_DASH_PATTERNS,
+  getEdgeTypeColor,
   ReasoningLayerVisualOverlay
 } from '../../models/graph-models';
 
@@ -76,7 +78,7 @@ const MFRAG_ACCENT_COLORS: string[] = [
 @Component({
   selector: 'app-graph-canvas',
   standalone: true,
-  imports: [CommonModule, MatIconModule],
+  imports: [CommonModule, MatIconModule, MatTooltipModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="graph-canvas-container" #container>
@@ -92,22 +94,39 @@ const MFRAG_ACCENT_COLORS: string[] = [
         <button (click)="zoomOut()" title="Zoom Out">-</button>
         <button (click)="resetZoom()" title="Reset View">Reset</button>
         <button (click)="fitToScreen()" title="Fit to Screen">Fit</button>
+        <button (click)="toggleEdgeLabels()"
+                [class.active]="showEdgeLabels"
+                [title]="showEdgeLabels ? 'Hide Edge Labels' : 'Show Edge Labels'">
+          Labels
+        </button>
       </div>
       <div class="legend" *ngIf="showLegend">
         <div class="legend-title">Node Types</div>
-        <div class="legend-item" *ngFor="let nodeType of nodeTypes">
-          <span class="legend-color" [style.background-color]="nodeColors[nodeType]"></span>
+        <div class="legend-item" *ngFor="let nodeType of visibleNodeTypes">
+          <span class="legend-color" [style.background-color]="nodeColors[nodeType] || '#999999'"></span>
           <span class="legend-label">{{nodeType}}</span>
         </div>
+        <div class="legend-item" *ngIf="hasStaleNodes" matTooltip="Nodes marked stale pending re-verification or refresh">
+          <span class="legend-color" style="background:#94a3b8;border:1px dashed #64748b"></span>
+          <span class="legend-label">Stale node</span>
+        </div>
         <div class="legend-title">Edge Types</div>
-        <div class="legend-item" *ngFor="let edgeType of edgeTypes">
-          <span class="legend-line" [style.border-color]="edgeColors[edgeType]"
+        <div class="legend-item" *ngFor="let edgeType of visibleEdgeTypes">
+          <span class="legend-line" [style.border-color]="getEdgeColor(edgeType)"
                 [style.border-style]="getEdgeBorderStyle(edgeType)"></span>
           <span class="legend-label">{{formatEdgeType(edgeType)}}</span>
         </div>
         <div class="legend-item" matTooltip="OWL-RL inferred has-a transitive-closure edges">
           <span class="legend-line" style="border-color:#B388FF;border-style:solid;"></span>
           <span class="legend-label">Inferred (OWL)</span>
+        </div>
+        <div class="legend-item" *ngIf="hasAmbiguousEdges" matTooltip="Edges with AMBIGUOUS epistemic provenance">
+          <span class="legend-line" style="border-color:#FFB300;border-style:dashed;"></span>
+          <span class="legend-label">Ambiguous</span>
+        </div>
+        <div class="legend-item" *ngIf="hasDirectedEdges" matTooltip="Arrowheads indicate directed relationships; plain lines are bidirectional">
+          <span class="legend-arrow-hint">&rarr;</span>
+          <span class="legend-label">Directed edge</span>
         </div>
         <ng-container *ngIf="simTruthNodeMap">
           <div class="legend-title">Simulator truth</div>
@@ -226,6 +245,16 @@ const MFRAG_ACCENT_COLORS: string[] = [
             <span class="legend-label">Untagged</span>
           </div>
         </ng-container>
+        <ng-container *ngIf="communityOverlayEnabled && visibleCommunityIds.length > 0">
+          <div class="legend-title">Communities</div>
+          <div class="legend-item" *ngFor="let cid of visibleCommunityIds">
+            <span class="legend-color" [style.background-color]="communityColor(cid)"></span>
+            <span class="legend-label">Community {{cid}}</span>
+          </div>
+          <div class="legend-item" *ngIf="extraCommunityCount > 0">
+            <span class="legend-label">+{{extraCommunityCount}} more</span>
+          </div>
+        </ng-container>
         <ng-container *ngIf="reasoningLayerOverlayEnabled">
           <div class="legend-title">Reasoning</div>
           <div class="legend-item">
@@ -247,6 +276,14 @@ const MFRAG_ACCENT_COLORS: string[] = [
           <div class="legend-item">
             <span class="legend-color" style="background:#14b8a6"></span>
             <span class="legend-label">Neural score</span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-color" style="background:#f59e0b"></span>
+            <span class="legend-label">Opinion confidence</span>
+          </div>
+          <div class="legend-item">
+            <span class="legend-color" style="background:#ce93d8"></span>
+            <span class="legend-label">Provenance</span>
           </div>
         </ng-container>
       </div>
@@ -342,6 +379,12 @@ const MFRAG_ACCENT_COLORS: string[] = [
       transform: translateY(0);
     }
 
+    .zoom-controls button.active {
+      background: #667eea;
+      border-color: #667eea;
+      color: #ffffff;
+    }
+
     .legend {
       position: absolute;
       bottom: 16px;
@@ -355,7 +398,18 @@ const MFRAG_ACCENT_COLORS: string[] = [
       box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
       min-width: 160px;
       max-width: 220px;
+      max-height: calc(100% - 90px);
+      overflow-y: auto;
       z-index: 20;
+    }
+
+    .legend-arrow-hint {
+      width: 24px;
+      min-width: 24px;
+      text-align: center;
+      font-weight: 700;
+      color: var(--text-secondary, #697386);
+      line-height: 1;
     }
 
     .legend-title {
@@ -519,8 +573,11 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
    * until a data change brings the node in; {@link focused} reports it applied.
    */
   @Input() focusNodeId: string | null = null;
+  /** When true, Sigma renders edge labels (semantic relationType / label / type). */
+  @Input() showEdgeLabels: boolean = false;
 
   @Output() nodeSelected = new EventEmitter<D3Node | null>();
+  @Output() edgeSelected = new EventEmitter<D3Link | null>();
   @Output() nodeDoubleClicked = new EventEmitter<D3Node>();
   @Output() edgeCreated = new EventEmitter<{ source: string; target: string }>();
   @Output() nodeContextMenu = new EventEmitter<{ node: D3Node; event: MouseEvent }>();
@@ -530,8 +587,19 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
 
   nodeColors = NODE_COLORS;
   edgeColors = EDGE_COLORS;
-  nodeTypes: NodeLevel[] = ['SOURCE', 'DOCUMENT', 'SNIPPET', 'ENTITY', 'CUSTOM', 'TABLE', 'ATTACHMENT'];
-  edgeTypes: EdgeType[] = ['HIERARCHICAL', 'EMBEDDING_SIMILARITY', 'SHARED_ENTITY', 'USER_DEFINED', 'CITATION', 'TEMPORAL', 'CROSS_SOURCE'];
+  nodeTypes: NodeLevel[] = ['SOURCE', 'DOCUMENT', 'SNIPPET', 'ENTITY', 'CUSTOM', 'TABLE', 'ATTACHMENT', 'IDENTIFIER', 'ALIAS'];
+  edgeTypes: EdgeType[] = [
+    'HIERARCHICAL', 'EMBEDDING_SIMILARITY', 'SHARED_ENTITY', 'USER_DEFINED',
+    'CITATION', 'TEMPORAL', 'CROSS_SOURCE', 'RESOLVES_TO', 'ALIAS_OF', 'HAS_OWNER', 'OWNED_BY'
+  ];
+  /** Dynamic legend lists reflecting the types actually present in the current graph. */
+  visibleNodeTypes: NodeLevel[] = [...this.nodeTypes];
+  visibleEdgeTypes: EdgeType[] = [...this.edgeTypes];
+  visibleCommunityIds: number[] = [];
+  extraCommunityCount = 0;
+  hasStaleNodes = false;
+  hasAmbiguousEdges = false;
+  hasDirectedEdges = false;
 
   /** True after data has been received but the node list resolved to 0 entries. */
   showEmptyState = false;
@@ -542,18 +610,25 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
 
   /** Fast lookup: node key → original D3Node. */
   private nodeMap = new Map<string, D3Node>();
+  /** Fast lookup: edge key → original D3Link (includes LOD-expanded edges). */
+  private edgeMap = new Map<string, D3Link>();
 
   private selectedNodeKey: string | null = null;
+  private selectedEdgeKey: string | null = null;
   private linkSourceKey: string | null = null;
+  private hoveredNodeKey: string | null = null;
+  private hoveredNeighbors = new Set<string>();
   /** A focus request whose node is not drawn yet. */
   private pendingFocusKey: string | null = null;
+  private isDarkTheme = false;
 
   // Drag interaction state
   private isDragging = false;
   private dragNode: string | null = null;
 
-  // Unique MFrag name list — built when mebnMfragMap changes; public for legend *ngFor
+  // Unique MFrag name list + O(1) index — built when mebnMfragMap changes
   uniqueMfrags: string[] = [];
+  private mfragIndexMap = new Map<string, number>();
 
   private destroy$ = new Subject<void>();
 
@@ -563,26 +638,55 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
     private themeService: ThemeService
   ) {}
 
+  private runOutsideZone<T>(fn: () => T): T {
+    return typeof this.ngZone?.runOutsideAngular === 'function'
+      ? this.ngZone.runOutsideAngular(fn)
+      : fn();
+  }
+
+  private refreshCanvas(skipIndexation = false): void {
+    if (!this.sigmaInstance) return;
+    this.runOutsideZone(() => {
+      if (skipIndexation) {
+        (this.sigmaInstance as any).refresh({ skipIndexation: true });
+      } else {
+        this.sigmaInstance!.refresh();
+      }
+    });
+  }
+
   ngOnInit(): void {
+    this.isDarkTheme = !!this.themeService?.isDark;
     this.initializeSigma();
     if (this.data) {
       this.updateGraph();
     }
     this.applyPendingFocus();
-    // Re-apply colors whenever the theme toggles
+    // Sync Sigma label colors when the theme toggles (no full node/edge graphology mutation needed)
     this.themeService.theme$
       .pipe(takeUntil(this.destroy$))
-      .subscribe(() => this.refreshNodeColors());
+      .subscribe((theme) => {
+        const nextDark = theme === 'dark' || (theme == null && !!this.themeService?.isDark);
+        if (nextDark !== this.isDarkTheme) {
+          this.isDarkTheme = nextDark;
+          this.applyRenderSettings(true);
+        }
+      });
   }
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['focusNodeId']) {
       this.pendingFocusKey = this.focusNodeId;
     }
+    let updatedGraph = false;
     if (changes['data'] && this.data && this.sigmaInstance) {
       this.updateGraph();
+      updatedGraph = true;
     }
-    // Overlay changes: just recompute node colors + refresh
+    if (changes['showEdgeLabels'] && this.sigmaInstance) {
+      this.applyRenderSettings(!updatedGraph);
+    }
+    // Overlay changes: recompute colors + refresh ONLY when updateGraph didn't already run
     const overlayKeys = [
       'posteriorOverlay', 'priorOverlay', 'mebnMfragMap',
       'findingNodeMap', 'simTruthNodeMap',
@@ -598,7 +702,12 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
       if (changes['mebnMfragMap']) {
         this.rebuildMfragIndex();
       }
-      this.refreshNodeColors();
+      if (changes['communityMap'] || changes['communityOverlayEnabled']) {
+        this.rebuildCommunityLegend();
+      }
+      if (!updatedGraph) {
+        this.refreshNodeColors();
+      }
     }
     this.applyPendingFocus();
   }
@@ -607,10 +716,13 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
     this.destroy$.next();
     this.destroy$.complete();
     if (this.sigmaInstance) {
-      this.sigmaInstance.kill();
+      this.runOutsideZone(() => this.sigmaInstance?.kill());
       this.sigmaInstance = null;
     }
     this.graph = null;
+    this.nodeMap.clear();
+    this.edgeMap.clear();
+    this.hoveredNeighbors.clear();
   }
 
   // ── Initialization ────────────────────────────────────────────────────────────
@@ -618,57 +730,173 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
   private initializeSigma(): void {
     this.graph = new Graph({ multi: true, allowSelfLoops: false });
 
-    this.sigmaInstance = this.createRenderer(this.graph, this.sigmaContainerRef.nativeElement);
+    // Run Sigma creation and DOM/WebGL event wiring outside NgZone so mousemoves,
+    // pan/zoom wheel events, and requestAnimationFrame loops never trigger Angular CD.
+    this.runOutsideZone(() => {
+      this.sigmaInstance = this.createRenderer(this.graph!, this.sigmaContainerRef.nativeElement);
+      this.applyRenderSettings(false);
 
-    // ── Node click — selection / link-mode ────────────────────────────────────
-    this.sigmaInstance.on('clickNode', ({ node }) => {
-      this.ngZone.run(() => this.handleNodeClick(node));
-    });
-
-    // ── Node double-click ─────────────────────────────────────────────────────
-    this.sigmaInstance.on('doubleClickNode', ({ node, event }) => {
-      event.preventSigmaDefault();
-      this.ngZone.run(() => {
-        const d3Node = this.nodeMap.get(node);
-        if (d3Node) this.nodeDoubleClicked.emit(d3Node);
+      // ── Node click — selection / link-mode ────────────────────────────────────
+      this.sigmaInstance.on('clickNode', ({ node }) => {
+        this.ngZone.run(() => this.handleNodeClick(node));
       });
-    });
 
-    // ── Right-click context menu ───────────────────────────────────────────────
-    this.sigmaInstance.on('rightClickNode', ({ node, event }) => {
-      event.preventSigmaDefault();
-      this.ngZone.run(() => {
-        const d3Node = this.nodeMap.get(node);
-        if (d3Node) {
-          this.nodeContextMenu.emit({ node: d3Node, event: event.original as MouseEvent });
+      // ── Edge click — inspect edge properties & reasoning ──────────────────────
+      this.sigmaInstance.on('clickEdge', ({ edge }) => {
+        this.ngZone.run(() => this.handleEdgeClick(edge));
+      });
+
+      // ── Node double-click ─────────────────────────────────────────────────────
+      this.sigmaInstance.on('doubleClickNode', ({ node, event }) => {
+        event.preventSigmaDefault();
+        this.ngZone.run(() => {
+          const d3Node = this.nodeMap.get(node);
+          if (d3Node) this.nodeDoubleClicked.emit(d3Node);
+        });
+      });
+
+      // ── Right-click context menu ───────────────────────────────────────────────
+      this.sigmaInstance.on('rightClickNode', ({ node, event }) => {
+        event.preventSigmaDefault();
+        this.ngZone.run(() => {
+          const d3Node = this.nodeMap.get(node);
+          if (d3Node) {
+            this.nodeContextMenu.emit({ node: d3Node, event: event.original as MouseEvent });
+          }
+        });
+      });
+
+      // ── Hover neighborhood focus (pure outside-NgZone WebGL reducer refresh) ──
+      this.sigmaInstance.on('enterNode', ({ node }) => {
+        if (this.isDragging || !this.graph) return;
+        this.hoveredNodeKey = node;
+        this.hoveredNeighbors.clear();
+        this.hoveredNeighbors.add(node);
+        if (this.graph.hasNode(node)) {
+          this.graph.forEachNeighbor(node, (nb) => this.hoveredNeighbors.add(nb));
         }
+        this.refreshCanvas(true);
       });
-    });
 
-    // ── Background click — deselect ────────────────────────────────────────────
-    this.sigmaInstance.on('clickStage', () => {
-      this.ngZone.run(() => {
-        this.selectedNodeKey = null;
-        this.nodeSelected.emit(null);
-        this.refreshNodeColors();
-        this.cdr.markForCheck();
+      this.sigmaInstance.on('leaveNode', () => {
+        if (this.hoveredNodeKey === null) return;
+        this.hoveredNodeKey = null;
+        this.hoveredNeighbors.clear();
+        this.refreshCanvas(true);
       });
-    });
 
-    // ── Node dragging ─────────────────────────────────────────────────────────
-    this.setupDragging();
+      // ── Background click — deselect ────────────────────────────────────────────
+      this.sigmaInstance.on('clickStage', () => {
+        this.ngZone.run(() => {
+          const prevNode = this.selectedNodeKey;
+          const prevEdge = this.selectedEdgeKey;
+          this.selectedNodeKey = null;
+          this.selectedEdgeKey = null;
+          if (prevNode !== null) this.nodeSelected.emit(null);
+          if (prevEdge !== null) this.edgeSelected.emit(null);
+          if (prevNode !== null || prevEdge !== null) {
+            this.updateHighlightKeys([prevNode]);
+          }
+          this.cdr.markForCheck();
+        });
+      });
+
+      // ── Node dragging ─────────────────────────────────────────────────────────
+      this.setupDragging();
+    });
   }
 
   /** Builds the renderer that draws the graph. Sigma draws with WebGL, so a test supplies its own. */
   protected createRenderer(graph: Graph, container: HTMLElement): Sigma {
     return new Sigma(graph, container, {
-      renderEdgeLabels: false,
+      renderEdgeLabels: this.showEdgeLabels,
+      enableEdgeEvents: true,
       labelFont: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
       labelSize: 11,
       labelWeight: '500',
+      labelColor: { color: this.isDarkTheme ? '#e2e8f0' : '#1a1f36' },
+      edgeLabelFont: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+      edgeLabelSize: 10,
+      edgeLabelWeight: '500',
+      edgeLabelColor: { color: this.isDarkTheme ? '#cbd5e1' : '#475569' },
       defaultEdgeType: 'line',
+      zIndex: true,
       minCameraRatio: 0.05,
       maxCameraRatio: 20,
+      nodeReducer: (node, attrs) => this.reduceNode(node, attrs),
+      edgeReducer: (edge, attrs) => this.reduceEdge(edge, attrs),
+    });
+  }
+
+  /**
+   * Zero-mutation Sigma node reducer for hover neighborhood focus and selected-edge endpoints.
+   */
+  private reduceNode(node: string, attrs: Record<string, any>): Record<string, any> {
+    if (this.hoveredNodeKey && !this.isDragging) {
+      if (node === this.hoveredNodeKey) {
+        return { ...attrs, highlighted: true, forceLabel: true, zIndex: 2 };
+      }
+      if (this.hoveredNeighbors.has(node)) {
+        return { ...attrs, zIndex: 1 };
+      }
+      return {
+        ...attrs,
+        color: this.isDarkTheme ? '#283142' : '#dce2ea',
+        label: '',
+        zIndex: 0
+      };
+    }
+    if (this.selectedEdgeKey && this.graph?.hasEdge(this.selectedEdgeKey)) {
+      const [src, tgt] = this.graph.extremities(this.selectedEdgeKey);
+      if (node === src || node === tgt) {
+        return { ...attrs, highlighted: true, forceLabel: true, zIndex: 2 };
+      }
+    }
+    return attrs;
+  }
+
+  /**
+   * Zero-mutation Sigma edge reducer for hover neighborhood focus and selected-edge highlighting.
+   */
+  private reduceEdge(edge: string, attrs: Record<string, any>): Record<string, any> {
+    if (this.selectedEdgeKey && edge === this.selectedEdgeKey) {
+      return {
+        ...attrs,
+        color: '#f59e0b',
+        size: Math.max((attrs['size'] as number) || 1.5, 3.6),
+        forceLabel: true,
+        zIndex: 2
+      };
+    }
+    if (this.hoveredNodeKey && !this.isDragging && this.graph?.hasEdge(edge)) {
+      const [src, tgt] = this.graph.extremities(edge);
+      if (src === this.hoveredNodeKey || tgt === this.hoveredNodeKey) {
+        return { ...attrs, size: Math.max((attrs['size'] as number) || 1.5, 2.4), zIndex: 2 };
+      }
+      return { ...attrs, hidden: this.graph.size > 400, color: this.isDarkTheme ? '#1e2633' : '#e2e8f0', zIndex: 0 };
+    }
+    return attrs;
+  }
+
+  /**
+   * Sync theme label colors, edge-label visibility, and adaptive large-graph performance knobs.
+   */
+  private applyRenderSettings(triggerRefresh: boolean): void {
+    const sigma = this.sigmaInstance as any;
+    if (!sigma || typeof sigma.setSetting !== 'function') return;
+    const nodeCount = this.graph?.order ?? 0;
+    const edgeCount = this.graph?.size ?? 0;
+
+    this.runOutsideZone(() => {
+      sigma.setSetting('labelColor', { color: this.isDarkTheme ? '#e2e8f0' : '#1a1f36' });
+      sigma.setSetting('edgeLabelColor', { color: this.isDarkTheme ? '#cbd5e1' : '#475569' });
+      sigma.setSetting('renderEdgeLabels', this.showEdgeLabels);
+      sigma.setSetting('hideEdgesOnMove', edgeCount > 2000);
+      sigma.setSetting('hideLabelsOnMove', nodeCount > 500);
+      sigma.setSetting('labelRenderedSizeThreshold', nodeCount > 1000 ? 10 : 6);
+      if (triggerRefresh) {
+        sigma.refresh({ skipIndexation: true });
+      }
     });
   }
 
@@ -686,8 +914,8 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
       if (!this.isDragging || !this.dragNode || !this.graph) return;
       const pos = sigma.viewportToGraph({ x: event.x, y: event.y });
       if (this.graph.hasNode(this.dragNode)) {
-        this.graph.setNodeAttribute(this.dragNode, 'x', pos.x);
-        this.graph.setNodeAttribute(this.dragNode, 'y', pos.y);
+        // Atomic single graphology update (1 event instead of 2)
+        this.graph.mergeNodeAttributes(this.dragNode, { x: pos.x, y: pos.y });
       }
       event.preventSigmaDefault?.();
     });
@@ -717,12 +945,17 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
   private updateGraph(): void {
     if (!this.data || !this.graph || !this.sigmaInstance) return;
 
-    // Rebuild internal index of unique MFrag names
+    // Rebuild internal index of unique MFrag names & community legend
     this.rebuildMfragIndex();
+    this.rebuildCommunityLegend();
 
     const nodes = this.data.nodes;
+    const links = this.data.links;
     this.showEmptyState = nodes.length === 0;
+    this.rebuildDataLegend(nodes, links);
     this.cdr.markForCheck();
+
+    let mutated = false;
 
     // ── 1. Compute which node ids are incoming ────────────────────────────────
     const incomingNodeIds = new Set(nodes.map(n => n.id));
@@ -735,67 +968,98 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
     for (const id of toDropNodes) {
       this.graph.dropNode(id);
       this.nodeMap.delete(id);
+      if (this.selectedNodeKey === id) this.selectedNodeKey = null;
+      if (this.linkSourceKey === id) this.linkSourceKey = null;
+      if (this.hoveredNodeKey === id) {
+        this.hoveredNodeKey = null;
+        this.hoveredNeighbors.clear();
+      }
+      mutated = true;
     }
 
     if (nodes.length === 0) {
-      this.sigmaInstance.refresh();
+      this.edgeMap.clear();
+      this.selectedEdgeKey = null;
+      if (mutated) {
+        this.applyRenderSettings(false);
+        this.refreshCanvas(false);
+      }
       return;
     }
 
     // ── 3. Identify genuinely new nodes; compute positions only for them ──────
     const newNodes = nodes.filter(n => !this.graph!.hasNode(n.id));
-    const newPositions = this.computeCircularLayout(newNodes);
+    const newPositions = newNodes.length > 0 ? this.computeCircularLayout(newNodes) : null;
 
-    // ── 4. Add new nodes / update existing node attributes ────────────────────
+    // ── 4. Add new nodes / dirty-check existing node attributes ───────────────
     for (const node of nodes) {
       const anyNode = node as any;
-      const color = this.resolveNodeColor(node);
-      const label = this.truncateLabel(anyNode.label || anyNode.title || node.id, 20);
-      const size = (NODE_SIZES[node.type] || 10) * 0.75;
+      const isSelected = node.id === this.selectedNodeKey;
+      const isLinkSource = node.id === this.linkSourceKey;
+      const color = isLinkSource ? '#fbbf24' : this.resolveNodeColor(node);
+      const highlighted = isSelected || isLinkSource;
+      const label = this.truncateLabel(anyNode.label || anyNode.title || node.id, 24);
+      const size = this.resolveNodeSize(node);
 
       if (this.graph.hasNode(node.id)) {
-        // Existing node: update visual attributes only — NEVER touch x/y so
-        // user-dragged positions are preserved across every auto-refresh tick.
-        this.graph.setNodeAttribute(node.id, 'color', color);
-        this.graph.setNodeAttribute(node.id, 'label', label);
-        this.graph.setNodeAttribute(node.id, 'size', size);
+        // Existing node: update visual attributes ONLY when changed — NEVER touch x/y so
+        // user-dragged positions are preserved and unchanged ticks emit zero graphology events.
+        const attrs = this.graph.getNodeAttributes(node.id);
+        if (attrs['color'] !== color || attrs['label'] !== label || attrs['size'] !== size || !!attrs['highlighted'] !== highlighted) {
+          this.graph.mergeNodeAttributes(node.id, { color, label, size, highlighted });
+          mutated = true;
+        }
       } else {
         // New node: assign a layout position.
-        const pos = newPositions.get(node.id)!;
+        const pos = newPositions!.get(node.id)!;
         this.graph.addNode(node.id, {
           x: anyNode.x !== undefined ? anyNode.x : pos.x,
           y: anyNode.y !== undefined ? anyNode.y : pos.y,
           size,
           color,
           label,
+          highlighted,
         });
+        mutated = true;
       }
       this.nodeMap.set(node.id, node);
     }
 
     // ── 5. Diff edges: build the expected key set, add missing, drop stale ────
     const incomingEdgeKeys = new Set<string>();
-    for (const link of this.data.links) {
+    for (const link of links) {
       const srcKey = typeof link.source === 'string' ? link.source : (link.source as any).id;
       const tgtKey = typeof link.target === 'string' ? link.target : (link.target as any).id;
       if (!this.graph.hasNode(srcKey) || !this.graph.hasNode(tgtKey)) continue;
       const edgeKey = link.id || `${srcKey}→${tgtKey}:${link.type}`;
       incomingEdgeKeys.add(edgeKey);
-      const edgeColor = this.resolveEdgeColor(link);
-      const edgeSize = this.resolveEdgeSize(link);
+      this.edgeMap.set(edgeKey, link);
+      const visual = this.resolveEdgeVisual(link);
+      const edgeType = this.resolveSigmaEdgeType(link);
+      const edgeLabel = this.resolveEdgeLabel(link);
       if (!this.graph.hasEdge(edgeKey)) {
         try {
           this.graph.addEdgeWithKey(edgeKey, srcKey, tgtKey, {
-            color: edgeColor,
-            size: edgeSize,
-            type: 'line',
+            color: visual.color,
+            size: visual.size,
+            type: edgeType,
+            label: edgeLabel,
           });
+          mutated = true;
         } catch {
           // Duplicate edge key (edge exists under a different key) — skip
         }
       } else {
-        this.graph.setEdgeAttribute(edgeKey, 'color', edgeColor);
-        this.graph.setEdgeAttribute(edgeKey, 'size', edgeSize);
+        const eAttrs = this.graph.getEdgeAttributes(edgeKey);
+        if (eAttrs['color'] !== visual.color || eAttrs['size'] !== visual.size || eAttrs['type'] !== edgeType || eAttrs['label'] !== edgeLabel) {
+          this.graph.mergeEdgeAttributes(edgeKey, {
+            color: visual.color,
+            size: visual.size,
+            type: edgeType,
+            label: edgeLabel,
+          });
+          mutated = true;
+        }
       }
     }
 
@@ -807,9 +1071,15 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
     });
     for (const edgeKey of toDropEdges) {
       try { this.graph.dropEdge(edgeKey); } catch { /* already gone */ }
+      this.edgeMap.delete(edgeKey);
+      if (this.selectedEdgeKey === edgeKey) this.selectedEdgeKey = null;
+      mutated = true;
     }
 
-    this.sigmaInstance.refresh();
+    if (mutated) {
+      this.applyRenderSettings(false);
+      this.refreshCanvas(false);
+    }
   }
 
   /**
@@ -859,6 +1129,7 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
     const n = newNodes.length;
     const radius = Math.max(100, Math.sqrt(n + 1) * 50);
     const jitterScale = radius * 0.08;
+    let mutated = false;
 
     newNodes.forEach((node, i) => {
       const angle = (2 * Math.PI * i) / Math.max(1, n);
@@ -868,18 +1139,18 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
       this.graph!.addNode(node.id, {
         x,
         y,
-        size: (NODE_SIZES[node.type] || 10) * 0.75,
+        size: this.resolveNodeSize(node),
         color: this.resolveNodeColor(node),
-        label: this.truncateLabel(anyNode.label || anyNode.title || node.id, 20),
+        label: this.truncateLabel(anyNode.label || anyNode.title || node.id, 24),
+        highlighted: node.id === this.selectedNodeKey || node.id === this.linkSourceKey,
       });
       this.nodeMap.set(node.id, node);
+      mutated = true;
     });
 
-    // Ensure nodeMap is up-to-date for existing nodes too (may arrive with richer metadata)
+    // Refresh nodeMap for existing nodes too when expansion brings richer metadata
     for (const node of data.nodes) {
-      if (!this.nodeMap.has(node.id)) {
-        this.nodeMap.set(node.id, node);
-      }
+      this.nodeMap.set(node.id, node);
     }
 
     // Add only missing edges (same key scheme as updateGraph)
@@ -888,17 +1159,31 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
       const tgtKey = typeof link.target === 'string' ? link.target : (link.target as any).id;
       if (!this.graph.hasNode(srcKey) || !this.graph.hasNode(tgtKey)) continue;
       const edgeKey = link.id || `${srcKey}→${tgtKey}:${link.type}`;
+      this.edgeMap.set(edgeKey, link);
+      const visual = this.resolveEdgeVisual(link);
+      const edgeType = this.resolveSigmaEdgeType(link);
+      const edgeLabel = this.resolveEdgeLabel(link);
       if (this.graph.hasEdge(edgeKey)) {
-        this.graph.setEdgeAttribute(edgeKey, 'color', this.resolveEdgeColor(link));
-        this.graph.setEdgeAttribute(edgeKey, 'size', this.resolveEdgeSize(link));
+        const eAttrs = this.graph.getEdgeAttributes(edgeKey);
+        if (eAttrs['color'] !== visual.color || eAttrs['size'] !== visual.size || eAttrs['type'] !== edgeType || eAttrs['label'] !== edgeLabel) {
+          this.graph.mergeEdgeAttributes(edgeKey, {
+            color: visual.color,
+            size: visual.size,
+            type: edgeType,
+            label: edgeLabel,
+          });
+          mutated = true;
+        }
         continue;
       }
       try {
         this.graph.addEdgeWithKey(edgeKey, srcKey, tgtKey, {
-          color: this.resolveEdgeColor(link),
-          size: this.resolveEdgeSize(link),
-          type: 'line',
+          color: visual.color,
+          size: visual.size,
+          type: edgeType,
+          label: edgeLabel,
         });
+        mutated = true;
       } catch {
         // Duplicate edge key (possible if the edge exists under a different key) — skip
       }
@@ -906,10 +1191,14 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
 
     if (n > 0) {
       this.showEmptyState = false;
+      this.rebuildDataLegend(Array.from(this.nodeMap.values()), Array.from(this.edgeMap.values()));
       this.cdr.markForCheck();
     }
 
-    this.sigmaInstance.refresh();
+    if (mutated) {
+      this.applyRenderSettings(false);
+      this.refreshCanvas(false);
+    }
     this.applyPendingFocus();
   }
 
@@ -923,37 +1212,62 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
     if (!key || !this.graph || !this.sigmaInstance || !this.graph.hasNode(key)) return;
     const node = this.nodeMap.get(key);
     if (!node) return;
+    const prevSelected = this.selectedNodeKey;
     this.pendingFocusKey = null;
     this.selectedNodeKey = key;
-    this.refreshNodeColors();
+    this.selectedEdgeKey = null;
+    this.updateHighlightKeys([prevSelected, key]);
     // Display data is in the normalized frame the camera uses; refresh() has just updated it.
     const position = this.sigmaInstance.getNodeDisplayData(key);
     if (position) {
-      const camera = this.sigmaInstance.getCamera();
-      camera.animate({ x: position.x, y: position.y, ratio: Math.min(camera.ratio, 0.5) }, { duration: 400 });
+      this.runOutsideZone(() => {
+        const camera = this.sigmaInstance!.getCamera();
+        camera.animate({ x: position.x, y: position.y, ratio: Math.min(camera.ratio, 0.5) }, { duration: 400 });
+      });
     }
     Promise.resolve().then(() => this.ngZone.run(() => this.focused.emit(node)));
   }
 
   /**
-   * Circular layout: nodes at equal angles around a circle whose radius grows
-   * with sqrt(n) so small and large graphs both look spread out.
+   * Circular layout: groups nodes by NodeLevel + entity_type around a circle whose radius grows
+   * with sqrt(n). When adding incremental nodes to an already-populated graph, places them on an
+   * outer perimeter ring outside existing nodes so they don't overlap prior positions.
    */
   private computeCircularLayout(nodes: D3Node[]): Map<string, { x: number; y: number }> {
     const positions = new Map<string, { x: number; y: number }>();
     const n = nodes.length;
-    const radius = Math.max(200, Math.sqrt(n) * 60);
-    const jitterScale = radius * 0.08;
+    if (n === 0) return positions;
 
-    nodes.forEach((node, i) => {
+    // Group by node type & semantic entity_type for cleaner visual clustering (deterministic)
+    const ordered = nodes.slice().sort((a, b) => {
+      if (a.type !== b.type) return a.type < b.type ? -1 : 1;
+      const eta = String(a.metadata?.['entity_type'] || '');
+      const etb = String(b.metadata?.['entity_type'] || '');
+      if (eta !== etb) return eta < etb ? -1 : 1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+
+    let baseRadius = Math.max(200, Math.sqrt(n) * 60);
+    if (this.graph && this.graph.order > 0) {
+      let maxR = 0;
+      this.graph.forEachNode((_, attrs) => {
+        const x = (attrs['x'] as number) || 0;
+        const y = (attrs['y'] as number) || 0;
+        const r = Math.hypot(x, y);
+        if (r > maxR) maxR = r;
+      });
+      if (maxR > 0) {
+        baseRadius = Math.max(baseRadius, maxR + 90);
+      }
+    }
+    const jitterScale = baseRadius * 0.08;
+
+    ordered.forEach((node, i) => {
       const angle = (2 * Math.PI * i) / n;
-      // Deterministic jitter seeded by node id (was Math.random()). A random jitter
-      // re-positioned every node on every updateGraph() call, so the whole graph visibly
-      // jumped on each 5s auto-refresh / filter change even when nothing actually changed.
-      // Hashing the id keeps each node's jitter stable across refreshes.
+      // Deterministic jitter seeded by node id (FNV-1a) so layout is stable across refreshes.
       positions.set(node.id, {
-        x: Math.cos(angle) * radius + (this.hashToUnit(node.id, 1) - 0.5) * jitterScale,
-        y: Math.sin(angle) * radius + (this.hashToUnit(node.id, 2) - 0.5) * jitterScale,
+        x: Math.cos(angle) * baseRadius + (this.hashToUnit(node.id, 1) - 0.5) * jitterScale,
+        y: Math.sin(angle) * baseRadius + (this.hashToUnit(node.id, 2) - 0.5) * jitterScale,
       });
     });
 
@@ -1029,10 +1343,10 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
       if (v === false) return '#F44336';
       return '#9E9E9E';
     }
-    // 6. MFrag membership — accent color per unique MFrag name
+    // 6. MFrag membership — accent color per unique MFrag name (O(1) map lookup)
     if (this.mebnMfragMap && this.mebnMfragMap[node.id]) {
-      const idx = this.uniqueMfrags.indexOf(this.mebnMfragMap[node.id]);
-      return MFRAG_ACCENT_COLORS[Math.max(0, idx) % MFRAG_ACCENT_COLORS.length];
+      const idx = this.mfragIndexMap.get(this.mebnMfragMap[node.id]) ?? 0;
+      return MFRAG_ACCENT_COLORS[idx % MFRAG_ACCENT_COLORS.length];
     }
     // 7. Provenance-derived nodes — purple tint
     if (this.provenanceOverlayEnabled && this.isDerivedNode(node)) {
@@ -1040,42 +1354,71 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
     }
     // 8. Default: ENTITY nodes are colored by their semantic entity_type (stable palette hash),
     //    so the ontological type is visible at a glance; other node levels use the NodeLevel color.
+    let baseColor = NODE_COLORS[node.type] || '#999999';
     if (node.type === 'ENTITY') {
       const et = node.metadata?.['entity_type'];
       if (et) {
-        return COMMUNITY_PALETTE[Math.floor(this.hashToUnit(et, 0) * COMMUNITY_PALETTE.length) % COMMUNITY_PALETTE.length];
+        baseColor = COMMUNITY_PALETTE[Math.floor(this.hashToUnit(String(et), 0) * COMMUNITY_PALETTE.length) % COMMUNITY_PALETTE.length];
       }
     }
-    return NODE_COLORS[node.type] || '#999999';
+    // Stale nodes are visibly desaturated when no explicit overlay colors them
+    if (node.stale) {
+      return this.blendColor(baseColor, '#94a3b8', 0.55);
+    }
+    return baseColor;
+  }
+
+  private resolveNodeSize(node: D3Node): number {
+    const base = (NODE_SIZES[node.type] || 10) * 0.75;
+    const degree = typeof node.edgeCount === 'number' && node.edgeCount > 0 ? node.edgeCount : 0;
+    if (degree === 0) return base;
+    return base + Math.min(6, Math.log2(1 + degree) * 1.1);
+  }
+
+  private resolveSigmaEdgeType(link: D3Link): 'arrow' | 'line' {
+    return link.bidirectional === false ? 'arrow' : 'line';
+  }
+
+  private resolveEdgeLabel(link: D3Link): string {
+    if (link.relationType) return this.formatEdgeType(link.relationType);
+    if (link.label) return link.label;
+    return this.formatEdgeType(link.type);
+  }
+
+  private resolveEdgeVisual(link: D3Link): { color: string; size: number } {
+    const baseSize = Math.max(0.5, (link.weight || 1) * 1.5);
+    if (this.isProcessEvidenceEdge(link)) {
+      return { color: '#00acc1', size: Math.max(baseSize, 3.2) };
+    }
+    const overlay = this.reasoningLayerOverlayEnabled ? this.reasoningEdgeOverlay(link) : undefined;
+    let color: string | null = null;
+    let size = baseSize;
+    if (overlay) {
+      color = this.resolveReasoningOverlayColor(overlay);
+      if (overlay.inferredRelationship) {
+        size = Math.max(baseSize, 2.8);
+      } else {
+        size = Math.max(baseSize, 2.2);
+      }
+    }
+    if (!color) {
+      if (link.inferred) {
+        color = '#B388FF';
+      } else if (link.provenanceType === 'AMBIGUOUS') {
+        color = '#FFB300';
+      } else {
+        color = getEdgeTypeColor(link.type);
+      }
+    }
+    return { color, size };
   }
 
   private resolveEdgeColor(link: D3Link): string {
-    if (this.isProcessEvidenceEdge(link)) {
-      return '#00acc1';
-    }
-    if (this.reasoningLayerOverlayEnabled) {
-      const overlay = this.reasoningEdgeOverlay(link);
-      if (overlay) {
-        const color = this.resolveReasoningOverlayColor(overlay);
-        if (color) return color;
-      }
-    }
-    return link.inferred ? '#B388FF' : (EDGE_COLORS[link.type] || '#999999');
+    return this.resolveEdgeVisual(link).color;
   }
 
   private resolveEdgeSize(link: D3Link): number {
-    const baseSize = Math.max(0.5, (link.weight || 1) * 1.5);
-    if (this.isProcessEvidenceEdge(link)) {
-      return Math.max(baseSize, 3.2);
-    }
-    const overlay = this.reasoningLayerOverlayEnabled ? this.reasoningEdgeOverlay(link) : undefined;
-    if (overlay?.inferredRelationship) {
-      return Math.max(baseSize, 2.8);
-    }
-    if (overlay) {
-      return Math.max(baseSize, 2.2);
-    }
-    return baseSize;
+    return this.resolveEdgeVisual(link).size;
   }
 
   private isProcessEvidenceEdge(link: D3Link): boolean {
@@ -1083,23 +1426,19 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private reasoningEdgeOverlay(link: D3Link): ReasoningLayerVisualOverlay | undefined {
-    for (const key of this.reasoningEdgeLookupKeys(link)) {
-      const overlay = this.reasoningEdgeLayerMap.get(key);
-      if (overlay) return overlay;
+    if (this.reasoningEdgeLayerMap.size === 0) return undefined;
+    if (link.id) {
+      const direct = this.reasoningEdgeLayerMap.get(link.id);
+      if (direct) return direct;
     }
-    return undefined;
-  }
-
-  private reasoningEdgeLookupKeys(link: D3Link): string[] {
-    const keys: string[] = [];
-    if (link.id) keys.push(link.id);
     const srcKey = typeof link.source === 'string' ? link.source : (link.source as any)?.id;
     const tgtKey = typeof link.target === 'string' ? link.target : (link.target as any)?.id;
     if (srcKey && tgtKey && link.type) {
-      keys.push(`${srcKey}->${tgtKey}:${link.type}`);
-      keys.push(`${srcKey}→${tgtKey}:${link.type}`);
+      const arrowAscii = this.reasoningEdgeLayerMap.get(`${srcKey}->${tgtKey}:${link.type}`);
+      if (arrowAscii) return arrowAscii;
+      return this.reasoningEdgeLayerMap.get(`${srcKey}→${tgtKey}:${link.type}`);
     }
-    return keys;
+    return undefined;
   }
 
   private resolveReasoningOverlayColor(overlay: ReasoningLayerVisualOverlay): string | null {
@@ -1126,39 +1465,59 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
     return null;
   }
 
+  /**
+   * O(1) highlight update for selection / link-source transitions — updates only the affected
+   * nodes instead of scanning all V nodes and E edges on every click.
+   */
+  private updateHighlightKeys(keys: Array<string | null | undefined>): void {
+    if (!this.graph || !this.sigmaInstance) return;
+    const seen = new Set<string>();
+    for (const key of keys) {
+      if (!key || seen.has(key) || !this.graph.hasNode(key)) continue;
+      seen.add(key);
+      const d3Node = this.nodeMap.get(key);
+      if (!d3Node) continue;
+      const isLinkSource = key === this.linkSourceKey;
+      const highlighted = key === this.selectedNodeKey || isLinkSource;
+      const color = isLinkSource ? '#fbbf24' : this.resolveNodeColor(d3Node);
+      const attrs = this.graph.getNodeAttributes(key);
+      if (attrs['color'] !== color || !!attrs['highlighted'] !== highlighted) {
+        this.graph.mergeNodeAttributes(key, { color, highlighted });
+      }
+    }
+    this.refreshCanvas(true);
+  }
+
   private refreshNodeColors(): void {
     if (!this.graph || !this.sigmaInstance) return;
 
-    this.graph.forEachNode((nodeKey) => {
+    let mutated = false;
+    this.graph.forEachNode((nodeKey, attrs) => {
       const d3Node = this.nodeMap.get(nodeKey);
       if (!d3Node) return;
-      let color = this.resolveNodeColor(d3Node);
-
-      // Selection and link-source highlights override the overlay color
-      if (nodeKey === this.selectedNodeKey) {
-        this.graph!.setNodeAttribute(nodeKey, 'highlighted', true);
-        this.graph!.setNodeAttribute(nodeKey, 'color', color);
-      } else if (nodeKey === this.linkSourceKey) {
-        this.graph!.setNodeAttribute(nodeKey, 'highlighted', true);
-        this.graph!.setNodeAttribute(nodeKey, 'color', '#fbbf24');
-      } else {
-        this.graph!.setNodeAttribute(nodeKey, 'highlighted', false);
-        this.graph!.setNodeAttribute(nodeKey, 'color', color);
+      const isLinkSource = nodeKey === this.linkSourceKey;
+      const highlighted = nodeKey === this.selectedNodeKey || isLinkSource;
+      const color = isLinkSource ? '#fbbf24' : this.resolveNodeColor(d3Node);
+      if (attrs['color'] !== color || !!attrs['highlighted'] !== highlighted) {
+        this.graph!.mergeNodeAttributes(nodeKey, { color, highlighted });
+        mutated = true;
       }
     });
 
-    if (this.data?.links) {
-      for (const link of this.data.links) {
-        const srcKey = typeof link.source === 'string' ? link.source : (link.source as any).id;
-        const tgtKey = typeof link.target === 'string' ? link.target : (link.target as any).id;
-        const edgeKey = link.id || `${srcKey}→${tgtKey}:${link.type}`;
-        if (!this.graph.hasEdge(edgeKey)) continue;
-        this.graph.setEdgeAttribute(edgeKey, 'color', this.resolveEdgeColor(link));
-        this.graph.setEdgeAttribute(edgeKey, 'size', this.resolveEdgeSize(link));
+    // Iterate edgeMap so LOD-expanded edges are updated too (not just this.data.links)
+    for (const [edgeKey, link] of this.edgeMap.entries()) {
+      if (!this.graph.hasEdge(edgeKey)) continue;
+      const visual = this.resolveEdgeVisual(link);
+      const eAttrs = this.graph.getEdgeAttributes(edgeKey);
+      if (eAttrs['color'] !== visual.color || eAttrs['size'] !== visual.size) {
+        this.graph.mergeEdgeAttributes(edgeKey, { color: visual.color, size: visual.size });
+        mutated = true;
       }
     }
 
-    this.sigmaInstance.refresh();
+    if (mutated) {
+      this.refreshCanvas(true);
+    }
   }
 
   // ── Click / interaction handlers ──────────────────────────────────────────────
@@ -1166,6 +1525,10 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
   private handleNodeClick(nodeKey: string): void {
     const d3Node = this.nodeMap.get(nodeKey);
     if (!d3Node) return;
+
+    const prevSelected = this.selectedNodeKey;
+    const prevLinkSource = this.linkSourceKey;
+    const prevEdge = this.selectedEdgeKey;
 
     if (this.linkMode && this.linkSourceKey) {
       if (this.linkSourceKey !== nodeKey) {
@@ -1177,6 +1540,10 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
       this.linkSourceKey = nodeKey;
       this.linkSourceChanged.emit(d3Node);
     } else {
+      this.selectedEdgeKey = null;
+      if (prevEdge !== null) {
+        this.edgeSelected.emit(null);
+      }
       // Toggle selection
       if (this.selectedNodeKey === nodeKey) {
         this.selectedNodeKey = null;
@@ -1188,31 +1555,60 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
       this.cdr.markForCheck();
     }
 
-    this.refreshNodeColors();
+    this.updateHighlightKeys([prevSelected, this.selectedNodeKey, prevLinkSource, this.linkSourceKey]);
   }
 
-  // ── Zoom controls (public — called from template) ─────────────────────────────
+  private handleEdgeClick(edgeKey: string): void {
+    const link = this.edgeMap.get(edgeKey);
+    if (!link) return;
+    const prevNode = this.selectedNodeKey;
+    this.selectedNodeKey = null;
+    if (prevNode !== null) {
+      this.nodeSelected.emit(null);
+    }
+    if (this.selectedEdgeKey === edgeKey) {
+      this.selectedEdgeKey = null;
+      this.edgeSelected.emit(null);
+    } else {
+      this.selectedEdgeKey = edgeKey;
+      this.edgeSelected.emit(link);
+    }
+    this.updateHighlightKeys([prevNode]);
+    this.cdr.markForCheck();
+  }
+
+  // ── Zoom & display controls (public — called from template) ───────────────────
+
+  toggleEdgeLabels(): void {
+    this.showEdgeLabels = !this.showEdgeLabels;
+    this.applyRenderSettings(true);
+    this.cdr.markForCheck();
+  }
 
   zoomIn(): void {
     if (!this.sigmaInstance) return;
-    const cam = this.sigmaInstance.getCamera();
-    cam.animate({ ratio: cam.ratio / 1.3 }, { duration: 300 });
+    this.runOutsideZone(() => {
+      const cam = this.sigmaInstance!.getCamera();
+      cam.animate({ ratio: cam.ratio / 1.3 }, { duration: 300 });
+    });
   }
 
   zoomOut(): void {
     if (!this.sigmaInstance) return;
-    const cam = this.sigmaInstance.getCamera();
-    cam.animate({ ratio: cam.ratio * 1.3 }, { duration: 300 });
+    this.runOutsideZone(() => {
+      const cam = this.sigmaInstance!.getCamera();
+      cam.animate({ ratio: cam.ratio * 1.3 }, { duration: 300 });
+    });
   }
 
   resetZoom(): void {
     if (!this.sigmaInstance) return;
-    this.sigmaInstance.getCamera().animatedReset();
+    this.runOutsideZone(() => this.sigmaInstance!.getCamera().animatedReset());
   }
 
   fitToScreen(): void {
     if (!this.sigmaInstance) return;
-    this.sigmaInstance.getCamera().animatedReset();
+    this.runOutsideZone(() => this.sigmaInstance!.getCamera().animatedReset());
   }
 
   // ── Utility helpers ───────────────────────────────────────────────────────────
@@ -1234,12 +1630,76 @@ export class GraphCanvasComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private rebuildMfragIndex(): void {
+    this.mfragIndexMap.clear();
     if (!this.mebnMfragMap) {
       this.uniqueMfrags = [];
       return;
     }
-    const names = Object.values(this.mebnMfragMap);
-    this.uniqueMfrags = [...new Set(names)];
+    const unique: string[] = [];
+    for (const name of Object.values(this.mebnMfragMap)) {
+      if (!this.mfragIndexMap.has(name)) {
+        this.mfragIndexMap.set(name, unique.length);
+        unique.push(name);
+      }
+    }
+    this.uniqueMfrags = unique;
+  }
+
+  private rebuildCommunityLegend(): void {
+    if (!this.communityOverlayEnabled || !this.communityMap || this.communityMap.size === 0) {
+      this.visibleCommunityIds = [];
+      this.extraCommunityCount = 0;
+      return;
+    }
+    const counts = new Map<number, number>();
+    for (const cid of this.communityMap.values()) {
+      counts.set(cid, (counts.get(cid) || 0) + 1);
+    }
+    const sorted = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([cid]) => cid);
+    const MAX_LEGEND_COMMUNITIES = 8;
+    this.visibleCommunityIds = sorted.slice(0, MAX_LEGEND_COMMUNITIES);
+    this.extraCommunityCount = Math.max(0, sorted.length - MAX_LEGEND_COMMUNITIES);
+  }
+
+  private rebuildDataLegend(nodes: D3Node[], links: D3Link[]): void {
+    if (nodes.length === 0) {
+      this.visibleNodeTypes = [...this.nodeTypes];
+      this.visibleEdgeTypes = [...this.edgeTypes];
+      this.hasStaleNodes = false;
+      this.hasAmbiguousEdges = false;
+      this.hasDirectedEdges = false;
+      return;
+    }
+    const seenNodeTypes = new Set<NodeLevel>();
+    let stale = false;
+    for (const n of nodes) {
+      if (n.type) seenNodeTypes.add(n.type);
+      if (n.stale) stale = true;
+    }
+    this.visibleNodeTypes = Array.from(seenNodeTypes);
+    this.hasStaleNodes = stale;
+
+    const seenEdgeTypes = new Set<EdgeType>();
+    let ambiguous = false;
+    let directed = false;
+    for (const l of links) {
+      if (l.type) seenEdgeTypes.add(l.type);
+      if (l.provenanceType === 'AMBIGUOUS') ambiguous = true;
+      if (l.bidirectional === false) directed = true;
+    }
+    this.visibleEdgeTypes = seenEdgeTypes.size > 0 ? Array.from(seenEdgeTypes) : [...this.edgeTypes];
+    this.hasAmbiguousEdges = ambiguous;
+    this.hasDirectedEdges = directed;
+  }
+
+  getEdgeColor(edgeType: EdgeType): string {
+    return getEdgeTypeColor(edgeType);
+  }
+
+  communityColor(communityId: number): string {
+    return COMMUNITY_PALETTE[Math.abs(communityId) % COMMUNITY_PALETTE.length];
   }
 
   /**

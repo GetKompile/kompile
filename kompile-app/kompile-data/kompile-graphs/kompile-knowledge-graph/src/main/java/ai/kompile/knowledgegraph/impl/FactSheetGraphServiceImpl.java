@@ -641,6 +641,7 @@ public class FactSheetGraphServiceImpl implements FactSheetGraphService {
         Map<String, Object> d3Node = new HashMap<>();
         d3Node.put("id", node.getNodeId());
         d3Node.put("label", node.getTitle());
+        d3Node.put("title", node.getTitle());
         d3Node.put("type", node.getNodeType().name());
         d3Node.put("externalId", node.getExternalId());
         d3Node.put("childCount", node.getChildCount());
@@ -648,8 +649,59 @@ public class FactSheetGraphServiceImpl implements FactSheetGraphService {
         if (node.getDescription() != null) {
             d3Node.put("description", node.getDescription());
         }
+        if (node.getContentPreview() != null) {
+            d3Node.put("contentPreview", node.getContentPreview());
+        }
         if (node.getSourceType() != null) {
             d3Node.put("sourceType", node.getSourceType());
+        }
+        if (node.getParentId() != null) {
+            d3Node.put("parentId", node.getParentId());
+        }
+        if (node.getPathOrUrl() != null) {
+            d3Node.put("pathOrUrl", node.getPathOrUrl());
+        }
+        if (node.getConfidence() != null) {
+            d3Node.put("confidence", node.getConfidence());
+        }
+        if (node.getFactSheetId() != null) {
+            d3Node.put("factSheetId", node.getFactSheetId());
+        }
+        if (Boolean.TRUE.equals(node.getStale())) {
+            d3Node.put("stale", true);
+        }
+        if (node.getStaleAt() != null) {
+            d3Node.put("staleAt", node.getStaleAt().toString());
+        }
+        if (Boolean.TRUE.equals(node.getUserPinned())) {
+            d3Node.put("userPinned", true);
+        }
+        if (node.getOccurredAt() != null) {
+            d3Node.put("occurredAt", node.getOccurredAt().toString());
+        }
+        if (node.getCreatedAt() != null) {
+            d3Node.put("createdAt", node.getCreatedAt().toString());
+        }
+        if (node.getUpdatedAt() != null) {
+            d3Node.put("updatedAt", node.getUpdatedAt().toString());
+        }
+        if (node.getValidUntil() != null) {
+            d3Node.put("validUntil", node.getValidUntil().toString());
+        }
+        if (node.getLastVerifiedAt() != null) {
+            d3Node.put("lastVerifiedAt", node.getLastVerifiedAt().toString());
+        }
+        if (node.getObservedAt() != null) {
+            d3Node.put("observedAt", node.getObservedAt().toString());
+        }
+        if (node.getKgEmbeddingAlgorithm() != null) {
+            d3Node.put("kgEmbeddingAlgorithm", node.getKgEmbeddingAlgorithm().name());
+        }
+        if (node.getKgEmbeddingVersion() != null) {
+            d3Node.put("kgEmbeddingVersion", node.getKgEmbeddingVersion());
+        }
+        if (node.getKgEmbedding() != null || node.getVectorId() != null) {
+            d3Node.put("hasEmbedding", true);
         }
         // Parsed metadata so TABLE / structured nodes render in the fact-sheet graph view.
         d3Node.put("metadata", node.getMetadata());
@@ -679,6 +731,52 @@ public class FactSheetGraphServiceImpl implements FactSheetGraphService {
             String pt = edge.getProvenanceType().name();
             d3Edge.put("provenanceType", pt);
             d3Edge.put("inferred", "INFERRED".equals(pt));
+        }
+        if (edge.getProvenance() != null) {
+            d3Edge.put("provenance", edge.getProvenance());
+        }
+        if (edge.getConfidence() != null) {
+            d3Edge.put("confidence", edge.getConfidence());
+        }
+        if (edge.getSimilarityScore() != null) {
+            d3Edge.put("similarityScore", edge.getSimilarityScore());
+        }
+        if (Boolean.TRUE.equals(edge.getStale())) {
+            d3Edge.put("stale", true);
+        }
+        if (edge.getStaleAt() != null) {
+            d3Edge.put("staleAt", edge.getStaleAt().toString());
+        }
+        if (Boolean.TRUE.equals(edge.getUserPinned())) {
+            d3Edge.put("userPinned", true);
+        }
+        if (edge.getOccurredAt() != null) {
+            d3Edge.put("occurredAt", edge.getOccurredAt().toString());
+        }
+        if (edge.getCreatedAt() != null) {
+            d3Edge.put("createdAt", edge.getCreatedAt().toString());
+        }
+        if (edge.getComputedAt() != null) {
+            d3Edge.put("computedAt", edge.getComputedAt().toString());
+        }
+        if (edge.getValidUntil() != null) {
+            d3Edge.put("validUntil", edge.getValidUntil().toString());
+        }
+        if (edge.getLastVerifiedAt() != null) {
+            d3Edge.put("lastVerifiedAt", edge.getLastVerifiedAt().toString());
+        }
+        if (edge.getObservedAt() != null) {
+            d3Edge.put("observedAt", edge.getObservedAt().toString());
+        }
+        if (edge.getKgEmbeddingAlgorithm() != null) {
+            d3Edge.put("kgEmbeddingAlgorithm", edge.getKgEmbeddingAlgorithm().name());
+        }
+        if (edge.getKgEmbeddingVersion() != null) {
+            d3Edge.put("kgEmbeddingVersion", edge.getKgEmbeddingVersion());
+        }
+        Map<String, Object> edgeMetadata = edge.getMetadata();
+        if (edgeMetadata != null && !edgeMetadata.isEmpty()) {
+            d3Edge.put("metadata", edgeMetadata);
         }
         return d3Edge;
     }

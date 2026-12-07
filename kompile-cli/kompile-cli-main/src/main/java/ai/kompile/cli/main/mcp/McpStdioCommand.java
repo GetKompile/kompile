@@ -20,9 +20,11 @@ import ai.kompile.cli.common.agent.acp.McpToolsReady;
 import ai.kompile.cli.common.logs.LogPaths;
 import ai.kompile.cli.common.metrics.ModelUsageEvent;
 import ai.kompile.cli.common.metrics.ModelUsageScope;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionContext;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionLoader;
+import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.KompileService;
 import ai.kompile.cli.common.routing.KompileServiceEndpoints;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -1905,13 +1907,22 @@ public class McpStdioCommand implements Callable<Integer> {
         String crawlBaseUrl = baseUrl == null || baseUrl.isBlank()
                 ? null
                 : KompileServiceEndpoints.resolve(KompileService.CRAWL, baseUrl).baseUrl();
-        System.err.println(graphBaseUrl == null
+        CompanionModuleDetector.Status companionStatus = CompanionModuleDetector.detect();
+        String contextualIntelligenceUrl = CompanionModuleDetector.resolveContextualIntelligenceForCli(
+                baseUrl, InstalledCliExtensions.isLocalRuntimePresent(), companionStatus);
+        if (contextualIntelligenceUrl != null) {
+            System.err.println("[MCP] Detected Contextual Intelligence companion at "
+                    + contextualIntelligenceUrl + " (source: " + companionStatus.contextualIntelligenceSource() + ")");
+        }
+        System.err.println(graphBaseUrl == null && contextualIntelligenceUrl == null
                 ? "[MCP] Graph contracts use the in-process project archive"
-                : "[MCP] Graph contracts routed to " + graphBaseUrl
-                        + " (source: " + graphRoute.source() + ")");
+                : "[MCP] Graph contracts routed to "
+                        + (graphBaseUrl != null ? graphBaseUrl : contextualIntelligenceUrl)
+                        + " (source: " + (graphBaseUrl != null ? graphRoute.source() : companionStatus.contextualIntelligenceSource()) + ")");
 
         ToolExtensionLoader sharedTools = ToolExtensionLoader.builtins(new ToolExtensionContext(
-                om, baseUrl, graphBaseUrl, crawlBaseUrl, wd, ToolExtensionContext.Surface.MCP));
+                om, baseUrl, graphBaseUrl, crawlBaseUrl, contextualIntelligenceUrl,
+                wd, ToolExtensionContext.Surface.MCP));
 
         // Reuse SharedResourcePool to avoid duplicating registry/config construction
         // that the daemon path already consolidates. Saves ~35MB of redundant class loading.

@@ -51,6 +51,7 @@ export class AppComponent implements OnInit, OnDestroy {
   productMode = false;
   productError = '';
   harnessMode = false;
+  graphAvailable = false;
   private configSub?: Subscription;
   constructor(
     private readonly product: ProductChatContextService,
@@ -61,11 +62,13 @@ export class AppComponent implements OnInit, OnDestroy {
     if (this.configService) {
       this.configSub = this.configService.config$.subscribe(cfg => {
         this.harnessMode = cfg.mode === 'harness';
+        this.graphAvailable = Boolean(cfg.graphAvailable || cfg.contextualIntelligenceRunning);
       });
     }
     const configReady = this.configService?.configLoaded$
       ? firstValueFrom(this.configService.configLoaded$).then(cfg => {
           this.harnessMode = cfg.mode === 'harness';
+          this.graphAvailable = Boolean(cfg.graphAvailable || cfg.contextualIntelligenceRunning);
         }).catch(() => undefined)
       : Promise.resolve();
     try {
@@ -91,11 +94,16 @@ export class AppComponent implements OnInit, OnDestroy {
   ];
 
   private readonly harnessNavRoutes = new Set(['/chat', '/insights', '/processes', '/sources']);
+  private readonly contextualIntelligenceNavRoutes = new Set(['/fact-sheets', '/graph']);
 
   get visibleNavItems(): ShellNavItem[] {
-    return this.harnessMode
-      ? this.navItems.filter(item => this.harnessNavRoutes.has(item.route))
-      : this.navItems;
+    if (!this.harnessMode) {
+      return this.navItems;
+    }
+    return this.navItems.filter(item =>
+      this.harnessNavRoutes.has(item.route)
+      || (this.graphAvailable && this.contextualIntelligenceNavRoutes.has(item.route))
+    );
   }
 
   /**

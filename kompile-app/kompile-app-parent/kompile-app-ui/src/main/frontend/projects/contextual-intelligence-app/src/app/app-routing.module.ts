@@ -1,0 +1,47 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+import { NgModule } from '@angular/core';
+import { RouterModule, Routes } from '@angular/router';
+
+import { FactSheetPageComponent } from '@shared/components/fact-sheet-page/fact-sheet-page.component';
+import { GroundingConsolePanelComponent } from '@shared/components/grounding-console-panel/grounding-console-panel.component';
+import { GraphSimulatorComponent } from '@shared/components/graph-simulator/graph-simulator.component';
+import { WorkspacePageComponent } from './components/workspace-page/workspace-page.component';
+
+/**
+ * Contextual Intelligence routes — dedicated workspace for Graphs, Ontologies, Reasoning & Audit.
+ * Deliberately absent: /chat, /crawl, /developer, /agents, /enforcer.
+ */
+export const routes: Routes = [
+  { path: '', redirectTo: 'explore', pathMatch: 'full' },
+
+  // Primary nav tabs
+  { path: 'explore',     component: WorkspacePageComponent, data: { section: 'explore' },  title: 'Contextual Intelligence — Graphs' },
+  { path: 'ontology',    component: WorkspacePageComponent, data: { section: 'ontology' }, title: 'Contextual Intelligence — Ontologies' },
+  { path: 'reasoning',   component: WorkspacePageComponent, data: { section: 'reason' },   title: 'Contextual Intelligence — Reasoning' },
+  { path: 'audit',       component: WorkspacePageComponent, data: { section: 'audit' },    title: 'Contextual Intelligence — Audit' },
+  { path: 'fact-sheets', component: FactSheetPageComponent,                                title: 'Contextual Intelligence — Fact Sheets' },
+
+  // Direct deep-link routes (compatible with cross-persona links)
+  { path: 'graph',           component: WorkspacePageComponent, data: { section: 'explore' }, title: 'Contextual Intelligence — Graph' },
+  { path: 'knowledge-graph', component: WorkspacePageComponent, data: { section: 'explore' }, title: 'Contextual Intelligence — Knowledge Graph' },
+  { path: 'grounding',       component: GroundingConsolePanelComponent,                       title: 'Contextual Intelligence — Grounding' },
+  { path: 'graph-simulator', component: GraphSimulatorComponent,                              title: 'Contextual Intelligence — Simulator' },
+  { path: 'knowledge',       redirectTo: 'fact-sheets', pathMatch: 'full' },
+
+  { path: '**', redirectTo: 'explore' }
+];
+
+@NgModule({
+  imports: [RouterModule.forRoot(routes, { useHash: true })],
+  exports: [RouterModule]
+})
+export class AppRoutingModule {}

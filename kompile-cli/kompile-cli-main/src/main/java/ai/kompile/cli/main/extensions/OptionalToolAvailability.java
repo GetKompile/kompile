@@ -9,6 +9,8 @@
  */
 package ai.kompile.cli.main.extensions;
 
+import ai.kompile.cli.common.routing.CompanionModuleDetector;
+
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -25,6 +27,8 @@ public final class OptionalToolAvailability {
 
     public static final String LOCAL_RUNTIME_INSTALL_HINT =
             "kompile install local-runtime (or kompile sync <peer> --artifacts local-runtime)";
+    public static final String CONTEXTUAL_INTELLIGENCE_INSTALL_HINT =
+            "kompile install contextual-intelligence (then launch with 'kompile web --app contextual-intelligence')";
     public static final String MODEL_SERVING_INSTALL_HINT =
             "kompile install model-serving (or kompile sync <peer> --artifacts serving)";
 
@@ -106,6 +110,18 @@ public final class OptionalToolAvailability {
             return Optional.of("Tool '" + toolId + "' requires the local model runtime ('" + family
                     + "'). Install it with '" + LOCAL_RUNTIME_INSTALL_HINT + "' or '" + MODEL_SERVING_INSTALL_HINT
                     + "', or connect to a remote Kompile server with --url <server-url>.");
+        }
+        if ("builtin.graph".equals(family)) {
+            boolean ciInstalled = CompanionModuleDetector.detect().contextualIntelligenceInstalled();
+            if (ciInstalled) {
+                return Optional.of("Tool '" + toolId + "' requires a running Contextual Intelligence app or local runtime ('"
+                        + family + "'). Contextual Intelligence is installed — launch it with "
+                        + "'kompile web --app contextual-intelligence', set KOMPILE_CONTEXTUAL_INTELLIGENCE_URL, "
+                        + "or connect with --url <server-url>.");
+            }
+            return Optional.of("Tool '" + toolId + "' requires the Contextual Intelligence companion or local runtime ('"
+                    + family + "'). Install it with '" + CONTEXTUAL_INTELLIGENCE_INSTALL_HINT
+                    + "' or '" + LOCAL_RUNTIME_INSTALL_HINT + "', or connect with --url <server-url>.");
         }
         return Optional.of("Tool '" + toolId + "' requires the local embeddings/graph/crawl runtime ('" + family
                 + "') or a connected Kompile server. Install it with '" + LOCAL_RUNTIME_INSTALL_HINT

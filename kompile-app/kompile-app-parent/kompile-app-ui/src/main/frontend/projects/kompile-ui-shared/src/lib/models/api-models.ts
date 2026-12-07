@@ -3028,7 +3028,9 @@ export interface SubagentRoutesData {
  * {@code menu:"auth"} (from /auth) opens the Provider Accounts & Sign-In dialog.
  */
 export interface CommandEventData {
-  menu?: 'model' | 'thinking' | 'role' | 'fast' | 'ultracode' | 'reminders' | 'loops' | 'queue' | 'clear' | 'continue' | 'continue-trigger' | 'judge' | 'subagent-config' | 'failover' | 'session-config' | 'auth';
+  menu?: 'model' | 'thinking' | 'role' | 'fast' | 'ultracode' | 'reminders' | 'loops' | 'queue' | 'clear' | 'continue' | 'continue-trigger' | 'judge' | 'subagent-config' | 'failover' | 'session-config' | 'auth' | 'dashboard' | 'timeline';
+  /** The dashboard topic for {@code menu:"dashboard"} or {@code menu:"timeline"} outcomes. */
+  topic?: string;
   /** The Session configuration section a {@code menu:"session-config"} answer points at. */
   section?: string;
   /** /title: the chat's title; {@code renamed} marks an explicit rename the chat list applies. */
