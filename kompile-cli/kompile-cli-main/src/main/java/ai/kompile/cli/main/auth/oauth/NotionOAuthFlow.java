@@ -69,7 +69,7 @@ public final class NotionOAuthFlow implements OAuthProviderFlow {
 
     @Override
     public boolean supportsApiKey() {
-        return false;
+        return true;
     }
 
     @Override

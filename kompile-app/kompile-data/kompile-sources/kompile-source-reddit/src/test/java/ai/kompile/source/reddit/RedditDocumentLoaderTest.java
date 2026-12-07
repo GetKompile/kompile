@@ -225,6 +225,65 @@ class RedditDocumentLoaderTest {
     }
 
     @Test
+    void loadsPublicSubredditWithoutOauthUsingPublicFallback() throws Exception {
+        AtomicInteger seenAuthHeaders = new AtomicInteger();
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/r/LocalLLaMA/hot.json", exchange -> {
+            if (exchange.getRequestHeaders().getFirst("Authorization") != null) {
+                seenAuthHeaders.incrementAndGet();
+            }
+            respond(exchange, """
+                    {"data":{"after":null,"children":[{"kind":"t3","data":{
+                      "id":"pub1","name":"t3_pub1","subreddit":"LocalLLaMA","author":"researcher",
+                      "title":"Public Post","selftext":"Works without OAuth","score":99,
+                      "num_comments":0,"over_18":false,"created_utc":1700000200,
+                      "permalink":"/r/LocalLLaMA/comments/pub1/public_post/"
+                    }}]}}
+                    """);
+        });
+        server.start();
+        RedditDocumentLoader loader = new RedditDocumentLoader(
+                null, new ObjectMapper(), HttpClient.newHttpClient(),
+                "http://127.0.0.1:" + server.getAddress().getPort());
+
+        var docs = loader.load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.REDDIT)
+                .pathOrUrl("r/LocalLLaMA")
+                .metadata(Map.of("includeComments", false))
+                .build());
+
+        assertEquals(1, docs.size());
+        assertEquals(0, seenAuthHeaders.get());
+        assertTrue(docs.get(0).getText().contains("Works without OAuth"));
+    }
+
+    @Test
+    void loadsAuthenticatedHomeFeedWhenLocatorIsBlank() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/hot.json", exchange -> respond(exchange, """
+                {"data":{"after":null,"children":[{"kind":"t3","data":{
+                  "id":"home1","name":"t3_home1","subreddit":"java","author":"user",
+                  "title":"Frontpage Post","selftext":"Personalized feed","score":15,
+                  "num_comments":0,"over_18":false,"created_utc":1700000300,
+                  "permalink":"/r/java/comments/home1/frontpage_post/"
+                }}]}}
+                """));
+        server.start();
+        RedditDocumentLoader loader = new RedditDocumentLoader(
+                null, new ObjectMapper(), HttpClient.newHttpClient(),
+                "http://127.0.0.1:" + server.getAddress().getPort());
+
+        var docs = loader.load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.REDDIT)
+                .pathOrUrl("")
+                .metadata(Map.of("accessToken", "oauth-tok", "includeComments", false))
+                .build());
+
+        assertEquals(1, docs.size());
+        assertTrue(docs.get(0).getText().contains("Personalized feed"));
+    }
+
+    @Test
     void sinceFilterSkipsOlderRedditPosts() throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/r/java/new.json", exchange -> respond(exchange, """

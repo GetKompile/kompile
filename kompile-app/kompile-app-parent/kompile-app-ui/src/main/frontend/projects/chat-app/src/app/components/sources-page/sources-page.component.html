@@ -3,7 +3,7 @@
     <div>
       <h1>Harness Sources &amp; Peers</h1>
       <p class="subtitle">
-        Mix TLS peers, blob stores, local directories, and external harnesses to browse, search, pull, and write
+        Mix TLS peers, blob stores, local directories, external harnesses, and integrations (Obsidian, Reddit, Notion, Slack, Jira, Confluence, Google, OneDrive) to browse, search, pull, and write
         memories, transcripts, skills, roles, prompts, and configs.
       </p>
     </div>
@@ -62,7 +62,7 @@
         </div>
 
         <mat-card class="section-card">
-          <h2>Configured Sources</h2>
+          <h2>Configured &amp; Auto-Detected Sources</h2>
           <p class="muted small storage-default-hint">
             All components write to <strong>local disk by default</strong>. Toggle a component under <em>Default write target</em> on any writable peer or blob store to offload writes remotely and save disk space on this chat host (transcripts upload on session close and prune locally). If you need offline chat (for example with a local model), reset storage back to local.
           </p>
@@ -75,6 +75,7 @@
                 <div class="row-title">
                   <strong>{{ s.name }}</strong>
                   <span class="badge">{{ s.type }}</span>
+                  <span *ngIf="s.autoDetected" class="badge ok-badge">auto-detected</span>
                   <span class="badge muted-badge">{{ s.mode }}</span>
                   <span class="badge muted-badge">p={{ s.priority }}</span>
                   <span *ngIf="s.defaultWriteFor && s.defaultWriteFor.length > 0" class="badge write-override-badge">
@@ -87,7 +88,11 @@
                     {{ sourceHealthMap[s.name].ok ? 'healthy' : 'error' }}
                   </span>
                 </div>
-                <div class="muted small">ref: <code>{{ s.ref }}</code> <span *ngIf="s.prefix">· prefix: <code>{{ s.prefix }}</code></span></div>
+                <div class="muted small">
+                  ref: <code>{{ s.ref }}</code>
+                  <span *ngIf="s.prefix">· prefix: <code>{{ s.prefix }}</code></span>
+                  <span *ngIf="s.description">· {{ s.description }}</span>
+                </div>
                 <div class="chip-row">
                   <button type="button" class="comp-chip" *ngFor="let c of s.components" (click)="openInBrowser(s.name, c)">
                     {{ c }}
@@ -119,8 +124,9 @@
                 <button mat-stroked-button *ngIf="s.type !== 'github-releases'" (click)="openInBrowser(s.name)">Browse</button>
                 <button mat-stroked-button *ngIf="s.type !== 'github-releases'" (click)="pullItems(s.name, s.components, [], true)" [disabled]="busy || s.mode === 'write-only'">Pull</button>
                 <button mat-stroked-button (click)="testSource(s.name)" [disabled]="busy">Test</button>
-                <button mat-button (click)="toggleSourceEnabled(s)" [disabled]="busy">{{ s.enabled ? 'Disable' : 'Enable' }}</button>
-                <button mat-icon-button color="warn" (click)="removeSource(s.name)" [disabled]="busy" aria-label="Remove source">
+                <button mat-button *ngIf="s.autoDetected" (click)="pinAutoDetected(s)" [disabled]="busy">Pin</button>
+                <button mat-button *ngIf="!s.autoDetected" (click)="toggleSourceEnabled(s)" [disabled]="busy">{{ s.enabled ? 'Disable' : 'Enable' }}</button>
+                <button mat-icon-button *ngIf="!s.autoDetected" color="warn" (click)="removeSource(s.name)" [disabled]="busy" aria-label="Remove source">
                   <mat-icon>delete</mat-icon>
                 </button>
               </div>
@@ -229,8 +235,9 @@
               </mat-select>
             </mat-form-field>
             <mat-form-field appearance="outline">
-              <mat-label>Target Ref (peer, blob store, GitHub owner/repo, dir, or adapter)</mat-label>
-              <input matInput [(ngModel)]="newRef" placeholder="e.g. GetKompile/kompile, r2-archive, or /mnt/shared-kompile">
+              <mat-label>{{ newType === 'integration' ? 'Integration Ref (provider[:locator])' : 'Target Ref (peer, blob store, GitHub owner/repo, dir, adapter, or integration)' }}</mat-label>
+              <input matInput [(ngModel)]="newRef"
+                     [placeholder]="newType === 'integration' ? 'e.g. obsidian:work, reddit:r/LocalLLaMA, notion, discord:<guildId>, jira:https://site.atlassian.net|PROJ, gmail:label:inbox, erp:odoo:prod' : 'e.g. GetKompile/kompile, r2-archive, obsidian:work, or /mnt/shared-kompile'">
               <button mat-icon-button matSuffix type="button" (click)="browseDirectoryFor('sourceRef')" [disabled]="busy"
                 aria-label="Browse local directory" title="Browse host directories">
                 <mat-icon>folder_open</mat-icon>
@@ -238,7 +245,7 @@
             </mat-form-field>
             <mat-form-field appearance="outline">
               <mat-label>Mode</mat-label>
-              <mat-select [(ngModel)]="newMode" [disabled]="newType === 'external-harness' || newType === 'github-releases'">
+              <mat-select [(ngModel)]="newMode" [disabled]="newType === 'external-harness' || newType === 'github-releases' || newType === 'integration'">
                 <mat-option value="read-write">read-write</mat-option>
                 <mat-option value="read-only">read-only</mat-option>
                 <mat-option value="write-only">write-only</mat-option>
@@ -257,7 +264,7 @@
             <span class="small muted">Components:</span>
             <mat-checkbox *ngFor="let c of allComponents" [(ngModel)]="newComponents[c]">{{ c }}</mat-checkbox>
           </div>
-          <div class="checkbox-row" *ngIf="newMode !== 'read-only' && newType !== 'external-harness' && newType !== 'github-releases'">
+          <div class="checkbox-row" *ngIf="newMode !== 'read-only' && newType !== 'external-harness' && newType !== 'github-releases' && newType !== 'integration'">
             <span class="small muted">Optional remote write overrides (default = local disk):</span>
             <mat-checkbox *ngFor="let c of writableOverrideComponents" [(ngModel)]="newDefaultWriteFor[c]">{{ c }}</mat-checkbox>
           </div>

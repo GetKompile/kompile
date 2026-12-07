@@ -80,7 +80,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     'memories', 'transcripts', 'skills', 'roles',
     'prompts', 'provider-skills', 'agents', 'config', 'extensions'
   ];
-  readonly sourceTypes = ['peer', 'blob-store', 'github-releases', 'local-dir', 'external-harness'];
+  readonly sourceTypes = ['peer', 'blob-store', 'github-releases', 'local-dir', 'external-harness', 'integration'];
   readonly catalogKindOptions = ['all', 'local-runtime', 'backend-libs', 'extension', 'distribution'];
 
   // Source-backed runtimes & extensions catalog panel
@@ -334,11 +334,14 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     this.api.status(silent).pipe(finalize(() => { if (!silent) this.loading = false; })).subscribe({
       next: res => {
         this.sources = res.sources || [];
-        this.discovered = (res.discovered || []).filter(d => !d.alreadyAttached);
+        this.discovered = (res.discovered || []).filter(d => !d.alreadyAttached && !d.autoDetected);
         this.defaultWriteTargets = res.defaultWriteTargets || {};
         this.offlineStorageNotice = res.offlineStorageNotice || '';
         if (this.browseSource === 'local' && this.sources.length > 0) {
           this.browseSource = this.sources[0].name;
+          if (this.sources[0].components?.length > 0 && !this.sources[0].components.includes(this.browseComponent)) {
+            this.browseComponent = this.sources[0].components[0];
+          }
         }
       },
       error: err => { if (!silent) this.error = this.errMsg(err, 'Could not load harness sources.'); }
@@ -445,7 +448,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     this.busy = true;
     this.error = '';
     const isGitHub = this.newType === 'github-releases';
-    const isReadOnly = isGitHub || this.newType === 'external-harness' || this.newMode === 'read-only';
+    const isIntegration = this.newType === 'integration';
+    const isReadOnly = isGitHub || isIntegration || this.newType === 'external-harness' || this.newMode === 'read-only';
     const defaultWrites = isReadOnly
       ? []
       : this.writableOverrideComponents.filter(c => this.newDefaultWriteFor[c]);
@@ -453,8 +457,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       name: this.newName.trim(),
       type: this.newType,
       ref: this.newRef.trim(),
-      mode: isGitHub ? 'read-only' : this.newMode,
-      components: isGitHub ? ['extensions'] : (picked.length > 0 ? picked : ['memories', 'transcripts']),
+      mode: isGitHub || isIntegration ? 'read-only' : this.newMode,
+      components: isGitHub ? ['extensions'] : (isIntegration ? ['memories'] : (picked.length > 0 ? picked : ['memories', 'transcripts'])),
       priority: this.newPriority,
       prefix: this.newPrefix.trim() || undefined,
       ...(defaultWrites.length > 0 ? { defaultWriteFor: defaultWrites } : {})
@@ -473,7 +477,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
 
   canOverrideWrites(src: HarnessSourceEntry): boolean {
     return src.enabled && src.mode !== 'read-only'
-      && src.type !== 'external-harness' && src.type !== 'github-releases';
+      && src.type !== 'external-harness' && src.type !== 'github-releases' && src.type !== 'integration';
   }
 
   isDefaultWriteTarget(src: HarnessSourceEntry, component: string): boolean {
@@ -558,9 +562,35 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     });
   }
 
+  pinAutoDetected(src: HarnessSourceEntry): void {
+    this.busy = true;
+    this.api.addSource({
+      name: src.name,
+      type: src.type,
+      ref: src.ref,
+      mode: src.mode || 'read-only',
+      components: src.components,
+      priority: src.priority,
+      description: src.description
+    }).pipe(finalize(() => this.busy = false)).subscribe({
+      next: () => {
+        this.notify(`Pinned '${src.name}' to sources.json`);
+        this.refreshAll();
+      },
+      error: err => this.error = this.errMsg(err, 'Could not pin source.')
+    });
+  }
+
   openInBrowser(sourceName: string, component?: string): void {
     this.browseSource = sourceName;
-    if (component) this.browseComponent = component;
+    if (component) {
+      this.browseComponent = component;
+    } else {
+      const target = this.sources.find(s => s.name === sourceName);
+      if (target && target.components?.length > 0 && !target.components.includes(this.browseComponent)) {
+        this.browseComponent = target.components[0];
+      }
+    }
     this.browseOffset = 0;
     this.activeTab = 1;
     this.loadBrowseItems(true);

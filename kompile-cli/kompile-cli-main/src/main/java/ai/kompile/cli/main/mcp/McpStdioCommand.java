@@ -311,9 +311,22 @@ public class McpStdioCommand implements Callable<Integer> {
     /** Fatal asynchronous initialization failure surfaced to tools/list and tools/call. */
     private volatile String toolInitializationFailure;
 
-    /** Where this engine's JSON-RPC messages go: the stdio pipe, or a subagent's HTTP session. */
+    private static final Set<String> SUPPORTED_MCP_PROTOCOL_VERSIONS = Set.of(
+            "2024-11-05", "2025-03-26", "2025-06-18");
+
+    static String negotiateProtocolVersion(JsonNode params) {
+        if (params != null) {
+            String requested = params.path("protocolVersion").asText("");
+            if (SUPPORTED_MCP_PROTOCOL_VERSIONS.contains(requested)) {
+                return requested;
+            }
+        }
+        return "2024-11-05";
+    }
+
+    /** Where this engine's JSON-RPC messages go: the stdio pipe, or an HTTP session. */
     @FunctionalInterface
-    interface Outbound {
+    public interface Outbound {
         void send(JsonNode message) throws IOException;
     }
 
@@ -909,6 +922,47 @@ public class McpStdioCommand implements Callable<Integer> {
     }
 
     /**
+     * Opens a standalone MCP session engine (used by {@link McpHttpServer} for
+     * {@code kompile serve --port <port>}) backed by the exact same tool registry,
+     * enforcer, memory, and schema compaction pipeline as {@code kompile mcp-stdio}.
+     */
+    public static McpHttpSubagentHost.Engine openHttpEngine(
+            Path workingDir,
+            String profile,
+            String schemaLevel,
+            String baseUrl,
+            String graphUrl,
+            Outbound sink) throws Exception {
+        McpStdioCommand engine = new McpStdioCommand();
+        engine.workDir = workingDir.toAbsolutePath().normalize().toString();
+        engine.profile = (profile != null && !profile.isBlank()) ? profile : "full";
+        engine.schemaLevel = (schemaLevel != null && !schemaLevel.isBlank()) ? schemaLevel : "compact";
+        engine.baseUrl = (baseUrl != null && !baseUrl.isBlank()) ? baseUrl : null;
+        engine.graphUrl = (graphUrl != null && !graphUrl.isBlank()) ? graphUrl : null;
+        engine.ownsProcess = false;
+        engine.om = JsonUtils.standardMapper();
+        engine.outbound = sink;
+        engine.transcriptId = resolveTranscriptId(null);
+        try {
+            engine.startEngine(workingDir.toAbsolutePath().normalize());
+        } catch (Exception e) {
+            engine.closeSubagentEngine();
+            throw e;
+        }
+        return new McpHttpSubagentHost.Engine() {
+            @Override
+            public void dispatch(JsonNode message) {
+                engine.dispatch(message);
+            }
+
+            @Override
+            public void close() {
+                engine.closeSubagentEngine();
+            }
+        };
+    }
+
+    /**
      * A new engine serving one delegated agent from inside this process. It gets its own
      * tools, session tracking and coordination identity, as the server process it
      * replaces had, and is built and run under the identity the agent was launched with.
@@ -993,7 +1047,7 @@ public class McpStdioCommand implements Callable<Integer> {
             switch (method) {
                 case "initialize" -> {
                     ObjectNode initResult = om.createObjectNode();
-                    initResult.put("protocolVersion", "2024-11-05");
+                    initResult.put("protocolVersion", negotiateProtocolVersion(params));
                     ObjectNode caps = initResult.putObject("capabilities");
                     // Tools with listChanged=false — Claude Code drops the MCP connection
                     // when it receives tools/list_changed notifications, so we disable the capability.
@@ -2097,6 +2151,7 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new GcTool(om), om, wd);
         registerCliTool(tools, new BlobStoreTool(om), om, wd);
         registerCliTool(tools, new SourcesTool(), om, wd);
+        registerCliTool(tools, new ai.kompile.cli.main.chat.tools.IntegrationsTool(baseUrl), om, wd);
         registerCliTool(tools, new IncidentTool(), om, wd);
 
         // ── Config tools ──────────────────────────────────────────────────

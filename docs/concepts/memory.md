@@ -25,7 +25,7 @@ Inside each scope, Kompile's `memory` tool supports **three complementary layers
 3. **Memory knowledge graph (`create_entity`, `create_relation`, `add_observation`, `delete_*`, `read_graph`, `search_nodes`, `open_nodes`)** — implements the standard MCP memory-graph API against `graph.jsonl` for structured entity/relation facts.
 
 > [!NOTE]
-> **Cross-agent portability:** `memory action=search` searches across project and global Kompile memory **plus** Claude, Codex, Gemini/AGY, Qwen, and OpenCode project memory directories together (and optionally paired peers via `include_peers=true` or remote harness sources via `include_sources=true`). On Antigravity (`agy`), `kompile-brain-guard` intentionally blocks direct reads/writes to `~/.gemini/antigravity-cli/brain` so all durable knowledge stays unified in Kompile's `memory` store.
+> **Cross-harness memory discovery (`discover_harnesses`, `read_harness`, `import_harness`, `scan_providers`):** Kompile's `memory` tool automatically discovers and searches read-only third-party harness memories across **Hermes** (`~/.hermes/memories/` + `~/.hermes/profiles/*/memories/` + `$HERMES_HOME`), **Claude Code** (`~/.claude/projects/<project>/memory/`, `~/.claude/CLAUDE.md`, `CLAUDE.md`, `$CLAUDE_CONFIG_DIR`), **Codex** (`~/.codex/memories/`, `~/.codex/AGENTS.md`, `.codex/memory`, `$CODEX_HOME`), **Antigravity (`agy`)** (`~/.gemini/antigravity-cli/{knowledge,brain}` + Desktop `~/.gemini/antigravity/{knowledge,brain}` + `.agent/rules`, `$AGY_HOME`), plus Gemini, Qwen, and OpenCode — strictly skipping credential/auth/settings files, `.system_generated/`, and `scratch/`. Use `action="discover_harnesses"` to list detected harnesses, `action="read_harness"` to read any file directly, `action="import_harness"` to pull a file into Kompile's typed memory, or pass `include_harnesses=true` to `action="recall"` (and optionally `include_peers=true` / `include_sources=true` for remote sync). On Antigravity (`agy`), `kompile-brain-guard` blocks direct file-tool reads/writes to `~/.gemini/antigravity-cli/brain` so all durable writes stay unified in Kompile's `memory` store.
 
 ---
 
@@ -127,6 +127,8 @@ Long-lived repositories accumulate hundreds of memories over months. Kompile pre
 
 ## Next steps
 
+- **[Using Kompile as a Memory Layer for Other Harnesses](./memory-layer-for-other-harnesses.md)** — exposing Kompile memory, `.kgraph` facts, and workspace connectors to external harnesses over standard MCP
+- **[Connecting Hermes Agent to Kompile](../getting-started/hermes-memory-layer.md)** — step-by-step Hermes `config.yaml`, `kompile serve --port`, and verification prompts
 - **[Why Kompile Is Opinionated](./opinionated-harness.md)** — how memory fits alongside the Enforcer, Judge, Subagents, and Auditing
 - **[The Enforcer](./enforcer.md)** — configuring `/enforcer memory` and other deterministic guardrails
 - **[File Context, Notes & Activity](../coding/file-context.md)** — file-scoped notes (`file_note`) vs project memory

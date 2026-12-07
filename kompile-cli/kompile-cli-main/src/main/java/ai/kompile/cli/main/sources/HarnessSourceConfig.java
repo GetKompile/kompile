@@ -48,9 +48,10 @@ public final class HarnessSourceConfig {
     public static final String TYPE_LOCAL_DIR = "local-dir";
     public static final String TYPE_EXTERNAL_HARNESS = "external-harness";
     public static final String TYPE_GITHUB_RELEASES = "github-releases";
+    public static final String TYPE_INTEGRATION = "integration";
 
     public static final Set<String> VALID_TYPES = Set.of(
-            TYPE_PEER, TYPE_BLOB_STORE, TYPE_LOCAL_DIR, TYPE_EXTERNAL_HARNESS, TYPE_GITHUB_RELEASES);
+            TYPE_PEER, TYPE_BLOB_STORE, TYPE_LOCAL_DIR, TYPE_EXTERNAL_HARNESS, TYPE_GITHUB_RELEASES, TYPE_INTEGRATION);
 
     public static final String MODE_READ_WRITE = "read-write";
     public static final String MODE_READ_ONLY = "read-only";
@@ -113,9 +114,10 @@ public final class HarnessSourceConfig {
         if ("dir".equals(norm) || "local".equals(norm) || "filesystem".equals(norm) || "fs".equals(norm)) return TYPE_LOCAL_DIR;
         if ("harness".equals(norm) || "external".equals(norm) || "chat-source".equals(norm)) return TYPE_EXTERNAL_HARNESS;
         if ("github".equals(norm) || "gh-releases".equals(norm) || "releases".equals(norm)) return TYPE_GITHUB_RELEASES;
+        if ("connector".equals(norm) || "external-integration".equals(norm) || "workspace".equals(norm)) return TYPE_INTEGRATION;
         if (VALID_TYPES.contains(norm)) return norm;
         throw new IllegalArgumentException("Unknown source type: " + raw
-                + " (expected: peer, blob-store, local-dir, external-harness, github-releases)");
+                + " (expected: peer, blob-store, local-dir, external-harness, github-releases, integration)");
     }
 
     public static String normalizeMode(String raw) {

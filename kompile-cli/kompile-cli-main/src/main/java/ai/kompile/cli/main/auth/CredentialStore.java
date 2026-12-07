@@ -58,6 +58,8 @@ public final class CredentialStore {
             PosixFilePermission.OWNER_WRITE);
     private static final Set<String> OAUTH_RESERVED_FIELDS = Set.of(
             "type", "access", "refresh", "expires");
+    private static final Set<String> API_KEY_RESERVED_FIELDS = Set.of(
+            "type", "key");
     private static final Map<Path, ReentrantLock> JVM_LOCKS = new ConcurrentHashMap<>();
 
     private final Path authPath;
@@ -756,7 +758,18 @@ public final class CredentialStore {
         String type = requiredText(node, "type", context);
         try {
             if (ManagedCredential.API_KEY.equals(type)) {
-                return ManagedCredential.apiKey(requiredText(node, "key", context));
+                Map<String, String> metadata = new LinkedHashMap<>();
+                var metadataFields = node.fields();
+                while (metadataFields.hasNext()) {
+                    Map.Entry<String, JsonNode> metadataEntry = metadataFields.next();
+                    if (!API_KEY_RESERVED_FIELDS.contains(metadataEntry.getKey())
+                            && metadataEntry.getValue() != null
+                            && metadataEntry.getValue().isValueNode()
+                            && !metadataEntry.getValue().isNull()) {
+                        metadata.put(metadataEntry.getKey(), metadataEntry.getValue().asText());
+                    }
+                }
+                return ManagedCredential.apiKey(requiredText(node, "key", context), metadata);
             }
             if (ManagedCredential.OAUTH.equals(type)) {
                 JsonNode expiresNode = node.get("expires");
@@ -835,6 +848,11 @@ public final class CredentialStore {
         node.put("type", credential.getType());
         if (credential.isApiKey()) {
             node.put("key", credential.getKey());
+            credential.getMetadata().forEach((key, value) -> {
+                if (!API_KEY_RESERVED_FIELDS.contains(key)) {
+                    node.put(key, value);
+                }
+            });
             return;
         }
         node.put("access", credential.getAccess());

@@ -38,6 +38,7 @@ import java.util.regex.Pattern;
 public class RedditDocumentLoader implements DocumentLoader {
 
     private static final String API_BASE = "https://oauth.reddit.com";
+    private static final String PUBLIC_API_BASE = "https://www.reddit.com";
     private static final String DEFAULT_USER_AGENT = "Kompile/0.1 (Reddit source integration)";
     private static final int MAX_REQUEST_ATTEMPTS = 3;
     private static final Set<String> SORT_TYPES =
@@ -90,19 +91,32 @@ public class RedditDocumentLoader implements DocumentLoader {
         }
         Map<String, Object> metadata = descriptor.getMetadata() == null
                 ? Map.of() : descriptor.getMetadata();
-        Optional<String> explicitPostId = extractPostId(descriptor.getPathOrUrl());
-        String subreddit = explicitPostId.isPresent()
+        String rawLocator = descriptor.getPathOrUrl() == null ? "" : descriptor.getPathOrUrl().trim();
+        boolean frontpageFeed = rawLocator.isEmpty()
+                || "home".equalsIgnoreCase(rawLocator)
+                || "frontpage".equalsIgnoreCase(rawLocator)
+                || "me".equalsIgnoreCase(rawLocator);
+        Optional<String> explicitPostId = frontpageFeed ? Optional.empty() : extractPostId(rawLocator);
+        String subreddit = (frontpageFeed || explicitPostId.isPresent())
                 ? null
-                : normalizeSubreddit(descriptor.getPathOrUrl());
+                : normalizeSubreddit(rawLocator);
         Optional<String> explicitToken = text(metadata, "accessToken");
         TokenAccess tokenAccess = explicitToken
                 .map(TokenAccess::fixed)
                 .orElseGet(() -> TokenAccess.managed(oauthService));
         String initialToken = tokenAccess.token();
+        boolean allowPublicFallback = booleanValue(metadata.get("allowPublicFallback"), true);
+        boolean publicMode = false;
         if (initialToken == null || initialToken.isBlank()) {
-            throw new IllegalArgumentException(
-                    "Reddit requires a connected Reddit OAuth account or metadata.accessToken");
+            if (allowPublicFallback && !frontpageFeed && (explicitPostId.isPresent() || subreddit != null)) {
+                publicMode = true;
+                tokenAccess = TokenAccess.publicAnonymous();
+            } else {
+                throw new IllegalArgumentException(
+                        "Reddit requires a connected Reddit OAuth account or metadata.accessToken");
+            }
         }
+        String effectiveBase = publicMode && API_BASE.equals(apiBase) ? PUBLIC_API_BASE : apiBase;
         String sort = text(metadata, "sortType").orElse("hot").toLowerCase(Locale.ROOT);
         if (!SORT_TYPES.contains(sort)) throw new IllegalArgumentException("Unsupported Reddit sortType: " + sort);
         String time = text(metadata, "timePeriod").orElse("week").toLowerCase(Locale.ROOT);
@@ -118,18 +132,18 @@ public class RedditDocumentLoader implements DocumentLoader {
         Instant since = parseSinceInstant(metadata.get("since"));
 
         if (explicitPostId.isPresent()) {
-            return loadSinglePost(explicitPostId.get(), tokenAccess, userAgent,
+            return loadSinglePost(effectiveBase, explicitPostId.get(), tokenAccess, userAgent,
                     includeComments, commentDepth, commentLimit,
                     descriptor.getCollectionName(), descriptor.getSourceId(), progressCallback);
         }
 
         List<Document> documents = new ArrayList<>();
         String after = null;
-        report(progressCallback, 2, "Discovering r/" + subreddit + " posts");
+        report(progressCallback, 2, frontpageFeed ? "Discovering Reddit home feed posts" : "Discovering r/" + subreddit + " posts");
         while (documents.size() < postLimit) {
             int limit = Math.min(100, postLimit - documents.size());
             JsonNode listing = getJson(listingUrl(
-                    subreddit, sort, time, searchQuery, limit, after), tokenAccess, userAgent);
+                    effectiveBase, subreddit, sort, time, searchQuery, limit, after), tokenAccess, userAgent);
             JsonNode children = listing.path("data").path("children");
             if (!children.isArray() || children.isEmpty()) break;
             for (JsonNode child : children) {
@@ -145,7 +159,7 @@ public class RedditDocumentLoader implements DocumentLoader {
                 List<Comment> comments = List.of();
                 if (includeComments && commentLimit != 0) {
                     try {
-                        comments = fetchComments(post.path("id").asText(), tokenAccess, userAgent,
+                        comments = fetchComments(effectiveBase, post.path("id").asText(), tokenAccess, userAgent,
                                 commentDepth, commentLimit);
                     } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
@@ -172,6 +186,7 @@ public class RedditDocumentLoader implements DocumentLoader {
     }
 
     private List<Document> loadSinglePost(
+            String baseUrl,
             String postId,
             TokenAccess tokenAccess,
             String userAgent,
@@ -182,7 +197,7 @@ public class RedditDocumentLoader implements DocumentLoader {
             String sourceId,
             Consumer<LoaderProgress> progressCallback) throws Exception {
         report(progressCallback, 10, "Loading Reddit thread " + postId);
-        JsonNode response = getJson(apiBase + "/comments/" + encode(postId)
+        JsonNode response = getJson(baseUrl + "/comments/" + encode(postId)
                 + ".json?raw_json=1&sort=top&depth=" + commentDepth
                 + "&limit=" + (includeComments ? commentLimit : 0),
                 tokenAccess, userAgent);
@@ -241,12 +256,13 @@ public class RedditDocumentLoader implements DocumentLoader {
     }
 
     private List<Comment> fetchComments(
+            String baseUrl,
             String postId,
             TokenAccess tokenAccess,
             String userAgent,
             int depth,
             int limit) throws Exception {
-        JsonNode response = getJson(apiBase + "/comments/" + encode(postId)
+        JsonNode response = getJson(baseUrl + "/comments/" + encode(postId)
                 + ".json?raw_json=1&sort=top&depth=" + depth + "&limit=" + limit,
                 tokenAccess, userAgent);
         if (!response.isArray() || response.size() < 2) return List.of();
@@ -333,16 +349,18 @@ public class RedditDocumentLoader implements DocumentLoader {
         IOException lastFailure = null;
         boolean authenticationRetried = false;
         for (int attempt = 1; attempt <= MAX_REQUEST_ATTEMPTS; attempt++) {
-            String accessToken = tokenAccess.token();
-            if (accessToken == null || accessToken.isBlank()) {
-                throw new IOException("Reddit OAuth connection is no longer usable");
-            }
-            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(url))
                     .timeout(Duration.ofSeconds(60))
                     .header("Accept", "application/json")
-                    .header("Authorization", "Bearer " + accessToken)
-                    .header("User-Agent", userAgent)
-                    .GET().build();
+                    .header("User-Agent", userAgent);
+            if (!tokenAccess.anonymous()) {
+                String accessToken = tokenAccess.token();
+                if (accessToken == null || accessToken.isBlank()) {
+                    throw new IOException("Reddit OAuth connection is no longer usable");
+                }
+                reqBuilder.header("Authorization", "Bearer " + accessToken);
+            }
+            HttpRequest request = reqBuilder.GET().build();
             HttpResponse<String> response;
             try {
                 response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
@@ -386,16 +404,23 @@ public class RedditDocumentLoader implements DocumentLoader {
     }
 
     private String listingUrl(
+            String baseUrl,
             String subreddit,
             String sort,
             String time,
             String searchQuery,
             int limit,
             String after) {
-        StringBuilder url = new StringBuilder(apiBase).append("/r/").append(encode(subreddit));
+        StringBuilder url = new StringBuilder(baseUrl);
+        if (subreddit != null && !subreddit.isBlank()) {
+            url.append("/r/").append(encode(subreddit));
+        }
         if (searchQuery != null && !searchQuery.isBlank()) {
-            url.append("/search.json?q=").append(encode(searchQuery))
-                    .append("&restrict_sr=1&sort=").append(encode(sort));
+            url.append("/search.json?q=").append(encode(searchQuery));
+            if (subreddit != null && !subreddit.isBlank()) {
+                url.append("&restrict_sr=1");
+            }
+            url.append("&sort=").append(encode(sort));
         } else {
             url.append('/').append(encode(sort)).append(".json?");
         }
@@ -461,13 +486,17 @@ public class RedditDocumentLoader implements DocumentLoader {
     private record Comment(String id, String author, String body, int score) {
     }
 
-    private record TokenAccess(String fixedToken, OAuthConnectionService oauthService) {
+    private record TokenAccess(String fixedToken, OAuthConnectionService oauthService, boolean anonymous) {
         static TokenAccess fixed(String token) {
-            return new TokenAccess(token, null);
+            return new TokenAccess(token, null, false);
         }
 
         static TokenAccess managed(OAuthConnectionService oauthService) {
-            return new TokenAccess(null, oauthService);
+            return new TokenAccess(null, oauthService, false);
+        }
+
+        static TokenAccess publicAnonymous() {
+            return new TokenAccess(null, null, true);
         }
 
         boolean managed() {

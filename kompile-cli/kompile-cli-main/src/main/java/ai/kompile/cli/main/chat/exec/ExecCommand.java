@@ -97,6 +97,26 @@ public class ExecCommand implements Callable<Integer> {
 
     @Override
     public Integer call() {
+        return run(promptParts, sessionId, continueLast, resumeSessionId, agentName,
+                model, quiet, json, outputLastMessage, cwd, timeoutSeconds);
+    }
+
+    /**
+     * Executes Kompile's headless agentic loop with the given options. Shared by
+     * {@code kompile exec} and the top-level {@code kompile -p/--prompt} shorthand.
+     */
+    public static int run(
+            List<String> promptParts,
+            String sessionId,
+            boolean continueLast,
+            String resumeSessionId,
+            String agentName,
+            String model,
+            boolean quiet,
+            boolean json,
+            String outputLastMessage,
+            String cwd,
+            long timeoutSeconds) {
         if (quiet && json) {
             System.err.println("--quiet and --json cannot be combined.");
             return 2;
@@ -140,11 +160,13 @@ public class ExecCommand implements Callable<Integer> {
                 : quiet ? HeadlessAgentRunner.OutputMode.QUIET
                 : HeadlessAgentRunner.OutputMode.TEXT;
 
+        String effectiveAgent = (agentName != null && !agentName.isBlank()) ? agentName : "coder";
+
         HeadlessAgentRunner.Options opts = new HeadlessAgentRunner.Options(
                 prompt,
                 resolvedSession,
                 resume,
-                agentName,
+                effectiveAgent,
                 blankToNull(model),
                 mode,
                 workDir,

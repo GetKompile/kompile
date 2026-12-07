@@ -131,6 +131,7 @@ export default defineConfig({
           { text: 'Customizing the Harness With an Agent', link: '/getting-started/customize-harness-with-agent' },
           { text: 'Hands-On Guide to Subagents', link: '/getting-started/subagent-walkthrough' },
           { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
+          { text: 'Hermes Agent Memory Layer', link: '/getting-started/hermes-memory-layer' },
           { text: 'Crawling PDFs & Knowledge Graphs', link: '/getting-started/pdf-crawl-graph-walkthrough' },
           { text: 'Building a Kompile Spin', link: '/getting-started/spin-walkthrough' },
           { text: 'Building & Managing Extensions', link: '/getting-started/extension-walkthrough' },
@@ -193,6 +194,7 @@ export default defineConfig({
             collapsed: false,
             items: [
               { text: 'Persistent Memory', link: '/concepts/memory' },
+              { text: 'Memory Layer for Other Harnesses', link: '/concepts/memory-layer-for-other-harnesses' },
               { text: 'Context Compaction (/compact)', link: '/concepts/compaction' },
               { text: 'Disk Space & GC (/gc)', link: '/concepts/gc-and-storage' },
               { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },

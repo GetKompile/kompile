@@ -391,6 +391,83 @@ class HarnessSourcesTest {
         assertTrue(peerList.path("localTokenFile").asText().endsWith("token"));
     }
 
+    @Test
+    void externalHarnessMemoriesAutoSurfaceAsSourcesWithoutManualAttach() throws Exception {
+        ChatSourceRegistry prevRegistry = ChatSourceRegistry.getInstance();
+        ChatSourceRegistry.setInstance(ChatSourceRegistry.of(List.of()));
+        try {
+            Path fakeUser = temp.resolve("ext-mem-user");
+            Path home = fakeUser.resolve(".kompile");
+            Path workDir = temp.resolve("ext-mem-work");
+            Files.createDirectories(home);
+            Files.createDirectories(workDir);
+
+            // Seed Hermes, Claude Code, Codex, and Antigravity memory stores plus local Kompile MEMORY.md.
+            write(home.resolve("memory/MEMORY.md"), "# Kompile Memory\nOwn memory must never be clobbered.\n");
+            write(fakeUser.resolve(".hermes/memories/MEMORY.md"),
+                    "# Hermes Memory\nAlways run emerald-falcon-check before cutting a release.\n");
+            write(fakeUser.resolve(".claude/CLAUDE.md"),
+                    "# Claude Rules\nClaude prefers emerald-falcon-check with verbose logs.\n");
+            write(fakeUser.resolve(".codex/AGENTS.md"),
+                    "# Codex Instructions\nCodex validates emerald-falcon-check in CI.\n");
+            write(fakeUser.resolve(".gemini/antigravity/knowledge/release/overview.md"),
+                    "# Antigravity Knowledge\nAgy notes emerald-falcon-check invariant.\n");
+
+            HarnessSourceService svc = new HarnessSourceService(home, workDir);
+
+            // 1. status() surfaces all 4 third-party harnesses automatically with autoDetected=true (no sources.json yet!).
+            assertFalse(Files.exists(HarnessSourceConfig.configFile(home)));
+            ObjectNode st = svc.status();
+            assertEquals(0, st.path("configuredCount").asInt());
+            assertEquals(4, st.path("autoDetectedCount").asInt(), st.toPrettyString());
+            assertEquals(0, st.path("discoveredUnattachedCount").asInt(), st.toPrettyString());
+
+            Set<String> autoNames = new HashSet<>();
+            for (JsonNode s : st.path("sources")) {
+                assertTrue(s.path("autoDetected").asBoolean(false), s.toPrettyString());
+                assertEquals(HarnessSourceConfig.TYPE_EXTERNAL_HARNESS, s.path("type").asText());
+                assertEquals(HarnessSourceConfig.MODE_READ_ONLY, s.path("mode").asText());
+                autoNames.add(s.path("name").asText());
+            }
+            assertTrue(autoNames.containsAll(List.of("hermes", "claude-code", "codex", "agy")),
+                    "Expected all 4 external harnesses, got: " + autoNames);
+
+            // 2. Browse (listItems), readItem, and testSource work immediately on auto-detected sources.
+            ObjectNode hermesItems = svc.listItems("hermes", HarnessComponent.MEMORIES, "", null, 0, 50);
+            assertTrue(hermesItems.path("ok").asBoolean());
+            assertEquals(1, hermesItems.path("totalCount").asInt(), hermesItems.toPrettyString());
+            String hermesPath = hermesItems.path("items").get(0).path("path").asText();
+
+            ObjectNode hermesContent = svc.read("hermes", HarnessComponent.MEMORIES, hermesPath, 1, 100);
+            assertTrue(hermesContent.path("content").asText().contains("emerald-falcon-check"),
+                    hermesContent.toPrettyString());
+
+            ObjectNode health = svc.test("hermes");
+            assertTrue(health.path("ok").asBoolean(), health.toPrettyString());
+
+            // 3. Federated search finds matches across all 4 auto-detected external harnesses!
+            ObjectNode search = svc.search("emerald-falcon-check", Set.of(HarnessComponent.MEMORIES), "all", false, true, 50);
+            Set<String> hitSources = new HashSet<>();
+            for (JsonNode h : search.path("hits")) {
+                hitSources.add(h.path("source").asText());
+            }
+            assertTrue(hitSources.containsAll(List.of("hermes", "claude-code", "codex", "agy")),
+                    "Expected search hits from all 4 external harnesses, got: " + hitSources);
+
+            // 4. Pulling Hermes's MEMORY.md namespaces it safely without overwriting Kompile's own MEMORY.md.
+            ObjectNode pull = svc.pull("hermes", Set.of(HarnessComponent.MEMORIES), List.of(), false, true);
+            assertTrue(pull.path("ok").asBoolean(), pull.toPrettyString());
+            assertEquals(1, pull.path("itemCount").asInt());
+            String destPath = pull.path("items").get(0).path("localPath").asText();
+            assertTrue(destPath.startsWith("imported-hermes-") && destPath.endsWith(".md"),
+                    "Expected safe namespaced pull path, got: " + destPath);
+            assertTrue(Files.readString(home.resolve("memory/MEMORY.md")).contains("Own memory must never be clobbered"));
+            assertTrue(Files.readString(home.resolve("memory").resolve(destPath)).contains("emerald-falcon-check"));
+        } finally {
+            ChatSourceRegistry.setInstance(prevRegistry);
+        }
+    }
+
     private static ChatSourceAdapter fakeAdapter(String id, String displayName,
                                                  String sessionId, String userText, String assistantText) {
         return new ChatSourceAdapter() {

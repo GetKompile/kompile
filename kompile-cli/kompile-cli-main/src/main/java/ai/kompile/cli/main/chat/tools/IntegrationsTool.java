@@ -40,6 +40,8 @@ public final class IntegrationsTool implements CliTool {
 
     private static final List<String> OAUTH_PROVIDERS = List.of(
             "google", "microsoft", "notion", "reddit", "atlassian", "slack");
+    private static final Set<String> STATIC_TOKEN_OAUTH_PROVIDERS = Set.of(
+            "notion", "atlassian", "slack");
     private static final List<String> TOKEN_PROVIDERS = List.of(
             "discord", "email");
     private static final Set<String> READ_ONLY_ACTIONS = Set.of(
@@ -250,6 +252,7 @@ public final class IntegrationsTool implements CliTool {
             String clientSource = req.source(provider, clients);
             node.put("clientConfigured", !"none".equals(clientSource));
             node.put("clientSource", clientSource);
+            node.put("supportsStaticToken", STATIC_TOKEN_OAUTH_PROVIDERS.contains(provider));
             String redirectUri = AuthCommand.LoginCommand.ClientRequirement.redirectUriFor(provider);
             if (redirectUri != null) {
                 node.put("redirectUri", redirectUri);
@@ -332,6 +335,10 @@ public final class IntegrationsTool implements CliTool {
             out.put("requiresClientSecret", req.clientSecret());
             out.put("requiresTenantId", req.tenantId());
             out.put("setupHint", req.setupHint());
+            if (STATIC_TOKEN_OAUTH_PROVIDERS.contains(provider)) {
+                out.put("supportsStaticToken", true);
+                out.put("staticTokenCommand", "/integrations token " + provider + "  (or: kompile auth login " + provider + " --stdin)");
+            }
             String redirectUri = AuthCommand.LoginCommand.ClientRequirement.redirectUriFor(provider);
             if (redirectUri != null) {
                 out.put("redirectUri", redirectUri);

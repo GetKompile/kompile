@@ -60,7 +60,7 @@ public final class SourcesTool implements CliTool {
             /sources list                                                      list configured sources
             /sources discover                                                  discover peers, blob stores & external harnesses
             /sources auto-attach [--yes]                                       attach all discovered peers, blob stores & harnesses
-            /sources add <name> type=peer|blob-store|github-releases|local-dir|external-harness ref=<target> [mode=read-write|read-only] [components=memories,skills,...] [priority=N] [prefix=...]
+            /sources add <name> type=peer|blob-store|github-releases|local-dir|external-harness|integration ref=<target> [mode=read-write|read-only] [components=memories,skills,...] [priority=N] [prefix=...]
             /sources config <name> [enabled=true|false] [mode=...] [components=...] [priority=N] [prefix=...] [auto_search=true|false]
             /sources remove <name>                                             remove a configured source
             /sources test [<name>]                                             test connectivity and readability/writability
@@ -130,9 +130,9 @@ public final class SourcesTool implements CliTool {
         props.putObject("name").put("type", "string").put("description", "Source identifier (for add/configure/remove/test)");
         props.putObject("source").put("type", "string").put("description", "Source id or 'all' / 'local' (for search/items/read/write/delete/pull/push/catalog/install/publish)");
         props.putObject("type").put("type", "string")
-                .put("description", "For action=add: peer|blob-store|github-releases|local-dir|external-harness");
+                .put("description", "For action=add: peer|blob-store|github-releases|local-dir|external-harness|integration");
         props.putObject("ref").put("type", "string")
-                .put("description", "For action=add: peer name, blob store name, GitHub owner/repo, local directory path, or external harness adapter id");
+                .put("description", "For action=add: peer name, blob store name, GitHub owner/repo, local directory path, external harness adapter id, or integration ref (<provider>[:<locator>] e.g. obsidian:work, reddit:r/LocalLLaMA, notion:<page-or-db-id>)");
         props.putObject("mode").put("type", "string")
                 .put("description", "Access mode: read-write (default), read-only, or write-only");
         props.putObject("enabled").put("type", "boolean");
@@ -390,7 +390,7 @@ public final class SourcesTool implements CliTool {
             }
             case "add" -> {
                 if (cleaned.size() < 2) {
-                    return new Command(null, "Usage: /sources add <name> type=peer|blob-store|github-releases|local-dir|external-harness ref=<target> [mode=...] [components=...]", false, jsonFlag);
+                    return new Command(null, "Usage: /sources add <name> type=peer|blob-store|github-releases|local-dir|external-harness|integration ref=<target> [mode=...] [components=...]", false, jsonFlag);
                 }
                 params.put("action", "add").put("name", cleaned.get(1)).put("confirmed", true);
                 parseKeyValues(cleaned, 2, params);

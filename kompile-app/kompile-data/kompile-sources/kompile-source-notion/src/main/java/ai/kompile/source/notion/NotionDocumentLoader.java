@@ -95,27 +95,52 @@ public class NotionDocumentLoader implements DocumentLoader {
         LinkedHashSet<String> databaseIds = new LinkedHashSet<>(values(metadata.get("databaseIds")));
         String resourceType = text(metadata, "resourceType")
                 .or(() -> text(metadata, "scopeType")).orElse("");
+        String rawLocator = descriptor.getPathOrUrl() == null ? "" : descriptor.getPathOrUrl().trim();
+        boolean workspaceDiscovery = rawLocator.isEmpty()
+                || "workspace".equalsIgnoreCase(rawLocator)
+                || "*".equals(rawLocator)
+                || "all".equalsIgnoreCase(rawLocator);
+        boolean allowDatabaseFallback = !"page".equalsIgnoreCase(resourceType);
         if (pageIds.isEmpty() && databaseIds.isEmpty()) {
-            if ("database".equalsIgnoreCase(resourceType)) {
-                databaseIds.addAll(identifiers(descriptor.getPathOrUrl()));
+            if (workspaceDiscovery) {
+                pageIds.addAll(searchAccessiblePages(
+                        access, text(metadata, "searchQuery").orElse(""), maxPages));
+            } else if ("database".equalsIgnoreCase(resourceType)) {
+                databaseIds.addAll(identifiers(rawLocator));
             } else {
-                pageIds.addAll(identifiers(descriptor.getPathOrUrl()));
+                pageIds.addAll(identifiers(rawLocator));
             }
         } else if ("page".equalsIgnoreCase(resourceType)) {
-            pageIds.addAll(identifiers(descriptor.getPathOrUrl()));
+            pageIds.addAll(identifiers(rawLocator));
         }
         for (String databaseId : databaseIds) {
             pageIds.addAll(queryDatabase(databaseId, access, maxPages - pageIds.size()));
             if (pageIds.size() >= maxPages) break;
         }
-        if (pageIds.isEmpty()) throw new IllegalArgumentException("Notion page/database IDs are required");
+        if (pageIds.isEmpty()) {
+            throw new IllegalArgumentException(workspaceDiscovery
+                    ? "No accessible Notion pages found for this integration. Share at least one page or database with the integration in Notion."
+                    : "Notion page/database IDs are required");
+        }
 
         List<Document> documents = new ArrayList<>();
         Set<String> queued = new LinkedHashSet<>(pageIds);
         List<String> queue = new ArrayList<>(pageIds);
         for (int i = 0; i < queue.size() && documents.size() < maxPages; i++) {
             String pageId = cleanId(queue.get(i));
-            JsonNode page = get("/pages/" + encode(pageId), access);
+            JsonNode page;
+            try {
+                page = get("/pages/" + encode(pageId), access);
+            } catch (IOException pageErr) {
+                if (allowDatabaseFallback && isNotFoundError(pageErr)) {
+                    List<String> dbPages = queryDatabase(pageId, access, maxPages - documents.size());
+                    for (String dbPage : dbPages) {
+                        if (queued.add(dbPage)) queue.add(dbPage);
+                    }
+                    continue;
+                }
+                throw pageErr;
+            }
             List<JsonNode> blocks = blockChildren(pageId, access, maxBlockDepth, maxBlocks);
             String title = pageTitle(page);
             Map<String, String> notionProperties = pageProperties(page);
@@ -147,6 +172,40 @@ public class NotionDocumentLoader implements DocumentLoader {
         }
         report(progressCallback, 100, "Loaded " + documents.size() + " Notion page(s)");
         return List.copyOf(documents);
+    }
+
+    private List<String> searchAccessiblePages(ApiAccess access, String query, int maxPages) throws Exception {
+        if (maxPages <= 0) return List.of();
+        List<String> pages = new ArrayList<>();
+        Set<String> cursors = new LinkedHashSet<>();
+        String cursor = null;
+        do {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("page_size", Math.min(100, maxPages - pages.size()));
+            body.put("filter", Map.of("property", "object", "value", "page"));
+            if (query != null && !query.isBlank()) {
+                body.put("query", query.trim());
+            }
+            if (cursor != null) {
+                body.put("start_cursor", cursor);
+            }
+            JsonNode response = post("/search", access, body);
+            for (JsonNode item : response.path("results")) {
+                if (!"page".equals(item.path("object").asText("page"))) continue;
+                String id = item.path("id").asText();
+                if (!id.isBlank()) pages.add(id);
+                if (pages.size() >= maxPages) break;
+            }
+            String nextCursor = response.path("has_more").asBoolean(false)
+                    ? response.path("next_cursor").asText(null) : null;
+            cursor = nextCursor != null && cursors.add(nextCursor) ? nextCursor : null;
+        } while (cursor != null && pages.size() < maxPages);
+        return pages;
+    }
+
+    private static boolean isNotFoundError(IOException err) {
+        String msg = err == null || err.getMessage() == null ? "" : err.getMessage();
+        return msg.contains("HTTP 404");
     }
 
     private List<String> queryDatabase(String databaseId, ApiAccess access, int remaining) throws Exception {

@@ -136,11 +136,22 @@ kompile chat --acp-command "my-agent acp" --acp-args --verbose
 | Preset ID | Command | Description |
 | --- | --- | --- |
 | `kompile` | `kompile acp` | Kompile CLI chat running as an ACP v1 agent |
+| `hermes` | `hermes acp` | Nous Research Hermes Agent ACP server |
 | `agy` | `agy acp` | Google Antigravity CLI ACP server |
 | `opencode` | `opencode acp` | OpenCode ACP server |
 | `claude-acp` | `claude-code-acp` | Claude Code ACP adapter |
 | `codex-acp` | `codex-acp` | OpenAI Codex ACP adapter |
 | `gemini` | `gemini --experimental-acp` | Gemini CLI ACP server |
+
+### Automatic Kompile MCP Memory Injection on External ACP Sessions
+
+When Kompile connects as an ACP client to an external agent (such as `hermes`, `opencode`, `claude-acp`, or `codex-acp`), `AcpCliClient` automatically attaches Kompile as the `"kompile"` MCP server inside the ACP `session/new` `mcpServers` list (skipped automatically when connecting to `kompile acp` itself, which already has native Kompile tools):
+
+- **Default (stdio):** launches `kompile mcp-stdio --work-dir <cwd> --schema-level=compact`.
+- **Shared HTTP MCP (`kompile serve --port`):** set `KOMPILE_ACP_MCP_URL=http://127.0.0.1:8787/mcp` (and optionally `KOMPILE_ACP_MCP_TOKEN` when `--token-env` is enabled) to attach your running standard MCP HTTP server instead.
+- **Opt out:** set `KOMPILE_ACP_MCP_DISABLE=true`.
+
+See **[Connecting Hermes Agent to Kompile as a Memory Layer](../getting-started/hermes-memory-layer.md)** for a full MCP + ACP walkthrough.
 
 ### Interactive `/acp` Slash Commands
 

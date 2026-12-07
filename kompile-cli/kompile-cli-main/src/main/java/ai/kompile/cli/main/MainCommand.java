@@ -152,6 +152,50 @@ import java.util.concurrent.Callable;
 public class MainCommand implements Callable<Integer> {
     private static final Logger log = LoggerFactory.getLogger(MainCommand.class);
 
+    @CommandLine.Option(names = {"-p", "--prompt"}, paramLabel = "PROMPT",
+            description = "Run Kompile's agent non-interactively (shorthand for 'kompile exec'; pass '-' to read stdin).")
+    String prompt;
+
+    @CommandLine.Option(names = {"--session-id"},
+            description = "Session ID for -p/--prompt runs (generated if omitted).")
+    String sessionId;
+
+    @CommandLine.Option(names = {"-c", "--continue"}, defaultValue = "false",
+            description = "Continue the most recent session (with -p/--prompt).")
+    boolean continueLast;
+
+    @CommandLine.Option(names = {"-r", "--resume"}, paramLabel = "SESSION_ID",
+            description = "Resume a specific session ID (with -p/--prompt).")
+    String resumeSessionId;
+
+    @CommandLine.Option(names = {"--agent"}, defaultValue = "coder",
+            description = "Local agent profile for -p/--prompt runs (default: coder).")
+    String agentName;
+
+    @CommandLine.Option(names = {"--model"},
+            description = "Override the configured model for -p/--prompt runs.")
+    String model;
+
+    @CommandLine.Option(names = {"-q", "--quiet"}, defaultValue = "false",
+            description = "Print only the final response text (with -p/--prompt).")
+    boolean quiet;
+
+    @CommandLine.Option(names = {"--json"}, defaultValue = "false",
+            description = "Emit a JSONL event stream to stdout (with -p/--prompt).")
+    boolean json;
+
+    @CommandLine.Option(names = {"--output-last-message"}, paramLabel = "FILE",
+            description = "Also write the final response text to FILE (with -p/--prompt).")
+    String outputLastMessage;
+
+    @CommandLine.Option(names = {"-C", "--cwd"}, paramLabel = "DIR",
+            description = "Working directory for -p/--prompt runs.")
+    String cwd;
+
+    @CommandLine.Option(names = {"--timeout"}, defaultValue = "0", paramLabel = "SECONDS",
+            description = "Max seconds to run -p/--prompt before cancelling (0 = no limit).")
+    long timeoutSeconds;
+
 
     public MainCommand() {
     }
@@ -159,6 +203,20 @@ public class MainCommand implements Callable<Integer> {
 
     @Override
     public Integer call() throws Exception {
+        if (prompt != null) {
+            return ExecCommand.run(
+                    java.util.List.of(prompt),
+                    sessionId,
+                    continueLast,
+                    resumeSessionId,
+                    agentName,
+                    model,
+                    quiet,
+                    json,
+                    outputLastMessage,
+                    cwd,
+                    timeoutSeconds);
+        }
         File kompileDir = Info.homeDirectory();
         if(!kompileDir.exists()) {
             System.err.println("Kompile directory not initialized. Please run 'kompile configure init' first.");

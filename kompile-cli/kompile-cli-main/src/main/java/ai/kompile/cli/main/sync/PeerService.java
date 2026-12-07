@@ -435,7 +435,9 @@ public final class PeerService {
         var result = ok();
         attachLocalIdentity(result);
         attachLocalInstances(result);
-        result.put("coordinationSessionId", coordination.getSessionId());
+        if (coordination != null) {
+            result.put("coordinationSessionId", coordination.getSessionId());
+        }
         synchronized (SERVERS) {
             PeerServer server = SERVERS.get(home);
             if (server != null) {
@@ -600,6 +602,52 @@ public final class PeerService {
                     webCount + " web/chat instances are running against the same Kompile home (" + home + "): "
                             + String.join(", ", webSummary)
                             + ". They share the same local files directly and are not separate sync peers.");
+        }
+    }
+
+    /**
+     * Read-only inspection of an active peer listener (in-process or external PID) for {@code home}.
+     * Used by CLI status surfaces without probing local install/artifact inventories.
+     */
+    public static Optional<ObjectNode> inspectActiveListener(Path kompileHome) {
+        Path canonical = KompileHomeIdentity.canonicalize(kompileHome);
+        synchronized (SERVERS) {
+            PeerServer server = SERVERS.get(canonical);
+            if (server != null) {
+                ObjectNode out = SyncProtocol.mapper().createObjectNode();
+                out.put("listening", true);
+                out.put("external", false);
+                ObjectNode meta = LISTENER_META.get(canonical);
+                if (meta != null) {
+                    copyListenerFields(meta, out);
+                } else {
+                    out.put("port", server.port());
+                    out.put("pid", ProcessHandle.current().pid());
+                }
+                return Optional.of(out);
+            }
+        }
+        Path stateFile = canonical.resolve("peer").resolve("listener.json");
+        if (!Files.isRegularFile(stateFile)) {
+            return Optional.empty();
+        }
+        try {
+            JsonNode node = SyncProtocol.mapper().readTree(stateFile.toFile());
+            if (!(node instanceof ObjectNode obj)) {
+                return Optional.empty();
+            }
+            long pid = obj.path("pid").asLong(-1L);
+            boolean alive = pid > 1 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+            if (!alive) {
+                return Optional.empty();
+            }
+            ObjectNode out = SyncProtocol.mapper().createObjectNode();
+            out.put("listening", true);
+            out.put("external", true);
+            copyListenerFields(obj, out);
+            return Optional.of(out);
+        } catch (IOException ignored) {
+            return Optional.empty();
         }
     }
 
