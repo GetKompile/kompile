@@ -621,7 +621,7 @@ public final class LocalCrawlCapabilities {
         return switch (loader) {
             case "pdf" -> name.endsWith(".pdf");
             case "html" -> name.endsWith(".html") || name.endsWith(".htm");
-            case "markdown" -> name.endsWith(".md") || name.endsWith(".markdown");
+            case "markdown" -> name.endsWith(".md") || name.endsWith(".markdown") || name.endsWith(".canvas");
             case "code" -> isCodeFile(file);
             case "excel" -> isExcelFile(file);
             case "mail" -> isMailFile(file);
@@ -1344,7 +1344,7 @@ public final class LocalCrawlCapabilities {
         String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
         if (name.endsWith(".pdf")) return "pdf";
         if (name.endsWith(".html") || name.endsWith(".htm")) return "html";
-        if (name.endsWith(".md") || name.endsWith(".markdown")) return "markdown";
+        if (name.endsWith(".md") || name.endsWith(".markdown") || name.endsWith(".canvas")) return "markdown";
         if (isExcelFile(file)) return "excel";
         if (isMailFile(file)) return "mail";
         if (isOfficeFile(file)) return "office";

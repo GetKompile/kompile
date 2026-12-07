@@ -1940,6 +1940,7 @@ public class ProjectCrawlCommand implements Callable<Integer> {
 
     private static boolean isTextKnowledgeSource(String name) {
         return name.endsWith(".txt") || name.endsWith(".md") || name.endsWith(".markdown")
+                || name.endsWith(".canvas")
                 || name.endsWith(".json") || name.endsWith(".jsonl") || name.endsWith(".yaml")
                 || name.endsWith(".yml") || name.endsWith(".csv") || name.endsWith(".tsv")
                 || name.endsWith(".html")
@@ -2022,6 +2023,14 @@ public class ProjectCrawlCommand implements Callable<Integer> {
             } else {
                 streamPdfText(file, output);
             }
+        } else if (ObsidianVaultContentSanitizer.isCanvasFile(name)) {
+            requireNotBinary(file);
+            String rawCanvas = Files.readString(file, StandardCharsets.UTF_8);
+            output.write(ObsidianVaultContentSanitizer.renderCanvasToMarkdown(rawCanvas, title));
+        } else if ((name.endsWith(".md") || name.endsWith(".markdown")) && Files.size(file) <= 8L * 1024L * 1024L) {
+            requireNotBinary(file);
+            String rawMarkdown = Files.readString(file, StandardCharsets.UTF_8);
+            output.write(ObsidianVaultContentSanitizer.sanitizeObsidianMarkdown(rawMarkdown, name));
         } else {
             streamUtf8(file, output);
         }

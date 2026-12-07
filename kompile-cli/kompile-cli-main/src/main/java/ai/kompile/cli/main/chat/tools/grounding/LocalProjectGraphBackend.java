@@ -4708,6 +4708,7 @@ public final class LocalProjectGraphBackend {
       throws IOException {
     Map<String, String> documentNodes = new LinkedHashMap<>();
     List<LocalProjectGraphBackend.ConnectorDocumentRow> connectorRows = new ArrayList<>();
+    List<ObsidianVaultGraphExtractor.CrawledDocument> obsidianRows = new ArrayList<>();
     Map<String, String> sourcePathIndex = new HashMap<>();
     List<LocalProjectGraphBackend.PendingAttachmentLink> pendingAttachmentLinks = new ArrayList<>();
     this.forEachJsonLine(
@@ -4749,6 +4750,7 @@ public final class LocalProjectGraphBackend {
               connectorRows.add(
                   new LocalProjectGraphBackend.ConnectorDocumentRow(documentId, nodeId, document));
             }
+            obsidianRows.add(new ObsidianVaultGraphExtractor.CrawledDocument(documentId, nodeId, document));
           }
         });
     this.resolvePendingAttachmentLinks(graph, pendingAttachmentLinks, sourcePathIndex);
@@ -4761,6 +4763,20 @@ public final class LocalProjectGraphBackend {
         // best-effort addition on top of the DOCUMENT/CHUNK graph already built above. It must
         // never turn an otherwise-healthy crawl into a failed one.
         graph.meta("connectorGraphExtractionError", this.message(connectorFailure));
+      }
+    }
+    if (!obsidianRows.isEmpty()) {
+      try {
+        ObsidianVaultGraphExtractor.ExtractionSummary obsidianSummary =
+            ObsidianVaultGraphExtractor.enrichGraph(
+                graph, projectRoot, knowledgeBaseId, obsidianRows);
+        if (obsidianSummary.notesExtracted() > 0 || obsidianSummary.canvasesExtracted() > 0) {
+          graph.meta("obsidianNotesExtracted", obsidianSummary.notesExtracted());
+          graph.meta("obsidianCanvasesExtracted", obsidianSummary.canvasesExtracted());
+          graph.meta("obsidianRelationsAdded", obsidianSummary.relationsAdded());
+        }
+      } catch (Exception obsidianFailure) {
+        graph.meta("obsidianGraphExtractionError", this.message(obsidianFailure));
       }
     }
 
