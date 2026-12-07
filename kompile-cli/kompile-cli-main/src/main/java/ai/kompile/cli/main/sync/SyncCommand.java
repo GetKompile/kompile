@@ -15,7 +15,9 @@
  */
 package ai.kompile.cli.main.sync;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.registry.KompileHomeIdentity;
+import ai.kompile.cli.main.chat.tools.MemoryTool;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
@@ -25,6 +27,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -351,16 +354,19 @@ public class SyncCommand implements Callable<Integer> {
 
         Path scopeRoot = scopeRoot(scope);
         if (localMode) {
-            Path targetHome = localHome != null
-                    ? localHome
-                    : ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
-            if (scope.isProject() && localHome == null) {
-                targetHome = Path.of(scope.projectId());
-            }
+            Path targetHome = resolveLocalTargetHome(scope);
             if (KompileHomeIdentity.isSameKompileHome(scopeRoot, targetHome)) {
                 System.err.println("Refusing to sync: local target '" + targetHome
                         + "' resolves to the same Kompile home as this instance (" + scopeRoot + ").");
                 return 2;
+            }
+            if (SyncCatalog.includesHarness(components) && remoteUserHome != null) {
+                Path localUser = userHome != null ? userHome : KompileHome.userHomeDirectory();
+                if (KompileHomeIdentity.canonicalize(localUser).equals(KompileHomeIdentity.canonicalize(remoteUserHome))) {
+                    System.err.println("Refusing to sync: --remote-user-home '" + remoteUserHome
+                            + "' resolves to the same user home as this instance (" + localUser + ").");
+                    return 2;
+                }
             }
         }
         if (peer.hasNonNull("fingerprint")) {
@@ -402,7 +408,7 @@ public class SyncCommand implements Callable<Integer> {
             reportMissingCredentials("Peer", remoteInventory, components);
             // Validate peer-provided paths before any payload can be read or written.
             for (var entries : remoteInventory.values()) for (SyncEntry entry : entries) paths.resolve(entry);
-            SyncPlan plan = session.computePlan(allowDelete);
+            SyncPlan plan = autoResolveMemoryIndexConflict(session.computePlan(allowDelete), paths);
 
             printPlan(plan, peerHost);
 
@@ -521,11 +527,8 @@ public class SyncCommand implements Callable<Integer> {
             options.add(remoteUserHome.toString());
         }
         if (localMode) {
-            Path home = localHome != null
-                    ? localHome
-                    : ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+            Path home = resolveLocalTargetHome(scope);
             Path binary = localBinary != null ? localBinary : defaultBinary();
-            if (scope.isProject() && localHome == null) home = Path.of(scope.projectId());
             return SyncTransport.localSubprocess(binary, home, Map.of(), options);
         }
         if (peer.hasNonNull("address")) {
@@ -552,6 +555,19 @@ public class SyncCommand implements Callable<Integer> {
         } catch (IOException e) {
             throw new IllegalArgumentException("Cannot read peer token file.", e);
         }
+    }
+
+    private Path resolveLocalTargetHome(SyncScope scope) {
+        if (localHome != null) {
+            return localHome;
+        }
+        if (scope.isProject()) {
+            return Path.of(scope.projectId());
+        }
+        if (remoteUserHome != null) {
+            return remoteUserHome.resolve(".kompile");
+        }
+        return KompileHome.homeDirectory().toPath();
     }
 
     private String transportDescription(ObjectNode peer) {
@@ -603,6 +619,57 @@ public class SyncCommand implements Callable<Integer> {
     }
 
     /** Select the winning content, or its deletion only with explicit authorization. */
+    static SyncPlan autoResolveMemoryIndexConflict(SyncPlan original, SyncPaths mounts) {
+        if (!original.hasConflicts()) {
+            return original;
+        }
+        Path indexFile = mounts.componentRoot(SyncCatalog.MEMORIES).resolve("MEMORY.md");
+        if (!MemoryTool.isDerivedMemoryIndexOnly(indexFile)) {
+            return original;
+        }
+        boolean changed = false;
+        SyncPlan plan = new SyncPlan();
+        for (SyncPlan.Item item : original.items()) {
+            if (item.action() == SyncPlan.Action.CONFLICT
+                    && SyncCatalog.MEMORIES.equals(item.entry().component())
+                    && "MEMORY.md".equals(item.entry().relativePath())) {
+                plan.add(new SyncPlan.Item(item.entry(), SyncPlan.Action.NOOP,
+                        item.localHash(), item.remoteHash(), item.baselineHash()));
+                changed = true;
+            } else {
+                plan.add(item);
+            }
+        }
+        if (changed) {
+            original.notes().forEach((c, notes) -> notes.forEach(n -> plan.note(c, n)));
+            return plan;
+        }
+        return original;
+    }
+
+    static void reconcileMemoriesAfterApply(SyncPlan plan, SyncPaths paths, SyncSession.Direction direction,
+                                            boolean allowDelete, Map<String, String> baseline, String peerName,
+                                            SyncScope scope, SyncPeerStore store, String mountIdentity) throws IOException {
+        boolean touchedMemories = plan.items().stream().anyMatch(i ->
+                SyncCatalog.MEMORIES.equals(i.entry().component())
+                        && (i.action() != SyncPlan.Action.NOOP || "MEMORY.md".equals(i.entry().relativePath())));
+        if (touchedMemories) {
+            MemoryTool.reconcileIndexBestEffort(paths.componentRoot(SyncCatalog.MEMORIES));
+        }
+        saveBaseline(plan, direction, allowDelete, baseline, peerName, scope, store, mountIdentity);
+        if (touchedMemories) {
+            Path indexFile = paths.componentRoot(SyncCatalog.MEMORIES).resolve("MEMORY.md");
+            if (Files.isRegularFile(indexFile) && MemoryTool.isDerivedMemoryIndexOnly(indexFile)) {
+                Map<String, String> updated = new HashMap<>(store.loadBaseline(peerName, scope));
+                updated.put(SyncCatalog.MEMORIES + "/MEMORY.md", SyncSession.sha256(Files.readAllBytes(indexFile)));
+                store.saveBaseline(peerName, scope, updated, Map.of(
+                        "syncedAt", Instant.now().toString(),
+                        "direction", direction.toString(),
+                        "mountIdentity", mountIdentity));
+            }
+        }
+    }
+
     static SyncPlan resolveConflicts(SyncPlan original, boolean takeRemote, boolean allowDelete) {
         SyncPlan plan = new SyncPlan();
         for (SyncPlan.Item item : original.items()) {
@@ -672,7 +739,7 @@ public class SyncCommand implements Callable<Integer> {
         };
 
         session.apply(plan, localSink, direction, allowDelete);
-        saveBaseline(plan, direction, allowDelete, baseline, peerName, scope, store, mountIdentity);
+        reconcileMemoriesAfterApply(plan, paths, direction, allowDelete, baseline, peerName, scope, store, mountIdentity);
         System.out.println("Sync complete. Baseline updated.");
     }
 

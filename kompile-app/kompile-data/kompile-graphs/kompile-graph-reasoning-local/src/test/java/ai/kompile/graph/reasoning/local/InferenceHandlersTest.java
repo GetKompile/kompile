@@ -19,6 +19,7 @@ import ai.kompile.graph.reasoning.fol.MebnInferenceService;
 import ai.kompile.graph.reasoning.mebn.MTheory;
 import ai.kompile.graph.reasoning.mebn.RelationalMTheoryArtifactCodec;
 import ai.kompile.graph.reasoning.mebn.RelationalMTheoryBuilder;
+import ai.kompile.graph.reasoning.model.ReasoningGraph;
 import ai.kompile.graph.reasoning.model.SimpleGraphEntity;
 import ai.kompile.graph.reasoning.unified.MiniJson;
 import ai.kompile.graph.reasoning.unified.UnifiedGraph;
@@ -325,6 +326,7 @@ class InferenceHandlersTest {
         URL[] classpath = {
                 LocalToolDispatcher.class.getProtectionDomain().getCodeSource().getLocation(),
                 UnifiedGraph.class.getProtectionDomain().getCodeSource().getLocation(),
+                ReasoningGraph.class.getProtectionDomain().getCodeSource().getLocation(),
                 org.slf4j.LoggerFactory.class.getProtectionDomain().getCodeSource().getLocation()
         };
         try (URLClassLoader loader = new URLClassLoader(classpath, ClassLoader.getPlatformClassLoader())) {

@@ -600,6 +600,12 @@ public final class KompileCliSessionWorker implements AutoCloseable {
             }
             case "title", "backend" -> turn.replay.send(type, event);
             case "sources", "stats" -> turn.replay.send(type, event.path(type));
+            case "reasoning_trace" -> {
+                JsonNode trail = event.get("trail");
+                if (trail != null && trail.isObject()) {
+                    turn.replay.send("reasoning_trace", trail);
+                }
+            }
             case "activity", "control", "turn_complete" -> turn.replay.send(type, event.path("data"));
             // CLI result/error is per-engine data; the session worker emits the authoritative boundary.
             case "usage" -> turn.replay.send("stats", Map.of("durationMs", 0, "costUsd", 0.0,

@@ -99,8 +99,13 @@ public class WebCommand implements Callable<Integer> {
             description = "Path to the kompile project directory. Forces project mode.")
     private File projectDir;
 
+    @Option(names = {"--app"},
+            description = "Specific installed web app persona to launch: auto (default), contextual-intelligence, chat-harness, admin.",
+            defaultValue = "auto")
+    private String appPersona;
+
     @Option(names = {"--port", "-p"},
-            description = "Port for the main web application. Default: 8080",
+            description = "Port for the main web application. Default: 8080 (8083 for --app contextual-intelligence)",
             defaultValue = "8080")
     private int appPort;
 
@@ -140,11 +145,197 @@ public class WebCommand implements Callable<Integer> {
 
     @Override
     public Integer call() throws Exception {
+        if (isContextualIntelligenceRequested()) {
+            return runContextualIntelligenceMode();
+        }
+        if (isCrawlManagerRequested()) {
+            return runCrawlManagerMode();
+        }
         if (isProjectMode()) {
             return runProjectMode();
         } else {
             return runGlobalMode();
         }
+    }
+
+    private boolean isCrawlManagerRequested() {
+        if (appPersona == null) {
+            return false;
+        }
+        String norm = appPersona.trim().toLowerCase(Locale.ROOT);
+        return "crawl-manager".equals(norm)
+                || "kompile-crawl-manager".equals(norm)
+                || "crawl".equals(norm);
+    }
+
+    private Integer runCrawlManagerMode() throws Exception {
+        System.out.println("Kompile Crawl Manager");
+        System.out.println("=====================");
+        GlobalBootstrap.ensureHomeDirectory();
+        GlobalBootstrap.ensureConfigs();
+
+        int effectivePort = (appPort == 8080) ? 8082 : appPort;
+        if (serviceManager.checkHealth(effectivePort)) {
+            String url = "http://localhost:" + effectivePort;
+            System.out.println("\n  kompile-crawl-manager is already running at " + url);
+            if (!noOpenBrowser) {
+                openBrowser(url);
+            }
+            return 0;
+        }
+
+        ComponentRegistry registry = new ComponentRegistry();
+        File appJar = registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER);
+        if (appJar == null || !appJar.isFile()) {
+            System.err.println("\n  kompile-crawl-manager is not installed.");
+            System.err.println("  Install it with: kompile install crawl-manager");
+            return 1;
+        }
+
+        File homeDir = Info.homeDirectory();
+        List<String> effectiveJvmArgs = jvmArgs != null ? new ArrayList<>(jvmArgs) : new ArrayList<>();
+        String instanceName = "kompile-crawl-manager-" + effectivePort;
+        System.out.println("  App JAR: " + appJar.getAbsolutePath());
+        System.out.println("  Port:    " + effectivePort);
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("\nShutting down...");
+            try {
+                InstanceRegistry.unregister(instanceName);
+            } catch (Exception ignored) { }
+        }));
+
+        System.out.println("\nStarting " + ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER
+                + " on port " + effectivePort + "...");
+        System.out.println("  Press Ctrl+C to stop.\n");
+
+        if (!noOpenBrowser) {
+            scheduleOpenBrowser(effectivePort);
+        }
+
+        Process appProcess = serviceManager.startProjectComponent(
+                instanceName,
+                ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER,
+                appJar,
+                effectivePort,
+                homeDir,
+                effectiveJvmArgs,
+                buildGlobalAppArgs(homeDir),
+                null,
+                true);
+
+        System.out.println("  PID: " + appProcess.pid());
+        int exitCode = appProcess.waitFor();
+        InstanceRegistry.unregister(instanceName);
+        return exitCode;
+    }
+
+    private boolean isContextualIntelligenceRequested() {
+        if (appPersona == null) {
+            return false;
+        }
+        String norm = appPersona.trim().toLowerCase(Locale.ROOT);
+        return "contextual-intelligence".equals(norm)
+                || "kompile-contextual-intelligence".equals(norm)
+                || "ci".equals(norm)
+                || "ci-app".equals(norm);
+    }
+
+    private Integer runContextualIntelligenceMode() throws Exception {
+        System.out.println("Kompile Contextual Intelligence");
+        System.out.println("===============================");
+        GlobalBootstrap.ensureHomeDirectory();
+        GlobalBootstrap.ensureConfigs();
+
+        int effectivePort = (appPort == 8080)
+                ? ai.kompile.cli.main.install.InstallContextualIntelligence.DEFAULT_PORT
+                : appPort;
+
+        if (serviceManager.checkHealth(effectivePort)) {
+            String url = "http://localhost:" + effectivePort;
+            System.out.println("\n  kompile-contextual-intelligence is already running at " + url);
+            if (!noOpenBrowser) {
+                openBrowser(url);
+            }
+            return 0;
+        }
+
+        ComponentRegistry registry = new ComponentRegistry();
+        File appJar = registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE);
+        if (appJar == null || !appJar.isFile()) {
+            System.err.println("\n  kompile-contextual-intelligence is not installed.");
+            System.err.println("  Install it with: kompile install contextual-intelligence");
+            return 1;
+        }
+
+        File homeDir = Info.homeDirectory();
+        File installRoot = ai.kompile.cli.common.KompileHome.installDirectory();
+        List<String> effectiveJvmArgs = new ArrayList<>();
+        if (jvmArgs != null) {
+            effectiveJvmArgs.addAll(jvmArgs);
+        }
+        String loaderPath = resolveContextualIntelligenceLoaderPath(installRoot);
+        if (!loaderPath.isEmpty()) {
+            effectiveJvmArgs.add("-Dloader.path=" + loaderPath);
+        } else {
+            System.out.println("  Note: local-runtime not found under " + new File(installRoot, "lib")
+                    + " — install via `kompile install local-runtime` if ND4J graph/reasoning compute is needed.");
+        }
+
+        String instanceName = "kompile-contextual-intelligence-" + effectivePort;
+        System.out.println("  App JAR: " + appJar.getAbsolutePath());
+        System.out.println("  Port:    " + effectivePort);
+        if (!loaderPath.isEmpty()) {
+            System.out.println("  Runtime: " + loaderPath);
+        }
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("\nShutting down...");
+            try {
+                InstanceRegistry.unregister(instanceName);
+            } catch (Exception ignored) {}
+        }));
+
+        System.out.println("\nStarting " + ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE
+                + " on port " + effectivePort + "...");
+        System.out.println("  Press Ctrl+C to stop.\n");
+
+        if (!noOpenBrowser) {
+            scheduleOpenBrowser(effectivePort);
+        }
+
+        Process appProcess = serviceManager.startProjectComponent(
+                instanceName,
+                ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE,
+                appJar,
+                effectivePort,
+                homeDir,
+                effectiveJvmArgs,
+                buildGlobalAppArgs(homeDir),
+                null,
+                true);
+
+        System.out.println("  PID: " + appProcess.pid());
+        int exitCode = appProcess.waitFor();
+        InstanceRegistry.unregister(instanceName);
+        return exitCode;
+    }
+
+    static String resolveContextualIntelligenceLoaderPath(File installRoot) {
+        if (installRoot == null) {
+            return "";
+        }
+        List<String> entries = new ArrayList<>();
+        File libDir = new File(installRoot, "lib");
+        File localRuntimeJar = new File(libDir, "kompile-local-runtime.jar");
+        if (localRuntimeJar.isFile()) {
+            entries.add(localRuntimeJar.getAbsolutePath());
+        }
+        File backendsDir = new File(libDir, "backends");
+        if (backendsDir.isDirectory()) {
+            entries.add(backendsDir.getAbsolutePath());
+        }
+        return String.join(",", entries);
     }
 
     // ─── Mode detection ────────────────────────────────────────────────────────

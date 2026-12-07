@@ -21,6 +21,7 @@ import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.TranscriptLogScope;
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.cli.main.mcp.PlatformHooksInstaller;
 import com.fasterxml.jackson.core.JsonParser;
@@ -1610,7 +1611,8 @@ public class McpToolInjection {
                 # System Prompt
                 You are a Kompile worker. Your tools are Kompile's MCP tools: the ones named
                 mcp_kompile_<tool> are loaded; call any other Kompile tool listed for the kompile
-                server through call_mcp_tool with ServerName "kompile".
+                server through call_mcp_tool with ServerName "kompile". Do not read or write
+                Antigravity's brain directory directly; use Kompile's `memory` tool instead.
                 """);
         return workspace;
     }
@@ -1643,6 +1645,9 @@ public class McpToolInjection {
         launcher.serverArgs().forEach(args::add);
         ObjectNode eager = kompile.putObject("tools");
         for (String tool : AgyNativeToolGuard.kompileTools()) eager.putObject(tool).put("eager", true);
+        // Keep memory eager so agy can satisfy the memory mandate on its first tool call without
+        // having to read a lazy schema file while the memory pre-tool gate is closed.
+        eager.putObject(MemoryResponseMandate.MEMORY_TOOL).put("eager", true);
         Files.writeString(settingsFile, OM.writerWithDefaultPrettyPrinter().writeValueAsString(root));
         McpDiagnostics.log("[MCP] Injected kompile MCP tools (stdio) into Antigravity config " + settingsFile);
         return settingsFile;

@@ -117,20 +117,73 @@ public final class TableMemberOntologyBridge {
                 classIriByLocalName.put(localName, iri);
             }
         }
-        // Derive classes from plain graph entity types as well (PERSON, ORGANIZATION, ...).
-        // Table-member types above remain IRI-prefixed for provenance; plain types get the
-        // ontology namespace so type assertions resolve cleanly during OWL 2 RL inference.
+        // Derive classes from plain graph entity types as well (PERSON, ORGANIZATION, ...),
+        // including schema.parentType / schema.typeAncestors hierarchy links when present.
+        Map<String, String> derivedParentByLowerChild = new LinkedHashMap<>();
+        Map<String, String> derivedDisplayByLower = new LinkedHashMap<>();
         for (GraphEntity entity : graph.entities()) {
             String entityType = entity.type();
-            if (entityType == null || entityType.isBlank()) {
-                continue;
+            if (entityType != null && !entityType.isBlank()) {
+                String trimmed = entityType.trim();
+                derivedDisplayByLower.putIfAbsent(trimmed.toLowerCase(Locale.ROOT), trimmed);
+                Object rawParent = entity.attributes().get("schema.parentType");
+                if (rawParent == null) rawParent = entity.attributes().get("schema_parent_type");
+                if (rawParent != null) {
+                    String parent = String.valueOf(rawParent).trim();
+                    if (!parent.isEmpty() && !parent.equalsIgnoreCase(trimmed)) {
+                        derivedDisplayByLower.putIfAbsent(parent.toLowerCase(Locale.ROOT), parent);
+                        derivedParentByLowerChild.putIfAbsent(trimmed.toLowerCase(Locale.ROOT), parent);
+                    }
+                }
+                Object rawAncestors = entity.attributes().get("schema.typeAncestors");
+                if (rawAncestors == null) rawAncestors = entity.attributes().get("schema_type_ancestors");
+                if (rawAncestors instanceof Iterable<?> ancestors) {
+                    String currentChild = trimmed;
+                    for (Object item : ancestors) {
+                        if (item == null) continue;
+                        String ancestor = String.valueOf(item).trim();
+                        if (ancestor.isEmpty() || ancestor.equalsIgnoreCase(currentChild)) continue;
+                        derivedDisplayByLower.putIfAbsent(ancestor.toLowerCase(Locale.ROOT), ancestor);
+                        derivedParentByLowerChild.putIfAbsent(currentChild.toLowerCase(Locale.ROOT), ancestor);
+                        currentChild = ancestor;
+                    }
+                }
             }
-            String localName = entityType.toLowerCase(Locale.ROOT);
-            if (!classIriByLocalName.containsKey(localName)) {
-                String iri = builder.ontologyIri() + "#" + entityType;
-                builder.addClass(OwlClass.of(iri).build());
-                classIriByLocalName.put(localName, iri);
+            for (String membership : entity.typeMemberships()) {
+                if (membership != null && !membership.isBlank()) {
+                    derivedDisplayByLower.putIfAbsent(membership.toLowerCase(Locale.ROOT), membership);
+                }
             }
+            for (var fuzzy : entity.fuzzyTypeMemberships()) {
+                derivedDisplayByLower.putIfAbsent(fuzzy.type().toLowerCase(Locale.ROOT), fuzzy.type());
+            }
+        }
+        // First register IRIs for any newly derived classes so subClassOf links resolve cleanly.
+        for (Map.Entry<String, String> entry : derivedDisplayByLower.entrySet()) {
+            classIriByLocalName.putIfAbsent(entry.getKey(), builder.ontologyIri() + "#" + entry.getValue());
+        }
+        Set<String> declaredLower = new LinkedHashSet<>();
+        if (declared != null) {
+            for (OwlClass owlClass : declared.classes().values()) {
+                declaredLower.add(owlClass.localName().toLowerCase(Locale.ROOT));
+            }
+        }
+        for (String memberType : memberTypes(graph)) {
+            declaredLower.add(memberType.toLowerCase(Locale.ROOT));
+        }
+        for (Map.Entry<String, String> entry : derivedDisplayByLower.entrySet()) {
+            String lower = entry.getKey();
+            if (declaredLower.contains(lower)) continue;
+            String iri = classIriByLocalName.get(lower);
+            OwlClass.Builder cb = OwlClass.of(iri);
+            String parent = derivedParentByLowerChild.get(lower);
+            if (parent != null) {
+                String parentIri = classIriByLocalName.get(parent.toLowerCase(Locale.ROOT));
+                if (parentIri != null && !parentIri.equals(iri)) {
+                    cb.subClassOf(parentIri);
+                }
+            }
+            builder.addClass(cb.build());
         }
 
         Set<String> declaredProperties = new LinkedHashSet<>();
@@ -205,6 +258,69 @@ public final class TableMemberOntologyBridge {
             graph.addEntity(copy(entity)
                     .attribute("owlInferredTypes", List.copyOf(added))
                     .build());
+        }
+        return result;
+    }
+
+    /**
+     * Runs OWL 2 RL over a {@link UnifiedGraph} and materializes crisp inferred class memberships
+     * onto {@code owlInferredTypes} and (when present) graded fuzzy inferred memberships onto
+     * {@code ontology.inferredTypeCandidates} without polluting crisp memberships.
+     */
+    public static OwlRlResult materializeInferredTypes(
+            UnifiedGraph graph, OwlOntology ontology) {
+        Objects.requireNonNull(graph, "graph");
+        Objects.requireNonNull(ontology, "ontology");
+        OwlRlResult result = new OwlRlReasoner().reason(graph, ontology);
+        Set<String> touchedIds = new LinkedHashSet<>();
+        touchedIds.addAll(result.inferredTypeCandidates().keySet());
+        touchedIds.addAll(result.inferredFuzzyTypes().keySet());
+        for (String entityId : touchedIds) {
+            GraphEntity entity = graph.entity(entityId).orElse(null);
+            if (entity == null) {
+                continue;
+            }
+            Set<String> existingCrispLower = new LinkedHashSet<>();
+            for (String membership : entity.typeMemberships()) {
+                existingCrispLower.add(membership.toLowerCase(Locale.ROOT));
+            }
+            Set<String> crispAdded = new LinkedHashSet<>(existingInferred(entity));
+            for (String classIri : result.inferredTypeCandidates().getOrDefault(entityId, List.of())) {
+                String localName = OwlClass.of(classIri).build().localName();
+                if (!existingCrispLower.contains(localName.toLowerCase(Locale.ROOT))) {
+                    crispAdded.add(localName);
+                    existingCrispLower.add(localName.toLowerCase(Locale.ROOT));
+                }
+            }
+
+            List<Map<String, Object>> fuzzyInferredRows = new java.util.ArrayList<>();
+            Map<String, Double> fuzzyMap = result.inferredFuzzyTypes().getOrDefault(entityId, Map.of());
+            for (Map.Entry<String, Double> fEntry : fuzzyMap.entrySet()) {
+                String localName = OwlClass.of(fEntry.getKey()).build().localName();
+                double degree = fEntry.getValue();
+                if (degree <= 0.0 || degree >= 0.999d && existingCrispLower.contains(localName.toLowerCase(Locale.ROOT))) {
+                    continue;
+                }
+                if (existingCrispLower.contains(localName.toLowerCase(Locale.ROOT))) {
+                    continue;
+                }
+                fuzzyInferredRows.add(ai.kompile.graph.reasoning.model.FuzzyTypeMembership
+                        .of(localName, degree, "owl-rl-fuzzy").toMap());
+            }
+
+            boolean crispChanged = !crispAdded.equals(new LinkedHashSet<>(existingInferred(entity)));
+            boolean fuzzyPresent = !fuzzyInferredRows.isEmpty();
+            if (!crispChanged && !fuzzyPresent) {
+                continue;
+            }
+            GraphEntityBuilder updated = copy(entity);
+            if (crispChanged) {
+                updated.attribute("owlInferredTypes", List.copyOf(crispAdded));
+            }
+            if (fuzzyPresent) {
+                updated.attribute("ontology.inferredTypeCandidates", List.copyOf(fuzzyInferredRows));
+            }
+            graph.addEntity(updated.build());
         }
         return result;
     }

@@ -66,6 +66,10 @@ public class GcCommand implements Callable<Integer> {
             description = "Purge only archives retired more than N days ago (>=1)")
     Long graceDays;
 
+    @CommandLine.Option(names = {"--delete-conversations"},
+            description = "Explicitly allow irreversible deletion of archived conversations during 'purge trash'")
+    boolean deleteConversations;
+
     @CommandLine.Option(names = {"--session"},
             description = "Session id for session-tmp / restore / pin / unpin")
     String sessionId;
@@ -133,7 +137,7 @@ public class GcCommand implements Callable<Integer> {
                     return 2;
                 }
                 ChatTranscriptRetention.restore(kompileHome.resolve("conversations").toFile(), id);
-                System.out.println("Restored session " + id + " from trash.");
+                System.out.println("Restored and pinned session " + id + " from trash.");
                 return 0;
             }
             case "pin", "unpin" -> {
@@ -165,6 +169,7 @@ public class GcCommand implements Callable<Integer> {
         return config.toOptions(kompileHome, workingDir).toBuilder()
                 .chatMaxAgeDays(olderThanDays != null ? olderThanDays : config.chatMaxAgeDays)
                 .trashGraceDays(graceDays != null ? Math.max(1L, graceDays) : config.trashGraceDays)
+                .allowConversationDeletion(deleteConversations)
                 .explicitSessionTmpId(sessionId != null && !sessionId.isBlank() ? sessionId.trim() : null)
                 .build();
     }

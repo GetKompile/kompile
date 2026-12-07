@@ -20,7 +20,7 @@ public final class ChatCommandCatalog {
             "dashboard-summary", "dashboard-tools", "dashboard-judge", "dashboard-tests", "dashboard-disk",
             "dashboard-messages", "dashboard-crawl",
             "dashboard-graph", "dashboard-tokens", "dashboard-tasks", "dashboard-processes", "dashboard-timeline", "timeline",
-            "restart", "reset", "reset-all", "compact", "auto-compact", "rag", "agents", "local-agents",
+            "restart", "reset", "reset-all", "recover", "compact", "auto-compact", "rag", "agents", "local-agents",
             "agent", "local-agent", "config", "sessions", "ask", "agent-chat", "crawl", "conversations",
             "transcript", "copy", "memory", "recall", "reminder", "reminder-global", "gc", "blob-store",
             "sources", "source", "integrations", "integration", "extension", "extensions", "plugin", "plugins",
@@ -93,7 +93,7 @@ public final class ChatCommandCatalog {
             DashboardCommands.TOPICS.stream().map(topic -> "dashboard-" + topic))
             .collect(Collectors.toUnmodifiableSet());
     private static final Set<String> LIVE = Arrays.stream((
-            "clear compact rag role fast ultracode permissions plan queue queues queue-send queue-send-all queue-remove "
+            "clear recover compact rag role fast ultracode permissions plan queue queues queue-send queue-send-all queue-remove "
             + "queue-edit queue-move queue-clear queue-status loop loop-global jobs jobs-remove jobs-clear auto-dequeue "
             + "judge judge-global direction deflection "
             + "activity processes process-kill process-output process-status process-monitors process-config")

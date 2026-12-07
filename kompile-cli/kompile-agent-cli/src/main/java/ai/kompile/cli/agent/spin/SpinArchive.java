@@ -8,6 +8,8 @@ package ai.kompile.cli.agent.spin;
 import ai.kompile.utils.HashUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 
 import java.io.BufferedInputStream;
@@ -92,12 +94,17 @@ public final class SpinArchive {
             payload.putAll(payloadFiles(runtime, "runtime/"));
         }
         Map<String, PayloadFile> inspectedPayload = inspectPayload(payload);
-        String checksums = checksumContent(inspectedPayload);
+        byte[] lockBytes = buildReleaseLock(definition, inspectedPayload);
+        byte[] sbomBytes = buildCycloneDxSbom(definition, inspectedPayload);
+        Map<String, byte[]> generatedEntries = new LinkedHashMap<>();
+        generatedEntries.put(SpinDefinition.LOCK_FILE, lockBytes);
+        generatedEntries.put(SpinDefinition.SBOM_FILE, sbomBytes);
+        String checksums = checksumContent(inspectedPayload, generatedEntries);
         Path temporary = target.resolveSibling("." + target.getFileName() + ".tmp-"
                 + UUID.randomUUID());
         Files.deleteIfExists(temporary);
         try {
-            writeZip(inspectedPayload, checksums, temporary);
+            writeZip(inspectedPayload, generatedEntries, checksums, temporary);
             moveAtomic(temporary, target);
         } finally {
             Files.deleteIfExists(temporary);
@@ -244,13 +251,213 @@ public final class SpinArchive {
         }
     }
 
-    private static String checksumContent(Map<String, PayloadFile> payload) {
-        StringBuilder content = new StringBuilder();
+    private static String checksumContent(Map<String, PayloadFile> payload,
+                                          Map<String, byte[]> generatedEntries) {
+        java.util.TreeMap<String, String> all = new java.util.TreeMap<>();
         for (Map.Entry<String, PayloadFile> entry : payload.entrySet()) {
-            content.append(entry.getValue().sha256()).append("  ")
-                    .append(entry.getKey()).append('\n');
+            all.put(entry.getKey(), entry.getValue().sha256());
+        }
+        for (Map.Entry<String, byte[]> entry : generatedEntries.entrySet()) {
+            all.put(entry.getKey(), HashUtils.sha256Hex(entry.getValue()));
+        }
+        StringBuilder content = new StringBuilder();
+        for (Map.Entry<String, String> entry : all.entrySet()) {
+            content.append(entry.getValue()).append("  ").append(entry.getKey()).append('\n');
         }
         return content.toString();
+    }
+
+    private static byte[] buildReleaseLock(SpinDefinition definition,
+                                           Map<String, PayloadFile> payload) throws IOException {
+        ObjectMapper json = new ObjectMapper();
+        ObjectNode lock = json.createObjectNode();
+        lock.put("schemaVersion", 1);
+        lock.put("id", definition.id());
+        lock.put("version", definition.version());
+        lock.put("displayName", definition.displayName());
+        lock.put("delivery", definition.delivery());
+        lock.put("projectBacked", definition.projectBacked());
+        if (definition.projectBacked()) {
+            var dist = definition.project().distribution();
+            ObjectNode distNode = lock.putObject("distribution");
+            distNode.put("delivery", dist.getDelivery());
+            distNode.put("materialization", dist.getMaterialization());
+            distNode.put("buildTier", dist.getBuildTier());
+            if (dist.getEntrypoint() != null) distNode.put("entrypoint", dist.getEntrypoint());
+            distNode.putObject("web")
+                    .put("enabled", dist.getWeb().isEnabled())
+                    .put("bind", dist.getWeb().getBind());
+            ArrayNode softwareNode = lock.putArray("software");
+            for (var sw : dist.getSoftware()) {
+                ObjectNode item = softwareNode.addObject();
+                item.put("id", sw.getId());
+                item.put("component", sw.getComponent());
+                item.put("version", sw.getVersion());
+                if (sw.getPath() != null) {
+                    item.put("path", sw.getPath());
+                    PayloadFile direct = payload.get(sw.getPath());
+                    if (direct != null) {
+                        item.put("sha256", direct.sha256());
+                        item.put("bytes", direct.size());
+                    } else {
+                        String dirPrefix = sw.getPath().endsWith("/") ? sw.getPath() : sw.getPath() + "/";
+                        long totalBytes = 0L;
+                        int fileCount = 0;
+                        StringBuilder dirHashes = new StringBuilder();
+                        for (var entry : payload.entrySet()) {
+                            if (entry.getKey().startsWith(dirPrefix)) {
+                                totalBytes += entry.getValue().size();
+                                fileCount++;
+                                dirHashes.append(entry.getKey()).append(':').append(entry.getValue().sha256()).append('\n');
+                            }
+                        }
+                        if (fileCount > 0) {
+                            item.put("files", fileCount);
+                            item.put("bytes", totalBytes);
+                            item.put("treeSha256", HashUtils.sha256Hex(dirHashes.toString().getBytes(StandardCharsets.UTF_8)));
+                        }
+                    }
+                }
+                item.put("materialization", sw.getMaterialization() == null ? dist.getMaterialization() : sw.getMaterialization());
+            }
+            ArrayNode targetsNode = lock.putArray("targets");
+            for (var target : dist.getTargets()) {
+                ObjectNode item = targetsNode.addObject();
+                item.put("id", target.getId());
+                item.put("os", target.getOs());
+                item.put("architecture", target.getArchitecture());
+                item.put("backend", target.getBackend());
+                item.put("bundledPayload", definition.project().targetDirectories().containsKey(target.getId()));
+            }
+        }
+        ArrayNode modelsNode = lock.putArray("models");
+        for (SpinDefinition.ModelAsset model : definition.models()) {
+            ObjectNode item = modelsNode.addObject();
+            item.put("id", model.id());
+            item.put("path", model.relativePath());
+            item.put("provider", model.provider());
+            item.put("default", model.isDefault());
+            PayloadFile file = payload.get(model.relativePath());
+            if (file != null) {
+                item.put("sha256", file.sha256());
+                item.put("bytes", file.size());
+            }
+        }
+        ArrayNode mcpNode = lock.putArray("mcpServers");
+        for (SpinDefinition.McpServerAsset server : definition.mcpServers()) {
+            ObjectNode item = mcpNode.addObject();
+            item.put("id", server.id());
+            item.put("bundled", server.bundled());
+            item.put("required", server.config().path("required").asBoolean(false));
+        }
+        ObjectNode qualification = lock.putObject("qualification");
+        qualification.put("status", "unqualified");
+        qualification.put("packageIntegrity", "sha256");
+        qualification.put("sbom", SpinDefinition.SBOM_FILE);
+        qualification.put("fileCount", payload.size() + 2);
+        return (json.writerWithDefaultPrettyPrinter().writeValueAsString(lock) + "\n")
+                .getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Build a deterministic CycloneDX 1.5 SBOM (zero timestamps or random UUIDs so
+     * archive output stays byte-for-byte reproducible).
+     */
+    private static byte[] buildCycloneDxSbom(SpinDefinition definition,
+                                             Map<String, PayloadFile> payload) throws IOException {
+        ObjectMapper json = new ObjectMapper();
+        ObjectNode sbom = json.createObjectNode();
+        sbom.put("bomFormat", "CycloneDX");
+        sbom.put("specVersion", "1.5");
+        sbom.put("version", 1);
+        sbom.put("serialNumber", "urn:kompile:spin:" + definition.id() + ":" + definition.version());
+
+        ObjectNode metadata = sbom.putObject("metadata");
+        ObjectNode mainComp = metadata.putObject("component");
+        mainComp.put("type", "application");
+        mainComp.put("bom-ref", "spin:" + definition.id() + "@" + definition.version());
+        mainComp.put("name", definition.id());
+        mainComp.put("version", definition.version());
+        mainComp.put("description", definition.displayName());
+        mainComp.put("purl", "pkg:kompile/" + definition.id() + "@" + definition.version());
+
+        ArrayNode components = sbom.putArray("components");
+        if (definition.projectBacked()) {
+            var dist = definition.project().distribution();
+            for (var sw : dist.getSoftware()) {
+                ObjectNode comp = components.addObject();
+                comp.put("type", "application");
+                comp.put("bom-ref", "software:" + sw.getId());
+                comp.put("name", sw.getComponent());
+                comp.put("version", sw.getVersion());
+                comp.put("purl", "pkg:kompile/" + sw.getComponent() + "@" + sw.getVersion());
+                if (sw.getPath() != null) {
+                    PayloadFile direct = payload.get(sw.getPath());
+                    if (direct != null) {
+                        comp.putArray("hashes").addObject()
+                                .put("alg", "SHA-256")
+                                .put("content", direct.sha256());
+                    }
+                    comp.putArray("properties").addObject()
+                            .put("name", "kompile:path")
+                            .put("value", sw.getPath());
+                }
+            }
+            for (var target : dist.getTargets()) {
+                ObjectNode comp = components.addObject();
+                comp.put("type", "platform");
+                comp.put("bom-ref", "target:" + target.getId());
+                comp.put("name", target.getId());
+                ArrayNode props = comp.putArray("properties");
+                props.addObject().put("name", "kompile:os").put("value", target.getOs());
+                props.addObject().put("name", "kompile:arch").put("value", target.getArchitecture());
+                props.addObject().put("name", "kompile:backend").put("value", target.getBackend());
+            }
+        }
+        for (SpinDefinition.ModelAsset model : definition.models()) {
+            ObjectNode comp = components.addObject();
+            comp.put("type", "machine-learning-model");
+            comp.put("bom-ref", "model:" + model.id());
+            comp.put("name", model.id());
+            PayloadFile file = payload.get(model.relativePath());
+            if (file != null) {
+                comp.putArray("hashes").addObject()
+                        .put("alg", "SHA-256")
+                        .put("content", file.sha256());
+            }
+            ArrayNode props = comp.putArray("properties");
+            props.addObject().put("name", "kompile:path").put("value", model.relativePath());
+            props.addObject().put("name", "kompile:provider").put("value", model.provider());
+            props.addObject().put("name", "kompile:default").put("value", Boolean.toString(model.isDefault()));
+        }
+        for (SpinDefinition.McpServerAsset server : definition.mcpServers()) {
+            ObjectNode comp = components.addObject();
+            comp.put("type", "service");
+            comp.put("bom-ref", "mcp:" + server.id());
+            comp.put("name", server.id());
+            ArrayNode props = comp.putArray("properties");
+            props.addObject().put("name", "kompile:bundled").put("value", Boolean.toString(server.bundled()));
+            props.addObject().put("name", "kompile:required")
+                    .put("value", Boolean.toString(server.config().path("required").asBoolean(false)));
+        }
+        for (Map.Entry<String, PayloadFile> entry : payload.entrySet()) {
+            String path = entry.getKey();
+            if (path.endsWith(".jar")) {
+                String fileName = path.contains("/") ? path.substring(path.lastIndexOf('/') + 1) : path;
+                ObjectNode comp = components.addObject();
+                comp.put("type", "library");
+                comp.put("bom-ref", "jar:" + path);
+                comp.put("name", fileName);
+                comp.putArray("hashes").addObject()
+                        .put("alg", "SHA-256")
+                        .put("content", entry.getValue().sha256());
+                comp.putArray("properties").addObject()
+                        .put("name", "kompile:path")
+                        .put("value", path);
+            }
+        }
+        return (json.writerWithDefaultPrettyPrinter().writeValueAsString(sbom) + "\n")
+                .getBytes(StandardCharsets.UTF_8);
     }
 
     private static Map<String, String> parseChecksumManifest(Path manifest) throws IOException {
@@ -286,13 +493,18 @@ public final class SpinArchive {
         return result;
     }
 
-    private static void writeZip(Map<String, PayloadFile> payload, String checksums, Path output)
+    private static void writeZip(Map<String, PayloadFile> payload,
+                                 Map<String, byte[]> generatedEntries,
+                                 String checksums, Path output)
             throws IOException {
         try (ZipOutputStream zip = new ZipOutputStream(
                 new BufferedOutputStream(Files.newOutputStream(output)))) {
             zip.setLevel(1);
             for (Map.Entry<String, PayloadFile> entry : payload.entrySet()) {
                 putFile(zip, entry.getKey(), entry.getValue());
+            }
+            for (Map.Entry<String, byte[]> entry : generatedEntries.entrySet()) {
+                putBytes(zip, entry.getKey(), entry.getValue());
             }
             putBytes(zip, SpinDefinition.CHECKSUM_MANIFEST,
                     checksums.getBytes(StandardCharsets.UTF_8));
@@ -392,7 +604,9 @@ public final class SpinArchive {
         Map<String, Path> payload = new LinkedHashMap<>();
         for (Path file : listFiles(root)) {
             String relative = relativeName(root, file);
-            if (SpinDefinition.CHECKSUM_MANIFEST.equals(relative)) continue;
+            if (SpinDefinition.CHECKSUM_MANIFEST.equals(relative)
+                    || SpinDefinition.LOCK_FILE.equals(relative)
+                    || SpinDefinition.SBOM_FILE.equals(relative)) continue;
             String name = prefix + relative;
             if (payload.putIfAbsent(name, file) != null) {
                 throw new IOException("Duplicate spin payload path: " + name);

@@ -15,6 +15,7 @@
  */
 package ai.kompile.graph.reasoning.mebn.type;
 
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.ReasoningGraph;
 
@@ -97,13 +98,35 @@ public final class TypeHierarchy {
         Map<String, TypeNode>  nodes     = new LinkedHashMap<>();
         Map<String, String>    canonical = new LinkedHashMap<>();
         for (GraphEntity e : graph.entities()) {
-            String raw   = e.type();
-            String lower = raw.toLowerCase();
-            if (!nodes.containsKey(lower)) {
-                nodes.put(lower, new TypeNode(raw));
-                canonical.put(lower, raw);
+            Set<String> crispMemberships = e.typeMemberships();
+            if (crispMemberships.isEmpty()) {
+                String raw = e.type() == null ? "" : e.type();
+                String lower = raw.toLowerCase();
+                if (!nodes.containsKey(lower)) {
+                    nodes.put(lower, new TypeNode(raw));
+                    canonical.put(lower, raw);
+                }
+                nodes.get(lower).addEntityId(e.id());
+            } else {
+                for (String raw : crispMemberships) {
+                    String lower = raw.toLowerCase();
+                    if (!nodes.containsKey(lower)) {
+                        nodes.put(lower, new TypeNode(raw));
+                        canonical.put(lower, raw);
+                    }
+                    nodes.get(lower).addEntityId(e.id());
+                }
             }
-            nodes.get(lower).addEntityId(e.id());
+            for (FuzzyTypeMembership fuzzy : e.fuzzyTypeMemberships()) {
+                if (fuzzy.asserted()) continue;
+                String raw = fuzzy.type();
+                String lower = raw.toLowerCase();
+                if (!nodes.containsKey(lower)) {
+                    nodes.put(lower, new TypeNode(raw));
+                    canonical.put(lower, raw);
+                }
+                nodes.get(lower).addFuzzyEntityDegree(e.id(), fuzzy.degree());
+            }
         }
         return new TypeHierarchy(nodes, canonical);
     }
@@ -301,6 +324,88 @@ public final class TypeHierarchy {
             acc.addAll(child.getEntityIds());
             collectMembersDown(child, acc, visited);
         }
+    }
+
+    /**
+     * Graded membership degree of {@code entityId} in {@code typeName}, propagating upward across
+     * the {@code isA} hierarchy via the Gödel supremum ({@code max} over {@code typeName} and all
+     * its transitive subtypes).
+     *
+     * @return degree in {@code [0.0, 1.0]} ({@code 1.0} for crisp members, {@code 0.0} when absent)
+     */
+    public double membershipDegree(String entityId, String typeName) {
+        if (entityId == null || typeName == null) return 0.0;
+        TypeNode root = nodesByLowerName.get(typeName.toLowerCase());
+        if (root == null) return 0.0;
+        double best = root.membershipDegree(entityId);
+        if (best >= 1.0) return 1.0;
+        Set<String> visited = new HashSet<>();
+        visited.add(root.getTypeName().toLowerCase());
+        return maxDegreeDown(root, entityId, best, visited);
+    }
+
+    private double maxDegreeDown(TypeNode node, String entityId, double best, Set<String> visited) {
+        double current = best;
+        for (TypeNode child : node.getChildren()) {
+            String key = child.getTypeName().toLowerCase();
+            if (!visited.add(key)) continue;
+            current = Math.max(current, child.membershipDegree(entityId));
+            if (current >= 1.0) return 1.0;
+            current = maxDegreeDown(child, entityId, current, visited);
+        }
+        return current;
+    }
+
+    /**
+     * Return graded entity memberships ({@code entityId → degree}) for {@code typeName} meeting
+     * {@code degree >= minDegree}, optionally propagating from all transitive subtypes.
+     */
+    public Map<String, Double> fuzzyMembersOf(String typeName, double minDegree, boolean includeSubtypes) {
+        if (typeName == null || !Double.isFinite(minDegree)) return Map.of();
+        TypeNode root = nodesByLowerName.get(typeName.toLowerCase());
+        if (root == null) return Map.of();
+        double floor = Math.max(0.0, minDegree);
+        Map<String, Double> degrees = new LinkedHashMap<>();
+        root.getFuzzyEntityDegrees().forEach((id, deg) -> degrees.merge(id, deg, Math::max));
+        if (includeSubtypes) {
+            Set<String> visited = new HashSet<>();
+            visited.add(root.getTypeName().toLowerCase());
+            collectFuzzyDegreesDown(root, degrees, visited);
+        }
+        degrees.entrySet().removeIf(e -> e.getValue() <= 0.0 || e.getValue() < floor);
+        return Collections.unmodifiableMap(degrees);
+    }
+
+    private void collectFuzzyDegreesDown(TypeNode node, Map<String, Double> acc, Set<String> visited) {
+        for (TypeNode child : node.getChildren()) {
+            String key = child.getTypeName().toLowerCase();
+            if (!visited.add(key)) continue;
+            child.getFuzzyEntityDegrees().forEach((id, deg) -> acc.merge(id, deg, Math::max));
+            collectFuzzyDegreesDown(child, acc, visited);
+        }
+    }
+
+    /**
+     * Return all types (including propagated ancestors) for which {@code entityId} has a positive
+     * crisp or fuzzy membership degree, mapped to their effective degree in {@code (0.0, 1.0]}.
+     */
+    public Map<String, Double> entityTypeDegrees(String entityId) {
+        if (entityId == null) return Map.of();
+        Map<String, Double> result = new LinkedHashMap<>();
+        for (TypeNode node : nodesByLowerName.values()) {
+            double direct = node.membershipDegree(entityId);
+            if (direct <= 0.0) continue;
+            result.merge(node.getTypeName(), direct, Math::max);
+            Set<String> visited = new HashSet<>();
+            TypeNode parent = node.getParent();
+            while (parent != null) {
+                String key = parent.getTypeName().toLowerCase();
+                if (!visited.add(key)) break;
+                result.merge(parent.getTypeName(), direct, Math::max);
+                parent = parent.getParent();
+            }
+        }
+        return Collections.unmodifiableMap(result);
     }
 
     // ─── Subtypes / supertypes ───────────────────────────────────────────────────

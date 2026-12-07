@@ -16,6 +16,7 @@
 package ai.kompile.graph.reasoning.resolution;
 
 import ai.kompile.graph.reasoning.confidence.Opinion;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.psl.SameAsCollectiveResolution;
@@ -317,6 +318,7 @@ public final class UnifiedGraphEntityResolver {
         double confidence = canonical.confidence();
         double weight = canonical.weight();
 
+        Map<String, FuzzyTypeMembership> mergedFuzzyTypes = new LinkedHashMap<>();
         for (GraphEntity entity : entities) {
             tags.addAll(entity.tags());
             aliases.addAll(aliases(entity));
@@ -328,7 +330,25 @@ public final class UnifiedGraphEntityResolver {
             if (type != null && !type.isBlank()) {
                 types.add(type);
             }
-            entity.attributes().forEach(attributes::putIfAbsent);
+            for (String membership : entity.typeMemberships()) {
+                if (membership != null && !membership.isBlank()
+                        && !membership.equals(entity.type())) {
+                    types.add(membership);
+                }
+            }
+            for (FuzzyTypeMembership fuzzy : entity.fuzzyTypeMemberships()) {
+                if (fuzzy.asserted()) continue;
+                String fuzzyKey = fuzzy.type().toLowerCase(Locale.ROOT);
+                mergedFuzzyTypes.merge(fuzzyKey, fuzzy,
+                        (existing, incoming) -> incoming.degree() > existing.degree() ? incoming : existing);
+            }
+            entity.attributes().forEach((k, v) -> {
+                if (!"additionalTypes".equals(k)
+                        && !"fuzzyTypes".equals(k)
+                        && !"ontology.typeCandidates".equals(k)) {
+                    attributes.putIfAbsent(k, v);
+                }
+            });
             if (entity.hasEmbedding()) {
                 embeddings.add(entity.embedding());
             }
@@ -358,6 +378,7 @@ public final class UnifiedGraphEntityResolver {
                 .embedding(averageVectors(embeddings))
                 .timestamp(canonical.timestamp())
                 .attributes(attributes)
+                .fuzzyTypes(mergedFuzzyTypes.values())
                 .build();
     }
 

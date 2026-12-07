@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -232,9 +233,12 @@ public class ActivateToolsTool implements CliTool {
                         Map.of("group", group, "toolsAdded", 0));
             }
             case NO_TOOLS_IN_SESSION -> {
-                String base = "Group '" + group + "' is known but registers no tools in this "
-                        + "session (it is valid — it would activate nothing here). "
-                        + describeActiveState(group);
+                String hint = OptionalToolAvailability.unavailableGroupMessage(group).orElse(null);
+                String base = hint != null
+                        ? hint + " " + describeActiveState(group)
+                        : "Group '" + group + "' is known but registers no tools in this "
+                                + "session (it is valid — it would activate nothing here). "
+                                + describeActiveState(group);
                 if (groupAttempts >= MAX_IDENTICAL_ACTIVATIONS
                         || sessionTotal > MAX_TOTAL_ACTIVATIONS) {
                     return ToolResult.success("no-op: " + group, base + stopInstruction,

@@ -27,6 +27,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Web input answers the task, progress and subagent reports from the terminal's own owners. */
@@ -96,10 +97,17 @@ class WebTaskReportsTest {
     @Test
     void dashboardTasksCarriesOwnerCountsAndRejectsUnsupportedSelectors() throws Exception {
         addTask(session, "Counted task", "pending");
-        String report = completed("/dashboard-tasks").text();
+        WebCommandResolver.Resolution resolved = completed("/dashboard-tasks");
+        String report = resolved.text();
         assertTrue(report.startsWith("Scope: tasks: current transcript session"), report);
         assertTrue(report.contains("Coverage: 1 tasks; pending 1"), report);
         assertTrue(report.contains("Counted task"), report);
+        assertNotNull(resolved.data());
+        assertEquals("dashboard", resolved.data().path("menu").asText());
+        assertEquals("tasks", resolved.data().path("topic").asText());
+        assertEquals(1, resolved.data().path("counts").path("total").asInt());
+        assertEquals(1, resolved.data().path("items").size());
+        assertEquals("Counted task", resolved.data().path("items").get(0).path("subject").asText());
         assertEquals(WebCommandResolver.Status.INVALID, resolve("/dashboard-tasks last 2 hours").status());
     }
 

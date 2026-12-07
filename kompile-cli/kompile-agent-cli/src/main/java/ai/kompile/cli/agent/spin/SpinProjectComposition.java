@@ -12,8 +12,11 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Project-owned composition for v2 spins. No acquisition or inference occurs while reading it. */
@@ -23,16 +26,22 @@ public final class SpinProjectComposition {
     private final ObjectNode manifest;
     private final KompileProjectDistribution distribution;
     private final Path entrypoint;
+    private final Path productProfile;
+    private final Map<String, Path> targetDirectories;
     private final List<SpinDefinition.ModelAsset> models;
     private final String contentId;
 
     private SpinProjectComposition(Path template, ObjectNode manifest,
                                    KompileProjectDistribution distribution,
-                                   Path entrypoint, List<SpinDefinition.ModelAsset> models, String contentId) {
+                                   Path entrypoint, Path productProfile,
+                                   Map<String, Path> targetDirectories,
+                                   List<SpinDefinition.ModelAsset> models, String contentId) {
         this.template = template;
         this.manifest = manifest;
         this.distribution = distribution;
         this.entrypoint = entrypoint;
+        this.productProfile = productProfile;
+        this.targetDirectories = Map.copyOf(targetDirectories);
         this.models = List.copyOf(models);
         this.contentId = contentId;
     }
@@ -46,7 +55,9 @@ public final class SpinProjectComposition {
         var fields = envelope.fieldNames();
         while (fields.hasNext()) {
             String name = fields.next();
-            if (!"template".equals(name)) throw new IOException("Unknown spin project field: " + name);
+            if (!"template".equals(name) && !"productProfile".equals(name)) {
+                throw new IOException("Unknown spin project field: " + name);
+            }
         }
         Path template = requirePath(root, envelope.path("template").asText("project"), "project.template");
         if (!Files.isDirectory(template, LinkOption.NOFOLLOW_LINKS)) {
@@ -78,19 +89,48 @@ public final class SpinProjectComposition {
         if (!"assemble".equals(distribution.getBuildTier())) {
             throw new IOException("Run the explicit project build workflow before spin assembly; compilation is not performed by archive assembly");
         }
+        Map<String, String> componentVersions = new HashMap<>();
         for (var software : distribution.getSoftware()) {
             String disposition = software.getMaterialization() == null
                     ? distribution.getMaterialization() : software.getMaterialization();
             if (!"bundle".equals(disposition)) {
                 throw new IOException("Software " + software.getId() + " requires an unimplemented acquisition stage: " + disposition);
             }
+            String priorVersion = componentVersions.putIfAbsent(software.getComponent(), software.getVersion());
+            if (priorVersion != null && !priorVersion.equals(software.getVersion())) {
+                throw new IOException("Conflicting versions for software component " + software.getComponent()
+                        + ": " + priorVersion + " vs " + software.getVersion());
+            }
             requireReleasePath(root, suppliedRuntime, software.getPath(), "software " + software.getId());
+        }
+        Map<String, Path> targetDirectories = new LinkedHashMap<>();
+        for (var target : distribution.getTargets()) {
+            String relTarget = "targets/" + target.getId();
+            Path candidate = root.resolve(relTarget);
+            if (Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                Path validated = requirePath(root, relTarget, "distribution target " + target.getId());
+                if (!Files.isDirectory(validated, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("Distribution target payload must be a directory: " + relTarget);
+                }
+                targetDirectories.put(target.getId(), validated);
+            }
         }
         Path entrypoint = distribution.getEntrypoint() == null ? null
                 : requireReleasePath(root, suppliedRuntime, distribution.getEntrypoint(), "distribution.entrypoint");
         if (entrypoint != null && (!Files.isRegularFile(entrypoint, LinkOption.NOFOLLOW_LINKS)
                 || (!isWindowsCommand(entrypoint) && !Files.isExecutable(entrypoint)))) {
             throw new IOException("distribution.entrypoint must be an executable regular file: " + entrypoint);
+        }
+        String profileSetting = envelope.path("productProfile").asText("").trim();
+        if (profileSetting.isBlank()) {
+            profileSetting = node.path("metadata").path("spin.productProfile").asText("").trim();
+        }
+        Path productProfile = null;
+        if (!profileSetting.isBlank()) {
+            productProfile = requireReleasePath(root, suppliedRuntime, profileSetting, "productProfile");
+            if (!Files.isRegularFile(productProfile, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("productProfile must be a regular file: " + profileSetting);
+            }
         }
         List<SpinDefinition.ModelAsset> models = new ArrayList<>();
         Set<String> modelIds = new HashSet<>();
@@ -159,8 +199,8 @@ public final class SpinProjectComposition {
             }
         }
         String contentId = HashUtils.sha256Hex(hashes.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        return new SpinProjectComposition(template, (ObjectNode) node.deepCopy(), distribution, entrypoint, models,
-                contentId.substring(0, 24));
+        return new SpinProjectComposition(template, (ObjectNode) node.deepCopy(), distribution, entrypoint,
+                productProfile, targetDirectories, models, contentId.substring(0, 24));
     }
 
     private static boolean isWindowsCommand(Path path) {
@@ -240,6 +280,8 @@ public final class SpinProjectComposition {
     public ObjectNode manifest() { return manifest.deepCopy(); }
     public KompileProjectDistribution distribution() { return distribution; }
     public Path entrypoint() { return entrypoint; }
+    public Path productProfile() { return productProfile; }
+    public Map<String, Path> targetDirectories() { return targetDirectories; }
     public List<SpinDefinition.ModelAsset> models() { return models; }
     public String contentId() { return contentId; }
 }

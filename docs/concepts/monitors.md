@@ -44,19 +44,9 @@ Every background process launched through `process action=launch` is **monitored
 - **Host-side runtime limits (`timeout_minutes` & `/process-config`):** instead of shell `timeout`, pass `timeout_minutes` (or configure defaults via `/process-config set maxRuntimeMinutes ...` / `testTimeoutMinutes`). The host watchdog enforces the limit, records the termination reason, and still delivers the wake-up. Set `keep_alive=true` for intentional long-lived daemons.
 - **Works across sibling sessions (shared pool):** call `process action=monitor process_id=<id>` on a running process owned by **another** session in the same workspace. Kompile projects a `SHARED` mirror row and subscribes through `ProcessNotificationHub` (which watches coordination state every 2 seconds and marks an owner lost after 3 consecutive absent passes).
 
-### Agent Tool Actions
+### How it works in practice
 
-```json
-// Launch a long command (monitor armed automatically)
-{"action": "launch", "command": "gh run watch 12345 --exit-status", "description": "Watch CI run", "timeout_minutes": 30, "monitor_message": "Verify published artifacts on exit"}
-
-// Monitor an existing local or shared-pool process
-{"action": "monitor", "process_id": "proc-042", "monitor_message": "Continue once build finishes"}
-
-// List or cancel active completion monitors
-{"action": "monitors"}
-{"action": "unmonitor", "process_id": "proc-042"}
-```
+When you tell the agent *"Watch CI run 12345 in the background with a 30-minute timeout and verify the published artifacts when it exits"*, the harness launches it through `process` (`launch` with `timeout_minutes` and `monitor_message`), arms the completion monitor automatically, and wakes the agent on exit. Agents can also attach to an already-running local or shared-pool process (`monitor`), inspect active watches (`monitors`), or detach (`unmonitor`) — no shell loops needed.
 
 ### User Controls (CLI & Web)
 
@@ -79,16 +69,7 @@ When an agent discovers an already-running process via `process list`, `process 
 
 ## 3. Edit-Lock Monitors (`edit_coordinator action=monitor_edit`)
 
-When another agent holds an edit lock on a file you need to modify, do **not** poll `query_edits` in a loop:
-
-```json
-// Subscribe to a file path or specific lock ID
-{"action": "monitor_edit", "file_path": "src/main/java/App.java", "monitor_message": "Re-check query_edits and apply draft"}
-
-// Inspect or cancel active edit-lock monitors
-{"action": "query_edit_monitors"}
-{"action": "unmonitor_edit", "monitor_id": "<id>"}
-```
+When another agent holds an edit lock on a file you need to modify, the harness never polls `query_edits` in a loop — instead, the agent subscribes to that path or lock ID (`monitor_edit`, with an optional `monitor_message` such as *"Re-check locks and apply draft"*), and can inspect (`query_edit_monitors`) or cancel (`unmonitor_edit`) watches at any time.
 
 Key semantics:
 

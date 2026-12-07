@@ -1,5 +1,9 @@
 # Subagents (Containment, Admission, Budgets & Exit Gates)
 
+::: tip Want a step-by-step tutorial first?
+Start with the **[Hands-On Guide to Subagents](/getting-started/subagent-walkthrough)** for practical prompts, `/subagent-config` setup, parallel `multi_task` fan-outs, quorum reviews, live steering, resuming, and token-breakdown audits.
+:::
+
 Uncontrolled subagents are one of the fastest ways for an autonomous session to go sideways: a worker spawns invisible nested agents using its own vendor CLI, burns through an unbounded token or dollar budget, ignores concurrency caps, or finishes cleanly while its summary vanishes into a truncated stdout buffer.
 
 Kompile treats subagent delegation as a **strictly governed execution contract** enforced identically across native (`kompile`), managed CLI (`claude`, `codex`, `gemini`, `opencode`, `agy`, `pi`, `qwen`), and server-backed runners.

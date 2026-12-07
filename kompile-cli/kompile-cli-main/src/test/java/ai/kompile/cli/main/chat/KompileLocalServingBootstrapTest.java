@@ -1,5 +1,6 @@
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
@@ -7,6 +8,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
@@ -108,7 +110,10 @@ class KompileLocalServingBootstrapTest {
                 new KompileLocalServingBootstrap.LauncherArtifact(nativeApp, true),
                 args, new Properties());
 
-        assertEquals(List.of(nativeApp.toString(), args.toAbsolutePath().toString()), nativeCommand);
+        assertEquals(List.of(
+                nativeApp.toString(),
+                SessionTmpPaths.jvmTmpDirPropertyArg(),
+                args.toAbsolutePath().toString()), nativeCommand);
         assertFalse(nativeCommand.contains("-jar"));
         assertFalse(nativeCommand.contains("-cp"));
 
@@ -448,6 +453,62 @@ class KompileLocalServingBootstrapTest {
                 KompileLocalServingBootstrap.resolveLocalModel(text, "text");
 
         assertEquals(text, resolved.modelPath());
+    }
+
+    @Test
+    void classpathLauncherForwardsNd4jPropertiesAndPlacementFlags() throws Exception {
+        Path args = tempDir.resolve("args.json");
+        Files.writeString(args, "{}");
+        Path java = executable(tempDir.resolve(javaBinaryName()));
+        Path runtimeJar = Files.writeString(tempDir.resolve("kompile-local-runtime.jar"), "jar");
+        String harnessCp = tempDir.resolve("kompile-cli.jar") + File.pathSeparator + runtimeJar;
+        Properties properties = new Properties();
+        properties.setProperty(KompileLocalServingBootstrap.JAVA_EXECUTABLE_PROPERTY, java.toString());
+
+        String previousProp = System.getProperty("org.nd4j.test.servingForwarded");
+        System.setProperty("org.nd4j.test.servingForwarded", "yes");
+        try {
+            List<String> command = KompileLocalServingBootstrap.buildCommand(
+                    KompileLocalServingBootstrap.LauncherArtifact.forClasspath(runtimeJar, harnessCp),
+                    args,
+                    properties,
+                    Map.of("servingPlacement", "gpu:1:4096"));
+
+            int cpFlag = command.indexOf("-cp");
+            assertTrue(cpFlag > 0, command.toString());
+            assertEquals(harnessCp, command.get(cpFlag + 1));
+            assertEquals(KompileLocalServingBootstrap.SERVING_MAIN_CLASS, command.get(cpFlag + 2));
+            assertEquals(args.toAbsolutePath().toString(), command.get(command.size() - 1));
+            assertFalse(command.contains("-jar"), command.toString());
+            assertTrue(command.contains("-Dorg.nd4j.test.servingForwarded=yes"), command.toString());
+            assertTrue(command.contains("-Dorg.nd4j.gpu.priority=1000"), command.toString());
+            assertTrue(command.contains("-Dnd4j.placement.defaultDevice=1"), command.toString());
+            assertTrue(command.contains("-Dnd4j.environment.maxDeviceMemory=4096"), command.toString());
+        } finally {
+            if (previousProp == null) {
+                System.clearProperty("org.nd4j.test.servingForwarded");
+            } else {
+                System.setProperty("org.nd4j.test.servingForwarded", previousProp);
+            }
+        }
+    }
+
+    @Test
+    void conversionClasspathHonorsExplicitJarAndComponentDir() throws Exception {
+        Path install = Files.createDirectories(tempDir.resolve("install"));
+        Path explicit = Files.writeString(tempDir.resolve("custom-serving.jar"), "jar");
+        Properties properties = new Properties();
+        properties.setProperty(KompileLocalServingBootstrap.SERVING_JAR_PROPERTY, explicit.toString());
+
+        assertEquals(explicit.toAbsolutePath().normalize().toString(),
+                KompileLocalServingBootstrap.resolveConversionClasspath(install, null, properties, Map.of()));
+
+        Path componentDir = Files.createDirectories(tempDir.resolve("components"));
+        Path componentJar = Files.writeString(
+                componentDir.resolve("kompile-model-serving-1-exec.jar"), "jar");
+        assertEquals(componentJar.toAbsolutePath().normalize().toString(),
+                KompileLocalServingBootstrap.resolveConversionClasspath(
+                        install, componentDir, new Properties(), Map.of()));
     }
 
     /** A SmolDocling-shaped ONNX package: vision encoder, merged decoder, embed tokens, tokenizer. */

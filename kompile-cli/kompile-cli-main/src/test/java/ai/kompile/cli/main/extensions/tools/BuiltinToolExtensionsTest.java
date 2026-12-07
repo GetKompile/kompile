@@ -28,7 +28,8 @@ class BuiltinToolExtensionsTest {
                     "ask_graph_query", "ask_graph_verify", "ask_graph_assert", "ask_graph_retract", "ask_graph_mebn",
                     "ask_graph_explain", "ask_graph_explain_fused", "ask_graph_synthesize", "ask_graph_subscribe",
                     "graph_reason", "graph_import", "graph_export", "process_mining", "ask_graph_claim",
-                    "graph_reasoning_query", "graph_bayes", "graph_embeddings", "graph_simulate"),
+                    "graph_reasoning_query", "graph_bayes", "graph_embeddings", "graph_psl", "graph_simulate",
+                    "graph_extraction"),
             "builtin.crawl", Set.of("crawl_source", "crawl_documents", "crawl_discover", "crawl_control", "crawl_result"),
             "builtin.model", Set.of("model_runtime", "vlm_model_definition", "subprocess_watchdog"),
             "builtin.pipeline", Set.of("pipeline"));

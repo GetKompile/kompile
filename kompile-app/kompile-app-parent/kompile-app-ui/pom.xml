@@ -97,6 +97,15 @@
                             <classesDirectory>${spa.stage.dir}/admin</classesDirectory>
                         </configuration>
                     </execution>
+                    <execution>
+                        <id>contextual-intelligence-spa</id>
+                        <phase>package</phase>
+                        <goals><goal>jar</goal></goals>
+                        <configuration>
+                            <classifier>contextual-intelligence</classifier>
+                            <classesDirectory>${spa.stage.dir}/contextual-intelligence</classesDirectory>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
         </plugins>
@@ -199,6 +208,7 @@
                                                 <available file="${frontend.dir}/dist/chat-app/browser/index.html"/>
                                                 <available file="${frontend.dir}/dist/crawl-app/browser/index.html"/>
                                                 <available file="${frontend.dir}/dist/admin-app/browser/index.html"/>
+                                                <available file="${frontend.dir}/dist/contextual-intelligence-app/browser/index.html"/>
                                             </and></not></condition>
                                         </fail>
                                     </target>
@@ -306,6 +316,91 @@
                                     <resources>
                                         <resource>
                                             <directory>${frontend.dir}/dist/admin-app/browser</directory>
+                                            <filtering>false</filtering>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>stage-contextual-intelligence-spa</id>
+                                <goals><goal>copy-resources</goal></goals>
+                                <phase>prepare-package</phase>
+                                <configuration>
+                                    <outputDirectory>${spa.stage.dir}/contextual-intelligence/static</outputDirectory>
+                                    <resources>
+                                        <resource>
+                                            <directory>${frontend.dir}/dist/contextual-intelligence-app/browser</directory>
+                                            <filtering>false</filtering>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <!--
+                Single-SPA staging mode used by the dedicated Contextual Intelligence workflow
+                (.github/workflows/publish-contextual-intelligence.yml) so CI only compiles and
+                stages contextual-intelligence-app without building chat/crawl/admin SPAs.
+                Invoke with: -Dskip.ui=true -Dui.only=contextual-intelligence
+            -->
+            <id>stage-contextual-intelligence-only</id>
+            <activation>
+                <property>
+                    <name>ui.only</name>
+                    <value>contextual-intelligence</value>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-antrun-plugin</artifactId>
+                        <version>3.1.0</version>
+                        <executions>
+                            <execution>
+                                <id>reset-ci-spa-stage</id>
+                                <phase>initialize</phase>
+                                <goals><goal>run</goal></goals>
+                                <configuration>
+                                    <target>
+                                        <delete dir="${spa.stage.dir}/contextual-intelligence" quiet="true"/>
+                                    </target>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>require-ci-spa-bundle</id>
+                                <phase>prepare-package</phase>
+                                <goals><goal>run</goal></goals>
+                                <configuration>
+                                    <target>
+                                        <fail message="Browser bundle missing for contextual-intelligence-app. Run `npm run build:contextual-intelligence` first.">
+                                            <condition><not>
+                                                <available file="${frontend.dir}/dist/contextual-intelligence-app/browser/index.html"/>
+                                            </not></condition>
+                                        </fail>
+                                    </target>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-resources-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>stage-contextual-intelligence-spa-only</id>
+                                <goals><goal>copy-resources</goal></goals>
+                                <phase>prepare-package</phase>
+                                <configuration>
+                                    <outputDirectory>${spa.stage.dir}/contextual-intelligence/static</outputDirectory>
+                                    <resources>
+                                        <resource>
+                                            <directory>${frontend.dir}/dist/contextual-intelligence-app/browser</directory>
                                             <filtering>false</filtering>
                                         </resource>
                                     </resources>

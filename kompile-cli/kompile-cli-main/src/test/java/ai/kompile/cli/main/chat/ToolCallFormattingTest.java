@@ -135,6 +135,15 @@ class ToolCallFormattingTest {
         }
 
         @Test
+        void agyAndOpenCodeKompilePrefixes_shouldStripAndTitleCase() {
+            assertEquals("Read", TerminalRenderer.prettifyToolName("mcp_kompile_read"));
+            assertEquals("Code Search", TerminalRenderer.prettifyToolName("mcp_kompile_code_search"));
+            assertEquals("Memory", TerminalRenderer.prettifyToolName("mcp_kompile_memory"));
+            assertEquals("Read", TerminalRenderer.prettifyToolName("kompile_read"));
+            assertEquals("Code Search", TerminalRenderer.prettifyToolName("kompile_code_search"));
+        }
+
+        @Test
         void camelCase_shouldPreserve() {
             assertEquals("ToolSearch", TerminalRenderer.prettifyToolName("ToolSearch"));
         }

@@ -208,6 +208,43 @@ class ChatTranscriptRetentionTest {
         assertEquals("new", Files.readString(root.resolve("restore.txt")));
     }
 
+    @Test void restoredSessionIsAutoPinnedSoSubsequentRetentionDoesNotReArchiveIt() throws Exception {
+        Path root = session("restored-old");
+        assertEquals(1, retention().apply(root.toFile()).totalRetired());
+        assertFalse(Files.exists(root.resolve("restored-old.txt")));
+
+        ChatTranscriptRetention.restore(root.toFile(), "restored-old");
+        assertTrue(Files.exists(root.resolve("restored-old.txt")));
+        assertTrue(Files.exists(root.resolve("restored-old.pinned")),
+                "restored session must be auto-pinned so aged mtimes do not trigger immediate re-archival");
+
+        var next = retention().apply(root.toFile());
+        assertEquals(0, next.totalRetired(), "restored session must remain hot after subsequent retention pass");
+        assertEquals(1, next.protectedSessions());
+        assertTrue(Files.exists(root.resolve("restored-old.txt")));
+    }
+
+    @Test void protectedSessionAndScratchTmpDoNotEvictRecentIdleSessionsBySize() throws Exception {
+        Path root = root();
+        // A live session holding a large disposable tmp/ directory.
+        Files.writeString(root.resolve("live-huge.txt"), "live");
+        Path liveTmp = Files.createDirectories(root.resolve("live-huge/tmp"));
+        Files.write(liveTmp.resolve("scratch.bin"), new byte[4096]);
+        Files.createDirectories(home.resolve("sessions"));
+        JsonUtils.standardMapper().writeValue(home.resolve("sessions/registry.json").toFile(),
+                Map.of("sessions", List.of(Map.of("kompileSessionId", "live-huge", "pid", ProcessHandle.current().pid()))));
+
+        // A recent idle session whose own transcript is tiny (< 1024 B) even if it has scratch tmp/.
+        Files.writeString(root.resolve("idle-recent.txt"), "recent");
+        Path idleTmp = Files.createDirectories(root.resolve("idle-recent/tmp"));
+        Files.write(idleTmp.resolve("scratch.bin"), new byte[4096]);
+
+        var sizeCap = new ChatTranscriptRetention(new ChatTranscriptRetention.Policy(Duration.ofDays(30), 1024, 0));
+        var result = sizeCap.apply(root.toFile(), false);
+        assertEquals(0, result.totalRetired(), "protected session and scratch tmp/ must not trigger size eviction");
+        assertTrue(Files.exists(root.resolve("idle-recent.txt")));
+    }
+
     @Test void unsafeIdsSymlinkRootAndCorruptRegistryFailClosed() throws Exception {
         Path root = session("safe");
         assertThrows(IllegalArgumentException.class,
@@ -220,5 +257,60 @@ class ChatTranscriptRetentionTest {
         assertEquals(0, retention().apply(root.toFile()).totalRetired());
         assertTrue(Files.exists(root.resolve("safe.txt")));
         assertThrows(IllegalArgumentException.class, () -> ChatTranscriptRetention.Policy.of(-1, 1, 1));
+    }
+
+    @Test void sharedRetentionWritersCoexistWithPackTrashPurgeTrashPinAndNoOpApply() throws Exception {
+        Path root = session("retirable");
+        assertEquals(1, retention().apply(root.toFile()).totalRetired());
+        Path archive = root.resolve(Files.readString(root.resolve(".retired/retirable")));
+        Path manifestPath = archive.resolve("manifest.json");
+        var manifest = (com.fasterxml.jackson.databind.node.ObjectNode) JsonUtils.standardMapper()
+                .readTree(manifestPath.toFile());
+        manifest.put("retiredAt", Instant.now().minus(Duration.ofDays(10)).toEpochMilli());
+        JsonUtils.standardMapper().writeValue(manifestPath.toFile(), manifest);
+
+        // Hold an active chat writer's shared retention lease across packTrash, pin, unpin,
+        // no-op apply (only fresh sessions), and purgeTrash — none of them may contend with it.
+        Files.writeString(root.resolve("active-chat.txt"), "fresh");
+        ai.kompile.cli.common.metrics.ToolJournalFiles.sharedRetention(root, () -> {
+            assertEquals(1, ChatTranscriptRetention.packTrash(root.toFile(), false).packed());
+            ChatTranscriptRetention.setPinned(root.toFile(), "active-chat", true);
+            ChatTranscriptRetention.setPinned(root.toFile(), "active-chat", false);
+            assertEquals(0, retention().apply(root.toFile(), false).totalRetired());
+            assertTrue(ChatTranscriptRetention.purgeTrash(root.toFile(), Duration.ofDays(7), false) > 0);
+            return null;
+        });
+    }
+
+    @Test void retentionApplyInterleavesCleanlyWithConcurrentSharedRetentionWriters() throws Exception {
+        Path root = root();
+        for (int i = 0; i < 12; i++) {
+            session("old-" + i);
+        }
+        Files.writeString(root.resolve("active-chat.txt"), "live");
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        var done = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var writerCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        try {
+            var writer = pool.submit(() -> {
+                while (!done.get()) {
+                    ai.kompile.cli.common.metrics.ToolJournalFiles.sharedRetention(root, () -> {
+                        writerCount.incrementAndGet();
+                        try { Thread.sleep(2); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                        return null;
+                    });
+                }
+                return null;
+            });
+            var result = retention().apply(root.toFile(), false);
+            done.set(true);
+            writer.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(12, result.totalRetired(), "failures: " + result.failures());
+            assertTrue(result.failures().isEmpty(), "unexpected failures: " + result.failures());
+            assertTrue(writerCount.get() > 0);
+        } finally {
+            done.set(true);
+            pool.shutdownNow();
+        }
     }
 }

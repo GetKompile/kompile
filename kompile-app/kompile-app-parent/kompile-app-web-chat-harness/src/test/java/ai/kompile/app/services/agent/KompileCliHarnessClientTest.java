@@ -1577,6 +1577,32 @@ class KompileCliHarnessClientTest {
     }
 
     @Test
+    void forwardsReasoningTraceEventsToBrowserSseContract() {
+        FakeProcess fake = new FakeProcess(String.join("\n", List.of(
+                "{\"seq\":1,\"type\":\"session\",\"session_id\":\"web-s\",\"provider\":\"custom\",\"model\":\"m\"}",
+                "{\"seq\":2,\"type\":\"tool_start\",\"call_id\":\"c1\",\"name\":\"ask_graph_explain\",\"input\":\"{\\\"atom\\\":\\\"worksFor(Alice, Acme)\\\"}\"}",
+                "{\"seq\":3,\"type\":\"tool\",\"call_id\":\"c1\",\"name\":\"ask_graph_explain\",\"ok\":true,\"ms\":18}",
+                "{\"seq\":4,\"type\":\"reasoning_trace\",\"call_id\":\"c1\",\"tool_name\":\"ask_graph_explain\",\"trail\":{\"targetId\":\"worksFor(Alice, Acme)\",\"confidence\":0.92,\"inferenceMode\":\"GROUNDING\",\"naturalLanguageSummary\":\"Alice works for Acme.\"}}",
+                "{\"seq\":5,\"type\":\"result\",\"text\":\"Verified.\",\"session_id\":\"web-s\",\"tools\":1,\"exit\":0}"
+        )) + "\n", "", 0);
+        client = clientWith(fake);
+        RecordingSink sink = new RecordingSink();
+        AgentChatRequest request = request("Does Alice work for Acme?");
+        request.setSessionId("browser-reasoning-session");
+
+        client.runTurn("harness-reasoning-run", request, sink);
+
+        assertEquals(List.of(
+                "start", "harness_session", "tool_use", "tool_result",
+                "reasoning_trace", "complete"), sink.names());
+        assertTrue(sink.completed);
+        JsonNode trail = new ObjectMapper().valueToTree(sink.events.get(4).data);
+        assertEquals("worksFor(Alice, Acme)", trail.path("targetId").asText());
+        assertEquals(0.92, trail.path("confidence").asDouble(), 0.001);
+        assertEquals("GROUNDING", trail.path("inferenceMode").asText());
+    }
+
+    @Test
     void aBoundedLineNeverHoldsMoreThanItsCap() throws Exception {
         java.io.StringReader reader = new java.io.StringReader("short\n" + "y".repeat(50) + "\ntail");
         assertEquals(new KompileCliHarnessClient.BoundedLine("short", false), KompileCliHarnessClient.readBoundedLine(reader, 10));
@@ -1630,6 +1656,31 @@ class KompileCliHarnessClientTest {
     private static JsonNode unavailableReport(String topic, String status) {
         return new ObjectMapper().createObjectNode().put("menu", "insights").put("topic", topic)
                 .put("available", false).put("status", status);
+    }
+
+    @Test
+    void defaultTimeoutOmitsCliTimeoutFlagAndExplicitTimeoutResetsOnActivity() throws Exception {
+        var unlimited = request("long active run");
+        unlimited.setTimeoutSeconds(0);
+        client = clientWith(new FakeProcess(
+                "{\"seq\":1,\"type\":\"text\",\"delta\":\"hello\"}\n"
+                        + "{\"seq\":2,\"type\":\"result\",\"text\":\"hello\",\"exit\":0}\n", "", 0));
+        RecordingSink sink = new RecordingSink();
+        client.runTurn("run-unlimited", unlimited, sink);
+        assertFalse(capturedCommand.get().contains("--timeout"),
+                "Default web turn (timeoutSeconds=0) must not impose a fixed CLI --timeout");
+        assertTrue(sink.names().contains("complete"));
+
+        var bounded = request("explicit bounded run");
+        bounded.setTimeoutSeconds(60);
+        client = clientWith(new FakeProcess(
+                "{\"seq\":1,\"type\":\"text\",\"delta\":\"still working\"}\n"
+                        + "{\"seq\":2,\"type\":\"result\",\"text\":\"still working\",\"exit\":0}\n", "", 0));
+        RecordingSink boundedSink = new RecordingSink();
+        client.runTurn("run-bounded", bounded, boundedSink);
+        int idx = capturedCommand.get().indexOf("--timeout");
+        assertTrue(idx >= 0 && "60".equals(capturedCommand.get().get(idx + 1)));
+        assertTrue(boundedSink.names().contains("complete"));
     }
 
     private static AgentChatRequest request(String message) {

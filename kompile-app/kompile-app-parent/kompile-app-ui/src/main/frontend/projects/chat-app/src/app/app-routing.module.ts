@@ -22,22 +22,20 @@ import { ProductChatPageComponent } from './components/product-chat/product-chat
 import { productChatRouteGuard } from './components/product-chat/product-chat-context.service';
 import { ChatWorkspaceComponent } from './components/chat-workspace/chat-workspace.component';
 import { ProjectPageComponent } from './components/project-page/project-page.component';
-import { GraphPageComponent } from './components/graph-page/graph-page.component';
 import { ChatSettingsComponent } from './components/settings/chat-settings.component';
 import { InsightsPageComponent } from './components/insights-page/insights-page.component';
 import { ProcessesPageComponent } from './components/processes-page/processes-page.component';
 import { SourcesPageComponent } from './components/sources-page/sources-page.component';
-import { FactSheetPageComponent } from '@shared/components/fact-sheet-page/fact-sheet-page.component';
+import { StoragePageComponent } from './components/storage-page/storage-page.component';
 
 /**
- * Chat app routes — chat, project browsing, fact sheets, read-only graph exploration, and the
- * insights reports on the project's chat sessions: judge verdicts, tool calls, test milestones,
- * crawls and knowledge graphs.
+ * Chat app routes — agnostic chat workspace, project browsing, insights, processes, sources,
+ * storage, and settings.
  *
- * Deliberately absent: /data, /developer, /agents, /enforcer and the graph build / reason /
- * audit / ontology surfaces. Those are admin routes and their components are not on this
- * project's classpath, so they cannot be added here by accident. /settings is Chat-owned and
- * configures the independently distributed Model Staging dependency.
+ * Deliberately absent: /graph, /fact-sheets, /knowledge-graph, /grounding, /graph-simulator
+ * (all graph, ontology, reasoning, logic QA, and fact-sheet UIs live in the dedicated
+ * Contextual Intelligence app at :8083; when running, Chat links out to it and renders
+ * inline reasoning trails with deep-links).
  */
 // Exported so app-routing.module.spec.ts asserts the real table rather than a copy of it.
 export const routes: Routes = [
@@ -50,15 +48,11 @@ export const routes: Routes = [
   { path: 'workspace',   redirectTo: 'chat', pathMatch: 'full' },
   { path: 'single-chat', component: UnifiedChatComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Single chat' },
   { path: 'project',     component: ProjectPageComponent,  canActivate: [productChatRouteGuard], title: 'Kompile Chat — Project' },
-  { path: 'fact-sheets', component: FactSheetPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Fact Sheets' },
-  { path: 'graph',       component: GraphPageComponent,    canActivate: [productChatRouteGuard], title: 'Kompile Chat — Graph' },
   { path: 'insights',    component: InsightsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Insights' },
   { path: 'processes',   component: ProcessesPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Processes & Subagents' },
   { path: 'sources',     component: SourcesPageComponent,  canActivate: [productChatRouteGuard], title: 'Kompile Chat — Sources & Peers' },
+  { path: 'storage',     component: StoragePageComponent,  canActivate: [productChatRouteGuard], title: 'Kompile Chat — Storage & Disk' },
   { path: 'settings',    component: ChatSettingsComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Connections' },
-
-  // ── Legacy path redirects ────────────────────────────────────────────────
-  { path: 'knowledge', redirectTo: 'fact-sheets', pathMatch: 'full' },
 
   // ── Wildcard ─────────────────────────────────────────────────────────────
   { path: '**', redirectTo: 'chat' }

@@ -23,6 +23,7 @@ export interface HarnessSourceEntry {
   prefix?: string;
   description?: string;
   components: string[];
+  defaultWriteFor?: string[];
 }
 
 export interface SourceCatalogItem {
@@ -92,6 +93,8 @@ export interface SourcesStatusResponse {
   discoveredUnattachedCount: number;
   sources: HarnessSourceEntry[];
   discovered: DiscoveredBackend[];
+  defaultWriteTargets?: Record<string, string>;
+  offlineStorageNotice?: string;
   availableComponents?: string[];
   availableTypes?: string[];
 }
@@ -463,6 +466,7 @@ export class HarnessSourcesService {
     priority?: number;
     prefix?: string;
     autoIncludeInSearch?: boolean;
+    defaultWriteFor?: string[];
     description?: string;
   }): Observable<any> {
     return this.http.post(this.base, body);
@@ -475,6 +479,7 @@ export class HarnessSourcesService {
     priority?: number;
     prefix?: string;
     autoIncludeInSearch?: boolean;
+    defaultWriteFor?: string[];
   }): Observable<any> {
     return this.http.put(`${this.base}/${encodeURIComponent(name)}`, body);
   }

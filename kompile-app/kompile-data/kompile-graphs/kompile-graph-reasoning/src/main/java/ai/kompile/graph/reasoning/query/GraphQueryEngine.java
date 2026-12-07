@@ -20,6 +20,7 @@ import ai.kompile.graph.reasoning.explain.ReasoningTrace;
 import ai.kompile.graph.reasoning.embedding.GraphEmbeddingResolver;
 import ai.kompile.graph.reasoning.hybrid.HybridReasoner;
 import ai.kompile.graph.reasoning.lifecycle.UnifiedGraphReasoningLifecycle;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.ReasoningGraph;
@@ -226,6 +227,7 @@ public final class GraphQueryEngine {
             String label,
             String type,
             Set<String> typeMemberships,
+            List<FuzzyTypeMembership> fuzzyTypeMemberships,
             double score,
             Double structuralScore,
             Double semanticScore,
@@ -237,6 +239,31 @@ public final class GraphQueryEngine {
             String validFrom,
             String validUntil,
             Map<String, Object> attributes) {
+
+        public EntityView {
+            fuzzyTypeMemberships = fuzzyTypeMemberships == null ? List.of() : List.copyOf(fuzzyTypeMemberships);
+        }
+
+        /** Backwards-compatible constructor for callers that do not pass fuzzy memberships. */
+        public EntityView(
+                String id,
+                String label,
+                String type,
+                Set<String> typeMemberships,
+                double score,
+                Double structuralScore,
+                Double semanticScore,
+                double weight,
+                double confidence,
+                Set<String> tags,
+                int embeddingDimension,
+                String timestamp,
+                String validFrom,
+                String validUntil,
+                Map<String, Object> attributes) {
+            this(id, label, type, typeMemberships, List.of(), score, structuralScore, semanticScore,
+                    weight, confidence, tags, embeddingDimension, timestamp, validFrom, validUntil, attributes);
+        }
     }
 
     public record RelationView(
@@ -441,6 +468,7 @@ public final class GraphQueryEngine {
 
     private Result schema(ReasoningGraph graph) {
         Map<String, Integer> entityTypes = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        Map<String, Integer> fuzzyEntityTypes = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Map<String, Integer> relationTypes = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Set<String> entityTags = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         Set<String> relationTags = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
@@ -449,6 +477,11 @@ public final class GraphQueryEngine {
         for (GraphEntity entity : graph.entities()) {
             for (String type : entity.typeMemberships()) {
                 entityTypes.merge(type, 1, Integer::sum);
+            }
+            for (FuzzyTypeMembership fuzzy : entity.fuzzyTypeMemberships()) {
+                if (!fuzzy.asserted() && fuzzy.type() != null && !fuzzy.type().isBlank() && fuzzy.degree() > 0.0) {
+                    fuzzyEntityTypes.merge(fuzzy.type(), 1, Integer::sum);
+                }
             }
             entityTags.addAll(entity.tags());
             entityAttributes.addAll(entity.attributes().keySet());
@@ -460,6 +493,9 @@ public final class GraphQueryEngine {
         }
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("entityTypes", entityTypes);
+        if (!fuzzyEntityTypes.isEmpty()) {
+            data.put("fuzzyEntityTypes", fuzzyEntityTypes);
+        }
         data.put("relationTypes", relationTypes);
         data.put("entityTags", entityTags);
         data.put("relationTags", relationTags);
@@ -1900,6 +1936,10 @@ public final class GraphQueryEngine {
         String label = entity.label().toLowerCase(Locale.ROOT);
         String id = entity.id().toLowerCase(Locale.ROOT);
         String memberships = String.join(" ", entity.typeMemberships()).toLowerCase(Locale.ROOT);
+        String fuzzyMemberships = entity.fuzzyTypeMemberships().stream()
+                .map(FuzzyTypeMembership::type)
+                .collect(Collectors.joining(" "))
+                .toLowerCase(Locale.ROOT);
         if (id.equals(normalized)) {
             score += 12.0;
         } else if (id.contains(normalized)) {
@@ -1912,6 +1952,8 @@ public final class GraphQueryEngine {
         }
         if (memberships.contains(normalized)) {
             score += 2.0;
+        } else if (fuzzyMemberships.contains(normalized)) {
+            score += 1.5;
         }
         return score;
     }
@@ -1945,7 +1987,8 @@ public final class GraphQueryEngine {
     private static EntityView entityView(
             GraphEntity entity, double score, Double structuralScore, Double semanticScore) {
         TemporalBounds bounds = temporalBounds(entity);
-        return new EntityView(entity.id(), entity.label(), entity.type(), entity.typeMemberships(), score,
+        return new EntityView(entity.id(), entity.label(), entity.type(), entity.typeMemberships(),
+                entity.fuzzyTypeMemberships(), score,
                 structuralScore, semanticScore, entity.weight(), entity.confidence(), entity.tags(),
                 entity.hasEmbedding() ? entity.embedding().length : 0,
                 entity.timestamp() == null ? null : entity.timestamp().toString(),

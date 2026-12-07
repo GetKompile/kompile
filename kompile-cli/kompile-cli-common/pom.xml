@@ -91,7 +91,23 @@
             <scope>provided</scope>
         </dependency>
 
+        <!-- Optional Spring Boot integration: auto-configures embedded Tomcat basedir/docBase
+             under ~/.kompile/tmp/tomcat for every Kompile Spring Boot app without pulling Spring
+             onto non-Spring CLI classpaths. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+            <version>${spring-boot.version}</version>
+            <optional>true</optional>
+        </dependency>
+
         <!-- Test Dependencies -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+            <version>${spring-boot.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter-api</artifactId>

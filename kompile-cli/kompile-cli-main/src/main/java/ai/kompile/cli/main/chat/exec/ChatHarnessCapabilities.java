@@ -308,7 +308,7 @@ public final class ChatHarnessCapabilities {
 
     private static String status(ChatConfig config) {
         if (config == null) {
-            return "No standard chat configuration found. Run `kompile chat --setup`.";
+            return "No chat provider configured yet. Open Accounts & Sign-In in the web UI (or run `kompile chat --setup`).";
         }
         if ("passthrough".equalsIgnoreCase(config.getChatMode())) {
             return isRunnable(config) ? "ready (bounded native passthrough; no live controls)"
@@ -318,7 +318,7 @@ public final class ChatHarnessCapabilities {
             return "Web harness chat cannot target the same Kompile chat server recursively; configure a direct or kompile-local provider.";
         }
         if (!config.isValid()) {
-            return "The configured provider/model is incomplete. Run `kompile chat --setup`.";
+            return "The configured provider/model is incomplete. Open Accounts & Sign-In in the web UI (or run `kompile chat --setup`).";
         }
         return "ready";
     }

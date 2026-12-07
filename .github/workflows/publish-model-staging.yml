@@ -1,0 +1,99 @@
+name: Publish Model Staging Extension
+
+# Dedicated 1-click build-and-publish pipeline for the standalone Model Staging
+# companion overlay (:8090 — model downloads, quantization, registry).
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Target GitHub Release tag (e.g. v0.1.0-rc.3). Leave blank to attach to the latest v* release.
+        type: string
+        default: ''
+      platforms:
+        description: 'Comma-separated platform ids (default: linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64)'
+        type: string
+        default: 'linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64'
+      create_release:
+        description: Create the GitHub Release if it does not already exist
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark a newly created release as prerelease
+        type: boolean
+        default: true
+      clobber:
+        description: Overwrite existing model-staging assets on the target release
+        type: boolean
+        default: true
+      publish:
+        description: Upload overlay archives to the GitHub Release (set false for dry-run)
+        type: boolean
+        default: true
+      mirror_r2:
+        description: Refresh the Cloudflare R2 release mirror after publishing
+        type: boolean
+        default: true
+    secrets:
+      DL4J_MAVEN_USERNAME:
+        required: false
+      DL4J_MAVEN_PASSWORD:
+        required: false
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Target GitHub Release tag (e.g. v0.1.0-rc.3). Leave blank to attach to the latest v* release.
+        required: false
+        type: string
+        default: ''
+      platforms:
+        description: Comma-separated platform ids
+        required: false
+        type: string
+        default: 'linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64'
+      create_release:
+        description: Create the GitHub Release if it does not already exist
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark a newly created release as prerelease
+        required: false
+        type: boolean
+        default: true
+      clobber:
+        description: Overwrite existing model-staging assets on the target release
+        required: false
+        type: boolean
+        default: true
+      publish:
+        description: Upload overlay archives to the GitHub Release (set false for dry-run)
+        required: false
+        type: boolean
+        default: true
+      mirror_r2:
+        description: Refresh the Cloudflare R2 release mirror after publishing
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    uses: ./.github/workflows/publish-companion-overlay.yml
+    with:
+      component: model-staging
+      release_tag: ${{ inputs.release_tag }}
+      platforms: ${{ inputs.platforms }}
+      create_release: ${{ inputs.create_release }}
+      prerelease: ${{ inputs.prerelease }}
+      clobber: ${{ inputs.clobber }}
+      publish: ${{ inputs.publish }}
+      mirror_r2: ${{ inputs.mirror_r2 }}
+    secrets: inherit

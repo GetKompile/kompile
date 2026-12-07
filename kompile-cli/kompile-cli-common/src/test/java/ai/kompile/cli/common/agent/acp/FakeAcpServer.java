@@ -90,6 +90,25 @@ public final class FakeAcpServer {
                   if (( ${#line} < 4000 )); then echo "PROMPTBODY $line" >> "$log"; fi
                   if [[ $line == *DIE* ]]; then exit 3; fi
                   if [[ $line == *SLOW* ]]; then pending="$id"; continue; fi
+                  if [[ $line == *NOTFOUND404* ]]; then
+                    up "$sid" '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\\n\\u26a0 NOT_FOUND (code 404): Requested entity was not found.\\n"}}'
+                    echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn","usage":{"inputTokens":4,"outputTokens":0}}}'
+                    continue
+                  fi
+                  if [[ $line == *MODELKEY_POISON* ]]; then
+                    up "$sid" '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\\n\\u26a0 failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\\nError ID: abc123-42\\n"}}'
+                    echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn","usage":{"inputTokens":2,"outputTokens":0}}}'
+                    continue
+                  fi
+                  if [[ $line == *MODELKEY_RPC_ERR* ]]; then
+                    echo '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32001,"message":"failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"}}'
+                    continue
+                  fi
+                  if [[ $line == *QUOTED_WARNING* ]]; then
+                    up "$sid" '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"You saw:\\n- \\u26a0 NOT_FOUND (code 404): Requested entity was not found.\\nIt recovers on continue."}}'
+                    echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":8}}}'
+                    continue
+                  fi
                   up "$sid" '{"sessionUpdate":"tool_call","toolCallId":"t1","name":"read_file","rawInput":{"Path":"a.txt"},"status":"in_progress","kind":"read"}'
                   echo '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"'"$sid"'","toolCall":{"toolCallId":"t1"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'
                   IFS= read -r answer; echo "ANSWER $answer" >> "$log"

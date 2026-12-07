@@ -85,7 +85,7 @@ public final class LocalKompileBlobAdapter implements ArchiveBlobStore {
         this.readOnly = readOnly;
         this.shareLiveTranscripts = shareLiveTranscripts;
         this.allowedScopes = (scopes == null || scopes.isEmpty())
-                ? new LinkedHashSet<>(List.of("chats", "logs"))
+                ? new LinkedHashSet<>(List.of("chats", "logs", "components"))
                 : new LinkedHashSet<>(scopes);
         this.snapshotCacheDir = this.kompileHome.resolve("cache").resolve("blob-serve-snapshots");
         this.writableBacking = readOnly ? null : new FilesystemArchiveBlobStore(
@@ -513,6 +513,14 @@ public final class LocalKompileBlobAdapter implements ArchiveBlobStore {
 
     private boolean isAllowedKey(String key) {
         if (key.equals(".kompile-probe") || key.startsWith("manifests/")) {
+            return true;
+        }
+        if (allowedScopes.contains("components")
+                && (key.startsWith("extensions/")
+                || key.startsWith("releases/")
+                || key.startsWith("backends/")
+                || key.equals("catalog.json")
+                || key.equals("artifacts/catalog.json"))) {
             return true;
         }
         if (key.startsWith("blobs/")) {

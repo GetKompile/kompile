@@ -135,4 +135,26 @@ class SessionTmpPathsTest {
         assertTrue(rewritten.startsWith("cp /tmp/junit-session-tmp-proj/a " + root + "/other/b"),
                 rewritten);
     }
+
+    @Test void kompileTmpAsJavaIoTmpDirIsNotClassifiedAsBannedOsTmp() {
+        String previousHome = System.getProperty("user.home");
+        String previousTmp = System.getProperty("java.io.tmpdir");
+        Path fakeHome = Path.of("/var/tmp/kompile-fake-home-test");
+        Path kompileTmp = fakeHome.resolve(".kompile/tmp");
+        System.setProperty("user.home", fakeHome.toString());
+        System.setProperty("java.io.tmpdir", kompileTmp.toString());
+        try {
+            assertFalse(SessionTmpPaths.isOsTmpPath(kompileTmp),
+                    "Kompile's own tmp dir must never be treated as a banned OS tmp dir");
+            assertFalse(SessionTmpPaths.isOsTmpPath(kompileTmp.resolve("tomcat/app-pid1-1")),
+                    "Subpaths of Kompile's own tmp dir must not be redirected or banned");
+            assertFalse(SessionTmpPaths.isOsTmpRoot(kompileTmp));
+            assertTrue(SessionTmpPaths.isOsTmpPath(Path.of("/tmp/leak.txt")),
+                    "/tmp itself must remain banned even when java.io.tmpdir points at Kompile tmp");
+            assertTrue(SessionTmpPaths.isOsTmpRoot(Path.of("/tmp")));
+        } finally {
+            System.setProperty("user.home", previousHome);
+            System.setProperty("java.io.tmpdir", previousTmp);
+        }
+    }
 }

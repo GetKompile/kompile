@@ -16,7 +16,10 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.main.chat.tools.grounding.GroundingBackendClient;
 import ai.kompile.cli.main.chat.tools.grounding.LocalProjectGraphBackend;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -45,13 +48,21 @@ public class GraphEmbeddingsTool implements CliTool {
     private final String baseUrl;
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
-    private final LocalProjectGraphBackend localBackend;
+    private LocalProjectGraphBackend localBackend;
 
     public GraphEmbeddingsTool(String baseUrl, ObjectMapper objectMapper) {
         this.baseUrl = baseUrl;
         this.objectMapper = objectMapper;
-        this.localBackend = new LocalProjectGraphBackend(objectMapper);
         this.httpClient = KompileBackendClient.sharedHttpClient();
+    }
+
+    private LocalProjectGraphBackend localBackend() {
+        LocalProjectGraphBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectGraphBackend(objectMapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override
@@ -138,12 +149,15 @@ public class GraphEmbeddingsTool implements CliTool {
         if (action.isEmpty()) {
             return ToolResult.error("action is required");
         }
-        String selectorError = LocalProjectGraphBackend.selectorConflict(params);
+        String selectorError = GroundingBackendClient.selectorConflict(params);
         if (selectorError != null) {
             return ToolResult.error(selectorError);
         }
         if (baseUrl == null || baseUrl.isEmpty()) {
-            return localBackend.embeddings(params, context);
+            if (!InstalledCliExtensions.isLocalRuntimePresent()) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().embeddings(params, context);
         }
 
         try {

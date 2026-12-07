@@ -12,13 +12,13 @@ import java.util.Set;
 public final class PeerTool implements CliTool {
     private final CoordinationStateManager coordination;
     private static final Set<String> ACTIONS = Set.of("init", "listen", "stop", "add", "list", "remove", "status",
-            "local_status", "agents", "sync", "search", "read", "send", "inbox", "ack", "judge");
+            "local_status", "discover", "artifacts", "models", "agents", "sync", "search", "read", "send", "inbox", "ack", "judge");
     public PeerTool(CoordinationStateManager coordination) { this.coordination = coordination; }
     @Override public String id() { return "peer"; }
     @Override public String permissionKey() { return "webfetch"; }
     @Override public String description() {
         return "Encrypted CLI peer pairing, scoped state/artifact sync, federated local+peer search/read without file transfer, agent messages and advisory judge requests. "
-                + "action=init|listen|stop|add|list|remove|status|local_status|agents|sync|search|read|send|inbox|ack|judge. "
+                + "action=init|listen|stop|add|list|remove|status|local_status|discover|artifacts|models|agents|sync|search|read|send|inbox|ack|judge. "
                 + "Address is tls://host:port; pin fingerprint and supply a private tokenFile. "
                 + "init/listen/add/remove/stop/judge and applied sync require confirmed=true with operator authorization. "
                 + "search queries local state and paired TLS peers server-side across exposed families (transcripts, memories, skills, roles, prompts, agents, config, judge-records) without transferring files; read pages a matched file directly from a peer. "
@@ -39,10 +39,12 @@ public final class PeerTool implements CliTool {
                 "query", "component", "path", "scope", "memoryType", "agent", "project", "since", "until"))
             props.putObject(field).put("type", "string");
         props.putObject("port").put("type", "integer").put("minimum", 0).put("maximum", 65535);
+        props.putObject("discoveryPort").put("type", "integer").put("minimum", 0).put("maximum", 65535);
+        props.putObject("timeoutMs").put("type", "integer").put("minimum", 100).put("maximum", 30_000);
         props.putObject("limit").put("type", "integer").put("minimum", 1).put("maximum", 2000);
         props.putObject("offset").put("type", "integer").put("minimum", 1).put("maximum", 10_000_000);
         for (String field : Set.of("confirmed", "dryRun", "allowDelete", "allowJudge", "allowArtifacts",
-                "allowSearch", "includeLocal", "artifactsOnly", "regex", "caseSensitive"))
+                "allowModels", "allowSearch", "broadcast", "includeLocal", "artifactsOnly", "regex", "caseSensitive"))
             props.putObject(field).put("type", "boolean");
         props.putObject("direction").put("type", "string").putArray("enum").add("both").add("push").add("pull");
         props.putObject("conflict").put("type", "string").putArray("enum").add("abort").add("local").add("remote");

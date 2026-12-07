@@ -18,8 +18,10 @@
     "install": {
       "command": "curl -fsSL https://claude.ai/install.sh | bash",
       "windowsCommand": "irm https://claude.ai/install.ps1 | iex",
-      "binDirs": ["~/.local/bin"],
-      "windowsBinDirs": ["~/.local/bin"],
+      "updateCommand": "claude update",
+      "windowsUpdateCommand": "claude update",
+      "binDirs": ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin", "~/.volta/bin", "~/.bun/bin"],
+      "windowsBinDirs": ["~/.local/bin", "${APPDATA}/npm", "${LOCALAPPDATA}/pnpm", "${LOCALAPPDATA}/Programs/claude", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.volta/bin", "~/.bun/bin"],
       "loginHint": "claude auth login"
     }
   },
@@ -41,8 +43,8 @@
     "install": {
       "command": "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
       "windowsCommand": "irm https://chatgpt.com/codex/install.ps1 | iex",
-      "binDirs": ["~/.local/bin"],
-      "windowsBinDirs": ["${LOCALAPPDATA}/Programs/OpenAI/Codex/bin"],
+      "binDirs": ["~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin", "~/.local/share/pnpm", "~/.volta/bin", "~/.bun/bin", "~/.cargo/bin", "/Applications/Codex.app/Contents/Resources"],
+      "windowsBinDirs": ["${LOCALAPPDATA}/Programs/OpenAI/Codex/bin", "${LOCALAPPDATA}/Programs/OpenAI/Codex", "${LOCALAPPDATA}/Programs/codex", "${APPDATA}/npm", "${LOCALAPPDATA}/pnpm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.volta/bin", "~/.bun/bin", "~/.cargo/bin", "~/.local/bin"],
       "environment": {"CODEX_NON_INTERACTIVE": "1"},
       "loginHint": "codex login"
     }
@@ -65,8 +67,10 @@
     "install": {
       "command": "npm install -g @google/gemini-cli",
       "windowsCommand": "npm install -g @google/gemini-cli",
-      "binDirs": ["~/.local/bin", "~/.npm-global/bin"],
-      "windowsBinDirs": ["${APPDATA}/npm"],
+      "updateCommand": "npm install -g @google/gemini-cli@latest",
+      "windowsUpdateCommand": "npm install -g @google/gemini-cli@latest",
+      "binDirs": ["~/.local/bin", "~/.npm-global/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.volta/bin", "~/.bun/bin"],
+      "windowsBinDirs": ["${APPDATA}/npm", "${LOCALAPPDATA}/pnpm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.volta/bin", "~/.bun/bin", "~/.local/bin"],
       "loginHint": "gemini"
     }
   },
@@ -90,7 +94,11 @@
     "install": {
       "command": "curl -fsSL https://opencode.ai/install | bash",
       "windowsCommand": "npm install -g opencode-ai",
+      "updateCommand": "opencode upgrade",
+      "windowsUpdateCommand": "npm install -g opencode-ai@latest",
       "binDirs": ["~/.opencode/bin"],
+      "windowsBinDirs": ["${APPDATA}/npm", "${LOCALAPPDATA}/opencode/bin", "~/.opencode/bin", "~/.local/bin"],
+      "environment": {"OPENCODE_INSTALL_DIR": "${KOMPILE_HARNESS_BIN}"},
       "loginHint": "opencode auth login"
     }
   },
@@ -114,8 +122,8 @@
     "install": {
       "command": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
       "windowsCommand": "irm https://antigravity.google/cli/install.ps1 | iex",
-      "binDirs": ["~/.local/bin"],
-      "windowsBinDirs": ["${LOCALAPPDATA}/agy/bin"],
+      "binDirs": ["~/.local/bin", "~/.antigravity/bin", "/Applications/Antigravity.app/Contents/Resources/app/bin", "~/Applications/Antigravity.app/Contents/Resources/app/bin", "/Applications/Google Antigravity.app/Contents/Resources/app/bin", "/usr/share/antigravity/bin", "/opt/Antigravity/bin", "/opt/antigravity/bin", "/opt/google/antigravity/bin", "~/.local/share/antigravity/bin", "~/Antigravity/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"],
+      "windowsBinDirs": ["${LOCALAPPDATA}/agy/bin", "${LOCALAPPDATA}/Programs/Antigravity/bin", "${LOCALAPPDATA}/Programs/Antigravity/resources/app/bin", "${LOCALAPPDATA}/Programs/Antigravity", "${LOCALAPPDATA}/Programs/Google/Antigravity/bin", "${LOCALAPPDATA}/Programs/Google/Antigravity/resources/app/bin", "${ProgramFiles}/Antigravity/bin", "${ProgramFiles}/Antigravity/resources/app/bin", "${ProgramFiles}/Google/Antigravity/bin", "${ProgramFiles}/Google/Antigravity/resources/app/bin", "${APPDATA}/npm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.antigravity/bin", "~/.local/bin"],
       "loginHint": "kompile auth login agy"
     }
   },
@@ -137,8 +145,10 @@
     "install": {
       "command": "npm install -g @earendil-works/pi-coding-agent",
       "windowsCommand": "npm install -g @earendil-works/pi-coding-agent",
-      "binDirs": ["~/.local/bin", "~/.npm-global/bin"],
-      "windowsBinDirs": ["${APPDATA}/npm"],
+      "updateCommand": "npm install -g @earendil-works/pi-coding-agent@latest",
+      "windowsUpdateCommand": "npm install -g @earendil-works/pi-coding-agent@latest",
+      "binDirs": ["~/.local/bin", "~/.npm-global/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.volta/bin", "~/.bun/bin"],
+      "windowsBinDirs": ["${APPDATA}/npm", "${LOCALAPPDATA}/pnpm", "${LOCALAPPDATA}/Microsoft/WinGet/Links", "~/scoop/shims", "~/.volta/bin", "~/.bun/bin", "~/.local/bin"],
       "loginHint": "pi"
     }
   }

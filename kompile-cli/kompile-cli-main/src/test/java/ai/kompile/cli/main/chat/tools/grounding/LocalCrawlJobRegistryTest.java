@@ -318,6 +318,46 @@ class LocalCrawlJobRegistryTest {
         assertTrue(LocalCrawlJobStore.transcript(projectRoot, jobId, mapper).getOutput().contains("JOB_TERMINAL"));
     }
 
+    @Test
+    void registerCancelListenerFiresOnCancelAndImmediatelyWhenAlreadyCancelled() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch cancelledSignal = new CountDownLatch(1);
+        AtomicBoolean closedListenerFired = new AtomicBoolean(false);
+        AtomicBoolean lateListenerFired = new AtomicBoolean(false);
+        String jobId = LocalCrawlJobRegistry.newJobId();
+
+        LocalCrawlJobRegistry.submit(jobId, "notes", projectRoot,
+                mapper.createObjectNode().put("name", "cancel-listener-test"), null, () -> {
+            started.countDown();
+            try {
+                cancelledSignal.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return ToolResult.error("cancelled");
+        });
+
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        try (AutoCloseable closedRegistration = LocalCrawlJobRegistry.registerCancelListener(
+                jobId, () -> closedListenerFired.set(true))) {
+            assertFalse(closedListenerFired.get());
+        }
+        try (AutoCloseable activeRegistration = LocalCrawlJobRegistry.registerCancelListener(
+                jobId, cancelledSignal::countDown)) {
+            assertTrue(LocalCrawlJobRegistry.cancel(jobId));
+            assertTrue(cancelledSignal.await(2, TimeUnit.SECONDS),
+                    "Active cancel listener must fire immediately on cancel()");
+            assertFalse(closedListenerFired.get(),
+                    "Closed cancel listener must not fire after unregistering");
+            try (AutoCloseable lateRegistration = LocalCrawlJobRegistry.registerCancelListener(
+                    jobId, () -> lateListenerFired.set(true))) {
+                assertTrue(lateListenerFired.get(),
+                        "Listener registered after cancellation must fire immediately");
+            }
+        }
+        awaitTerminal(jobId);
+    }
+
     private com.fasterxml.jackson.databind.node.ObjectNode receipt(String jobId) {
         return mapper.createObjectNode().put("schema", "kompile-local-corpus-receipt/v1")
                 .put("status", "CORPUS_COMMITTED").put("scope", "LEXICAL_ONLY")

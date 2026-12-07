@@ -20,6 +20,7 @@ import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -71,6 +72,24 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
     }
 
     protected Path dbPath() {
+        Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
+        if (override.isPresent()) {
+            Path p = override.get();
+            if (Files.isRegularFile(p) || p.getFileName() != null
+                    && p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".db")) {
+                return p;
+            }
+            Path direct = p.resolve("opencode.db");
+            if (Files.isRegularFile(direct)) {
+                return direct;
+            }
+            Path nested = p.resolve("opencode").resolve("opencode.db");
+            if (Files.isRegularFile(nested)) {
+                return nested;
+            }
+            return direct;
+        }
+
         Path home = ChatAdapterSupport.userHome();
         List<Path> candidates = new ArrayList<>();
 
@@ -78,15 +97,21 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
         if (xdgDataHome != null && !xdgDataHome.isBlank()) {
             candidates.add(Path.of(xdgDataHome).resolve("opencode").resolve("opencode.db"));
         }
-        candidates.add(home.resolve(".local").resolve("share").resolve("opencode").resolve("opencode.db"));
-        candidates.add(home.resolve("Library").resolve("Application Support")
-                .resolve("opencode").resolve("opencode.db"));
-
-        String localAppData = System.getenv("LOCALAPPDATA");
-        if (localAppData != null && !localAppData.isBlank()) {
-            candidates.add(Path.of(localAppData).resolve("opencode").resolve("opencode.db"));
+        if (ChatAdapterSupport.isWindows()) {
+            candidates.add(ChatAdapterSupport.windowsLocalAppData().resolve("opencode").resolve("opencode.db"));
+            candidates.add(ChatAdapterSupport.windowsAppData().resolve("opencode").resolve("opencode.db"));
+            candidates.add(home.resolve(".opencode").resolve("opencode.db"));
+            candidates.add(home.resolve(".local").resolve("share").resolve("opencode").resolve("opencode.db"));
+        } else {
+            candidates.add(home.resolve(".local").resolve("share").resolve("opencode").resolve("opencode.db"));
+            candidates.add(home.resolve("Library").resolve("Application Support")
+                    .resolve("opencode").resolve("opencode.db"));
+            String localAppData = System.getenv("LOCALAPPDATA");
+            if (localAppData != null && !localAppData.isBlank()) {
+                candidates.add(Path.of(localAppData).resolve("opencode").resolve("opencode.db"));
+            }
+            candidates.add(home.resolve(".opencode").resolve("opencode.db"));
         }
-        candidates.add(home.resolve(".opencode").resolve("opencode.db"));
 
         for (Path candidate : candidates) {
             if (Files.isRegularFile(candidate)) {
@@ -164,9 +189,10 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
             if (columnExists(conn, "session", "parent_id")) {
                 filters.add("s.parent_id IS NULL");
             }
-            if (workingDirectory != null) {
-                filters.add(projectScoped ? "s.project_id = ?" : "s.directory = ?");
+            if (workingDirectory != null && projectScoped) {
+                filters.add("s.project_id = ?");
             }
+            boolean filterDirectoryInJava = workingDirectory != null && !projectScoped;
             String where = filters.isEmpty()
                     ? ""
                     : " WHERE " + String.join(" AND ", filters);
@@ -174,25 +200,26 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
                     + messageCountExpression(conn) + " AS mc "
                     + "FROM session s" + where
                     + " ORDER BY s.time_updated DESC";
-            if (limit >= 0) {
+            if (limit >= 0 && !filterDirectoryInJava) {
                 sql += " LIMIT ?";
             }
 
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 int parameter = 1;
-                if (workingDirectory != null) {
-                    ps.setString(parameter++, projectScoped
-                            ? projectId
-                            : workingDirectory.toString());
+                if (workingDirectory != null && projectScoped) {
+                    ps.setString(parameter++, projectId);
                 }
-                if (limit >= 0) {
+                if (limit >= 0 && !filterDirectoryInJava) {
                     ps.setInt(parameter, limit);
                 }
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
+                        String dir = rs.getString("directory");
+                        if (filterDirectoryInJava && !ChatAdapterSupport.pathsEqual(dir, workingDirectory)) {
+                            continue;
+                        }
                         String sid = rs.getString("id");
                         String title = rs.getString("title");
-                        String dir = rs.getString("directory");
                         long modified = rs.getLong("time_updated");
                         int count = rs.getInt("mc");
                         out.add(new ChatSessionSummary(
@@ -203,6 +230,9 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
                                 count,
                                 modified,
                                 dir));
+                        if (filterDirectoryInJava && limit >= 0 && out.size() >= limit) {
+                            break;
+                        }
                     }
                 }
             }
@@ -238,8 +268,9 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
                         continue;
                     }
                     try {
-                        Path root = Path.of(worktree).toAbsolutePath().normalize();
-                        if ((target.equals(root) || target.startsWith(root))
+                        Path root = Path.of(ChatAdapterSupport.stripWindowsExtendedPrefix(worktree))
+                                .toAbsolutePath().normalize();
+                        if (ChatAdapterSupport.pathEqualsOrDescendant(target, root)
                                 && root.getNameCount() > bestDepth) {
                             bestId = id;
                             bestDepth = root.getNameCount();
@@ -255,15 +286,17 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
         }
 
         try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT project_id FROM session "
-                        + "WHERE directory = ? AND project_id IS NOT NULL "
-                        + "ORDER BY time_updated DESC LIMIT 1")) {
-            ps.setString(1, target.toString());
+                "SELECT project_id, directory FROM session "
+                        + "WHERE project_id IS NOT NULL AND directory IS NOT NULL "
+                        + "ORDER BY time_updated DESC")) {
             try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    String projectId = rs.getString(1);
-                    if (projectId != null && !projectId.isBlank()) {
-                        return projectId;
+                while (rs.next()) {
+                    String dir = rs.getString("directory");
+                    if (ChatAdapterSupport.pathsEqual(dir, target)) {
+                        String projectId = rs.getString("project_id");
+                        if (projectId != null && !projectId.isBlank()) {
+                            return projectId;
+                        }
                     }
                 }
             }

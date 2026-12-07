@@ -51,6 +51,7 @@ export class AppComponent implements OnInit, OnDestroy {
   productMode = false;
   productError = '';
   harnessMode = false;
+  contextualIntelligenceUrl: string | null = null;
   private configSub?: Subscription;
   constructor(
     private readonly product: ProductChatContextService,
@@ -61,11 +62,17 @@ export class AppComponent implements OnInit, OnDestroy {
     if (this.configService) {
       this.configSub = this.configService.config$.subscribe(cfg => {
         this.harnessMode = cfg.mode === 'harness';
+        this.contextualIntelligenceUrl = cfg.contextualIntelligenceRunning && cfg.contextualIntelligenceUrl
+          ? cfg.contextualIntelligenceUrl
+          : null;
       });
     }
     const configReady = this.configService?.configLoaded$
       ? firstValueFrom(this.configService.configLoaded$).then(cfg => {
           this.harnessMode = cfg.mode === 'harness';
+          this.contextualIntelligenceUrl = cfg.contextualIntelligenceRunning && cfg.contextualIntelligenceUrl
+            ? cfg.contextualIntelligenceUrl
+            : null;
         }).catch(() => undefined)
       : Promise.resolve();
     try {
@@ -81,32 +88,43 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   readonly navItems: ShellNavItem[] = [
-    { label: 'Chat',                  shortLabel: 'Chat',      icon: 'chat_bubble_outline', route: '/chat',        exact: true },
+    { label: 'Chat',                  shortLabel: 'Chat',      icon: 'chat_bubble_outline', route: '/chat',      exact: true },
     { label: 'Project',               shortLabel: 'Project',   icon: 'folder',              route: '/project' },
-    { label: 'Fact Sheets',           shortLabel: 'Facts',     icon: 'fact_check',          route: '/fact-sheets', activeJobsBadge: true },
-    { label: 'Graph',                 shortLabel: 'Graph',     icon: 'hub',                 route: '/graph' },
     { label: 'Dashboard & Cost',      shortLabel: 'Cost',      icon: 'insights',            route: '/insights' },
     { label: 'Processes & Subagents', shortLabel: 'Processes', icon: 'memory',              route: '/processes' },
-    { label: 'Sources & Peers',       shortLabel: 'Sources',   icon: 'devices',             route: '/sources' }
+    { label: 'Sources & Peers',       shortLabel: 'Sources',   icon: 'devices',             route: '/sources' },
+    { label: 'Storage & Disk',        shortLabel: 'Storage',   icon: 'storage',             route: '/storage' }
   ];
 
-  private readonly harnessNavRoutes = new Set(['/chat', '/insights', '/processes', '/sources']);
+  private readonly harnessNavRoutes = new Set(['/chat', '/insights', '/processes', '/sources', '/storage']);
 
   get visibleNavItems(): ShellNavItem[] {
-    return this.harnessMode
+    const base = this.harnessMode
       ? this.navItems.filter(item => this.harnessNavRoutes.has(item.route))
       : this.navItems;
+    if (!this.contextualIntelligenceUrl) {
+      return base;
+    }
+    return [
+      ...base,
+      {
+        label: 'Contextual Intelligence',
+        shortLabel: 'Graphs',
+        icon: 'hub',
+        route: '',
+        externalUrl: this.contextualIntelligenceUrl
+      }
+    ];
   }
 
   /**
    * Tab keys emitted by IndexStatusBannerComponent and ProjectExplorerComponent, mapped to this
-   * app's routes. Admin-only keys ('developer', 'kclaw', 'enforcer', 'archiveAssembly') are
-   * absent on purpose — the shell warns rather than navigating nowhere.
+   * app's routes. Admin-only and Contextual-Intelligence-owned keys ('developer', 'kclaw',
+   * 'enforcer', 'archiveAssembly', 'sources') are absent on purpose.
    */
   readonly legacyKeyMap: Record<string, string> = {
     unifiedChat: '/chat',
-    project:     '/project',
-    sources:     '/fact-sheets'
+    project:     '/project'
   };
 
   /**

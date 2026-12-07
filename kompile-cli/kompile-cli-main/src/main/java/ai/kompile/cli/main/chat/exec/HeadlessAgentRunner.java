@@ -717,6 +717,10 @@ public final class HeadlessAgentRunner {
                 }
                 events.publish(HeadlessRunEvent.toolCompleted(opts.sessionId(), callId, toolName,
                         rawInput, result != null && !result.isError(), duration, detail));
+                JsonNode reasoningTrail = ReasoningTrailExtractor.extract(toolName, rawInput, displayResult, mapper);
+                if (reasoningTrail != null) {
+                    events.publish(HeadlessRunEvent.reasoningTrace(opts.sessionId(), callId, toolName, reasoningTrail));
+                }
                 if (webControls != null && directClient != null && runtimeConfig.isClaudeCliNative()) {
                     webControls.nativeToolCompleted((id, prompt) -> directClient.injectIntoClaudeTurn(
                             id, reminderManager.decorateUserTurn(prompt)));
@@ -872,6 +876,7 @@ public final class HeadlessAgentRunner {
                     agentRegistry.get(turnAgent), permissionService, opts.workingDirectory(), toolRegistry);
             AtomicBoolean firstLiveTurn = new AtomicBoolean(true);
             if (webControls != null) {
+                events.setOnActivity(webControls::noteActivity);
                 WebChatInput initial = opts.webInput();
                 webControls.setInitialDisplay(initial.rawInput());
                 webControls.setBoundaryInputListener(prompt -> history.logUserMessage(
@@ -946,8 +951,7 @@ public final class HeadlessAgentRunner {
         } catch (Exception e) {
             response = streamedText.captured();
             exitCode = 1;
-            failureMessage = e.getMessage() == null
-                    ? e.getClass().getSimpleName() : e.getMessage();
+            failureMessage = AgenticChatLoop.describeThrowable(e);
             if (opts.outputMode() != OutputMode.JSON) {
                 realErr.println("Error: " + failureMessage);
             }
@@ -1490,14 +1494,21 @@ public final class HeadlessAgentRunner {
     private static final class EventPublisher {
         private final HeadlessRunEventSink sink;
         private final AtomicLong sequence = new AtomicLong();
+        private volatile Runnable onActivity;
         private boolean closed;
 
         private EventPublisher(HeadlessRunEventSink sink) {
             this.sink = sink;
         }
 
+        void setOnActivity(Runnable onActivity) {
+            this.onActivity = onActivity;
+        }
+
         synchronized void publish(HeadlessRunEvent event) {
             if (closed || event == null) return;
+            Runnable hook = onActivity;
+            if (hook != null) hook.run();
             try {
                 if (sink != null) sink.accept(event.withSequence(sequence.incrementAndGet()));
             } catch (RuntimeException ignored) {

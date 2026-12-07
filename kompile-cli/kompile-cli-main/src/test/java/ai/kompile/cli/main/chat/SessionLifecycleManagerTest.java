@@ -117,6 +117,10 @@ class SessionLifecycleManagerTest {
         assertTrue(rendered.contains("complete restored turn 11"));
         assertTrue(rendered.contains("You:"));
         assertTrue(rendered.contains("Assistant:"));
+        assertTrue(renderedLines.stream().anyMatch(line -> line.matches("You: \\[\\d{2}:\\d{2}:\\d{2}\\]")),
+                "restored user turns must display their timestamp");
+        assertTrue(renderedLines.stream().anyMatch(line -> line.matches("Assistant: \\[\\d{2}:\\d{2}:\\d{2}\\]")),
+                "restored assistant turns must display their timestamp");
         assertTrue(!rendered.contains("> the prior user question"));
         assertTrue(!rendered.contains("< the prior **assistant answer** with `code`"));
         assertTrue(!rendered.contains("earlier turns"));

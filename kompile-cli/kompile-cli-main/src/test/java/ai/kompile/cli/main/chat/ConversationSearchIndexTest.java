@@ -334,4 +334,30 @@ class ConversationSearchIndexTest {
         assertEquals(1, index.groupByCategory(null, null, null, null, null, null, null, 1).get("filesystem").size());
         assertEquals(2, index.groupByProject(null, null, null, null, null, null, null, 1).size());
     }
+
+    @Test
+    void rebuildCompactIntoStagingLeavesLiveDbUntouchedAndAbortsOnInterrupt() throws Exception {
+        transcript("s1", "codex", "/work/project", "stagingword");
+        calls("s1", call("c1", "s1", "Read", "summary", "codex", "/work/project", false));
+        ConversationSearchIndex live = new ConversationSearchIndex(directory);
+        assertEquals(1, search(live, "stagingword").hits().size());
+        assertEquals(1, catalog(live, "s1").size());
+
+        Path staging = directory.resolve(".search-index.db.gc-rebuild-test");
+        live.rebuildCompactInto(staging);
+        assertTrue(Files.isRegularFile(staging));
+        assertTrue(Files.isRegularFile(directory.resolve(".search-index.db")), "live DB must remain intact");
+
+        ConversationSearchIndex stagedReader = new ConversationSearchIndex(directory, staging);
+        assertEquals(1, search(stagedReader, "stagingword").hits().size());
+        assertEquals(1, catalog(stagedReader, "s1").size());
+
+        Path interruptedStaging = directory.resolve(".search-index.db.gc-rebuild-interrupted");
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(java.io.InterruptedIOException.class, () -> live.rebuildCompactInto(interruptedStaging));
+        } finally {
+            Thread.interrupted();
+        }
+    }
 }

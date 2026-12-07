@@ -13,14 +13,20 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, ParamMap, Router } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
+import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
+import {
+  WorkspaceFolderDialogComponent,
+  WorkspaceFolderDialogData,
+  WorkspaceFolderDialogResult
+} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
@@ -30,6 +36,7 @@ import { Subscription } from 'rxjs';
 import { ToolCallChartComponent } from '@shared/components/tool-call-chart/tool-call-chart.component';
 import { ToolUsageDetailsComponent } from '../tool-usage-details/tool-usage-details.component';
 import { CostReportComponent } from '../cost-report/cost-report.component';
+import { DashboardReportComponent } from '../dashboard-report/dashboard-report.component';
 import {
   HarnessReportCommandResult, InsightsSettings, InsightsSettingsView, InsightsTopicReport, LocalAgentChatService
 } from '@shared/services/local-agent-chat.service';
@@ -75,36 +82,46 @@ export const COST_SPANS: readonly { value: string; label: string }[] = [
   { value: 'yesterday', label: 'Yesterday' },
   { value: '7d', label: 'Last 7 days (7d)' },
   { value: '30d', label: 'Last 30 days (30d)' },
-  { value: '90d', label: 'Last 90 days (90d)' },
-  { value: 'quota', label: 'Subscription Quota Report' }
+  { value: '90d', label: 'Last 90 days (90d)' }
 ];
 
 export const COST_GROUP_BY: readonly { value: string; label: string }[] = [
   { value: '', label: 'Default (by session)' },
   { value: 'model', label: 'By model' },
+  { value: 'subagent', label: 'By subagent' },
   { value: 'agent', label: 'By agent' },
   { value: 'day', label: 'By day' },
   { value: 'turn', label: 'By turn' },
   { value: 'vendor', label: 'By vendor' },
   { value: 'account', label: 'By account' },
   { value: 'source', label: 'By source' },
+  { value: 'tool', label: 'By tool' },
+  { value: 'turn,tool', label: 'By turn + tool' },
   { value: 'model,agent', label: 'By model + agent' },
   { value: 'day,model', label: 'By day + model' }
 ];
 
-export const CLI_DASHBOARD_TOPICS: readonly { id: string; label: string }[] = [
-  { id: 'summary', label: 'Summary' },
-  { id: 'tokens', label: 'Tokens' },
-  { id: 'tasks', label: 'Tasks' },
-  { id: 'processes', label: 'Processes' },
-  { id: 'tools', label: 'Tools' },
-  { id: 'judge', label: 'Judge' },
-  { id: 'tests', label: 'Tests' },
-  { id: 'disk', label: 'Disk' },
-  { id: 'messages', label: 'Messages' },
-  { id: 'crawl', label: 'Crawl' },
-  { id: 'graph', label: 'Graph' },
-  { id: 'timeline', label: 'Timeline' }
+export const CLI_DASHBOARD_TOPICS: readonly { id: string; label: string; about: string; supportsWindow?: boolean }[] = [
+  { id: 'summary', label: 'Summary', about: 'Project-wide overview across judge, tools, tests, disk, messages, crawls, and graphs.', supportsWindow: true },
+  { id: 'tokens', label: 'Tokens', about: 'Project token usage, estimated cost, model shares, subagent runs, and tool-token breakdown.', supportsWindow: true },
+  { id: 'tasks', label: 'Tasks', about: 'Persisted todo tasks and subagent runs across recent sessions or a selected session.' },
+  { id: 'processes', label: 'Processes', about: 'Managed background processes, coordinated agents, and registered instances.' },
+  { id: 'tools', label: 'Tools', about: 'Tool call counts, errors, latency, and token provenance.', supportsWindow: true },
+  { id: 'judge', label: 'Judge', about: 'Enforcer verdicts, flags, stops, blocked turns, overrides, and most-flagged tools.', supportsWindow: true },
+  { id: 'tests', label: 'Tests', about: 'Test milestones, module pass rates, failing classes, and known regressions.', supportsWindow: true },
+  { id: 'disk', label: 'Disk', about: 'Filesystem free space, ~/.kompile directory breakdown, and managed caches.' },
+  { id: 'messages', label: 'Messages', about: 'Edit-coordinator pending mailboxes and acked message latencies.', supportsWindow: true },
+  { id: 'crawl', label: 'Crawl', about: 'Crawl jobs, progress, errors, and project knowledge bases.', supportsWindow: true },
+  { id: 'graph', label: 'Graph', about: 'Knowledge graphs, fact sheets, predicates, entity types, and neighborhoods.' },
+  { id: 'timeline', label: 'Timeline', about: 'Project bucketed token usage timeline or per-session activity journal.', supportsWindow: true }
+];
+
+export const DASHBOARD_WINDOWS: readonly { value: string; label: string }[] = [
+  { value: '', label: 'Topic default' },
+  { value: 'last 24 hours', label: 'Last 24 hours' },
+  { value: 'last 7 days', label: 'Last 7 days' },
+  { value: 'last 30 days', label: 'Last 30 days' },
+  { value: 'all time', label: 'All time' }
 ];
 
 /** The windows the page offers; a question can name any other ("last 3 days", "this month"). */
@@ -182,8 +199,9 @@ type SettingsForm = Record<SettingField['key'], string> & { sessionPanel: boolea
   selector: 'app-insights-page',
   standalone: true,
   imports: [
-    CommonModule, FormsModule, MatButtonModule, MatCheckboxModule, MatFormFieldModule, MatIconModule, MatInputModule,
-    MatProgressBarModule, MatSelectModule, MatTabsModule, ToolCallChartComponent, ToolUsageDetailsComponent, CostReportComponent
+    CommonModule, FormsModule, MatButtonModule, MatCheckboxModule, MatDialogModule, MatFormFieldModule, MatIconModule, MatInputModule,
+    MatProgressBarModule, MatSelectModule, MatTabsModule, ToolCallChartComponent, ToolUsageDetailsComponent,
+    CostReportComponent, DashboardReportComponent
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './insights-page.component.html',
@@ -196,11 +214,13 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
   readonly costSpans = COST_SPANS;
   readonly costGroupByOptions = COST_GROUP_BY;
   readonly dashboardTopics = CLI_DASHBOARD_TOPICS;
+  readonly dashboardWindows = DASHBOARD_WINDOWS;
 
   // Cost & Usage query state
   costSpan = '24h';
+  costQuota = false;
   costBy = '';
-  costScope: '' | 'main' | 'subagents' = '';
+  costScope: '' | 'main' | 'subagents' | 'judge' = '';
   costAllProjects = false;
   costAgent = '';
   costModel = '';
@@ -220,6 +240,12 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
 
   // CLI Dashboard query state
   dashboardTopic = 'summary';
+  dashboardSpan = '';
+  dashboardToolsMode: '' | 'tokens' = '';
+  dashboardTimelineMode: 'tokens' | 'session' = 'tokens';
+  dashboardToolFilter = '';
+  dashboardCallFilter = '';
+  dashboardToolOffset = 0;
   dashboardArgs = '';
   dashboardSession = '';
   dashboardLoading = false;
@@ -337,8 +363,33 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     private readonly chatService: LocalAgentChatService,
     private readonly route: ActivatedRoute,
     private readonly router: Router,
-    private readonly cdr: ChangeDetectorRef
+    private readonly cdr: ChangeDetectorRef,
+    @Optional() private readonly dialog?: MatDialog
   ) {}
+
+  browseProjectDirectory(): void {
+    if (!this.dialog) return;
+    const ref = this.dialog.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          initialPath: this.workingDirectory.trim() || undefined,
+          title: 'Select Project Directory',
+          subtitle: 'Choose a project directory for this insights query.',
+          confirmLabel: 'Select Directory'
+        }
+      }
+    );
+    this.subscriptions.add(ref.afterClosed().subscribe(result => {
+      if (result?.path) {
+        this.workingDirectory = result.path;
+        this.render();
+      }
+    }));
+  }
 
   get activeTopic(): InsightsTopic {
     return INSIGHTS_TOPICS.find(topic => topic.id === this.activeId) ?? INSIGHTS_TOPICS[0];
@@ -486,9 +537,14 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     this.settingsLoaded = { ...this.settingsForm };
   }
 
+  private hasDashboardTopicParam = false;
+
   private applyParams(params: ParamMap): void {
     const topic = params.get('topic');
     if (topic && this.states[topic]) this.activeId = topic;
+    const dashTopic = params.get('dashboardTopic');
+    this.hasDashboardTopicParam = dashTopic !== null;
+    if (dashTopic && CLI_DASHBOARD_TOPICS.some(t => t.id === dashTopic)) this.dashboardTopic = dashTopic;
     const question = params.get('question');
     if (question !== null) this.state.question = question;
     const window = params.get('window');
@@ -500,14 +556,20 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
 
   /** Keeps the URL on what the page shows; replacing the entry keeps Back for leaving the page. */
   private writeParams(): void {
+    const queryParams: Record<string, string | null> = {
+      topic: this.activeId,
+      question: this.state.question.trim() || null,
+      window: this.window || null,
+      workingDirectory: this.workingDirectory.trim() || null
+    };
+    if (this.activeId === 'dashboard') {
+      queryParams['dashboardTopic'] = this.dashboardTopic;
+    } else if (this.hasDashboardTopicParam) {
+      queryParams['dashboardTopic'] = null;
+    }
     this.router.navigate([], {
       relativeTo: this.route,
-      queryParams: {
-        topic: this.activeId,
-        question: this.state.question.trim() || null,
-        window: this.window || null,
-        workingDirectory: this.workingDirectory.trim() || null
-      },
+      queryParams,
       queryParamsHandling: 'merge',
       replaceUrl: true
     });
@@ -517,8 +579,10 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
   get costCommandArgs(): string {
     const parts: string[] = [];
     if (this.costSpan) parts.push(this.costSpan);
+    if (this.costQuota) parts.push('quota');
     if (this.costScope) parts.push(this.costScope);
     if (this.costBy) parts.push('--by', this.costBy);
+    if (this.costSession.trim()) parts.push('--session', this.costSession.trim());
     if (this.costAgent.trim()) parts.push(`agent=${this.costAgent.trim()}`);
     if (this.costModel.trim()) parts.push(`model=${this.costModel.trim()}`);
     if (this.costVendor.trim()) parts.push(`vendor=${this.costVendor.trim()}`);
@@ -528,13 +592,62 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     return parts.join(' ');
   }
 
+  applyCostPreset(preset: 'overview' | 'quota-sessions' | 'quota-models' | 'quota-subagents'): void {
+    if (preset === 'overview') {
+      this.costSpan = '24h';
+      this.costQuota = false;
+      this.costBy = '';
+      this.costScope = '';
+    } else if (preset === 'quota-sessions') {
+      this.costSpan = '7d';
+      this.costQuota = true;
+      this.costBy = '';
+      this.costScope = '';
+    } else if (preset === 'quota-models') {
+      this.costSpan = '7d';
+      this.costQuota = true;
+      this.costBy = 'model';
+      this.costScope = '';
+    } else if (preset === 'quota-subagents') {
+      this.costSpan = '7d';
+      this.costQuota = true;
+      this.costBy = 'subagent';
+      this.costScope = '';
+    }
+    this.runCostQuery();
+  }
+
   get costCommandPreview(): string {
     const args = this.costCommandArgs;
     return args ? `/cost ${args}` : '/cost';
   }
 
+  get activeDashboardTopic() {
+    return CLI_DASHBOARD_TOPICS.find(t => t.id === this.dashboardTopic) ?? CLI_DASHBOARD_TOPICS[0];
+  }
+
+  get dashboardCommandArgs(): string {
+    const parts: string[] = [];
+    if (this.dashboardTopic === 'timeline' && this.dashboardTimelineMode === 'tokens' && !this.dashboardSession.trim()) {
+      parts.push('tokens');
+    }
+    if (this.dashboardTopic === 'tools' && this.dashboardToolsMode === 'tokens') {
+      parts.push('tokens');
+    }
+    if (this.activeDashboardTopic.supportsWindow && this.dashboardSpan) {
+      parts.push(this.dashboardSpan);
+    }
+    if (this.dashboardTopic === 'tools' || this.dashboardTopic === 'tokens') {
+      if (this.dashboardToolFilter.trim()) parts.push(`tool:${this.dashboardToolFilter.trim()}`);
+      if (this.dashboardCallFilter.trim()) parts.push(`call:${this.dashboardCallFilter.trim()}`);
+      if (this.dashboardToolOffset > 0) parts.push(`offset:${this.dashboardToolOffset}`);
+    }
+    if (this.dashboardArgs.trim()) parts.push(this.dashboardArgs.trim());
+    return parts.join(' ');
+  }
+
   get dashboardCommandPreview(): string {
-    const args = this.dashboardArgs.trim();
+    const args = this.dashboardCommandArgs;
     return args ? `/dashboard ${this.dashboardTopic} ${args}` : `/dashboard ${this.dashboardTopic}`;
   }
 
@@ -584,8 +697,53 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
   }
 
   selectDashboardTopic(topicId: string): void {
+    if (!CLI_DASHBOARD_TOPICS.some(t => t.id === topicId)) return;
     this.dashboardTopic = topicId;
+    this.dashboardToolFilter = '';
+    this.dashboardCallFilter = '';
+    this.dashboardToolOffset = 0;
+    this.writeParams();
     this.runDashboardQuery();
+  }
+
+  onDashboardToolFilter(event: { kind: 'tool' | 'session' | 'call'; value: string }): void {
+    if (event.kind === 'tool') this.dashboardToolFilter = event.value;
+    if (event.kind === 'session') this.dashboardSession = event.value;
+    this.dashboardCallFilter = event.kind === 'call' ? event.value : '';
+    this.dashboardToolOffset = 0;
+    if (this.dashboardTopic === 'tools') this.dashboardToolsMode = 'tokens';
+    this.runDashboardQuery();
+  }
+
+  onDashboardToolPage(offset: number): void {
+    this.dashboardToolOffset = Math.max(0, offset);
+    this.runDashboardQuery();
+  }
+
+  readDashboardContentPage(request: {
+    sessionId: string;
+    invocationId: string;
+    field: 'arguments' | 'output' | 'rawOutput' | 'structured';
+    offset: number;
+  }): void {
+    const result = this.dashboardResult;
+    const usage = result?.data?.usage;
+    if (!usage) return;
+    this.detailReads.add(
+      this.chatService.getToolInvocationPage(request.sessionId, request.invocationId, request.field, request.offset).subscribe({
+        next: page => {
+          if (this.destroyed || this.dashboardResult !== result) return;
+          const call = usage.calls?.find((row: any) => row.sessionId === request.sessionId && row.invocationId === request.invocationId)
+            ?? usage.catalog?.calls?.find((row: any) => row.sessionId === request.sessionId && row.id === request.invocationId);
+          if (call?.detail) {
+            call.detail[request.field] = page;
+            result!.data = { ...result!.data, usage: { ...usage } };
+            this.render();
+          }
+        },
+        error: () => { /* keep existing content */ }
+      })
+    );
   }
 
   runDashboardQuery(): void {
@@ -593,7 +751,7 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     this.dashboardLoading = true;
     this.dashboardError = '';
     this.cdr.markForCheck();
-    const args = this.dashboardArgs.trim() || undefined;
+    const args = this.dashboardCommandArgs || undefined;
     const session = this.dashboardSession.trim() || undefined;
     const dir = this.workingDirectory.trim() || undefined;
     this.dashboardRead = this.chatService.getDashboardReport(this.dashboardTopic, args, session, dir).subscribe({

@@ -165,6 +165,9 @@ public final class SubprocessClasspathBuilder {
             logger.info("Added {} BOOT-INF entries from fat JAR to classpath", fatJarExpanded.size());
         }
 
+        // 5. Apply pinned spin target backend closure when running inside a curated spin
+        SpinTargetBackendResolver.applyPinnedTargetClosure(classpathEntries, System.getenv());
+
         logger.info("Built subprocess classpath with {} entries from classloader hierarchy", classpathEntries.size());
         return String.join(pathSeparator, classpathEntries);
     }

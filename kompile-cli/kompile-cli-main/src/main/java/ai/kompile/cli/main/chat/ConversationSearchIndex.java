@@ -8,6 +8,7 @@ import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -25,13 +26,19 @@ import java.util.stream.Stream;
  */
 public final class ConversationSearchIndex {
     private static final int CHUNK_CHARS = 4096;
+    private static final int JDBC_BATCH_SIZE = 1000;
+    private static final int STAGING_COMMIT_FILES = 250;
     private static final String COMBINED = "tool-calls/all-tool-calls.jsonl";
     private final Path directory;
     private final Path database;
 
     public ConversationSearchIndex(Path conversationsDirectory) {
+        this(conversationsDirectory, conversationsDirectory.toAbsolutePath().normalize().resolve(".search-index.db"));
+    }
+
+    public ConversationSearchIndex(Path conversationsDirectory, Path databaseFile) {
         directory = conversationsDirectory.toAbsolutePath().normalize();
-        database = directory.resolve(".search-index.db");
+        database = databaseFile.toAbsolutePath().normalize();
     }
 
     public record Hit(String sessionId, String agent, String project, String started,
@@ -122,6 +129,84 @@ public final class ConversationSearchIndex {
         syncToolCalls();
     }
 
+    /**
+     * Builds a fresh, compact projection into a private staging database without touching or locking
+     * the live {@code .search-index.db}. Callers swap the staging file into place atomically once
+     * this method returns. Respects thread interruption between files and batches.
+     */
+    public void rebuildCompactInto(Path stagingDatabase) throws SQLException, IOException {
+        ConversationSearchIndex staging = new ConversationSearchIndex(directory, stagingDatabase);
+        staging.bulkRebuildSelf();
+    }
+
+    private void bulkRebuildSelf() throws SQLException, IOException {
+        List<Path> transcriptSources = listSources("transcript");
+        List<Path> catalogSources = listSources("catalog");
+        try (Connection c = open(false)) {
+            schema(c);
+            try (Statement s = c.createStatement()) {
+                s.execute("PRAGMA journal_mode=MEMORY");
+                s.execute("PRAGMA synchronous=OFF");
+                s.execute("PRAGMA temp_store=MEMORY");
+                s.execute("PRAGMA cache_size=-65536");
+            }
+            syncRetired(c);
+            bulkSyncKind(c, "transcript", transcriptSources);
+            bulkSyncKind(c, "catalog", catalogSources);
+            // Finalize back to standard DELETE journal mode with full sync before atomic swap.
+            try (Statement s = c.createStatement()) {
+                s.execute("PRAGMA journal_mode=DELETE");
+                s.execute("PRAGMA synchronous=FULL");
+            }
+        }
+    }
+
+    private void bulkSyncKind(Connection c, String kind, List<Path> sources) throws SQLException, IOException {
+        if (sources.isEmpty()) return;
+        c.setAutoCommit(false);
+        int pendingFiles = 0;
+        try {
+            for (Path file : sources) {
+                checkInterrupted();
+                String key = directory.relativize(file).toString().replace('\\', '/');
+                long size = Files.size(file);
+                long mtime = Files.getLastModifiedTime(file).to(java.util.concurrent.TimeUnit.NANOSECONDS);
+                if (kind.equals("transcript")) indexTranscript(c, file, key, size, mtime, true);
+                else indexCatalog(c, file, key, size, mtime, null, true);
+                if (++pendingFiles >= STAGING_COMMIT_FILES) {
+                    c.commit();
+                    pendingFiles = 0;
+                }
+            }
+            c.commit();
+        } catch (SQLException | IOException | RuntimeException e) {
+            try { c.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            c.setAutoCommit(true);
+        }
+    }
+
+    private List<Path> listSources(String kind) throws IOException {
+        Path root = kind.equals("transcript") ? directory : directory.resolve("tool-calls");
+        safePath(root);
+        if (!Files.exists(root)) return List.of();
+        try (Stream<Path> files = Files.list(root)) {
+            return files.filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    .filter(p -> p.getFileName().toString().endsWith(kind.equals("transcript") ? ".txt" : ".jsonl"))
+                    // Usage is a separate authoritative ledger, not a catalog record stream.
+                    .filter(p -> !kind.equals("catalog") || !Set.of("tool-usage.jsonl", "tool-call-usage.jsonl")
+                            .contains(p.getFileName().toString()))
+                    .sorted().toList();
+        }
+    }
+
+    private static void checkInterrupted() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("Conversation search index rebuild interrupted");
+        }
+    }
+
     private static void safePath(Path path) throws IOException {
         ai.kompile.cli.common.SafePaths.requireNoUntrustedSymlinks(path, "Symlinked conversation index path");
     }
@@ -149,18 +234,7 @@ public final class ConversationSearchIndex {
     public void syncToolCalls() throws SQLException, IOException { sync("catalog"); }
 
     private void sync(String kind) throws SQLException, IOException {
-        Path root = kind.equals("transcript") ? directory : directory.resolve("tool-calls");
-        safePath(root);
-        List<Path> sources;
-        if (!Files.exists(root)) sources = List.of();
-        else try (Stream<Path> files = Files.list(root)) {
-            sources = files.filter(p -> Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
-                    .filter(p -> p.getFileName().toString().endsWith(kind.equals("transcript") ? ".txt" : ".jsonl"))
-                    // Usage is a separate authoritative ledger, not a catalog record stream.
-                    .filter(p -> !kind.equals("catalog") || !Set.of("tool-usage.jsonl", "tool-call-usage.jsonl")
-                            .contains(p.getFileName().toString()))
-                    .sorted().toList();
-        }
+        List<Path> sources = listSources(kind);
         Set<String> present = new HashSet<>();
         try (Connection c = open(false)) {
             schema(c);
@@ -180,8 +254,8 @@ public final class ConversationSearchIndex {
                     }
                     Source previous = source(c, key);
                     if (previous == null || previous.size != size || previous.mtime != mtime) {
-                        if (kind.equals("transcript")) indexTranscript(c, file, key, size, mtime);
-                        else indexCatalog(c, file, key, size, mtime, previous);
+                        if (kind.equals("transcript")) indexTranscript(c, file, key, size, mtime, false);
+                        else indexCatalog(c, file, key, size, mtime, previous, false);
                     }
                     c.commit();
                 } catch (SQLException | IOException | RuntimeException e) {
@@ -234,12 +308,13 @@ public final class ConversationSearchIndex {
         }
     }
 
-    private void indexTranscript(Connection c, Path file, String key, long size, long mtime)
+    private void indexTranscript(Connection c, Path file, String key, long size, long mtime, boolean freshStaging)
             throws IOException, SQLException {
-        removeSource(c, key);
+        if (!freshStaging) removeSource(c, key);
         String session = file.getFileName().toString().replaceFirst("\\.txt$", "");
         String agent = "", project = "", started = "";
         boolean header = true;
+        int batched = 0;
         try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8);
              PreparedStatement p = c.prepareStatement("INSERT INTO transcript_chunks(source,line,part,text) VALUES(?,?,?,?)")) {
             String line;
@@ -258,12 +333,18 @@ public final class ConversationSearchIndex {
                     int end = Math.min(line.length(), start + CHUNK_CHARS);
                     if (end < line.length() && Character.isHighSurrogate(line.charAt(end - 1))) end--;
                     p.setString(1, key); p.setInt(2, number); p.setInt(3, part);
-                    p.setString(4, line.substring(start, end)); p.executeUpdate();
+                    p.setString(4, line.substring(start, end)); p.addBatch();
+                    if (++batched >= JDBC_BATCH_SIZE) {
+                        checkInterrupted();
+                        p.executeBatch();
+                        batched = 0;
+                    }
                     if (end == line.length()) break;
                     start = end - 128;
                     if (Character.isLowSurrogate(line.charAt(start))) start++;
                 }
             }
+            if (batched > 0) p.executeBatch();
         }
         saveSource(c, key, "transcript", size, mtime, 0, "", session, agent, project, started);
     }
@@ -283,21 +364,25 @@ public final class ConversationSearchIndex {
         }
     }
 
-    private void indexCatalog(Connection c, Path file, String key, long size, long mtime, Source previous)
+    private void indexCatalog(Connection c, Path file, String key, long size, long mtime,
+                              Source previous, boolean freshStaging)
             throws SQLException, IOException {
         long checkpoint = 0;
-        if (previous != null && size > previous.size && previous.checkpoint <= size
-                && previous.tail.equals(tail(file, previous.checkpoint))) checkpoint = previous.checkpoint;
-        else removeSource(c, key);
-        try (PreparedStatement pending = c.prepareStatement("DELETE FROM catalog_calls WHERE source=? AND NOT EXISTS (SELECT 1 FROM retired_sessions r WHERE r.session=catalog_calls.session) AND ordinal>=?")) {
-            pending.setString(1, key); pending.setLong(2, checkpoint); pending.executeUpdate();
+        if (!freshStaging) {
+            if (previous != null && size > previous.size && previous.checkpoint <= size
+                    && previous.tail.equals(tail(file, previous.checkpoint))) checkpoint = previous.checkpoint;
+            else removeSource(c, key);
+            try (PreparedStatement pending = c.prepareStatement("DELETE FROM catalog_calls WHERE source=? AND NOT EXISTS (SELECT 1 FROM retired_sessions r WHERE r.session=catalog_calls.session) AND ordinal>=?")) {
+                pending.setString(1, key); pending.setLong(2, checkpoint); pending.executeUpdate();
+            }
         }
         long position = checkpoint;
+        int batched = 0;
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ);
              PreparedStatement p = c.prepareStatement("INSERT OR REPLACE INTO catalog_calls VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
             channel.position(checkpoint);
-            try (BufferedInputStream in = new BufferedInputStream(Channels.newInputStream(channel))) {
-                ByteArrayOutputStream line = new ByteArrayOutputStream();
+            try (BufferedInputStream in = new BufferedInputStream(Channels.newInputStream(channel), 64 * 1024)) {
+                ByteArrayOutputStream line = new ByteArrayOutputStream(1024);
                 int next;
                 // Snapshot length: do not chase a concurrently growing append stream forever.
                 while (position < size && (next = in.read()) != -1) {
@@ -307,27 +392,45 @@ public final class ConversationSearchIndex {
                     line.reset();
                     long ordinal = checkpoint;
                     checkpoint = position;
-                    insertCatalogLine(p, key, ordinal, json);
+                    if (batchCatalogLine(p, key, ordinal, json) && ++batched >= JDBC_BATCH_SIZE) {
+                        checkInterrupted();
+                        p.executeBatch();
+                        batched = 0;
+                    }
                 }
                 // Legacy imports may have valid JSON without a final newline. Project it now,
                 // but leave the checkpoint before it so an append reparses/replaces that row.
-                if (line.size() > 0) insertCatalogLine(p, key, checkpoint, line.toString(StandardCharsets.UTF_8).trim());
+                if (line.size() > 0 && batchCatalogLine(p, key, checkpoint, line.toString(StandardCharsets.UTF_8).trim())) {
+                    batched++;
+                }
+                if (batched > 0) p.executeBatch();
             }
         }
         saveSource(c, key, "catalog", size, mtime, checkpoint, tail(file, checkpoint), null, null, null, null);
     }
 
-    private void insertCatalogLine(PreparedStatement p, String key, long ordinal, String json) throws SQLException {
+    private boolean batchCatalogLine(PreparedStatement p, String key, long ordinal, String json) throws SQLException {
+        if (json.isEmpty()) return false;
         ToolCallRecord record;
         try {
             record = JsonUtils.standardMapper().readValue(json, ToolCallRecord.class);
-            if (record == null) return;
-        } catch (IOException malformed) { return; }
-        Object[] values = {key, ordinal, json, record.getToolName(), record.getToolInputSummary(),
-                record.getToolInput(), record.getSessionId(), record.getCategory(), record.getAgentName(),
-                record.getProjectDirectory(), record.getTimestamp(), record.getSource(),
-                record.isError() ? 1 : 0};
-        bind(p, Arrays.asList(values)); p.executeUpdate();
+            if (record == null) return false;
+        } catch (IOException malformed) { return false; }
+        p.setString(1, key);
+        p.setLong(2, ordinal);
+        p.setString(3, json);
+        p.setString(4, record.getToolName());
+        p.setString(5, record.getToolInputSummary());
+        p.setString(6, record.getToolInput());
+        p.setString(7, record.getSessionId());
+        p.setString(8, record.getCategory());
+        p.setString(9, record.getAgentName());
+        p.setString(10, record.getProjectDirectory());
+        p.setString(11, record.getTimestamp());
+        p.setString(12, record.getSource());
+        p.setInt(13, record.isError() ? 1 : 0);
+        p.addBatch();
+        return true;
     }
 
     public Page search(String query, String sessionPrefix, String agent, String project,

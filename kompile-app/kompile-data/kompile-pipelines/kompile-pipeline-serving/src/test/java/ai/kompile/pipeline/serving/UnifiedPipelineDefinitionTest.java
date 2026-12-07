@@ -253,6 +253,44 @@ class UnifiedPipelineDefinitionTest {
         assertTrue(validation.errors().toString().contains("Local tensor pipelines"));
     }
 
+    @Test
+    void hostChatValidatesPromptCacheKeyAndRetentionOptions() {
+        for (String retention : List.of("none", "short", "long", "LONG")) {
+            UnifiedPipelineDefinition definition = chatDefinition();
+            definition.setProcessor(Map.of(
+                    "type", "CHAT_MODEL",
+                    "provider", "codex",
+                    "modelId", "gpt-5.4",
+                    "prompt", "Translate chapter",
+                    "promptCacheKey", "reader:pipe123:novel-42",
+                    "promptCacheRetention", retention));
+            PipelineDefinitionValidator.Validation validation = PipelineDefinitionValidator.validate(definition);
+            assertTrue(validation.valid(), () -> "Expected valid for retention=" + retention + ": " + validation.errors());
+        }
+
+        UnifiedPipelineDefinition translation = translationDefinition();
+        translation.setProcessor(Map.of(
+                "type", "CHAT_MODEL",
+                "operation", "translation",
+                "promptCacheKey", "reader:pipe123:novel-42",
+                "promptCacheRetention", "long",
+                "translation", Map.of("targetLanguage", "en")));
+        assertTrue(PipelineDefinitionValidator.validate(translation).valid());
+
+        List<Map<String, Object>> invalidProcessors = List.of(
+                Map.of("type", "CHAT_MODEL", "promptCacheKey", ""),
+                Map.of("type", "CHAT_MODEL", "promptCacheKey", "   "),
+                Map.of("type", "CHAT_MODEL", "promptCacheKey", 123),
+                Map.of("type", "CHAT_MODEL", "promptCacheRetention", ""),
+                Map.of("type", "CHAT_MODEL", "promptCacheRetention", "forever"),
+                Map.of("type", "CHAT_MODEL", "promptCacheRetention", 24));
+        for (Map<String, Object> processor : invalidProcessors) {
+            UnifiedPipelineDefinition definition = chatDefinition();
+            definition.setProcessor(processor);
+            assertFalse(PipelineDefinitionValidator.validate(definition).valid(), processor.toString());
+        }
+    }
+
     private UnifiedPipelineDefinition chatDefinition() {
         return UnifiedPipelineDefinition.builder().pipelineId("host-chat")
                 .kind(UnifiedPipelineDefinition.PipelineKind.LLM)

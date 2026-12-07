@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, Input, OnChanges, OnInit, SimpleChanges } from '@angular/core';
+import { Component, EventEmitter, Input, OnChanges, OnInit, Output, SimpleChanges } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
@@ -26,14 +26,23 @@ import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatDividerModule } from '@angular/material/divider';
-import { GraphOntologyService, GraphConformanceReport, OwlReasoningStatus } from '../../services/graph-ontology.service';
+import { MatExpansionModule } from '@angular/material/expansion';
+import {
+  GraphOntologyService,
+  GraphConformanceReport,
+  OwlReasoningStatus,
+  OwlEntailmentDecision,
+  OwlEntailmentKind,
+  TypedEntityMatchResponse
+} from '../../services/graph-ontology.service';
 import { ProcessEngineService, OntologySchema, DeriveOntologyRequest } from '../../services/process-engine.service';
 import { of } from 'rxjs';
 import { map, switchMap } from 'rxjs/operators';
 
 /**
  * Bind a governing ontology to a fact sheet's graph and show the conformance report (graph-as-asset
- * Phase 6/8): bound ontology + conformance score, plus the non-conforming ENTITY nodes and edges.
+ * Phase 6/8): bound ontology + conformance score, schema explorer, entailment decision traces,
+ * and non-conforming ENTITY nodes and edges.
  */
 @Component({
   selector: 'app-graph-ontology-panel',
@@ -49,13 +58,16 @@ import { map, switchMap } from 'rxjs/operators';
     MatProgressSpinnerModule,
     MatTooltipModule,
     MatSnackBarModule,
-    MatDividerModule
+    MatDividerModule,
+    MatExpansionModule
   ],
   templateUrl: './graph-ontology-panel.component.html',
   styleUrls: ['./graph-ontology-panel.component.css']
 })
 export class GraphOntologyPanelComponent implements OnInit, OnChanges {
   @Input() factSheetId: number | null = null;
+  /** Emits a nodeId when the user clicks an entity in a trace, inconsistency, violation, or class lookup. */
+  @Output() focusNode = new EventEmitter<string>();
 
   ontologies: OntologySchema[] = [];
   report: GraphConformanceReport | null = null;
@@ -70,6 +82,16 @@ export class GraphOntologyPanelComponent implements OnInit, OnChanges {
   classifying = false;
   owlClassifying = false;
   inducingTypes = false;
+
+  // Entailment trace explorer state
+  entailmentFilter: 'ALL' | OwlEntailmentKind = 'ALL';
+  expandedTraceKeys = new Set<number>();
+
+  // Schema class -> entity lookup state
+  inspectedClass: string | null = null;
+  classLookupLoading = false;
+  classLookupResult: TypedEntityMatchResponse | null = null;
+  classLookupError: string | null = null;
 
   // D4: "Derive from graph" state
   deriving = false;
@@ -88,6 +110,11 @@ export class GraphOntologyPanelComponent implements OnInit, OnChanges {
     if (changes['factSheetId']) {
       this.report = null;
       this.owlStatus = null;
+      this.entailmentFilter = 'ALL';
+      this.expandedTraceKeys.clear();
+      this.inspectedClass = null;
+      this.classLookupResult = null;
+      this.classLookupError = null;
       if (this.factSheetId != null) {
         this.loadConformance();
         this.loadOwlStatus();
@@ -273,6 +300,75 @@ export class GraphOntologyPanelComponent implements OnInit, OnChanges {
   dismissDraft(): void {
     this.derivedDraft = null;
     this.deriveError = null;
+  }
+
+  /** Filtered entailment decision traces for the currently active category pill. */
+  get filteredEntailmentTraces(): OwlEntailmentDecision[] {
+    const traces = this.owlStatus?.entailmentTraces || [];
+    if (this.entailmentFilter === 'ALL') return traces;
+    return traces.filter(t => t.kind === this.entailmentFilter);
+  }
+
+  countTracesByKind(kind: OwlEntailmentKind): number {
+    const traces = this.owlStatus?.entailmentTraces || [];
+    let count = 0;
+    for (const t of traces) {
+      if (t.kind === kind) count++;
+    }
+    return count;
+  }
+
+  toggleTraceExpanded(index: number): void {
+    if (this.expandedTraceKeys.has(index)) {
+      this.expandedTraceKeys.delete(index);
+    } else {
+      this.expandedTraceKeys.add(index);
+    }
+  }
+
+  entailmentKindLabel(kind: OwlEntailmentKind): string {
+    switch (kind) {
+      case 'INFERRED_TYPE': return 'is-a';
+      case 'FUZZY_TYPE': return 'fuzzy';
+      case 'INFERRED_RELATION': return 'has-a';
+      case 'INCONSISTENCY': return 'conflict';
+      default: return kind;
+    }
+  }
+
+  onFocusEntity(nodeId: string | null | undefined): void {
+    if (nodeId) {
+      this.focusNode.emit(nodeId);
+    }
+  }
+
+  /** Inspect entities matching a schema class (direct + inherited via OWL subClassOf). */
+  inspectSchemaClass(className: string): void {
+    if (this.factSheetId == null || !className) return;
+    if (this.inspectedClass === className) {
+      this.inspectedClass = null;
+      this.classLookupResult = null;
+      this.classLookupError = null;
+      return;
+    }
+    this.inspectedClass = className;
+    this.classLookupLoading = true;
+    this.classLookupResult = null;
+    this.classLookupError = null;
+    if (typeof this.ontologyService.entitiesByType !== 'function') {
+      this.classLookupLoading = false;
+      return;
+    }
+    this.ontologyService.entitiesByType(this.factSheetId, className, true, 0).subscribe({
+      next: (res) => {
+        this.classLookupResult = res;
+        this.classLookupLoading = false;
+      },
+      error: (e) => {
+        this.classLookupLoading = false;
+        this.classLookupError = e?.error?.message || e?.message || 'Entity lookup failed';
+      }
+    });
   }
 
   private loadOntologies(): void {

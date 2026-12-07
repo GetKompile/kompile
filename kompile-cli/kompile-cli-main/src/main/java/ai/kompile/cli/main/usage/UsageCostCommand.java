@@ -67,7 +67,7 @@ import java.util.regex.Pattern;
 public class UsageCostCommand implements Callable<Integer> {
 
     /** How the rows are grouped. */
-    public enum GroupBy { session, agent, model, day, turn, vendor, account, source }
+    public enum GroupBy { session, subagent, agent, model, day, turn, vendor, account, source, tool }
 
     private static final Pattern SINCE = Pattern.compile("([0-9]+)\\s*([mhdw])", Pattern.CASE_INSENSITIVE);
     /** A window longer than this is refused, matching the dashboards' 10-year limit. */
@@ -112,10 +112,10 @@ public class UsageCostCommand implements Callable<Integer> {
 
     @CommandLine.Option(names = "--by", defaultValue = "session", split = ",",
             description = "Group rows by session, agent, model, day, turn (each user message), vendor (the provider route)"
-                    + ", account (the vendor account or API key each request was charged to) or source (what recorded"
-                    + " it: Kompile's own chats, Claude Code telemetry, an import). A second dimension after"
-                    + " a comma splits each row: turn,model is each message's usage per model (its subagents' included);"
-                    + " the second may be agent, model, day, vendor, account or source")
+                    + ", account (the vendor account or API key each request was charged to), source (what recorded"
+                    + " it: Kompile's own chats, Claude Code telemetry, an import) or tool (preceding tool calls that"
+                    + " fed each request). A second dimension after a comma splits each row: turn,tool is each"
+                    + " message's usage per tool; the second may be agent, model, day, vendor, account, source or tool")
     private List<GroupBy> by;
 
     @CommandLine.Option(names = "--json", description = "Output as JSON")
@@ -254,9 +254,9 @@ public class UsageCostCommand implements Callable<Integer> {
         }
     }
 
-    static final String CHAT_USAGE = "Usage: /cost [24h|7d|today|yesterday] [session] [sessions] [turns] [models] [agents] [days] [vendors] [accounts] [sources]"
+    static final String CHAT_USAGE = "Usage: /cost [24h|7d|today|yesterday] [session] [sessions] [subagent-runs] [turns] [models] [agents] [days] [vendors] [accounts] [sources] [tools]"
             + " [quota] [subagents|main|judge] [agent=<name>] [model=<id>] [vendor=<route>] [account=<label>]"
-            + " [--from <date|time>] [--to <date|time>] [--by session|agent|model|day|turn|vendor|account|source[,<second>]]"
+            + " [--from <date|time>] [--to <date|time>] [--by session|subagent|agent|model|day|turn|vendor|account|source|tool[,<second>]]"
             + " [--all-projects] [--project <dir>] [--json]";
 
     @Override
@@ -409,6 +409,134 @@ public class UsageCostCommand implements Callable<Integer> {
     }
 
     /**
+     * Concise current-window quota breakdown appended to {@code /usage} when the route reports a
+     * quota reading: shows how much of each current window was spent by this session (main vs
+     * subagents), this project, and its top models. Empty when there are no matching requests.
+     */
+    public static String usageQuotaBreakdown(QuotaReading reading, Path workingDirectory, String currentSessionId) {
+        return usageQuotaBreakdown(reading, workingDirectory, currentSessionId,
+                defaultConversations(), QuotaReadingJournal.defaultPath());
+    }
+
+    static String usageQuotaBreakdown(QuotaReading reading, Path workingDirectory, String currentSessionId,
+                                      Path conversations, Path quotaReadings) {
+        if (reading == null || reading.account() == null || reading.windows().isEmpty() || conversations == null) {
+            return "";
+        }
+        String account = reading.account();
+        Instant now = Instant.now();
+        Instant fitFrom = now.minus(QUOTA_FIT_HISTORY);
+        List<QuotaReading> readings = new ArrayList<>(QuotaReadingJournal.read(quotaReadings, fitFrom, now.plusSeconds(1)));
+        if (readings.stream().noneMatch(r -> account.equals(r.account()) && r.at().equals(reading.at()))) {
+            readings.add(reading);
+            readings.sort(Comparator.comparing(QuotaReading::at));
+        }
+        List<Entry> fitEntries = ClaudeAccountBackfill.apply(
+                journal(conversations, null, fitFrom, now.plusSeconds(1)).entries(), conversations);
+        ModelAliases aliases = ModelAliases.learn(ModelPriceCatalog.shared(), fitEntries);
+        fitEntries = aliases.apply(fitEntries);
+        String project = workingDirectory == null ? null : projectDirectory(workingDirectory.toString());
+        List<Entry> projectEntries = fitEntries.stream()
+                .filter(e -> account.equals(QuotaRates.account(e))
+                        && (project == null || TokenUsageJournal.inProject(e, project)))
+                .toList();
+        if (projectEntries.isEmpty()) return "";
+
+        List<QuotaRates.Fit> fits = QuotaRates.fit(readings, fitEntries, fitFrom).stream()
+                .filter(f -> account.equals(f.account()) && f.enough())
+                .toList();
+        PlanAllowances allowances = PlanAllowances.load();
+        record WindowEvaluator(String label, java.util.function.Function<List<Entry>, Double> share,
+                               java.util.function.Predicate<Entry> inWindow) { }
+        List<WindowEvaluator> evaluators = new ArrayList<>();
+        for (QuotaReading.Window w : reading.windows()) {
+            if (QuotaRates.windowPool(reading.vendor(), w.id()) == null) continue;
+            UsageQuotaReport.Split split = UsageQuotaReport.Split.of(w, projectEntries, reading.at());
+            QuotaRates.Fit fit = fits.stream().filter(f -> f.window().equals(w.id())).findFirst().orElse(null);
+            if (fit != null) {
+                evaluators.add(new WindowEvaluator(UsageQuotaReport.columnWindow(w.id()),
+                        list -> {
+                            double sum = 0;
+                            for (Entry e : list) if (split.current(e)) sum += fit.percentOf(e);
+                            return sum;
+                        }, split::current));
+            } else if (allowances.covers(account)) {
+                boolean anyPriced = projectEntries.stream().anyMatch(
+                        e -> split.current(e) && !Double.isNaN(allowances.percent(account, reading.plan(), w.id(), e)));
+                if (anyPriced) {
+                    evaluators.add(new WindowEvaluator(UsageQuotaReport.columnWindow(w.id()) + "†",
+                            list -> {
+                                double sum = 0;
+                                for (Entry e : list) {
+                                    if (!split.current(e)) continue;
+                                    double p = allowances.percent(account, reading.plan(), w.id(), e);
+                                    if (!Double.isNaN(p)) sum += p;
+                                }
+                                return sum;
+                            }, split::current));
+                }
+            }
+        }
+        StringBuilder out = new StringBuilder();
+        out.append("Estimated current-window share (").append(UsageAccounts.label(account)).append("):\n");
+        if (evaluators.isEmpty()) {
+            out.append("  Not measured yet — run /cost quota for rate status.\n");
+            return out.toString().stripTrailing();
+        }
+        List<Entry> sessionEntries = blankToNull(currentSessionId) == null ? List.of()
+                : scoped(projectEntries, currentSessionId);
+        java.util.function.Function<List<Entry>, String> formatScope = list -> {
+            List<Entry> main = list.stream().filter(e -> !e.subagent()).toList();
+            List<Entry> subs = list.stream().filter(Entry::subagent).toList();
+            StringBuilder line = new StringBuilder();
+            for (WindowEvaluator ev : evaluators) {
+                double total = ev.share().apply(list);
+                if (total <= 0) continue;
+                if (line.length() > 0) line.append(" · ");
+                line.append(ev.label()).append(' ').append(String.format(Locale.ROOT, "%.2f%%", total));
+                double subShare = ev.share().apply(subs);
+                if (subShare > 0) {
+                    double mainShare = ev.share().apply(main);
+                    long runs = subs.stream().filter(ev.inWindow()).map(Entry::sessionId).distinct().count();
+                    String runLabel = runs + (runs == 1 ? " run" : " runs");
+                    if (mainShare > 0) {
+                        line.append(String.format(Locale.ROOT, " (main %.2f%% · subagents %.2f%%, %s)",
+                                mainShare, subShare, runLabel));
+                    } else {
+                        line.append(" (subagents, ").append(runLabel).append(')');
+                    }
+                }
+            }
+            return line.toString();
+        };
+        if (!sessionEntries.isEmpty()) {
+            String sLine = formatScope.apply(sessionEntries);
+            if (!sLine.isEmpty()) out.append("  This session   ").append(sLine).append('\n');
+        }
+        String pLine = formatScope.apply(projectEntries);
+        if (!pLine.isEmpty()) out.append("  This project   ").append(pLine).append('\n');
+
+        Map<String, List<Entry>> byModel = new LinkedHashMap<>();
+        for (Entry e : projectEntries) {
+            byModel.computeIfAbsent(blankTo(e.model(), "(unknown model)"), k -> new ArrayList<>()).add(e);
+        }
+        List<String> modelLines = new ArrayList<>();
+        byModel.entrySet().stream()
+                .sorted(Comparator.comparingDouble((Map.Entry<String, List<Entry>> m) ->
+                        evaluators.stream().mapToDouble(ev -> ev.share().apply(m.getValue())).sum()).reversed())
+                .limit(4)
+                .forEach(m -> {
+                    String mShare = formatScope.apply(m.getValue());
+                    if (!mShare.isEmpty()) modelLines.add(m.getKey() + ": " + mShare);
+                });
+        if (!modelLines.isEmpty()) {
+            out.append("  By model       ").append(String.join(" | ", modelLines)).append('\n');
+        }
+        out.append("  Drill down: /cost session · /cost quota · /cost quota models · /cost quota --by subagent");
+        return out.toString();
+    }
+
+    /**
      * Dedicated {@code /judge cost} entry point: scopes to judge/enforcer/direction requests only,
      * defaulting to the active chat session when no explicit window or {@code all} scope is passed.
      */
@@ -512,6 +640,8 @@ public class UsageCostCommand implements Callable<Integer> {
                 scopeToChat = true;
             } else if (word.equals("sessions")) {
                 dimensions.add("session");
+            } else if (word.equals("subagent-runs") || word.equals("runs")) {
+                dimensions.add("subagent");
             } else if (word.equals("quota")) {
                 args.add("--quota");
             } else if (word.equals("agents")) {
@@ -524,6 +654,8 @@ public class UsageCostCommand implements Callable<Integer> {
                 dimensions.add("account");
             } else if (word.equals("sources")) {
                 dimensions.add("source");
+            } else if (word.equals("tools") || word.equals("tool")) {
+                dimensions.add("tool");
             } else if (word.equals("models")) {
                 dimensions.add("model");
             } else if (word.equals("turns")) {
@@ -683,16 +815,37 @@ public class UsageCostCommand implements Callable<Integer> {
             return models;
         }
 
-        /** {@code 17.13%} (or one per account/pool, {@code 17.13% + 2.10%}); null when none of them took any. */
+        /**
+         * {@code 17.13%} when one account/pool took share; when a row spans multiple pools, each share
+         * carries a concise account or window tag so adjacent percentages stay distinguishable.
+         */
         String cell(Collection<Entry> entries) {
             Map<PoolKey, Double> shares = shares(entries);
             if (shares.isEmpty()) return null;
-            StringBuilder cell = new StringBuilder();
-            for (double share : shares.values()) {
-                if (cell.length() > 0) cell.append(" + ");
-                cell.append(String.format(Locale.ROOT, "%.2f%%", share));
+            if (shares.size() == 1) {
+                return String.format(Locale.ROOT, "%.2f%%", shares.values().iterator().next());
             }
+            boolean sameAccount = shares.keySet().stream().map(PoolKey::account).distinct().count() == 1;
+            StringBuilder cell = new StringBuilder();
+            shares.forEach((key, share) -> {
+                if (cell.length() > 0) cell.append(" + ");
+                String tag = sameAccount ? UsageQuotaReport.columnWindow(key.window()) : shortAccountTag(key.account());
+                cell.append(tag).append(' ').append(String.format(Locale.ROOT, "%.2f%%", share));
+            });
             return cell.toString();
+        }
+
+        private static String shortAccountTag(String account) {
+            String label = UsageAccounts.label(account);
+            if (label == null || label.isBlank()) return "";
+            String cleaned = label.replace(" key ", " ").strip();
+            String[] parts = cleaned.split("\\s+");
+            if (parts.length >= 2) {
+                String tail = parts[parts.length - 1];
+                String prefix = parts[0];
+                return prefix + " " + (tail.length() > 4 ? tail.substring(0, 4) : tail);
+            }
+            return cleaned.length() > 12 ? cleaned.substring(0, 12) : cleaned;
         }
 
         /** {@code 35.41% of claude 67505738's 7-day window}, per account/pool; empty when none. */
@@ -940,6 +1093,7 @@ public class UsageCostCommand implements Callable<Integer> {
     private static String keyOf(Entry entry, GroupBy by, ZoneId zone) {
         return switch (by) {
             case session, turn -> entry.sessionId();
+            case subagent -> subagentGroupKey(entry);
             // Chats journaled before they recorded their agent: the chat's own requests are still the chat's.
             case agent -> blankTo(entry.agent(), entry.subagent() ? "(agent not reported)" : MAIN_CHAT_LABEL);
             case model -> blankTo(entry.model(), "(model not reported)");
@@ -951,7 +1105,31 @@ public class UsageCostCommand implements Callable<Integer> {
             // Entries journaled before sources were recorded came from Kompile's own chats.
             case source -> entry.detail() == null || entry.detail().source() == null
                     ? TokenUsageJournal.Detail.SOURCE_KOMPILE : entry.detail().source();
+            case tool -> toolGroupKey(entry);
         };
+    }
+
+    /** Per-subagent-run label ("agent · shortId"), keeping main chat and judge separated from subagent runs. */
+    private static String subagentGroupKey(Entry entry) {
+        if (entry.judge()) return "(judge)";
+        if (!entry.subagent()) return MAIN_CHAT_LABEL;
+        String sid = entry.sessionId() == null || entry.sessionId().isBlank() ? "(unknown)" : entry.sessionId();
+        String shortId = sid.length() > 12 ? sid.substring(0, 12) : sid;
+        String agent = blankTo(entry.agent(), "");
+        return agent.isEmpty() ? shortId : agent + " · " + shortId;
+    }
+
+    /** Exact preceding-tool grouping: single tool name when one tool ran, sorted distinct join for batches. */
+    private static String toolGroupKey(Entry entry) {
+        List<String> tools = entry.detail() == null ? null : entry.detail().tools();
+        if (tools == null || tools.isEmpty()) return "(no preceding tool)";
+        List<String> distinct = tools.stream()
+                .filter(t -> t != null && !t.isBlank())
+                .map(String::strip)
+                .distinct()
+                .sorted()
+                .toList();
+        return distinct.isEmpty() ? "(no preceding tool)" : String.join(" + ", distinct);
     }
 
     private static UsageCostSummary total(Row row) {
@@ -1054,7 +1232,9 @@ public class UsageCostCommand implements Callable<Integer> {
         String format = "  %-" + width + "s %6s" + (dollars ? " %8s" : "%s") + " %9s %9s %9s %9s %10s %11s\n";
         text.append('\n').append(switch (query.by()) {
             case session -> "By session (subagents roll up under their chat)";
+            case subagent -> "By subagent (each subagent run vs main chat)";
             case turn -> "By message, oldest first (subagent requests count toward the message current when they ran)";
+            case tool -> "By preceding tool (each request attributed to the tool call(s) executed immediately before it)";
             default -> "By " + query.by();
         }).append(query.then() == null ? "" : "; each split by " + query.then() + " (subagents included)").append('\n');
         text.append(String.format(Locale.ROOT, format, query.grouping().toUpperCase(Locale.ROOT).replace(",", " · "),
@@ -1074,6 +1254,17 @@ public class UsageCostCommand implements Callable<Integer> {
                         sub.requests(), unpricedCell(sub, dollars), compact(sub.input()), compact(sub.output()),
                         compact(sub.cacheRead()), compact(sub.cacheWrite()), compact(sub.totalTokens()),
                         costCell(sub, row.subagents(), quota)));
+            } else if (query.by() == GroupBy.model) {
+                List<Entry> modelSubs = row.direct().stream().filter(Entry::subagent).toList();
+                if (!modelSubs.isEmpty()) {
+                    UsageCostSummary sub = UsageCostSummary.of(modelSubs, billing);
+                    long runs = modelSubs.stream().map(Entry::sessionId).distinct().count();
+                    text.append(String.format(Locale.ROOT, format,
+                            clip("  " + SUBAGENT_LABEL + " (" + runs + (runs == 1 ? " run)" : " runs)"), width),
+                            sub.requests(), unpricedCell(sub, dollars), compact(sub.input()), compact(sub.output()),
+                            compact(sub.cacheRead()), compact(sub.cacheWrite()), compact(sub.totalTokens()),
+                            costCell(sub, modelSubs, quota)));
+                }
             }
             if (!row.judge().isEmpty()) {
                 UsageCostSummary j = UsageCostSummary.of(row.judge(), billing);

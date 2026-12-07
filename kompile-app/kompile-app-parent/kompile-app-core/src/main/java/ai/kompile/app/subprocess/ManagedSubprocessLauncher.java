@@ -16,6 +16,7 @@
 
 package ai.kompile.app.subprocess;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -196,6 +197,8 @@ public abstract class ManagedSubprocessLauncher implements RestartableSubprocess
      * routing). Default: inherit the parent environment unchanged.
      */
     protected void configureEnvironment(Map<String, String> env) {
+        // Keep all subprocess native/POSIX temp writes inside ~/.kompile/tmp, never /tmp.
+        SessionTmpPaths.applyTmpEnvironment(env, null);
         // Propagate the parent's ND4J/CUDA/threading/Triton environment variables to the subprocess
         // (single source of truth). Subclasses overriding this should also call super.
         SubprocessEnvironmentPropagator.propagateToEnvironment(env);
@@ -266,11 +269,15 @@ public abstract class ManagedSubprocessLauncher implements RestartableSubprocess
         // Forward ND4J/JavaCPP system properties (same set as the JVM path).
         cmd.addAll(SubprocessEnvironmentPropagator.buildSystemPropertyFlags());
         cmd.add("-Dfile.encoding=UTF-8");
+        List<String> extraJvmArgs = getExtraJvmArgs();
+        if (!SessionTmpPaths.hasJvmTmpDirArg(extraJvmArgs)) {
+            cmd.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+        }
         cmd.add("-Dorg.bytedeco.javacpp.maxbytes=" + physicalMb + "m");
         cmd.add("-Dorg.bytedeco.javacpp.maxphysicalbytes=" + resolveSystemPhysicalCeilingMb(physicalMb) + "m");
         cmd.addAll(backendSelectionFlags());
         // From getExtraJvmArgs(), forward only -D and -Xm* flags — GraalVM native rejects -XX:.
-        for (String extra : getExtraJvmArgs()) {
+        for (String extra : extraJvmArgs) {
             if (extra.startsWith("-D") || extra.startsWith("-Xm")) {
                 cmd.add(extra);
             }
@@ -304,6 +311,10 @@ public abstract class ManagedSubprocessLauncher implements RestartableSubprocess
         cmd.add("-XX:MaxGCPauseMillis=200");
         cmd.add("-XX:+ExitOnOutOfMemoryError");
         cmd.add("-Dfile.encoding=UTF-8");
+        List<String> extraJvmArgs = getExtraJvmArgs();
+        if (!SessionTmpPaths.hasJvmTmpDirArg(extraJvmArgs)) {
+            cmd.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+        }
         // Native-memory bounds for ND4J/JavaCPP — the reason ND4J lives in a subprocess.
         //  • maxbytes = the PER-PROCESS off-heap cap (the real lever bounding THIS subprocess's ND4J arrays).
         //  • maxphysicalbytes gates JavaCPP's physicalBytes(), which on Linux measures SYSTEM-WIDE physical
@@ -315,7 +326,7 @@ public abstract class ManagedSubprocessLauncher implements RestartableSubprocess
         cmd.add("-Dorg.bytedeco.javacpp.maxbytes=" + physicalMb + "m");
         cmd.add("-Dorg.bytedeco.javacpp.maxphysicalbytes=" + resolveSystemPhysicalCeilingMb(physicalMb) + "m");
         cmd.addAll(backendSelectionFlags());
-        cmd.addAll(getExtraJvmArgs());
+        cmd.addAll(extraJvmArgs);
         cmd.add("-cp");
         cmd.add(childClasspath);
         cmd.add(getMainClass());

@@ -110,10 +110,29 @@ public final class SessionTmpGcTarget implements GcTarget {
             }
             // Kompile's shared tmp (<home>/tmp): unlike /tmp it is not cleared on reboot, so the
             // leftovers of a killed process are aged out here, one top-level entry at a time.
-            // Lock files and credential temporaries are always protected.
+            // Lock files and credential temporaries are always protected, and live Tomcat
+            // basedir/docbase directories under <home>/tmp/tomcat are kept while their PID lives.
             for (Path entry : list(conversations.resolveSibling(SessionTmpPaths.DIR_NAME))) {
                 if (Files.isSymbolicLink(entry)) continue;
-                if (TempFilesGcTarget.protectedName(entry.getFileName().toString())) continue;
+                String name = entry.getFileName().toString();
+                if (SessionTmpPaths.TOMCAT_DIR_NAME.equals(name) && Files.isDirectory(entry, NOFOLLOW_LINKS)) {
+                    for (Path child : list(entry)) {
+                        if (Files.isSymbolicLink(child)) continue;
+                        String childName = child.getFileName().toString();
+                        long[] st = GcFiles.stats(child);
+                        scanned += st[0];
+                        long pid = SessionTmpPaths.parseTomcatDirPid(childName);
+                        if (pid > 0L) {
+                            if (!SessionTmpPaths.isLiveTomcatPidDir(childName)) {
+                                candidates.add(child);
+                            }
+                        } else if (!TempFilesGcTarget.protectedName(childName) && st[1] < cutoff) {
+                            candidates.add(child);
+                        }
+                    }
+                    continue;
+                }
+                if (TempFilesGcTarget.protectedName(name)) continue;
                 long[] st = GcFiles.stats(entry);
                 scanned += st[0];
                 if (st[1] >= cutoff) continue;

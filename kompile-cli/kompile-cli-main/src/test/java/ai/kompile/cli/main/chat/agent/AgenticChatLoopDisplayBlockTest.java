@@ -271,7 +271,10 @@ class AgenticChatLoopDisplayBlockTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
     void thinkingTailAndPriorToolAndMessagesSurviveStreamRedraws(boolean summaryTools) throws Exception {
+        String previousHome = System.getProperty("user.home");
+        System.setProperty("user.home", directory.toString());
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         try (ChatUiSession session = new ChatUiSession(); var ignored = session.bind();
              LineDisciplineTerminal terminal = new LineDisciplineTerminal("thinking-retention", "xterm", output, StandardCharsets.UTF_8);
@@ -327,6 +330,9 @@ class AgenticChatLoopDisplayBlockTest {
                 assertEquals(1, tui.getContentViewLines().stream().filter(line -> line.contains("PENDING REASON CONTINUES")).count());
                 assertEquals(1, tui.getContentViewLines().stream().filter(line -> line.contains("✻ thinking")).count());
             } finally { tui.stop(); }
+        } finally {
+            if (previousHome == null) System.clearProperty("user.home");
+            else System.setProperty("user.home", previousHome);
         }
     }
 
@@ -500,11 +506,16 @@ class AgenticChatLoopDisplayBlockTest {
             Method emit = AgenticChatLoop.class.getDeclaredMethod("emitProviderMessage", String.class, boolean.class);
             emit.setAccessible(true);
             emit.invoke(loop, "[Claude] notice", false);
-            assertEquals(List.of("[Claude] notice"), legacy);
+            assertEquals(1, legacy.size());
+            assertTrue(TerminalRenderer.printableToolOutput(legacy.get(0))
+                    .matches("\\[\\d{2}:\\d{2}:\\d{2}\\] \\[Claude\\] notice"), legacy::toString);
             ChatCompleter.setDisplayBlockOutput(block -> { fail("Background messages must not enter foreground cards"); return true; });
             loop.backgroundActiveTurn(background::add);
             emit.invoke(loop, "[Claude] background notice", false);
-            assertEquals(List.of("[Claude] background notice" + System.lineSeparator()), background);
+            assertEquals(1, background.size());
+            assertTrue(TerminalRenderer.printableToolOutput(background.get(0))
+                    .matches("\\[\\d{2}:\\d{2}:\\d{2}\\] \\[Claude\\] background notice" + java.util.regex.Pattern.quote(System.lineSeparator())),
+                    background::toString);
             assertEquals(1, legacy.size(), "Detached messages must not enter the foreground transcript");
         }
     }

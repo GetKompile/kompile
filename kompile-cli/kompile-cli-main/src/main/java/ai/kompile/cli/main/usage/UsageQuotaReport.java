@@ -120,8 +120,13 @@ final class UsageQuotaReport {
                                         : ", resets " + MINUTE.format(QuotaRates.resetsAt(latestWindow.resetsAt()).atZone(zone)));
                 out.append("  ").append(fit.window()).append(": ");
                 if (!fit.enough()) {
-                    out.append("not enough data yet (").append(fit.moving()).append(" of ").append(QuotaRates.MIN_MOVING)
-                            .append(" steps of the percentage needed)").append(latestSuffix);
+                    if (fit.moving() < QuotaRates.MIN_MOVING) {
+                        out.append("not enough data yet (").append(fit.moving()).append(" of ").append(QuotaRates.MIN_MOVING)
+                                .append(" steps of the percentage needed)").append(latestSuffix);
+                    } else {
+                        out.append("no model rate separated from zero yet (").append(fit.intervals())
+                                .append(" intervals, ").append(fit.moving()).append(" steps)").append(latestSuffix);
+                    }
                     if (latestReading != null && allowances.covers(account.getKey()) && latestWindow != null) {
                         out.append(" — using vendor formula for shares below");
                     }
@@ -194,7 +199,7 @@ final class UsageQuotaReport {
             for (QuotaRates.Fit fit : fitted) {
                 QuotaReading.Window latestWindow = windowOf(latestReading, fit.window());
                 Split split = Split.of(latestWindow, charged, readAt);
-                columns.add(Column.fitted(fit, latestWindow, split::current, shortWindow(fit.window()), false));
+                columns.add(Column.fitted(fit, latestWindow, split::current, columnWindow(fit.window()), false));
                 if (split.hasEarlier()) {
                     columns.add(Column.fitted(fit, latestWindow, split::earlier, "earlier*", true));
                     anyEarlier = true;
@@ -209,7 +214,7 @@ final class UsageQuotaReport {
                     if (!anyPriced) continue;
                     Split split = Split.of(window, charged, readAt);
                     columns.add(Column.formula(allowances, accountKey, latestReading.plan(), window,
-                            split::current, shortWindow(window.id()) + "†", false));
+                            split::current, columnWindow(window.id()) + "†", false));
                     anyFormula = true;
                     if (split.hasEarlier()) {
                         columns.add(Column.formula(allowances, accountKey, latestReading.plan(), window,
@@ -239,7 +244,9 @@ final class UsageQuotaReport {
                     out.append(String.format(Locale.ROOT, "  %-48s", "  + " + runs + " subagent run" + (runs == 1 ? "" : "s")));
                     for (double share : sub) out.append(String.format(Locale.ROOT, " %11.2f%%", share));
                     out.append('\n');
-                } else if (row.subagents().isEmpty() && query.by() != UsageCostCommand.GroupBy.agent) {
+                } else if (row.subagents().isEmpty()
+                        && query.by() != UsageCostCommand.GroupBy.agent
+                        && query.by() != UsageCostCommand.GroupBy.subagent) {
                     // For model/day/vendor/account/source rows, split out main vs subagents when subagents contributed.
                     List<Entry> rowSubs = row.direct().stream().filter(Entry::subagent).toList();
                     if (!rowSubs.isEmpty()) {
@@ -271,7 +278,11 @@ final class UsageQuotaReport {
                     out.append('\n');
                 }
             }
-            if (!any) out.append("  (no requests in this range were charged to this account)\n");
+            if (!any) {
+                out.append(charged.isEmpty()
+                        ? "  (no requests in this range were charged to this account)\n"
+                        : "  (requests were charged to this account, but their model quota rate is not measured yet)\n");
+            }
             if (any && anyEarlier) {
                 out.append("  * before the window began: a share of the windows then, estimated at this window's rates"
                         + " (no readings then)\n");
@@ -1104,8 +1115,51 @@ final class UsageQuotaReport {
         return total;
     }
 
-    private static String shortWindow(String window) {
+    static String shortWindow(String window) {
         return window.replace(" window", "");
+    }
+
+    /**
+     * Concise <=12-char column label for {@code window} in quota share tables, preserving both model
+     * pool and period so adjacent columns (e.g. 5-hour vs 1-week) never clip to identical text.
+     */
+    static String columnWindow(String window) {
+        if (window == null || window.isBlank()) return "";
+        String stripped = shortWindow(window).strip();
+        if (stripped.length() <= 12) return stripped;
+        String lower = stripped.toLowerCase(Locale.ROOT);
+        String period = compactPeriod(lower);
+        String shortPeriod = shortCompactPeriod(lower);
+        if (lower.startsWith("gemini ")) return shortPeriod.isEmpty() ? "Gemini" : "Gemini " + shortPeriod;
+        if (lower.startsWith("claude and gpt ") || (lower.contains("claude") && lower.contains("gpt"))) {
+            return shortPeriod.isEmpty() ? "Claude/GPT" : "C/G " + shortPeriod;
+        }
+        if (lower.contains("opus")) return shortPeriod.isEmpty() ? "Opus" : "Opus " + shortPeriod;
+        if (lower.contains("sonnet")) return shortPeriod.isEmpty() ? "Sonnet" : "Sonnet " + shortPeriod;
+        if (!period.isEmpty()) return period;
+        return clip(stripped, 10);
+    }
+
+    private static String shortCompactPeriod(String lower) {
+        String iso = QuotaRates.period(lower);
+        if (iso == null) return "";
+        if (iso.startsWith("PT") && iso.endsWith("H")) return iso.substring(2, iso.length() - 1) + "h";
+        if (iso.startsWith("P") && iso.endsWith("D")) return iso.substring(1, iso.length() - 1) + "d";
+        if (iso.startsWith("P") && iso.endsWith("M")) return iso.substring(1, iso.length() - 1) + "mo";
+        return "";
+    }
+
+    private static String compactPeriod(String lower) {
+        String iso = QuotaRates.period(lower);
+        if (iso == null) return "";
+        if (iso.equals("PT5H")) return "5-hour";
+        if (iso.equals("P7D")) return lower.contains("1 week") ? "1-week" : lower.contains("weekly") ? "weekly" : "7-day";
+        if (iso.equals("P1M")) return "monthly";
+        if (iso.equals("P1D")) return "daily";
+        if (iso.startsWith("PT") && iso.endsWith("H")) return iso.substring(2, iso.length() - 1) + "-hour";
+        if (iso.startsWith("P") && iso.endsWith("D")) return iso.substring(1, iso.length() - 1) + "-day";
+        if (iso.startsWith("P") && iso.endsWith("M")) return iso.substring(1, iso.length() - 1) + "-month";
+        return "";
     }
 
     private static String compact(double value) {

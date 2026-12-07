@@ -99,6 +99,7 @@ public class PermissionService {
         d.put("crawl_control", PermissionLevel.ALLOW);
         d.put("ask_graph_assert", PermissionLevel.ALLOW);
         d.put("ask_graph_retract", PermissionLevel.ALLOW);
+        d.put("graph_extraction", PermissionLevel.ALLOW);
         d.put("edit", PermissionLevel.ALLOW);
         d.put("write", PermissionLevel.ALLOW);
         d.put("patch", PermissionLevel.ALLOW);

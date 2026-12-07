@@ -24,11 +24,11 @@ on:
         type: string
         default: 0.1.0-SNAPSHOT
       distribution:
-        description: Java distribution shape to build (cli, cli-harness, local-runtime, full, or both)
+        description: Java distribution shape to build (cli, cli-harness, local-runtime, contextual-intelligence, crawl-manager, model-staging, pipeline-serving, full, or both)
         type: string
         default: cli
       platforms:
-        description: Comma-separated platform ids to build (linux-x86_64, linux-arm64, windows-x86_64, macosx-arm64, or any for cli-harness)
+        description: Comma-separated platform ids to build (linux-x86_64, linux-arm64, windows-x86_64, macosx-arm64, or any for cli-harness/contextual-intelligence)
         type: string
         default: linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64
       variants:
@@ -63,6 +63,10 @@ on:
           - cli
           - cli-harness
           - local-runtime
+          - contextual-intelligence
+          - crawl-manager
+          - model-staging
+          - pipeline-serving
           - full
           - both
         default: cli
@@ -123,7 +127,7 @@ jobs:
             exit 2
           fi
           case "${REQUESTED_DISTRIBUTION}" in
-            cli|cli-harness|local-runtime|full|both) ;;
+            cli|cli-harness|local-runtime|contextual-intelligence|crawl-manager|model-staging|pipeline-serving|full|both) ;;
             *) echo "Invalid distribution: ${REQUESTED_DISTRIBUTION}" >&2; exit 2 ;;
           esac
           allowed=",linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64,any,"
@@ -137,8 +141,8 @@ jobs:
               echo "Unsupported platform: ${platform}" >&2
               exit 2
             fi
-            if [ "${platform}" = "any" ] && [ "${REQUESTED_DISTRIBUTION}" != "cli-harness" ]; then
-              echo "Platform 'any' is supported only for distribution=cli-harness" >&2
+            if [ "${platform}" = "any" ] && [ "${REQUESTED_DISTRIBUTION}" != "cli-harness" ] && [ "${REQUESTED_DISTRIBUTION}" != "contextual-intelligence" ]; then
+              echo "Platform 'any' is supported only for distribution=cli-harness or contextual-intelligence" >&2
               exit 2
             fi
             normalized+=("${platform}")
@@ -157,13 +161,17 @@ jobs:
           const distributions = requestedDistribution === 'both'
             ? ['cli', 'full']
             : [requestedDistribution];
+          const variantFor = (distribution) => {
+            if (distribution === 'cli') return 'cli-only';
+            return distribution;
+          };
           const include = [];
           if (requestedPlatforms.has('any')) {
             include.push({
               runner: runners['linux-x86_64'],
               platform: 'any',
-              distribution: 'cli-harness',
-              variant: 'cli-harness',
+              distribution: requestedDistribution,
+              variant: variantFor(requestedDistribution),
             });
           }
           for (const [platform, runner] of Object.entries(runners)) {
@@ -173,11 +181,7 @@ jobs:
                 runner,
                 platform,
                 distribution,
-                variant: distribution === 'cli'
-                  ? 'cli-only'
-                  : (distribution === 'cli-harness'
-                      ? 'cli-harness'
-                      : (distribution === 'local-runtime' ? 'local-runtime' : 'full')),
+                variant: variantFor(distribution),
               });
             }
           }
@@ -353,20 +357,42 @@ jobs:
               value.extractall(destination)
           PY
           DIST_ROOT="${EXTRACTED}/${BASE}"
-          if [ "${VARIANT}" = "local-runtime" ]; then
-            test -f "${DIST_ROOT}/lib/kompile-local-runtime.jar"
-            test -f "${DIST_ROOT}/.dist-info.json"
-          else
-            python3 kompile-dist/src/main/build/verify-persona-artifacts.py \
-              --dist-root "${DIST_ROOT}" \
-              --variant "${VARIANT}" \
-              --platform "${PLATFORM}"
-            if [[ "${VARIANT}" == full && "${PLATFORM}" == linux-x86_64 ]]; then
-              bash kompile-dist/src/test/scripts/persona-jar-stack-test.sh \
-                "${DIST_ROOT}" "${JAVA_HOME}/bin/java"
-            fi
-            test -f "${DIST_ROOT}/lib/kompile-cli.jar"
-            python3 - "${DIST_ROOT}/.dist-info.json" <<'PY'
+          case "${VARIANT}" in
+            local-runtime)
+              test -f "${DIST_ROOT}/lib/kompile-local-runtime.jar"
+              test -f "${DIST_ROOT}/.dist-info.json"
+              ;;
+            contextual-intelligence)
+              test -f "${DIST_ROOT}/lib/kompile-contextual-intelligence.jar"
+              test -f "${DIST_ROOT}/bin/kompile-contextual-intelligence"
+              test -f "${DIST_ROOT}/.dist-info.json"
+              ;;
+            crawl-manager)
+              test -f "${DIST_ROOT}/lib/kompile-crawl-manager.jar"
+              test -f "${DIST_ROOT}/bin/kompile-crawl-manager"
+              test -f "${DIST_ROOT}/.dist-info.json"
+              ;;
+            model-staging)
+              test -f "${DIST_ROOT}/lib/kompile-model-staging.jar"
+              test -f "${DIST_ROOT}/bin/kompile-model-staging"
+              test -f "${DIST_ROOT}/.dist-info.json"
+              ;;
+            pipeline-serving)
+              test -f "${DIST_ROOT}/lib/kompile-pipeline-serving.jar"
+              test -f "${DIST_ROOT}/bin/kompile-pipeline-serving"
+              test -f "${DIST_ROOT}/.dist-info.json"
+              ;;
+            *)
+              python3 kompile-dist/src/main/build/verify-persona-artifacts.py \
+                --dist-root "${DIST_ROOT}" \
+                --variant "${VARIANT}" \
+                --platform "${PLATFORM}"
+              if [[ "${VARIANT}" == full && "${PLATFORM}" == linux-x86_64 ]]; then
+                bash kompile-dist/src/test/scripts/persona-jar-stack-test.sh \
+                  "${DIST_ROOT}" "${JAVA_HOME}/bin/java"
+              fi
+              test -f "${DIST_ROOT}/lib/kompile-cli.jar"
+              python3 - "${DIST_ROOT}/.dist-info.json" <<'PY'
           import json
           from pathlib import Path
           import sys
@@ -375,8 +401,9 @@ jobs:
           assert info["components"]["cli"]["native"] is False
           assert info["components"]["cli"]["jar"] is True
           PY
-            "${JAVA_HOME}/bin/java" -jar "${DIST_ROOT}/lib/kompile-cli.jar" --version
-          fi
+              "${JAVA_HOME}/bin/java" -jar "${DIST_ROOT}/lib/kompile-cli.jar" --version
+              ;;
+          esac
 
       - name: Upload Java distribution
         uses: actions/upload-artifact@v4

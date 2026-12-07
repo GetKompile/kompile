@@ -51,7 +51,14 @@ public class HarnessSourcesController {
             Integer priority,
             String prefix,
             Boolean autoIncludeInSearch,
-            String description) { }
+            List<String> defaultWriteFor,
+            String description) {
+        public AddSourceRequest(
+                String name, String type, String ref, String mode, List<String> components,
+                Integer priority, String prefix, Boolean autoIncludeInSearch, String description) {
+            this(name, type, ref, mode, components, priority, prefix, autoIncludeInSearch, null, description);
+        }
+    }
 
     public record ConfigureSourceRequest(
             Boolean enabled,
@@ -59,7 +66,14 @@ public class HarnessSourcesController {
             List<String> components,
             Integer priority,
             String prefix,
-            Boolean autoIncludeInSearch) { }
+            Boolean autoIncludeInSearch,
+            List<String> defaultWriteFor) {
+        public ConfigureSourceRequest(
+                Boolean enabled, String mode, List<String> components,
+                Integer priority, String prefix, Boolean autoIncludeInSearch) {
+            this(enabled, mode, components, priority, prefix, autoIncludeInSearch, null);
+        }
+    }
 
     public record TestRequest(String name) { }
 
@@ -164,7 +178,7 @@ public class HarnessSourcesController {
         return invoke(() -> service.addSource(
                 req.name(), req.type(), req.ref(), req.mode(),
                 req.components(), req.priority(), req.prefix(),
-                req.autoIncludeInSearch(), req.description()));
+                req.autoIncludeInSearch(), req.defaultWriteFor(), req.description()));
     }
 
     @PutMapping("/{name}")
@@ -172,7 +186,7 @@ public class HarnessSourcesController {
         if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
         return invoke(() -> service.configureSource(
                 name, req.enabled(), req.mode(), req.components(),
-                req.priority(), req.prefix(), req.autoIncludeInSearch()));
+                req.priority(), req.prefix(), req.autoIncludeInSearch(), req.defaultWriteFor()));
     }
 
     @DeleteMapping("/{name}")

@@ -35,6 +35,13 @@ public class GcOptions {
     /** Project directory for project-scoped stores; may be null. */
     Path workingDirectory;
 
+    /**
+     * Optional OS user home override for external sibling caches ({@code ~/.nd4j},
+     * {@code ~/.javacpp/cache}, {@code ~/.cache/nd4j}, {@code ~/.cache/huggingface});
+     * when null, {@link ManagedCacheCatalog#resolveUserHome} resolves only for the real default home.
+     */
+    Path userHome;
+
     /** Sessions idle longer than this are archived; 0 disables the age rule. */
     @Builder.Default
     long chatMaxAgeDays = GcConfig.DEFAULT_CHAT_MAX_AGE_DAYS;
@@ -50,6 +57,14 @@ public class GcOptions {
     /** Archives younger than this are never purged. Retention rejects less than one day. */
     @Builder.Default
     long trashGraceDays = GcConfig.DEFAULT_TRASH_GRACE_DAYS;
+
+    /**
+     * Explicit opt-in for permanent deletion of archived conversations in {@code .trash/}.
+     * Off by default so garbage collection losslessly compresses conversation archives instead
+     * of deleting them.
+     */
+    @Builder.Default
+    boolean allowConversationDeletion = false;
 
     /** Per-session scratch ({@code conversations/<id>/tmp}) idle longer than this is swept; 0 disables. */
     @Builder.Default

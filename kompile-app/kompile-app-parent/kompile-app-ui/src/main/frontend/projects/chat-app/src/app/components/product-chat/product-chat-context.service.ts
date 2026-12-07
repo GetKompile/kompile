@@ -6,10 +6,26 @@ import { backendUrl } from '@shared/services/base.service';
 import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 import { ChatHostContext, snapshotChatHostContext } from '../unified-chat/chat-host-context';
 
+export interface ProductScopeField {
+  readonly key: string;
+  readonly label: string;
+  readonly type: 'text' | 'number';
+}
+
+export interface ProductUiConfig {
+  readonly subtitle?: string;
+  readonly panelProtocol?: string;
+  readonly panelTitle?: string;
+  readonly sessionLabel?: string;
+  readonly approvalsLabel?: string;
+  readonly scopeFields?: readonly ProductScopeField[];
+}
+
 export interface ProductChatDescriptor extends ChatHostContext {
   readonly panelsUrl: string;
   readonly domainBaseUrl: string;
   readonly status: string;
+  readonly ui?: ProductUiConfig;
 }
 const PRODUCT_PATH = '/api/agents/chat/product';
 function object(value: unknown): Record<string, unknown> {
@@ -42,10 +58,32 @@ export function readProductChatDescriptor(value: unknown, origin: string): Produ
   const identity = snapshotChatHostContext({ productId: text(source['productId'], 128),
     title: text(source['title'], 256), workingDirectory: text(source['workingDirectory'], 4096),
     agentName, chat: { id: text(chat['id'], 128), name: text(chat['name'], 256) } });
+  let ui: ProductUiConfig | undefined;
+  if (source['ui'] !== undefined && source['ui'] !== null) {
+    const rawUi = object(source['ui']);
+    const fields: ProductScopeField[] = [];
+    if (Array.isArray(rawUi['scopeFields'])) {
+      for (const item of rawUi['scopeFields']) {
+        const f = object(item);
+        const fType = text(f['type'] ?? 'text', 16);
+        if (fType !== 'text' && fType !== 'number') throw new TypeError('Invalid UI scope field type');
+        fields.push(Object.freeze({ key: text(f['key'], 64), label: text(f['label'], 128), type: fType }));
+      }
+    }
+    ui = Object.freeze({
+      subtitle: rawUi['subtitle'] !== undefined ? text(rawUi['subtitle'], 256) : undefined,
+      panelProtocol: rawUi['panelProtocol'] !== undefined ? text(rawUi['panelProtocol'], 128) : undefined,
+      panelTitle: rawUi['panelTitle'] !== undefined ? text(rawUi['panelTitle'], 256) : undefined,
+      sessionLabel: rawUi['sessionLabel'] !== undefined ? text(rawUi['sessionLabel'], 64) : undefined,
+      approvalsLabel: rawUi['approvalsLabel'] !== undefined ? text(rawUi['approvalsLabel'], 128) : undefined,
+      scopeFields: fields.length ? Object.freeze(fields) : undefined,
+    });
+  }
   return Object.freeze({ ...identity,
     panelsUrl: productPath(source['panelsUrl'], PRODUCT_PATH + '/assets/index.html', origin),
     domainBaseUrl: productPath(source['domainBaseUrl'], PRODUCT_PATH + '/domain', origin),
-    status: text(source['status'] ?? 'STOPPED', 64) });
+    status: text(source['status'] ?? 'STOPPED', 64),
+    ...(ui ? { ui } : {}) });
 }
 
 /** Resolve before creating generic chat chrome or any product view. No eager constructor I/O. */

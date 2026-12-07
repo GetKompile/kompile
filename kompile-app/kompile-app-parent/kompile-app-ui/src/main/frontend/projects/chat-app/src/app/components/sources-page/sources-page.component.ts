@@ -5,13 +5,19 @@
  * you may not use this file except in compliance with the License.
  */
 import { CommonModule } from '@angular/common';
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatChipsModule } from '@angular/material/chips';
+import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
+import {
+  WorkspaceFolderDialogComponent,
+  WorkspaceFolderDialogData,
+  WorkspaceFolderDialogResult
+} from '../workspace-folder-dialog/workspace-folder-dialog.component';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
@@ -56,6 +62,7 @@ import {
     MatCardModule,
     MatCheckboxModule,
     MatChipsModule,
+    MatDialogModule,
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
@@ -135,6 +142,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   artifactBackendOverride = 'auto';
   lastArtifactTransfer: PeerArtifactTransferResult | null = null;
   sourceHealthMap: Record<string, any> = {};
+  defaultWriteTargets: Record<string, string> = {};
+  offlineStorageNotice = '';
+  readonly writableOverrideComponents = ['memories', 'transcripts', 'skills', 'roles', 'prompts', 'agents', 'config', 'extensions'];
   blobStores: BlobStoresResponse['stores'] = [];
   blobStoreHealthMap: Record<string, any> = {};
 
@@ -148,6 +158,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   newComponents: Record<string, boolean> = {
     memories: true, transcripts: true, skills: true, roles: true,
     prompts: true, 'provider-skills': false, agents: true, config: true, extensions: false
+  };
+  newDefaultWriteFor: Record<string, boolean> = {
+    memories: false, transcripts: false, skills: false, roles: false,
+    prompts: false, agents: false, config: false, extensions: false
   };
 
   // Browse & Pull/Push tab
@@ -241,8 +255,34 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
 
   constructor(
     private readonly api: HarnessSourcesService,
-    private readonly snackBar: MatSnackBar
+    private readonly snackBar: MatSnackBar,
+    @Optional() private readonly dialog?: MatDialog
   ) {}
+
+  browseDirectoryFor(target: 'sourceRef' | 'blobLocalPath'): void {
+    if (!this.dialog || this.busy) return;
+    const current = target === 'sourceRef' ? this.newRef : this.blobLocalPath;
+    const ref = this.dialog.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          includeHidden: true,
+          initialPath: current.trim() || undefined,
+          title: target === 'sourceRef' ? 'Select Source Directory' : 'Select Blob Store Directory',
+          subtitle: 'Choose a local or mounted directory on this host.',
+          confirmLabel: 'Select Directory'
+        }
+      }
+    );
+    ref.afterClosed().subscribe(result => {
+      if (!result?.path) return;
+      if (target === 'sourceRef') this.newRef = result.path;
+      else this.blobLocalPath = result.path;
+    });
+  }
 
   ngOnInit(): void {
     this.refreshAll(false);
@@ -295,6 +335,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       next: res => {
         this.sources = res.sources || [];
         this.discovered = (res.discovered || []).filter(d => !d.alreadyAttached);
+        this.defaultWriteTargets = res.defaultWriteTargets || {};
+        this.offlineStorageNotice = res.offlineStorageNotice || '';
         if (this.browseSource === 'local' && this.sources.length > 0) {
           this.browseSource = this.sources[0].name;
         }
@@ -403,6 +445,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     this.busy = true;
     this.error = '';
     const isGitHub = this.newType === 'github-releases';
+    const isReadOnly = isGitHub || this.newType === 'external-harness' || this.newMode === 'read-only';
+    const defaultWrites = isReadOnly
+      ? []
+      : this.writableOverrideComponents.filter(c => this.newDefaultWriteFor[c]);
     this.api.addSource({
       name: this.newName.trim(),
       type: this.newType,
@@ -410,17 +456,69 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       mode: isGitHub ? 'read-only' : this.newMode,
       components: isGitHub ? ['extensions'] : (picked.length > 0 ? picked : ['memories', 'transcripts']),
       priority: this.newPriority,
-      prefix: this.newPrefix.trim() || undefined
+      prefix: this.newPrefix.trim() || undefined,
+      ...(defaultWrites.length > 0 ? { defaultWriteFor: defaultWrites } : {})
     }).pipe(finalize(() => this.busy = false)).subscribe({
-      next: () => {
-        this.notify(`Added source '${this.newName.trim()}'`);
+      next: res => {
+        this.notify(res?.offlineStorageNotice || `Added source '${this.newName.trim()}'`);
         this.newName = '';
         this.newRef = '';
         this.newPrefix = '';
+        for (const c of this.writableOverrideComponents) this.newDefaultWriteFor[c] = false;
         this.refreshAll();
       },
       error: err => this.error = this.errMsg(err, 'Failed to add source.')
     });
+  }
+
+  canOverrideWrites(src: HarnessSourceEntry): boolean {
+    return src.enabled && src.mode !== 'read-only'
+      && src.type !== 'external-harness' && src.type !== 'github-releases';
+  }
+
+  isDefaultWriteTarget(src: HarnessSourceEntry, component: string): boolean {
+    return (src.defaultWriteFor || []).some(c => c.toLowerCase() === component.toLowerCase());
+  }
+
+  toggleDefaultWrite(src: HarnessSourceEntry, component: string): void {
+    if (!this.canOverrideWrites(src) || this.busy) return;
+    const current = new Set((src.defaultWriteFor || []).map(c => c.toLowerCase()));
+    const key = component.toLowerCase();
+    if (current.has(key)) current.delete(key);
+    else current.add(key);
+    const next = Array.from(current);
+    this.busy = true;
+    this.error = '';
+    this.api.configureSource(src.name, { defaultWriteFor: next })
+      .pipe(finalize(() => this.busy = false))
+      .subscribe({
+        next: res => {
+          if (next.length > 0 && res?.offlineStorageNotice) {
+            this.notify(res.offlineStorageNotice);
+          } else {
+            this.notify(next.length > 0
+              ? `${src.name} now handles default writes for: ${next.join(', ')}`
+              : `${src.name} reset to local-disk writes by default`);
+          }
+          this.refreshAll();
+        },
+        error: err => this.error = this.errMsg(err, 'Failed to update remote write overrides.')
+      });
+  }
+
+  resetDefaultWrites(src: HarnessSourceEntry): void {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    this.api.configureSource(src.name, { defaultWriteFor: [] })
+      .pipe(finalize(() => this.busy = false))
+      .subscribe({
+        next: () => {
+          this.notify(`Reset '${src.name}' — components now write to local disk by default.`);
+          this.refreshAll();
+        },
+        error: err => this.error = this.errMsg(err, 'Failed to reset storage override.')
+      });
   }
 
   toggleSourceEnabled(src: HarnessSourceEntry): void {

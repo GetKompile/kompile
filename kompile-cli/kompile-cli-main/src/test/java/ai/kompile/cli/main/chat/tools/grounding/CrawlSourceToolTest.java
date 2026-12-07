@@ -383,16 +383,8 @@ class CrawlSourceToolTest {
     void productionClientAvoidsReflectiveJacksonModuleDiscovery() {
         GroundingBackendClient client = new GroundingBackendClient("http://localhost");
 
-        var converters = client.getRestTemplate().getMessageConverters();
-        assertTrue(converters.stream().anyMatch(
-                converter -> converter instanceof org.springframework.http.converter.StringHttpMessageConverter));
-        assertTrue(converters.stream().anyMatch(
-                converter -> converter instanceof org.springframework.http.converter.ByteArrayHttpMessageConverter));
-        assertTrue(converters.stream().anyMatch(
-                converter -> converter instanceof org.springframework.http.converter.FormHttpMessageConverter));
-        assertFalse(converters.stream().anyMatch(
-                converter -> converter.getClass().getName().contains("Jackson")),
-                "native MCP startup must not trigger optional Jackson/Kotlin module discovery");
+        assertTrue(client.usesJdkHttpClient(),
+                "production client must use pure JDK HttpClient without Spring RestTemplate or Jackson module discovery");
     }
 
     // ── Response fixture helpers ──────────────────────────────────────────

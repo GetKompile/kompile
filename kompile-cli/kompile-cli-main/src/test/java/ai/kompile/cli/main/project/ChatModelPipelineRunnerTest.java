@@ -329,6 +329,58 @@ class ChatModelPipelineRunnerTest {
         }
     }
 
+    @Test
+    void executeDefinitionPropagatesStaticAndPerRunPromptCacheOptionsAndPreservesPrefixOrdering() throws Exception {
+        List<JsonNode> requests = new CopyOnWriteArrayList<>();
+        HttpServer server = startOpenAiServer(requests, "translated chapter");
+        try {
+            ChatConfig config = new ChatConfig(
+                    "openai", "test-key", "gpt-5.4",
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
+            config.saveProject(tempDir);
+
+            ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition definition =
+                    ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition.builder()
+                            .pipelineId("novel-translate")
+                            .kind(ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition.PipelineKind.LLM)
+                            .topology(ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition.ExecutionTopology.SEQUENCE)
+                            .processor(Map.of(
+                                    "type", "CHAT_MODEL",
+                                    "provider", "openai",
+                                    "modelId", "gpt-5.4",
+                                    "systemPrompt", "STATIC_SYSTEM_PREFIX",
+                                    "prompt", "CHAPTER DATA\nGLOSSARY: Alice=Alicia",
+                                    "promptCacheKey", "reader:static:default",
+                                    "promptCacheRetention", "short"))
+                            .build();
+
+            // 1. Static defaults from processor
+            ChatModelPipelineRunner.executeDefinition(tempDir, definition, Map.of("text", "Chapter 1 body"), null);
+            // 2. Per-run override for a specific novel without re-registering the pipeline
+            ChatModelPipelineRunner.executeDefinition(tempDir, definition, Map.of(
+                    "text", "Chapter 2 body",
+                    "promptCacheKey", "reader:pipe1:novel-99",
+                    "promptCacheRetention", "long"), null);
+
+            assertEquals(2, requests.size());
+            assertEquals("reader:static:default", requests.get(0).path("prompt_cache_key").asText());
+            assertEquals("in_memory", requests.get(0).path("prompt_cache_retention").asText());
+            assertEquals("reader:pipe1:novel-99", requests.get(1).path("prompt_cache_key").asText());
+            assertEquals("24h", requests.get(1).path("prompt_cache_retention").asText());
+
+            // Deterministic prefix ordering: systemPrompt in system role, rendered prompt before <document>
+            String expectedPrefix = "CHAPTER DATA\nGLOSSARY: Alice=Alicia\n\n<document name=\"inline.txt\">\n";
+            for (JsonNode req : requests) {
+                assertEquals("system", req.path("messages").get(0).path("role").asText());
+                assertEquals("STATIC_SYSTEM_PREFIX", req.path("messages").get(0).path("content").asText());
+                assertTrue(userContent(req).asText().startsWith(expectedPrefix),
+                        "Static prompt prefix must precede <document> deterministically: " + userContent(req));
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
     /**
      * Runs {@code call} with native-image mode simulated, then restores the property. Keep the
      * window that narrow: NativeImageInfo caches getExecutablePath() once it resolves in native

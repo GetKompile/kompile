@@ -20,6 +20,7 @@ import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { Router } from '@angular/router';
 import { finalize } from 'rxjs/operators';
 import { isHarnessBackendMode } from '@shared/services/config.service';
+import { ModelStatusIndicatorComponent } from '@shared/components/model-status-indicator/model-status-indicator.component';
 import { CliAuthDialogComponent } from '../cli-auth-dialog/cli-auth-dialog.component';
 
 interface ServiceEndpointsConfig {
@@ -47,7 +48,8 @@ interface ServiceEndpointsConfig {
     MatIconModule,
     MatInputModule,
     MatProgressSpinnerModule,
-    MatSnackBarModule
+    MatSnackBarModule,
+    ModelStatusIndicatorComponent
   ],
   templateUrl: './chat-settings.component.html',
   styleUrls: ['./chat-settings.component.css']
@@ -55,6 +57,7 @@ interface ServiceEndpointsConfig {
 export class ChatSettingsComponent implements OnInit {
   stagingUrl = 'http://localhost:8090';
   harnessMode = false;
+  showModelStatus = false;
   loading = false;
   saving = false;
   error = '';

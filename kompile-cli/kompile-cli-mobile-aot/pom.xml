@@ -1,0 +1,192 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ~ Copyright 2026 Kompile Inc.
+  ~
+  ~ Licensed under the Apache License, Version 2.0 (the "License");
+  ~ you may not use this file except in compliance with the License.
+  ~ You may obtain a copy of the License at
+  ~
+  ~ http://www.apache.org/licenses/LICENSE-2.0
+  -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>ai.kompile</groupId>
+        <artifactId>kompile-cli</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>kompile-cli-mobile-aot</artifactId>
+    <packaging>jar</packaging>
+    <name>Kompile CLI Mobile AOT Harness</name>
+    <description>
+        Stock-GraalVM AOT-compilable embedded Kompile CLI harness for mobile (Android arm64-v8a / iOS)
+        exposing provider authentication (API key + OAuth), direct cloud + peer LLM streaming,
+        TLS peers and sync, unified harness sources, memories, skills, roles, transcripts,
+        remote MCP, and compiled-in plugins through the stable kmh_* C ABI.
+    </description>
+
+    <properties>
+        <mobile.harness.android.ndk>${env.ANDROID_NDK_ROOT}</mobile.harness.android.ndk>
+        <mobile.harness.graalvm.home>${env.GRAALVM_HOME}</mobile.harness.graalvm.home>
+        <mobile.harness.android.api>28</mobile.harness.android.api>
+    </properties>
+
+    <dependencies>
+        <!-- Thin classes from kompile-cli-main; heavy/desktop-only transitives excluded explicitly. -->
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-main</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+
+        <!-- Audited mobile-safe, pure-Java runtime closure (no ND4J, no Spring, no sqlite-jdbc/jline/LSP). -->
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-utils</artifactId></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-agent-catalog</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-plugin-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-tool-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-chat-contract</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-remote-transport</artifactId><version>${project.version}</version></dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-common</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId></exclusion>
+                <exclusion><groupId>com.github.luben</groupId><artifactId>zstd-jni</artifactId></exclusion>
+                <exclusion><groupId>me.tongfei</groupId><artifactId>progressbar</artifactId></exclusion>
+                <exclusion><groupId>org.jline</groupId><artifactId>jline</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-code-index-core</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-cli-insights</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-channel-api</artifactId><version>${project.version}</version></dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-project-store</artifactId>
+            <version>${project.version}</version>
+            <exclusions>
+                <exclusion><groupId>net.java.dev.jna</groupId><artifactId>jna</artifactId></exclusion>
+                <exclusion><groupId>net.java.dev.jna</groupId><artifactId>jna-platform</artifactId></exclusion>
+                <exclusion><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-diff-core</artifactId><version>${project.version}</version></dependency>
+
+        <dependency>
+            <groupId>io.modelcontextprotocol.sdk</groupId>
+            <artifactId>mcp</artifactId>
+            <version>0.10.0</version>
+        </dependency>
+        <dependency><groupId>info.picocli</groupId><artifactId>picocli</artifactId></dependency>
+        <dependency><groupId>ch.qos.logback</groupId><artifactId>logback-classic</artifactId></dependency>
+        <dependency><groupId>org.eclipse.jgit</groupId><artifactId>org.eclipse.jgit</artifactId><version>${jgit.version}</version></dependency>
+        <dependency><groupId>org.jsoup</groupId><artifactId>jsoup</artifactId><version>${jsoup.version}</version></dependency>
+        <dependency><groupId>commons-io</groupId><artifactId>commons-io</artifactId></dependency>
+        <dependency>
+            <groupId>org.jetbrains.kotlin</groupId>
+            <artifactId>kotlin-stdlib</artifactId>
+            <version>${kotlin.version}</version>
+        </dependency>
+
+        <!-- GraalVM native-image CEntryPoint APIs (compile-only, supplied by GraalVM at AOT time) -->
+        <dependency>
+            <groupId>org.graalvm.nativeimage</groupId>
+            <artifactId>svm</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.graalvm.sdk</groupId>
+            <artifactId>graal-sdk</artifactId>
+            <scope>provided</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-api</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter-engine</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <profiles>
+        <profile>
+            <id>android-aot</id>
+            <activation>
+                <property>
+                    <name>kompile.mobile.harness.aot</name>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>exec-maven-plugin</artifactId>
+                        <version>3.5.0</version>
+                        <executions>
+                            <execution>
+                                <id>build-android-harness-aot</id>
+                                <phase>package</phase>
+                                <goals><goal>exec</goal></goals>
+                                <configuration>
+                                    <executable>bash</executable>
+                                    <arguments>
+                                        <argument>${project.basedir}/build-android-ndk.sh</argument>
+                                        <argument>--android-ndk</argument>
+                                        <argument>${mobile.harness.android.ndk}</argument>
+                                        <argument>--graalvm-home</argument>
+                                        <argument>${mobile.harness.graalvm.home}</argument>
+                                        <argument>--android-api</argument>
+                                        <argument>${mobile.harness.android.api}</argument>
+                                    </arguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-assembly-plugin</artifactId>
+                        <version>3.7.1</version>
+                        <executions>
+                            <execution>
+                                <id>package-android-aot-sdk</id>
+                                <phase>package</phase>
+                                <goals><goal>single</goal></goals>
+                                <configuration>
+                                    <descriptors>
+                                        <descriptor>src/main/assembly/android-aot-sdk.xml</descriptor>
+                                    </descriptors>
+                                    <appendAssemblyId>true</appendAssemblyId>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>

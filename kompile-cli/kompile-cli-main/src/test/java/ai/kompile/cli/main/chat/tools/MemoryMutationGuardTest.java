@@ -157,6 +157,85 @@ class MemoryMutationGuardTest {
         assertTrue(result.getOutput().contains("ok"), result::getOutput);
     }
 
+    @Test
+    void antigravityBrainDirectReadsSearchesAndMutationsAreBlockedAndRoutedToMemoryTool() throws Exception {
+        Path agyCliRoot = tempDir.resolve(".gemini/antigravity-cli");
+        Path brainFile = agyCliRoot.resolve("brain/conv-1/notes.md");
+        Files.createDirectories(brainFile.getParent());
+        Files.writeString(brainFile, "secret-brain-token");
+        Path siblingFile = agyCliRoot.resolve("settings.json");
+        Files.writeString(siblingFile, "{\"ok\":true}");
+
+        String brainPath = ".gemini/antigravity-cli/brain/conv-1/notes.md";
+        String brainDir = ".gemini/antigravity-cli/brain";
+
+        assertMemoryBlocked(() -> new ReadTool().execute(
+                mapper.createObjectNode().put("file_path", brainPath), context));
+        ObjectNode batchRead = mapper.createObjectNode();
+        batchRead.putArray("files").add(brainPath);
+        assertMemoryBlocked(() -> new ReadBatchTool().execute(batchRead, context));
+        assertMemoryBlocked(() -> new ListTool().execute(
+                mapper.createObjectNode().put("path", brainDir), context));
+        assertMemoryBlocked(() -> new GlobTool().execute(
+                mapper.createObjectNode().put("path", brainDir).put("pattern", "*.md"), context));
+        assertMemoryBlocked(() -> new GrepTool().execute(
+                mapper.createObjectNode().put("path", brainDir).put("pattern", "secret-brain-token"), context));
+        assertMemoryBlocked(() -> new ExploreTool().execute(
+                mapper.createObjectNode().put("path", brainDir), context));
+        assertMemoryBlocked(() -> new WriteTool().execute(
+                mapper.createObjectNode().put("file_path", brainPath).put("content", "new"), context));
+        assertMemoryBlocked(() -> new EditTool().execute(
+                mapper.createObjectNode().put("file_path", brainPath)
+                        .put("old_string", "secret-brain-token").put("new_string", "x"), context));
+        assertMemoryBlocked(() -> context.resolvePath("~/.gemini/antigravity-cli/brain/conv-1/notes.md"));
+        assertMemoryBlocked(() -> context.resolvePath(".gemini/antigravity/brain/conv-1/notes.md"));
+
+        // Shell tools cannot read or copy Antigravity's brain either.
+        ToolResult bashResult = new BashTool().execute(
+                mapper.createObjectNode().put("command", "cp " + brainPath + " copied.md"), context);
+        assertTrue(bashResult.isError(), bashResult::getOutput);
+        assertTrue(bashResult.getOutput().contains("`memory` tool"), bashResult::getOutput);
+
+        // Recursive walks over parent directory (.gemini/antigravity-cli) must prune brain/.
+        ToolResult globParent = new GlobTool().execute(
+                mapper.createObjectNode().put("path", ".gemini/antigravity-cli")
+                        .put("pattern", "**/*").put("hidden", true), context);
+        assertFalse(globParent.isError(), globParent::getOutput);
+        assertFalse(globParent.getOutput().contains("notes.md"), globParent::getOutput);
+
+        ToolResult grepParent = new GrepTool().execute(
+                mapper.createObjectNode().put("path", ".gemini/antigravity-cli")
+                        .put("pattern", "secret-brain-token").put("hidden", true), context);
+        assertFalse(grepParent.isError(), grepParent::getOutput);
+        assertFalse(grepParent.getOutput().contains("notes.md"), grepParent::getOutput);
+        assertTrue(grepParent.getOutput().contains("No matches found"), grepParent::getOutput);
+
+        ToolResult exploreParent = new ExploreTool().execute(
+                mapper.createObjectNode().put("path", ".gemini/antigravity-cli")
+                        .put("depth", 4).put("hidden", true), context);
+        assertFalse(exploreParent.isError(), exploreParent::getOutput);
+        assertFalse(exploreParent.getOutput().contains("notes.md"), exploreParent::getOutput);
+
+        // Symlink alias cannot bypass the Antigravity brain boundary.
+        Path alias = tempDir.resolve("brain-alias");
+        try {
+            Files.createSymbolicLink(alias, brainFile.getParent());
+            assertMemoryBlocked(() -> new ReadTool().execute(
+                    mapper.createObjectNode().put("file_path", "brain-alias/notes.md"), context));
+        } catch (IOException | UnsupportedOperationException | SecurityException ignored) {
+            // Symlinks unavailable on this platform.
+        }
+
+        // Ordinary project directory named "brain" stays readable.
+        Path projectBrain = tempDir.resolve("src/brain/Model.java");
+        Files.createDirectories(projectBrain.getParent());
+        Files.writeString(projectBrain, "class Model {}");
+        ToolResult projectRead = new ReadTool().execute(
+                mapper.createObjectNode().put("file_path", "src/brain/Model.java"), context);
+        assertFalse(projectRead.isError(), projectRead::getOutput);
+        assertTrue(projectRead.getOutput().contains("class Model"), projectRead::getOutput);
+    }
+
     private void assertMemoryBlocked(ThrowingCall call) {
         ToolExecutionException error = assertThrows(ToolExecutionException.class, call::run);
         assertTrue(error.isPermissionDenied());

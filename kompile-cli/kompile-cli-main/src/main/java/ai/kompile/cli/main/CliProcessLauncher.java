@@ -15,10 +15,12 @@
  */
 package ai.kompile.cli.main;
 
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JavaRuntimeLocator;
 import ai.kompile.utils.NativeImageInfo;
 import com.sun.management.OperatingSystemMXBean;
 
+import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
@@ -27,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * Resolves a distributable CLI process ABI for request-scoped children and the
@@ -120,10 +123,53 @@ public final class CliProcessLauncher {
     }
 
     private static Launcher jvmLauncher(Path jar) {
-        List<String> args = new ArrayList<>(jvmMemoryArguments(System.getenv()));
-        args.add("-jar");
-        args.add(jar.toString());
+        return jvmLauncher(jar, System.getProperty("java.class.path", ""), System.getenv());
+    }
+
+    static Launcher jvmLauncher(Path jar, String currentClasspath, Map<String, String> environment) {
+        List<String> args = new ArrayList<>(jvmMemoryArguments(environment));
+        args.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+        Path localRuntimeJar = resolveCompanionLocalRuntimeJar(jar, currentClasspath, environment);
+        if (localRuntimeJar != null && !localRuntimeJar.equals(jar.toAbsolutePath().normalize())) {
+            args.add("-cp");
+            args.add(jar + File.pathSeparator + localRuntimeJar);
+            args.add(MainCommand.class.getName());
+        } else {
+            args.add("-jar");
+            args.add(jar.toString());
+        }
         return new Launcher(JavaRuntimeLocator.javaExecutable(), args);
+    }
+
+    static Path resolveCompanionLocalRuntimeJar(
+            Path cliJar, String currentClasspath, Map<String, String> environment) {
+        String remoteOnly = firstNonBlank(
+                System.getProperty("kompile.cli.remoteOnly"),
+                environment == null ? null : environment.get("KOMPILE_CLI_REMOTE_ONLY"));
+        if (remoteOnly != null) {
+            return null;
+        }
+        if (currentClasspath != null && !currentClasspath.isBlank()) {
+            for (String entry : currentClasspath.split(Pattern.quote(File.pathSeparator))) {
+                if (entry == null || entry.isBlank()) continue;
+                Path candidate = Path.of(entry.trim());
+                Path fileName = candidate.getFileName();
+                if (fileName == null) continue;
+                String lower = fileName.toString().toLowerCase(Locale.ROOT);
+                if (lower.startsWith("kompile-local-runtime") && lower.endsWith(".jar")
+                        && Files.isRegularFile(candidate)) {
+                    return candidate.toAbsolutePath().normalize();
+                }
+            }
+        }
+        if (cliJar != null && cliJar.getParent() != null) {
+            Path sibling = cliJar.toAbsolutePath().normalize()
+                    .getParent().resolve("kompile-local-runtime.jar");
+            if (Files.isRegularFile(sibling)) {
+                return sibling;
+            }
+        }
+        return null;
     }
 
     /** The default heap cap: min(2 GiB, 25% of RAM), as in kompile.sh. */
@@ -156,9 +202,10 @@ public final class CliProcessLauncher {
         return List.copyOf(args);
     }
 
-    /** Apply glibc arena and trim defaults to a child JVM process environment when unset. */
+    /** Apply glibc arena, trim, and Kompile temp-dir defaults to a child JVM process environment. */
     public static void applyChildMemoryEnvironment(Map<String, String> environment) {
         if (environment == null) return;
+        SessionTmpPaths.applyTmpEnvironment(environment, null);
         String arenaMax = firstNonBlank(environment.get("KOMPILE_CLI_MALLOC_ARENA_MAX"), "2");
         if (!"off".equals(arenaMax)) {
             environment.putIfAbsent("MALLOC_ARENA_MAX", arenaMax);

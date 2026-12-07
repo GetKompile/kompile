@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.enforcer;
 
 import ai.kompile.cli.main.chat.ReminderManager;
+import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -25,8 +26,10 @@ import com.fasterxml.jackson.databind.ObjectReader;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
@@ -243,6 +246,72 @@ public final class MemoryResponseMandate {
                 + "and does not count. If `memory` is not loaded, load it first "
                 + "(ToolSearch select:mcp__kompile__memory, or activate_tools). "
                 + "Then retry this call.";
+    }
+
+    /**
+     * Atomically write the shared provider/MCP memory-gate file ({@code {"gate":true|false}}).
+     * Providers such as OpenCode and Antigravity (agy) — and the Kompile MCP server they launch —
+     * read this file to block non-memory tools until a recall succeeds in the current turn.
+     */
+    public static void writeToolGate(Path gateFile, boolean closed) throws IOException {
+        if (gateFile == null) return;
+        Path parent = gateFile.getParent();
+        if (parent != null) Files.createDirectories(parent);
+        Path temp = Files.createTempFile(parent != null ? parent : Path.of("."),
+                gateFile.getFileName().toString() + ".", ".tmp");
+        try {
+            Files.writeString(temp, "{\"gate\":" + closed + "}", StandardCharsets.UTF_8);
+            try {
+                Files.move(temp, gateFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException fallback) {
+                Files.move(temp, gateFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
+    /**
+     * Whether {@code gateFile} currently holds {@code {"gate":true}}. Fails OPEN ({@code false})
+     * when the path is missing, unreadable, or malformed so standalone sessions are never blocked.
+     */
+    public static boolean isToolGateClosed(Path gateFile) {
+        if (gateFile == null || !Files.isRegularFile(gateFile)) return false;
+        try {
+            JsonNode state = MAPPER.readTree(Files.readString(gateFile, StandardCharsets.UTF_8));
+            return state != null && state.isObject() && state.path("gate").asBoolean(false);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Evaluate the {@link #TOOL_GATE_STATE_ENV} file for a tool call arriving at Kompile's MCP
+     * server. Returns a refusal message when the gate is closed and the tool is not admitted
+     * ({@link #passesToolGate}); null when the call may proceed.
+     */
+    public static String evaluateToolGateFile(String gatePath, String toolName, String serializedArgs) {
+        if (gatePath == null || gatePath.isBlank() || SubagentDelegationGuard.isSubagent()) return null;
+        if (passesToolGate(toolName, serializedArgs)) return null;
+        return isToolGateClosed(Path.of(gatePath)) ? toolGateRefusal(toolName) : null;
+    }
+
+    /**
+     * Open the gate file immediately after a successful {@code memory(action=recall)} completes
+     * inside Kompile's MCP server so a provider's very next tool call cannot race the host's
+     * asynchronous event stream.
+     */
+    public static void clearToolGateFileOnRecall(String gatePath, String toolName,
+                                                 String serializedArgs, boolean success) {
+        if (!success || gatePath == null || gatePath.isBlank()) return;
+        if (!isRecall(toolName, serializedArgs)) return;
+        Path gateFile = Path.of(gatePath);
+        if (!isToolGateClosed(gateFile)) return;
+        try {
+            writeToolGate(gateFile, false);
+        } catch (IOException ignored) {
+            // Host chat loop also opens the gate on tool completion.
+        }
     }
 
     private static String kompileToolName(String toolName) {

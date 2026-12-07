@@ -448,6 +448,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val engineMutex = Mutex()
     private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /** Exposes the active local `.kgraph` tool catalog JSON so cloud/peer harness chats can bridge graph tools. */
+    fun localGraphToolCatalogJson(): String? = runCatching { bridge?.catalogJson() }.getOrNull()
+
+    /** Executes one local `.kgraph` tool call on behalf of the isolated AOT harness process. */
+    fun executeLocalGraphTool(toolName: String, argsJson: String): Result<String> = runCatching {
+        val activeBridge = bridge
+            ?: throw IllegalStateException("No local knowledge graph is currently open")
+        activeBridge.execute(toolName, argsJson)
+    }
+
     /**
      * The working history passed into [ChatEngine.chat].
      * Does NOT contain the system prompt -- the engine prepends it.

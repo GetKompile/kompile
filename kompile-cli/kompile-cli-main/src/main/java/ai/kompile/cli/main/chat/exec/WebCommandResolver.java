@@ -186,12 +186,17 @@ public final class WebCommandResolver {
                     SkillsMarkdownGenerator.generateCompact(skills.get().all()), null);
             if ("usage".equals(name)) {
                 if (!raw.substring(end).isBlank()) return new Resolution(Status.INVALID, command,
-                        "Usage: /usage (current provider's account allowance; /stats is session usage)", null);
+                        "Usage: /usage (current provider's account allowance; /cost quota shows session/model/subagent shares)", null);
                 ChatConfig config = sessionConfig(configOverride != null ? configOverride.get()
                         : ChatConfig.loadOrFromEnv(directory), stateStore, input.sessionId(), directory);
                 var report = QuotaSampler.usageReport(config);
+                String text = report.text();
+                if (report.status() == VendorUsageService.Status.AVAILABLE && report.reading() != null) {
+                    String breakdown = UsageCostCommand.usageQuotaBreakdown(report.reading(), directory, input.sessionId());
+                    if (!breakdown.isEmpty()) text = text + "\n\n" + breakdown;
+                }
                 return new Resolution(report.status() == VendorUsageService.Status.ERROR
-                        ? Status.INVALID : Status.COMPLETED, command, report.text(), null);
+                        ? Status.INVALID : Status.COMPLETED, command, text, null);
             }
             if ("cost".equals(name)) {
                 return new Resolution(Status.COMPLETED, command, UsageCostCommand.chatReport(

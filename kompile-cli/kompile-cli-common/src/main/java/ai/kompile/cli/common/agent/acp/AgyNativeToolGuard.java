@@ -44,6 +44,21 @@ public final class AgyNativeToolGuard {
     public static final Map<String, String> REDIRECTS = redirects();
 
     static final String HOOK_NAME = "kompile-native-tool-guard";
+    static final String BRAIN_GUARD_HOOK_NAME = "kompile-brain-guard";
+    static final String MEMORY_GATE_HOOK_NAME = "kompile-memory-mandate-guard";
+    /** Shared env var pointing at the per-session JSON file {@code {"gate":true|false}}. */
+    public static final String MEMORY_GATE_ENV = "KOMPILE_MEMORY_MANDATE_STATE";
+    static final String BRAIN_GUARD_DENY_REASON =
+            "BLOCKED: direct access to Antigravity's brain directory is disabled in Kompile. "
+                    + "Use Kompile's `memory` tool instead: mcp_kompile_memory, or if that name is not loaded, "
+                    + "call_mcp_tool with ServerName \"kompile\" and ToolName \"memory\" "
+                    + "(e.g. action=\"recall\", \"read\", \"list\", or \"save\").";
+    private static final String MEMORY_GATE_DENY_REASON =
+            "[kompile] MEMORY MANDATE: this tool was not run. Complete a successful `memory` recall "
+                    + "(mcp_kompile_memory or call_mcp_tool ServerName=\"kompile\" ToolName=\"memory\", "
+                    + "action=recall query=<nonblank topic relevant to this request>) before retrying this "
+                    + "tool or answering the user. A successful recall with no matches counts; saving is "
+                    + "separate and does not count.";
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private AgyNativeToolGuard() {
@@ -111,6 +126,16 @@ public final class AgyNativeToolGuard {
         nativesByKompile.forEach((kompile, natives) -> note.append("- `").append(kompile)
                 .append("` instead of ").append(String.join(", ", natives)).append('\n'));
         note.append("\nLong-running or background commands go through Kompile's `process` tool.\n");
+        note.append("""
+
+                # Persistent memory (do not read Antigravity's brain)
+
+                Do NOT read, list, search, or write Antigravity's `brain` directory
+                (`~/.gemini/antigravity-cli/brain`, `~/.gemini/antigravity/brain`) directly with file,
+                search, or shell tools. Use Kompile's `memory` tool (`mcp_kompile_memory`, or
+                `call_mcp_tool` with ServerName "kompile" and ToolName "memory") for persistent memory,
+                notes, recall, and cross-session context.
+                """);
         return note.toString();
     }
 
@@ -121,7 +146,8 @@ public final class AgyNativeToolGuard {
 
     /**
      * Kompile's guard workspace: {@code .agents/hooks.json} with one {@code PreToolUse} entry per
-     * redirected tool, each printing its own deny decision ({@code deny-<tool>.json}), and the
+     * redirected tool, each printing its own deny decision ({@code deny-<tool>.json}), the
+     * Antigravity brain-directory guard, the memory-mandate pre-tool gate, and the
      * {@code AGENTS.md} routing note. The hook runs in the directory holding hooks.json.
      */
     public static Path workspace() throws IOException {
@@ -130,6 +156,25 @@ public final class AgyNativeToolGuard {
         Files.createDirectories(agents);
         boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).startsWith("windows");
         ObjectNode root = JSON.createObjectNode();
+
+        // Brain-directory guard: block direct reads, listings, searches, mutations, or shell
+        // access to Antigravity's brain directory (~/.gemini/antigravity-cli/brain,
+        // ~/.gemini/antigravity/brain) and route the model to Kompile's `memory` tool.
+        String brainDecisionFile = "deny-brain-guard.json";
+        ObjectNode brainDecision = JSON.createObjectNode()
+                .put("decision", "deny")
+                .put("reason", BRAIN_GUARD_DENY_REASON);
+        writeIfChanged(agents.resolve(brainDecisionFile), JSON.writeValueAsString(brainDecision) + "\n");
+        String brainGuardScript = windows ? "brain-guard.cmd" : "brain-guard.sh";
+        writeIfChanged(agents.resolve(brainGuardScript),
+                windows ? windowsBrainGuardScript(brainDecisionFile) : unixBrainGuardScript(brainDecisionFile));
+        ArrayNode brainPreToolUse = root.putObject(BRAIN_GUARD_HOOK_NAME).putArray("PreToolUse");
+        ObjectNode brainEntry = brainPreToolUse.addObject().put("matcher", ".*");
+        brainEntry.putArray("hooks").addObject()
+                .put("type", "command")
+                .put("command", (windows ? "cmd /c " : "sh ") + brainGuardScript)
+                .put("timeout", 10);
+
         ArrayNode preToolUse = root.putObject(HOOK_NAME).putArray("PreToolUse");
         for (String nativeTool : REDIRECTS.keySet()) {
             String decisionFile = "deny-" + nativeTool + ".json";
@@ -141,9 +186,176 @@ public final class AgyNativeToolGuard {
                     .put("command", (windows ? "type " : "cat ") + decisionFile)
                     .put("timeout", 10);
         }
+        // Memory mandate pre-tool gate: enforces KOMPILE_MEMORY_MANDATE_STATE uniformly with
+        // Claude Code's PreToolUse hook and OpenCode's guard plugin. No-op when unset or open.
+        String memoryDecisionFile = "deny-memory-gate.json";
+        ObjectNode memoryDecision = JSON.createObjectNode()
+                .put("decision", "deny")
+                .put("reason", MEMORY_GATE_DENY_REASON);
+        writeIfChanged(agents.resolve(memoryDecisionFile), JSON.writeValueAsString(memoryDecision) + "\n");
+        String memoryGateScript = windows ? "memory-gate.cmd" : "memory-gate.sh";
+        writeIfChanged(agents.resolve(memoryGateScript),
+                windows ? windowsMemoryGateScript(memoryDecisionFile) : unixMemoryGateScript(memoryDecisionFile));
+        ArrayNode memoryPreToolUse = root.putObject(MEMORY_GATE_HOOK_NAME).putArray("PreToolUse");
+        ObjectNode memoryEntry = memoryPreToolUse.addObject().put("matcher", ".*");
+        memoryEntry.putArray("hooks").addObject()
+                .put("type", "command")
+                .put("command", (windows ? "cmd /c " : "sh ") + memoryGateScript)
+                .put("timeout", 10);
+
         writeIfChanged(agents.resolve("hooks.json"), JSON.writerWithDefaultPrettyPrinter().writeValueAsString(root) + "\n");
         writeIfChanged(workspace.resolve("AGENTS.md"), routingNote());
         return workspace;
+    }
+
+    /**
+     * POSIX hook enforcing {@link #MEMORY_GATE_ENV} when a Kompile chat turn has not completed a
+     * memory recall yet. Redirected native tools stay exempt here so {@link #HOOK_NAME}'s specific
+     * redirect message wins; {@code call_mcp_tool} stays exempt here because Kompile's MCP server
+     * inspects its inner tool name and arguments accurately.
+     */
+    private static String unixMemoryGateScript(String decisionFile) {
+        List<String> exempt = new ArrayList<>(List.of(
+                "memory", "mcp_kompile_memory",
+                "activate_tools", "mcp_kompile_activate_tools",
+                "edit_coordinator", "mcp_kompile_edit_coordinator",
+                "call_mcp_tool"));
+        exempt.addAll(REDIRECTS.keySet());
+        return "#!/bin/sh\n"
+                + "[ -n \"$" + MEMORY_GATE_ENV + "\" ] && [ -f \"$" + MEMORY_GATE_ENV + "\" ] || exit 0\n"
+                + "grep -q '\"gate\"[[:space:]]*:[[:space:]]*true' \"$" + MEMORY_GATE_ENV + "\" 2>/dev/null || exit 0\n"
+                + "INPUT=$(cat)\n"
+                + "TOOL=\"\"\n"
+                + "if command -v jq >/dev/null 2>&1; then\n"
+                + "  TOOL=$(printf '%s' \"$INPUT\" | jq -r '.toolCall.name // .tool_name // \"\"' 2>/dev/null)\n"
+                + "fi\n"
+                + "if [ -z \"$TOOL\" ]; then\n"
+                + "  TOOL=$(printf '%s' \"$INPUT\" | tr '\\n' ' ' | sed -n 's/.*\"toolCall\"[[:space:]]*:[[:space:]]*{[^}]*\"name\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                + "fi\n"
+                + "if [ -z \"$TOOL\" ]; then\n"
+                + "  TOOL=$(printf '%s' \"$INPUT\" | tr '\\n' ' ' | sed -n 's/.*\"tool_name\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                + "fi\n"
+                + "case \"$TOOL\" in\n"
+                + "  " + String.join("|", exempt) + ")\n"
+                + "    exit 0\n"
+                + "    ;;\n"
+                + "esac\n"
+                + "cat " + decisionFile + "\n";
+    }
+
+    private static String windowsMemoryGateScript(String decisionFile) {
+        List<String> exempt = new ArrayList<>(List.of(
+                "memory", "mcp_kompile_memory",
+                "activate_tools", "mcp_kompile_activate_tools",
+                "edit_coordinator", "mcp_kompile_edit_coordinator",
+                "call_mcp_tool"));
+        exempt.addAll(REDIRECTS.keySet());
+        String exemptList = String.join(",", exempt.stream().map(t -> "'" + t + "'").toList());
+        return "@echo off\r\n"
+                + "if \"%" + MEMORY_GATE_ENV + "%\"==\"\" exit /b 0\r\n"
+                + "if not exist \"%" + MEMORY_GATE_ENV + "%\" exit /b 0\r\n"
+                + "findstr /r /c:\"\\\"gate\\\"[ \t]*:[ \t]*true\" \"%" + MEMORY_GATE_ENV + "%\" >nul 2>&1 || exit /b 0\r\n"
+                + "powershell -NoProfile -NonInteractive -Command \""
+                + "$raw = [Console]::In.ReadToEnd(); "
+                + "try { $j = $raw | ConvertFrom-Json; $t = if ($j.toolCall.name) { $j.toolCall.name } else { $j.tool_name } } catch { $t = '' }; "
+                + "$exempt = @(" + exemptList + "); "
+                + "if ($exempt -contains $t) { exit 0 }; "
+                + "Get-Content -Raw '" + decisionFile + "'\"\r\n";
+    }
+
+    /**
+     * POSIX hook blocking direct reads, listings, searches, edits, or shell commands targeting
+     * Antigravity's {@code brain} directory ({@code antigravity-cli/brain}, {@code antigravity/brain}).
+     * Inspects only path, URI, and shell command fields so code edits and regex searches that merely
+     * mention the path string in content or patterns remain allowed.
+     */
+    private static String unixBrainGuardScript(String decisionFile) {
+        return "#!/bin/sh\n"
+                + "INPUT=$(cat)\n"
+                + "if command -v jq >/dev/null 2>&1; then\n"
+                + "  MATCH=$(printf '%s' \"$INPUT\" | jq -r '\n"
+                + "    def norm_obj: if type == \"string\" then (try fromjson catch {}) else . end;\n"
+                + "    def exempt($t):\n"
+                + "      ($t == \"memory\" or $t == \"mcp_kompile_memory\"\n"
+                + "        or $t == \"transcript_search\" or $t == \"mcp_kompile_transcript_search\"\n"
+                + "        or $t == \"sources\" or $t == \"mcp_kompile_sources\"\n"
+                + "        or $t == \"resume\" or $t == \"mcp_kompile_resume\"\n"
+                + "        or $t == \"conversation_import\" or $t == \"mcp_kompile_conversation_import\"\n"
+                + "        or $t == \"subagent_resume\" or $t == \"mcp_kompile_subagent_resume\");\n"
+                + "    def target_strings($t):\n"
+                + "      norm_obj |\n"
+                + "      if ($t == \"call_mcp_tool\") then\n"
+                + "        ((.ToolName // .tool_name // \"\") | ascii_downcase) as $inner\n"
+                + "        | if exempt($inner) then empty\n"
+                + "          else (.Arguments // .arguments // {}) | target_strings($inner) end\n"
+                + "      elif exempt($t) then empty\n"
+                + "      elif type == \"object\" then\n"
+                + "        (to_entries[] | ((.key | ascii_downcase) as $k |\n"
+                + "          if ($k == \"file_path\" or $k == \"path\" or $k == \"file\" or $k == \"notebook_path\"\n"
+                + "              or $k == \"directory_path\" or $k == \"directorypath\"\n"
+                + "              or $k == \"search_path\" or $k == \"searchpath\"\n"
+                + "              or $k == \"target_file\" or $k == \"targetfile\"\n"
+                + "              or $k == \"absolute_path\" or $k == \"absolutepath\"\n"
+                + "              or $k == \"uri\" or $k == \"command\" or $k == \"cmd\" or $k == \"commandline\"\n"
+                + "              or $k == \"shell_command\" or $k == \"bash_command\") then\n"
+                + "            (.value | strings)\n"
+                + "          elif ($k == \"files\") then\n"
+                + "            (.value | if type == \"array\" then .[] | if type == \"string\" then . else target_strings($t) end else empty end)\n"
+                + "          elif ($k == \"queries\" or $k == \"edits\" or $k == \"patches\") then\n"
+                + "            (.value | if type == \"array\" then .[] | target_strings($t) else empty end)\n"
+                + "          else empty end))\n"
+                + "      else empty end;\n"
+                + "    ((.toolCall.name // .tool_name // \"\") | ascii_downcase) as $t\n"
+                + "    | (.toolCall.arguments // .tool_input // {})\n"
+                + "    | [target_strings($t)]\n"
+                + "    | any(gsub(\"\\\\\\\\\"; \"/\") | ascii_downcase | test(\"(^|[^a-z0-9_-])antigravity(-cli)?/brain($|[^a-z0-9_-])\"))\n"
+                + "  ' 2>/dev/null)\n"
+                + "  [ \"$MATCH\" = \"true\" ] && cat " + decisionFile + "\n"
+                + "  exit 0\n"
+                + "fi\n"
+                + "TOOL=$(printf '%s' \"$INPUT\" | tr '\\n' ' ' | sed -n 's/.*\"toolCall\"[[:space:]]*:[[:space:]]*{[^}]*\"name\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                + "if [ -z \"$TOOL\" ]; then\n"
+                + "  TOOL=$(printf '%s' \"$INPUT\" | tr '\\n' ' ' | sed -n 's/.*\"tool_name\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                + "fi\n"
+                + "case \"$TOOL\" in\n"
+                + "  memory|mcp_kompile_memory|transcript_search|mcp_kompile_transcript_search|sources|mcp_kompile_sources|resume|mcp_kompile_resume|conversation_import|mcp_kompile_conversation_import|subagent_resume|mcp_kompile_subagent_resume)\n"
+                + "    exit 0\n"
+                + "    ;;\n"
+                + "esac\n"
+                + "if printf '%s' \"$INPUT\" | tr '\\\\' '/' | grep -Eiq '\"(file_path|path|file|notebook_path|directory_path|directorypath|search_path|searchpath|target_file|targetfile|absolute_path|absolutepath|uri|command|cmd|commandline|shell_command|bash_command)\"[[:space:]]*:[[:space:]]*\"[^\"]*(^|[^a-z0-9_-])antigravity(-cli)?/brain($|[^a-z0-9_-])'; then\n"
+                + "  cat " + decisionFile + "\n"
+                + "fi\n";
+    }
+
+    private static String windowsBrainGuardScript(String decisionFile) {
+        return "@echo off\r\n"
+                + "powershell -NoProfile -NonInteractive -Command \""
+                + "$raw = [Console]::In.ReadToEnd(); "
+                + "try { $j = $raw | ConvertFrom-Json } catch { exit 0 }; "
+                + "$t = if ($j.toolCall -and $j.toolCall.name) { [string]$j.toolCall.name } elseif ($j.tool_name) { [string]$j.tool_name } else { '' }; "
+                + "$t = $t.ToLowerInvariant(); "
+                + "$exempt = @('memory','mcp_kompile_memory','transcript_search','mcp_kompile_transcript_search','sources','mcp_kompile_sources','resume','mcp_kompile_resume','conversation_import','mcp_kompile_conversation_import','subagent_resume','mcp_kompile_subagent_resume'); "
+                + "$keys = @('file_path','path','file','notebook_path','directory_path','directorypath','search_path','searchpath','target_file','targetfile','absolute_path','absolutepath','uri','command','cmd','commandline','shell_command','bash_command'); "
+                + "function Collect($node, $tool) { "
+                + "  if ($null -eq $node) { return @() }; "
+                + "  if ($node -is [string]) { try { $node = $node | ConvertFrom-Json } catch { return @() } }; "
+                + "  if ($tool -eq 'call_mcp_tool') { "
+                + "    $inner = ''; if ($node.ToolName) { $inner = [string]$node.ToolName } elseif ($node.tool_name) { $inner = [string]$node.tool_name }; "
+                + "    $inner = $inner.ToLowerInvariant(); if ($exempt -contains $inner) { return @() }; "
+                + "    $innerArgs = if ($null -ne $node.Arguments) { $node.Arguments } else { $node.arguments }; "
+                + "    return Collect $innerArgs $inner; "
+                + "  }; "
+                + "  if ($exempt -contains $tool) { return @() }; "
+                + "  $out = @(); "
+                + "  foreach ($p in $node.PSObject.Properties) { "
+                + "    $k = $p.Name.ToLowerInvariant(); $v = $p.Value; "
+                + "    if ($keys -contains $k -and $v -is [string]) { $out += $v } "
+                + "    elseif ($k -eq 'files' -and $v -is [System.Collections.IEnumerable] -and -not ($v -is [string])) { foreach ($it in $v) { if ($it -is [string]) { $out += $it } else { $out += Collect $it $tool } } } "
+                + "    elseif (($k -eq 'queries' -or $k -eq 'edits' -or $k -eq 'patches') -and $v -is [System.Collections.IEnumerable] -and -not ($v -is [string])) { foreach ($it in $v) { $out += Collect $it $tool } } "
+                + "  }; return $out; "
+                + "}; "
+                + "$args = if ($j.toolCall -and $null -ne $j.toolCall.arguments) { $j.toolCall.arguments } else { $j.tool_input }; "
+                + "foreach ($s in (Collect $args $t)) { if (($s -replace '\\\\','/') -imatch '(^|[^a-z0-9_-])antigravity(-cli)?/brain($|[^a-z0-9_-])') { Get-Content -Raw '" + decisionFile + "'; exit 0 } }\"\r\n";
     }
 
     private static void writeIfChanged(Path file, String content) throws IOException {

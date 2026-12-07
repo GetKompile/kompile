@@ -364,6 +364,7 @@ public final class PeerSearchHandler {
             String scope = entry.getKey();
             Path dir = entry.getValue();
             boolean indexed = false;
+            int beforeCount = out.size();
             if (!regex && !caseSensitive) {
                 try (MemorySearchIndex idx = new MemorySearchIndex(dir)) {
                     idx.open();
@@ -395,7 +396,7 @@ public final class PeerSearchHandler {
                     // Fall back to direct markdown scan below.
                 }
             }
-            if (!indexed) {
+            if (!indexed || out.size() == beforeCount) {
                 scanMemoryDirDirect(dir, scope, query, compiledPattern, regex, caseSensitive, limit, seenFiles, out);
             }
         }

@@ -93,6 +93,32 @@ public final class Constraints {
                     if (kb.getEntitiesOfType(typeName).contains(entityId)) return true;
                     Optional<String> type = kb.getEntityType(entityId);
                     return type.isPresent() && type.get().equalsIgnoreCase(typeName);
+                },
+                (kb, bindings) -> {
+                    String entityId = bindings.get(varName);
+                    if (entityId == null) return 0.0;
+                    return clamp01(kb.getEntityTypeDegree(entityId, typeName));
+                });
+    }
+
+    /**
+     * Check that an entity has a crisp or fuzzy membership in {@code typeName} of at least
+     * {@code minDegree} (in {@code [0.0, 1.0]}). {@link LogicalConstraint#evaluateDegree}
+     * returns the entity's actual membership degree in {@code typeName}.
+     */
+    public static LogicalConstraint hasFuzzyType(String varName, String typeName, double minDegree) {
+        double threshold = clamp01(minDegree);
+        return new AtomicConstraint("hasFuzzyType(" + varName + ", " + typeName + " >= " + threshold + ")",
+                Set.of(varName),
+                (kb, bindings) -> {
+                    String entityId = bindings.get(varName);
+                    if (entityId == null) return false;
+                    return kb.getEntityTypeDegree(entityId, typeName) >= threshold;
+                },
+                (kb, bindings) -> {
+                    String entityId = bindings.get(varName);
+                    if (entityId == null) return 0.0;
+                    return clamp01(kb.getEntityTypeDegree(entityId, typeName));
                 });
     }
 
@@ -182,6 +208,11 @@ public final class Constraints {
             }
 
             @Override
+            public double evaluateDegree(KnowledgeBase kb, Map<String, String> bindings) {
+                return clamp01(1.0 - constraint.evaluateDegree(kb, bindings));
+            }
+
+            @Override
             public Set<String> getFreeVariables() {
                 return constraint.getFreeVariables();
             }
@@ -203,6 +234,13 @@ public final class Constraints {
             @Override
             public boolean evaluate(KnowledgeBase kb, Map<String, String> bindings) {
                 return !antecedent.evaluate(kb, bindings) || consequent.evaluate(kb, bindings);
+            }
+
+            @Override
+            public double evaluateDegree(KnowledgeBase kb, Map<String, String> bindings) {
+                double ante = clamp01(antecedent.evaluateDegree(kb, bindings));
+                double cons = clamp01(consequent.evaluateDegree(kb, bindings));
+                return clamp01(1.0 - ante + cons);
             }
 
             @Override
@@ -377,6 +415,11 @@ public final class Constraints {
     // IMPLEMENTATION CLASSES
     // ═══════════════════════════════════════════════════════════════════════════
 
+    private static double clamp01(double v) {
+        if (!Double.isFinite(v)) return 0.0;
+        return Math.max(0.0, Math.min(1.0, v));
+    }
+
     /**
      * An atomic predicate over the knowledge base.
      */
@@ -384,17 +427,33 @@ public final class Constraints {
         private final String description;
         private final Set<String> freeVariables;
         private final java.util.function.BiFunction<KnowledgeBase, Map<String, String>, Boolean> predicate;
+        private final java.util.function.BiFunction<KnowledgeBase, Map<String, String>, Double> degreeEvaluator;
 
         AtomicConstraint(String description, Set<String> freeVariables,
                          java.util.function.BiFunction<KnowledgeBase, Map<String, String>, Boolean> predicate) {
+            this(description, freeVariables, predicate, null);
+        }
+
+        AtomicConstraint(String description, Set<String> freeVariables,
+                         java.util.function.BiFunction<KnowledgeBase, Map<String, String>, Boolean> predicate,
+                         java.util.function.BiFunction<KnowledgeBase, Map<String, String>, Double> degreeEvaluator) {
             this.description = description;
             this.freeVariables = freeVariables;
             this.predicate = predicate;
+            this.degreeEvaluator = degreeEvaluator;
         }
 
         @Override
         public boolean evaluate(KnowledgeBase kb, Map<String, String> bindings) {
             return predicate.apply(kb, bindings);
+        }
+
+        @Override
+        public double evaluateDegree(KnowledgeBase kb, Map<String, String> bindings) {
+            if (degreeEvaluator != null) {
+                return clamp01(degreeEvaluator.apply(kb, bindings));
+            }
+            return evaluate(kb, bindings) ? 1.0 : 0.0;
         }
 
         @Override
@@ -430,6 +489,17 @@ public final class Constraints {
                 if (!isAnd && result) return true;    // Short-circuit OR
             }
             return isAnd; // AND: all passed; OR: none passed
+        }
+
+        @Override
+        public double evaluateDegree(KnowledgeBase kb, Map<String, String> bindings) {
+            if (children.isEmpty()) return isAnd ? 1.0 : 0.0;
+            double acc = isAnd ? 1.0 : 0.0;
+            for (LogicalConstraint child : children) {
+                double d = clamp01(child.evaluateDegree(kb, bindings));
+                acc = isAnd ? Math.min(acc, d) : Math.max(acc, d);
+            }
+            return acc;
         }
 
         @Override

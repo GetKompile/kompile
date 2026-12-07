@@ -105,15 +105,17 @@ class ResumeTuiFormattingTest {
 
         List<ChatHistory.Turn> turns = new ArrayList<>();
         String longUserBody = "x".repeat(240) + " FULL_USER_TAIL";
+        java.time.Instant turnTimestamp = java.time.Instant.now();
+        String expectedStamp = TerminalRenderer.formatMessageTimestamp(turnTimestamp);
         for (int index = 0; index < 12; index++) {
             if (index % 2 == 0) {
                 String content = index == 0
                         ? "## Request zero\n\n" + longUserBody + "\n\n- final request item"
                         : "user turn " + index;
-                turns.add(new ChatHistory.Turn("user", content));
+                turns.add(new ChatHistory.Turn("user", content, null, turnTimestamp));
             } else {
                 turns.add(new ChatHistory.Turn(
-                        "assistant", "**assistant turn " + index + "** with `code`"));
+                        "assistant", "**assistant turn " + index + "** with `code`", null, turnTimestamp));
             }
         }
 
@@ -134,6 +136,10 @@ class ResumeTuiFormattingTest {
         assertTrue(rendered.contains("assistant turn 11"));
         assertTrue(rendered.contains("You:"));
         assertTrue(rendered.contains("Assistant:"));
+        assertTrue(rendered.contains("You: " + expectedStamp) || AsciiRenderer.stripAnsi(rendered).contains("You: " + expectedStamp),
+                "resumed user header must include timestamp");
+        assertTrue(AsciiRenderer.stripAnsi(rendered).contains("Assistant: " + expectedStamp),
+                "resumed assistant header must include timestamp");
         assertFalse(rendered.contains("## Request zero"), "headings must use Markdown rendering");
         assertFalse(rendered.contains("**assistant turn"), "bold markers must be rendered");
         assertFalse(rendered.contains("earlier turns"), "resume must not replace turns with a summary row");

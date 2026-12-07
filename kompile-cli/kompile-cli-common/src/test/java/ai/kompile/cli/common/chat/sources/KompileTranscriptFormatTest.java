@@ -230,4 +230,33 @@ class KompileTranscriptFormatTest {
         assertEquals("(untitled)", merged.header().title());
         assertEquals(List.of(), merged.harvested());
     }
+
+    @Test
+    void roundTripsPerTurnTimestampsWithoutAffectingTitleExtraction() throws Exception {
+        Path transcript = tempDir.resolve("timestamps.txt");
+        java.time.Instant userTime = java.time.Instant.parse("2026-12-01T08:15:30Z");
+        java.time.Instant assistantTime = java.time.Instant.parse("2026-12-01T08:15:45Z");
+        try (PrintWriter writer = new PrintWriter(Files.newBufferedWriter(
+                transcript, StandardCharsets.UTF_8))) {
+            writer.println("──── Conversation: timestamps ────");
+            writer.println("Started: 2026-12-01 08:15:00");
+            writer.println("Agent:   kompile");
+            writer.println();
+            writer.println("──────────────────────────────────");
+            writer.println();
+            KompileTranscriptFormat.writeTurn(writer, "user", "Check the build", userTime);
+            KompileTranscriptFormat.writeTurn(writer, "assistant", "Build is green", assistantTime);
+        }
+
+        List<ChatTurn> turns = KompileTranscriptFormat.readTurns(transcript);
+
+        assertEquals(2, turns.size());
+        assertEquals("user", turns.get(0).role());
+        assertEquals("Check the build", turns.get(0).content());
+        assertEquals(userTime, turns.get(0).timestamp());
+        assertEquals("assistant", turns.get(1).role());
+        assertEquals("Build is green", turns.get(1).content());
+        assertEquals(assistantTime, turns.get(1).timestamp());
+        assertEquals("Check the build", KompileTranscriptFormat.readHeader(transcript).title());
+    }
 }

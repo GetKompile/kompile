@@ -9,198 +9,132 @@
  */
 package ai.kompile.cli.main.chat.tools.grounding;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.core.io.FileSystemResource;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
-import org.springframework.http.converter.ByteArrayHttpMessageConverter;
-import org.springframework.http.converter.FormHttpMessageConverter;
-import org.springframework.http.converter.StringHttpMessageConverter;
-import org.springframework.util.LinkedMultiValueMap;
-import org.springframework.util.MultiValueMap;
-import org.springframework.web.client.RestClientResponseException;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.web.client.RestTemplate;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.URI;
 import java.net.UnknownHostException;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 /**
- * RestTemplate-based HTTP client for the ask_graph_* grounding tools.
+ * Pure-JDK HTTP client for the crawl and graph grounding tools.
  *
  * <p>Supports two construction paths:</p>
  * <ul>
- *   <li>Production: {@link #GroundingBackendClient(String)} — creates its own RestTemplate
- *       with sensible connect/read timeouts.</li>
- *   <li>Testing: {@link #GroundingBackendClient(String, RestTemplate)} — accepts an injected
- *       RestTemplate so a {@code MockRestServiceServer} can be bound to it without any
- *       real HTTP server running.</li>
+ *   <li>Production: {@link #GroundingBackendClient(String)} — uses {@link HttpClient} with zero
+ *       Spring dependencies so the slim {@code kompile-cli-harness} can talk to remote
+ *       {@code kompile-app} servers out of the box.</li>
+ *   <li>Testing: {@link #GroundingBackendClient(String, RestTemplate)} — delegates to
+ *       {@link RestTemplateGroundingTransport} so existing {@code MockRestServiceServer} tests
+ *       run without any real HTTP server.</li>
  * </ul>
  *
- * <p>{@link #isAvailable()} returns {@code true} only when a non-blank base URL was
- * supplied at construction time — no port probing, no global static state.</p>
- *
- * <p>An HTTP error status is a value, not an exception: every method returns the status
- * and the server's body for 4xx/5xx exactly as for 2xx, so a tool can put the server's own
- * explanation in front of the model. Only transport failures (refused connection, timeout)
- * throw.</p>
+ * <p>{@link #isAvailable()} returns {@code true} only when a non-blank base URL was supplied at
+ * construction time — no port probing, no global static state.</p>
  */
-class GroundingBackendClient {
+public class GroundingBackendClient {
 
     private static final ObjectMapper ERROR_MAPPER = new ObjectMapper();
+    private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration DEFAULT_READ_TIMEOUT = Duration.ofSeconds(35);
+    private static final Set<String> SENSITIVE_KEYS = Set.of(
+            "apikey", "token", "accesstoken", "refreshtoken", "secret", "password",
+            "authorization", "credential", "credentials", "privatekey", "clientsecret");
 
     private final String baseUrl;
-    private final RestTemplate restTemplate;
-    private final boolean injected;
+    private final Transport transport;
+    private final boolean jdkTransport;
 
-    /** Production constructor — creates its own RestTemplate with default timeouts. */
+    /** Production constructor — pure JDK HttpClient with sensible connect/read timeouts. */
     GroundingBackendClient(String baseUrl) {
         this.baseUrl = normalise(baseUrl);
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(5_000);
-        factory.setReadTimeout(35_000);
-        this.restTemplate = createNativeSafeRestTemplate(factory);
-        this.injected = false;
+        this.transport = new JdkHttpTransport();
+        this.jdkTransport = true;
     }
 
     /**
-     * Visible for testing — lets a {@code MockRestServiceServer} bind to the
-     * underlying template without a real HTTP server running.
+     * Visible for testing — accepts an injected Spring {@code RestTemplate} so existing
+     * {@code MockRestServiceServer} tests intercept calls without starting a real server.
      */
     GroundingBackendClient(String baseUrl, RestTemplate restTemplate) {
         this.baseUrl = normalise(baseUrl);
-        this.restTemplate = restTemplate;
-        this.injected = true;
+        this.transport = new RestTemplateGroundingTransport(restTemplate);
+        this.jdkTransport = false;
     }
 
-    /**
-     * Returns {@code true} when a non-blank base URL was supplied at construction time.
-     * Never probes ports or reads global state.
-     */
+    /** Pure-JDK transport constructor for custom test stubs. */
+    GroundingBackendClient(String baseUrl, Transport transport) {
+        this.baseUrl = normalise(baseUrl);
+        this.transport = transport;
+        this.jdkTransport = false;
+    }
+
+    /** Returns {@code true} when a non-blank base URL was supplied at construction time. */
     boolean isAvailable() {
         return baseUrl != null;
     }
 
-    /**
-     * POST {@code jsonBody} to {@code baseUrl + path} with JSON content/accept headers.
-     *
-     * @param path     API path, e.g. {@code /api/kb-grounding/verify}
-     * @param jsonBody serialised JSON request body
-     * @return the status code and response body, error statuses included
-     * @throws org.springframework.web.client.RestClientException on transport errors
-     */
+    /** True when using the production pure-JDK HttpClient transport (zero Spring classes). */
+    boolean usesJdkHttpClient() {
+        return jdkTransport;
+    }
+
     GroundingResponse post(String path, String jsonBody) {
-        return exchange(restTemplate, HttpMethod.POST, path, jsonEntity(jsonBody));
+        return transport.postJson(baseUrl + path, jsonBody, DEFAULT_READ_TIMEOUT);
     }
 
-    /**
-     * POST {@code jsonBody} to {@code baseUrl + path} using a per-call read timeout.
-     *
-     * <p>When a {@link RestTemplate} was injected at construction time (test path), the call
-     * is routed through that template so a {@code MockRestServiceServer} can intercept it.
-     * Otherwise, a fresh {@link RestTemplate} is built for this call with the supplied
-     * {@code readTimeout} so the shared template is never mutated.</p>
-     *
-     * @param path        API path, e.g. {@code /api/unified-crawl/single-source}
-     * @param jsonBody    serialised JSON request body
-     * @param readTimeout per-call read timeout; the connect timeout is 5 000 ms, or the read
-     *                    timeout when that is shorter
-     * @return the status code and response body, error statuses included
-     * @throws org.springframework.web.client.RestClientException on transport errors
-     */
     GroundingResponse post(String path, String jsonBody, Duration readTimeout) {
-        return exchange(templateFor(readTimeout), HttpMethod.POST, path, jsonEntity(jsonBody));
+        Duration effective = readTimeout != null ? readTimeout : DEFAULT_READ_TIMEOUT;
+        return transport.postJson(baseUrl + path, jsonBody, effective);
     }
 
-    /**
-     * POST a file as {@code multipart/form-data} to {@code baseUrl + path} — used by
-     * {@code graph_import} to upload a {@code .kgraph} to {@code /api/graph/unified/import}.
-     *
-     * @param path        API path, e.g. {@code /api/graph/unified/import}
-     * @param file        the file to upload under the {@code file} part
-     * @param factSheetId optional {@code factSheetId} form field (null to omit)
-     * @return the status code and response body, error statuses included
-     * @throws org.springframework.web.client.RestClientException on transport errors
-     */
+    GroundingResponse put(String path, String jsonBody) {
+        return transport.putJson(baseUrl + path, jsonBody, DEFAULT_READ_TIMEOUT);
+    }
+
+    GroundingResponse put(String path, String jsonBody, Duration readTimeout) {
+        Duration effective = readTimeout != null ? readTimeout : DEFAULT_READ_TIMEOUT;
+        return transport.putJson(baseUrl + path, jsonBody, effective);
+    }
+
     GroundingResponse postMultipartFile(
             String path, Path file, Long factSheetId, boolean requireManaged) {
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.MULTIPART_FORM_DATA);
-        MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
-        body.add("file", new FileSystemResource(file));
-        if (factSheetId != null) {
-            body.add("factSheetId", factSheetId.toString());
-        }
-        if (requireManaged) {
-            body.add("requireManaged", "true");
-        }
-        return exchange(restTemplate, HttpMethod.POST, path, new HttpEntity<>(body, headers));
+        return transport.postMultipartFile(baseUrl + path, file, factSheetId, requireManaged);
     }
 
-    /**
-     * GET {@code baseUrl + path} with an Accept: application/json header.
-     *
-     * <p>Query parameters must be embedded in {@code path} already
-     * (e.g. {@code /api/mebn/query?nodeId=n1&maxDepth=3}).</p>
-     *
-     * @param path API path with any query parameters already appended
-     * @return the status code and response body, error statuses included
-     * @throws org.springframework.web.client.RestClientException on transport errors
-     */
     GroundingResponse get(String path) {
-        return exchange(restTemplate, HttpMethod.GET, path, acceptJson());
+        return transport.getJson(baseUrl + path, DEFAULT_READ_TIMEOUT);
     }
 
-    /**
-     * GET {@code baseUrl + path} using a per-call read timeout, for a caller that must not
-     * wait the default 35 seconds (the chat's session panel). Routed like the timed
-     * {@link #post(String, String, Duration)}.
-     *
-     * @param path        API path with any query parameters already appended
-     * @param readTimeout per-call read timeout; the connect timeout is 5 000 ms, or the read
-     *                    timeout when that is shorter
-     * @return the status code and response body, error statuses included
-     * @throws org.springframework.web.client.RestClientException on transport errors
-     */
     GroundingResponse get(String path, Duration readTimeout) {
-        return exchange(templateFor(readTimeout), HttpMethod.GET, path, acceptJson());
+        Duration effective = readTimeout != null ? readTimeout : DEFAULT_READ_TIMEOUT;
+        return transport.getJson(baseUrl + path, effective);
     }
 
-    /** DELETE {@code baseUrl + path}, preserving the response for tool-led destructive controls. */
     GroundingResponse delete(String path) {
-        HttpHeaders headers = new HttpHeaders();
-        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
-        return exchange(restTemplate, HttpMethod.DELETE, path, new HttpEntity<>(headers));
+        return transport.deleteJson(baseUrl + path);
     }
 
-    /**
-     * GET {@code baseUrl + path} returning the raw response body as a byte array — used by
-     * {@code graph_export} to download a {@code .kgraph} binary from
-     * {@code /api/graph/unified/export}.
-     *
-     * <p>Query parameters must be embedded in {@code path} already
-     * (e.g. {@code /api/graph/unified/export?factSheetId=42}).</p>
-     *
-     * @param path API path with any query parameters already appended
-     * @return the status code and body bytes (empty when the body was null); on an error
-     *         status the bytes are the server's error body, never content
-     * @throws org.springframework.web.client.RestClientException on transport errors
-     */
     BinaryResponse getBytes(String path) {
-        try {
-            ResponseEntity<byte[]> resp = restTemplate.getForEntity(baseUrl + path, byte[].class);
-            return new BinaryResponse(resp.getStatusCode().value(),
-                    resp.getBody() != null ? resp.getBody() : new byte[0]);
-        } catch (RestClientResponseException e) {
-            return new BinaryResponse(e.getStatusCode().value(), e.getResponseBodyAsByteArray());
-        }
+        return transport.getBytes(baseUrl + path);
     }
 
     /**
@@ -221,88 +155,75 @@ class GroundingBackendClient {
         return body.length() > 200 ? body.substring(0, 200) + "..." : body;
     }
 
-    /**
-     * Why a request never got an answer, as its innermost cause puts it ("Connection refused",
-     * "Read timed out"); RestTemplate's "I/O error on GET request for ..." around it only repeats
-     * the URL.
-     */
+    /** Why a request never got an answer, as its innermost cause puts it. */
     static String failureReason(Throwable failure) {
         String reason = null;
         Throwable cause = failure;
         for (int depth = 0; cause != null && depth < 16; depth++, cause = cause.getCause()) {
             String message = cause.getMessage();
             if (message != null && !message.isBlank()) {
-                // An unknown host's message is the bare host name.
                 reason = cause instanceof UnknownHostException ? "unknown host " + message : message;
             }
         }
         return reason != null ? reason : failure.getClass().getSimpleName();
     }
 
-    private GroundingResponse exchange(RestTemplate rt, HttpMethod method, String path, HttpEntity<?> entity) {
-        try {
-            ResponseEntity<String> resp = rt.exchange(baseUrl + path, method, entity, String.class);
-            return new GroundingResponse(resp.getStatusCode().value(),
-                    resp.getBody() != null ? resp.getBody() : "");
-        } catch (RestClientResponseException e) {
-            // Spring's default error handler turns 4xx/5xx into exceptions. The status and body
-            // are the answer here; the body is read as UTF-8 because JSON error responses carry
-            // no charset and Spring's fallback is ISO-8859-1.
-            return new GroundingResponse(e.getStatusCode().value(),
-                    e.getResponseBodyAsString(StandardCharsets.UTF_8));
+    /** Pure-Jackson graph selector conflict check shared by remote and local paths. */
+    public static String selectorConflict(JsonNode params) {
+        if (params == null) {
+            return null;
         }
-    }
-
-    /**
-     * The injected template (test path, so a {@code MockRestServiceServer} intercepts the call),
-     * else a fresh one with {@code readTimeout} so the shared template is never mutated.
-     */
-    private RestTemplate templateFor(Duration readTimeout) {
-        if (injected) {
-            return restTemplate;
+        boolean hasFactSheetId = params.hasNonNull("factSheetId") || params.hasNonNull("fact_sheet_id");
+        boolean hasKnowledgeBase = false;
+        for (String field : List.of("knowledgeBase", "knowledge_base")) {
+            JsonNode value = params.get(field);
+            if (value != null && !value.isNull() && !value.asText("").trim().isBlank()) {
+                hasKnowledgeBase = true;
+                break;
+            }
         }
-        int readMillis = (int) Math.min(Integer.MAX_VALUE, readTimeout.toMillis());
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(Math.min(5_000, readMillis));
-        factory.setReadTimeout(readMillis);
-        return createNativeSafeRestTemplate(factory);
+        return hasFactSheetId && hasKnowledgeBase
+                ? "knowledgeBase and factSheetId are mutually exclusive graph selectors"
+                : null;
     }
 
-    private static HttpEntity<Void> acceptJson() {
-        HttpHeaders headers = new HttpHeaders();
-        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
-        return new HttpEntity<>(headers);
+    /** Pure-Jackson properties node to map conversion. */
+    static Map<String, Object> propertiesMap(JsonNode properties, ObjectMapper mapper) {
+        return properties != null && properties.isObject()
+                ? mapper.convertValue(properties, new TypeReference<Map<String, Object>>() {})
+                : Map.of();
     }
 
-    private static HttpEntity<String> jsonEntity(String jsonBody) {
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_JSON);
-        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
-        return new HttpEntity<>(jsonBody, headers);
-    }
-
-    /** Visible for testing — allows a {@code MockRestServiceServer} to bind. */
-    RestTemplate getRestTemplate() {
-        return restTemplate;
-    }
-
-    /**
-     * Build only the converters used by this string/byte/multipart client.
-     *
-     * <p>The default {@link RestTemplate} converter set asks Spring to discover every
-     * optional Jackson module on the classpath. In a native image that reflective
-     * discovery attempts to instantiate {@code jackson-module-kotlin} and can abort MCP
-     * tool initialization before the server publishes any tools. These endpoints already
-     * exchange serialized JSON strings, so a Jackson converter is neither needed nor
-     * desirable here.</p>
-     */
-    private static RestTemplate createNativeSafeRestTemplate(SimpleClientHttpRequestFactory factory) {
-        RestTemplate template = new RestTemplate(List.of(
-                new ByteArrayHttpMessageConverter(),
-                new StringHttpMessageConverter(StandardCharsets.UTF_8),
-                new FormHttpMessageConverter()));
-        template.setRequestFactory(factory);
-        return template;
+    /** Lightweight pure-Jackson credential redaction for remote-only harness responses. */
+    static JsonNode redactSensitive(JsonNode node) {
+        if (node == null || node.isNull()) return node;
+        if (node.isObject()) {
+            ObjectNode copy = ERROR_MAPPER.createObjectNode();
+            Iterator<Map.Entry<String, JsonNode>> fields = node.fields();
+            while (fields.hasNext()) {
+                Map.Entry<String, JsonNode> entry = fields.next();
+                String normalized = entry.getKey().toLowerCase(Locale.ROOT).replace("_", "").replace("-", "");
+                boolean sensitive = SENSITIVE_KEYS.contains(normalized)
+                        || normalized.endsWith("secret")
+                        || normalized.endsWith("password")
+                        || normalized.endsWith("apikey")
+                        || normalized.endsWith("token");
+                if (sensitive && entry.getValue().isTextual() && !entry.getValue().asText("").isBlank()) {
+                    copy.put(entry.getKey(), "***");
+                } else {
+                    copy.set(entry.getKey(), redactSensitive(entry.getValue()));
+                }
+            }
+            return copy;
+        }
+        if (node.isArray()) {
+            ArrayNode copy = ERROR_MAPPER.createArrayNode();
+            for (JsonNode child : node) {
+                copy.add(redactSensitive(child));
+            }
+            return copy;
+        }
+        return node;
     }
 
     private static String normalise(String url) {
@@ -310,10 +231,153 @@ class GroundingBackendClient {
         return url.replaceAll("/+$", "");
     }
 
-    /**
-     * Minimal response wrapper mirroring the relevant subset of
-     * {@code java.net.http.HttpResponse}: status code and body string.
-     */
+    /** Unchecked transport error (connection refused, DNS error, socket timeout, I/O error). */
+    static final class TransportException extends RuntimeException {
+        TransportException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    interface Transport {
+        GroundingResponse postJson(String url, String jsonBody, Duration readTimeout);
+        default GroundingResponse putJson(String url, String jsonBody, Duration readTimeout) {
+            throw new UnsupportedOperationException("PUT not implemented on transport");
+        }
+        GroundingResponse postMultipartFile(String url, Path file, Long factSheetId, boolean requireManaged);
+        GroundingResponse getJson(String url, Duration readTimeout);
+        GroundingResponse deleteJson(String url);
+        BinaryResponse getBytes(String url);
+    }
+
+    private static final class JdkHttpTransport implements Transport {
+
+        private final HttpClient sharedClient = HttpClient.newBuilder()
+                .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
+                .build();
+
+        @Override
+        public GroundingResponse postJson(String url, String jsonBody, Duration readTimeout) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(readTimeout)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonBody == null ? "" : jsonBody, StandardCharsets.UTF_8))
+                    .build();
+            return sendString(request, readTimeout);
+        }
+
+        @Override
+        public GroundingResponse putJson(String url, String jsonBody, Duration readTimeout) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(readTimeout)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .PUT(HttpRequest.BodyPublishers.ofString(jsonBody == null ? "" : jsonBody, StandardCharsets.UTF_8))
+                    .build();
+            return sendString(request, readTimeout);
+        }
+
+        @Override
+        public GroundingResponse postMultipartFile(
+                String url, Path file, Long factSheetId, boolean requireManaged) {
+            try {
+                String boundary = "----KompileBoundary" + UUID.randomUUID().toString().replace("-", "");
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                String fileName = file.getFileName() != null ? file.getFileName().toString() : "graph.kgraph";
+                writeAscii(out, "--" + boundary + "\r\n");
+                writeAscii(out, "Content-Disposition: form-data; name=\"file\"; filename=\""
+                        + fileName.replace("\"", "_") + "\"\r\n");
+                writeAscii(out, "Content-Type: application/octet-stream\r\n\r\n");
+                out.write(Files.readAllBytes(file));
+                writeAscii(out, "\r\n");
+                if (factSheetId != null) {
+                    writeFormField(out, boundary, "factSheetId", factSheetId.toString());
+                }
+                if (requireManaged) {
+                    writeFormField(out, boundary, "requireManaged", "true");
+                }
+                writeAscii(out, "--" + boundary + "--\r\n");
+
+                HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                        .timeout(DEFAULT_READ_TIMEOUT)
+                        .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                        .header("Accept", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofByteArray(out.toByteArray()))
+                        .build();
+                return sendString(request, DEFAULT_READ_TIMEOUT);
+            } catch (IOException e) {
+                throw new TransportException("Failed to build multipart request for " + url + ": " + e.getMessage(), e);
+            }
+        }
+
+        @Override
+        public GroundingResponse getJson(String url, Duration readTimeout) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(readTimeout)
+                    .header("Accept", "application/json")
+                    .GET()
+                    .build();
+            return sendString(request, readTimeout);
+        }
+
+        @Override
+        public GroundingResponse deleteJson(String url) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(DEFAULT_READ_TIMEOUT)
+                    .header("Accept", "application/json")
+                    .DELETE()
+                    .build();
+            return sendString(request, DEFAULT_READ_TIMEOUT);
+        }
+
+        @Override
+        public BinaryResponse getBytes(String url) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(DEFAULT_READ_TIMEOUT)
+                    .GET()
+                    .build();
+            try {
+                HttpResponse<byte[]> resp = sharedClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
+                return new BinaryResponse(resp.statusCode(), resp.body() != null ? resp.body() : new byte[0]);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new TransportException("Interrupted waiting for " + url, e);
+            } catch (IOException e) {
+                throw new TransportException("I/O error on GET " + url + ": " + e.getMessage(), e);
+            }
+        }
+
+        private GroundingResponse sendString(HttpRequest request, Duration readTimeout) {
+            HttpClient client = readTimeout.compareTo(DEFAULT_CONNECT_TIMEOUT) < 0
+                    ? HttpClient.newBuilder().connectTimeout(readTimeout).build()
+                    : sharedClient;
+            try {
+                HttpResponse<String> resp = client.send(
+                        request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                return new GroundingResponse(resp.statusCode(), resp.body() != null ? resp.body() : "");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new TransportException("Interrupted waiting for " + request.uri(), e);
+            } catch (IOException e) {
+                throw new TransportException("I/O error on " + request.method() + " " + request.uri()
+                        + ": " + e.getMessage(), e);
+            }
+        }
+
+        private static void writeFormField(ByteArrayOutputStream out, String boundary, String name, String value)
+                throws IOException {
+            writeAscii(out, "--" + boundary + "\r\n");
+            writeAscii(out, "Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n");
+            out.write(value.getBytes(StandardCharsets.UTF_8));
+            writeAscii(out, "\r\n");
+        }
+
+        private static void writeAscii(ByteArrayOutputStream out, String s) throws IOException {
+            out.write(s.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    /** Minimal response wrapper: status code and body string. */
     record GroundingResponse(int statusCode, String body) {}
 
     /** Status code and raw body bytes of a binary download. */
@@ -323,7 +387,7 @@ class GroundingBackendClient {
         }
 
         String bodyText() {
-            return new String(body, StandardCharsets.UTF_8);
+            return body == null || body.length == 0 ? "" : new String(body, StandardCharsets.UTF_8);
         }
     }
 }

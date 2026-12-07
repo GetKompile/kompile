@@ -72,7 +72,9 @@ Once provisioned, unified pipelines (such as **Florence-2** OCR / vision-languag
 Because `local-runtime` is backed by SameDiff's full training engine rather than an inference-only wrapper, Kompile also runs learning workloads locally:
 
 - **Knowledge Graph Embedding (KGE) & rule learning (`LearningSubprocessMain`)**: Runs automatically as part of document crawl pipelines to train link-prediction embeddings and probabilistic rule weights over your extracted fact sheets.
-- **Fine-tuning & adaptation (`TrainingSubprocessMain` via `kompile-model-staging`)**: Supports **LoRA / QLoRA** (training compact low-rank adapters directly over frozen packed GGUF weights via `ggml_qmatmul_lora`), knowledge distillation, and alignment with live SSE metrics. Promoted models hot-swap directly into the running server without a restart.
+- **Fine-tuning, alignment, distillation & abliteration (`TrainingSubprocessMain` & `AbliterationService` via `kompile-model-staging`)**: Supports full SameDiff fine-tuning, **8 PEFT methods** (LoRA, QLoRA via `ggml_qmatmul_lora`, AdaLoRA, DyLoRA, DoRA, IA³, Prompt Tuning, Prefix Tuning), Logit Knowledge Distillation (`LOGIT_KD`), **6 alignment algorithms** (RLHF, DPO, KTO, ORPO, PPO, GRPO), and **training-free weight abliteration**. Promoted models hot-swap directly into the running server without a restart.
+
+See **[Model Import, Optimization, Fine-Tuning & Abliteration](./model-engineering.md)** for the full inline `model_runtime` MCP guide, all 23 `GraphOptimizer` passes, PEFT/alignment/abliteration options, and `staging_*` MCP tools.
 
 ---
 

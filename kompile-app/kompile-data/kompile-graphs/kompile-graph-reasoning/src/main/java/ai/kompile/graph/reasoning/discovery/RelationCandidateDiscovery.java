@@ -10,6 +10,7 @@
 package ai.kompile.graph.reasoning.discovery;
 
 import ai.kompile.graph.reasoning.embedding.Embeddings;
+import ai.kompile.graph.reasoning.fol.ReasoningGraphKnowledgeBase;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.ReasoningGraph;
@@ -235,12 +236,15 @@ public final class RelationCandidateDiscovery {
     public static List<Candidate> discover(ReasoningGraph graph, RelationProfile profile) {
         Objects.requireNonNull(graph, "graph");
         Objects.requireNonNull(profile, "profile");
+        ReasoningGraphKnowledgeBase kb = ReasoningGraphKnowledgeBase.withOntology(graph);
+        Set<String> matchedSourceIds = resolveTypedEntityIds(kb, profile.sourceTypes());
+        Set<String> matchedTargetIds = resolveTypedEntityIds(kb, profile.targetTypes());
         List<GraphEntity> sources = graph.entities().stream()
-                .filter(e -> hasAnyType(e, profile.sourceTypes()))
+                .filter(e -> profile.sourceTypes().isEmpty() || matchedSourceIds.contains(e.id()))
                 .sorted(Comparator.comparing(GraphEntity::id))
                 .toList();
         List<GraphEntity> targets = graph.entities().stream()
-                .filter(e -> hasAnyType(e, profile.targetTypes()))
+                .filter(e -> profile.targetTypes().isEmpty() || matchedTargetIds.contains(e.id()))
                 .sorted(Comparator.comparing(GraphEntity::id))
                 .toList();
         List<Candidate> out = new ArrayList<>();
@@ -390,16 +394,15 @@ public final class RelationCandidateDiscovery {
         return clamp(Embeddings.cosine(left, right));
     }
 
-    private static boolean hasAnyType(GraphEntity entity, Set<String> types) {
-        if (types.isEmpty()) {
-            return true;
+    private static Set<String> resolveTypedEntityIds(ReasoningGraphKnowledgeBase kb, Set<String> types) {
+        if (types == null || types.isEmpty()) {
+            return Set.of();
         }
+        Set<String> matched = new LinkedHashSet<>();
         for (String type : types) {
-            if (entity.hasTypeMembership(type)) {
-                return true;
-            }
+            matched.addAll(kb.getEntitiesOfType(type, 0.5));
         }
-        return false;
+        return matched;
     }
 
     private static boolean hasOutgoingRelation(ReasoningGraph graph, String sourceId, String relationType) {

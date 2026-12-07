@@ -25,27 +25,9 @@ Supplied project keys override global keys; arrays replace arrays. Absent settin
 mean the built-in defaults. A global configuration does not claim ownership of
 all directories under the user's home.
 
-No manual initialization is required:
+No manual initialization is required. To customize capture per repository, ask the agent in chat (for example, *"Disable pytest auto-capture, exclude `expensive-integration`, read `reports/junit.xml`, and add a custom rule for `validate-special`"*). The agent updates `autoCapture` via `test_milestone` (`enabled`, `fallbackEnabled`, `disabledFrameworks`, `includeCommands`, `excludeCommands`, `reportPaths`, and `customRules` pairing `commandRegex` + `summaryRegex`).
 
-```json
-{
-  "action": "config",
-  "auto_capture": {
-    "enabled": true,
-    "fallbackEnabled": true,
-    "disabledFrameworks": ["pytest"],
-    "includeCommands": [],
-    "excludeCommands": ["expensive-integration"],
-    "reportPaths": ["reports/junit.xml"],
-    "customRules": [{
-      "commandRegex": "validate-special",
-      "summaryRegex": "^DONE (?<total>[0-9]+) (?<passed>[0-9]+) (?<failed>[0-9]+)$"
-    }]
-  }
-}
-```
-
-The object is stored as `autoCapture`. `config` and `status` display effective
+`config` and `status` display effective
 settings. `enabled=false` or `disabledFrameworks=["*"]` disables capture.
 Exclusions win; empty includes allow all eligible commands. Malformed settings
 fail closed with a warning, without preventing the command. `reportPaths` accepts

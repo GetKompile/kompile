@@ -15,11 +15,15 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.UUID;
 
 /** Versioned, checksum-verified installation lifecycle for a Kompile spin. */
 public final class SpinInstallation {
     public static final String CURRENT_FILE = "current";
+    public static final String PREVIOUS_FILE = "previous";
 
     private SpinInstallation() { }
 
@@ -105,13 +109,17 @@ public final class SpinInstallation {
 
         SpinDefinition installed = SpinDefinition.load(release);
         SpinArchive.verifyDirectory(release);
-        SpinDefinition previous = Files.isRegularFile(componentRoot.resolve(CURRENT_FILE),
+        Current previousCurrent = Files.isRegularFile(componentRoot.resolve(CURRENT_FILE),
                 LinkOption.NOFOLLOW_LINKS)
-                ? current(home, identity.id()).definition() : null;
+                ? current(home, identity.id()) : null;
+        SpinDefinition previous = previousCurrent == null ? null : previousCurrent.definition();
         try {
             SpinWorkspace.Prepared workspace = SpinWorkspace.prepareForInstall(installed, home);
             // Publish the stable launchers first and switch the current pointer last.
             writeLaunchers(installed, home);
+            if (previousCurrent != null && !releaseId.equals(previousCurrent.releaseId())) {
+                writePointer(componentRoot, PREVIOUS_FILE, previousCurrent.releaseId());
+            }
             writeCurrent(componentRoot, releaseId);
             return new Installed(installed, home, componentRoot, releaseId, release,
                     workspace.workspace(), identity.contentSha256(),
@@ -183,9 +191,217 @@ public final class SpinInstallation {
                 .toAbsolutePath().normalize();
     }
 
+    /** List all installed releases inside a single spin home. */
+    public static List<ReleaseInfo> listReleases(Path home) throws IOException {
+        if (home == null) throw new IOException("Spin home is required");
+        Path normalizedHome = home.toAbsolutePath().normalize();
+        rejectSymlinkComponents(normalizedHome, "spin home");
+        Path componentRoot = resolveSingleComponentRoot(normalizedHome);
+        String id = componentRoot.getFileName().toString();
+        String activeId = readPointerIfPresent(componentRoot, CURRENT_FILE);
+        String previousId = readPointerIfPresent(componentRoot, PREVIOUS_FILE);
+        Path releasesDir = componentRoot.resolve("releases");
+        List<ReleaseInfo> result = new ArrayList<>();
+        if (!Files.isDirectory(releasesDir, LinkOption.NOFOLLOW_LINKS)) {
+            return result;
+        }
+        try (var stream = Files.list(releasesDir)) {
+            List<Path> dirs = stream
+                    .filter(p -> Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
+                    .filter(p -> !p.getFileName().toString().startsWith("."))
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .toList();
+            for (Path dir : dirs) {
+                String relId = dir.getFileName().toString();
+                String version = relId;
+                String displayName = id;
+                boolean valid = true;
+                String error = null;
+                try {
+                    SpinDefinition def = SpinDefinition.load(dir);
+                    version = def.version();
+                    displayName = def.displayName();
+                } catch (Exception e) {
+                    valid = false;
+                    error = e.getMessage();
+                }
+                result.add(new ReleaseInfo(
+                        id, displayName, relId, version, dir,
+                        relId.equals(activeId), relId.equals(previousId), valid, error));
+            }
+        }
+        return result;
+    }
+
+    /** Discover installed spin homes under a base directory (typically user home). */
+    public static List<InstalledSpinSummary> listInstalledHomes(Path baseDir) throws IOException {
+        Path root = baseDir == null
+                ? ai.kompile.cli.common.KompileHome.userHomeDirectory().toAbsolutePath().normalize()
+                : baseDir.toAbsolutePath().normalize();
+        List<InstalledSpinSummary> found = new ArrayList<>();
+        if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) return found;
+        try (var entries = Files.list(root)) {
+            List<Path> candidates = entries
+                    .filter(p -> Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
+                    .filter(p -> p.getFileName().toString().startsWith("."))
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .toList();
+            for (Path candidate : candidates) {
+                Path components = candidate.resolve("components");
+                if (!Files.isDirectory(components, LinkOption.NOFOLLOW_LINKS)) continue;
+                try {
+                    Current cur = current(candidate);
+                    List<ReleaseInfo> releases = listReleases(candidate);
+                    String prev = readPointerIfPresent(cur.componentRoot(), PREVIOUS_FILE);
+                    found.add(new InstalledSpinSummary(
+                            cur.definition().id(), cur.definition().displayName(),
+                            cur.definition().version(), cur.releaseId(), prev,
+                            candidate, releases.size(), true, null));
+                } catch (Exception ignored) {
+                    // Skip non-spin dotdirs (like ~/.kompile itself) or incomplete folders.
+                }
+            }
+        }
+        return found;
+    }
+
+    /** Atomically roll back an installed spin to its previous or a named release. */
+    public static Current rollback(Path home, String requestedReleaseId) throws IOException {
+        if (home == null) throw new IOException("Spin home is required");
+        Path normalizedHome = home.toAbsolutePath().normalize();
+        rejectSymlinkComponents(normalizedHome, "spin home");
+        Path installLock = normalizedHome.resolve(".spin-install.lock");
+        rejectSymlinkComponents(installLock, "spin install lock");
+        try (FileChannel channel = FileChannel.open(installLock,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock()) {
+            Current active = current(normalizedHome);
+            Path componentRoot = active.componentRoot();
+            String targetReleaseId = (requestedReleaseId == null || requestedReleaseId.isBlank())
+                    ? readPointerIfPresent(componentRoot, PREVIOUS_FILE)
+                    : requestedReleaseId.trim();
+            if (targetReleaseId == null || targetReleaseId.isBlank()) {
+                throw new IOException("No previous release recorded for rollback under " + normalizedHome);
+            }
+            if (!targetReleaseId.matches("[A-Za-z0-9][A-Za-z0-9._+\\-]{0,160}")) {
+                throw new IOException("Invalid target spin release id: " + targetReleaseId);
+            }
+            if (targetReleaseId.equals(active.releaseId())) {
+                throw new IOException("Release is already active: " + targetReleaseId);
+            }
+            Path releasesDir = componentRoot.resolve("releases");
+            Path targetRelease = releasesDir.resolve(targetReleaseId).normalize();
+            requireWithin(releasesDir, targetRelease);
+            if (!Files.isDirectory(targetRelease, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Target release does not exist: " + targetReleaseId);
+            }
+            SpinArchive.verifyDirectory(targetRelease);
+            SpinDefinition targetDef = SpinDefinition.load(targetRelease);
+            if (!active.definition().id().equals(targetDef.id())) {
+                throw new IOException("Target release spin id mismatch: " + targetDef.id());
+            }
+            try {
+                SpinWorkspace.prepareForInstall(targetDef, normalizedHome);
+                writeLaunchers(targetDef, normalizedHome);
+                writePointer(componentRoot, PREVIOUS_FILE, active.releaseId());
+                writeCurrent(componentRoot, targetReleaseId);
+                return new Current(targetDef, normalizedHome, componentRoot,
+                        targetReleaseId, targetRelease, normalizedHome.resolve("workspace"));
+            } catch (IOException | RuntimeException failure) {
+                try {
+                    SpinWorkspace.prepareForInstall(active.definition(), normalizedHome);
+                    writeLaunchers(active.definition(), normalizedHome);
+                } catch (IOException restoreFailure) {
+                    failure.addSuppressed(restoreFailure);
+                }
+                throw failure;
+            }
+        }
+    }
+
+    /** Uninstall a spin cleanly, preserving user workspace unless {@code purgeWorkspace} is true. */
+    public static UninstallResult uninstall(Path home, boolean purgeWorkspace) throws IOException {
+        if (home == null) throw new IOException("Spin home is required");
+        Path normalizedHome = home.toAbsolutePath().normalize();
+        rejectSymlinkComponents(normalizedHome, "spin home");
+        if (!Files.isDirectory(normalizedHome, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Spin home does not exist: " + normalizedHome);
+        }
+        String spinId = null;
+        String activeRelease = null;
+        Path installLock = normalizedHome.resolve(".spin-install.lock");
+        rejectSymlinkComponents(installLock, "spin install lock");
+        try (FileChannel channel = FileChannel.open(installLock,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock()) {
+            try {
+                Current cur = current(normalizedHome);
+                spinId = cur.definition().id();
+                activeRelease = cur.releaseId();
+            } catch (IOException ignoredMissing) {
+                Path components = normalizedHome.resolve("components");
+                if (Files.isDirectory(components, LinkOption.NOFOLLOW_LINKS)) {
+                    try (var ids = Files.list(components)) {
+                        spinId = ids.filter(p -> Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS))
+                                .map(p -> p.getFileName().toString())
+                                .findFirst().orElse(null);
+                    }
+                }
+            }
+            SpinArchive.deleteTree(normalizedHome.resolve("bin"));
+            SpinArchive.deleteTree(normalizedHome.resolve("components"));
+            SpinArchive.deleteTree(normalizedHome.resolve("receipts"));
+            SpinArchive.deleteTree(normalizedHome.resolve("installation-assets"));
+            if (purgeWorkspace) {
+                SpinArchive.deleteTree(normalizedHome.resolve("logs"));
+                SpinArchive.deleteTree(normalizedHome.resolve("workspace"));
+            }
+        }
+        if (purgeWorkspace) {
+            Files.deleteIfExists(installLock);
+            try (var remaining = Files.list(normalizedHome)) {
+                if (remaining.findAny().isEmpty()) {
+                    Files.deleteIfExists(normalizedHome);
+                }
+            }
+        }
+        return new UninstallResult(spinId, activeRelease, normalizedHome, purgeWorkspace,
+                Files.exists(normalizedHome.resolve("workspace")));
+    }
+
+    private static Path resolveSingleComponentRoot(Path normalizedHome) throws IOException {
+        Path components = normalizedHome.resolve("components");
+        rejectSymlinkComponents(components, "spin components directory");
+        if (!Files.isDirectory(components, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("No spin is installed under " + normalizedHome);
+        }
+        try (var ids = Files.list(components)) {
+            List<Path> installedIds = ids.filter(path -> Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS))
+                    .toList();
+            if (installedIds.size() != 1) {
+                throw new IOException("Expected exactly one installed spin under " + normalizedHome
+                        + ", found " + installedIds.size());
+            }
+            return installedIds.get(0);
+        }
+    }
+
+    private static String readPointerIfPresent(Path componentRoot, String pointerName) throws IOException {
+        Path pointer = componentRoot.resolve(pointerName);
+        if (!Files.isRegularFile(pointer, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(pointer)) {
+            return null;
+        }
+        String value = Files.readString(pointer, StandardCharsets.UTF_8).trim();
+        return value.isEmpty() ? null : value;
+    }
+
     private static void writeCurrent(Path componentRoot, String releaseId) throws IOException {
+        writePointer(componentRoot, CURRENT_FILE, releaseId);
+    }
+
+    private static void writePointer(Path componentRoot, String pointerName, String releaseId) throws IOException {
         Files.createDirectories(componentRoot);
-        Path pointer = componentRoot.resolve(CURRENT_FILE);
+        Path pointer = componentRoot.resolve(pointerName);
         writeAtomic(pointer, releaseId + "\n");
     }
 
@@ -368,4 +584,15 @@ public final class SpinInstallation {
 
     public record Current(SpinDefinition definition, Path home, Path componentRoot,
                           String releaseId, Path release, Path workspace) { }
+
+    public record ReleaseInfo(String spinId, String displayName, String releaseId, String version,
+                              Path releasePath, boolean active, boolean previous,
+                              boolean valid, String error) { }
+
+    public record InstalledSpinSummary(String spinId, String displayName, String version,
+                                       String activeReleaseId, String previousReleaseId,
+                                       Path home, int releaseCount, boolean valid, String error) { }
+
+    public record UninstallResult(String spinId, String previousReleaseId, Path home,
+                                  boolean workspacePurged, boolean workspacePreserved) { }
 }

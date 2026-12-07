@@ -14,6 +14,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -326,6 +327,7 @@ public final class LocalModelPipelineRunner {
             definition.setPipelineSpec(materializeModelRoles(
                     definition.getPipelineSpec(), modelContext.resolvedModels()));
         }
+        applyCrawlRuntimeOverrides(definition, pipeline);
 
         Map<String, Object> input = new LinkedHashMap<>();
         input.put("filePath", file.toAbsolutePath().normalize().toString());
@@ -347,7 +349,7 @@ public final class LocalModelPipelineRunner {
         long timeoutMinutes = Math.max(1L,
                 longValue(pipeline.chunkerOptions().get("timeoutMinutes"), 30L));
         Map<String, Object> result = PipelineRuntimeSupervisor.execute(
-                definition, input, java.time.Duration.ofMinutes(timeoutMinutes),
+                definition, input, Duration.ofMinutes(timeoutMinutes),
                 progress == null ? null : message -> progress.accept(message.payload()));
 
         String text = textualOutput(result);
@@ -357,6 +359,47 @@ public final class LocalModelPipelineRunner {
                             + " completed without a text or markdown output.");
         }
         return text;
+    }
+
+    static void applyCrawlRuntimeOverrides(
+            UnifiedPipelineDefinition definition,
+            LocalCrawlCapabilities.ResolvedPipeline pipeline) {
+        if (definition == null || pipeline == null) {
+            return;
+        }
+        Object rawRuntime = firstObject(
+                pipeline.processor().get("modelRuntime"),
+                pipeline.chunkerOptions().get("modelRuntime"));
+        if (!(rawRuntime instanceof Map<?, ?> runtimeMap) || runtimeMap.isEmpty()) {
+            return;
+        }
+        String heapSize = stringValue(runtimeMap.get("heapSize"));
+        if (heapSize != null) {
+            UnifiedPipelineDefinition.ServingConfig serving = definition.getServing();
+            if (serving == null) {
+                definition.setServing(UnifiedPipelineDefinition.ServingConfig.builder()
+                        .heapSize(heapSize)
+                        .build());
+            } else if (serving.getHeapSize() == null || serving.getHeapSize().isBlank()) {
+                serving.setHeapSize(heapSize);
+            }
+        }
+        String placement = first(
+                stringValue(runtimeMap.get("pipelinePlacement")),
+                stringValue(runtimeMap.get("placement")));
+        if (placement != null) {
+            UnifiedPipelineDefinition.RuntimeRequirements requirements =
+                    definition.getRuntimeRequirements();
+            if (requirements == null) {
+                requirements = UnifiedPipelineDefinition.RuntimeRequirements.builder().build();
+                definition.setRuntimeRequirements(requirements);
+            }
+            Map<String, Object> options = requirements.getOptions() == null
+                    ? new LinkedHashMap<>()
+                    : new LinkedHashMap<>(requirements.getOptions());
+            options.putIfAbsent("pipelinePlacement", placement);
+            requirements.setOptions(options);
+        }
     }
 
     private static Path resolvePath(Path projectRoot, String value) {

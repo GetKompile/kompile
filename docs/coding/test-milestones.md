@@ -81,31 +81,23 @@ Agents and automated workflows can query, compare, and track regressions through
 
 ---
 
-## Customizing capture per project (`.kompile/test-milestones/config.json`)
+## Customizing capture per project
 
-Automatic capture works with zero configuration, and you can tune it per repository via the `autoCapture` section in `.kompile/test-milestones/config.json`:
+Automatic capture works with zero configuration. When a repository has custom test scripts or extra report directories, ask the agent in plain English:
 
-```json
-{
-  "autoCapture": {
-    "enabled": true,
-    "fallbackEnabled": true,
-    "disabledFrameworks": [],
-    "includeCommands": [],
-    "excludeCommands": ["smoke-only\\.sh"],
-    "reportPaths": ["target/surefire-reports", "build/test-results"],
-    "customRules": [
-      {
-        "commandRegex": "run_custom_suite\\.sh",
-        "summaryRegex": "SUMMARY total=(?<total>\\d+) passed=(?<passed>\\d+) failed=(?<failed>\\d+)"
-      }
-    ]
-  }
-}
-```
+> *"Configure project test-milestone capture to ignore `smoke-only.sh`, read reports from `target/surefire-reports` and `build/test-results`, and add a custom rule for `run_custom_suite.sh` matching `SUMMARY total=<n> passed=<n> failed=<n>`."*
 
-- `customRules` lets proprietary or in-house test harnesses participate in automatic capture by declaring `commandRegex` and a `summaryRegex` with the required named capture groups `(?<total>...)`, `(?<passed>...)`, and `(?<failed>...)`.
-- If `autoCapture` contains invalid JSON or a malformed regex, Kompile disables automatic capture safely and surfaces a diagnostic warning only on explicit test invocations — never breaking unrelated shell commands.
+The agent updates `.kompile/test-milestones/config.json` (`autoCapture`) via the `test_milestone` tool:
+
+| Setting | Purpose |
+|---|---|
+| `enabled` / `fallbackEnabled` | Turn automatic capture or generic summary-line fallback on/off |
+| `disabledFrameworks` | Exclude specific runner groups (e.g., `pytest`, `jvm`, or `*` to disable all) |
+| `includeCommands` / `excludeCommands` | Regex allow/exclude filters on executed command strings |
+| `reportPaths` | Extra JUnit/Surefire/TRX/JSON report directories or files to inspect |
+| `customRules` | Proprietary runner rules pairing `commandRegex` with a `summaryRegex` containing named `(?<total>...)`, `(?<passed>...)`, and `(?<failed>...)` groups |
+
+If a config file contains invalid JSON or a malformed regex, Kompile disables automatic capture safely and surfaces a diagnostic warning only on explicit test invocations — never breaking unrelated shell commands.
 
 ---
 

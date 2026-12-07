@@ -24,7 +24,7 @@ public final class ChatWorkspaceStore {
     /** Vendor transcript source → the passthrough framework that resumes its sessions. */
     public static final java.util.Map<String, String> NATIVE_FRAMEWORKS = java.util.Map.of(
             "claude-code", "claude", "codex", "codex", "gemini", "gemini",
-            "qwen", "qwen", "opencode", "opencode", "pi", "pi");
+            "qwen", "qwen", "opencode", "opencode", "pi", "pi", "agy", "agy");
 
     /** The framework that resumes {@code source}'s sessions, or null for a non-vendor source. */
     public static String nativeFramework(String source) {
@@ -102,6 +102,7 @@ public final class ChatWorkspaceStore {
         Path target = realParent.resolve(folder);
         // Read/validate the index and capacity before creating anything on disk.
         boolean[] created = {false};
+        Path[] createdReal = {null};
         Workspace updated;
         try {
             updated = locked(true, workspace -> {
@@ -110,6 +111,7 @@ public final class ChatWorkspaceStore {
                 created[0] = true;
                 Path real = target.toRealPath();
                 if (!real.getParent().equals(realParent)) throw new IOException("Project folder escaped its parent");
+                createdReal[0] = real;
                 List<Project> projects = new ArrayList<>(workspace.projects());
                 String id = UUID.nameUUIDFromBytes(real.toString().getBytes(StandardCharsets.UTF_8)).toString();
                 projects.add(new Project(id, folder, real.toString(), List.of()));
@@ -122,7 +124,26 @@ public final class ChatWorkspaceStore {
                     + failure.getMessage(), failure);
             throw failure;
         }
-        return updated.projects().stream().filter(p -> p.workingDirectory().equals(target.toString())).findFirst().orElseThrow();
+        String canonical = createdReal[0] != null ? createdReal[0].toString() : target.toString();
+        return updated.projects().stream().filter(p -> p.workingDirectory().equals(canonical)).findFirst().orElseThrow();
+    }
+
+    /** Remove a registered project entry from the workspace index without touching any files or transcripts on disk. */
+    public boolean removeProject(String projectId) throws IOException {
+        if (projectId == null || projectId.isBlank()) throw new IllegalArgumentException("Project id is required");
+        boolean[] removed = {false};
+        locked(true, workspace -> {
+            List<Project> remaining = new ArrayList<>();
+            for (Project project : workspace.projects()) {
+                if (project.id().equals(projectId)) {
+                    removed[0] = true;
+                } else {
+                    remaining.add(project);
+                }
+            }
+            return removed[0] ? new Workspace(1, List.copyOf(remaining)) : workspace;
+        });
+        return removed[0];
     }
 
     public Chat createChat(String projectId, String name) throws IOException {

@@ -395,9 +395,9 @@ public class ChatImportCommand implements Callable<Integer> {
         @CommandLine.Mixin RemoteOptions remote;
         @CommandLine.Option(names = {"--max-age-days"}, defaultValue = "90")
         long maxAgeDays;
-        @CommandLine.Option(names = {"--max-total-mb"}, defaultValue = "2048")
+        @CommandLine.Option(names = {"--max-total-mb"}, defaultValue = "0")
         long maxTotalMb;
-        @CommandLine.Option(names = {"--max-per-source"}, defaultValue = "1000")
+        @CommandLine.Option(names = {"--max-per-source"}, defaultValue = "0")
         int maxPerSource;
         @CommandLine.Option(names = {"--dry-run"}, description = "Preview retirement or purge without changing files")
         boolean dryRun;

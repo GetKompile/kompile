@@ -725,4 +725,74 @@ class QuotaRatesTest {
         assertTrue(json.contains("\"weighting\" : \"formula\""), json);
         assertTrue(json.contains("\"key\" : \"chat-z\""), json);
     }
+
+    @Test
+    void smallNonResetDipsWithUnchangedResetKeepOneSegmentAndPriceGeminiVariantSuffixes() {
+        ModelPriceCatalog catalog = ModelPriceCatalog.shared();
+        assertTrue(catalog.rates("gemini", "gemini-4-neon-high").isPresent(), "gemini-4-neon-high should match price rule");
+        assertTrue(catalog.rates("gemini", "gemini-4-hydrogen-high").isPresent(), "gemini-4-hydrogen-high should match price rule");
+
+        String gem = "gemini:00000000000000aa";
+        Instant start = Instant.parse("2026-12-01T00:00:00Z");
+        Instant reset = start.plus(Duration.ofDays(7));
+        List<QuotaReading> readings = new ArrayList<>();
+        List<Entry> entries = new ArrayList<>();
+        double used = 10.0;
+        readings.add(new QuotaReading(start, "gemini", "route:g", gem, null,
+                List.of(new QuotaReading.Window("Gemini Models weekly window", used, reset))));
+        double[] deltas = {0.5, 0.8, 0.4, 0.7, 0.6, 0.9, 0.5, 0.8};
+        for (int i = 0; i < deltas.length; i++) {
+            Instant from = start.plus(Duration.ofMinutes(30L * i));
+            double usd = deltas[i];
+            Entry e = new Entry(from.plus(Duration.ofMinutes(5)), "chat-g", "/work/alpha", "coder", "gemini",
+                    "gemini-4-neon-high", 100_000, 10_000, 1_000_000, 0, null, 0,
+                    new Detail(0, 0, "kompile", null, null, null, null, null,
+                            new ModelPriceCatalog.Cost(usd, usd, 0, 0, 0, "*gemini-4-neon*", "test", false, false))
+                            .withAccount(gem));
+            entries.add(e);
+            // Simulate a small fractional replenishment/jitter dip on reading 3 & 6 while resetsAt is unchanged.
+            used += 2.0 * usd - (i == 2 || i == 5 ? 0.15 : 0.0);
+            readings.add(new QuotaReading(from.plus(Duration.ofMinutes(30)), "gemini", "route:g", gem, null,
+                    List.of(new QuotaReading.Window("Gemini Models weekly window", used, reset))));
+        }
+        QuotaRates.Fit fit = QuotaRates.fit(readings, entries, start).get(0);
+        assertTrue(fit.enough(), "weekly window should converge despite small non-reset dips: " + fit);
+        QuotaRates.Rate rate = fit.rates().get("gemini-4-neon-high");
+        assertTrue(rate != null && rate.measured(), "gemini-4-neon-high should be measured: " + fit.rates());
+        assertTrue(rate.percentPerUnit() > 1.5 && rate.percentPerUnit() < 2.5, "rate: " + rate.percentPerUnit());
+    }
+
+    @Test
+    void subagentGroupingAndUsageBreakdownExposePerRunAndCurrentWindowQuota() throws Exception {
+        Path conversations = temp.resolve("conversations-subagent");
+        Fixture fixture = fixture(tenHoursAgoOnTheMinute());
+        for (Entry entry : fixture.entries()) {
+            TokenUsageJournal.append(TokenUsageJournal.pathFor(conversations, entry.sessionId()), entry);
+        }
+        Path readings = temp.resolve("subagent-readings.jsonl");
+        for (QuotaReading reading : fixture.readings()) QuotaReadingJournal.append(readings, reading);
+
+        // Distinct concise column labels for multi-word windows (<=10 chars so adjacent 12-wide columns keep >=3 spaces).
+        assertEquals("Gemini 5h", UsageQuotaReport.columnWindow("Gemini Models 5-hour window"));
+        assertEquals("Gemini 7d", UsageQuotaReport.columnWindow("Gemini Models weekly window"));
+        assertEquals("5-hour", UsageQuotaReport.columnWindow("Coding plan credit quota (5 hours)"));
+        assertEquals("1-week", UsageQuotaReport.columnWindow("Coding plan credit quota (1 week)"));
+
+        // Per-subagent run grouping in /cost quota and /cost.
+        UsageCostCommand cmd = new UsageCostCommand();
+        new CommandLine(cmd).parseArgs("--quota", "--by", "subagent", "--project", "/work/alpha");
+        String quotaBySub = cmd.report(conversations, readings);
+        assertTrue(quotaBySub.contains("by subagent:"), quotaBySub);
+        assertTrue(quotaBySub.contains("(main chat)"), quotaBySub);
+        assertTrue(quotaBySub.contains("coder · sub-1"), quotaBySub);
+
+        // /usage current-window breakdown shows this session, project, and models.
+        QuotaReading latest = fixture.readings().get(fixture.readings().size() - 1);
+        String usageSummary = UsageCostCommand.usageQuotaBreakdown(latest, Path.of("/work/alpha"), "chat-1",
+                conversations, readings);
+        assertTrue(usageSummary.contains("Estimated current-window share"), usageSummary);
+        assertTrue(usageSummary.contains("This session"), usageSummary);
+        assertTrue(usageSummary.contains("claude-opus-5-5"), usageSummary);
+        assertTrue(usageSummary.contains("/cost quota --by subagent"), usageSummary);
+    }
 }

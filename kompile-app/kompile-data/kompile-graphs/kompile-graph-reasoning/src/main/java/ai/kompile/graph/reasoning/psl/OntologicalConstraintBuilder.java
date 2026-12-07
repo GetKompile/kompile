@@ -9,11 +9,18 @@
  */
 package ai.kompile.graph.reasoning.psl;
 
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlClass;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlObjectProperty;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Emits hard and soft PSL rules that enforce ontological constraints (type mutual exclusion,
@@ -66,6 +73,60 @@ public class OntologicalConstraintBuilder {
 
     /** Relation predicates declared as functional (single-valued per source). */
     private final List<String> functionalRelations = new ArrayList<>();
+
+    /**
+     * Populate an {@link OntologicalConstraintBuilder} directly from an {@link OwlOntology}'s
+     * {@code rdfs:subClassOf}, {@code owl:disjointWith}, and {@code owl:FunctionalProperty} axioms.
+     */
+    public static OntologicalConstraintBuilder fromOntology(OwlOntology ontology) {
+        OntologicalConstraintBuilder builder = new OntologicalConstraintBuilder();
+        if (ontology == null) {
+            return builder;
+        }
+        Set<String> seenDisjoint = new LinkedHashSet<>();
+        Set<String> seenSubsumption = new LinkedHashSet<>();
+        for (OwlClass cls : ontology.classes().values()) {
+            String clsName = cls.localName();
+            if (clsName == null || clsName.isBlank()) continue;
+            for (String parentIri : cls.subClassOfIris()) {
+                String parentName = resolveLocalName(parentIri, ontology);
+                if (parentName.isBlank() || parentName.equalsIgnoreCase(clsName)) continue;
+                String key = clsName.toLowerCase(Locale.ROOT) + "->" + parentName.toLowerCase(Locale.ROOT);
+                if (seenSubsumption.add(key)) {
+                    builder.addSubsumption(clsName, parentName);
+                }
+            }
+            for (String disjointIri : cls.disjointWithIris()) {
+                String disjointName = resolveLocalName(disjointIri, ontology);
+                if (disjointName.isBlank() || disjointName.equalsIgnoreCase(clsName)) continue;
+                String a = clsName.toLowerCase(Locale.ROOT);
+                String b = disjointName.toLowerCase(Locale.ROOT);
+                String pairKey = a.compareTo(b) <= 0 ? (a + "|" + b) : (b + "|" + a);
+                if (seenDisjoint.add(pairKey)) {
+                    builder.addMutualExclusion(clsName, disjointName);
+                }
+            }
+        }
+        Set<String> seenFunctional = new LinkedHashSet<>();
+        for (OwlObjectProperty prop : ontology.objectProperties().values()) {
+            if (!prop.isFunctional()) continue;
+            String propName = prop.localName();
+            if (propName != null && !propName.isBlank()
+                    && seenFunctional.add(propName.toLowerCase(Locale.ROOT))) {
+                builder.addFunctionalDependency(propName);
+            }
+        }
+        return builder;
+    }
+
+    private static String resolveLocalName(String iri, OwlOntology ontology) {
+        if (iri == null || iri.isBlank()) return "";
+        OwlClass declared = ontology.classes().get(iri);
+        if (declared != null && declared.localName() != null) {
+            return declared.localName();
+        }
+        return OwlClass.of(iri).build().localName();
+    }
 
     // ─── Builder methods ─────────────────────────────────────────────────────────
 

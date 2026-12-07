@@ -26,7 +26,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 /** File helpers shared by the built-in targets. Nothing here follows a symbolic link. */
-final class GcFiles {
+public final class GcFiles {
 
     private GcFiles() {
     }
@@ -35,7 +35,7 @@ final class GcFiles {
      * Bytes held by regular files under {@code path}. A missing path is 0. Live stores change
      * underneath a scan, so entries that vanish or cannot be read are skipped, not fatal.
      */
-    static long size(Path path) throws IOException {
+    public static long size(Path path) throws IOException {
         if (path == null || !Files.exists(path, NOFOLLOW_LINKS)) return 0;
         long[] bytes = {0};
         Files.walkFileTree(path, new SimpleFileVisitor<>() {
@@ -55,7 +55,7 @@ final class GcFiles {
      * Single-pass tree stats: {@code [0] = total regular-file bytes}, {@code [1] = latest mtime millis}.
      * Never follows symlinks and skips entries that vanish underneath a scan.
      */
-    static long[] stats(Path path) throws IOException {
+    public static long[] stats(Path path) throws IOException {
         if (path == null || !Files.exists(path, NOFOLLOW_LINKS)) return new long[]{0L, 0L};
         long[] result = {0L, Files.getLastModifiedTime(path, NOFOLLOW_LINKS).toMillis()};
         Files.walkFileTree(path, new SimpleFileVisitor<>() {

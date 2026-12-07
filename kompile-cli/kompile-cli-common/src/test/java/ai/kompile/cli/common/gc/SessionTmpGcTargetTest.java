@@ -158,6 +158,38 @@ class SessionTmpGcTargetTest {
         assertTrue(Files.isDirectory(shared, NOFOLLOW_LINKS), "the shared tmp root itself stays");
     }
 
+    @Test void gcProtectsAgedLiveTomcatDirsAndReapsDeadTomcatDirsImmediately() throws Exception {
+        conversations();
+        Path tomcat = Files.createDirectories(home.resolve("tmp").resolve(SessionTmpPaths.TOMCAT_DIR_NAME));
+        long currentPid = ProcessHandle.current().pid();
+        long deadPid = 999_999_999L;
+        while (ProcessHandle.of(deadPid).isPresent()) deadPid--;
+
+        Path liveDir = Files.createDirectories(tomcat.resolve("kompile-app-chat-pid" + currentPid + "-1/work"));
+        Files.writeString(liveDir.resolve("active.tmp"), "live");
+        age(tomcat.resolve("kompile-app-chat-pid" + currentPid + "-1"), 30);
+
+        Path deadDir = Files.createDirectories(tomcat.resolve("kompile-app-main-pid" + deadPid + "-1/work"));
+        Files.writeString(deadDir.resolve("stale.tmp"), "dead");
+
+        GcOptions options = GcOptions.builder().kompileHome(home).sessionTmpMaxIdleDays(7).build();
+        GcResult sessionRes = target.run(options, false);
+        assertEquals(List.of(), sessionRes.failures());
+        assertFalse(Files.exists(tomcat.resolve("kompile-app-main-pid" + deadPid + "-1")),
+                "Dead-PID Tomcat dir must be reaped immediately even if fresh");
+        assertTrue(Files.isDirectory(liveDir, NOFOLLOW_LINKS),
+                "Live-PID Tomcat dir must never be deleted even when older than retention cutoff");
+
+        Path deadDir2 = Files.createDirectories(tomcat.resolve("kompile-staging-pid" + deadPid + "-2/work"));
+        Files.writeString(deadDir2.resolve("stale2.tmp"), "dead2");
+        GcResult tempRes = new TempFilesGcTarget().run(options, false);
+        assertEquals(List.of(), tempRes.failures());
+        assertFalse(Files.exists(tomcat.resolve("kompile-staging-pid" + deadPid + "-2")),
+                "TempFilesGcTarget must reap dead-PID Tomcat dir immediately");
+        assertTrue(Files.isDirectory(liveDir, NOFOLLOW_LINKS),
+                "TempFilesGcTarget must never delete an aged live-PID Tomcat dir");
+    }
+
     @Test void invalidExplicitSessionIdIsRefused() {
         assertInvalidId("../escape");
         assertInvalidId("with/slash");

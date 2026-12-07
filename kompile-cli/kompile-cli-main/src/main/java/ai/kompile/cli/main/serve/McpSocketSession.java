@@ -35,6 +35,7 @@ import ai.kompile.cli.main.chat.tools.grounding.AskGraphVerifyTool;
 import ai.kompile.cli.main.chat.tools.grounding.GraphReasonTool;
 import ai.kompile.cli.main.codeindex.CodeIndexSessionBrief;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import ai.kompile.cli.mcp.stdio.DirectSubagentRunnerStdio;
 import ai.kompile.cli.mcp.stdio.McpToolAuditLogger;
 import ai.kompile.cli.mcp.stdio.StdioEnforcerTool;
@@ -340,14 +341,17 @@ public class McpSocketSession implements Runnable {
                         callResult.put("isError", true);
                         result.set("result", callResult);
                     } else if (td == null) {
+                        String unavailable = OptionalToolAvailability.unavailableMessage(toolName).orElse(null);
+                        String errorText = unavailable != null ? unavailable : "Unknown tool: " + toolName;
                         ObjectNode callResult = om.createObjectNode();
                         callResult.putArray("content").addObject()
-                                .put("type", "text").put("text", "Unknown tool: " + toolName);
+                                .put("type", "text").put("text", errorText);
                         callResult.put("isError", true);
                         result.set("result", callResult);
                         if (auditLogger != null) {
                             auditLogger.recordDecision(toolName, originalArgMap, null,
-                                    "unknown_tool", "Unknown tool", true, 0);
+                                    unavailable != null ? "optional_tool_unavailable" : "unknown_tool",
+                                    errorText, true, 0);
                         }
                     } else {
                         String auditDecision = "executed";
@@ -632,6 +636,7 @@ public class McpSocketSession implements Runnable {
         register(map, new ConversationImportTool(), om, wd);
         register(map, new MemoryTool(), om, wd);
         register(map, new GcTool(om), om, wd);
+        register(map, new BlobStoreTool(om), om, wd);
         register(map, new IncidentTool(), om, wd);
         register(map, new FileContextTool(), om, wd);
         register(map, new FileNoteTool(), om, wd);

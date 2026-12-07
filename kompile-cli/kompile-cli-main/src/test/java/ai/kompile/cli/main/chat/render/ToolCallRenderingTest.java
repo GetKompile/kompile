@@ -176,4 +176,18 @@ class ToolCallRenderingTest {
         assertTrue(rendered.contains("explore-quick"), "Should show agent type");
         assertTrue(rendered.contains("Find auth logic"), "Should show description");
     }
+
+    @Test
+    void rendersInlineDurationWhenMeasuredAndOmitsWhenZero() {
+        ToolResult result = ToolResult.success("read", "content");
+        String withMs = renderer.renderToolCallComplete("read", "{\"file_path\":\"src/A.java\"}", result, 42);
+        String withSec = renderer.renderToolCallSummary("bash", "{\"command\":\"mvn test\"}", result, 1500);
+        String withoutDuration = renderer.renderToolCallComplete("read", "{\"file_path\":\"src/A.java\"}", result, 0);
+
+        assertTrue(withMs.contains("42ms"), "Should display millisecond timing: " + withMs);
+        assertTrue(withSec.contains("1.5s"), "Should display second timing: " + withSec);
+        assertEquals("2m 5s", TerminalRenderer.formatToolDuration(125_000));
+        assertEquals("", TerminalRenderer.formatToolDuration(0));
+        assertFalse(withoutDuration.contains("0ms"), "Should omit unmeasured zero duration: " + withoutDuration);
+    }
 }

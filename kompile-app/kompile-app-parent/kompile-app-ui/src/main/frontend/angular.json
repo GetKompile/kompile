@@ -384,6 +384,110 @@
           }
         }
       }
+    },
+    "contextual-intelligence-app": {
+      "projectType": "application",
+      "root": "projects/contextual-intelligence-app",
+      "sourceRoot": "projects/contextual-intelligence-app/src",
+      "prefix": "app",
+      "architect": {
+        "build": {
+          "builder": "@angular-devkit/build-angular:application",
+          "options": {
+            "outputPath": "dist/contextual-intelligence-app",
+            "index": "projects/contextual-intelligence-app/src/index.html",
+            "browser": "projects/contextual-intelligence-app/src/main.ts",
+            "polyfills": [
+              "projects/kompile-ui-shared/src/polyfills.ts",
+              "zone.js"
+            ],
+            "tsConfig": "projects/contextual-intelligence-app/tsconfig.app.json",
+            "assets": [
+              {
+                "glob": "**/*",
+                "input": "public"
+              },
+              {
+                "glob": "**/*",
+                "input": "projects/kompile-ui-shared/src/assets",
+                "output": "assets"
+              }
+            ],
+            "styles": [
+              "node_modules/@angular/material/prebuilt-themes/indigo-pink.css",
+              "projects/kompile-ui-shared/src/styles.scss"
+            ],
+            "scripts": []
+          },
+          "configurations": {
+            "production": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true,
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "500kB",
+                  "maximumError": "30MB"
+                },
+                {
+                  "type": "anyComponentStyle",
+                  "maximumWarning": "4kB",
+                  "maximumError": "10MB"
+                }
+              ],
+              "outputHashing": "all"
+            },
+            "development": {
+              "optimization": false,
+              "extractLicenses": false,
+              "sourceMap": true
+            }
+          },
+          "defaultConfiguration": "production"
+        },
+        "serve": {
+          "builder": "@angular-devkit/build-angular:dev-server",
+          "configurations": {
+            "production": {
+              "buildTarget": "contextual-intelligence-app:build:production"
+            },
+            "development": {
+              "buildTarget": "contextual-intelligence-app:build:development"
+            }
+          },
+          "defaultConfiguration": "development"
+        },
+        "extract-i18n": {
+          "builder": "@angular-devkit/build-angular:extract-i18n"
+        },
+        "test": {
+          "builder": "@angular-devkit/build-angular:karma",
+          "options": {
+            "polyfills": [
+              "projects/kompile-ui-shared/src/polyfills.ts",
+              "zone.js",
+              "zone.js/testing"
+            ],
+            "tsConfig": "projects/contextual-intelligence-app/tsconfig.spec.json",
+            "assets": [
+              {
+                "glob": "**/*",
+                "input": "public"
+              },
+              {
+                "glob": "**/*",
+                "input": "projects/kompile-ui-shared/src/assets",
+                "output": "assets"
+              }
+            ],
+            "styles": [
+              "node_modules/@angular/material/prebuilt-themes/indigo-pink.css"
+            ],
+            "scripts": []
+          }
+        }
+      }
     }
   },
   "cli": {

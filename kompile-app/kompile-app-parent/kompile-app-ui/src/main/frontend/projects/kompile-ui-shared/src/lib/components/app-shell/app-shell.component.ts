@@ -34,7 +34,6 @@ import { MainPanelNavigationService } from '../../services/main-panel-navigation
 import { ThemeService } from '../../services/theme.service';
 import { FactSheet, CreateFactSheetRequest, IngestProgressUpdate, IngestStatus } from '../../models/api-models';
 import { BrandingComponent } from '../branding/branding.component';
-import { IndexStatusBannerComponent } from '../index-status-banner/index-status-banner.component';
 import { ModelStatusIndicatorComponent } from '../model-status-indicator/model-status-indicator.component';
 import { ProjectExplorerComponent } from '../project-explorer/project-explorer.component';
 import {
@@ -43,7 +42,7 @@ import {
 } from '../create-fact-sheet-dialog/create-fact-sheet-dialog.component';
 
 /** One entry in the shell's top-level tab bar. */
-export type ShellPersona = 'admin' | 'chat' | 'crawl';
+export type ShellPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence';
 
 export interface ShellNavItem {
   /** Visible tab text. */
@@ -52,8 +51,10 @@ export interface ShellNavItem {
   shortLabel?: string;
   /** Optional Material icon name for the mobile bottom navigation bar. */
   icon?: string;
-  /** Router path, e.g. '/chat'. */
+  /** Router path, e.g. '/chat'. Ignored when externalUrl is set. */
   route: string;
+  /** External companion URL (e.g. 'http://localhost:8083') opened in a new tab instead of router navigation. */
+  externalUrl?: string;
   /** Match the route exactly rather than by prefix (used for '/chat' so it does not stay lit). */
   exact?: boolean;
   /** Show the running-ingest-jobs badge on this tab. Set it on whichever tab owns ingestion. */
@@ -86,7 +87,6 @@ export interface ShellNavItem {
     MatDividerModule,
     MatTabsModule,
     BrandingComponent,
-    IndexStatusBannerComponent,
     ModelStatusIndicatorComponent,
     ProjectExplorerComponent
   ],
@@ -103,6 +103,46 @@ export class AppShellComponent implements OnInit, OnDestroy {
 
   get hasMobileBottomNav(): boolean {
     return this.navItems.some(item => !!item.icon);
+  }
+
+  mobileChatsOpen = false;
+
+  get primaryChatNavItem(): ShellNavItem | undefined {
+    return this.navItems.find(item => item.route === '/chat');
+  }
+
+  get secondaryNavItems(): ShellNavItem[] {
+    return this.navItems.filter(item => item.route !== '/chat');
+  }
+
+  get isOnChatRoute(): boolean {
+    const url = this.router.url || '';
+    return url === '/' || url === '/chat' || url.startsWith('/chat?') || url.startsWith('/chat#');
+  }
+
+  openMobileChat(): void {
+    this.mainPanelNavigationService.setMobileChatsOpen?.(false);
+    if (!this.isOnChatRoute) {
+      this.router.navigate(['/chat']);
+    }
+  }
+
+  toggleMobileChats(): void {
+    if (this.isOnChatRoute) {
+      this.mainPanelNavigationService.toggleMobileChats?.();
+    } else {
+      this.mainPanelNavigationService.setMobileChatsOpen?.(true);
+      this.router.navigate(['/chat']);
+    }
+  }
+
+  navigateFromMobileMore(route: string, externalUrl?: string): void {
+    this.mainPanelNavigationService.setMobileChatsOpen?.(false);
+    if (externalUrl) {
+      window.open(externalUrl, '_blank', 'noopener');
+      return;
+    }
+    this.router.navigate([route]);
   }
 
   /** Route behind the header gear icon, or null when this app hosts no settings surface. */
@@ -184,6 +224,14 @@ export class AppShellComponent implements OnInit, OnDestroy {
       }
     });
     this.subscriptions.push(focusSub);
+
+    if (this.mainPanelNavigationService.mobileChatsOpen$) {
+      this.subscriptions.push(
+        this.mainPanelNavigationService.mobileChatsOpen$.subscribe(open => {
+          this.mobileChatsOpen = open;
+        })
+      );
+    }
 
     // Gate full-server probes (fact sheets, ingest jobs, WS) on backend mode so slim CLI
     // harness deployments never fire default requests to unmounted RAG/ingest endpoints.

@@ -37,7 +37,34 @@ public record ModelUsageEvent(
         Long latencyMs,
         Long epochMs,
         String providerRequestId,
-        UsageReporting reporting) {
+        UsageReporting reporting,
+        Double costUsd) {
+
+    /** Backward-compatible constructor when no per-request USD price was resolved (unpriced = null, never $0). */
+    public ModelUsageEvent(
+            String eventId,
+            String invocationId,
+            String provider,
+            String modelId,
+            String requestKind,
+            Long inputTokens,
+            Long outputTokens,
+            Long reasoningTokens,
+            Long cacheReadTokens,
+            Long cacheWriteTokens,
+            Boolean reasoningIncludedInOutput,
+            Boolean cacheIncludedInInput,
+            boolean cumulative,
+            Long totalTokens,
+            Long latencyMs,
+            Long epochMs,
+            String providerRequestId,
+            UsageReporting reporting) {
+        this(eventId, invocationId, provider, modelId, requestKind, inputTokens, outputTokens,
+                reasoningTokens, cacheReadTokens, cacheWriteTokens, reasoningIncludedInOutput,
+                cacheIncludedInInput, cumulative, totalTokens, latencyMs, epochMs, providerRequestId,
+                reporting, null);
+    }
 
     public enum UsageReporting {
         /** Usage received from the provider response for this exact request. */
@@ -87,6 +114,9 @@ public record ModelUsageEvent(
         putNullableLong(node, "epochMs", epochMs);
         if (providerRequestId != null) node.put("providerRequestId", providerRequestId);
         node.put("reporting", reporting.name());
+        if (costUsd != null && Double.isFinite(costUsd) && costUsd >= 0.0) {
+            node.put("costUsd", costUsd);
+        }
         return node;
     }
 
@@ -97,6 +127,8 @@ public record ModelUsageEvent(
         } catch (IllegalArgumentException unknown) {
             reporting = UsageReporting.NOT_REPORTED;
         }
+        Double cost = node.hasNonNull("costUsd") && node.get("costUsd").isNumber()
+                ? node.get("costUsd").asDouble() : null;
         return new ModelUsageEvent(
                 node.path("eventId").asText(),
                 node.path("invocationId").asText(),
@@ -115,7 +147,8 @@ public record ModelUsageEvent(
                 nullableLong(node, "latencyMs"),
                 nullableLong(node, "epochMs"),
                 nullableText(node, "providerRequestId"),
-                reporting);
+                reporting,
+                cost);
     }
 
     private static void putNullableLong(ObjectNode node, String field, Long value) {

@@ -19,7 +19,7 @@ import { Component, OnDestroy, OnInit } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { Subject } from 'rxjs';
 import { takeUntil } from 'rxjs/operators';
-import { GraphsHubComponent } from '../graphs-hub/graphs-hub.component';
+import { GraphsHubComponent } from '@shared/components/graphs-hub/graphs-hub.component';
 
 /**
  * Routed home for the Graphs hub (#/knowledge-graph). Deep-link target for

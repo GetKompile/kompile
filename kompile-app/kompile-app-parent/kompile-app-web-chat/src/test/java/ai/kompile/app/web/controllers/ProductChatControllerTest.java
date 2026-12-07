@@ -36,6 +36,29 @@ class ProductChatControllerTest {
         assertThrows(IOException.class, () -> ProductChatController.assetBytes(directory, assets, "large.js"));
     }
 
+    @Test void nestedSpaAssetsAreServedWithModernMimeTypesAndRejectNestedSymlinks() throws Exception {
+        Path assets = Files.createDirectory(directory.resolve("spa"));
+        Path chunks = Files.createDirectories(assets.resolve("chunks"));
+        Path fonts = Files.createDirectories(assets.resolve("fonts"));
+        Files.writeString(chunks.resolve("app.mjs"), "export const ok = true;");
+        Files.writeString(assets.resolve("logo.svg"), "<svg/>");
+        Files.write(fonts.resolve("inter.woff2"), new byte[]{1, 2, 3, 4});
+
+        assertEquals("export const ok = true;",
+                new String(ProductChatController.assetBytes(directory, assets, "chunks/app.mjs"),
+                        java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("text/javascript", ProductChatController.assetType("chunks/app.mjs").toString());
+        assertEquals("image/svg+xml", ProductChatController.assetType("logo.svg").toString());
+        assertEquals("font/woff2", ProductChatController.assetType("fonts/inter.woff2").toString());
+        assertEquals("application/wasm", ProductChatController.assetType("engine.wasm").toString());
+
+        Path outside = Files.createDirectory(directory.resolve("outside-spa"));
+        Files.writeString(outside.resolve("leak.js"), "leak");
+        Files.createSymbolicLink(assets.resolve("linked-dir"), outside);
+        assertThrows(IOException.class,
+                () -> ProductChatController.assetBytes(directory, assets, "linked-dir/leak.js"));
+    }
+
     @Test void productMetadataAndReadCapabilitiesNeverProbeAnLlmOrLegacyClient() {
         ProductChatSessionService products = mock(ProductChatSessionService.class);
         ProductChatController controller = new ProductChatController(products);

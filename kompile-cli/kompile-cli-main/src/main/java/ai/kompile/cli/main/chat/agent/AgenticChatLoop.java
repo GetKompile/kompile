@@ -47,10 +47,12 @@ import ai.kompile.cli.main.chat.enforcer.EnforcerConversationContext;
 import ai.kompile.cli.main.chat.enforcer.EnforcerDecision;
 import ai.kompile.cli.main.chat.enforcer.EnforcerEvaluator;
 import ai.kompile.cli.main.chat.enforcer.EnforcerJudge;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import ai.kompile.cli.main.chat.enforcer.EnforcerPolicy;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallDecision;
 import ai.kompile.cli.main.chat.enforcer.JudgeToolPolicy;
 import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
+import ai.kompile.cli.main.chat.gateway.CliToolGatewayInterceptor;
 import ai.kompile.cli.main.chat.workflow.TodoAutopilot;
 import ai.kompile.cli.main.chat.harness.LoopDetector;
 import ai.kompile.cli.main.chat.harness.PerformanceHarness;
@@ -137,6 +139,10 @@ public class AgenticChatLoop {
     private static final int COMPACTION_RELOAD_MAX_CHARS = 4_000;
     /** Ledger transport name for Claude Code CLI native sessions. */
     private static final String CLAUDE_NATIVE_TRANSPORT = "claude-cli";
+    /** Ledger transport name for Antigravity CLI (agy) native sessions. */
+    private static final String AGY_NATIVE_TRANSPORT = "agy-cli";
+    /** Best-effort partial assistant output captured when a turn fails during ledger persistence. */
+    private volatile String lastPartialTurnResponse;
 
     /**
      * Optional standard-chat side channel for tool lifecycle activity. The listener
@@ -389,6 +395,35 @@ public class AgenticChatLoop {
     private volatile boolean inlineEnforcerRequested = false;
     private int inlineEnforcerMaxCorrections = 3;
 
+    // CLI-side LLM Tool Gateway interceptor (mirrors McpStdioCommand & McpSocketSession).
+    // Disabled by default unless enabled in ~/.kompile/config/tool-gateway-config.json or feature-flags-config.json.
+    private volatile CliToolGatewayInterceptor toolGatewayInterceptor;
+    private volatile boolean toolGatewayInitialized = false;
+
+    public void setToolGatewayInterceptor(CliToolGatewayInterceptor interceptor) {
+        this.toolGatewayInterceptor = interceptor;
+        this.toolGatewayInitialized = true;
+    }
+
+    public CliToolGatewayInterceptor getToolGatewayInterceptor() {
+        if (!toolGatewayInitialized) {
+            synchronized (this) {
+                if (!toolGatewayInitialized) {
+                    this.toolGatewayInterceptor = CliToolGatewayInterceptor.fromConfig(objectMapper);
+                    this.toolGatewayInitialized = true;
+                }
+            }
+        }
+        return this.toolGatewayInterceptor;
+    }
+
+    public CliToolGatewayInterceptor reloadToolGateway() {
+        CliToolGatewayInterceptor reloaded = CliToolGatewayInterceptor.fromConfig(objectMapper);
+        this.toolGatewayInterceptor = reloaded;
+        this.toolGatewayInitialized = true;
+        return reloaded;
+    }
+
     // User control over the judge (guidance + one-shot report-only override), captured
     // once per turn via beginTurn() so a single user decision covers every iteration
     // and tool call inside that turn.
@@ -562,6 +597,7 @@ public class AgenticChatLoop {
             metrics.setUsageRecordedListener(() -> sampleQuota(directLlmClient.getChatConfig(), true));
             refreshContextDisplayWindow(resolvedContextWindowTokens());
             restoreClaudeContextUsageIfCurrent();
+            restoreAgyContextUsageIfCurrent();
         }
     }
 
@@ -574,7 +610,7 @@ public class AgenticChatLoop {
         ChatConfig config = directLlmClient.getChatConfig();
         if (config == null) return; // A transport-only client need not expose local model metadata.
         boolean provisional = config.getContextWindowTokens() <= 0
-                && directLlmClient.claudeReportedLimits(activeModelOverride()) == null
+                && directLlmClient.reportedNativeLimits(activeModelOverride()) == null
                 && contextResolver.isContextWindowProvisional(config, activeModelOverride());
         sessionMetrics.recordContextWindow(contextDisplayModelKey(), window, provisional,
                 directLlmClient.claudeHasConfiguredCompactWindow(activeModelOverride()));
@@ -746,12 +782,15 @@ public class AgenticChatLoop {
     /** Provider messages share the transcript's identity/lifecycle, never the alert lane. */
     private void emitProviderMessage(String classic, boolean error) {
         String text = TerminalRenderer.printableToolOutput(classic);
+        Instant timestamp = Instant.now();
         ChatDisplayBlock block = new ChatDisplayBlock(
                 "notice:" + conversationSessionId + ":" + transcriptBlockSequence.incrementAndGet(),
                 "notice", "", text, classic,
                 List.of(new ChatDisplayBlock.Section("body", "notice", "", text, classic)),
-                error, false);
-        if (!publishForegroundBlock(block)) emitLine(classic);
+                error, false, timestamp);
+        if (!publishForegroundBlock(block)) {
+            emitLine(renderer.attachMessageTimestamp("notice", classic, timestamp, false));
+        }
     }
 
     private void setForegroundActivity(String activity) {
@@ -1239,6 +1278,97 @@ public class AgenticChatLoop {
         if (sessionMetrics != null) sessionMetrics.recordContextInputTokens(lastReportedInputTokens);
     }
 
+    private void resumeAgyNativeSessionIfCurrent(String sessionId) {
+        if (!isDirectMode() || !directLlmClient.getChatConfig().isAgyCliNative()
+                || directLlmClient.agyNativeSession() != null) {
+            return;
+        }
+        ConversationLedger.NativeSession saved =
+                conversationLedger.resumableNativeSession(AGY_NATIVE_TRANSPORT);
+        String agySessionId = saved == null ? null : saved.sessionId();
+        if (agySessionId == null || agySessionId.isBlank()) {
+            String harvested = ai.kompile.cli.main.chat.ChatHistory.resolveNativeSessionId(sessionId, "agy");
+            if (harvested != null && !harvested.isBlank() && agyNativeDbExists(harvested)) {
+                agySessionId = harvested;
+            }
+        }
+        if (agySessionId != null && !agySessionId.isBlank()) {
+            directLlmClient.resumeAgyNativeSession(agySessionId);
+        }
+    }
+
+    private static boolean agyNativeDbExists(String agySessionId) {
+        if (agySessionId == null || agySessionId.isBlank()) {
+            return false;
+        }
+        String home = System.getProperty("user.home");
+        if (home == null || home.isBlank()) {
+            return false;
+        }
+        return java.nio.file.Files.isRegularFile(
+                java.nio.file.Path.of(home, ".gemini", "antigravity-cli", "conversations", agySessionId + ".db"));
+    }
+
+    private void restoreAgyContextUsageIfCurrent() {
+        if (!isDirectMode() || directLlmClient.getChatConfig() == null
+                || !directLlmClient.getChatConfig().isAgyCliNative()) {
+            return;
+        }
+        ConversationLedger.NativeSession saved =
+                conversationLedger.resumableNativeSession(AGY_NATIVE_TRANSPORT);
+        ConversationLedger.NativeContextUsage usage = saved == null ? null : saved.contextUsage();
+        if (usage == null || !Objects.equals(usage.model(), activeModel())) return;
+        directLlmClient.restoreAgyReportedLimits(usage.model(),
+                new ModelContextResolver.ModelLimits(usage.contextWindow(), usage.maxOutputTokens()));
+        lastReportedInputTokens = Math.max(0L, usage.inputTokens());
+        lastReportedHistoryTokens = Math.max(0L, usage.historyTokens());
+        lastReportedCheckpoint = conversationLedger.snapshot().checkpoint();
+        refreshCompactionBudget(activeAgentConfig());
+        if (sessionMetrics != null && lastReportedInputTokens > 0L) {
+            sessionMetrics.recordContextInputTokens(lastReportedInputTokens);
+        }
+    }
+
+    private void recordAgyNativeSession(String sessionId, StreamResult result) {
+        if (result == null || result.agyNativeSession == null || result.agyNativeSession.isBlank()) {
+            return;
+        }
+        try {
+            ModelContextResolver.ModelLimits limits = directLlmClient.agyReportedLimits(activeModelOverride());
+            ConversationLedger.NativeContextUsage usage = null;
+            if ((limits != null && limits.contextWindow() > 0) || result.contextInputTokens > 0L) {
+                usage = new ConversationLedger.NativeContextUsage(
+                        activeModel(),
+                        Math.max(0L, result.contextInputTokens),
+                        result.contextInputTokens > 0L ? lastReportedHistoryTokens : 0L,
+                        limits == null ? 0 : limits.contextWindow(),
+                        limits == null ? 0 : limits.maxOutputTokens());
+            }
+            conversationLedger.recordNativeSession(AGY_NATIVE_TRANSPORT,
+                    result.agyNativeSession, null, usage);
+        } catch (Exception ignored) {
+            // Best-effort: still link the Kompile transcript below even if ledger persistence failed.
+        }
+        if (sessionId != null && !sessionId.isBlank()) {
+            try {
+                ai.kompile.cli.main.chat.ChatHistory.recordNativeSessionId(sessionId, result.agyNativeSession);
+            } catch (Exception ignored) {
+                // Best-effort transcript linking.
+            }
+        }
+    }
+
+    /**
+     * Consume any assistant output produced before a turn threw (for example when
+     * durable ledger persistence failed on ENOSPC), so callers can still attempt
+     * best-effort transcript logging.
+     */
+    public String consumePartialTurnResponse() {
+        String partial = lastPartialTurnResponse;
+        lastPartialTurnResponse = null;
+        return partial;
+    }
+
     private void recordClaudeNativeSession(StreamResult result) {
         if (result.claudeNativeSession == null) return;
         ModelContextResolver.ModelLimits limits = directLlmClient.claudeReportedLimits(activeModelOverride());
@@ -1280,6 +1410,15 @@ public class AgenticChatLoop {
         String workflowPrompt = workflowController.activeSystemPrompt();
         if (!workflowPrompt.isBlank()) {
             sb.append("\n\n").append(workflowPrompt);
+        }
+
+        if (toolRegistry != null) {
+            String ciUrl = ai.kompile.cli.common.routing.CompanionModuleDetector.detect()
+                    .activeContextualIntelligenceUrl();
+            String ciGuidance = ContextualIntelligenceGuidance.forActiveTools(toolRegistry.ids(), ciUrl);
+            if (!ciGuidance.isBlank()) {
+                sb.append("\n\n").append(ciGuidance);
+            }
         }
 
         // Workflow TEAM context (participants, models, routing, gates): changes
@@ -1400,6 +1539,44 @@ public class AgenticChatLoop {
             rebuildDirectHistoryForProviderSwitch();
             restoreClaudeContextUsageIfCurrent();
         }
+    }
+
+    /**
+     * Reload and repair the bound conversation journal from disk (clearing stale
+     * fingerprints, poisoned handles, or partial EOF fragments) and resync the
+     * active LLM wire history to match.
+     */
+    public ConversationLedger.RecoveryResult recoverConversationFromDisk() {
+        ConversationLedger.RecoveryResult result = conversationLedger.reloadFromDisk();
+        lastReportedCheckpoint = conversationLedger.snapshot().checkpoint();
+        lastMeasuredClaudeSession = null;
+        if (directLlmClient != null) {
+            rebuildDirectHistoryForProviderSwitch();
+            restoreClaudeContextUsageIfCurrent();
+        }
+        return result;
+    }
+
+    /**
+     * Rescue the current in-memory conversation into a fresh durable session without
+     * modifying the old session's files. Updates this loop's session binding on success.
+     */
+    public ConversationLedger.RecoveryResult forkConversationToSession(String newSessionId) {
+        ConversationLedger.RecoveryResult result = conversationLedger.forkToSession(newSessionId);
+        conversationSessionId = result.sessionId();
+        lastReportedCheckpoint = conversationLedger.snapshot().checkpoint();
+        lastMeasuredClaudeSession = null;
+        if (directLlmClient != null) {
+            directLlmClient.setPromptCacheSessionId(result.sessionId());
+            directLlmClient.setTranscriptSessionId(result.sessionId());
+            rebuildDirectHistoryForProviderSwitch();
+        }
+        return result;
+    }
+
+    /** Diagnostic health report for the durable conversation ledger. */
+    public ConversationLedger.DiagnosticStatus conversationLedgerStatus() {
+        return conversationLedger.diagnosticStatus();
     }
 
     /**
@@ -2895,10 +3072,21 @@ public class AgenticChatLoop {
         String systemPrompt = buildSystemPrompt(agent);
         ArrayNode initialToolDefs = toolDefinitions(agent, progressiveToolLoading);
 
+        lastPartialTurnResponse = null;
         TurnHost host = new TurnHost(message, originalUserPrompt, sessionId, agent,
                 serverAgent, ragEnabled, providerFailover, direction, toolContext,
                 turnToolAbort, progressiveToolLoading, systemPrompt, initialToolDefs);
-        IterationDriver.run(host, host);
+        try {
+            IterationDriver.run(host, host);
+        } catch (RuntimeException failure) {
+            if (!host.fullResponse.isEmpty()) {
+                lastPartialTurnResponse = host.fullResponse.toString();
+            }
+            if (host.result != null && host.result.agyNativeSession != null) {
+                recordAgyNativeSession(sessionId, host.result);
+            }
+            throw failure;
+        }
 
         // Evaluate turn with performance harness if configured
         String output = host.fullResponse.toString();
@@ -3104,6 +3292,7 @@ public class AgenticChatLoop {
         maybeAutoCompactBeforeTurn(
                 message, systemPrompt, initialToolDefs, activeModelOverride());
         resumeClaudeNativeSessionIfCurrent();
+        resumeAgyNativeSessionIfCurrent(sessionId);
 
         // Track conversation for compaction. The turn's attachments are recorded with it
         // so a resumed or re-projected conversation resends them.
@@ -3323,6 +3512,10 @@ public class AgenticChatLoop {
                 }
                 recordClaudeNativeSession(result);
             }
+            if (result.agyNativeSession != null
+                    && (isCancelled() || result.cancelled || result.failed || loopDetector.isTerminated())) {
+                recordAgyNativeSession(sessionId, result);
+            }
 
             // Preserve provider/caller cancellation too, but let a loop-guard
             // stop retain its specific diagnosis rather than a user-stop label.
@@ -3430,6 +3623,9 @@ public class AgenticChatLoop {
             if (result.claudeNativeSession != null) {
                 // The Claude Code session now holds everything the ledger does.
                 recordClaudeNativeSession(result);
+            }
+            if (result.agyNativeSession != null) {
+                recordAgyNativeSession(sessionId, result);
             }
             if (rebuildAfterRejectedNativeCheckpoint && directLlmClient != null) {
                 rebuildDirectHistoryForProviderSwitch();
@@ -3920,7 +4116,8 @@ public class AgenticChatLoop {
                     CliTool tool = toolRegistry.get(call.name);
                     if (tool == null) {
                         if (spinner != null) spinner.stop();
-                        String errMsg = "Unknown tool: " + call.name;
+                        String errMsg = OptionalToolAvailability.unavailableMessage(call.name)
+                                .orElse("Unknown tool: " + call.name);
                         ToolResult missing = ToolResult.error(errMsg);
                         workflowController.afterTool(call.name, call.arguments, missing);
                         notifyToolComplete(call, rawToolInput, missing);
@@ -3994,7 +4191,7 @@ public class AgenticChatLoop {
                     if (spinner != null) spinner.stop();
 
                     notifyToolComplete(call, rawToolInput, toolResult);
-                    transcriptBlock.complete(toolResult);
+                    transcriptBlock.complete(toolResult, toolDurationMs);
 
                     if ("side_panel".equals(normalizedToolName) && !toolResult.isError()) {
                         renderSidePanelUpdate(true);
@@ -4388,7 +4585,7 @@ public class AgenticChatLoop {
                 .withCeiling(parent);
     }
 
-    private ToolInterception interceptToolCall(
+    ToolInterception interceptToolCall(
             String userPrompt, String assistantContext,
             String toolName, JsonNode arguments) {
         WorkflowController.Decision workflow =
@@ -4414,6 +4611,29 @@ public class AgenticChatLoop {
         if (messageMandate != null) {
             return new ToolInterception(arguments, "coordination message mandate",
                     messageMandate.blockMessage(), messageMandate.getCorrectionPrompt(), true);
+        }
+        // CLI Tool Gateway evaluation (mirrors McpStdioCommand & McpSocketSession).
+        // Zero-cost no-op when disabled; read/grep/glob/list always bypass network gating.
+        CliToolGatewayInterceptor gateway = getToolGatewayInterceptor();
+        if (gateway != null && gateway.isEnabled()) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> argMap = arguments != null && arguments.isObject()
+                    ? objectMapper.convertValue(arguments, Map.class)
+                    : Map.of();
+            CliToolGatewayInterceptor.InterceptResult gwDecision = gateway.evaluate(toolName, argMap);
+            if (gwDecision != null
+                    && gwDecision.action == CliToolGatewayInterceptor.InterceptAction.BLOCK) {
+                String reason = gwDecision.reason != null && !gwDecision.reason.isBlank()
+                        ? gwDecision.reason : "Blocked by Tool Gateway policy";
+                String feedback = "The proposed tool call '" + toolName
+                        + "' was blocked by the Tool Gateway before execution.\nReason: " + reason;
+                return new ToolInterception(arguments, "tool gateway", reason, feedback, true);
+            } else if (gwDecision != null
+                    && gwDecision.action == CliToolGatewayInterceptor.InterceptAction.REWRITE
+                    && gwDecision.rewrittenArgs != null) {
+                arguments = objectMapper.valueToTree(gwDecision.rewrittenArgs);
+                toolInput = arguments.toString();
+            }
         }
         if (!activeJudgeSnapshot.enabled()) {
             return new ToolInterception(arguments, "", "", "", false);
@@ -4916,7 +5136,7 @@ public class AgenticChatLoop {
     private record NamedToolDecision(
             String source, EnforcerToolCallDecision decision) { }
 
-    private record ToolInterception(
+    record ToolInterception(
             JsonNode rewrittenArguments,
             String source,
             String reason,
@@ -5135,8 +5355,22 @@ public class AgenticChatLoop {
                     + (missing.isBlank() ? "" : ": " + missing)
                     + " — the running process may have been built/deployed while this session was live";
         }
-        return t.getMessage() == null || t.getMessage().isBlank()
+        String base = t.getMessage() == null || t.getMessage().isBlank()
                 ? t.getClass().getName() : t.getMessage();
+        if (t instanceof ConversationLedger.PersistenceException) {
+            return base;
+        }
+        Throwable cause = t.getCause();
+        if (cause != null && cause != t) {
+            String causeMsg = cause.getMessage();
+            String causeDesc = cause.getClass().getSimpleName()
+                    + (causeMsg == null || causeMsg.isBlank() ? "" : ": " + causeMsg);
+            if ((causeMsg == null || causeMsg.isBlank() || !base.contains(causeMsg))
+                    && !base.contains(causeDesc)) {
+                return base + " (" + causeDesc + ")";
+            }
+        }
+        return base;
     }
 
     /** Capture identity/raw content before formatting; renderer callbacks supply classic lines. */
@@ -5175,6 +5409,7 @@ public class AgenticChatLoop {
     private final class TextTranscriptBurst {
         private final String kind;
         private String key;
+        private Instant timestamp;
         private final StringBuilder raw = new StringBuilder();
         private final StringBuilder classic = new StringBuilder();
         private long omittedRawChars;
@@ -5186,8 +5421,11 @@ public class AgenticChatLoop {
 
         private void appendRaw(String chunk) {
             if (chunk == null || chunk.isEmpty()) return;
-            if (key == null) key = kind + ":" + conversationSessionId + ":"
-                    + transcriptBlockSequence.incrementAndGet();
+            if (key == null) {
+                key = kind + ":" + conversationSessionId + ":"
+                        + transcriptBlockSequence.incrementAndGet();
+                timestamp = Instant.now();
+            }
             String safe = TerminalRenderer.printableToolOutput(chunk);
             int count = Math.min(safe.length(), ChatDisplayBlock.MAX_SECTION_CHARS - raw.length());
             if (count > 0 && count < safe.length()
@@ -5202,6 +5440,7 @@ public class AgenticChatLoop {
                 emitLine(line);
                 return;
             }
+            boolean firstLine = renderedLines == 0;
             if (!classicTruncated) {
                 String next = (renderedLines++ == 0 ? "" : "\n") + line;
                 if (classic.length() + next.length() <= ChatDisplayBlock.MAX_SECTION_CHARS) {
@@ -5214,8 +5453,16 @@ public class AgenticChatLoop {
                     classic.append(safe);
                     classicTruncated = true;
                 }
+            } else {
+                renderedLines++;
             }
-            if (!publish(true)) emitLine(line);
+            if (!publish(true)) {
+                if (firstLine && timestamp != null) {
+                    emitLine(renderer.attachMessageTimestamp(kind, line, timestamp, false));
+                } else {
+                    emitLine(line);
+                }
+            }
         }
 
         private boolean publish(boolean running) {
@@ -5236,13 +5483,15 @@ public class AgenticChatLoop {
             if (!pendingLine.isEmpty()) display = ChatDisplayBlock.boundedStyledText(
                     display + (renderedLines == 0 ? "" : "\n") + pendingLine, ChatDisplayBlock.MAX_SECTION_CHARS);
             managed = publishForegroundBlock(new ChatDisplayBlock(key, kind, "", "", display,
-                    List.of(new ChatDisplayBlock.Section("body", kind, "", content, display.isEmpty() ? content : display)), false, running));
+                    List.of(new ChatDisplayBlock.Section("body", kind, "", content, display.isEmpty() ? content : display)),
+                    false, running, timestamp));
             return managed;
         }
 
         private void finish() {
             publish(false);
             key = null;
+            timestamp = null;
             raw.setLength(0);
             classic.setLength(0);
             omittedRawChars = 0;
@@ -5359,9 +5608,16 @@ public class AgenticChatLoop {
             emitLine(start);
         }
 
+        private long durationMs;
+
         private synchronized void complete(ToolResult completed) {
+            complete(completed, 0L);
+        }
+
+        private synchronized void complete(ToolResult completed, long durationMs) {
             this.result = completed;
-            String completedBlock = renderer.renderToolCallComplete(toolName, rawInput, completed);
+            this.durationMs = Math.max(0L, durationMs);
+            String completedBlock = renderer.renderToolCallComplete(toolName, rawInput, completed, this.durationMs);
             if (!routeToBackground(completedBlock)) publishCompletion(completedBlock);
         }
 
@@ -5439,7 +5695,7 @@ public class AgenticChatLoop {
                         + "\n… (" + omittedOutputChars + " live output chars omitted)";
             }
             String summary = result != null
-                    ? renderer.renderToolCallSummary(toolName, rawInput, result)
+                    ? renderer.renderToolCallSummary(toolName, rawInput, result, durationMs)
                     : terminalHeader != null ? terminalHeader : start;
             String kind = TerminalRenderer.isTodoTool(toolName) ? "todos" : "tool";
             ChatDisplayBlock block = new ChatDisplayBlock(key, kind, toolName, summary, classic,
@@ -5454,7 +5710,7 @@ public class AgenticChatLoop {
             String header = terminalHeader != null
                     ? terminalHeader
                     : result != null
-                            ? renderer.renderToolCallSummary(toolName, rawInput, result)
+                            ? renderer.renderToolCallSummary(toolName, rawInput, result, durationMs)
                             : start;
             if (TerminalRenderer.isMonitoredActivityTool(toolName)) return header;
             StringBuilder block = new StringBuilder(header);
@@ -5476,13 +5732,15 @@ public class AgenticChatLoop {
      * structured result serialized as JSON; reading it back into title, output and
      * metadata renders it like the same tool run locally instead of as that JSON.
      */
-    private ToolResult providerToolResult(boolean agenticProvider, String toolName,
-                                          String output, boolean error) {
+    private ToolResult providerToolResult(boolean agenticProvider, boolean agyCliRoute,
+                                          String toolName, String output, boolean error) {
         String text = output == null ? "" : output;
-        // Claude's MCP tools are named mcp__<server>__<tool>; OpenCode's are
-        // kompile_<tool>. Both return the raw tool JSON as text.
+        // Claude's MCP tools are named mcp__<server>__<tool>, OpenCode's are kompile_<tool>,
+        // and Antigravity's are mcp_kompile_<tool> (or bare inner names unwrapped from
+        // call_mcp_tool). All return the raw structured tool JSON as text when present.
         if (agenticProvider && toolName != null
-                && (toolName.startsWith("mcp__") || toolName.startsWith("kompile_"))) {
+                && (toolName.startsWith("mcp__") || toolName.startsWith("kompile_")
+                        || toolName.startsWith("mcp_kompile_") || agyCliRoute)) {
             ToolResult structured =
                     McpToolResultSerializer.fromStructuredContentText(objectMapper, text, error);
             if (structured != null) return structured;
@@ -5557,7 +5815,17 @@ public class AgenticChatLoop {
         } catch (RuntimeException ignored) {
             // Optional diagnostic persistence must not turn a completed tool into a failure.
         }
-        if (usage != null) usage.finish(result, rawResult, outcome);
+        if (usage != null) {
+            var finalized = usage.finish(result, rawResult, outcome);
+            if (sessionMetrics != null) {
+                if (finalized != null && finalized.payloadMeasurement() != null
+                        && finalized.payloadMeasurement().isMeasured()) {
+                    sessionMetrics.recordToolPayloadTokens(finalized.payloadMeasurement().tokens(), true);
+                } else {
+                    sessionMetrics.recordToolPayloadTokens(0, false);
+                }
+            }
+        }
     }
 
     /** Display observers are not execution gates, including on native-provider paths. */
@@ -5914,7 +6182,7 @@ public class AgenticChatLoop {
                             ToolTranscriptBlock block = providerRichActivity
                                     ? providerToolBlocks.remove(callId) : null;
                             ToolResult providerResult =
-                                    providerToolResult(providerRichActivity, toolName, output, error);
+                                    providerToolResult(providerRichActivity, agyCliRoute, toolName, output, error);
                             // The provider ran this tool: it counts like a tool Kompile runs.
                             ChatSessionMetrics toolMetrics = sessionMetrics;
                             if (toolMetrics != null) {
@@ -5965,9 +6233,9 @@ public class AgenticChatLoop {
                     @Override
                     public void onModelLimits(int window, int maxOutputTokens) {
                         sessionContext.wrap(() -> {
-                            if (claudeCliRoute) {
+                            if (claudeCliRoute || agyCliRoute) {
                                 // DirectLlmClient has cached the raw model report. Re-resolve
-                                // the native budget, not the model's full capacity.
+                                // the working budget and mark the footer window non-provisional.
                                 refreshCompactionBudget(activeAgentConfig());
                             } else if (sessionMetrics != null) {
                                 sessionMetrics.recordContextWindow(contextDisplayModelKey(), window);
@@ -6262,6 +6530,7 @@ public class AgenticChatLoop {
         result.nativeCompactionStrategy = directResult.nativeCompactionStrategy;
         result.nativeCompactionPayload = directResult.nativeCompactionPayload;
         result.claudeNativeSession = directResult.claudeNativeSession;
+        result.agyNativeSession = directResult.agyNativeSession;
         result.contextInputTokens = contextInputTokens;
         for (ToolCallOutput tc : directResult.toolCalls) {
             ToolCallRequest req = new ToolCallRequest();
@@ -6771,6 +7040,7 @@ public class AgenticChatLoop {
         String nativeCompactionStrategy;
         JsonNode nativeCompactionPayload;
         DirectLlmClient.ClaudeNativeSession claudeNativeSession;
+        String agyNativeSession;
         long contextInputTokens;
         /** Model requests of the agent loop the provider ran for this call; 0 when none reported. */
         int providerSteps;

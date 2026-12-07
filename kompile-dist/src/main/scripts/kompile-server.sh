@@ -90,6 +90,13 @@ done
 export LD_LIBRARY_PATH="${DIST_HOME}/bin:${DIST_HOME}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export DYLD_LIBRARY_PATH="${DIST_HOME}/bin:${DIST_HOME}/lib${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
 
+REAL_HOME="$(cd "${HOME}" 2>/dev/null && pwd -P || echo "${HOME}")"
+KOMPILE_TMP_DIR="${KOMPILE_HOME:-${REAL_HOME}/.kompile}/tmp"
+mkdir -p "${KOMPILE_TMP_DIR}" 2>/dev/null || true
+export TMPDIR="${KOMPILE_TMP_DIR}"
+export TMP="${KOMPILE_TMP_DIR}"
+export TEMP="${KOMPILE_TMP_DIR}"
+
 is_compatible_native_binary() {
     local bin="$1"
     [ -x "${bin}" ] || return 1
@@ -142,6 +149,7 @@ is_compatible_native_binary() {
 # Prefer native binary when compatible with this host and JVM mode is not forced.
 if is_compatible_native_binary "${BINARY}"; then
     exec "${BINARY}" \
+        -Djava.io.tmpdir="${KOMPILE_TMP_DIR}" \
         -Dkompile.dist.home="${DIST_HOME}" \
         -Dspring.config.additional-location="optional:file:${DIST_HOME}/conf/" \
         "--server.port=${PORT}" \
@@ -159,6 +167,7 @@ KOMPILE_SERVER_HEAP="${KOMPILE_SERVER_HEAP:--Xmx4g}"
 
 exec "${JAVA_BIN}" \
     ${KOMPILE_SERVER_HEAP} \
+    -Djava.io.tmpdir="${KOMPILE_TMP_DIR}" \
     -Djava.library.path="${DIST_HOME}/bin:${DIST_HOME}/lib" \
     -Dkompile.dist.home="${DIST_HOME}" \
     -Dspring.config.additional-location="optional:file:${DIST_HOME}/conf/" \

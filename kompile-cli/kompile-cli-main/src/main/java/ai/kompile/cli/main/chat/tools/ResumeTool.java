@@ -858,6 +858,7 @@ public class ResumeTool implements CliTool {
         loadExternalConversations("qwen", "qwen");
         loadExternalConversations("gemini", "gemini");
         loadExternalConversations("pi", "pi");
+        loadExternalConversations("agy", "agy");
 
         // Deduplicate by canonical source/session identity. For harvested Kompile wrappers,
         // use the underlying native ID so repeated harvests collapse deterministically.
@@ -1004,7 +1005,7 @@ public class ResumeTool implements CliTool {
             return false;
         }
         return switch (normalizedAgent) {
-            case "claude", "codex", "gemini", "opencode", "qwen", "pi" -> true;
+            case "claude", "codex", "gemini", "opencode", "qwen", "pi", "agy" -> true;
             default -> false;
         };
     }
@@ -1049,7 +1050,7 @@ public class ResumeTool implements CliTool {
         }
         String normalizedAgent = agent == null ? "" : agent.trim().toLowerCase(Locale.ROOT);
         return switch (normalizedAgent) {
-            case "claude", "codex", "gemini", "opencode", "qwen", "pi" -> false;
+            case "claude", "codex", "gemini", "opencode", "qwen", "pi", "agy" -> false;
             default -> true;
         };
     }
@@ -1138,6 +1139,7 @@ public class ResumeTool implements CliTool {
         if (lower.contains("qwen")) return "qwen";
         if (lower.contains("opencode") || lower.contains("open-code")) return "opencode";
         if (lower.equals("pi-cli") || lower.equals("pi") || lower.contains("pi-coding-agent")) return "pi";
+        if (lower.equals("agy") || lower.contains("antigravity")) return "agy";
         return lower;
     }
 
@@ -1148,7 +1150,7 @@ public class ResumeTool implements CliTool {
      */
     private void loadExternalConversations(String source, String agentName) {
         try {
-            if (Set.of("claude-code", "opencode", "codex", "pi").contains(source)) {
+            if (Set.of("claude-code", "opencode", "codex", "pi", "agy").contains(source)) {
                 loadAdapterConversations(source, agentName);
                 return;
             }
@@ -2497,6 +2499,9 @@ public class ResumeTool implements CliTool {
             case "pi":
             case "pi-cli":
                 return "pi";
+            case "agy":
+            case "antigravity":
+                return "agy";
             default:
                 return "claude";
         }
@@ -2509,7 +2514,7 @@ public class ResumeTool implements CliTool {
     private boolean isKnownAgent(String agent) {
         if (agent == null) return false;
         return switch (agent) {
-            case "claude", "codex", "gemini", "qwen", "opencode", "pi" -> true;
+            case "claude", "codex", "gemini", "qwen", "opencode", "pi", "agy" -> true;
             default -> false;
         };
     }
@@ -2537,6 +2542,7 @@ public class ResumeTool implements CliTool {
             case "opencode" -> "opencode";
             case "gemini" -> "gemini";
             case "pi", "pi-cli" -> "pi";
+            case "agy", "antigravity" -> "agy";
             default -> null;
         };
         if (source == null) return null;
@@ -2570,7 +2576,22 @@ public class ResumeTool implements CliTool {
                 case "claude", "claude-code", "codex", "qwen", "opencode", "gemini", "pi", "pi-cli" -> true;
                 default -> false;
             };
-            if (nativeResumeCapable && ChatHistory.exists(sessionId)) {
+            boolean isAgyAgent = "agy".equalsIgnoreCase(agent) || "antigravity".equalsIgnoreCase(agent);
+            if (isAgyAgent && ChatHistory.exists(sessionId)) {
+                String resolved = resolveUnderlyingNativeSessionId(sessionId, "agy");
+                if (resolved != null && !resolved.isBlank()) {
+                    nativeSessionId = resolved;
+                    terminal.writer().println(DIM + "  Underlying agy session: " + nativeSessionId + RESET);
+                    Path nativeWorkDir = resolveNativeWorkingDirectory("agy", nativeSessionId);
+                    if (nativeWorkDir != null) {
+                        effectiveWorkDir = nativeWorkDir;
+                    }
+                } else {
+                    LoadedConversation conv = loadConversation(sessionId);
+                    launchKompileManagedResume(sessionId, conv);
+                    return;
+                }
+            } else if (nativeResumeCapable && ChatHistory.exists(sessionId)) {
                 String resolved = resolveUnderlyingNativeSessionId(sessionId, agent);
                 if (resolved != null && !resolved.isBlank()) {
                     nativeSessionId = resolved;
@@ -2626,6 +2647,11 @@ public class ResumeTool implements CliTool {
                 case "pi", "pi-cli" -> {
                     agentCommand.add("pi");
                     agentCommand.add("--session");
+                    agentCommand.add(nativeSessionId);
+                }
+                case "agy", "antigravity" -> {
+                    agentCommand.add("agy");
+                    agentCommand.add("--conversation");
                     agentCommand.add(nativeSessionId);
                 }
                 case "gemini" -> {
@@ -3091,7 +3117,7 @@ public class ResumeTool implements CliTool {
         }
 
         IOException lastError = null;
-        for (String source : List.of("claude-code", "codex", "qwen", "opencode", "gemini", "pi")) {
+        for (String source : List.of("claude-code", "codex", "qwen", "opencode", "gemini", "pi", "agy")) {
             try {
                 List<ChatHistory.Turn> turns = reader.readExternalSession(source, sessionId);
                 if (turns == null || turns.isEmpty()) {

@@ -49,8 +49,8 @@ describe('UnifiedChat numeric defaults and display boundaries', () => {
     expect(component.apiAgentMaxTokens).toBe(256);
   });
 
-  it('keeps timeout choices in seconds with the five-minute default', () => {
-    expect(component.timeoutSeconds).toBe(300);
+  it('keeps timeout choices in seconds with unlimited (0) as the default', () => {
+    expect(component.timeoutSeconds).toBe(0);
     expect(component.timeoutOptions.map(option => option.value))
       .toEqual([0, 60, 120, 300, 600, 900, 1800]);
   });

@@ -109,15 +109,34 @@ public final class ShellMandatePolicy {
 
     /** Canonical (un-namespaced, lowercase) tools that execute shell commands. */
     private static final Set<String> SHELL_TOOLS =
-            Set.of("bash", "sh", "shell", "zsh", "terminal", "exec", "process");
+            Set.of("bash", "sh", "shell", "zsh", "terminal", "exec", "process", "run_command");
 
-    /** Claude-native mutations bypass ToolContext's managed-memory guard. */
+    /** Claude/Antigravity native mutations bypass ToolContext's managed-memory guard. */
     private static final Set<String> FILE_MUTATION_TOOLS = Set.of(
-            "write", "edit", "multiedit", "notebookedit", "edit_batch", "edit_patch", "patch");
+            "write", "write_file", "write_to_file",
+            "edit", "edit_file", "replace_file_content", "multi_replace_file_content", "sed_file",
+            "multiedit", "notebookedit", "edit_batch", "edit_patch", "patch");
+    /** File read, listing, and search tools checked for direct access to Antigravity's brain. */
+    private static final Set<String> FILE_READ_TOOLS = Set.of(
+            "read", "read_batch", "read_file", "view_file", "view",
+            "list", "list_dir", "ls",
+            "glob", "find_by_name",
+            "grep", "grep_batch", "grep_search",
+            "explore", "file_context", "file_note", "lsp", "read_resource");
     private static final List<String> MUTATION_PATH_FIELDS = List.of(
             "file_path", "path", "file", "notebook_path");
+    private static final Set<String> TARGET_PATH_FIELDS = Set.of(
+            "file_path", "path", "file", "notebook_path",
+            "directory_path", "directorypath",
+            "search_path", "searchpath",
+            "target_file", "targetfile",
+            "absolute_path", "absolutepath",
+            "uri");
     private static final Set<String> PROVIDER_MEMORY_DIRS = Set.of(
             ".claude", ".codex", ".gemini", ".qwen", ".opencode");
+    private static final Pattern ANTIGRAVITY_BRAIN_TEXT = Pattern.compile(
+            "(^|[^a-z0-9_-])antigravity(?:-cli)?/brain($|[^a-z0-9_-])",
+            Pattern.CASE_INSENSITIVE);
 
     /** Prefix words that do not change the executed command; skipped when finding the head. */
     private static final Set<String> COMMAND_PREFIXES =
@@ -186,7 +205,7 @@ public final class ShellMandatePolicy {
 
     /** Argument keys (checked in order) that carry the shell command text. */
     private static final List<String> COMMAND_FIELDS =
-            List.of("command", "cmd", "script", "shell_command", "bash_command");
+            List.of("command", "cmd", "script", "shell_command", "bash_command", "CommandLine", "commandline");
     private static final ObjectMapper JSON = JsonUtils.standardMapper();
 
     /** Command substitutions analyzed in addition to top-level pipeline segments. */
@@ -287,11 +306,16 @@ public final class ShellMandatePolicy {
     /** Provider hooks supply their event cwd so relative paths and symlink aliases are checked correctly. */
     public static EnforcerToolCallDecision evaluateFromSerializedArgs(
             String toolName, String toolInput, Path workingDirectory) {
-        if (FILE_MUTATION_TOOLS.contains(JudgeToolPolicy.canonicalToolName(toolName))) {
+        String canonical = JudgeToolPolicy.canonicalToolName(toolName);
+        if (FILE_MUTATION_TOOLS.contains(canonical)) {
             try {
                 JsonNode args = JSON.readTree(toolInput == null ? "{}" : toolInput);
                 if (args == null || !args.isObject()) {
                     return memoryMutationDecision("Cannot inspect file mutation arguments");
+                }
+                String brainTarget = antigravityBrainTarget(args, workingDirectory);
+                if (brainTarget != null) {
+                    return antigravityBrainDecision(brainTarget);
                 }
                 String target = managedMemoryTarget(args, workingDirectory);
                 if (target != null) {
@@ -310,6 +334,22 @@ public final class ShellMandatePolicy {
                 return memoryMutationDecision("Cannot inspect file mutation arguments");
             }
         }
+        if (FILE_READ_TOOLS.contains(canonical)) {
+            if (toolInput != null && !toolInput.isBlank()) {
+                try {
+                    JsonNode args = JSON.readTree(toolInput);
+                    if (args != null && args.isObject()) {
+                        String brainTarget = antigravityBrainTarget(args, workingDirectory);
+                        if (brainTarget != null) {
+                            return antigravityBrainDecision(brainTarget);
+                        }
+                    }
+                } catch (JsonProcessingException | InvalidPathException ignored) {
+                    // Malformed read args are rejected by the tool itself.
+                }
+            }
+            return null;
+        }
         if (!isShellTool(toolName)) {
             return null;
         }
@@ -326,6 +366,85 @@ public final class ShellMandatePolicy {
                 + " (`mcp__kompile__memory`, action=save/write/append), not Write/Edit or direct .claude files.";
         return new EnforcerToolCallDecision(EnforcerToolCallDecision.Action.BLOCK,
                 reason, List.of(reason), correction, null);
+    }
+
+    private static EnforcerToolCallDecision antigravityBrainDecision(String target) {
+        String reason = "Direct access to Antigravity's brain directory is blocked: " + target;
+        String correction = reason + ". Use Kompile's `memory` tool instead"
+                + " (`mcp_kompile_memory` or `mcp__kompile__memory`, e.g. action=recall, read, list, or save).";
+        return new EnforcerToolCallDecision(EnforcerToolCallDecision.Action.BLOCK,
+                reason, List.of(reason), correction, null);
+    }
+
+    /** Inspect only target path/URI fields (plus batch arrays), never document contents or search patterns. */
+    private static String antigravityBrainTarget(JsonNode args, Path workingDirectory) {
+        if (args == null || !args.isObject()) return null;
+        Path base = workingDirectory != null ? workingDirectory : Path.of(System.getProperty("user.dir"));
+        var fields = args.fields();
+        while (fields.hasNext()) {
+            var entry = fields.next();
+            String key = entry.getKey().toLowerCase(Locale.ROOT);
+            JsonNode value = entry.getValue();
+            if (value == null || value.isNull()) continue;
+            if (TARGET_PATH_FIELDS.contains(key) && value.isTextual() && !value.asText().isBlank()) {
+                String raw = value.asText();
+                if (isAntigravityBrainStringOrPath(raw, base)) return raw;
+            } else if ("files".equals(key) && value.isArray()) {
+                for (JsonNode item : value) {
+                    if (item.isTextual() && !item.asText().isBlank()) {
+                        String raw = item.asText();
+                        if (isAntigravityBrainStringOrPath(raw, base)) return raw;
+                    } else if (item.isObject()) {
+                        String nested = antigravityBrainTarget(item, base);
+                        if (nested != null) return nested;
+                    }
+                }
+            } else if (("queries".equals(key) || "edits".equals(key) || "patches".equals(key)) && value.isArray()) {
+                for (JsonNode item : value) {
+                    String nested = antigravityBrainTarget(item, base);
+                    if (nested != null) return nested;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isAntigravityBrainStringOrPath(String target, Path workingDirectory) {
+        if (referencesAntigravityBrain(target)) return true;
+        String candidate = target.trim();
+        if (candidate.toLowerCase(Locale.ROOT).startsWith("file://")) {
+            candidate = candidate.substring("file://".length());
+        }
+        if (candidate.startsWith("~/") || candidate.startsWith("~\\")) {
+            candidate = System.getProperty("user.home") + candidate.substring(1);
+        }
+        try {
+            Path path = workingDirectory.resolve(candidate).toAbsolutePath().normalize();
+            return isAntigravityBrainPath(path) || isAntigravityBrainPath(realMutationTarget(path));
+        } catch (InvalidPathException e) {
+            return false;
+        }
+    }
+
+    /** True when {@code path} is inside Antigravity's {@code brain} directory ({@code antigravity-cli/brain} or {@code antigravity/brain}). */
+    public static boolean isAntigravityBrainPath(Path path) {
+        if (path == null) return false;
+        String previous = null;
+        for (Path part : path) {
+            String name = part.toString().toLowerCase(Locale.ROOT);
+            if ("brain".equals(name)
+                    && ("antigravity-cli".equals(previous) || "antigravity".equals(previous))) {
+                return true;
+            }
+            previous = name;
+        }
+        return false;
+    }
+
+    private static boolean referencesAntigravityBrain(String text) {
+        if (text == null || text.isBlank()) return false;
+        String normalized = text.replace('\\', '/');
+        return ANTIGRAVITY_BRAIN_TEXT.matcher(normalized).find();
     }
 
     /** Inspect only target fields, never document contents or replacement strings. */
@@ -446,6 +565,13 @@ public final class ShellMandatePolicy {
 
         List<Token> tokens = tokenize(text);
         if (tokens.isEmpty()) {
+            return;
+        }
+
+        if (referencesAntigravityBrain(text)) {
+            violations.add("Direct access to Antigravity's brain directory is blocked — use Kompile's `memory` tool"
+                    + " (`mcp_kompile_memory` / `memory` action=recall|read|list|save) instead"
+                    + (text.length() > 120 ? "" : ": `" + text + "`"));
             return;
         }
 

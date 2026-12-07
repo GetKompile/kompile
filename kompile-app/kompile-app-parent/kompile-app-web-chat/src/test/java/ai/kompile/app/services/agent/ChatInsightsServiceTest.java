@@ -299,6 +299,20 @@ class ChatInsightsServiceTest {
         assertEquals(before, Files.readString(configFile));
     }
 
+    @Test
+    void diskTopicAnswersLocallyWithoutHarnessSubprocess() throws IOException {
+        Path cache = Files.createDirectories(home.resolve(".kompile/cache/dsp"));
+        Files.writeString(cache.resolve("plan.bin"), "x".repeat(2048));
+
+        JsonNode report = service().report("disk", null, null);
+
+        assertEquals("disk", report.path("topic").asText());
+        assertTrue(report.path("available").asBoolean());
+        assertTrue(report.path("headline").asText().startsWith("Disk:"));
+        assertTrue(report.path("text").asText().contains("cache"));
+        verifyNoInteractions(harness);
+    }
+
     /** A source whose data cannot be read. */
     private record Failing(String topic, IOException failure) implements InsightSource {
 

@@ -29,12 +29,28 @@ public final class ProductChatPolicy {
     private static final Set<String> FIELDS = Set.of("schemaVersion", "id", "title", "role",
             "roleFile", "mcpConfigFile", "assetsDirectory", "nativeTools", "mcpServers",
             "readCapabilities", "idleTimeoutSeconds", "turnTimeoutSeconds");
+    private static final Set<String> OPTIONAL_FIELDS = Set.of("nativeActionPolicy", "domainProxy", "ui");
     private final Path manifestPath, workspace, roleFile, mcpConfigFile, assetsDirectory;
+    public static final String KOMPILE_CONTENT = "kompile.content.v1";
     public static final String ELTHORIA_CONTENT = "elthoria.content.v1";
+    private static final java.util.regex.Pattern CONTENT_ACTION_POLICY =
+            java.util.regex.Pattern.compile("[a-z][a-z0-9-]{0,62}\\.content\\.v1");
+    private static final java.util.regex.Pattern HEADER_NAME =
+            java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9-]{0,63}");
+    private static final java.util.regex.Pattern ROUTE_SEGMENT =
+            java.util.regex.Pattern.compile("([A-Za-z0-9_-]{1,64}|\\{[A-Za-z][A-Za-z0-9_]{0,31}\\})");
     private final String id, title, role, digest, roleSnapshot, mcpConfigSnapshot, nativeActionPolicy;
     private final Set<String> nativeTools, mcpServers;
     private final Map<String, String> readCapabilities;
+    private final DomainProxy domainProxy;
+    private final UiConfig ui;
     private final int idleTimeoutSeconds, turnTimeoutSeconds;
+
+    public record DomainRoute(String path, Set<String> methods, Set<String> queryParams) { }
+    public record DomainProxy(String runtimeHeader, String connectionSchema, java.util.List<DomainRoute> routes) { }
+    public record ScopeField(String key, String label, String type) { }
+    public record UiConfig(String subtitle, String panelProtocol, String panelTitle,
+                           String sessionLabel, String approvalsLabel, java.util.List<ScopeField> scopeFields) { }
 
     private ProductChatPolicy(Path manifest, Path workspace, JsonNode root, byte[] bytes) throws IOException {
         this.manifestPath = manifest;
@@ -43,11 +59,13 @@ public final class ProductChatPolicy {
         Set<String> actual = new LinkedHashSet<>();
         root.fieldNames().forEachRemaining(actual::add);
         Set<String> required = new LinkedHashSet<>(actual);
-        required.remove("nativeActionPolicy");
+        required.removeAll(OPTIONAL_FIELDS);
         if (!required.equals(FIELDS)) throw invalid("manifest fields");
         nativeActionPolicy = root.has("nativeActionPolicy") ? text(root, "nativeActionPolicy") : null;
-        if (nativeActionPolicy != null && !ELTHORIA_CONTENT.equals(nativeActionPolicy))
+        if (nativeActionPolicy != null && !CONTENT_ACTION_POLICY.matcher(nativeActionPolicy).matches())
             throw invalid("nativeActionPolicy");
+        domainProxy = root.has("domainProxy") ? parseDomainProxy(root.get("domainProxy")) : null;
+        ui = root.has("ui") ? parseUi(root.get("ui")) : null;
         id = identifier(text(root, "id"));
         title = text(root, "title");
         role = identifier(text(root, "role"));
@@ -218,4 +236,77 @@ public final class ProductChatPolicy {
     public String roleSnapshot() { return roleSnapshot; }
     /** Frozen installed MCP configuration. Never include this value in browser events. */
     public String mcpConfigSnapshot() { return mcpConfigSnapshot; }
+    public DomainProxy domainProxy() { return domainProxy; }
+    public UiConfig ui() { return ui; }
+
+    private static DomainProxy parseDomainProxy(JsonNode node) {
+        if (node == null || !node.isObject()) throw invalid("domainProxy");
+        Set<String> allowed = Set.of("runtimeHeader", "connectionSchema", "routes");
+        node.fieldNames().forEachRemaining(name -> { if (!allowed.contains(name)) throw invalid("domainProxy." + name); });
+        String header = node.has("runtimeHeader") ? text(node, "runtimeHeader") : "X-Kompile-Runtime-Id";
+        if (!HEADER_NAME.matcher(header).matches()) throw invalid("domainProxy.runtimeHeader");
+        String schema = node.has("connectionSchema") ? text(node, "connectionSchema") : "kompile.product-connection.v1";
+        JsonNode routesNode = node.get("routes");
+        if (routesNode == null || !routesNode.isArray() || routesNode.isEmpty() || routesNode.size() > 64) {
+            throw invalid("domainProxy.routes");
+        }
+        java.util.List<DomainRoute> routes = new java.util.ArrayList<>();
+        Set<String> allowedMethods = Set.of("GET", "POST", "PUT", "PATCH", "DELETE");
+        for (JsonNode r : routesNode) {
+            if (!r.isObject()) throw invalid("domainProxy.routes");
+            String path = text(r, "path");
+            if (!path.startsWith("/api/") || path.contains("..") || path.contains("*") || path.length() > 256) {
+                throw invalid("domainProxy.routes.path");
+            }
+            for (String segment : path.substring(1).split("/", -1)) {
+                if (!ROUTE_SEGMENT.matcher(segment).matches()) throw invalid("domainProxy.routes.path");
+            }
+            JsonNode methodsNode = r.get("methods");
+            if (methodsNode == null || !methodsNode.isArray() || methodsNode.isEmpty()) throw invalid("domainProxy.routes.methods");
+            Set<String> methods = new LinkedHashSet<>();
+            for (JsonNode m : methodsNode) {
+                if (!m.isTextual()) throw invalid("domainProxy.routes.methods");
+                String method = m.textValue().trim().toUpperCase(java.util.Locale.ROOT);
+                if (!allowedMethods.contains(method) || !methods.add(method)) throw invalid("domainProxy.routes.methods");
+            }
+            Set<String> queryParams = new LinkedHashSet<>();
+            if (r.has("queryParams")) {
+                JsonNode qp = r.get("queryParams");
+                if (!qp.isArray() || qp.size() > 32) throw invalid("domainProxy.routes.queryParams");
+                for (JsonNode p : qp) {
+                    if (!p.isTextual() || !p.textValue().matches("[A-Za-z][A-Za-z0-9_-]{0,63}")) {
+                        throw invalid("domainProxy.routes.queryParams");
+                    }
+                    queryParams.add(p.textValue());
+                }
+            }
+            routes.add(new DomainRoute(path, Collections.unmodifiableSet(methods), Collections.unmodifiableSet(queryParams)));
+        }
+        return new DomainProxy(header, schema, java.util.List.copyOf(routes));
+    }
+
+    private static UiConfig parseUi(JsonNode node) {
+        if (node == null || !node.isObject()) throw invalid("ui");
+        Set<String> allowed = Set.of("subtitle", "panelProtocol", "panelTitle", "sessionLabel", "approvalsLabel", "scopeFields");
+        node.fieldNames().forEachRemaining(name -> { if (!allowed.contains(name)) throw invalid("ui." + name); });
+        String subtitle = node.has("subtitle") ? text(node, "subtitle") : null;
+        String panelProtocol = node.has("panelProtocol") ? text(node, "panelProtocol") : "kompile.product-panels.v1";
+        String panelTitle = node.has("panelTitle") ? text(node, "panelTitle") : null;
+        String sessionLabel = node.has("sessionLabel") ? text(node, "sessionLabel") : null;
+        String approvalsLabel = node.has("approvalsLabel") ? text(node, "approvalsLabel") : null;
+        java.util.List<ScopeField> fields = new java.util.ArrayList<>();
+        if (node.has("scopeFields")) {
+            JsonNode arr = node.get("scopeFields");
+            if (!arr.isArray() || arr.size() > 16) throw invalid("ui.scopeFields");
+            for (JsonNode item : arr) {
+                if (!item.isObject()) throw invalid("ui.scopeFields");
+                String key = identifier(text(item, "key"));
+                String label = text(item, "label");
+                String type = item.has("type") ? text(item, "type") : "text";
+                if (!Set.of("text", "number").contains(type)) throw invalid("ui.scopeFields.type");
+                fields.add(new ScopeField(key, label, type));
+            }
+        }
+        return new UiConfig(subtitle, panelProtocol, panelTitle, sessionLabel, approvalsLabel, java.util.List.copyOf(fields));
+    }
 }

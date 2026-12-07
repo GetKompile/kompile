@@ -66,10 +66,30 @@ public final class TypeConstraintFolRuleCompiler {
         FolRuleSet.Builder rules = FolRuleSet.named(name);
         Set<String> emitted = new LinkedHashSet<>();
         for (TypeNode node : hierarchy.allTypes()) {
+            compileSubsumption(node, rules, emitted);
             compileRequiredAttributes(node, rules, emitted);
             compileDeclaredConstraints(node, rules, emitted);
         }
         return rules.build();
+    }
+
+    private static void compileSubsumption(TypeNode node, FolRuleSet.Builder rules, Set<String> emitted) {
+        TypeNode parent = node.getParent();
+        if (parent == null || !hasText(node.getTypeName()) || !hasText(parent.getTypeName())
+                || node.getTypeName().equalsIgnoreCase(parent.getTypeName())) {
+            return;
+        }
+        String key = "ISA|" + node.getTypeName().toLowerCase(Locale.ROOT)
+                + "|" + parent.getTypeName().toLowerCase(Locale.ROOT);
+        if (!emitted.add(key)) {
+            return;
+        }
+        String name = "schema_subclass_" + safe(node.getTypeName()) + "_" + safe(parent.getTypeName());
+        rules.add(FolRule.builder(name)
+                .weight(HARD_WEIGHT)
+                .antecedent(Constraints.hasType("X", node.getTypeName()))
+                .consequent(Constraints.hasType("X", parent.getTypeName()))
+                .build());
     }
 
     private static void compileRequiredAttributes(TypeNode node, FolRuleSet.Builder rules, Set<String> emitted) {

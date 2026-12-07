@@ -7,6 +7,7 @@
 #   ./redeploy.sh --harness                # fast slim backend-agnostic CLI harness only
 #   ./redeploy.sh --harness --chat-harness # slim CLI harness + slim chat webapp (no ND4J)
 #   ./redeploy.sh --local-runtime          # backend-coupled local runtime companion jar
+#   ./redeploy.sh --contextual-intelligence # standalone Graphs, Ontologies & Reasoning app (:8083)
 #   ./redeploy.sh --chat --serving         # installed lane, add chat/serving
 #   ./redeploy.sh --all                    # cli + chat + serving
 #   ./redeploy.sh --check                  # dry-run: show plan, build nothing
@@ -65,6 +66,7 @@ EXPLICIT_SCOPE=false
 DO_HARNESS=false
 DO_CHAT_HARNESS=false
 DO_LOCAL_RUNTIME=false
+DO_CONTEXTUAL_INTELLIGENCE=false
 DO_CHAT=false
 DO_SERVING=false
 SKIP_BUILD=false
@@ -86,6 +88,7 @@ while [ $# -gt 0 ]; do
         --harness)       DO_HARNESS=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --chat-harness)  DO_CHAT_HARNESS=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --local-runtime) DO_LOCAL_RUNTIME=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
+        --contextual-intelligence) DO_CONTEXTUAL_INTELLIGENCE=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --chat)          DO_CHAT=true; EXPLICIT_SCOPE=true; shift ;;
         --serving)       DO_SERVING=true; EXPLICIT_SCOPE=true; shift ;;
         --all)           DO_CLI=true; DO_CHAT=true; DO_SERVING=true; EXPLICIT_SCOPE=true; shift ;;
@@ -217,6 +220,11 @@ if [ "${DO_LOCAL_RUNTIME}" = true ]; then
         "kompile-cli/kompile-local-runtime/target|*-shaded.jar|kompile-local-runtime.jar|companion"
     )
 fi
+if [ "${DO_CONTEXTUAL_INTELLIGENCE}" = true ]; then
+    JAR_SPECS+=(
+        "kompile-app/kompile-app-parent/kompile-app-contextual-intelligence/target|*-exec.jar|kompile-contextual-intelligence.jar|remote"
+    )
+fi
 if [ "${DO_CHAT}" = true ]; then
     JAR_SPECS+=(
         "kompile-app/kompile-app-parent/kompile-app-chat/target|*-exec.jar|kompile-chat.jar|server"
@@ -239,7 +247,7 @@ echo "  Repo:        ${REPO}"
 echo "  Install:     ${INSTALL_DIR}"
 echo "  Backend:     ${BACKEND_PROFILE:-cpu (none)}  →  ${ND4J_BACKEND:-<no nd4j>}"
 [ "${LANE_SWITCH}" = true ] && echo "  ⚠ lane switch: installed lane is ${INSTALLED_PROFILE}; pass --allow-lane-switch if intended" && exit 1
-echo "  Scope:       cli=$DO_CLI harness=$DO_HARNESS chat-harness=$DO_CHAT_HARNESS local-runtime=$DO_LOCAL_RUNTIME chat=$DO_CHAT serving=$DO_SERVING"
+echo "  Scope:       cli=$DO_CLI harness=$DO_HARNESS chat-harness=$DO_CHAT_HARNESS local-runtime=$DO_LOCAL_RUNTIME contextual-intelligence=$DO_CONTEXTUAL_INTELLIGENCE chat=$DO_CHAT serving=$DO_SERVING"
 echo ""
 
 # ── Module derivation ────────────────────────────────────────────────────────

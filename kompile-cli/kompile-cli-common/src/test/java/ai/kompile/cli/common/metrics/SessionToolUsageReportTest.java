@@ -181,4 +181,40 @@ class SessionToolUsageReportTest {
         ArrayNode rows = new ToolUsageReportService(M, journal).sessionCallDetails("s", 0, 10);
         assertEquals(90, rows.get(0).path("rawToReturnedDeltaTokens").asLong());
     }
+
+    @Test
+    @DisplayName("per-tool latency percentiles and priced model execution costs are aggregated honestly")
+    void perToolLatencyAndPricedModelExecutions(@TempDir Path dir) {
+        Path journal = dir.resolve("usage.jsonl");
+        ToolCallUsageJournal j = new ToolCallUsageJournal(journal, M);
+        ModelUsageEvent priced = new ModelUsageEvent("e-priced", "inv-1", "anthropic", "claude", "generation",
+                1000L, 200L, null, null, null, null, null, false, 1200L, 50L, 100L, "req-1",
+                ModelUsageEvent.UsageReporting.PROVIDER_REPORTED, 0.0125);
+        ModelUsageEvent unpriced = new ModelUsageEvent("e-unpriced", "inv-2", "local", "ollama", "generation",
+                500L, 100L, null, null, null, null, null, false, 600L, 20L, 200L, "req-2",
+                ModelUsageEvent.UsageReporting.PROVIDER_REPORTED, null);
+        j.record(new ToolCallUsage("inv-1", "s", "read", "read", 10L, 60L, 50L,
+                ToolCallUsage.ExecutionOutcome.EXECUTED, ToolCallUsage.ResponseDisposition.DELIVERED, false,
+                null, TokenMeasurement.measured(10, "utf8-text", "m", "est", "1"), null,
+                List.of(priced), false, null), 1);
+        j.record(new ToolCallUsage("inv-2", "s", "read", "read", 100L, 300L, 200L,
+                ToolCallUsage.ExecutionOutcome.EXECUTED, ToolCallUsage.ResponseDisposition.DELIVERED, false,
+                null, TokenMeasurement.measured(20, "utf8-text", "m", "est", "1"), null,
+                List.of(unpriced), false, null), 1);
+
+        ObjectNode report = new ToolUsageReportService(M, journal).sessionReport("s", null);
+        var perTool = report.path("perTool").get(0);
+        assertEquals("read", perTool.path("tool").asText());
+        assertEquals(2, perTool.path("timedInvocations").asInt());
+        assertEquals(250L, perTool.path("durationMsTotal").asLong());
+        assertEquals(50L, perTool.path("durationMsMin").asLong());
+        assertEquals(200L, perTool.path("durationMsMax").asLong());
+        assertEquals(50L, perTool.path("durationMsP50").asLong());
+        assertEquals(200L, perTool.path("durationMsP95").asLong());
+
+        var models = report.path("modelExecutions");
+        assertEquals(1, models.path("pricedExecutions").asInt());
+        assertEquals(1, models.path("unpricedExecutions").asInt());
+        assertEquals(0.0125, models.path("costUsd").asDouble(), 1e-9);
+    }
 }

@@ -191,6 +191,7 @@ public final class NativeResumeCoordinator {
         return switch (trimmed.toLowerCase(Locale.ROOT)) {
             case "claude-code", "claude" -> "claude";
             case "pi-cli", "pi" -> "pi";
+            case "agy", "antigravity" -> "agy";
             default -> trimmed.toLowerCase(Locale.ROOT);
         };
     }

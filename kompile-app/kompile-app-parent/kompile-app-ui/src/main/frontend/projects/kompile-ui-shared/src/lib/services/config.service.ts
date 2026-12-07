@@ -34,6 +34,11 @@ export interface AppConfig {
   mode?: string;
   ragAvailable?: boolean;
   graphAvailable?: boolean;
+  contextualIntelligenceInstalled?: boolean;
+  contextualIntelligenceRunning?: boolean;
+  contextualIntelligenceUrl?: string;
+  localRuntimeInstalled?: boolean;
+  installedModules?: Record<string, boolean>;
   installHint?: string;
 }
 
@@ -43,13 +48,22 @@ export interface AppConfig {
  * triggering `/api/config` in isolated HTTP unit tests).
  */
 let _runtimeBackendMode: string | undefined;
+let _runtimeContextualIntelligenceUrl: string | undefined;
 
 export function isHarnessBackendMode(): boolean {
   return _runtimeBackendMode === 'harness';
 }
 
+export function getRuntimeContextualIntelligenceUrl(): string | undefined {
+  return _runtimeContextualIntelligenceUrl;
+}
+
 export function setRuntimeBackendModeForTests(mode: string | undefined): void {
   _runtimeBackendMode = mode;
+}
+
+export function setRuntimeContextualIntelligenceUrlForTests(url: string | undefined): void {
+  _runtimeContextualIntelligenceUrl = url;
 }
 
 @Injectable({
@@ -88,6 +102,7 @@ export class ConfigService {
           // omits branding fields doesn't wipe the bundled white-label defaults.
           const merged = { ...this.configSubject.getValue(), ...config };
           _runtimeBackendMode = merged.mode;
+          _runtimeContextualIntelligenceUrl = merged.contextualIntelligenceUrl || undefined;
           this.configSubject.next(merged);
           this.configLoadedSubject.next(merged);
         }),
@@ -103,6 +118,11 @@ export class ConfigService {
 
   isHarnessMode(): boolean {
     return this.configSubject.getValue().mode === 'harness';
+  }
+
+  /** Synchronously return the latest merged application configuration snapshot. */
+  getCurrentConfig(): AppConfig {
+    return this.configSubject.getValue();
   }
 
   /**

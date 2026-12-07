@@ -594,4 +594,87 @@ class AgyAcpSessionTest {
         assertEquals("{\"n\":1}", AgyAcpSession.toolOutput(mapper.readTree("{\"rawOutput\":{\"n\":1}}")));
         assertEquals("", AgyAcpSession.toolOutput(mapper.readTree("{\"status\":\"completed\"}")));
     }
+
+    @Test
+    void usageUpdateAndModelCatalogEntriesAreTrackedWithoutAlteringTurnEvents() throws Exception {
+        List<AgyAcpSession.ContextUsage> observed = new CopyOnWriteArrayList<>();
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            session.setContextUsageListener(observed::add);
+            assertEquals("S1", session.open(launch("usage"), null));
+            assertEquals("gemini-3.8-flash", session.currentModelOption());
+            assertEquals(List.of("gemini-3.8-flash", "claude-sonnet-4-6"), session.configModelOptions());
+            assertEquals(List.of(new AgyAcpSession.ModelEntry("gemini-3.8-flash-high", "gemini-3.8-flash-high")),
+                    session.availableModelEntries());
+
+            List<AcpEvent> events = new CopyOnWriteArrayList<>();
+            session.prompt("hi", events::add, () -> false, 10_000);
+
+            assertEquals(6, events.size(), "usage_update stays off the turn AcpEvent stream");
+            AgyAcpSession.ContextUsage usage = session.contextUsage();
+            assertNotNull(usage);
+            assertEquals(10L, usage.usedTokens());
+            assertEquals(100L, usage.contextWindowTokens());
+            assertTrue(observed.contains(new AgyAcpSession.ContextUsage(10L, 100L)), observed.toString());
+        }
+    }
+
+    @Test
+    void transientNotFoundWarningBannerFailsTurnInsteadOfSettlingSuccess() throws Exception {
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            assertEquals("S1", session.open(launch("a"), null));
+            AgyAcpSession.TurnFailedException failed = assertThrows(AgyAcpSession.TurnFailedException.class,
+                    () -> session.prompt("NOTFOUND404", event -> { }, () -> false, 10_000));
+            assertEquals(AgyAcpSession.TurnFailedException.Kind.FAILED, failed.kind());
+            assertTrue(failed.getMessage().contains("NOT_FOUND (code 404)"), failed.getMessage());
+            // The ACP process stays alive so the caller can resume the same session immediately.
+            assertTrue(session.isRunning());
+            assertEquals("S1", session.open(launch("a"), "S1"));
+            assertEquals(1, count("METHOD initialize"), "transient 404 should not restart the ACP server");
+            assertEquals("Hello world", session.prompt("continue", event -> { }, () -> false, 10_000).text());
+        }
+    }
+
+    @Test
+    void poisonedModelKeyBannerRecyclesAcpProcessAndResumesSameSession() throws Exception {
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            assertEquals("S1", session.open(launch("a"), null));
+            AgyAcpSession.TurnFailedException failed = assertThrows(AgyAcpSession.TurnFailedException.class,
+                    () -> session.prompt("MODELKEY_POISON", event -> { }, () -> false, 10_000));
+            assertEquals(AgyAcpSession.TurnFailedException.Kind.FAILED, failed.kind());
+            assertTrue(failed.getMessage().contains("MODEL_PLACEHOLDER_M532"), failed.getMessage());
+            assertFalse(session.isRunning(), "poisoned model catalog must stop the wedged agy acp process");
+
+            assertEquals("S1", session.open(launch("a"), "S1"));
+            assertEquals(2, count("METHOD initialize"), "reopening after model-key poison must spawn a fresh server");
+            assertEquals(1, count("METHOD session/resume"), "fresh server must resume the exact prior conversation");
+            assertEquals("Hello world", session.prompt("continue", event -> { }, () -> false, 10_000).text());
+        }
+    }
+
+    @Test
+    void poisonedModelKeyRpcErrorRecyclesAcpProcess() throws Exception {
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            assertEquals("S1", session.open(launch("a"), null));
+            AgyAcpSession.TurnFailedException failed = assertThrows(AgyAcpSession.TurnFailedException.class,
+                    () -> session.prompt("MODELKEY_RPC_ERR", event -> { }, () -> false, 10_000));
+            assertTrue(failed.getMessage().contains("MODEL_PLACEHOLDER_M532"), failed.getMessage());
+            assertFalse(session.isRunning(), "RPC unknown model key error must stop the wedged agy acp process");
+            assertEquals("S1", session.open(launch("a"), "S1"));
+            assertEquals(2, count("METHOD initialize"));
+        }
+    }
+
+    @Test
+    void quotedWarningTextInNormalAnswerIsNotTreatedAsTurnFailure() throws Exception {
+        try (AgyAcpSession session = new AgyAcpSession()) {
+            assertEquals("S1", session.open(launch("a"), null));
+            AgyAcpSession.TurnResult result = session.prompt("QUOTED_WARNING", event -> { }, () -> false, 10_000);
+            assertTrue(result.text().contains("It recovers on continue."), result.text());
+        }
+        assertEquals("Partial answer.", AgyAcpSession.stripTerminalWarningBanner(
+                "Partial answer.\n\n\u26A0 NOT_FOUND (code 404): Requested entity was not found.\nError ID: e-1\n"));
+        assertEquals("", AgyAcpSession.stripTerminalWarningBanner(
+                "\n\u26A0 NOT_FOUND (code 404): Requested entity was not found.\n"));
+        assertEquals("Normal reply", AgyAcpSession.stripTerminalWarningBanner("Normal reply"));
+    }
 }

@@ -40,8 +40,13 @@ import ai.kompile.graph.reasoning.fol.grounding.VerdictFragility;
 import ai.kompile.graph.reasoning.fol.grounding.WhyNotExplainer;
 import ai.kompile.graph.reasoning.fol.grounding.calibration.ConformalVerdict;
 import ai.kompile.graph.reasoning.fol.materialization.FolDatalogAdapter;
+import ai.kompile.crawl.graph.GraphSchemaOntologyBridge;
 import ai.kompile.graph.reasoning.lifecycle.UnifiedGraphKgeLifecycle;
 import ai.kompile.graph.reasoning.lifecycle.UnifiedGraphReasoningLifecycle;
+import ai.kompile.graph.reasoning.mebn.type.TypeHierarchy;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.mebn.type.owl.TableMemberOntologyBridge;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.MutableReasoningGraph;
@@ -148,6 +153,26 @@ final class LocalGraphReasoningBridge {
             factStore.assertFact(fact);
             allFacts.add(fact);
             edbKeys.add(atomKey);
+        }
+
+        // Also assert unary entity-type facts (crisp + fuzzy) so local Datalog rules can match types.
+        int entityCount = 0;
+        for (GraphEntity entity : graph.entities()) {
+            if (++entityCount > MAX_KB_RELATIONS) {
+                break;
+            }
+            for (FuzzyTypeMembership membership : entity.fuzzyTypeMemberships()) {
+                double degree = membership.asserted()
+                        ? clamp01(Math.min(entity.weight(), entity.confidence()))
+                        : clamp01(membership.degree());
+                if (degree <= 0.0) continue;
+                String atomKey = membership.type() + "(" + entity.id() + ")";
+                String source = membership.source().isEmpty() ? entity.id() : membership.source();
+                Fact fact = Fact.soft(atomKey, degree, source);
+                factStore.assertFact(fact);
+                allFacts.add(fact);
+                edbKeys.add(atomKey);
+            }
         }
 
         List<DatalogRule> rules = loadDatalogRules(graph);
@@ -593,10 +618,13 @@ final class LocalGraphReasoningBridge {
             ObjectMapper mapper) {
         Set<String> terms = new LinkedHashSet<>(List.of(query.toLowerCase(Locale.ROOT).split("[^a-z0-9_]+")));
         terms.removeIf(String::isBlank);
+        TypeHierarchy typeHierarchy = (expectedType != null && !expectedType.isBlank())
+                ? resolveTypeHierarchy(graph, mapper) : null;
 
         Map<String, Double> lexicalSeeds = new LinkedHashMap<>();
         for (GraphEntity entity : graph.entities()) {
-            if (expectedType != null && !expectedType.isBlank() && !entity.hasTypeMembership(expectedType)) {
+            if (expectedType != null && !expectedType.isBlank()
+                    && effectiveTypeDegree(entity, expectedType, typeHierarchy) <= 0.0) {
                 continue;
             }
             double lex = lexicalOverlap(entityText(entity), terms);
@@ -620,7 +648,7 @@ final class LocalGraphReasoningBridge {
                 .forEach(e -> {
                     GraphEntity ent = graph.entity(e.getKey()).orElse(null);
                     if (ent != null && (expectedType == null || expectedType.isBlank()
-                            || ent.hasTypeMembership(expectedType))) {
+                            || effectiveTypeDegree(ent, expectedType, typeHierarchy) > 0.0)) {
                         candidateIds.add(e.getKey());
                     }
                 });
@@ -656,8 +684,10 @@ final class LocalGraphReasoningBridge {
                         opinionFromConfidence(clamp01(entity.confidence()), 0.5)));
             }
             if (expectedType != null && !expectedType.isBlank()) {
+                double typeDegree = effectiveTypeDegree(entity, expectedType, typeHierarchy);
+                double certainty = typeDegree >= 0.999 ? 0.9 : Math.max(0.4, typeDegree * 0.85);
                 signals.add(CandidateSignal.of(SignalGroup.TYPE, "type_match",
-                        opinionFromConfidence(entity.hasTypeMembership(expectedType) ? 0.95 : 0.1, 0.9)));
+                        opinionFromConfidence(typeDegree > 0.0 ? clamp01(typeDegree) : 0.1, certainty)));
             }
             if (!signals.isEmpty()) {
                 synthCandidates.add(new Candidate(id, signals));
@@ -676,6 +706,9 @@ final class LocalGraphReasoningBridge {
             row.put("retrievalScore", lexicalById.getOrDefault(ans.entityId(), 0.0));
             row.put("pprScore", ppr.getOrDefault(ans.entityId(), 0.0));
             row.put("recordedConfidence", entity != null ? entity.confidence() : 0.0);
+            if (entity != null && expectedType != null && !expectedType.isBlank()) {
+                row.put("typeMembershipDegree", effectiveTypeDegree(entity, expectedType, typeHierarchy));
+            }
             ObjectNode op = row.putObject("opinion");
             op.put("belief", ans.opinion().belief());
             op.put("disbelief", ans.opinion().disbelief());
@@ -693,6 +726,26 @@ final class LocalGraphReasoningBridge {
                 + (queryCentroid != null ? " + DenseEmbedding" : "") + ")");
         out.put("verificationPerformed", false);
         return out;
+    }
+
+    static TypeHierarchy resolveTypeHierarchy(UnifiedGraph graph, ObjectMapper mapper) {
+        OwlOntology declared = TableMemberOntologyBridge.declaredOntology(graph)
+                .orElseGet(() -> GraphSchemaOntologyBridge.fromGraphArtifact(graph, mapper).orElse(null));
+        OwlOntology effective = TableMemberOntologyBridge.ontologyFromTableMembers(graph, declared);
+        return effective.toTypeRegistry().buildFor(graph);
+    }
+
+    static double effectiveTypeDegree(GraphEntity entity, String expectedType, TypeHierarchy hierarchy) {
+        if (entity == null || expectedType == null || expectedType.isBlank()) return 0.0;
+        double best = entity.typeMembershipDegree(expectedType);
+        if (best >= 1.0 || hierarchy == null) return best;
+        best = Math.max(best, hierarchy.membershipDegree(entity.id(), expectedType));
+        for (FuzzyTypeMembership fuzzy : entity.fuzzyTypeMemberships()) {
+            if (hierarchy.isA(fuzzy.type(), expectedType)) {
+                best = Math.max(best, fuzzy.degree());
+            }
+        }
+        return best;
     }
 
     /** Compute ATMS + JustificationIndex retraction dependency impact (for dryRun preview or live revision). */

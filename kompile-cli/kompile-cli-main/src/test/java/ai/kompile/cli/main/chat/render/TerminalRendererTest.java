@@ -709,4 +709,37 @@ class TerminalRendererTest {
         assertEquals("", TerminalRenderer.prettifyToolInput("read", null, 80));
         assertEquals("", TerminalRenderer.prettifyToolInput("read", "  ", 80));
     }
+
+    @Test
+    void formatMessageTimestampUsesTimeForTodayAndDateTimeForOtherDays() {
+        java.time.ZoneId utc = java.time.ZoneId.of("UTC");
+        java.time.LocalDate today = java.time.LocalDate.of(2026, 12, 1);
+        java.time.Instant sameDay = java.time.Instant.parse("2026-12-01T14:05:09Z");
+        java.time.Instant priorDay = java.time.Instant.parse("2026-11-30T23:59:59Z");
+
+        assertEquals("", TerminalRenderer.formatMessageTimestamp(null, utc, today));
+        assertEquals("[14:05:09]", TerminalRenderer.formatMessageTimestamp(sameDay, utc, today));
+        assertEquals("[2026-11-30 23:59:59]", TerminalRenderer.formatMessageTimestamp(priorDay, utc, today));
+    }
+
+    @Test
+    void attachMessageTimestampFormatsEachMessageKindCleanly() {
+        java.time.Instant ts = java.time.Instant.now();
+        String stamp = TerminalRenderer.formatMessageTimestamp(ts);
+
+        assertEquals(stamp + "\nHello world",
+                renderer.attachMessageTimestamp("assistant", "Hello world", ts, false));
+        assertEquals(stamp + " Hello world",
+                renderer.attachMessageTimestamp("assistant", "Hello world", ts, true));
+        assertEquals("Thinking: " + stamp + "\n  step one",
+                renderer.attachMessageTimestamp("thinking", "Thinking:\n  step one", ts, false));
+        assertEquals(stamp + " > hi",
+                renderer.attachMessageTimestamp("user", "> hi", ts, false));
+        assertEquals("  " + stamp + " notice body",
+                renderer.attachMessageTimestamp("notice", "  notice body", ts, false));
+        assertEquals("tool body",
+                renderer.attachMessageTimestamp("tool", "tool body", ts, false));
+        assertEquals("Hello world",
+                renderer.attachMessageTimestamp("assistant", "Hello world", null, false));
+    }
 }

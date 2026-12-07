@@ -314,6 +314,9 @@ public class ExploreTool implements CliTool {
                 }
 
                 String name = entry.getFileName().toString();
+                if (ToolContext.isAntigravityBrainPath(entry)) {
+                    continue;
+                }
                 if (!showHidden && name.startsWith(".")) {
                     continue;
                 }

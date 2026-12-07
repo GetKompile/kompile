@@ -64,8 +64,8 @@ public final class GcConfig {
     public int memoryBackupsKeep = DEFAULT_MEMORY_BACKUPS_KEEP;
     /** Number of newest deploy jar backups to retain per artifact in {@code backups/lib/}; 0 disables pruning. */
     public int libBackupsKeep = DEFAULT_LIB_BACKUPS_KEEP;
-    /** Whether CLI startup runs a 24h rate-limited reversible archive+pack pass for idle unpinned chats. */
-    public boolean autoArchiveAtStartup = true;
+    /** Whether CLI startup runs a 24h rate-limited reversible archive+pack pass for idle unpinned chats (opt-in; off by default). */
+    public boolean autoArchiveAtStartup = false;
 
     public GcOptions toOptions(Path kompileHome, Path workingDirectory) {
         return GcOptions.builder()

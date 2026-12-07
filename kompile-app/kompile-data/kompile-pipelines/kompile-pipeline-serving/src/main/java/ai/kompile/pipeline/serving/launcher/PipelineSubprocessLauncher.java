@@ -13,11 +13,13 @@ import ai.kompile.cli.common.util.JavaRuntimeLocator;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition;
 import ai.kompile.pipeline.serving.subprocess.PipelineServingSubprocessArgs;
+import ai.kompile.pipeline.serving.subprocess.PipelineServingSubprocessMain;
 import ai.kompile.utils.NativeImageInfo;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,8 +28,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * Starts the single reusable pipeline execution process.
@@ -39,8 +43,12 @@ import java.util.concurrent.TimeUnit;
 public class PipelineSubprocessLauncher implements BackendConfigurable {
     private static final Logger logger = LoggerFactory.getLogger(PipelineSubprocessLauncher.class);
     private static final long READY_TIMEOUT_MS = 120_000L;
+    private static final String DEFAULT_JVM_HEAP_PROPERTY = "kompile.pipeline.serving.defaultHeapSize";
+    private static final String DEFAULT_JVM_HEAP = "4g";
+    private static final String BACKEND_SERVICE_RESOURCE =
+            "META-INF/services/org.nd4j.linalg.factory.Nd4jBackend";
     private static final String[] FORWARDED_PROPERTY_PREFIXES = {
-            "org.nd4j.", "org.bytedeco.", "nd4j.", "cuda.", "cudnn.", "openblas.", "mkl."
+            "org.nd4j.", "org.bytedeco.", "nd4j.", "cuda.", "cudnn.", "openblas.", "mkl.", "vulkan.", "zluda."
     };
 
     private final SubprocessPlacementSupport placement = new SubprocessPlacementSupport();
@@ -105,24 +113,42 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
             // A GraalVM native image consumes -Xmx and -D before main() but rejects HotSpot -XX
             // flags, so it gets the same heap, properties and device placement without them.
             command.add(launcher.path().toString());
-            addRuntimeFlags(command, serving);
+            addRuntimeFlags(command, serving, false);
         } else {
             command.add(JavaRuntimeLocator.javaExecutable());
             command.add("-XX:+UseG1GC");
             command.add("-XX:MaxGCPauseMillis=200");
             command.add("-XX:+ExitOnOutOfMemoryError");
-            addRuntimeFlags(command, serving);
-            command.add("-jar");
-            command.add(launcher.path().toString());
+            addRuntimeFlags(command, serving, true);
+            if (launcher.classpathMode()) {
+                command.add("-cp");
+                command.add(launcher.classpath());
+                command.add(PipelineServingSubprocessMain.class.getName());
+            } else {
+                command.add("-jar");
+                command.add(launcher.path().toString());
+            }
         }
         command.add(argsFile.toAbsolutePath().normalize().toString());
         return command;
     }
 
     /** Heap cap, forwarded ND4J/JavaCPP properties and device placement, shared by both forms. */
-    private void addRuntimeFlags(List<String> command, UnifiedPipelineDefinition.ServingConfig serving) {
+    private void addRuntimeFlags(
+            List<String> command,
+            UnifiedPipelineDefinition.ServingConfig serving,
+            boolean jvmMode) {
         String heapSize = serving.getHeapSize();
-        if (heapSize != null && !heapSize.isBlank()) command.add("-Xmx" + heapSize.trim());
+        if (heapSize != null && !heapSize.isBlank()) {
+            command.add("-Xmx" + heapSize.trim());
+        } else if (jvmMode) {
+            String defaultHeap = System.getProperty(DEFAULT_JVM_HEAP_PROPERTY, DEFAULT_JVM_HEAP);
+            if (defaultHeap != null && !defaultHeap.isBlank()
+                    && !"off".equalsIgnoreCase(defaultHeap.trim())
+                    && !"none".equalsIgnoreCase(defaultHeap.trim())) {
+                command.add("-Xmx" + defaultHeap.trim());
+            }
+        }
         command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
         var properties = System.getProperties();
         for (String prefix : FORWARDED_PROPERTY_PREFIXES) {
@@ -136,7 +162,16 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
     }
 
     private LauncherArtifact resolveLauncher() throws IOException {
-        boolean nativeParent = NativeImageInfo.isRunningInNativeImage();
+        return resolveLauncher(
+                currentChildClasspath(),
+                NativeImageInfo.isRunningInNativeImage(),
+                Path.of(System.getProperty("user.dir", ".")),
+                System.getenv("KOMPILE_INSTALL_DIR"));
+    }
+
+    LauncherArtifact resolveLauncher(
+            String childClasspath, boolean nativeParent, Path startDir, String installDir)
+            throws IOException {
         String configuredExecutable = firstNonBlank(
                 System.getProperty("kompile.pipeline.serving.executable"),
                 System.getenv("KOMPILE_PIPELINE_SERVING_EXECUTABLE"));
@@ -148,10 +183,10 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
             return new LauncherArtifact(executable, true);
         }
 
-        String executableName = System.getProperty("os.name", "").toLowerCase().contains("win")
+        String executableName = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")
                 ? "kompile-pipeline-serving.exe" : "kompile-pipeline-serving";
         List<Path> binaries = new ArrayList<>();
-        addDistributionCandidates(binaries, executableName, "bin");
+        addDistributionCandidates(binaries, executableName, "bin", installDir);
         for (Path candidate : binaries) {
             if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
                 return new LauncherArtifact(candidate, true);
@@ -172,18 +207,69 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
             return new LauncherArtifact(jar, false);
         }
 
+        // When launched from the slim CLI harness + kompile-local-runtime.jar companion, prefer
+        // re-using the harness's own classpath so the pipeline child runs on the exact same
+        // loaded ND4J/DL4J backend as the parent instead of a separate shaded JAR that can drift.
+        Path harnessRuntimeJar = findLocalRuntimeJarOnClasspath(childClasspath);
+        if (harnessRuntimeJar != null && isMainAvailableOnClasspath()) {
+            return LauncherArtifact.forClasspath(harnessRuntimeJar, childClasspath);
+        }
+
         List<Path> jars = new ArrayList<>();
-        addDistributionCandidates(jars, "kompile-pipeline-serving-exec.jar", "lib");
-        Path developmentJar = findDevelopmentExecJar(Path.of(System.getProperty("user.dir", ".")));
+        addDistributionCandidates(jars, "kompile-pipeline-serving.jar", "lib", installDir);
+        addDistributionCandidates(jars, "kompile-pipeline-serving-exec.jar", "lib", installDir);
+        Path developmentJar = findDevelopmentExecJar(startDir);
         if (developmentJar != null) jars.add(developmentJar);
         for (Path candidate : jars) {
             if (Files.isRegularFile(candidate)) return new LauncherArtifact(candidate, false);
         }
+
+        if (childClasspath != null && !childClasspath.isBlank()
+                && isMainAvailableOnClasspath() && hasNd4jBackendOnClasspath()) {
+            return LauncherArtifact.forClasspath(Path.of(".").toAbsolutePath().normalize(), childClasspath);
+        }
         throw new IOException("No packaged pipeline runtime found; install kompile-pipeline-serving");
     }
 
-    private void addDistributionCandidates(List<Path> candidates, String name, String directory) {
-        String installDir = System.getenv("KOMPILE_INSTALL_DIR");
+    static String currentChildClasspath() {
+        return firstNonBlank(
+                System.getProperty("kompile.pipeline.serving.classpath"),
+                System.getProperty("surefire.test.class.path"),
+                System.getProperty("java.class.path", ""));
+    }
+
+    static Path findLocalRuntimeJarOnClasspath(String childClasspath) {
+        if (childClasspath == null || childClasspath.isBlank()) {
+            return null;
+        }
+        for (String entry : childClasspath.split(Pattern.quote(File.pathSeparator))) {
+            if (entry == null || entry.isBlank()) continue;
+            Path path = Path.of(entry.trim());
+            Path fileName = path.getFileName();
+            if (fileName == null) continue;
+            String lower = fileName.toString().toLowerCase(Locale.ROOT);
+            if (lower.startsWith("kompile-local-runtime") && lower.endsWith(".jar")
+                    && Files.isRegularFile(path)) {
+                return path.toAbsolutePath().normalize();
+            }
+        }
+        return null;
+    }
+
+    private static boolean isMainAvailableOnClasspath() {
+        ClassLoader cl = PipelineSubprocessLauncher.class.getClassLoader();
+        if (cl == null) return false;
+        String resource = PipelineServingSubprocessMain.class.getName().replace('.', '/') + ".class";
+        return cl.getResource(resource) != null;
+    }
+
+    private static boolean hasNd4jBackendOnClasspath() {
+        ClassLoader cl = PipelineSubprocessLauncher.class.getClassLoader();
+        return cl != null && cl.getResource(BACKEND_SERVICE_RESOURCE) != null;
+    }
+
+    private void addDistributionCandidates(
+            List<Path> candidates, String name, String directory, String installDir) {
         if (installDir != null && !installDir.isBlank()) {
             candidates.add(Path.of(installDir).resolve(directory).resolve(name));
         }
@@ -254,9 +340,17 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
         }
     }
 
-    record LauncherArtifact(Path path, boolean nativeExecutable) {
+    record LauncherArtifact(Path path, boolean nativeExecutable, boolean classpathMode, String classpath) {
         LauncherArtifact {
             path = path.toAbsolutePath().normalize();
+        }
+
+        LauncherArtifact(Path path, boolean nativeExecutable) {
+            this(path, nativeExecutable, false, null);
+        }
+
+        static LauncherArtifact forClasspath(Path anchorJar, String classpath) {
+            return new LauncherArtifact(anchorJar, false, true, classpath);
         }
     }
 }

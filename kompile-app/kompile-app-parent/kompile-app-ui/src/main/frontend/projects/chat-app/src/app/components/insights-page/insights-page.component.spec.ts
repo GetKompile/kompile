@@ -729,4 +729,65 @@ describe('InsightsPageComponent', () => {
     expect(reads()).toBe(1);
     fixture.destroy();
   }));
+
+  it('renders structured dashboard data in the Dashboard tab and navigates on summary card click', fakeAsync(() => {
+    chatService.getDashboardReport.and.callFake((topic?: string) => {
+      if (topic === 'tests') {
+        return of({
+          ok: true,
+          command: '/dashboard tests',
+          status: 'COMPLETED',
+          text: 'Tests: 2 modules; 100% passing\n\nmodule       latest   tests    took\nkompile-cli  pass     42/42    12s\n',
+          data: { menu: 'dashboard', topic: 'tests', headline: 'Tests: 2 modules; 100% passing' }
+        });
+      }
+      return of({
+        ok: true,
+        command: '/dashboard summary',
+        status: 'COMPLETED',
+        text: 'Judge: 4 checks\nTests: 2 modules; 100% passing\n',
+        data: {
+          menu: 'dashboard',
+          topic: 'summary',
+          scope: 'all project sessions',
+          summaryCards: [
+            { topic: 'judge', label: 'Judge', headline: '4 checks' },
+            { topic: 'tests', label: 'Tests', headline: '2 modules; 100% passing' }
+          ]
+        }
+      });
+    });
+
+    create({ topic: 'dashboard' });
+    fixture.detectChanges();
+    expect(chatService.getDashboardReport).toHaveBeenCalledWith('summary', undefined, undefined, undefined);
+    const cards = fixture.nativeElement.querySelectorAll('[data-testid="dash-summary-grid"] .dr-summary-card');
+    expect(cards.length).toBe(2);
+
+    (cards[1] as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(chatService.getDashboardReport).toHaveBeenCalledWith('tests', undefined, undefined, undefined);
+    expect(fixture.nativeElement.querySelector('[data-testid="dash-table"]')).not.toBeNull();
+    fixture.destroy();
+  }));
+
+  it('supports combinable quota mode, subagent grouping, presets, and session ID forwarding in the Cost & Usage tab', fakeAsync(() => {
+    create({ topic: 'cost' });
+    fixture.detectChanges();
+    const cmp = fixture.componentInstance;
+
+    click('cost-preset-quota-subagents');
+    expect(cmp.costSpan).toBe('7d');
+    expect(cmp.costQuota).toBeTrue();
+    expect(cmp.costBy).toBe('subagent');
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d quota --by subagent', undefined, undefined);
+
+    click('cost-preset-quota-models');
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d quota --by model', undefined, undefined);
+
+    cmp.costSession = 'sess-123';
+    cmp.runCostQuery();
+    expect(chatService.getCostReport).toHaveBeenCalledWith('7d quota --by model --session sess-123', 'sess-123', undefined);
+    fixture.destroy();
+  }));
 });

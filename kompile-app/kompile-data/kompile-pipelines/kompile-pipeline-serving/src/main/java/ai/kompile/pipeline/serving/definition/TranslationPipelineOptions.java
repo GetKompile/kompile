@@ -15,7 +15,8 @@ import java.util.Set;
 /** Non-secret, text-only translation options shared by authoring and host execution. */
 public final class TranslationPipelineOptions {
     static final Set<String> PROCESSOR_FIELDS = Set.of(
-            "type", "operation", "provider", "modelId", "modelSource", "timeoutMinutes", "translation");
+            "type", "operation", "provider", "modelId", "modelSource", "timeoutMinutes", "translation",
+            "promptCacheKey", "promptCacheRetention");
     private static final Set<String> TRANSLATION_FIELDS = Set.of(
             "sourceId", "sourceLanguage", "targetLanguage", "maxCharsPerRequest", "maxResponseChars",
             "maxOutputChars", "preserveTerms", "domainHint", "customInstructions", "failurePolicy");
@@ -39,6 +40,12 @@ public final class TranslationPipelineOptions {
         fields(processor, PROCESSOR_FIELDS);
         string(processor, "provider", false);
         string(processor, "modelId", false);
+        string(processor, "promptCacheKey", false);
+        String retention = string(processor, "promptCacheRetention", false);
+        if (retention != null && !PipelineDefinitionValidator.PROMPT_CACHE_RETENTIONS
+                .contains(retention.strip().toLowerCase(java.util.Locale.ROOT))) {
+            throw invalid("promptCacheRetention must be one of none, short, or long");
+        }
         if (processor.containsKey("modelSource") && !"chat".equals(processor.get("modelSource"))) {
             throw invalid("modelSource must be chat");
         }

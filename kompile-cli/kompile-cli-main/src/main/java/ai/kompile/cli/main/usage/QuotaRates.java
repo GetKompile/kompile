@@ -445,7 +445,12 @@ public final class QuotaRates {
         return !Double.isFinite(error) || rate >= SIGNIFICANT * error;
     }
 
-    /** Runs of readings with no reset between them; readings at the same instant as the one before are dropped. */
+    /**
+     * Runs of readings with no reset between them; readings at the same instant as the one before are dropped.
+     * Small downward ticks while {@code resetsAt} stays unchanged (e.g. fractional replenishment or estimation
+     * jitter on Gemini's windows) stay in the same segment rather than fragmenting the window into dozens of
+     * offset-heavy slices.
+     */
     private static List<List<Point>> segments(List<Point> points) {
         List<List<Point>> segments = new ArrayList<>();
         List<Point> current = new ArrayList<>();
@@ -453,7 +458,10 @@ public final class QuotaRates {
             if (!current.isEmpty()) {
                 Point last = current.get(current.size() - 1);
                 if (!point.at().isAfter(last.at())) continue;
-                if (point.used() < last.used() || resetBetween(last, point)) {
+                boolean sameReset = last.resetsAt() != null && point.resetsAt() != null && !resetBetween(last, point);
+                boolean dropped = point.used() < last.used()
+                        && (!sameReset || (last.used() - point.used() >= 5.0 && point.used() <= last.used() * 0.5));
+                if (dropped || resetBetween(last, point)) {
                     segments.add(current);
                     current = new ArrayList<>();
                 }
@@ -468,13 +476,16 @@ public final class QuotaRates {
                                  String window, Instant entriesFrom) {
         Design design = new Design();
         int cursor = 0;
+        Set<Instant> anchoredWindows = new LinkedHashSet<>();
         for (List<Point> segment : segments) {
             Point first = segment.get(0);
             String offset = OFFSET + design.offsets.size();
             boolean used = false;
             // The window stood at 0% when it began: the usage from then to the first reading reaches it.
+            // Only the first segment of a given reset period is anchored at 0% (never a mid-window split).
             Instant began = entriesFrom == null ? null : began(window, first.resetsAt());
-            boolean anchored = began != null && !began.isBefore(entriesFrom) && began.isBefore(first.at());
+            boolean anchored = began != null && !began.isBefore(entriesFrom) && began.isBefore(first.at())
+                    && anchoredWindows.add(began);
             Map<String, Double> sinceStart = new LinkedHashMap<>();
             if (anchored) {
                 for (Entry entry : charged) {

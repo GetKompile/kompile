@@ -214,6 +214,13 @@ public final class WebHarnessControls implements AutoCloseable {
         };
     }
 
+    private volatile long lastProgressNanos = System.nanoTime();
+
+    /** Records harness output/activity so an explicit timeout bounds stalls rather than active work. */
+    void noteActivity() {
+        lastProgressNanos = System.nanoTime();
+    }
+
     String run(AgenticChatLoop loop, BackgroundProcessManager processes, String sessionId,
                String initialPrompt, long timeoutMs, AtomicBoolean cancel, Turn turn,
                ProcessControl processControl, Consumer<HeadlessRunEvent> events) throws Exception {
@@ -235,7 +242,7 @@ public final class WebHarnessControls implements AutoCloseable {
         var monitorMessages = new java.util.HashMap<String, String>();
         var requestIds = new HashSet<String>();
         var dirty = new AtomicBoolean(true);
-        Runnable changed = () -> dirty.set(true);
+        Runnable changed = () -> { noteActivity(); dirty.set(true); };
         // The CLI's own process panel, headless: it never draws, since stdout carries JSONL.
         var panel = new StatusBar(tasks, processes, null, null, new Object(), true);
         // A child that stops reporting wakes the model like a finished one, so it can cancel it itself.
@@ -280,7 +287,8 @@ public final class WebHarnessControls implements AutoCloseable {
         var executor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "web-harness-turn"); t.setDaemon(true); return t;
         });
-        long deadline = timeoutMs > 0 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs) : Long.MAX_VALUE;
+        long timeoutNanos = timeoutMs > 0 ? TimeUnit.MILLISECONDS.toNanos(timeoutMs) : 0L;
+        noteActivity();
         Future<String> active = null;
         long lastActivityNanos = 0;
         long turnId = 0;
@@ -370,7 +378,7 @@ public final class WebHarnessControls implements AutoCloseable {
         try {
             while (!closed) {
                 if (cancel.get() || Thread.currentThread().isInterrupted()) throw new InterruptedException("Live run cancelled");
-                if (System.nanoTime() >= deadline) return null;
+                if (timeoutNanos > 0 && System.nanoTime() - lastProgressNanos >= timeoutNanos) return null;
                 if (inputFailure != null) throw inputFailure;
                 Runnable callback;
                 while ((callback = callbacks.poll()) != null) callback.run();
@@ -502,11 +510,21 @@ public final class WebHarnessControls implements AutoCloseable {
                         }
                     }
                 }
+                boolean hasActiveWork = children.hasPendingWork()
+                        || processes.listAll().stream().anyMatch(p -> !p.isVirtual() && p.isRunning())
+                        || owesSharedWake(shared);
+                if (hasActiveWork) {
+                    noteActivity();
+                }
                 // Output callbacks can arrive per line: avoid rereading every log at 50 Hz.
-                if (dirty.get() && System.nanoTime() - lastActivityNanos >= TimeUnit.MILLISECONDS.toNanos(250)) {
+                // Also emit a periodic activity heartbeat every 15s while live background/child
+                // work is running so the web server distinguishes active work from a hung run.
+                long nowNanos = System.nanoTime();
+                if ((dirty.get() && nowNanos - lastActivityNanos >= TimeUnit.MILLISECONDS.toNanos(250))
+                        || (hasActiveWork && nowNanos - lastActivityNanos >= TimeUnit.SECONDS.toNanos(15))) {
                     dirty.set(false);
                     activity(events, sessionId, tasks, processes, processControl, children, active != null, true);
-                    lastActivityNanos = System.nanoTime();
+                    lastActivityNanos = nowNanos;
                 }
                 Thread.sleep(20);
             }

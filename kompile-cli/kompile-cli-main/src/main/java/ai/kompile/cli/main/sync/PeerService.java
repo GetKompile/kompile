@@ -299,7 +299,7 @@ public final class PeerService {
                         PeerTls.serverContext(identity.resolve("identity.p12"), identity.resolve("password")),
                         tokenSecret,
                         () -> handler(mounts, components, coordination, judge, delete, allowArtifacts,
-                                allowModels, allowSearch, searchableComponents, writeLock, null, null),
+                                allowModels, allowSearch, searchableComponents, writeLock, null, null, workDir),
                         discoverySupplier);
             } catch (BindException bindErr) {
                 throw new IOException("Port " + requestedPort + " is already in use (another peer listener or process is already bound to it). Stop the existing process or choose another port.", bindErr);
@@ -700,10 +700,21 @@ public final class PeerService {
             ReentrantLock writeLock,
             Function<JsonNode, ObjectNode> advisoryJudge,
             PeerModelHandler.ChatExecutor modelExecutor) {
+        return handler(mounts, components, coordination, allowJudge, allowDelete, allowArtifacts,
+                allowModels, allowSearch, searchableComponents, writeLock, advisoryJudge, modelExecutor, null);
+    }
+    static Function<JsonNode, ObjectNode> handler(SyncPaths mounts, List<String> components,
+            CoordinationStateManager coordination, boolean allowJudge, boolean allowDelete, boolean allowArtifacts,
+            boolean allowModels, boolean allowSearch, List<String> searchableComponents,
+            ReentrantLock writeLock,
+            Function<JsonNode, ObjectNode> advisoryJudge,
+            PeerModelHandler.ChatExecutor modelExecutor,
+            Path fallbackProjectDir) {
         List<String> effectiveSearchable = searchableComponents == null ? components : List.copyOf(searchableComponents);
         ReentrantLock effectiveLock = writeLock != null ? writeLock : new ReentrantLock();
+        Path projectDir = coordination != null ? coordination.getProjectRoot() : fallbackProjectDir;
         Function<JsonNode, ObjectNode> effectiveJudge = advisoryJudge != null ? advisoryJudge : request -> {
-            try { return judge(request, coordination.getProjectRoot()); } catch (Exception e) { return SyncProtocol.error(request.path("id").asInt(), "Judge unavailable or failed."); }
+            try { return judge(request, projectDir); } catch (Exception e) { return SyncProtocol.error(request.path("id").asInt(), "Judge unavailable or failed."); }
         };
         abstract class SessionHandler implements Function<JsonNode, ObjectNode>, AutoCloseable { }
         return new SessionHandler() {
@@ -731,7 +742,7 @@ public final class PeerService {
                     }
                     if (PeerSearchHandler.isSearchOp(op)) {
                         if (search == null) search = new PeerSearchHandler(
-                                mounts, coordination != null ? coordination.getProjectRoot() : null, effectiveSearchable, allowSearch);
+                                mounts, projectDir, effectiveSearchable, allowSearch);
                         return search.handle(request);
                     }
                     switch (op) {
@@ -998,7 +1009,7 @@ public final class PeerService {
             peers.validateBaselineMounts(name, scope, identity);
             var remote = session.remoteInventory(SyncScope.GLOBAL, components);
             for (var entries : remote.values()) for (var entry : entries) mounts.resolve(entry);
-            var plan = session.computePlan(delete);
+            var plan = SyncCommand.autoResolveMemoryIndexConflict(session.computePlan(delete), mounts);
             String conflict = args.path("conflict").asText("abort");
             if (!List.of("abort", "local", "remote").contains(conflict)) throw new IllegalArgumentException("Invalid conflict policy.");
             if (plan.hasConflicts() && !"abort".equals(conflict)) plan = SyncCommand.resolveConflicts(plan, "remote".equals(conflict), delete);
@@ -1018,7 +1029,7 @@ public final class PeerService {
                         mounts.checkUnchanged(entry, SyncCommand.plannedLocalHash(selected, entry)); mounts.delete(entry);
                     }
                 }, direction, delete);
-                SyncCommand.saveBaseline(plan, direction, delete, baseline, name, scope, peers, identity);
+                SyncCommand.reconcileMemoriesAfterApply(plan, mounts, direction, delete, baseline, name, scope, peers, identity);
             }
             return result.put("warning", "Selected snapshots may contain secrets. Close writers first: files are replaced, not merged. Active session judge controls are never transferred.");
         }
@@ -1132,6 +1143,12 @@ public final class PeerService {
         if (remotePayload.has("installedPlugins") && remotePayload.path("installedPlugins").isArray()) {
             peerRecord.set("remoteInstalledPlugins", remotePayload.path("installedPlugins").deepCopy());
         }
+        if (remotePayload.has("components") && remotePayload.path("components").isArray()) {
+            peerRecord.set("remoteComponents", remotePayload.path("components").deepCopy());
+        }
+        if (remotePayload.has("searchableComponents") && remotePayload.path("searchableComponents").isArray()) {
+            peerRecord.set("remoteSearchableComponents", remotePayload.path("searchableComponents").deepCopy());
+        }
     }
 
     private static void copyPeerBackendMetadata(ObjectNode peerRecord, ObjectNode target) {
@@ -1143,7 +1160,8 @@ public final class PeerService {
         if (peerRecord.has("remoteAllowArtifacts")) {
             target.put("remoteAllowArtifacts", peerRecord.path("remoteAllowArtifacts").asBoolean(false));
         }
-        for (String arrField : List.of("remoteInstalledArtifacts", "remoteInstalledBackends", "remoteInstalledPlugins")) {
+        for (String arrField : List.of("remoteInstalledArtifacts", "remoteInstalledBackends",
+                "remoteInstalledPlugins", "remoteComponents", "remoteSearchableComponents")) {
             if (peerRecord.has(arrField) && peerRecord.path(arrField).isArray()) {
                 target.set(arrField, peerRecord.path(arrField).deepCopy());
             }

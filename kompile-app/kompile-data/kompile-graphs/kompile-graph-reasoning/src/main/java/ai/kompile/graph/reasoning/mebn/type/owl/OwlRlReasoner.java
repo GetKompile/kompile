@@ -132,16 +132,19 @@ public final class OwlRlReasoner implements OwlReasoner {
 
         mapFacts(facts, ontology, inferredTypes, inconsistencies);
         mergeInferredTypes(inferredTypes, computeTypeEntailments(workingGraph, ontology));
+        Map<String, Map<String, Double>> inferredFuzzyTypes =
+                computeFuzzyTypeEntailments(workingGraph, ontology, inferredTypes);
 
         // Also scan for cax-dw violations using a direct KB-level check:
         // The FOL engine's grounding may not always surface violated falsehood consequents
         // as Type_ atoms, so we run an independent disjointness scan here.
         detectDisjointViolations(graph, ontology, inferredTypes, inconsistencies);
 
-        log.info("OWL RL result: {} transitive edges, {} inferred types, {} inconsistencies",
-                transitiveRelations.size(), inferredTypeCount(inferredTypes), inconsistencies.size());
+        log.info("OWL RL result: {} transitive edges, {} inferred types, {} fuzzy types, {} inconsistencies",
+                transitiveRelations.size(), inferredTypeCount(inferredTypes),
+                inferredFuzzyTypes.values().stream().mapToInt(Map::size).sum(), inconsistencies.size());
 
-        return OwlRlResult.ofMultiTypes(transitiveRelations, inferredTypes, inconsistencies);
+        return OwlRlResult.ofWithFuzzyTypes(transitiveRelations, inferredTypes, inferredFuzzyTypes, inconsistencies);
     }
 
     // ─── BFS transitive closure ───────────────────────────────────────────────────
@@ -377,6 +380,106 @@ public final class OwlRlReasoner implements OwlReasoner {
             }
         }
         return inferred;
+    }
+
+    /**
+     * Propagate graded (fuzzy) type memberships through OWL-RL class hierarchy ({@code cax-sco} /
+     * {@code cls-oo}) and property domain/range ({@code prp-dom} / {@code prp-rng}) axioms using
+     * Gödel supremum ({@code max} across derivation paths). Crisp asserted memberships stay crisp
+     * and are never duplicated here; crisp OWL entailments enter at degree {@code 1.0} alongside
+     * soft entailments propagated from {@link ai.kompile.graph.reasoning.model.FuzzyTypeMembership}s.
+     */
+    private Map<String, Map<String, Double>> computeFuzzyTypeEntailments(
+            ReasoningGraph graph,
+            OwlOntology ontology,
+            Map<String, List<String>> crispInferred) {
+        Map<String, Set<String>> edges = classEntailmentEdges(ontology);
+        Map<String, Map<String, Double>> inferred = new LinkedHashMap<>();
+
+        // Seed crisp OWL entailments at degree 1.0.
+        for (Map.Entry<String, List<String>> entry : crispInferred.entrySet()) {
+            Map<String, Double> target = inferred.computeIfAbsent(entry.getKey(), ignored -> new LinkedHashMap<>());
+            for (String classIri : entry.getValue()) {
+                target.merge(classIri, 1.0, Math::max);
+            }
+        }
+
+        // Collect crisp asserted class IRIs per entity so we only record inferred superclasses/candidates.
+        Map<String, Set<String>> crispAsserted = new LinkedHashMap<>();
+        for (var entity : graph.entities()) {
+            Set<String> asserted = new LinkedHashSet<>();
+            for (String membership : entity.typeMemberships()) {
+                String classIri = resolveClassIri(membership, ontology);
+                if (classIri != null && !classIri.isBlank()) {
+                    asserted.add(classIri);
+                }
+            }
+            crispAsserted.put(entity.id(), asserted);
+
+            // Propagate every soft (non-asserted) fuzzy membership up subClassOf / equivalentClass.
+            for (var fuzzy : entity.fuzzyTypeMemberships()) {
+                if (fuzzy.asserted() || fuzzy.degree() <= 0.0) continue;
+                String seedIri = resolveClassIri(fuzzy.type(), ontology);
+                if (seedIri == null || seedIri.isBlank()) continue;
+                Set<String> closure = closeClassTypes(Set.of(seedIri), ontology);
+                for (String classIri : closure) {
+                    if (asserted.contains(classIri)) continue;
+                    inferred.computeIfAbsent(entity.id(), ignored -> new LinkedHashMap<>())
+                            .merge(classIri, fuzzy.degree(), Math::max);
+                }
+            }
+        }
+
+        // Propagate soft relation confidence via prp-dom / prp-rng when relation confidence < 1.0.
+        Map<String, Set<OwlObjectProperty>> entailedByType = new HashMap<>();
+        for (GraphRelation rel : graph.relations()) {
+            double conf = Double.isFinite(rel.confidence()) ? Math.max(0.0, Math.min(1.0, rel.confidence())) : 0.0;
+            if (conf <= 0.0) continue;
+            String type = rel.type() == null ? "" : rel.type();
+            for (OwlObjectProperty prop : entailedByType.computeIfAbsent(type,
+                    relationType -> entailedProperties(relationType, ontology))) {
+                if (prop.domainClassIri() != null) {
+                    propagateFuzzySeed(inferred, crispAsserted, rel.sourceId(),
+                            resolveClassIri(prop.domainClassIri(), ontology), conf, edges, ontology);
+                }
+                if (prop.rangeClassIri() != null) {
+                    propagateFuzzySeed(inferred, crispAsserted, rel.targetId(),
+                            resolveClassIri(prop.rangeClassIri(), ontology), conf, edges, ontology);
+                }
+            }
+        }
+        inferred.values().removeIf(Map::isEmpty);
+        return inferred;
+    }
+
+    private void propagateFuzzySeed(
+            Map<String, Map<String, Double>> inferred,
+            Map<String, Set<String>> crispAsserted,
+            String entityId,
+            String seedClassIri,
+            double degree,
+            Map<String, Set<String>> edges,
+            OwlOntology ontology) {
+        if (entityId == null || seedClassIri == null || seedClassIri.isBlank() || degree <= 0.0) return;
+        Set<String> asserted = crispAsserted.getOrDefault(entityId, Set.of());
+        Set<String> closure = new LinkedHashSet<>();
+        Deque<String> queue = new ArrayDeque<>();
+        closure.add(seedClassIri);
+        queue.add(seedClassIri);
+        while (!queue.isEmpty()) {
+            String current = queue.poll();
+            for (String next : edges.getOrDefault(current, Set.of())) {
+                String nextIri = resolveClassIri(next, ontology);
+                if (nextIri != null && closure.add(nextIri)) {
+                    queue.add(nextIri);
+                }
+            }
+        }
+        for (String classIri : closure) {
+            if (asserted.contains(classIri)) continue;
+            inferred.computeIfAbsent(entityId, ignored -> new LinkedHashMap<>())
+                    .merge(classIri, degree, Math::max);
+        }
     }
 
     private void addDomainRangeTypeEntailments(ReasoningGraph graph,

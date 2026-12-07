@@ -2,6 +2,7 @@ package ai.kompile.cli.main.extensions.tools;
 
 import ai.kompile.cli.main.chat.tools.*;
 import ai.kompile.cli.main.chat.tools.grounding.*;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.plugin.api.CliExtensionDescriptor;
 import ai.kompile.cli.plugin.api.CliToolDescriptor;
 
@@ -39,11 +40,30 @@ public final class BuiltinToolExtensions {
         private static final CliExtensionDescriptor DESCRIPTOR = BuiltinToolExtensions.descriptor("builtin.knowledge", Set.of("knowledge.local"),
                 tools("knowledge.local", "knowledge_search", "knowledge_status", "rag_search", "graph_search"));
         @Override public CliExtensionDescriptor descriptor() { return DESCRIPTOR; }
+        @Override public Set<String> omittedTools(ToolExtensionContext context) {
+            if (InstalledCliExtensions.isLocalRuntimePresent()) {
+                return Set.of();
+            }
+            boolean hasRemoteApp = context != null && context.baseUrl() != null && !context.baseUrl().isBlank();
+            boolean hasGraphApp = context != null && context.effectiveGraphAppBaseUrl() != null;
+            if (!hasRemoteApp && hasGraphApp) {
+                // Only Contextual Intelligence (:8083) is running: expose GraphRAG QA (graph_search)
+                // without mounting full-app vector/RAG tools that :8083 does not serve.
+                return Set.of("knowledge_search", "knowledge_status", "rag_search");
+            }
+            return Set.of();
+        }
         @Override public List<ToolContribution> createTools(ToolExtensionContext c) {
-            return List.of(plain(new KnowledgeSearchCliTool(c.baseUrl(), c.objectMapper())),
-                    plain(new KnowledgeStatusCliTool(c.baseUrl(), c.objectMapper())),
-                    plain(new RagSearchTool(c.baseUrl(), c.objectMapper())),
-                    plain(new GraphRagSearchTool(c.baseUrl(), c.objectMapper())));
+            boolean localRuntime = InstalledCliExtensions.isLocalRuntimePresent();
+            boolean hasRemoteApp = c.baseUrl() != null && !c.baseUrl().isBlank();
+            List<ToolContribution> tools = new ArrayList<>();
+            if (localRuntime || hasRemoteApp) {
+                tools.add(plain(new KnowledgeSearchCliTool(c.baseUrl(), c.objectMapper())));
+                tools.add(plain(new KnowledgeStatusCliTool(c.baseUrl(), c.objectMapper())));
+                tools.add(plain(new RagSearchTool(c.baseUrl(), c.objectMapper())));
+            }
+            tools.add(plain(new GraphRagSearchTool(c.effectiveGraphAppBaseUrl(), c.objectMapper())));
+            return List.copyOf(tools);
         }
     }
 
@@ -52,21 +72,50 @@ public final class BuiltinToolExtensions {
         private static final CliExtensionDescriptor DESCRIPTOR = BuiltinToolExtensions.descriptor("builtin.graph",
                 Set.of("graph.local", "graph.learning"), graphTools());
         @Override public CliExtensionDescriptor descriptor() { return DESCRIPTOR; }
+        @Override public Set<String> omittedTools(ToolExtensionContext context) {
+            boolean hasRemote = context != null && context.effectiveGraphAppBaseUrl() != null;
+            if (InstalledCliExtensions.isLocalRuntimePresent()) {
+                return Set.of();
+            }
+            return hasRemote
+                    ? Set.of("graph_reasoning_query")
+                    : Set.of("graph_psl", "graph_reasoning_query", "graph_extraction");
+        }
         @Override public List<ToolContribution> createTools(ToolExtensionContext c) {
             var m = c.objectMapper();
-            var url = c.baseUrl();
-            return List.of(plain(new GraphAggregateTool(url, m)), plain(new GraphForecastTool(url, m)),
-                    plain(new GraphCentralityTool(url, m)), plain(new KnowledgeGraphTool(url, m)),
-                    plain(new AskGraphQueryTool(url, m)), plain(new AskGraphVerifyTool(url, m)),
-                    plain(new AskGraphAssertTool(url, m)), plain(new AskGraphRetractTool(url, m)),
-                    plain(new AskGraphMebnTool(url, m)), plain(new AskGraphExplainTool(url, m)),
-                    plain(new AskGraphFusedTool(url, m)), plain(new AskGraphSynthesizeTool(url, m)),
-                    plain(new AskGraphSubscribeTool(url, m)), plain(new GraphReasonTool(url, m)),
-                    plain(new GraphImportTool(c.graphBaseUrl(), m)), plain(new GraphExportTool(c.graphBaseUrl(), m)),
-                    plain(new ProcessMiningCliTool(url, m)), plain(new AskGraphClaimTool(url, m)),
-                    plain(new GraphReasoningQueryTool(c.graphBaseUrl(), m)), plain(new GraphBayesTool(url, m)),
-                    guarded(new GraphEmbeddingsTool(url, m)), plain(new GraphSimulateTool(url, m)),
-                    plain(new GraphPslTool(m)));
+            var url = c.effectiveGraphAppBaseUrl();
+            var graphUrl = c.effectiveGraphServiceBaseUrl();
+            boolean localRuntime = InstalledCliExtensions.isLocalRuntimePresent();
+            List<ToolContribution> tools = new ArrayList<>();
+            tools.add(plain(new GraphAggregateTool(url, m)));
+            tools.add(plain(new GraphForecastTool(url, m)));
+            tools.add(plain(new GraphCentralityTool(url, m)));
+            tools.add(plain(new KnowledgeGraphTool(url, m)));
+            tools.add(plain(new AskGraphQueryTool(url, m)));
+            tools.add(plain(new AskGraphVerifyTool(url, m)));
+            tools.add(plain(new AskGraphAssertTool(url, m)));
+            tools.add(plain(new AskGraphRetractTool(url, m)));
+            tools.add(plain(new AskGraphMebnTool(url, m)));
+            tools.add(plain(new AskGraphExplainTool(url, m)));
+            tools.add(plain(new AskGraphFusedTool(url, m)));
+            tools.add(plain(new AskGraphSynthesizeTool(url, m)));
+            tools.add(plain(new AskGraphSubscribeTool(url, m)));
+            tools.add(plain(new GraphReasonTool(url, m)));
+            tools.add(plain(new GraphImportTool(graphUrl, m)));
+            tools.add(plain(new GraphExportTool(graphUrl, m)));
+            tools.add(plain(new ProcessMiningCliTool(url, m)));
+            tools.add(plain(new AskGraphClaimTool(url, m)));
+            if (localRuntime) {
+                tools.add(plain(new GraphReasoningQueryTool(graphUrl, m)));
+            }
+            tools.add(plain(new GraphBayesTool(url, m)));
+            tools.add(guarded(new GraphEmbeddingsTool(url, m)));
+            tools.add(plain(new GraphSimulateTool(url, m)));
+            if (localRuntime || url != null) {
+                tools.add(plain(new GraphPslTool(url, m)));
+                tools.add(plain(new GraphExtractionTool(url, m)));
+            }
+            return List.copyOf(tools);
         }
     }
 
@@ -148,7 +197,7 @@ public final class BuiltinToolExtensions {
                 "ask_graph_retract", "ask_graph_mebn", "ask_graph_explain", "ask_graph_explain_fused",
                 "ask_graph_synthesize", "ask_graph_subscribe", "graph_reason", "graph_import", "graph_export",
                 "process_mining", "ask_graph_claim", "graph_reasoning_query", "graph_bayes", "graph_simulate",
-                "graph_psl"));
+                "graph_psl", "graph_extraction"));
         result.add(new CliToolDescriptor("graph_embeddings", Set.of("graph.local"), Map.of(),
                 Map.of("invoke", Set.of("graph.learning"))));
         return List.copyOf(result);

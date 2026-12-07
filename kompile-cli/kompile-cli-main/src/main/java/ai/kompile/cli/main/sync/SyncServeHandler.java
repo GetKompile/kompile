@@ -16,10 +16,12 @@
 package ai.kompile.cli.main.sync;
 
 import ai.kompile.cli.common.registry.KompileHomeIdentity;
+import ai.kompile.cli.main.chat.tools.MemoryTool;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.List;
@@ -158,15 +160,31 @@ public final class SyncServeHandler implements AutoCloseable {
             }
             paths.write(entry, bytes);
             targetHashes.put(entry.packagePath(), actual);
+            reconcileMemoryIndexIfNeeded(entry);
             audit.accept("write " + entry.packagePath() + " (" + bytes.length + " bytes)");
         } else if ("delete".equals(action)) {
             paths.delete(entry);
             targetHashes.remove(entry.packagePath());
+            reconcileMemoryIndexIfNeeded(entry);
             audit.accept("delete " + entry.packagePath());
         } else {
             throw new IOException("unsupported apply action: " + action);
         }
         return SyncProtocol.ok(id);
+    }
+
+    private void reconcileMemoryIndexIfNeeded(SyncEntry entry) {
+        if (!SyncCatalog.MEMORIES.equals(entry.component()) || "MEMORY.md".equals(entry.relativePath())) {
+            return;
+        }
+        Path memDir = paths.componentRoot(SyncCatalog.MEMORIES);
+        MemoryTool.reconcileIndexBestEffort(memDir);
+        Path indexFile = memDir.resolve("MEMORY.md");
+        if (Files.isRegularFile(indexFile)) {
+            try {
+                targetHashes.put(SyncCatalog.MEMORIES + "/MEMORY.md", SyncSession.sha256(Files.readAllBytes(indexFile)));
+            } catch (IOException ignored) { }
+        }
     }
 
     private SyncEntry entryFrom(JsonNode request) {

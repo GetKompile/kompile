@@ -3,6 +3,7 @@ package ai.kompile.cli.main;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -93,7 +94,7 @@ class CliProcessLauncherTest {
         Files.createFile(tempDir.resolve("lib/kompile-cli.jar"));
         Path script = Files.copy(repository.resolve("kompile-dist/src/main/scripts/kompile.sh"), bin.resolve("kompile"));
         Path fakeJava = Files.writeString(tempDir.resolve("fake-java"),
-                "#!/usr/bin/env bash\nprintf 'ENV_MALLOC_ARENA_MAX=%s\\nENV_MALLOC_TRIM_THRESHOLD_=%s\\n' \"$MALLOC_ARENA_MAX\" \"$MALLOC_TRIM_THRESHOLD_\"\nprintf '%s\\n' \"$@\"\n");
+                "#!/usr/bin/env bash\nprintf 'ENV_MALLOC_ARENA_MAX=%s\\nENV_MALLOC_TRIM_THRESHOLD_=%s\\nENV_TMPDIR=%s\\n' \"$MALLOC_ARENA_MAX\" \"$MALLOC_TRIM_THRESHOLD_\" \"$TMPDIR\"\nprintf '%s\\n' \"$@\"\n");
         assertTrue(fakeJava.toFile().setExecutable(true));
         for (boolean scoped : List.of(false, true)) {
             List<String> command = scoped
@@ -115,6 +116,9 @@ class CliProcessLauncherTest {
                 assertEquals(0, process.exitValue(), output);
                 assertTrue(output.contains("ENV_MALLOC_ARENA_MAX=2\n"), output);
                 assertTrue(output.contains("ENV_MALLOC_TRIM_THRESHOLD_=131072\n"), output);
+                String expectedTmp = tempDir.toRealPath().resolve(".kompile/tmp").toString();
+                assertTrue(output.contains("ENV_TMPDIR=" + expectedTmp + "\n"), output);
+                assertTrue(output.contains("-Djava.io.tmpdir=" + expectedTmp + "\n"), output);
                 assertTrue(output.contains("-Xms64m\n"), output);
                 assertTrue(output.contains("-XX:G1PeriodicGCInterval=60000\n"), output);
                 assertTrue(output.contains("-XX:MinHeapFreeRatio=15\n"), output);
@@ -131,6 +135,29 @@ class CliProcessLauncherTest {
                 process.destroyForcibly();
             }
         }
+    }
+
+    @Test
+    void jvmLauncherPreservesLocalRuntimeCompanionOnClasspath() throws Exception {
+        Path lib = Files.createDirectories(tempDir.resolve("harness/lib"));
+        Path cliJar = Files.writeString(lib.resolve("kompile-cli.jar"), "cli");
+        Path runtimeJar = Files.writeString(lib.resolve("kompile-local-runtime.jar"), "rt");
+        String parentCp = cliJar + File.pathSeparator + runtimeJar;
+
+        CliProcessLauncher.Launcher withRuntime =
+                CliProcessLauncher.jvmLauncher(cliJar, parentCp, Map.of());
+        List<String> cmd = withRuntime.withArgs(List.of("--version"));
+        int cpIdx = cmd.indexOf("-cp");
+        assertTrue(cpIdx > 0, cmd.toString());
+        assertEquals(parentCp, cmd.get(cpIdx + 1));
+        assertEquals(MainCommand.class.getName(), cmd.get(cpIdx + 2));
+        assertFalse(cmd.contains("-jar"), cmd.toString());
+
+        CliProcessLauncher.Launcher remoteOnly =
+                CliProcessLauncher.jvmLauncher(cliJar, parentCp, Map.of("KOMPILE_CLI_REMOTE_ONLY", "1"));
+        List<String> remoteCmd = remoteOnly.withArgs(List.of("--version"));
+        assertTrue(remoteCmd.contains("-jar"), remoteCmd.toString());
+        assertFalse(remoteCmd.contains("-cp"), remoteCmd.toString());
     }
 
     @Test

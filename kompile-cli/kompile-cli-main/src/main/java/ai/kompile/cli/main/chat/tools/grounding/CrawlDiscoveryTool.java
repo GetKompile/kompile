@@ -10,6 +10,8 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import ai.kompile.cli.main.project.NativeChatModels;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -31,7 +33,7 @@ public final class CrawlDiscoveryTool implements CliTool {
 
     private final GroundingBackendClient client;
     private final ObjectMapper mapper;
-    private final LocalProjectCrawlBackend localBackend;
+    private LocalProjectCrawlBackend localBackend;
 
     public CrawlDiscoveryTool(String baseUrl, ObjectMapper mapper) {
         this(new GroundingBackendClient(baseUrl), mapper);
@@ -40,7 +42,15 @@ public final class CrawlDiscoveryTool implements CliTool {
     CrawlDiscoveryTool(GroundingBackendClient client, ObjectMapper mapper) {
         this.client = client;
         this.mapper = mapper;
-        this.localBackend = new LocalProjectCrawlBackend(mapper);
+    }
+
+    private LocalProjectCrawlBackend localBackend() {
+        LocalProjectCrawlBackend backend = this.localBackend;
+        if (backend == null) {
+            backend = new LocalProjectCrawlBackend(mapper);
+            this.localBackend = backend;
+        }
+        return backend;
     }
 
     @Override
@@ -100,10 +110,15 @@ public final class CrawlDiscoveryTool implements CliTool {
         if (!SECTIONS.contains(section)) {
             return ToolResult.error("Unknown section '" + section + "'. Valid sections: " + SECTIONS);
         }
-        // Pipeline discovery must use the folder-local resolver even when an app server is
-        // reachable; only that path can report the actual worker and project pipeline contracts.
-        if (!client.isAvailable() || "models".equals(section) || "pipelines".equals(section)) {
-            return localBackend.discover(section, context.getWorkingDirectory());
+        // Pipeline discovery uses the folder-local resolver when the local runtime is installed
+        // so it can report local worker and project pipeline contracts. On a slim remote-only
+        // harness, query the configured remote server for pipelines instead.
+        boolean localRuntime = InstalledCliExtensions.isLocalRuntimePresent();
+        if (!client.isAvailable() || "models".equals(section) || (localRuntime && "pipelines".equals(section))) {
+            if (!localRuntime) {
+                return ToolResult.error(OptionalToolAvailability.unavailableOrDefault(id()));
+            }
+            return localBackend().discover(section, context.getWorkingDirectory());
         }
 
         ObjectNode catalog = mapper.createObjectNode();
@@ -134,7 +149,7 @@ public final class CrawlDiscoveryTool implements CliTool {
             fetch(catalog, "processingCapacity", "/api/unified-crawl/processing-capacity", counts);
             fetch(catalog, "runtimeConfig", "/api/unified-crawl/runtime-config", counts);
         }
-        if (matches(section, "models")) {
+        if (matches(section, "models") && localRuntime) {
             catalog.set("models", mapper.valueToTree(
                     LocalProjectModelBootstrap.inventory(context.getWorkingDirectory())));
         }
@@ -146,7 +161,10 @@ public final class CrawlDiscoveryTool implements CliTool {
         }
 
         if (counts[0] == 0) {
-            return localBackend.discover(section, context.getWorkingDirectory());
+            if (localRuntime) {
+                return localBackend().discover(section, context.getWorkingDirectory());
+            }
+            return ToolResult.error("crawl_discover could not reach configured crawl server.");
         }
 
         Map<String, Object> metadata = new LinkedHashMap<>();

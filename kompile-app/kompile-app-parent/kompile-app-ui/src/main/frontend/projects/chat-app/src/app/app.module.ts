@@ -15,12 +15,13 @@
  */
 
 
-import { NgModule } from '@angular/core';
+import { APP_INITIALIZER, NgModule } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { BrowserModule } from '@angular/platform-browser';
 import { BrowserAnimationsModule } from '@angular/platform-browser/animations';
 import { HttpClientModule, HTTP_INTERCEPTORS } from '@angular/common/http';
 import { FormsModule, ReactiveFormsModule } from '@angular/forms';
+import { firstValueFrom } from 'rxjs';
 
 // Angular Material / CDK — the same set the monolith imported, so every
 // module-declared component keeps the directives its template already uses.
@@ -57,6 +58,7 @@ import { MatBadgeModule } from '@angular/material/badge';
 import { MatDatepickerModule } from '@angular/material/datepicker';
 import { MatNativeDateModule } from '@angular/material/core';
 
+import { ConfigService } from '@shared/services/config.service';
 import { HttpErrorInterceptor } from '@shared/services/http-error.interceptor';
 import { CURRENT_SERVICE_PERSONA, ServiceEndpointRoutingModule } from '@shared/services/service-endpoint-routing';
 import { AppRoutingModule } from './app-routing.module';
@@ -87,6 +89,8 @@ import { SourceCitationComponent } from '@shared/components/source-citation/sour
 import { ToolCallChartComponent } from '@shared/components/tool-call-chart/tool-call-chart.component';
 import { ChatModelSelectorComponent } from './components/chat-model-selector/chat-model-selector.component';
 import { CostReportComponent } from './components/cost-report/cost-report.component';
+import { DashboardReportComponent } from './components/dashboard-report/dashboard-report.component';
+import { StickyBottomScrollDirective } from './components/unified-chat/sticky-bottom-scroll.directive';
 
 /**
  * Root module of the Kompile chat app.
@@ -165,10 +169,18 @@ import { CostReportComponent } from './components/cost-report/cost-report.compon
     SourceCitationComponent,
     ToolCallChartComponent,
     ChatModelSelectorComponent,
-    CostReportComponent
+    CostReportComponent,
+    DashboardReportComponent,
+    StickyBottomScrollDirective
   ],
   providers: [
     { provide: CURRENT_SERVICE_PERSONA, useValue: 'chat' },
+    {
+      provide: APP_INITIALIZER,
+      useFactory: (config: ConfigService) => () => firstValueFrom(config.configLoaded$),
+      deps: [ConfigService],
+      multi: true
+    },
     { provide: HTTP_INTERCEPTORS, useClass: HttpErrorInterceptor, multi: true }
   ],
   bootstrap: [AppComponent]

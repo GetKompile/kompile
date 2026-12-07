@@ -42,6 +42,7 @@ import java.util.Deque;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -339,6 +340,21 @@ public class GrepTool implements CliTool {
             cmd.add("--glob");
             cmd.add("!" + ex);
         }
+        // Never descend into Antigravity's brain directory when searching a parent directory.
+        cmd.add("--glob");
+        cmd.add("!**/antigravity-cli/brain/**");
+        cmd.add("--glob");
+        cmd.add("!**/antigravity/brain/**");
+        Path dirName = dir.getFileName();
+        if (dirName != null) {
+            String lowerDir = dirName.toString().toLowerCase(Locale.ROOT);
+            if ("antigravity-cli".equals(lowerDir) || "antigravity".equals(lowerDir)) {
+                cmd.add("--glob");
+                cmd.add("!brain/**");
+                cmd.add("--glob");
+                cmd.add("!brain");
+            }
+        }
         // Project-specific git-ignored data directories (no hard-coded names).
         if (gitFilter != null) {
             for (String ex : gitFilter.excludeDirArgs(dir)) {
@@ -406,6 +422,9 @@ public class GrepTool implements CliTool {
                             return FileVisitResult.TERMINATE;
                         }
                         if (!dir.equals(traversalRoot)) {
+                            if (ToolContext.isAntigravityBrainPath(dir)) {
+                                return FileVisitResult.SKIP_SUBTREE;
+                            }
                             String name = dir.getFileName() != null ? dir.getFileName().toString() : "";
                             String rel = gitFilter.relativePath(dir, ignoreRoot);
                             if (SearchExclusions.isExcludedDir(name, includeHidden)

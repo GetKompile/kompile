@@ -22,32 +22,34 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.net.ConnectException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
  * Tool that searches the current folder's portable graph in local stdio mode,
- * or a configured kompile-app GraphRAG endpoint in managed mode. Queries ranked
- * entities and relationships; managed GLOBAL search may also return community summaries.
- * <p>
- * Uses {@link KompileBackendClient} for auto-detection, reconnection,
- * and configurable timeouts.
+ * or a configured kompile-app / Contextual Intelligence GraphRAG endpoint in managed mode.
+ * Queries ranked entities and relationships; managed GLOBAL search may also return community summaries.
  */
 public class GraphRagSearchTool implements CliTool {
 
-    private final KompileBackendClient backend;
+    private final String remoteBaseUrl;
+    private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
     private final boolean remoteConfigured;
 
     public GraphRagSearchTool(String baseUrl, ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
-        this.backend = KompileBackendClient.getInstance();
         this.remoteConfigured = baseUrl != null && !baseUrl.isBlank();
-        if (remoteConfigured) {
-            backend.setBaseUrl(baseUrl);
-        }
+        this.remoteBaseUrl = remoteConfigured ? baseUrl.replaceAll("/+$", "") : null;
+        this.httpClient = remoteConfigured
+                ? HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build()
+                : null;
     }
 
     @Override
@@ -132,11 +134,6 @@ public class GraphRagSearchTool implements CliTool {
                 return local;
             }
         }
-        if (!backend.isAvailable()) {
-            return ToolResult.error("The explicitly configured remote graph search service is unavailable at "
-                    + backend.baseUrlFor("/api/chat/graph-rag/search") + ". Remove --url to use the in-process graph.");
-        }
-
         try {
             ObjectNode request = objectMapper.createObjectNode();
             request.put("query", query);
@@ -149,10 +146,15 @@ public class GraphRagSearchTool implements CliTool {
                 request.set("factSheetId", params.get("factSheetId"));
             }
 
-            HttpResponse<String> response = backend.post(
-                    "/api/graph-rag/search",
-                    objectMapper.writeValueAsString(request),
-                    Duration.ofSeconds(30));
+            HttpRequest httpRequest = HttpRequest.newBuilder(URI.create(remoteBaseUrl + "/api/graph-rag/search"))
+                    .timeout(Duration.ofSeconds(30))
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(
+                            objectMapper.writeValueAsString(request), StandardCharsets.UTF_8))
+                    .build();
+            HttpResponse<String> response = httpClient.send(
+                    httpRequest, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
 
             if (response.statusCode() != 200) {
                 return ToolResult.error("Graph search failed (HTTP " + response.statusCode() + "): " +
@@ -163,8 +165,8 @@ public class GraphRagSearchTool implements CliTool {
             return formatResults(query, result, searchType);
 
         } catch (ConnectException e) {
-            return ToolResult.error("The explicitly configured remote graph search service became unavailable. "
-                    + "Remove --url to continue with the in-process graph. " + e.getMessage());
+            return ToolResult.error("The explicitly configured remote graph search service at " + remoteBaseUrl
+                    + " is unavailable. " + e.getMessage());
         } catch (java.net.http.HttpTimeoutException e) {
             return ToolResult.error("Graph search timed out after 30s. " +
                     "The graph query may be too broad. Try a more specific query.");

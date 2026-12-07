@@ -20,6 +20,7 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.ReminderManager;
 import ai.kompile.cli.main.sources.HarnessComponent;
+import ai.kompile.cli.main.sources.HarnessSourceConfig;
 import ai.kompile.cli.main.sources.HarnessSourceService;
 import ai.kompile.cli.main.sync.PeerSearchClient;
 import ai.kompile.cli.main.sync.SyncCatalog;
@@ -240,14 +241,14 @@ public class MemoryTool implements CliTool {
         includePeers.put("description", "For search/recall: also search registered TLS peers server-side "
                 + "without transferring memory files (default false)");
         addStringProp(props, "peer",
-                "Optional paired TLS peer name (or 'all') for search/recall/read. "
-                        + "For read, pages the memory file directly from that peer without copying it locally.");
+                "Optional paired TLS peer name (or 'all') for search/recall/list/read/write/save/forget. "
+                        + "Operates directly against that peer over TLS without local copying.");
         ObjectNode includeSources = props.putObject("include_sources");
         includeSources.put("type", "boolean");
-        includeSources.put("description", "For search/recall: also query all enabled harness sources supporting memories "
-                + "(mixing configured TLS peers, blob stores, and local dirs; default false)");
+        includeSources.put("description", "For search/recall/list/read: query enabled harness sources supporting memories "
+                + "(mixing configured TLS peers, blob stores, and local dirs; auto-enabled when autoIncludeInSearch sources exist, pass false to opt out)");
         addStringProp(props, "source",
-                "Optional configured harness source name (or 'all') for search/recall/read/write across peers, blob stores, or local dirs.");
+                "Optional configured harness source name (or 'all') for search/recall/list/read/write/save/forget across peers, blob stores, or local dirs.");
         ObjectNode staleDays = props.putObject("stale_days");
         staleDays.put("type", "integer");
         staleDays.put("minimum", 1);
@@ -318,26 +319,47 @@ public class MemoryTool implements CliTool {
         try {
             switch (action) {
                 // Flat markdown file operations
-                case "read":
-                    if (!params.path("source").asText("").isBlank()
-                            && !"all".equalsIgnoreCase(params.path("source").asText("").trim())) {
+                case "read": {
+                    String explicitSource = params.path("source").asText("").trim();
+                    if (!explicitSource.isEmpty() && !"all".equalsIgnoreCase(explicitSource)) {
                         return readSourceMemory(params, context.getWorkingDirectory());
                     }
-                    if (!params.path("peer").asText("").isBlank()) {
+                    String explicitPeer = params.path("peer").asText("").trim();
+                    if (!explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer)) {
                         return readPeerMemory(params, scope);
                     }
-                    return readMemory(memDir,
-                            sanitizeFileName(params.path("file").asText(DEFAULT_FILE)), scope);
+                    String sanitized = sanitizeFileName(params.path("file").asText(DEFAULT_FILE));
+                    if (!Files.exists(memDir.resolve(sanitized))) {
+                        if (shouldQuerySources(params)) {
+                            ToolResult remote = readFromAnySourceMemory(sanitized, context.getWorkingDirectory());
+                            if (remote != null) return remote;
+                        }
+                        if (shouldQueryPeers(params)) {
+                            ToolResult remote = readFromAnyPeerMemory(sanitized, scope);
+                            if (remote != null) return remote;
+                        }
+                    }
+                    return readMemory(memDir, sanitized, scope);
+                }
                 case "write": {
                     String file = params.path("file").asText("").trim();
                     if (file.isEmpty()) return ToolResult.error(MISSING_FLAT_FILE_ERROR);
                     String explicitSource = params.path("source").asText("").trim();
-                    if (!explicitSource.isEmpty()) {
+                    String explicitPeer = params.path("peer").asText("").trim();
+                    String targetSource = resolveWriteSource(explicitSource, explicitPeer);
+                    if (targetSource != null) {
                         if (context.isSupervisedChild()) {
                             return ToolResult.error("Delegated children cannot write directly to remote harness sources.");
                         }
-                        return writeSourceMemory(explicitSource, sanitizeFileName(file),
+                        return writeSourceMemory(targetSource, sanitizeFileName(file),
                                 params.path("content").asText(""), context.getWorkingDirectory());
+                    }
+                    if (!explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer) && !"local".equalsIgnoreCase(explicitSource)) {
+                        if (context.isSupervisedChild()) {
+                            return ToolResult.error("Delegated children cannot write directly to remote peers.");
+                        }
+                        return writePeerMemory(explicitPeer, sanitizeFileName(file),
+                                params.path("content").asText(""));
                     }
                     return writeMemory(memDir, sanitizeFileName(file),
                             params.path("content").asText(""), scope);
@@ -345,11 +367,30 @@ public class MemoryTool implements CliTool {
                 case "append": {
                     String file = params.path("file").asText("").trim();
                     if (file.isEmpty()) return ToolResult.error(MISSING_FLAT_FILE_ERROR);
+                    String explicitSource = params.path("source").asText("").trim();
+                    String explicitPeer = params.path("peer").asText("").trim();
+                    String targetSource = resolveWriteSource(explicitSource, explicitPeer);
+                    if (targetSource != null) {
+                        if (context.isSupervisedChild()) {
+                            return ToolResult.error("Delegated children cannot append directly to remote harness sources.");
+                        }
+                        return appendSourceMemory(targetSource, sanitizeFileName(file),
+                                params.path("content").asText(""), context.getWorkingDirectory());
+                    }
                     return appendMemory(memDir, sanitizeFileName(file),
                             params.path("content").asText(""), scope);
                 }
-                case "list":
-                    return listMemoryFiles(context.getWorkingDirectory());
+                case "list": {
+                    String explicitSource = params.path("source").asText("").trim();
+                    if (!explicitSource.isEmpty() && !"all".equalsIgnoreCase(explicitSource)) {
+                        return listSourceMemories(explicitSource, context.getWorkingDirectory());
+                    }
+                    String explicitPeer = params.path("peer").asText("").trim();
+                    if (!explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer)) {
+                        return listPeerMemories(explicitPeer);
+                    }
+                    return listMemoryFiles(context.getWorkingDirectory(), params);
+                }
                 case "search": {
                     int topK = boundedTopK(params.path("top_k").asInt(DEFAULT_SEARCH_RESULTS),
                             DEFAULT_SEARCH_RESULTS);
@@ -367,10 +408,42 @@ public class MemoryTool implements CliTool {
                 }
 
                 // Typed memory operations
-                case "save":
+                case "save": {
+                    String explicitSource = params.path("source").asText("").trim();
+                    String explicitPeer = params.path("peer").asText("").trim();
+                    String targetSource = resolveWriteSource(explicitSource, explicitPeer);
+                    if (targetSource != null) {
+                        if (context.isSupervisedChild()) {
+                            return ToolResult.error("Delegated children cannot save directly to remote harness sources.");
+                        }
+                        return saveRemoteTypedMemory(targetSource, null, params, context.getWorkingDirectory());
+                    }
+                    if (!explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer) && !"local".equalsIgnoreCase(explicitSource)) {
+                        if (context.isSupervisedChild()) {
+                            return ToolResult.error("Delegated children cannot save directly to remote peers.");
+                        }
+                        return saveRemoteTypedMemory(null, explicitPeer, params, context.getWorkingDirectory());
+                    }
                     return saveTypedMemory(memDir, params, scope, context.getSessionId());
-                case "forget":
+                }
+                case "forget": {
+                    String explicitSource = params.path("source").asText("").trim();
+                    String explicitPeer = params.path("peer").asText("").trim();
+                    String targetSource = resolveWriteSource(explicitSource, explicitPeer);
+                    if (targetSource != null) {
+                        if (context.isSupervisedChild()) {
+                            return ToolResult.error("Delegated children cannot delete memories from remote harness sources.");
+                        }
+                        return forgetRemoteMemory(targetSource, null, params, context.getWorkingDirectory());
+                    }
+                    if (!explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer) && !"local".equalsIgnoreCase(explicitSource)) {
+                        if (context.isSupervisedChild()) {
+                            return ToolResult.error("Delegated children cannot delete memories from remote peers.");
+                        }
+                        return forgetRemoteMemory(null, explicitPeer, params, context.getWorkingDirectory());
+                    }
                     return forgetTypedMemory(memDir, params, scope, context.getSessionId());
+                }
                 case "recall": {
                     ToolResult localResult = recallTypedMemory(memDir, params, scope, context.getWorkingDirectory());
                     if (!localResult.isError()) {
@@ -558,6 +631,10 @@ public class MemoryTool implements CliTool {
     }
 
     private ToolResult listMemoryFiles(Path workDir) {
+        return listMemoryFiles(workDir, MAPPER.createObjectNode().put("include_sources", false));
+    }
+
+    private ToolResult listMemoryFiles(Path workDir, JsonNode params) {
         StringBuilder sb = new StringBuilder();
 
         Path projectDir = workDir.resolve(".kompile").resolve(MEMORY_DIR);
@@ -568,7 +645,15 @@ public class MemoryTool implements CliTool {
         sb.append("\nGlobal memory (").append(globalDir).append("):\n");
         listDir(globalDir, sb);
 
-        return ToolResult.success("memory: list", sb.toString(), Map.of());
+        Map<String, Object> meta = new LinkedHashMap<>();
+        if (shouldQueryPeers(params)) {
+            appendPeerMemoryList(sb, meta);
+        }
+        if (shouldQuerySources(params)) {
+            appendSourceMemoryList(sb, workDir, meta);
+        }
+
+        return ToolResult.success("memory: list", sb.toString(), meta);
     }
 
     private void listDir(Path dir, StringBuilder sb) {
@@ -678,8 +763,362 @@ public class MemoryTool implements CliTool {
     }
 
     private static boolean shouldQuerySources(JsonNode params) {
-        return params.path("include_sources").asBoolean(false)
-                || !params.path("source").asText("").trim().isEmpty();
+        if (!params.path("source").asText("").trim().isEmpty()) {
+            return true;
+        }
+        if (params.has("include_sources")) {
+            return params.path("include_sources").asBoolean(false);
+        }
+        if (shouldQueryPeers(params)) {
+            return false;
+        }
+        return hasAutoMemorySources();
+    }
+
+    private static boolean hasAutoMemorySources() {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) {
+                return false;
+            }
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            for (HarnessSourceConfig.SourceEntry se : cfg.sources.values()) {
+                if (se != null && se.enabled && se.autoIncludeInSearch && se.allowsRead()
+                        && se.componentSet().contains(HarnessComponent.MEMORIES)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to local-only when config cannot be read.
+        }
+        return false;
+    }
+
+    private ToolResult readFromAnySourceMemory(String file, Path workDir) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) {
+                return null;
+            }
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            HarnessSourceService svc = new HarnessSourceService(home, workDir);
+            for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
+                HarnessSourceConfig.SourceEntry se = e.getValue();
+                if (se == null || !se.enabled || !se.allowsRead()
+                        || !se.componentSet().contains(HarnessComponent.MEMORIES)) {
+                    continue;
+                }
+                try {
+                    ObjectNode resp = svc.read(e.getKey(), HarnessComponent.MEMORIES, file, 1, 2000);
+                    Map<String, Object> meta = new LinkedHashMap<>();
+                    meta.put("source", e.getKey());
+                    meta.put("sourceType", resp.path("sourceType").asText(""));
+                    meta.put("file", file);
+                    meta.put("totalLines", resp.path("totalLines").asInt());
+                    meta.put("truncated", resp.path("truncated").asBoolean(false));
+                    return ToolResult.success("memory [source:" + e.getKey() + "]: " + file,
+                            resp.path("content").asText(""), meta);
+                } catch (Exception ignored) {
+                    // Try next configured source.
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to local not-found response.
+        }
+        return null;
+    }
+
+    private ToolResult readFromAnyPeerMemory(String file, String scope) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            for (String peerName : PeerSearchClient.listTlsPeers(home)) {
+                try {
+                    ObjectNode resp = PeerSearchClient.readFromPeer(
+                            home, peerName, SyncCatalog.MEMORIES, file, scope, 1, 2000);
+                    Map<String, Object> meta = new LinkedHashMap<>();
+                    meta.put("peer", peerName);
+                    meta.put("file", file);
+                    meta.put("scope", resp.path("scope").asText(scope));
+                    meta.put("totalLines", resp.path("totalLines").asInt());
+                    meta.put("truncated", resp.path("truncated").asBoolean(false));
+                    return ToolResult.success("memory [peer:" + peerName + "]: " + file,
+                            resp.path("content").asText(""), meta);
+                } catch (IOException ignored) {
+                    // Try next peer.
+                }
+            }
+        } catch (IOException ignored) {
+            // Fall back to local not-found response.
+        }
+        return null;
+    }
+
+    private ToolResult writePeerMemory(String peerName, String file, String content) {
+        if (content == null || content.isEmpty()) {
+            return ToolResult.error("content is required for 'write' action");
+        }
+        if (content.length() > MAX_MEMORY_FILE_SIZE) {
+            return ToolResult.error("Content too large (" + content.length() + " chars). Max: " + MAX_MEMORY_FILE_SIZE);
+        }
+        try {
+            byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+            ObjectNode resp = PeerSearchClient.writeToPeer(
+                    KompileHome.homeDirectory().toPath(), peerName, SyncCatalog.MEMORIES, file, bytes);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("peer", peerName);
+            meta.put("file", file);
+            meta.put("size", resp.path("size").asLong(bytes.length));
+            return ToolResult.success("memory write [peer:" + peerName + "]: " + file,
+                    "Wrote " + file + " (" + bytes.length + " bytes) to peer '" + peerName + "'.", meta);
+        } catch (Exception e) {
+            return ToolResult.error("Failed to write memory to peer '" + peerName + "': " + e.getMessage());
+        }
+    }
+
+    private ToolResult listSourceMemories(String sourceId, Path workDir) {
+        try {
+            HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workDir);
+            ObjectNode resp = svc.listItems(sourceId, HarnessComponent.MEMORIES, "", null, 0, 500);
+            StringBuilder sb = new StringBuilder();
+            sb.append("Source memory [source:").append(sourceId).append("]:\n");
+            JsonNode items = resp.path("items");
+            if (!items.isArray() || items.isEmpty()) {
+                sb.append("  (empty)\n");
+            } else {
+                for (JsonNode item : items) {
+                    sb.append(String.format("  %-30s %6d bytes%n",
+                            item.path("path").asText(""), item.path("size").asLong(0)));
+                }
+            }
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("source", sourceId);
+            meta.put("sourceType", resp.path("sourceType").asText(""));
+            meta.put("count", resp.path("count").asInt(0));
+            return ToolResult.success("memory: list [source:" + sourceId + "]", sb.toString(), meta);
+        } catch (Exception e) {
+            return ToolResult.error("Failed to list memories from source '" + sourceId + "': " + e.getMessage());
+        }
+    }
+
+    private ToolResult listPeerMemories(String peerName) {
+        try {
+            List<ObjectNode> items = PeerSearchClient.listFromPeer(
+                    KompileHome.homeDirectory().toPath(), peerName, SyncCatalog.MEMORIES);
+            StringBuilder sb = new StringBuilder();
+            sb.append("Peer memory [peer:").append(peerName).append("]:\n");
+            if (items.isEmpty()) {
+                sb.append("  (empty)\n");
+            } else {
+                for (ObjectNode item : items) {
+                    sb.append(String.format("  %-30s %6d bytes%n",
+                            item.path("path").asText(""), item.path("size").asLong(0)));
+                }
+            }
+            return ToolResult.success("memory: list [peer:" + peerName + "]", sb.toString(),
+                    Map.of("peer", peerName, "count", items.size()));
+        } catch (Exception e) {
+            return ToolResult.error("Failed to list memories from peer '" + peerName + "': " + e.getMessage());
+        }
+    }
+
+    private void appendPeerMemoryList(StringBuilder sb, Map<String, Object> meta) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            List<String> peers = PeerSearchClient.listTlsPeers(home);
+            int totalRemote = 0;
+            for (String peerName : peers) {
+                try {
+                    List<ObjectNode> items = PeerSearchClient.listFromPeer(home, peerName, SyncCatalog.MEMORIES);
+                    sb.append("\nPeer memory [peer:").append(peerName).append("]:\n");
+                    if (items.isEmpty()) {
+                        sb.append("  (empty)\n");
+                    } else {
+                        for (ObjectNode item : items) {
+                            sb.append(String.format("  %-30s %6d bytes%n",
+                                    item.path("path").asText(""), item.path("size").asLong(0)));
+                        }
+                        totalRemote += items.size();
+                    }
+                } catch (Exception e) {
+                    sb.append("\nPeer memory [peer:").append(peerName).append("]: (unavailable: ")
+                            .append(e.getMessage()).append(")\n");
+                }
+            }
+            meta.put("peerFiles", totalRemote);
+        } catch (Exception ignored) { }
+    }
+
+    private void appendSourceMemoryList(StringBuilder sb, Path workDir, Map<String, Object> meta) {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) {
+                return;
+            }
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            HarnessSourceService svc = new HarnessSourceService(home, workDir);
+            int totalRemote = 0;
+            for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
+                HarnessSourceConfig.SourceEntry se = e.getValue();
+                if (se == null || !se.enabled || !se.allowsRead()
+                        || !se.componentSet().contains(HarnessComponent.MEMORIES)) {
+                    continue;
+                }
+                try {
+                    ObjectNode resp = svc.listItems(e.getKey(), HarnessComponent.MEMORIES, "", null, 0, 500);
+                    sb.append("\nSource memory [source:").append(e.getKey())
+                            .append(" (").append(se.type).append(")]:\n");
+                    JsonNode items = resp.path("items");
+                    if (!items.isArray() || items.isEmpty()) {
+                        sb.append("  (empty)\n");
+                    } else {
+                        for (JsonNode item : items) {
+                            sb.append(String.format("  %-30s %6d bytes%n",
+                                    item.path("path").asText(""), item.path("size").asLong(0)));
+                        }
+                        totalRemote += items.size();
+                    }
+                } catch (Exception ex) {
+                    sb.append("\nSource memory [source:").append(e.getKey()).append("]: (unavailable: ")
+                            .append(ex.getMessage()).append(")\n");
+                }
+            }
+            meta.put("sourceFiles", totalRemote);
+        } catch (Exception ignored) { }
+    }
+
+    private ToolResult saveRemoteTypedMemory(String sourceId, String peerName, JsonNode params, Path workDir) {
+        String memoryType = params.path("memoryType").asText("").trim().toLowerCase(Locale.ROOT);
+        if (!MEMORY_TYPES.contains(memoryType)) {
+            return ToolResult.error("memoryType must be one of " + MEMORY_TYPES + " (got: '" + memoryType + "')");
+        }
+        String name = params.path("name").asText("").trim();
+        if (name.isEmpty()) {
+            return ToolResult.error("'name' is required for save");
+        }
+        String content = params.path("content").asText("").trim();
+        if (content.isEmpty()) {
+            return ToolResult.error("'content' is required for save");
+        }
+        String description = params.path("description").asText("").trim();
+        if (description.isEmpty()) description = derivedDescription(content);
+
+        List<String> paths = stringListParam(params, "paths");
+        List<String> commands = stringListParam(params, "commands");
+        List<String> tags = stringListParam(params, "tags");
+        String supersedes = params.path("supersedes").asText("").trim();
+
+        StringBuilder mem = new StringBuilder();
+        mem.append("---\n");
+        mem.append("name: ").append(yamlEscape(name)).append("\n");
+        mem.append("description: ").append(yamlEscape(description)).append("\n");
+        mem.append("type: ").append(memoryType).append("\n");
+        mem.append("status: active\n");
+        if (!paths.isEmpty()) mem.append("paths: ").append(formatYamlList(paths)).append("\n");
+        if (!commands.isEmpty()) mem.append("commands: ").append(formatYamlList(commands)).append("\n");
+        if (!tags.isEmpty()) mem.append("tags: ").append(formatYamlList(tags)).append("\n");
+        if (!supersedes.isEmpty()) mem.append("supersedes: ").append(yamlEscape(supersedes)).append("\n");
+        mem.append("---\n\n");
+        mem.append(content);
+        if (!content.endsWith("\n")) mem.append("\n");
+
+        if (mem.length() > MAX_MEMORY_FILE_SIZE) {
+            return ToolResult.error("Memory content too large (" + mem.length() + " chars). Max: " + MAX_MEMORY_FILE_SIZE);
+        }
+        String fileName = slug(name) + ".md";
+        ToolResult written = sourceId != null
+                ? writeSourceMemory(sourceId, fileName, mem.toString(), workDir)
+                : writePeerMemory(peerName, fileName, mem.toString());
+        if (written.isError()) {
+            return written;
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        if (written.getMetadata() != null) meta.putAll(written.getMetadata());
+        meta.put("name", name);
+        meta.put("type", memoryType);
+        meta.put("file", fileName);
+        String targetLabel = sourceId != null ? "source:" + sourceId : "peer:" + peerName;
+        return ToolResult.success("memory: saved [" + targetLabel + "]/" + fileName,
+                "Saved typed memory '" + name + "' (type=" + memoryType + ") to [" + targetLabel + "]/" + fileName,
+                meta);
+    }
+
+    private ToolResult forgetRemoteMemory(String sourceId, String peerName, JsonNode params, Path workDir) {
+        String explicitFile = params.path("file").asText("").trim();
+        String name = params.path("name").asText("").trim();
+        String fileName;
+        if (!explicitFile.isEmpty()) {
+            fileName = sanitizeFileName(explicitFile);
+        } else if (!name.isEmpty()) {
+            fileName = slug(name) + ".md";
+        } else {
+            return ToolResult.error("Either 'name' or 'file' is required for forget");
+        }
+        try {
+            if (sourceId != null) {
+                HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workDir);
+                svc.deleteItem(sourceId, HarnessComponent.MEMORIES, fileName);
+                return ToolResult.success("memory: forgot [source:" + sourceId + "]/" + fileName,
+                        "Deleted memory " + fileName + " from source '" + sourceId + "'.",
+                        Map.of("source", sourceId, "file", fileName, "deleted", true));
+            }
+            PeerSearchClient.deleteFromPeer(
+                    KompileHome.homeDirectory().toPath(), peerName, SyncCatalog.MEMORIES, fileName);
+            return ToolResult.success("memory: forgot [peer:" + peerName + "]/" + fileName,
+                    "Deleted memory " + fileName + " from peer '" + peerName + "'.",
+                    Map.of("peer", peerName, "file", fileName, "deleted", true));
+        } catch (Exception e) {
+            if (sourceId != null) {
+                return ToolResult.error(HarnessSourceService.offlineStorageGuidance(
+                        HarnessComponent.MEMORIES, sourceId, e.getMessage()));
+            }
+            return ToolResult.error("Failed to forget memory " + fileName + " from peer '" + peerName + "': " + e.getMessage());
+        }
+    }
+
+    private String resolveWriteSource(String explicitSource, String explicitPeer) {
+        if ("local".equalsIgnoreCase(explicitSource)) {
+            return null;
+        }
+        if (explicitSource != null && !explicitSource.isEmpty() && !"all".equalsIgnoreCase(explicitSource)) {
+            return explicitSource;
+        }
+        if (explicitPeer != null && !explicitPeer.isEmpty() && !"all".equalsIgnoreCase(explicitPeer)) {
+            return null;
+        }
+        return HarnessSourceService.resolveDefaultWriteSource(
+                KompileHome.homeDirectory().toPath(), HarnessComponent.MEMORIES);
+    }
+
+    private ToolResult appendSourceMemory(String sourceId, String file, String content, Path workDir) {
+        if (content == null || content.isEmpty()) {
+            return ToolResult.error("content is required for 'append' action");
+        }
+        try {
+            HarnessSourceService svc = new HarnessSourceService(KompileHome.homeDirectory().toPath(), workDir);
+            String existing = "";
+            try {
+                ObjectNode readResp = svc.read(sourceId, HarnessComponent.MEMORIES, file, 1, 20000);
+                existing = readResp.path("content").asText("");
+            } catch (Exception ignored) {
+                // New file on remote source.
+            }
+            String combined = existing.isEmpty() ? content
+                    : (existing.endsWith("\n") ? existing + content : existing + "\n" + content);
+            if (combined.length() > MAX_MEMORY_FILE_SIZE) {
+                return ToolResult.error("Memory content too large (" + combined.length() + " chars). Max: " + MAX_MEMORY_FILE_SIZE);
+            }
+            ObjectNode resp = svc.write(sourceId, HarnessComponent.MEMORIES, file, combined);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("source", sourceId);
+            meta.put("sourceType", resp.path("sourceType").asText(""));
+            meta.put("file", file);
+            meta.put("size", resp.path("size").asLong());
+            return ToolResult.success("memory append [source:" + sourceId + "]: " + file,
+                    "Appended to " + file + " (" + resp.path("size").asLong() + " bytes) on source '" + sourceId + "'.", meta);
+        } catch (Exception e) {
+            return ToolResult.error(HarnessSourceService.offlineStorageGuidance(
+                    HarnessComponent.MEMORIES, sourceId, e.getMessage()));
+        }
     }
 
     private ToolResult readSourceMemory(JsonNode params, Path workDir) {
@@ -712,7 +1151,8 @@ public class MemoryTool implements CliTool {
             return ToolResult.success("memory write [source:" + sourceId + "]: " + file,
                     "Wrote " + file + " (" + resp.path("size").asLong() + " bytes) to source '" + sourceId + "'.", meta);
         } catch (Exception e) {
-            return ToolResult.error("Failed to write memory to source '" + sourceId + "': " + e.getMessage());
+            return ToolResult.error(HarnessSourceService.offlineStorageGuidance(
+                    HarnessComponent.MEMORIES, sourceId, e.getMessage()));
         }
     }
 
@@ -1623,6 +2063,95 @@ public class MemoryTool implements CliTool {
                         + " dangling/inactive entr" + (removed == 1 ? "y" : "ies")
                         + " (" + activeByFile.size() + " active typed memories).",
                 Map.of("scope", scope, "added", added, "removed", removed, "active", activeByFile.size()));
+    }
+
+    /**
+     * Reconciles {@code MEMORY.md} inside {@code memDir} from all active typed memory files on disk
+     * in deterministic filename order, preserving non-link prose lines. Safe to call after peer sync,
+     * source pull, or remote memory writes/deletes so {@code ChatMemory} immediately sees synced memories.
+     */
+    public static void reconcileIndexBestEffort(Path memDir) {
+        if (memDir == null || !Files.isDirectory(memDir)) {
+            return;
+        }
+        try {
+            Path indexFile = memDir.resolve(INDEX_FILE);
+            List<String> existingLines = Files.exists(indexFile)
+                    ? Files.readAllLines(indexFile, StandardCharsets.UTF_8)
+                    : List.of();
+
+            Map<String, Frontmatter> activeByFile = new TreeMap<>();
+            try (Stream<Path> stream = Files.list(memDir)) {
+                List<Path> diskFiles = stream.filter(Files::isRegularFile)
+                        .filter(p -> p.getFileName().toString().endsWith(".md"))
+                        .filter(p -> !p.getFileName().toString().equals(INDEX_FILE))
+                        .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                        .toList();
+                for (Path f : diskFiles) {
+                    Frontmatter fm = parseFrontmatter(Files.readString(f, StandardCharsets.UTF_8));
+                    if (fm != null && MEMORY_TYPES.contains(fm.type)
+                            && !MemorySearchIndex.INACTIVE_STATUSES.contains(fm.status)) {
+                        activeByFile.put(f.getFileName().toString(), fm);
+                    }
+                }
+            }
+            if (activeByFile.isEmpty() && !Files.exists(indexFile)) {
+                return;
+            }
+
+            Pattern linkPattern = Pattern.compile("\\]\\(([^)\\s]+\\.md)\\)");
+            List<String> proseLines = new ArrayList<>();
+            for (String line : existingLines) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("- [") && linkPattern.matcher(trimmed).find()) {
+                    continue;
+                }
+                proseLines.add(line);
+            }
+            if (proseLines.isEmpty()) {
+                proseLines.add("# Kompile Memory Index");
+                proseLines.add("");
+            }
+            List<String> rebuilt = new ArrayList<>(proseLines);
+            for (Map.Entry<String, Frontmatter> entry : activeByFile.entrySet()) {
+                String fileName = entry.getKey();
+                Frontmatter fm = entry.getValue();
+                String displayName = fm.name.isEmpty() ? fileName.replaceFirst("\\.md$", "") : fm.name;
+                String hook = fm.description.isEmpty() ? displayName : fm.description;
+                if (hook.length() > 120) hook = hook.substring(0, 117) + "...";
+                rebuilt.add("- [" + escapeMarkdown(displayName) + "](" + fileName + ") — ["
+                        + fm.type + "] " + hook);
+            }
+            String nextContent = String.join("\n", rebuilt) + "\n";
+            if (!Files.exists(indexFile) || !nextContent.equals(Files.readString(indexFile, StandardCharsets.UTF_8))) {
+                writeAtomically(indexFile, nextContent);
+            }
+        } catch (IOException ignored) {
+            // Best-effort index reconciliation.
+        }
+    }
+
+    /** Returns true when {@code file} contains only the standard header and generated memory index links. */
+    public static boolean isDerivedMemoryIndexOnly(Path file) {
+        if (file == null || !Files.isRegularFile(file)) {
+            return true;
+        }
+        try {
+            Pattern linkPattern = Pattern.compile("\\]\\(([^)\\s]+\\.md)\\)");
+            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty() || trimmed.equals("# Kompile Memory Index") || trimmed.equals("# Memory")) {
+                    continue;
+                }
+                if (trimmed.startsWith("- [") && linkPattern.matcher(trimmed).find()) {
+                    continue;
+                }
+                return false;
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private ToolResult changelogMemory(Path memDir, String scope, JsonNode params) {
@@ -2772,7 +3301,7 @@ public class MemoryTool implements CliTool {
         return v;
     }
 
-    private String escapeMarkdown(String v) {
+    private static String escapeMarkdown(String v) {
         return v.replace("[", "\\[").replace("]", "\\]");
     }
 

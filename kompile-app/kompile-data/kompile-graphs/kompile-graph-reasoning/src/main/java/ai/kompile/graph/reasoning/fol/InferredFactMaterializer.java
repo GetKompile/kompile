@@ -9,6 +9,7 @@
  */
 package ai.kompile.graph.reasoning.fol;
 
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphEntityBuilder;
 import ai.kompile.graph.reasoning.model.GraphRelation;
@@ -168,8 +169,27 @@ public final class InferredFactMaterializer {
             b.attribute(base, fact.value());
             b.attribute(base + ".confidence", fact.confidence());
             b.attribute(base + ".runId", fact.runId());
+            // When the unary atom is a type predicate (Type_<Name>(entity)), also materialize
+            // it as an additional crisp or fuzzy type membership on the entity.
+            String inferredTypeName = extractInferredTypeName(atom.predicate());
+            if (inferredTypeName != null && fact.value() > 0.0) {
+                if (fact.value() >= 0.99) {
+                    b.additionalType(inferredTypeName);
+                } else {
+                    b.fuzzyType(FuzzyTypeMembership.of(inferredTypeName, fact.value(),
+                            "inferred:" + fact.runId()));
+                }
+            }
             graph.addEntity(b.build());
             return true;
+        }
+
+        private static String extractInferredTypeName(String predicate) {
+            if (predicate == null) return null;
+            if (predicate.startsWith("Type_") && predicate.length() > 5) {
+                return predicate.substring(5).trim();
+            }
+            return null;
         }
     }
 

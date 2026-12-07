@@ -159,6 +159,9 @@ public class GlobTool implements CliTool {
                     // Never prune the explicitly requested root, even if it is hidden or a build
                     // dir; only prune excluded directories encountered while descending.
                     if (!dirPath.equals(dir)) {
+                        if (ToolContext.isAntigravityBrainPath(dirPath)) {
+                            return FileVisitResult.SKIP_SUBTREE;
+                        }
                         String name = dirPath.getFileName() != null ? dirPath.getFileName().toString() : "";
                         String rel = gitFilter.relativePath(dirPath, dir);
                         if (SearchExclusions.isExcludedDir(name, includeHidden)

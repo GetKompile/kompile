@@ -2,6 +2,7 @@ package ai.kompile.graph.reasoning.local;
 
 import ai.kompile.graph.reasoning.lifecycle.ConsensusTargetsArtifactCodec;
 import ai.kompile.graph.reasoning.model.GraphEntity;
+import ai.kompile.graph.reasoning.model.ReasoningGraph;
 import ai.kompile.graph.reasoning.psl.GraphPslProgramBuilder;
 import ai.kompile.graph.reasoning.psl.GraphPslWeightsArtifactCodec;
 import ai.kompile.graph.reasoning.unified.KGraphCompatibilityPolicy;
@@ -43,6 +44,7 @@ class PortablePslRankingTest {
         }
         var urls = new java.net.URL[]{LocalToolDispatcher.class.getProtectionDomain().getCodeSource().getLocation(),
                 UnifiedGraph.class.getProtectionDomain().getCodeSource().getLocation(),
+                ReasoningGraph.class.getProtectionDomain().getCodeSource().getLocation(),
                 org.slf4j.LoggerFactory.class.getProtectionDomain().getCodeSource().getLocation()};
         try (var loader = new URLClassLoader(urls, ClassLoader.getPlatformClassLoader())) {
             assertThrows(ClassNotFoundException.class, () -> loader.loadClass("org.eclipse.deeplearning4j.linalg.factory.Nd4j"));

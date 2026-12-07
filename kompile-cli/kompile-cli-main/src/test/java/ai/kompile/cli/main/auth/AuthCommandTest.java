@@ -1,6 +1,8 @@
 package ai.kompile.cli.main.auth;
 
 import ai.kompile.cli.main.MainCommand;
+import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
+import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
@@ -14,6 +16,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Set;
@@ -123,6 +126,36 @@ class AuthCommandTest {
         // Anthropic's OAuth route stores its setup token under the claude-code provider.
         assertEquals("claude-code",
                 AuthCommand.LoginCommand.oauthCredentialProviderId(registry, "anthropic"));
+    }
+
+    @Test
+    void openAiCodexOauthDoesNotRequireOrPromptForClientRegistration() {
+        OAuthProviderRegistry registry = new OAuthProviderRegistry();
+        assertEquals(AuthCommand.LoginCommand.ClientRequirement.NONE,
+                AuthCommand.LoginCommand.ClientRequirement.forProvider("openai-codex"));
+        OAuthClientSettings emptySettings = new OAuthClientSettings(tempDir.resolve("empty-oauth-clients.json"));
+        OAuthProviderFlow.Interaction failIfPrompted = new OAuthProviderFlow.Interaction() {
+            @Override
+            public void info(String message) {
+                throw new AssertionError("Should not emit client registration notice: " + message);
+            }
+
+            @Override
+            public void authorizationUrl(URI url, String instructions) {
+            }
+
+            @Override
+            public void deviceCode(String userCode, URI verificationUri, Integer intervalSeconds, Integer timeoutSeconds) {
+            }
+
+            @Override
+            public String prompt(String label) {
+                throw new AssertionError("Should not prompt for OpenAI Codex client id: " + label);
+            }
+        };
+
+        AuthCommand.LoginCommand.ensureClientRegistration(
+                registry, "openai-codex", failIfPrompted, emptySettings);
     }
 
     @Test

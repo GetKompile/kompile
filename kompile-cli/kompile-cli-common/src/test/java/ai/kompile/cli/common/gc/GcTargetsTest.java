@@ -103,19 +103,44 @@ class GcTargetsTest {
         assertTrue(result.notes().stream().anyMatch(note -> note.contains("live or pinned")), result.notes().toString());
     }
 
+    @Test void trashDefaultsToLosslessCompressionAndNeverDeletesConversations() throws Exception {
+        session("idle", 45);
+        // Archive without packing so TrashPurgeGcTarget has unpacked data to compress.
+        new ChatTranscriptRetention(ChatTranscriptRetention.Policy.of(30, 0, 0))
+                .apply(conversations().toFile(), false);
+        Path archive = archive("idle");
+        ObjectNode manifest = (ObjectNode) JsonUtils.standardMapper().readTree(archive.resolve("manifest.json").toFile());
+        manifest.put("retiredAt", Instant.now().minus(Duration.ofDays(10)).toEpochMilli());
+        JsonUtils.standardMapper().writeValue(archive.resolve("manifest.json").toFile(), manifest);
+
+        GcResult result = new TrashPurgeGcTarget().run(options(), false);
+        assertEquals(List.of(), result.failures());
+        assertTrue(result.reclaimedBytes() > 0, "unpacked archive must be compressed");
+        assertTrue(Files.isRegularFile(archive.resolve("files.tar.gz")), "archive must be gzip-packed");
+        assertFalse(Files.exists(archive.resolve("files")), "unpacked tree should be replaced by verified pack");
+        assertFalse(Files.exists(conversations().resolve(".purged/idle")), "conversation must NOT be deleted");
+        assertTrue(result.notes().stream().anyMatch(n -> n.contains("conversation archives kept")),
+                result.notes().toString());
+
+        // Still fully restorable.
+        ChatTranscriptRetention.restore(conversations().toFile(), "idle");
+        assertEquals(RESULT, Files.readString(conversations().resolve("idle/tool-results/0001-read.txt")));
+    }
+
     @Test void trashRefusesAGraceUnderOneDayAndPurgesOnlyPastTheGrace() throws Exception {
         session("idle", 45);
         new ChatArchiveGcTarget().run(options(), false);
         Path archive = archive("idle");
         GcService service = new GcService().register(new TrashPurgeGcTarget());
+        GcOptions deleteOpts = options().toBuilder().allowConversationDeletion(true).build();
 
-        GcReport refused = service.run(List.of("trash"), options().toBuilder().trashGraceDays(0).build(), false);
+        GcReport refused = service.run(List.of("trash"), deleteOpts.toBuilder().trashGraceDays(0).build(), false);
         assertTrue(refused.hasFailures());
         assertTrue(refused.results().get(0).failures().get(0).contains("at least one day"),
                 refused.results().get(0).failures().toString());
         assertTrue(Files.exists(archive));
 
-        GcResult young = new TrashPurgeGcTarget().run(options(), false);
+        GcResult young = new TrashPurgeGcTarget().run(deleteOpts, false);
         assertEquals(0, young.reclaimedBytes());
         assertTrue(Files.exists(archive));
 
@@ -123,11 +148,11 @@ class GcTargetsTest {
         manifest.put("retiredAt", Instant.now().minus(Duration.ofDays(10)).toEpochMilli());
         JsonUtils.standardMapper().writeValue(archive.resolve("manifest.json").toFile(), manifest);
 
-        GcResult preview = new TrashPurgeGcTarget().run(options(), true);
+        GcResult preview = new TrashPurgeGcTarget().run(deleteOpts, true);
         assertTrue(preview.reclaimedBytes() > 0);
         assertTrue(Files.exists(archive));
 
-        GcResult purged = new TrashPurgeGcTarget().run(options(), false);
+        GcResult purged = new TrashPurgeGcTarget().run(deleteOpts, false);
         assertEquals(preview.reclaimedBytes(), purged.reclaimedBytes());
         assertFalse(Files.exists(archive));
         assertTrue(Files.exists(conversations().resolve(".purged/idle")));
@@ -244,6 +269,35 @@ class GcTargetsTest {
         GcResult result = new TempFilesGcTarget().run(options(), false);
         assertEquals(0, result.items());
         assertEquals(List.of(), result.failures());
+    }
+
+    @Test void tempCleansOrphanedWebChatAttachmentDirsInRunAndKeepsSocketsAndFreshDirs() throws Exception {
+        Path run = Files.createDirectories(home.resolve("run"));
+        Path staleAttach = Files.createDirectories(run.resolve("web-chat-attachment-stale"));
+        Files.writeString(staleAttach.resolve("image.png"), "0123456789");
+        age(staleAttach, 3);
+
+        Path freshAttach = Files.createDirectories(run.resolve("web-chat-attachment-fresh"));
+        Files.writeString(freshAttach.resolve("active.png"), "active");
+
+        Path sock = Files.writeString(run.resolve("kompile.sock"), "");
+        Path lock = Files.writeString(run.resolve("kompile.lock"), "");
+        age(sock, 3);
+        age(lock, 3);
+
+        GcResult preview = new TempFilesGcTarget().run(options(), true);
+        assertEquals(1, preview.items());
+        assertEquals(10L, preview.reclaimedBytes());
+        assertTrue(Files.exists(staleAttach));
+
+        GcResult applied = new TempFilesGcTarget().run(options(), false);
+        assertEquals(List.of(), applied.failures());
+        assertEquals(1, applied.items());
+        assertEquals(10L, applied.reclaimedBytes());
+        assertFalse(Files.exists(staleAttach));
+        assertTrue(Files.exists(freshAttach));
+        assertTrue(Files.exists(sock));
+        assertTrue(Files.exists(lock));
     }
 
     @Test void directorySizeNeverDeletesInAnyMode() throws Exception {

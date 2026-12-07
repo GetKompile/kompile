@@ -36,6 +36,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
@@ -59,6 +60,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * Starts Kompile's first-party, low-overhead LLM serving subprocess for
@@ -76,12 +78,24 @@ public final class KompileLocalServingBootstrap {
     static final String SERVING_EXECUTABLE_ENV = "KOMPILE_MODEL_SERVING_EXECUTABLE";
     static final String SERVING_JAR_PROPERTY = "kompile.model.serving.jar";
     static final String SERVING_JAR_ENV = "KOMPILE_MODEL_SERVING_JAR";
+    static final String SERVING_CLASSPATH_PROPERTY = "kompile.model.serving.classpath";
+    static final String SERVING_PLACEMENT_PROPERTY = "kompile.model.serving.placement";
     static final String JAVA_EXECUTABLE_PROPERTY = "kompile.model.serving.java";
     static final String HEAP_PROPERTY = "kompile.model.serving.heap";
     static final String PORT_PROPERTY = "kompile.chat.serving.port";
     static final String MODEL_ENV = "KOMPILE_CHAT_MODEL_PATH";
     static final String TOKENIZER_ENV = "KOMPILE_CHAT_TOKENIZER_PATH";
     static final String MODEL_STAGE_DIR_ENV = "KOMPILE_MODEL_STAGE_DIR";
+    static final String SERVING_MAIN_CLASS = "ai.kompile.app.subprocess.ServingSubprocessMain";
+    static final String STAGED_CONVERT_MAIN_CLASS = "ai.kompile.app.subprocess.StagedConvertMain";
+    private static final String BACKEND_SERVICE_RESOURCE =
+            "META-INF/services/org.nd4j.linalg.factory.Nd4jBackend";
+    private static final String[] FORWARDED_PROPERTY_PREFIXES = {
+            "org.nd4j.", "nd4j.", "org.bytedeco.", "cuda.", "cudnn.",
+            "openblas.", "mkl.", "vulkan.", "zluda."
+    };
+    private static final Set<String> BLOCKED_VENDOR_SELECTION_VARS = Set.of(
+            "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER");
 
     private static final String HOST = "127.0.0.1";
     private static final int OUTPUT_TAIL_LIMIT = 80;
@@ -93,9 +107,21 @@ public final class KompileLocalServingBootstrap {
     public record ResolvedModel(String modelId, Path modelPath, Path tokenizerPath) {
     }
 
-    public record LauncherArtifact(Path path, boolean nativeExecutable) {
+    public record LauncherArtifact(
+            Path path,
+            boolean nativeExecutable,
+            boolean classpathMode,
+            String classpath) {
         public LauncherArtifact {
             path = path.toAbsolutePath().normalize();
+        }
+
+        public LauncherArtifact(Path path, boolean nativeExecutable) {
+            this(path, nativeExecutable, false, null);
+        }
+
+        static LauncherArtifact forClasspath(Path anchorJar, String classpath) {
+            return new LauncherArtifact(anchorJar, false, true, classpath);
         }
     }
 
@@ -328,6 +354,16 @@ public final class KompileLocalServingBootstrap {
             Properties properties,
             Map<String, String> environment,
             Map<String, Object> runtimeOptions) throws BootstrapException {
+        return ensureStagedModel(model, installHome, null, properties, environment, runtimeOptions);
+    }
+
+    static ResolvedModel ensureStagedModel(
+            ResolvedModel model,
+            Path installHome,
+            Path componentDirectory,
+            Properties properties,
+            Map<String, String> environment,
+            Map<String, Object> runtimeOptions) throws BootstrapException {
         Path modelPath = model.modelPath();
         // A vision-language package is served whole. Converting one of its parts (the decoder
         // ONNX, say) would serve a text-only fragment of it instead.
@@ -366,36 +402,41 @@ public final class KompileLocalServingBootstrap {
                 + stringOption(runtimeOptions, "conversionBackend", "cpu") + "): "
                 + staged.getFileName());
         long start = System.currentTimeMillis();
-        runOnceConversion(modelPath, staged, weightDtype, installHome, properties, environment,
-                runtimeOptions);
+        runOnceConversion(modelPath, staged, weightDtype, installHome, componentDirectory,
+                properties, environment, runtimeOptions);
         System.err.printf("  Conversion completed in %ds; converter process exited%n",
                 (System.currentTimeMillis() - start) / 1000);
         return new ResolvedModel(model.modelId(), staged, model.tokenizerPath());
     }
 
     /**
-     * Run the one-shot GGUF→SDZ converter ({@code GgufConvertMain} inside the serving
-     * jar) as a foreground child that terminates when done — no Spring/staging/web
-     * infrastructure, and the JVM exit reclaims all conversion memory. Failure is fatal
-     * for this launch: falling back to serving the raw GGUF would silently reintroduce
-     * the per-launch conversion + optimizer dup() pipeline.
+     * Run the one-shot GGUF→SDZ converter ({@code StagedConvertMain}) as a foreground child that
+     * terminates when done — no Spring/staging/web infrastructure, and the JVM exit reclaims all
+     * conversion memory. Resolves the harness's {@code kompile-local-runtime} classpath or
+     * configured serving JAR so conversion uses the same runtime contract as serving.
      */
     private static void runOnceConversion(
             Path gguf,
             Path outputSdz,
             String weightDtype,
             Path installHome,
+            Path componentDirectory,
             Properties properties,
             Map<String, String> environment,
             Map<String, Object> runtimeOptions) throws BootstrapException {
+        String conversionClasspath = resolveConversionClasspath(
+                installHome, componentDirectory, properties, environment);
         List<String> command = new ArrayList<>();
         command.add(javaExecutable(properties).toString());
         command.add("-Xmx" + firstNonBlank(property(properties, HEAP_PROPERTY), "8g"));
         command.add("-Dfile.encoding=UTF-8");
+        command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
         command.add("-Dorg.bytedeco.javacpp.pathsFirst=true");
+        command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
+        appendForwardedNd4jProperties(command);
         command.add("-cp");
-        command.add(servingJar(installHome).toString());
-        command.add("ai.kompile.app.subprocess.StagedConvertMain");
+        command.add(conversionClasspath);
+        command.add(STAGED_CONVERT_MAIN_CLASS);
         command.add("--input=" + gguf.toAbsolutePath().normalize());
         command.add("--output=" + outputSdz.toAbsolutePath().normalize());
         if (weightDtype != null && !weightDtype.isBlank()) {
@@ -407,11 +448,20 @@ public final class KompileLocalServingBootstrap {
         command.add("--backend=" + stringOption(runtimeOptions, "conversionBackend", "cpu"));
 
         Process process = null;
+        String watchdogId = null;
         try {
             ProcessBuilder builder = new ProcessBuilder(command);
             builder.redirectErrorStream(true);
-            builder.environment().putAll(environment);
+            SessionTmpPaths.applyTmpEnvironment(builder.environment(), null);
+            propagateBackendEnvironment(builder.environment(), runtimeOptions);
+            if (environment != null) {
+                builder.environment().putAll(environment);
+            }
             process = builder.start();
+            watchdogId = "model-convert-" + UUID.randomUUID();
+            LocalSubprocessWatchdog.get().register(
+                    watchdogId, process, "model-convert",
+                    "one-shot model staging for " + gguf.getFileName());
             List<String> tail = new ArrayList<>();
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
@@ -436,20 +486,74 @@ public final class KompileLocalServingBootstrap {
         } catch (IOException e) {
             throw new BootstrapException("GGUF staging conversion failed: " + e.getMessage(), e);
         } finally {
+            if (watchdogId != null) {
+                LocalSubprocessWatchdog.get().deregister(watchdogId);
+            }
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
         }
     }
 
-    private static Path servingJar(Path installHome) throws BootstrapException {
-        Path libJar = installHome.resolve("lib").resolve("kompile-model-serving.jar");
-        if (Files.isRegularFile(libJar)) {
-            return libJar;
+    static String resolveConversionClasspath(
+            Path installHome,
+            Path componentDirectory,
+            Properties properties,
+            Map<String, String> environment) throws BootstrapException {
+        String explicitJar = firstNonBlank(
+                property(properties, SERVING_JAR_PROPERTY),
+                environment == null ? null : environment.get(SERVING_JAR_ENV));
+        if (explicitJar != null) {
+            Path path = expandPath(explicitJar);
+            if (Files.isRegularFile(path)) {
+                return path.toAbsolutePath().normalize().toString();
+            }
+            throw new BootstrapException(
+                    "Configured " + SERVING_JAR_ENV + " is not a readable JAR: " + path, null);
         }
+
+        String childClasspath = currentChildClasspath(properties);
+        if (findLocalRuntimeJarOnClasspath(childClasspath) != null
+                && isClassAvailableOnClasspath(STAGED_CONVERT_MAIN_CLASS)) {
+            return childClasspath;
+        }
+
+        try {
+            Path componentJar = findServingJar(componentDirectory);
+            if (componentJar != null) {
+                return componentJar.toString();
+            }
+        } catch (IOException ignored) {
+            // Continue searching install and development locations.
+        }
+
+        if (installHome != null) {
+            for (String directory : List.of("lib", "bin")) {
+                for (String name : List.of(
+                        "kompile-model-serving.jar",
+                        "kompile-app-subprocess-serving-exec.jar")) {
+                    Path candidate = installHome.resolve(directory).resolve(name);
+                    if (Files.isRegularFile(candidate)) {
+                        return candidate.toAbsolutePath().normalize().toString();
+                    }
+                }
+            }
+        }
+
+        Path developmentJar = findDevelopmentExecJar();
+        if (developmentJar != null) {
+            return developmentJar.toString();
+        }
+
+        if (childClasspath != null && !childClasspath.isBlank()
+                && isClassAvailableOnClasspath(STAGED_CONVERT_MAIN_CLASS)
+                && hasNd4jBackendOnClasspath()) {
+            return childClasspath;
+        }
+
         throw new BootstrapException(
-                "kompile-model-serving.jar not found under " + installHome
-                        + " — required to stage GGUF models", null);
+                "No model-serving JAR or local-runtime classpath with " + STAGED_CONVERT_MAIN_CLASS
+                        + " found under " + installHome + " — required to stage source models", null);
     }
 
     /**
@@ -527,7 +631,7 @@ public final class KompileLocalServingBootstrap {
             // optimizer dup() round-trip. The staged artifact is cached next to the GGUF
             // unless the caller supplies an isolated model-stage directory.
             ResolvedModel servingModel = ensureStagedModel(
-                    model, installHome, properties, environment, runtimeOptions);
+                    model, installHome, componentDirectory, properties, environment, runtimeOptions);
             LauncherArtifact launcher = resolveLauncher(
                     installHome, componentDirectory, properties, environment);
             int port = resolvePort(properties, runtimeOptions);
@@ -543,9 +647,11 @@ public final class KompileLocalServingBootstrap {
             argsFile = writeServingArgs(servingModel, port, runtimeOptions);
 
             boolean detached = Boolean.TRUE.equals(runtimeOptions.get("detached"));
-            List<String> command = buildCommand(launcher, argsFile, properties);
+            List<String> command = buildCommand(launcher, argsFile, properties, runtimeOptions);
             ProcessBuilder processBuilder = new ProcessBuilder(command);
             processBuilder.redirectErrorStream(true);
+            SessionTmpPaths.applyTmpEnvironment(processBuilder.environment(), null);
+            propagateBackendEnvironment(processBuilder.environment(), runtimeOptions);
             processBuilder.environment().putAll(childEnvironment);
             Path detachedLogFile = null;
             if (detached) {
@@ -715,6 +821,15 @@ public final class KompileLocalServingBootstrap {
                             + SERVING_EXECUTABLE_ENV + ".");
         }
 
+        // When launched from the slim CLI harness + kompile-local-runtime.jar companion, prefer
+        // re-using the harness's own classpath so the serving child runs on the exact same loaded
+        // ND4J/DL4J backend as the parent instead of a separate shaded JAR that can drift.
+        String childClasspath = currentChildClasspath(properties);
+        Path harnessRuntimeJar = findLocalRuntimeJarOnClasspath(childClasspath);
+        if (harnessRuntimeJar != null && isClassAvailableOnClasspath(SERVING_MAIN_CLASS)) {
+            return LauncherArtifact.forClasspath(harnessRuntimeJar, childClasspath);
+        }
+
         Path componentJar = findServingJar(componentDirectory);
         if (componentJar != null) {
             return new LauncherArtifact(componentJar, false);
@@ -738,6 +853,12 @@ public final class KompileLocalServingBootstrap {
             return new LauncherArtifact(developmentJar, false);
         }
 
+        if (childClasspath != null && !childClasspath.isBlank()
+                && isClassAvailableOnClasspath(SERVING_MAIN_CLASS)
+                && hasNd4jBackendOnClasspath()) {
+            return LauncherArtifact.forClasspath(Path.of(".").toAbsolutePath().normalize(), childClasspath);
+        }
+
         throw new IOException(
                 "The installed Kompile distribution does not contain its model-serving runtime. "
                         + "Expected bin/kompile-model-serving or lib/kompile-model-serving.jar. "
@@ -748,11 +869,21 @@ public final class KompileLocalServingBootstrap {
 
     static List<String> buildCommand(
             LauncherArtifact launcher, Path argsFile, Properties properties) throws IOException {
+        return buildCommand(launcher, argsFile, properties, Map.of());
+    }
+
+    static List<String> buildCommand(
+            LauncherArtifact launcher,
+            Path argsFile,
+            Properties properties,
+            Map<String, Object> runtimeOptions) throws IOException {
         CliProcessLauncher.requireCompatibleChild(
                 "kompile-model-serving", launcher.nativeExecutable(), launcher.path());
         List<String> command = new ArrayList<>();
         if (launcher.nativeExecutable()) {
             command.add(launcher.path().toString());
+            command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+            appendPlacementJvmFlags(command, properties, runtimeOptions);
         } else {
             String configuredJava = property(properties, JAVA_EXECUTABLE_PROPERTY);
             if (configuredJava != null && !configuredJava.isBlank()) {
@@ -774,30 +905,147 @@ public final class KompileLocalServingBootstrap {
             command.add("-Xmx" + firstNonBlank(
                     property(properties, HEAP_PROPERTY), "8g"));
             command.add("-Dfile.encoding=UTF-8");
+            command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
             command.add("-Dorg.bytedeco.javacpp.pathsFirst=true");
             command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
-            // Forward selected ND4J/backend JVM properties to the serving child when the
-            // caller sets them explicitly. Multi-backend routing stays ON by default: the
-            // native DSP migrator owns cross-device movement (peer copy, H2D staging,
-            // capacity-shift rebind) and the DeviceMemoryManager enforces caps with
-            // automatic admission — do not default routing off.
-            String multiAuto = System.getProperty("org.nd4j.backend.multi.auto");
-            if (multiAuto != null && !multiAuto.isBlank()) {
-                command.add("-Dorg.nd4j.backend.multi.auto=" + multiAuto);
+            appendForwardedNd4jProperties(command);
+            appendPlacementJvmFlags(command, properties, runtimeOptions);
+            if (launcher.classpathMode()) {
+                command.add("-cp");
+                command.add(launcher.classpath());
+                command.add(SERVING_MAIN_CLASS);
+            } else {
+                command.add("-jar");
+                command.add(launcher.path().toString());
             }
-            String dspDiag = System.getProperty("nd4j.dsp.diagnostics");
-            if (dspDiag != null && !dspDiag.isBlank()) {
-                command.add("-Dnd4j.dsp.diagnostics=" + dspDiag);
-                String level = System.getProperty("nd4j.dsp.diagnostics.level");
-                if (level != null && !level.isBlank()) {
-                    command.add("-Dnd4j.dsp.diagnostics.level=" + level);
-                }
-            }
-            command.add("-jar");
-            command.add(launcher.path().toString());
         }
         command.add(argsFile.toAbsolutePath().normalize().toString());
         return command;
+    }
+
+    private static void appendForwardedNd4jProperties(List<String> command) {
+        Properties sysProps = System.getProperties();
+        for (String prefix : FORWARDED_PROPERTY_PREFIXES) {
+            for (String key : sysProps.stringPropertyNames()) {
+                if (!key.startsWith(prefix)) continue;
+                if ("org.bytedeco.javacpp.pathsFirst".equals(key)
+                        || "org.bytedeco.javacpp.nopointergc".equals(key)) {
+                    continue;
+                }
+                String value = sysProps.getProperty(key);
+                if (value != null && !value.isBlank()) {
+                    command.add("-D" + key + "=" + value);
+                }
+            }
+        }
+    }
+
+    private static void appendPlacementJvmFlags(
+            List<String> command,
+            Properties properties,
+            Map<String, Object> runtimeOptions) {
+        String placement = resolvePlacementSpec(properties, runtimeOptions);
+        if (placement == null || placement.isBlank()
+                || "inherit".equals(placement) || "auto".equals(placement)) {
+            return;
+        }
+        if ("cpu".equals(placement)) {
+            command.add("-Dorg.nd4j.cpu.priority=1000");
+            command.add("-Dorg.nd4j.gpu.priority=0");
+            command.add("-Dorg.bytedeco.javacpp.platform.extra.excludes=nd4j-zluda*");
+            return;
+        }
+        if ("gpu".equals(placement)) {
+            command.add("-Dorg.nd4j.gpu.priority=1000");
+            command.add("-Dorg.nd4j.cpu.priority=0");
+            command.add("-Dnd4j.placement.defaultDevice=0");
+            return;
+        }
+        if (placement.startsWith("gpu:")) {
+            String[] parts = placement.split(":");
+            try {
+                int device = Integer.parseInt(parts[1].trim());
+                command.add("-Dorg.nd4j.gpu.priority=1000");
+                command.add("-Dorg.nd4j.cpu.priority=0");
+                command.add("-Dnd4j.placement.defaultDevice=" + device);
+                if (parts.length >= 3 && !parts[2].trim().isEmpty()) {
+                    long maxBytes = Long.parseLong(parts[2].trim());
+                    if (maxBytes > 0) {
+                        command.add("-Dnd4j.environment.maxDeviceMemory=" + maxBytes);
+                    }
+                }
+            } catch (NumberFormatException ignored) {
+                // Ignore malformed placement strings and let ND4J inherit defaults.
+            }
+        }
+    }
+
+    private static void propagateBackendEnvironment(
+            Map<String, String> env,
+            Map<String, Object> runtimeOptions) {
+        for (String blocked : BLOCKED_VENDOR_SELECTION_VARS) {
+            env.remove(blocked);
+        }
+        String placement = resolvePlacementSpec(System.getProperties(), runtimeOptions);
+        if (placement != null && placement.startsWith("gpu:")) {
+            String[] parts = placement.split(":");
+            if (parts.length >= 3 && !parts[2].trim().isEmpty()) {
+                try {
+                    long maxBytes = Long.parseLong(parts[2].trim());
+                    if (maxBytes > 0) {
+                        env.put("SD_MAX_DEVICE_BYTES", Long.toString(maxBytes));
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Ignore malformed byte cap.
+                }
+            }
+        }
+    }
+
+    private static String resolvePlacementSpec(
+            Properties properties,
+            Map<String, Object> runtimeOptions) {
+        String raw = firstNonBlank(
+                stringOption(runtimeOptions, "servingPlacement", null),
+                stringOption(runtimeOptions, "placement", null),
+                property(properties, SERVING_PLACEMENT_PROPERTY));
+        return raw == null ? null : raw.trim().toLowerCase(Locale.ROOT);
+    }
+
+    static String currentChildClasspath(Properties properties) {
+        return firstNonBlank(
+                property(properties, SERVING_CLASSPATH_PROPERTY),
+                System.getProperty("surefire.test.class.path"),
+                System.getProperty("java.class.path", ""));
+    }
+
+    static Path findLocalRuntimeJarOnClasspath(String childClasspath) {
+        if (childClasspath == null || childClasspath.isBlank()) {
+            return null;
+        }
+        for (String entry : childClasspath.split(Pattern.quote(File.pathSeparator))) {
+            if (entry == null || entry.isBlank()) continue;
+            Path path = Path.of(entry.trim());
+            Path fileName = path.getFileName();
+            if (fileName == null) continue;
+            String lower = fileName.toString().toLowerCase(Locale.ROOT);
+            if (lower.startsWith("kompile-local-runtime") && lower.endsWith(".jar")
+                    && Files.isRegularFile(path)) {
+                return path.toAbsolutePath().normalize();
+            }
+        }
+        return null;
+    }
+
+    private static boolean isClassAvailableOnClasspath(String className) {
+        ClassLoader cl = KompileLocalServingBootstrap.class.getClassLoader();
+        if (cl == null) return false;
+        return cl.getResource(className.replace('.', '/') + ".class") != null;
+    }
+
+    private static boolean hasNd4jBackendOnClasspath() {
+        ClassLoader cl = KompileLocalServingBootstrap.class.getClassLoader();
+        return cl != null && cl.getResource(BACKEND_SERVICE_RESOURCE) != null;
     }
 
     static Path writeServingArgs(ResolvedModel model, int port) throws IOException {
@@ -1223,12 +1471,14 @@ public final class KompileLocalServingBootstrap {
             throws IOException {
         String requested = selection == null || selection.isBlank()
                 ? DEFAULT_MODEL : selection.trim();
+        boolean spinIsolated = environment != null
+                && "true".equalsIgnoreCase(environment.get("KOMPILE_SPIN_ISOLATED"));
         Path requestedPath = expandPath(requested);
         // HuggingFace repo ids (owner/model) contain a separator but are never
         // filesystem paths; they download into the shared cache on first use.
         // An existing local path always wins, so a repo named like a relative
         // directory still resolves from disk.
-        if (looksLikePath(requested) && !Files.exists(requestedPath)
+        if (!spinIsolated && looksLikePath(requested) && !Files.exists(requestedPath)
                 && KompileLocalModels.isHuggingFaceRepoId(requested)) {
             return resolveHuggingFaceModel(
                     requested, installHome, kompileHome, environment);
@@ -1240,6 +1490,18 @@ public final class KompileLocalServingBootstrap {
             }
             return resolveLocalModel(
                     requestedPath, requested, installHome, kompileHome, environment);
+        }
+
+        boolean explicitSelection = selection != null && !selection.isBlank();
+
+        // When a model id is explicitly selected, a project-registered model wins over the
+        // default MODEL_ENV override so curated project inventories remain authoritative.
+        if (explicitSelection) {
+            Path projectArtifact = LocalProjectModelBootstrap.projectModelArtifact(requested);
+            if (projectArtifact != null) {
+                return resolveLocalModel(
+                        projectArtifact, requested, installHome, kompileHome, environment);
+            }
         }
 
         String environmentModel = environment == null ? null : environment.get(MODEL_ENV);
@@ -1255,23 +1517,29 @@ public final class KompileLocalServingBootstrap {
         // A configured project-registered chat model wins over the loose filesystem
         // scan: the project registry is the deliberate selection, and its staged
         // artifact and tokenizer were validated by model_runtime acquisition.
-        Path projectArtifact = LocalProjectModelBootstrap.projectModelArtifact(requested);
-        if (projectArtifact != null) {
-            return resolveLocalModel(
-                    projectArtifact, requested, installHome, kompileHome, environment);
+        if (!explicitSelection) {
+            Path projectArtifact = LocalProjectModelBootstrap.projectModelArtifact(requested);
+            if (projectArtifact != null) {
+                return resolveLocalModel(
+                        projectArtifact, requested, installHome, kompileHome, environment);
+            }
         }
 
         // HuggingFace repo ids (owner/model) are downloaded once into the shared
         // pipeline cache and then resolved from it. Project artifacts and local
         // paths above always win, keeping a deliberate on-disk selection sticky.
-        if (KompileLocalModels.isHuggingFaceRepoId(requested)) {
+        if (!spinIsolated && KompileLocalModels.isHuggingFaceRepoId(requested)) {
             return resolveHuggingFaceModel(
                     requested, installHome, kompileHome, environment);
         }
 
-        Set<Path> roots = installedModelRoots(installHome, kompileHome);
-        roots.add(Path.of(System.getProperty("user.home", "."))
-                .resolve(".cache").resolve("kompile").resolve("models").resolve("pipelines"));
+        Set<Path> roots = spinIsolated
+                ? spinIsolatedModelRoots(installHome)
+                : installedModelRoots(installHome, kompileHome);
+        if (!spinIsolated) {
+            roots.add(Path.of(System.getProperty("user.home", "."))
+                    .resolve(".cache").resolve("kompile").resolve("models").resolve("pipelines"));
+        }
 
         String normalizedRequest = normalizeName(requested);
         List<Path> matches = new ArrayList<>();
@@ -1303,6 +1571,16 @@ public final class KompileLocalServingBootstrap {
         }
         return resolveLocalModel(
                 matches.get(0), requested, installHome, kompileHome, environment);
+    }
+
+    /** Spin-isolated roots stay inside the bundled runtime and never scan host-global caches. */
+    static Set<Path> spinIsolatedModelRoots(Path installHome) {
+        Set<Path> roots = new LinkedHashSet<>();
+        if (installHome != null) {
+            roots.add(installHome.resolve("models").resolve("chat"));
+            roots.add(installHome.resolve("sdx-sdk").resolve("models"));
+        }
+        return roots;
     }
 
     /** Installed-model directories {@link #resolveModel} scans, in search order. */
@@ -1665,9 +1943,12 @@ public final class KompileLocalServingBootstrap {
         return properties == null ? null : properties.getProperty(name);
     }
 
-    private static String firstNonBlank(String first, String second) {
-        if (first != null && !first.isBlank()) return first.trim();
-        return second == null || second.isBlank() ? null : second.trim();
+    private static String firstNonBlank(String... values) {
+        if (values == null) return null;
+        for (String value : values) {
+            if (value != null && !value.isBlank()) return value.trim();
+        }
+        return null;
     }
 
     public static final class BootstrapException extends Exception {

@@ -79,7 +79,7 @@ describe('GraphOntologyPanelComponent', () => {
 
   beforeEach(async () => {
     ontologyServiceSpy = jasmine.createSpyObj('GraphOntologyService', [
-      'conformance', 'bind', 'unbind', 'owl', 'classify', 'classifyOwlOnly', 'induceTypes'
+      'conformance', 'bind', 'unbind', 'owl', 'classify', 'classifyOwlOnly', 'induceTypes', 'entitiesByType'
     ]);
     processEngineSpy   = jasmine.createSpyObj('ProcessEngineService', ['listOntologies', 'deriveOntology']);
     snackBarSpy        = jasmine.createSpyObj('MatSnackBar', ['open']);
@@ -87,6 +87,21 @@ describe('GraphOntologyPanelComponent', () => {
     // Default happy-path returns
     ontologyServiceSpy.conformance.and.returnValue(of(makeReport()));
     ontologyServiceSpy.owl.and.returnValue(of(makeOwlStatus()));
+    ontologyServiceSpy.entitiesByType.and.returnValue(of({
+      factSheetId: 1,
+      queryType: 'Person',
+      resolvedType: 'Person',
+      includeInherited: true,
+      matchCount: 1,
+      matches: [{
+        nodeId: 'e-1',
+        title: 'Alice',
+        matchedTypes: ['Employee', 'Person'],
+        directTypes: ['Employee'],
+        inheritedTypes: ['Person'],
+        confidence: 1.0
+      }]
+    }));
     ontologyServiceSpy.classify.and.returnValue(of({
       factSheetId: 1,
       ontologyBound: true,
@@ -374,6 +389,122 @@ describe('GraphOntologyPanelComponent', () => {
       expect(ontologyServiceSpy.classifyOwlOnly).toHaveBeenCalledTimes(1);
       expect(ontologyServiceSpy.induceTypes).not.toHaveBeenCalled();
       expect(component.inducingTypes).toBeFalse();
+    }));
+  });
+
+  describe('entailment traces and schema explorer', () => {
+    const richOwlStatus: OwlReasoningStatus = makeOwlStatus({
+      inferredTypeCount: 1,
+      inferredFuzzyTypeCount: 1,
+      inferredRelationCount: 1,
+      consistent: false,
+      inconsistencies: [
+        {
+          description: 'Entity cyborg-1 belongs to disjoint classes Human and Machine',
+          ruleId: 'cax-dw',
+          entityId: 'cyborg-1',
+          entityLabel: 'cyborg-1',
+          violationDegree: 1.0,
+          premises: ['cyborg-1 is a Human', 'cyborg-1 is a Machine', 'Human owl:disjointWith Machine']
+        }
+      ],
+      schema: {
+        classes: [
+          { name: 'Person', superClasses: [], equivalentClasses: [], disjointWith: [], restrictions: [], entityCount: 2 },
+          { name: 'Employee', superClasses: ['Person'], equivalentClasses: [], disjointWith: [], restrictions: [], entityCount: 1 }
+        ],
+        objectProperties: [
+          { name: 'CONTAINS', domain: 'Assembly', range: 'Part', characteristics: ['transitive'], subProperties: [] }
+        ],
+        dataProperties: [
+          { name: 'Employee_email', domain: 'Employee', datatype: 'xsd:string', functional: true }
+        ]
+      },
+      entailmentTraces: [
+        {
+          kind: 'INFERRED_TYPE',
+          ruleId: 'cax-sco',
+          ruleLabel: 'Subclass inheritance (rdfs:subClassOf)',
+          subjectId: 'alice',
+          subjectLabel: 'Alice',
+          predicate: 'rdf:type',
+          objectLabel: 'Person',
+          conclusion: 'Alice is inferred to be a Person',
+          degree: 1.0,
+          premises: ['Alice is a Employee', 'Employee rdfs:subClassOf Person']
+        },
+        {
+          kind: 'FUZZY_TYPE',
+          ruleId: 'cax-sco',
+          ruleLabel: 'Subclass inheritance (rdfs:subClassOf)',
+          subjectId: 'bob',
+          subjectLabel: 'Bob',
+          predicate: 'rdf:type',
+          objectLabel: 'Person',
+          conclusion: 'Bob is inferred to be a Person (degree 0.78)',
+          degree: 0.78,
+          premises: ['Bob has fuzzy type Employee (0.78)', 'Employee rdfs:subClassOf Person']
+        },
+        {
+          kind: 'INFERRED_RELATION',
+          ruleId: 'prp-trp',
+          ruleLabel: 'Transitive property closure (owl:TransitiveProperty)',
+          subjectId: 'a',
+          subjectLabel: 'a',
+          predicate: 'CONTAINS',
+          objectId: 'c',
+          objectLabel: 'c',
+          conclusion: 'CONTAINS(a, c)',
+          degree: 1.0,
+          premises: ['CONTAINS(a, b)', 'CONTAINS(b, c)', 'CONTAINS is an owl:TransitiveProperty']
+        }
+      ]
+    });
+
+    it('filters entailment traces by category and toggles proof steps', fakeAsync(() => {
+      ontologyServiceSpy.owl.and.returnValue(of(richOwlStatus));
+      component.factSheetId = 1;
+      component.loadOwlStatus();
+      tick();
+      fixture.detectChanges();
+
+      expect(component.filteredEntailmentTraces.length).toBe(3);
+      expect(component.countTracesByKind('FUZZY_TYPE')).toBe(1);
+
+      component.entailmentFilter = 'INFERRED_RELATION';
+      expect(component.filteredEntailmentTraces.length).toBe(1);
+      expect(component.filteredEntailmentTraces[0].ruleId).toBe('prp-trp');
+
+      component.toggleTraceExpanded(0);
+      expect(component.expandedTraceKeys.has(0)).toBeTrue();
+      component.toggleTraceExpanded(0);
+      expect(component.expandedTraceKeys.has(0)).toBeFalse();
+    }));
+
+    it('looks up matching entities when inspecting a schema class and emits focusNode', fakeAsync(() => {
+      ontologyServiceSpy.owl.and.returnValue(of(richOwlStatus));
+      component.factSheetId = 1;
+      component.loadOwlStatus();
+      tick();
+      fixture.detectChanges();
+
+      const focused: string[] = [];
+      component.focusNode.subscribe(id => focused.push(id));
+
+      component.inspectSchemaClass('Person');
+      tick();
+
+      expect(ontologyServiceSpy.entitiesByType).toHaveBeenCalledWith(1, 'Person', true, 0);
+      expect(component.inspectedClass).toBe('Person');
+      expect(component.classLookupResult?.matchCount).toBe(1);
+
+      component.onFocusEntity('e-1');
+      component.onFocusEntity('cyborg-1');
+      expect(focused).toEqual(['e-1', 'cyborg-1']);
+
+      // Clicking the same class collapses the lookup drawer
+      component.inspectSchemaClass('Person');
+      expect(component.inspectedClass).toBeNull();
     }));
   });
 });

@@ -716,4 +716,88 @@ describe('GraphVisualizerComponent — perf fixes (LOD auto-refresh + in-memory 
     }));
   });
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  // 8. METADATA COUNT PARITY, EDGE INSPECTION, AND RENDER-PERF REGRESSION GUARDS
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  describe('Metadata count parity and property inspection', () => {
+    it('populates nodeTypeCounts and edgeTypeCounts from FactSheet nodeTypes/edgeTypes metadata', fakeAsync(() => {
+      graphServiceSpy.getVisualizationData.and.returnValue(of({
+        nodes: smallGraphData.nodes,
+        links: smallGraphData.links,
+        statistics: {
+          nodeTypes: { SOURCE: 1, DOCUMENT: 1 },
+          edgeTypes: { HIERARCHICAL: 1 }
+        }
+      }));
+      createAndInit();
+      tick();
+
+      expect(component.nodeTypeCounts).toEqual({ SOURCE: 1, DOCUMENT: 1 });
+      expect(component.edgeTypeCounts).toEqual({ HIERARCHICAL: 1 });
+    }));
+
+    it('falls back to computing nodeTypeCounts and edgeTypeCounts from loaded data when omitted', fakeAsync(() => {
+      createAndInit();
+      tick();
+
+      expect(component.nodeTypeCounts).toEqual({ SOURCE: 1, DOCUMENT: 1 });
+      expect(component.edgeTypeCounts).toEqual({ HIERARCHICAL: 1 });
+    }));
+
+    it('selects an edge, clears selectedNode, and detects code/temporal properties', fakeAsync(() => {
+      createAndInit();
+      tick();
+
+      const edge = {
+        id: 'e1', source: 'n1', target: 'n2', type: 'CONTAINS',
+        relationType: 'HAS_PART', weight: 0.9, occurredAt: '2026-01-10T00:00:00'
+      };
+      component.onEdgeSelected(edge);
+
+      expect(component.selectedEdge).toBe(edge);
+      expect(component.selectedNode).toBeNull();
+      expect(component.hasEdgeTimestamps(edge)).toBeTrue();
+      expect(component.hasCodeProperties({
+        id: 'c1', type: 'ENTITY', label: 'Foo', language: 'java', filePath: 'Foo.java', startLine: 10
+      })).toBeTrue();
+      expect(component.hasNodeTimestamps({
+        id: 't1', type: 'DOCUMENT', label: 'Doc', createdAt: '2026-01-01T00:00:00'
+      })).toBeTrue();
+    }));
+
+    it('caches objectEntries per scores reference so Angular ngFor does not thrash DOM', fakeAsync(() => {
+      createAndInit();
+      tick();
+
+      const scores = { transe: 0.85, rotate: 0.91 };
+      const first = component.objectEntries(scores);
+      const second = component.objectEntries(scores);
+      expect(second).toBe(first);
+      expect(first.length).toBe(2);
+    }));
+
+    it('marks all queried batch IDs as processed in batchVerifyVisibleNodes so missing results do not loop infinitely', fakeAsync(() => {
+      const manyNodes: D3Node[] = Array.from({ length: 60 }, (_, i) => ({
+        id: `n${i}`, type: 'ENTITY' as NodeLevel, label: `Node ${i}`
+      }));
+      graphServiceSpy.getVisualizationData.and.returnValue(of({ nodes: manyNodes, links: [] }));
+      createAndInit();
+      tick();
+
+      const kbGrounding = (component as any).kbGrounding;
+      const batchVerifySpy = spyOn(kbGrounding, 'batchVerify').and.returnValue(
+        of({ results: { n0: { confidence: 0.9 } } }) // server returns only 1 of 50 queried
+      );
+
+      component.toggleStrengthOverlay();
+      tick(500); // batch 1 (50 nodes)
+      tick(500); // batch 2 (remaining 10 nodes)
+      tick(5000); // must NOT keep polling forever
+
+      expect(batchVerifySpy).toHaveBeenCalledTimes(2);
+      expect(component.strengthBandMap.get('n0')).toBeDefined();
+    }));
+  });
+
 });

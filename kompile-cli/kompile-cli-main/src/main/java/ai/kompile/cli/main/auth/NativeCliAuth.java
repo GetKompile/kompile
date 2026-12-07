@@ -6,11 +6,15 @@
 package ai.kompile.cli.main.auth;
 
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
+import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -82,7 +86,9 @@ public final class NativeCliAuth {
      * switches the active account. Kompile stores no credential; agy owns the token.
      */
     public static AgyNativeLogin.Result loginAgyOwn(String providerId, OAuthProviderFlow.Interaction interaction) {
-        return AgyNativeLogin.login(List.of(definitionCommand(providerId), "acp", "--login"), interaction);
+        String binary = resolvedCommand(providerId);
+        return AgyNativeLogin.login(
+                List.of(binary != null ? binary : definitionCommand(providerId), "acp", "--login"), interaction);
     }
 
     /** agy's known Google accounts (active plus previously used), emails only. */
@@ -203,14 +209,16 @@ public final class NativeCliAuth {
      * agy's {@code google_accounts.json}, read without touching token material.
      */
     private static AgyAccountState agySignInState(String providerId) {
+        String binary = resolvedCommand(providerId);
+        if (binary == null || binary.isBlank()) {
+            return new AgyAccountState(false, null);
+        }
         try {
-            Process process = new ProcessBuilder(
-                    List.of(definitionCommand(providerId), "models"))
+            Process process = new ProcessBuilder(List.of(binary, "models"))
                     .redirectErrorStream(true).start();
             StringBuilder output = new StringBuilder();
-            try (java.io.BufferedReader reader = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(process.getInputStream(),
-                            java.nio.charset.StandardCharsets.UTF_8))) {
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     output.append(line).append('\n');
@@ -277,6 +285,11 @@ public final class NativeCliAuth {
                         System.in, java.nio.charset.StandardCharsets.UTF_8)).readLine();
             }
         };
+    }
+
+    private static String resolvedCommand(String providerId) {
+        String cmd = definitionCommand(providerId);
+        return SubprocessAgentRunner.resolveAgentBinary(cmd);
     }
 
     private static String definitionCommand(String providerId) {

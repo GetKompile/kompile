@@ -369,4 +369,20 @@ class ChatSidebarTest {
         sidebar.scroll(1, config, width, height);
         assertFalse(sidebar.isScrolledAwayFromLatest(config, width, height));
     }
+
+    @Test void inlineAttachesTimestampsInClassicAndSummaryModes() {
+        var renderer = new ai.kompile.cli.main.chat.render.TerminalRenderer(false);
+        ChatSidebar sidebar = new ChatSidebar(renderer);
+        java.time.Instant ts = java.time.Instant.now();
+        String expectedStamp = ai.kompile.cli.main.chat.render.TerminalRenderer.formatMessageTimestamp(ts);
+        ChatDisplayBlock assistant = ChatDisplayBlock.text("a1", "assistant", "Hello\nworld", ts);
+
+        String classicOut = sidebar.inline(assistant, ChatUiConfig.classic());
+        assertEquals(expectedStamp + "\nHello\nworld", classicOut);
+
+        ChatUiConfig summary = focused();
+        summary.set("content.assistant.inline", "summary");
+        String summaryOut = sidebar.inline(assistant, summary);
+        assertEquals(expectedStamp + " Hello", summaryOut);
+    }
 }

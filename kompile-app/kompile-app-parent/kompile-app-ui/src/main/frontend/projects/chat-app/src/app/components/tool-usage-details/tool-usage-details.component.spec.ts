@@ -29,9 +29,9 @@ describe('ToolUsageDetailsComponent', () => {
 
   it('shows measured zero distinctly from unavailable and partial measurements', () => {
     const rows: NodeListOf<HTMLTableRowElement> = fixture.nativeElement.querySelectorAll('table[aria-label="Tool calls"] tbody tr');
-    expect(rows[0].cells[5].textContent?.trim()).toBe('0');
-    expect(rows[1].cells[5].textContent).toContain('Unavailable (UNAVAILABLE)');
-    expect(rows[2].cells[5].textContent).toContain('19 (partial; excluded from payload totals)');
+    expect(rows[0].cells[6].textContent?.trim()).toBe('0');
+    expect(rows[1].cells[6].textContent).toContain('Unavailable (UNAVAILABLE)');
+    expect(rows[2].cells[6].textContent).toContain('19 (partial; excluded from payload totals)');
     expect(fixture.componentInstance.measurement({ status: 'MEASURED', tokens: null })).toBe('Unavailable');
     expect(fixture.componentInstance.measurement({ status: 'FULLY_MEASURED', tokens: 0 })).toBe('0');
     expect(fixture.componentInstance.measurement(undefined)).toBe('Unavailable');
@@ -125,5 +125,22 @@ describe('ToolUsageDetailsComponent', () => {
     fixture.componentRef.setInput('selectedCall', 'not-present');
     fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('[data-testid="call-provenance"]')).toBeNull();
+  });
+
+  it('shows per-tool latency percentiles, call input summaries, and priced model execution cost', () => {
+    const report = usage();
+    report.perTool[0] = { ...report.perTool[0], timedCalls: 3, durationMsP50: 45, durationMsP95: 1200, durationMsMax: 2500 };
+    report.calls[0] = { ...report.calls[0], inputSummary: 'src/Main.java' };
+    report.modelExecutions = { inputTokens: 900, outputTokens: 100, pricedExecutions: 2, unpricedExecutions: 1, costUsd: 0.0345 };
+    fixture.componentRef.setInput('usage', report);
+    fixture.detectChanges();
+
+    const toolRow = fixture.nativeElement.querySelector('table[aria-label="Tokens by tool"] tbody tr') as HTMLTableRowElement;
+    expect(toolRow.cells[2].textContent).toContain('45ms / 1.2s / 2.5s');
+    const callRow = fixture.nativeElement.querySelector('table[aria-label="Tool calls"] tbody tr') as HTMLTableRowElement;
+    expect(callRow.cells[1].textContent?.trim()).toBe('src/Main.java');
+    const cost = fixture.nativeElement.querySelector('[data-testid="model-execution-cost"]');
+    expect(cost?.textContent).toContain('$0.0345');
+    expect(cost?.textContent).toContain('2 priced, 1 unpriced');
   });
 });

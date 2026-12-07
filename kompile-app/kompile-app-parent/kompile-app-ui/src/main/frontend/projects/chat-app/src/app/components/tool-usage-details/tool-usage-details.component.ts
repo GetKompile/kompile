@@ -77,19 +77,19 @@ import { ToolTokenMeasurement, ToolUsageReport, ToolUsageTotals } from '@shared/
       </details>
       <div class="table-scroll">
         <table aria-label="Tokens by tool">
-          <thead><tr><th>Tool</th><th>Calls</th><th>Argument tokens</th><th>Fully measured payload tokens</th><th>Unavailable / partial</th></tr></thead>
+          <thead><tr><th>Tool</th><th>Calls</th><th>Latency (p50 / p95 / max)</th><th>Argument tokens</th><th>Fully measured payload tokens</th><th>Unavailable / partial</th></tr></thead>
           <tbody><tr *ngFor="let row of usage.perTool">
             <td><button type="button" class="identifier" data-testid="usage-tool" (click)="toolSelected.emit(row.tool)">{{ row.tool }}</button></td>
-            <td>{{ row.calls }}</td><td>{{ count(row.argumentsTokens) }}</td><td>{{ payloadTotal(row) }}</td>
+            <td>{{ row.calls }}</td><td>{{ latencySummary(row) }}</td><td>{{ count(row.argumentsTokens) }}</td><td>{{ payloadTotal(row) }}</td>
             <td>{{ row.unmeasuredPayloadCalls }} / {{ row.partialPayloadCalls }}</td>
           </tr></tbody>
         </table>
         <table aria-label="Tokens by session">
-          <thead><tr><th>Title / full session UUID</th><th>Provider tokens / compactions</th><th>Calls</th><th>Argument tokens</th><th>Fully measured payload tokens</th><th>Unavailable / partial</th></tr></thead>
+          <thead><tr><th>Title / full session UUID</th><th>Provider tokens / compactions</th><th>Calls</th><th>Latency (p50 / p95 / max)</th><th>Argument tokens</th><th>Fully measured payload tokens</th><th>Unavailable / partial</th></tr></thead>
           <tbody><tr *ngFor="let row of usage.perSession">
             <td><strong>{{ row.title || '(untitled)' }}</strong><br><button type="button" class="identifier" data-testid="usage-session" (click)="sessionSelected.emit(row.sessionId)">{{ row.sessionId }}</button></td>
             <td>{{ count(row.sessionMetrics?.tokens?.total) }} / {{ count(row.sessionMetrics?.agentic?.compactions) }}</td>
-            <td>{{ row.calls }}</td><td>{{ count(row.argumentsTokens) }}</td><td>{{ payloadTotal(row) }}</td>
+            <td>{{ row.calls }}</td><td>{{ latencySummary(row) }}</td><td>{{ count(row.argumentsTokens) }}</td><td>{{ payloadTotal(row) }}</td>
             <td>{{ row.unmeasuredPayloadCalls }} / {{ row.partialPayloadCalls }}</td>
           </tr></tbody>
         </table>
@@ -98,7 +98,7 @@ import { ToolTokenMeasurement, ToolUsageReport, ToolUsageTotals } from '@shared/
       <p data-testid="usage-page">{{ usage.calls.length ? usage.offset + 1 : 0 }}–{{ usage.offset + usage.calls.length }} of {{ usage.totalCalls }} filtered calls</p>
       <div class="table-scroll">
         <table aria-label="Tool calls">
-          <thead><tr><th>Invocation / session / tool</th><th>Started</th><th>Duration</th><th>Outcome / delivery</th><th>Argument tokens</th><th>Returned payload tokens</th></tr></thead>
+          <thead><tr><th>Invocation / session / tool</th><th>Path / input</th><th>Started</th><th>Duration</th><th>Outcome / delivery</th><th>Argument tokens</th><th>Returned payload tokens</th></tr></thead>
           <tbody><tr *ngFor="let call of usage.calls">
             <td>
               <button type="button" class="identifier" data-testid="usage-call" (click)="callSelected.emit(call.invocationId)">{{ call.invocationId }}</button><br>
@@ -106,6 +106,7 @@ import { ToolTokenMeasurement, ToolUsageReport, ToolUsageTotals } from '@shared/
               <button type="button" class="identifier" (click)="sessionSelected.emit(call.sessionId)">{{ call.sessionId }}</button><br>
               <button type="button" (click)="toolSelected.emit(call.tool)">{{ call.tool }}</button>
             </td>
+            <td class="identifier">{{ call.inputSummary || '—' }}</td>
             <td>{{ call.startedEpochMs == null ? 'Unavailable' : (call.startedEpochMs | date:'medium') }}</td>
             <td>{{ count(call.durationMs) }} ms</td>
             <td>{{ call.outcome || 'Unavailable' }} / {{ call.disposition || 'Unavailable' }}
@@ -165,7 +166,9 @@ import { ToolTokenMeasurement, ToolUsageReport, ToolUsageTotals } from '@shared/
         </section>
       </ng-container>
       <details>
-        <summary>Provider/model execution tokens — separate ledger (not added to tool totals)</summary>
+        <summary>Provider/model execution tokens — separate ledger (not added to tool totals)
+          <span *ngIf="modelCostSummary as cost" data-testid="model-execution-cost"> · {{ cost }}</span>
+        </summary>
         <pre>{{ usage.modelExecutions == null ? 'Unavailable' : (usage.modelExecutions | json) }}</pre>
       </details>
     </section>
@@ -194,6 +197,27 @@ export class ToolUsageDetailsComponent {
     field: 'arguments' | 'output' | 'rawOutput' | 'structured'; offset: number }>();
 
   get previousOffset(): number { return Math.max(0, this.usage.offset - this.usage.limit); }
+
+  get modelCostSummary(): string | null {
+    const m = this.usage?.modelExecutions;
+    if (!m || !m.pricedExecutions || m.costUsd == null || !Number.isFinite(m.costUsd)) return null;
+    const unpriced = m.unpricedExecutions ? `, ${m.unpricedExecutions} unpriced` : '';
+    return `priced cost $${m.costUsd.toFixed(4)} (${m.pricedExecutions} priced${unpriced})`;
+  }
+
+  latencySummary(row: ToolUsageTotals): string {
+    if (!row.timedCalls || row.durationMsP50 == null) return 'Unavailable';
+    return `${this.formatDuration(row.durationMsP50)} / ${this.formatDuration(row.durationMsP95)} / ${this.formatDuration(row.durationMsMax)}`;
+  }
+
+  formatDuration(ms: number | null | undefined): string {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return '—';
+    if (ms < 1000) return `${Math.round(ms)}ms`;
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+    const mins = Math.floor(ms / 60_000);
+    const secs = Math.floor((ms % 60_000) / 1000);
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
 
   count(value: number | null | undefined): string {
     return value != null && Number.isFinite(value) ? String(value) : 'Unavailable';

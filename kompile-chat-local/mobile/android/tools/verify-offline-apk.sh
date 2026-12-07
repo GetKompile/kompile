@@ -146,12 +146,25 @@ if [[ $VARIANT != tensorG5 ]]; then
   grep -Eq "android:process=\"(:sdx_model_runtime|$PACKAGE:sdx_model_runtime)\"" <<<"$SDX_RUNTIME_SERVICE" ||
     fail "SDX runtime service is not isolated in :sdx_model_runtime"
 fi
+HARNESS_SERVICE=$(tr '\n' ' ' < "$TMP/manifest.xml" |
+  grep -oE '<service[^>]*KompileHarnessService[^>]*>' || true)
+[[ -n $HARNESS_SERVICE ]] ||
+  fail "APK manifest is missing KompileHarnessService"
+grep -Fq 'android:exported="false"' <<<"$HARNESS_SERVICE" ||
+  fail "Kompile harness service must not be exported"
+grep -Eq "android:process=\"(:kompile_harness|$PACKAGE:kompile_harness)\"" <<<"$HARNESS_SERVICE" ||
+  fail "Kompile harness service is not isolated in :kompile_harness"
 
 mapfile -t ENTRIES < <(grep -E '^lib/[^/]+/[^/]+\.so$' "$NAMES" || true)
 [[ ${#ENTRIES[@]} -gt 0 ]] || fail "APK has no native libraries"
 declare -A LIBS=()
 for e in "${ENTRIES[@]}"; do [[ $e == lib/arm64-v8a/* ]] || fail "non-arm64 ABI: $e"; LIBS[${e##*/}]=$TMP/apk/$e; done
 for g in libjnikompile_graph.so libkompile_reasoning_android.so; do [[ -n ${LIBS[$g]:-} ]] || fail "missing graph AOT library: $g"; done
+if [[ -n ${LIBS[libkompile_harness_android.so]:-} || -n ${LIBS[libjnikompile_harness.so]:-} ]]; then
+  for h in libkompile_harness_android.so libjnikompile_harness.so; do
+    [[ -n ${LIBS[$h]:-} ]] || fail "incomplete mobile AOT harness pair; missing: $h"
+  done
+fi
 IFS=, read -ra REQUIRED <<< "$REQUIRED_LIBS"; for l in "${REQUIRED[@]}"; do [[ -n ${LIBS[$l]:-} ]] || fail "missing provider library: $l"; done
 [[ -n ${LIBS[libjnitokenizers.so]:-} ]] || fail "missing provider tokenizer JNI library: libjnitokenizers.so"
 TOKENIZER_JNI_SYMBOLS=$("$READELF" --dyn-syms --wide "${LIBS[libjnitokenizers.so]}") ||
@@ -269,6 +282,20 @@ audit_elf(){ local b=$1 f=$2 h d s needed undefined dependency_surface dep elf_i
    while IFS= read -r dep; do case $dep in
      libc.so|libdl.so|liblog.so|libm.so|libz.so|libkompile_reasoning_android.so) ;;
      '') ;; *) fail "unexpected JavaCPP graph dependency: $dep";; esac
+   done < <(grep -oE '\[[^]]+\]' <<<"$needed" | tr -d '[]')
+ elif [[ $b == libkompile_harness_android.so ]]; then
+   local actual expected
+   actual=$(grep -oE '\[[^]]+\]' <<<"$needed" | tr -d '[]' | sort | tr '\n' ' ')
+   expected=$(printf '%s\n' libc.so libdl.so liblog.so libm.so libz.so | sort | tr '\n' ' ')
+   [[ $actual == "$expected" ]] || fail "unexpected mobile harness AOT dependencies: $actual"
+ elif [[ $b == libjnikompile_harness.so ]]; then
+   grep -Fq libkompile_harness_android.so <<<"$needed" ||
+     fail "direct mobile harness JNI transport is not linked to libkompile_harness_android.so"
+   ! grep -Fq libjnijavacpp.so <<<"$needed" ||
+     fail "mobile harness JNI transport must not share JavaCPP state"
+   while IFS= read -r dep; do case $dep in
+     libc.so|libc++_shared.so|libdl.so|liblog.so|libm.so|libkompile_harness_android.so) ;;
+     '') ;; *) fail "unexpected mobile harness JNI dependency: $dep";; esac
    done < <(grep -oE '\[[^]]+\]' <<<"$needed" | tr -d '[]')
  elif [[ $b == libjnisdx_llm.so ]]; then
    grep -Fq libsdx_llm.so <<<"$needed" ||

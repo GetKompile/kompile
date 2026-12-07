@@ -43,6 +43,15 @@ public interface LogicalConstraint {
     boolean evaluate(KnowledgeBase kb, Map<String, String> bindings);
 
     /**
+     * Evaluate this constraint as a continuous truth degree in {@code [0.0, 1.0]}.
+     * Crisp constraints default to {@code 1.0} when {@link #evaluate} is {@code true}
+     * and {@code 0.0} otherwise.
+     */
+    default double evaluateDegree(KnowledgeBase kb, Map<String, String> bindings) {
+        return evaluate(kb, bindings) ? 1.0 : 0.0;
+    }
+
+    /**
      * Get the free variables in this constraint (those that need bindings).
      */
     Set<String> getFreeVariables();

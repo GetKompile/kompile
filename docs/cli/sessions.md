@@ -3,7 +3,7 @@
 Kompile tracks all chat conversations as sessions. Sessions persist across restarts and can be resumed, searched, imported, and managed.
 
 > [!TIP]
-> For the full deep dive — including all 11 external CLI/IDE import adapters, on-disk paths, cross-agent handoff, `NativeResumeCoordinator`, `CrossAgentResumeCompactor`, and `subagent_resume` — see **[Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)**.
+> For the full deep dive — including all 11 external CLI/IDE import adapters, per-vendor native resume commands, **changing vendor mid-conversation** (`/auth`, `/provider`, `/model <vendor>:<model>`, `/model failover`), `NativeResumeCoordinator`, `CrossAgentResumeCompactor`, and `subagent_resume` — see **[Import, Resume & Mid-Conversation Vendor Switching](../concepts/import-and-resume.md)**.
 
 ## List and browse sessions
 
@@ -16,11 +16,29 @@ kompile session search --query="authentication"   # Search across sessions
 ## Resume sessions
 
 ```bash
-# Resume a specific session
+# Resume a specific Kompile standard-chat session (optionally on a new vendor/model)
+kompile chat --continue
 kompile chat --resume <id>
+kompile chat --resume <id> --provider openrouter --model anthropic/claude-sonnet-4-5
 
-# Browse and pick a session to resume
+# Browse and pick a session across all imported vendors
 kompile resume
+
+# Resume a specific session in its original vendor CLI or hand off to another vendor
+kompile resume --session-id <id>                       # Auto-detect original vendor (-s shorthand)
+kompile resume --session-id <id> --agent claude        # claude --resume <id>
+kompile resume --session-id <id> --agent codex         # codex resume <id> (new ID on reconstruction)
+kompile resume --session-id <id> --agent agy           # agy --conversation <id>
+kompile resume --session-id <id> --agent opencode      # opencode --session <id>
+kompile resume --session-id <id> --agent qwen          # qwen --resume <id>
+kompile resume --session-id <id> --agent gemini        # gemini --resume <id>
+kompile resume --session-id <id> --agent pi            # pi --session <id>
+kompile resume --session-id <id> --agent kompile       # kompile chat --resume <id> --mode standard
+
+# Or switch vendors live mid-conversation inside an active chat without exiting:
+#   /auth (or /provider)           — terminal vendor, auth route, credential, and model wizard
+#   /model <vendor>:<model>        — direct vendor/framework switch in Web Harness & passthrough
+#   /model failover                — automatic quota-failover ladder across accounts and vendors
 
 # Restore recently active exited or crash-detected chats in new terminal windows
 kompile resume-all                                # Sessions active in the last 30 minutes (default)

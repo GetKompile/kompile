@@ -142,6 +142,80 @@ class ShellMandatePolicyTest {
     }
 
     @Nested
+    @DisplayName("Direct access to Antigravity's brain is blocked — use Kompile memory")
+    class AntigravityBrainGuard {
+        @ParameterizedTest
+        @ValueSource(strings = {"read", "mcp_kompile_read", "mcp__kompile__read", "read_file", "view_file",
+                "list", "mcp_kompile_list", "list_dir", "glob", "mcp_kompile_glob", "find_by_name",
+                "grep", "mcp_kompile_grep", "grep_search", "explore", "file_context", "file_note",
+                "write", "write_file", "edit", "edit_file"})
+        void readSearchAndWriteToolsBlockAntigravityBrain(String tool) {
+            EnforcerToolCallDecision cliBrain = ShellMandatePolicy.evaluateFromSerializedArgs(tool,
+                    "{\"file_path\":\"~/.gemini/antigravity-cli/brain/conv-1/notes.md\"}");
+            assertNotNull(cliBrain, tool);
+            assertFalse(cliBrain.isAllowed());
+            assertTrue(cliBrain.getCorrectionPrompt().contains("`memory` tool"), cliBrain::getCorrectionPrompt);
+
+            EnforcerToolCallDecision ideBrain = ShellMandatePolicy.evaluateFromSerializedArgs(tool,
+                    "{\"Path\":\"/home/u/.gemini/antigravity/brain/conv-1/plan.md\"}");
+            assertNotNull(ideBrain, tool);
+            assertFalse(ideBrain.isAllowed());
+            assertTrue(ideBrain.getCorrectionPrompt().contains("mcp_kompile_memory"), ideBrain::getCorrectionPrompt);
+        }
+
+        @Test
+        void batchReadAndGrepInspectEveryEntry() {
+            EnforcerToolCallDecision readBatch = ShellMandatePolicy.evaluateFromSerializedArgs(
+                    "mcp_kompile_read_batch",
+                    "{\"files\":[\"src/Main.java\",{\"file_path\":\"~/.gemini/antigravity-cli/brain/id/notes.md\"}]}");
+            assertNotNull(readBatch);
+            assertFalse(readBatch.isAllowed());
+
+            EnforcerToolCallDecision grepBatch = ShellMandatePolicy.evaluateFromSerializedArgs(
+                    "mcp_kompile_grep_batch",
+                    "{\"queries\":[{\"pattern\":\"foo\",\"path\":\"src\"},{\"pattern\":\"bar\",\"path\":\"/home/u/.gemini/antigravity-cli/brain\"}]}");
+            assertNotNull(grepBatch);
+            assertFalse(grepBatch.isAllowed());
+        }
+
+        @Test
+        void shellToolsBlockAntigravityBrainReferences() {
+            EnforcerToolCallDecision bash = ShellMandatePolicy.evaluateFromSerializedArgs(
+                    "mcp_kompile_bash", "{\"command\":\"cp ~/.gemini/antigravity-cli/brain/id/a.md .\"}");
+            assertNotNull(bash);
+            assertFalse(bash.isAllowed());
+            assertTrue(bash.getCorrectionPrompt().contains("`memory` tool"), bash::getCorrectionPrompt);
+
+            EnforcerToolCallDecision runCmd = ShellMandatePolicy.evaluateFromSerializedArgs(
+                    "run_command", "{\"CommandLine\":\"cat ~/.gemini/antigravity/brain/id/a.md\"}");
+            assertNotNull(runCmd);
+            assertFalse(runCmd.isAllowed());
+        }
+
+        @Test
+        void ordinaryProjectBrainPathsAndMentionsInContentOrPatternsStayAllowed() {
+            assertNull(ShellMandatePolicy.evaluateFromSerializedArgs("mcp_kompile_read",
+                    "{\"file_path\":\"src/brain/Model.java\"}"));
+            assertNull(ShellMandatePolicy.evaluateFromSerializedArgs("mcp_kompile_edit",
+                    "{\"file_path\":\"src/Guard.java\",\"old_string\":\"a\",\"new_string\":\"~/.gemini/antigravity-cli/brain\"}"));
+            assertNull(ShellMandatePolicy.evaluateFromSerializedArgs("mcp_kompile_grep",
+                    "{\"pattern\":\"antigravity-cli/brain\",\"path\":\"kompile-cli\"}"));
+            assertNull(ShellMandatePolicy.evaluateFromSerializedArgs("mcp_kompile_memory",
+                    "{\"action\":\"recall\",\"query\":\"antigravity-cli/brain\"}"));
+        }
+
+        @Test
+        void disabledSessionJudgeCannotBypassAntigravityBrainGuard(@TempDir Path sessionsDir) {
+            JudgeControl control = new JudgeControl("brain-hook", sessionsDir);
+            control.setEnabled(false);
+            EnforcerToolCallDecision decision = EnforcerToolCallGuard.evaluateSession(null, "mcp_kompile_read",
+                    Map.of("file_path", "/home/u/.gemini/antigravity-cli/brain/id/notes.md"),
+                    control, new ObjectMapper());
+            assertFalse(decision.isAllowed());
+        }
+    }
+
+    @Nested
     @DisplayName("In-place rewrites are always blocked")
     class InPlaceRewrites {
         @ParameterizedTest

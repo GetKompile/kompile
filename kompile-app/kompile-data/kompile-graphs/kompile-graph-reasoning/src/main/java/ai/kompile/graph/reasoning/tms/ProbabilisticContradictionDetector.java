@@ -9,6 +9,12 @@
  */
 package ai.kompile.graph.reasoning.tms;
 
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
+import ai.kompile.graph.reasoning.model.GraphEntity;
+import ai.kompile.graph.reasoning.model.ReasoningGraph;
+import ai.kompile.graph.reasoning.query.PredicateNames;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -46,6 +52,90 @@ public final class ProbabilisticContradictionDetector {
             Map<String, Double> priors,
             Map<String, Map<String, String>> variableToMebnMeta) {
         return detect(posteriors, priors, variableToMebnMeta, List.of(), Policy.defaults());
+    }
+
+    /**
+     * Detect soft/fuzzy contradictions between an entity's crisp or fuzzy type memberships and
+     * {@code owl:disjointWith} axioms declared in {@code ontology} (using {@link Policy#defaults()}).
+     */
+    public static List<ProbabilisticContradiction> detectOntologyTypeContradictions(
+            ReasoningGraph graph,
+            OwlOntology ontology) {
+        return detectOntologyTypeContradictions(graph, ontology, Policy.defaults());
+    }
+
+    /**
+     * Detect soft/fuzzy contradictions between crisp/fuzzy entity type memberships in {@code graph}
+     * and subclass-closed {@code owl:disjointWith} axioms in {@code ontology}.
+     */
+    public static List<ProbabilisticContradiction> detectOntologyTypeContradictions(
+            ReasoningGraph graph,
+            OwlOntology ontology,
+            Policy policy) {
+        if (graph == null || ontology == null || graph.isEmpty()) {
+            return List.of();
+        }
+        Map<String, Set<String>> disjointMap = ContradictionDetector.disjointClassKeys(ontology);
+        if (disjointMap.isEmpty()) {
+            return List.of();
+        }
+
+        List<MutualExclusion> exclusions = new ArrayList<>();
+        Set<String> seenPairs = new LinkedHashSet<>();
+        for (Map.Entry<String, Set<String>> entry : disjointMap.entrySet()) {
+            String left = entry.getKey();
+            for (String right : entry.getValue()) {
+                String pair = left.compareTo(right) <= 0 ? (left + "|" + right) : (right + "|" + left);
+                if (seenPairs.add(pair)) {
+                    exclusions.add(new MutualExclusion(null, "OWL_TYPE", left, right));
+                }
+            }
+        }
+
+        List<ProbabilisticContradiction> conflicts = new ArrayList<>();
+        for (GraphEntity entity : graph.entities()) {
+            Map<String, Double> typeDegrees = new LinkedHashMap<>();
+            for (String crisp : entity.typeMemberships()) {
+                if (crisp != null && !crisp.isBlank()) {
+                    typeDegrees.put(crisp, 1.0);
+                }
+            }
+            for (FuzzyTypeMembership fuzzy : entity.fuzzyTypeMemberships()) {
+                if (fuzzy.type() != null && !fuzzy.type().isBlank() && fuzzy.degree() > 0.0) {
+                    typeDegrees.merge(fuzzy.type(), clamp01(fuzzy.degree()), Math::max);
+                }
+            }
+            if (typeDegrees.size() < 2) continue;
+
+            Map<String, Double> posteriors = new LinkedHashMap<>();
+            Map<String, Map<String, String>> metadata = new LinkedHashMap<>();
+            for (Map.Entry<String, Double> entry : typeDegrees.entrySet()) {
+                String typeName = entry.getKey();
+                String varKey = "TYPE_" + normalize(typeName) + "(" + entity.id() + ")";
+                posteriors.put(varKey, entry.getValue());
+                String key = PredicateNames.key(typeName);
+                Set<String> disjointWith = disjointMap.getOrDefault(key, Set.of());
+                Map<String, String> meta = new LinkedHashMap<>();
+                meta.put("entityId", entity.id());
+                meta.put("exclusiveGroup", "OWL_TYPE");
+                meta.put("state", normalize(typeName));
+                if (!disjointWith.isEmpty()) {
+                    meta.put("owl.disjointWith", String.join(",", disjointWith));
+                }
+                metadata.put(varKey, meta);
+            }
+            // Only flag pairs within the same entity that are explicitly disjoint in the ontology.
+            for (ProbabilisticContradiction c : detect(posteriors, Map.of(), metadata, exclusions, policy)) {
+                if ("EXPLICIT_DISJOINT_POSTERIOR".equals(c.reason())) {
+                    conflicts.add(c);
+                }
+            }
+        }
+        conflicts.sort(Comparator
+                .comparingDouble(ProbabilisticContradiction::jointConflict)
+                .reversed()
+                .thenComparing(ProbabilisticContradiction::entityId));
+        return List.copyOf(conflicts);
     }
 
     public static List<ProbabilisticContradiction> detect(

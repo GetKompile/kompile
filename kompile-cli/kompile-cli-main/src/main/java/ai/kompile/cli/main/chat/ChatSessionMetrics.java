@@ -149,6 +149,8 @@ public class ChatSessionMetrics {
     /** The user message the next journaled requests answer; guarded by {@link #usageJournalLock}. */
     private Instant usageTurnAt;
     private String usageTurnMessage;
+    /** Tool calls executed since the previous journaled model request; guarded by {@link #usageJournalLock}. */
+    private final List<String> pendingToolsForNextRequest = new ArrayList<>();
     // The route's journal source: claude-code for a Claude Code CLI chat, kompile otherwise.
     private volatile String usageSource = TokenUsageJournal.Detail.SOURCE_KOMPILE;
     // The vendor account the route's requests are charged to (UsageAccounts key); null = unknown.
@@ -334,19 +336,20 @@ public class ChatSessionMetrics {
         if (output > 0) outputTokens.addAndGet(output);
         if (cacheRead > 0) cacheReadTokens.addAndGet(cacheRead);
         if (cacheCreation > 0) cacheCreationTokens.addAndGet(cacheCreation);
-        // Task 7: request-scoped attribution at the verified model-completion boundary.
-        // With a ModelUsageScope open on this thread, this provider usage is ALSO
-        // attributed to the active tool invocation. Without a scope this is a no-op —
-        // the host conversation ledger stays the single source for unattributed usage.
-        ai.kompile.cli.common.metrics.ModelUsageScope.capture(
-                provider, usageModel(), input, output, cacheRead, cacheCreation);
         long write = Math.max(0, cacheCreation);
         long w5 = Math.min(write, Math.max(0, cacheWrite5m));
         long w1 = Math.min(write - w5, Math.max(0, cacheWrite1h));
         Double vendorCost = pendingVendorCost.getAndSet(null);
         TokenUsageJournal.PlanCharge planCharge = pendingPlanCharge.getAndSet(null);
+        Double resolvedUsd = accountCost(Math.max(0, input), Math.max(0, output), Math.max(0, cacheRead),
+                write, w5, w1, vendorCost);
+        // Task 7: request-scoped attribution at the verified model-completion boundary.
+        // With a ModelUsageScope open on this thread, this provider usage is ALSO
+        // attributed to the active tool invocation (with resolved USD cost when priced).
+        // Without a scope this is a no-op — the host conversation ledger stays the single source.
+        ai.kompile.cli.common.metrics.ModelUsageScope.capture(
+                provider, usageModel(), input, output, cacheRead, cacheCreation, resolvedUsd);
         journalTokenUsage(input, output, cacheRead, cacheCreation, w5, w1, vendorCost, planCharge);
-        accountCost(Math.max(0, input), Math.max(0, output), Math.max(0, cacheRead), write, w5, w1, vendorCost);
         Runnable recorded = usageRecordedListener;
         if (recorded != null) {
             try {
@@ -399,9 +402,9 @@ public class ChatSessionMetrics {
 
     public String getUsageSource() { return usageSource; }
 
-    private void accountCost(long input, long output, long cacheRead, long cacheWrite, long w5, long w1,
-                             Double vendorCost) {
-        if (input + output + cacheRead + cacheWrite == 0) return;
+    private Double accountCost(long input, long output, long cacheRead, long cacheWrite, long w5, long w1,
+                               Double vendorCost) {
+        if (input + output + cacheRead + cacheWrite == 0) return null;
         Optional<ModelPriceCatalog.Cost> cost = ModelPriceCatalog.shared().price(provider, usageModel(), usageSource,
                 input, output, cacheRead, w5, w1, Math.max(0, cacheWrite - w5 - w1));
         Double usd = cost.isPresent() ? Double.valueOf(cost.get().totalUsd()) : vendorCost;
@@ -415,6 +418,7 @@ public class ChatSessionMetrics {
                 unpricedRequests++;
             }
         }
+        return usd;
     }
 
     /** USD the priced requests cost; unpriced requests add nothing (see {@link #getUnpricedRequestCount()}). */
@@ -505,6 +509,9 @@ public class ChatSessionMetrics {
                         turnMessage = parentTurn.message();
                     }
                 }
+                List<String> tools = pendingToolsForNextRequest.isEmpty()
+                        ? null : List.copyOf(pendingToolsForNextRequest);
+                pendingToolsForNextRequest.clear();
                 TokenUsageJournal.append(journal, new TokenUsageJournal.Entry(Instant.now(), sessionId,
                         usageProjectDirectory, agentName, provider, served, Math.max(0, input), Math.max(0, output),
                         Math.max(0, cacheRead), Math.max(0, cacheCreation), usageParentSessionId, 0,
@@ -512,7 +519,8 @@ public class ChatSessionMetrics {
                                 usageQuerySource, null, vendorCost, null)
                                 .withTurn(turnAt, turnMessage).withAccount(usageAccount)
                                 .withRequestedModel(asked)
-                                .withPlanCharge(planCharge)));
+                                .withPlanCharge(planCharge)
+                                .withTools(tools)));
             }
         } catch (IOException | RuntimeException e) {
             // Accounting must never disturb the model call path; say so once per session.
@@ -627,6 +635,13 @@ public class ChatSessionMetrics {
             toolErrorCounts.computeIfAbsent(toolName, k -> new AtomicInteger(0)).incrementAndGet();
         }
         totalToolDurationMs.addAndGet(durationMs);
+        if (toolName != null && !toolName.isBlank()) {
+            synchronized (usageJournalLock) {
+                if (pendingToolsForNextRequest.size() < 32) {
+                    pendingToolsForNextRequest.add(toolName.strip());
+                }
+            }
+        }
     }
 
     /**
@@ -724,6 +739,7 @@ public class ChatSessionMetrics {
     public double getAvgResponseTimeMs() { return apiCalls.get() > 0 ? (double) totalApiLatencyMs.get() / apiCalls.get() : 0; }
     public int getTotalToolCalls() { return totalToolCalls.get(); }
     public int getTotalToolErrors() { return totalToolErrors.get(); }
+    public long getTotalToolDurationMs() { return totalToolDurationMs.get(); }
     public int getCompactionEvents() { return compactionEvents.get(); }
     public int getRagQueries() { return ragQueries.get(); }
     public int getDocumentsRetrieved() { return documentsRetrieved.get(); }
@@ -1001,6 +1017,10 @@ public class ChatSessionMetrics {
         tools.put("totalCalls", totalToolCalls.get());
         tools.put("totalErrors", totalToolErrors.get());
         tools.put("totalDurationMs", totalToolDurationMs.get());
+        if (toolPayloadTokensMeasured.get() > 0 || toolPayloadUnmeasured.get() > 0) {
+            tools.put("payloadTokensMeasured", toolPayloadTokensMeasured.get());
+            tools.put("payloadUnmeasured", toolPayloadUnmeasured.get());
+        }
         ObjectNode toolBreakdown = mapper.createObjectNode();
         toolCallCounts.forEach((k, v) -> toolBreakdown.put(k, v.get()));
         tools.set("breakdown", toolBreakdown);

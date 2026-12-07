@@ -144,6 +144,7 @@ public final class LocalCrawlCapabilities {
         chatModelConfiguration.putArray("pipelineOptionFields")
                 .add("provider").add("modelId").add("modelBindings").add("modelDefinitions")
                 .add("thinking").add("prompt").add("systemPrompt").add("outputFormat")
+                .add("promptCacheKey").add("promptCacheRetention")
                 .add("maxInputChars").add("maxResponseChars").add("maxImageBytes")
                 .add("maxPages").add("pageRange").add("pageBatchSize").add("pdfRenderDpi");
         chatModelConfiguration.put("capabilityProbe", "pipeline action=capabilities provider/model/operation; probe=true sends one bounded synthetic request")

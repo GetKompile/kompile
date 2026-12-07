@@ -112,19 +112,68 @@ public sealed interface TypeConstraint
          */
         @Override
         public boolean isSatisfiedBy(ReasoningGraph graph) {
+            return isSatisfiedBy(graph, null);
+        }
+
+        /**
+         * Hierarchy-aware satisfiability check: accepts any crisp membership of {@code e} that
+         * matches {@link #domainType()}/{@link #rangeType()} directly or via {@link TypeHierarchy#isA}.
+         */
+        public boolean isSatisfiedBy(ReasoningGraph graph, TypeHierarchy hierarchy) {
             for (GraphRelation rel : graph.relations()) {
                 if (!relationLabel.equalsIgnoreCase(rel.type())) continue;
-                // Check domain (source entity type)
                 boolean domainOk = graph.entity(rel.sourceId())
-                        .map(e -> domainType.equalsIgnoreCase(e.type()))
-                        .orElse(true); // absent entity → can't check, treat as ok
-                // Check range (target entity type)
+                        .map(e -> matchesCrispType(e, domainType, hierarchy))
+                        .orElse(true);
                 boolean rangeOk = graph.entity(rel.targetId())
-                        .map(e -> rangeType.equalsIgnoreCase(e.type()))
+                        .map(e -> matchesCrispType(e, rangeType, hierarchy))
                         .orElse(true);
                 if (!domainOk || !rangeOk) return false;
             }
             return true;
+        }
+
+        /**
+         * Graded (fuzzy) satisfaction degree in {@code [0.0, 1.0]} across all matching relations
+         * in {@code graph}, using the Gödel t-norm ({@code min}) over domain and range membership
+         * degrees (propagated upward via {@code hierarchy} when provided). Returns {@code 1.0}
+         * when no relations of {@link #relationLabel()} are present.
+         */
+        public double satisfactionDegree(ReasoningGraph graph, TypeHierarchy hierarchy) {
+            double minDegree = 1.0;
+            for (GraphRelation rel : graph.relations()) {
+                if (!relationLabel.equalsIgnoreCase(rel.type())) continue;
+                double domainDeg = graph.entity(rel.sourceId())
+                        .map(e -> effectiveDegree(e, domainType, hierarchy))
+                        .orElse(1.0);
+                double rangeDeg = graph.entity(rel.targetId())
+                        .map(e -> effectiveDegree(e, rangeType, hierarchy))
+                        .orElse(1.0);
+                minDegree = Math.min(minDegree, Math.min(domainDeg, rangeDeg));
+                if (minDegree <= 0.0) return 0.0;
+            }
+            return minDegree;
+        }
+
+        private static boolean matchesCrispType(GraphEntity entity, String expectedType, TypeHierarchy hierarchy) {
+            if (entity.hasTypeMembership(expectedType)) return true;
+            if (hierarchy == null) return false;
+            for (String membership : entity.typeMemberships()) {
+                if (hierarchy.isA(membership, expectedType)) return true;
+            }
+            return false;
+        }
+
+        private static double effectiveDegree(GraphEntity entity, String expectedType, TypeHierarchy hierarchy) {
+            double best = entity.typeMembershipDegree(expectedType);
+            if (best >= 1.0 || hierarchy == null) return best;
+            best = Math.max(best, hierarchy.membershipDegree(entity.id(), expectedType));
+            for (var fuzzy : entity.fuzzyTypeMemberships()) {
+                if (hierarchy.isA(fuzzy.type(), expectedType)) {
+                    best = Math.max(best, fuzzy.degree());
+                }
+            }
+            return best;
         }
     }
 

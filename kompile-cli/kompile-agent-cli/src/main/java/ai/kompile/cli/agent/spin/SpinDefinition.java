@@ -33,6 +33,8 @@ import java.util.regex.Pattern;
 public final class SpinDefinition {
     public static final String MANIFEST = "spin.yaml";
     public static final String CHECKSUM_MANIFEST = "manifest.sha256";
+    public static final String LOCK_FILE = "spin-lock.json";
+    public static final String SBOM_FILE = "spin-sbom.cdx.json";
 
     private static final long MAX_MANIFEST_BYTES = 1024L * 1024L;
     private static final long MAX_SYSTEM_PROMPT_BYTES = 1024L * 1024L;
@@ -487,6 +489,12 @@ public final class SpinDefinition {
     public JsonNode instructions() { return agentManifest.path("instructions"); }
     public JsonNode skills() { return agentManifest.path("skills"); }
     public JsonNode graphs() { return agentManifest.path("graphs"); }
+    public JsonNode mcpDashboard() {
+        JsonNode dashboard = agentManifest.path("mcp").path("dashboard");
+        if (dashboard.isObject()) return dashboard.deepCopy();
+        JsonNode legacy = agentManifest.path("kompile.dashboard");
+        return legacy.isObject() ? legacy.deepCopy() : null;
+    }
     public Path root() { return root; }
     public JsonNode spinManifest() { return spinManifest.deepCopy(); }
     public JsonNode agentManifest() { return agentManifest.deepCopy(); }

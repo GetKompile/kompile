@@ -65,12 +65,14 @@ public final class SyncCatalog {
     public static final String ARTIFACT_REMOTE_CLI = "remote-cli";
     public static final String ARTIFACT_CHAT = "chat";
     public static final String ARTIFACT_CHAT_HARNESS = "chat-harness";
+    public static final String ARTIFACT_CONTEXTUAL_INTELLIGENCE = "contextual-intelligence";
     public static final String ARTIFACT_SERVING = "serving";
     public static final String ARTIFACT_BACKEND_LIBS = "backend-libs";
     public static final String ARTIFACT_PLUGINS = "plugins";
 
     public static final List<String> ARTIFACTS = List.of(
             ARTIFACT_LAUNCHER, ARTIFACT_CLI, ARTIFACT_CLI_HARNESS, ARTIFACT_LOCAL_RUNTIME,
+            ARTIFACT_CONTEXTUAL_INTELLIGENCE,
             ARTIFACT_BACKEND_LIBS, ARTIFACT_PLUGINS,
             ARTIFACT_AGENT_CLI, ARTIFACT_APP_CLI,
             ARTIFACT_MODEL_CLI, ARTIFACT_COMPONENT_CLI, ARTIFACT_REMOTE_CLI,
@@ -115,6 +117,7 @@ public final class SyncCatalog {
                 && !ARTIFACT_REMOTE_CLI.equals(artifact)
                 && !ARTIFACT_CLI_HARNESS.equals(artifact)
                 && !ARTIFACT_CHAT_HARNESS.equals(artifact)
+                && !ARTIFACT_CONTEXTUAL_INTELLIGENCE.equals(artifact)
                 && !ARTIFACT_PLUGINS.equals(artifact);
     }
 

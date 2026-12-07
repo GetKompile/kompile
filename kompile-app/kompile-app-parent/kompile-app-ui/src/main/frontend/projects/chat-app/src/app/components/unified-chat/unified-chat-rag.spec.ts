@@ -380,14 +380,14 @@ describe('UnifiedChatComponent - RAG End-to-End', () => {
       expect(component.graphRagMaxResults).toBe(5);
     });
 
-    it('should initialize with 5-minute timeout', () => {
-      expect(component.timeoutSeconds).toBe(300);
+    it('should initialize with unlimited (0) timeout', () => {
+      expect(component.timeoutSeconds).toBe(0);
     });
 
     it('should have expected timeout options', () => {
       expect(component.timeoutOptions.length).toBe(7);
-      expect(component.timeoutOptions[0].value).toBe(0);   // Server-owned safety default
-      expect(component.timeoutOptions[3].value).toBe(300);  // 5 min default
+      expect(component.timeoutOptions[0].value).toBe(0);   // Unlimited default
+      expect(component.timeoutOptions[3].value).toBe(300);  // 5 min explicit option
       expect(component.timeoutOptions[6].value).toBe(1800); // 30 min max
     });
   });

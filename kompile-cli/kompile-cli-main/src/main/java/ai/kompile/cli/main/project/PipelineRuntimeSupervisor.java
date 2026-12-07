@@ -4,6 +4,7 @@
  */
 package ai.kompile.cli.main.project;
 
+import ai.kompile.app.subprocess.SubprocessPlacement;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.coordination.ReusableResourcePool;
 import ai.kompile.pipeline.serving.definition.PipelineDefinitionIdentity;
@@ -14,6 +15,7 @@ import ai.kompile.pipeline.serving.protocol.PipelineRuntimeProtocol;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -25,6 +27,7 @@ import java.util.function.Consumer;
 public final class PipelineRuntimeSupervisor {
     static final String IDLE_MILLIS_PROPERTY = "kompile.pipeline.runtime.pool.idleMs";
     static final String MAX_RUNTIMES_PROPERTY = "kompile.pipeline.runtime.pool.maxRuntimes";
+    static final String PLACEMENT_PROPERTY = "kompile.pipeline.runtime.placement";
     private static final long DEFAULT_IDLE_MILLIS = 120_000L;
     private static final int DEFAULT_MAX_RUNTIMES = 2;
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
@@ -169,8 +172,65 @@ public final class PipelineRuntimeSupervisor {
         }
     }
 
-    private static final RuntimeStarter DEFAULT_STARTER = definition ->
-            new SessionRuntime(new PipelineSubprocessLauncher().launch(definition));
+    private static final RuntimeStarter DEFAULT_STARTER = definition -> {
+        PipelineSubprocessLauncher launcher = new PipelineSubprocessLauncher();
+        SubprocessPlacement placement = resolvePlacement(definition);
+        if (placement != null) {
+            launcher.applyPlacement(placement);
+        }
+        return new SessionRuntime(launcher.launch(definition));
+    };
+
+    static SubprocessPlacement resolvePlacement(UnifiedPipelineDefinition definition) {
+        String raw = null;
+        if (definition != null && definition.getRuntimeRequirements() != null) {
+            UnifiedPipelineDefinition.RuntimeRequirements req = definition.getRuntimeRequirements();
+            Map<String, Object> opts = req.getOptions();
+            if (opts != null) {
+                Object explicit = opts.get("pipelinePlacement");
+                if (explicit == null) {
+                    explicit = opts.get("placement");
+                }
+                if (explicit != null) {
+                    raw = String.valueOf(explicit).trim();
+                }
+            }
+            if ((raw == null || raw.isEmpty()) && req.getBackend() != null && !req.getBackend().isBlank()) {
+                String backend = req.getBackend().trim().toLowerCase(Locale.ROOT);
+                String device = req.getDevice() == null ? "" : req.getDevice().trim();
+                if ("cpu".equals(backend)) {
+                    raw = "cpu";
+                } else if ("gpu".equals(backend)) {
+                    raw = device.isEmpty() ? "gpu" : "gpu:" + device;
+                }
+            }
+        }
+        if (raw == null || raw.isEmpty()) {
+            raw = System.getProperty(PLACEMENT_PROPERTY, "inherit").trim();
+        }
+        String normalized = raw.toLowerCase(Locale.ROOT);
+        if (normalized.isEmpty() || "inherit".equals(normalized) || "auto".equals(normalized)) {
+            return null;
+        }
+        if ("cpu".equals(normalized)) {
+            return SubprocessPlacement.cpu();
+        }
+        if ("gpu".equals(normalized)) {
+            return SubprocessPlacement.gpu(0, 0L);
+        }
+        if (normalized.startsWith("gpu:")) {
+            String[] parts = normalized.split(":");
+            try {
+                int device = Integer.parseInt(parts[1].trim());
+                long maxBytes = parts.length >= 3 && !parts[2].trim().isEmpty()
+                        ? Long.parseLong(parts[2].trim()) : 0L;
+                return SubprocessPlacement.gpu(device, maxBytes);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
     private static volatile RuntimeStarter starter = DEFAULT_STARTER;
 
     private static final ReusableResourcePool<RuntimeKey, ManagedRuntime> POOL =

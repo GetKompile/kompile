@@ -642,7 +642,8 @@ public final class UnifiedGraphArchiveQueryEngine {
 
     private static GraphQueryEngine.EntityView entityView(GraphEntity entity, ScoredEntity score) {
         return new GraphQueryEngine.EntityView(entity.id(), entity.label(), entity.type(),
-                entity.typeMemberships(), score.score(), score.structural(), score.semantic(),
+                entity.typeMemberships(), entity.fuzzyTypeMemberships(),
+                score.score(), score.structural(), score.semantic(),
                 entity.weight(), entity.confidence(), entity.tags(), score.embeddingDimension(),
                 instant(entity.timestamp()), attributeText(entity.attributes(), "validFrom"),
                 attributeText(entity.attributes(), "validUntil"), entity.attributes());

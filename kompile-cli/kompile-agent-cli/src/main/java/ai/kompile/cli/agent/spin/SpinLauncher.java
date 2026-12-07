@@ -61,20 +61,24 @@ public final class SpinLauncher {
         return waitFor(processBuilder.start());
     }
 
+    private static final Set<String> ENTRYPOINT_SUBCOMMANDS = Set.of(
+            "chat", "web", "exec", "project", "crawl", "knowledge", "server",
+            "verify-artifact", "doctor", "version", "--version", "-V", "help", "--help", "-h");
+
     static List<String> commandFor(SpinDefinition definition, SpinWorkspace.Prepared prepared,
                                    List<String> kompilePrefix, List<String> args) throws IOException {
         if (definition.projectBacked() && definition.project().entrypoint() != null) {
             rejectProductOverrides(args);
             List<String> command = new ArrayList<>(executableCommand(definition.project().entrypoint()));
-            if (!args.isEmpty() && Set.of("chat", "web", "exec").contains(args.get(0))) {
+            if (!args.isEmpty() && "spin".equals(args.get(0))) {
+                throw new IOException("Product entrypoints do not support recursive spin commands");
+            }
+            if (!args.isEmpty() && ENTRYPOINT_SUBCOMMANDS.contains(args.get(0))) {
                 if ("exec".equals(args.get(0)) && args.size() == 1) {
                     throw new IOException(definition.commandName() + " exec requires prompt text");
                 }
                 command.addAll(args);
             } else {
-                if (!args.isEmpty() && Set.of("project", "crawl", "spin").contains(args.get(0))) {
-                    throw new IOException("Product entrypoints support chat, web and exec, not " + args.get(0));
-                }
                 command.add(args.isEmpty() && definition.project().distribution().getWeb().isEnabled() ? "web" : "chat");
                 command.addAll(args);
             }
@@ -102,20 +106,39 @@ public final class SpinLauncher {
             }
             chatArgs = normalizeMemoryOptions(chatArgs);
             rejectManagedIdentityOptions(chatArgs);
+            boolean webLaunch = (args.isEmpty() && definition.projectBacked()
+                    && definition.project().distribution().getWeb().isEnabled())
+                    || chatArgs.contains("--web");
+            Path productProfile = definition.projectBacked() ? definition.project().productProfile() : null;
             command.add("chat");
             command.add("--working-dir");
             command.add(prepared.workspace().toString());
-            command.add("--role");
-            command.add(prepared.roleName());
-            if (!hasMemoryOption(chatArgs)) {
-                command.add("--memory=false");
-            }
-            if (args.isEmpty() && definition.projectBacked()
-                    && definition.project().distribution().getWeb().isEnabled()) {
+            if (webLaunch && productProfile != null) {
                 command.add("--web");
-                command.add("--open-browser");
+                command.add("--single-chat");
+                command.add("--product-profile");
+                command.add(productProfile.toString());
+                if (args.isEmpty()) {
+                    command.add("--open-browser");
+                }
+                for (String arg : chatArgs) {
+                    if (!"--web".equals(arg) && !"--single-chat".equals(arg)) {
+                        command.add(arg);
+                    }
+                }
+            } else {
+                command.add("--role");
+                command.add(prepared.roleName());
+                if (!hasMemoryOption(chatArgs)) {
+                    command.add("--memory=false");
+                }
+                if (args.isEmpty() && definition.projectBacked()
+                        && definition.project().distribution().getWeb().isEnabled()) {
+                    command.add("--web");
+                    command.add("--open-browser");
+                }
+                command.addAll(chatArgs);
             }
-            command.addAll(chatArgs);
         }
 
         return List.copyOf(command);
@@ -148,12 +171,75 @@ public final class SpinLauncher {
                     "KOMPILE_CHAT_TOKENIZER_PATH", "KOMPILE_MODEL_SERVING_EXECUTABLE", "KOMPILE_MODEL_SERVING_JAR")) {
                 child.remove(key);
             }
+            child.put("KOMPILE_SPIN_ISOLATED", "true");
             child.put("KOMPILE_DIST_HOME", kompile.installRoot().toString());
             child.put("KOMPILE_CHAT_ADDRESS", definition.project().distribution().getWeb().getBind());
+            Path cliJar = kompile.installRoot().resolve("lib/kompile-cli.jar");
+            if (Files.isRegularFile(cliJar)) child.put("KOMPILE_CLI_JAR", cliJar.toString());
             Path java = kompile.installRoot().resolve("runtime/bin/java" + (isWindows() ? ".exe" : ""));
             if (Files.isExecutable(java)) child.put("KOMPILE_JAVA", java.toString());
+            var selectedTarget = selectTarget(definition.project(), environment.get("KOMPILE_SPIN_TARGET"));
+            if (selectedTarget != null) {
+                child.put("KOMPILE_SPIN_TARGET", selectedTarget.getId());
+                child.put("KOMPILE_SPIN_TARGET_BACKEND", selectedTarget.getBackend());
+                Path targetDir = definition.project().targetDirectories().get(selectedTarget.getId());
+                if (targetDir != null && Files.isDirectory(targetDir)) {
+                    child.put("KOMPILE_SPIN_TARGET_DIR", targetDir.toString());
+                }
+            }
         }
         return child;
+    }
+
+    static ai.kompile.project.KompileProjectDistribution.Target selectTarget(
+            SpinProjectComposition project, String requestedTargetId) {
+        var targets = project.distribution().getTargets();
+        if (targets == null || targets.isEmpty()) return null;
+        if (requestedTargetId != null && !requestedTargetId.isBlank()) {
+            for (var target : targets) {
+                if (requestedTargetId.trim().equals(target.getId())) return target;
+            }
+            return null;
+        }
+        String hostOs = normalizedHostOs();
+        String hostArch = normalizedHostArch();
+        for (var target : targets) {
+            if (matchesOs(target.getOs(), hostOs) && matchesArch(target.getArchitecture(), hostArch)) {
+                return target;
+            }
+        }
+        return null;
+    }
+
+    private static String normalizedHostOs() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("win")) return "windows";
+        if (os.contains("mac") || os.contains("darwin")) return "macos";
+        return "linux";
+    }
+
+    private static String normalizedHostArch() {
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        if ("amd64".equals(arch) || "x86_64".equals(arch)) return "x86_64";
+        if ("aarch64".equals(arch) || "arm64".equals(arch)) return "aarch64";
+        return arch;
+    }
+
+    private static boolean matchesOs(String declared, String hostOs) {
+        if (declared == null) return false;
+        String norm = declared.trim().toLowerCase(Locale.ROOT);
+        if ("any".equals(norm) || "*".equals(norm)) return true;
+        if ("darwin".equals(norm) || "osx".equals(norm)) norm = "macos";
+        return norm.equals(hostOs);
+    }
+
+    private static boolean matchesArch(String declared, String hostArch) {
+        if (declared == null) return false;
+        String norm = declared.trim().toLowerCase(Locale.ROOT);
+        if ("any".equals(norm) || "*".equals(norm)) return true;
+        if ("amd64".equals(norm)) norm = "x86_64";
+        if ("arm64".equals(norm)) norm = "aarch64";
+        return norm.equals(hostArch);
     }
 
     private static void verifyModelRuntime(
@@ -273,6 +359,22 @@ public final class SpinLauncher {
             System.out.println("Model " + model.id() + ":" + spaces(model.id())
                     + (ready ? model.path() : "MISSING"));
             if (!ready) failures++;
+        }
+        if (current.definition().projectBacked()) {
+            var project = current.definition().project();
+            var dist = project.distribution();
+            System.out.println("Distribution:      delivery=" + dist.getDelivery()
+                    + " materialization=" + dist.getMaterialization()
+                    + " web=" + (dist.getWeb().isEnabled() ? dist.getWeb().getBind() : "disabled"));
+            if (project.productProfile() != null) {
+                System.out.println("Product profile:   " + project.productProfile());
+            }
+            System.out.println("Software items:    " + dist.getSoftware().size());
+            if (!dist.getTargets().isEmpty()) {
+                var selected = selectTarget(project, environment.get("KOMPILE_SPIN_TARGET"));
+                System.out.println("Targets:           " + dist.getTargets().size()
+                        + " (selected: " + (selected == null ? "none for host" : selected.getId() + " [" + selected.getBackend() + "]") + ")");
+            }
         }
         System.out.println("Status:            " + (failures == 0 ? "ready" : "failed"));
         return failures == 0 ? 0 : 1;

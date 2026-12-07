@@ -36,6 +36,7 @@ import ai.kompile.core.graphrag.model.Relationship;
 import ai.kompile.core.graphrag.model.schema.GraphSchema;
 import ai.kompile.crawl.graph.CrawlStepPlan;
 import ai.kompile.crawl.graph.CanonicalGraphSchemaArtifact;
+import ai.kompile.crawl.graph.GraphSchemaOntologyBridge;
 import ai.kompile.crawl.graph.HeadlessUnifiedCorpusExtractor;
 import ai.kompile.graph.reasoning.debug.UnifiedGraphDebugRenderer;
 import ai.kompile.graph.reasoning.bayesian.BayesianNetwork;
@@ -57,12 +58,19 @@ import ai.kompile.graph.reasoning.lifecycle.UnifiedGraphReasoningLifecycle.Confi
 import ai.kompile.graph.reasoning.lifecycle.UnifiedGraphReasoningLifecycle.Summary;
 import ai.kompile.graph.reasoning.mebn.MTheory;
 import ai.kompile.graph.reasoning.mebn.RelationalMTheoryArtifactCodec;
+import ai.kompile.graph.reasoning.mebn.type.TypeConstraint;
+import ai.kompile.graph.reasoning.mebn.type.TypeHierarchy;
+import ai.kompile.graph.reasoning.mebn.type.TypeNode;
+import ai.kompile.graph.reasoning.mebn.type.TypeRegistry;
 import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
 import ai.kompile.graph.reasoning.mebn.type.owl.OwlClass;
 import ai.kompile.graph.reasoning.mebn.type.owl.OwlObjectProperty;
 import ai.kompile.graph.reasoning.mebn.type.owl.OwlRlReasoner;
 import ai.kompile.graph.reasoning.mebn.type.owl.OwlRlResult;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlTurtleReader;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlTurtleWriter;
 import ai.kompile.graph.reasoning.mebn.type.owl.TableMemberOntologyBridge;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.SimpleGraphEntity;
@@ -155,7 +163,8 @@ public final class LocalProjectGraphBackend {
   public static final List<String> KNOWLEDGE_GRAPH_ACTIONS = List.of(
       "extract", "list_providers", "list_models", "capability_probe", "list_fact_sheets", "list_graphs",
       "list_snapshots", "overview", "stats", "graph_health", "report", "get_fact_sheet", "get_active_fact_sheet",
-      "opinions", "facts_by_tier", "reasoning_layers", "owl_reasoning", "ontology_conformance", "list_nodes",
+      "opinions", "facts_by_tier", "reasoning_layers", "owl_reasoning", "ontology_conformance",
+      "bind_ontology", "unbind_ontology", "get_ontology", "list_nodes",
       "search_nodes", "search_entity", "find_by_topic", "get_node", "node_provenance", "list_edges",
       "list_predicates", "add_node", "add_edge", "delete_node", "delete_edge", "find_connected", "related_docs",
       "source_context", "entities_in_doc", "traverse", "hierarchy", "ancestors", "source_chunks", "shortest_path");
@@ -609,6 +618,21 @@ public final class LocalProjectGraphBackend {
       graph.putArtifact(CanonicalGraphSchemaArtifact.ARTIFACT_NAME,
           CanonicalGraphSchemaArtifact.encode(this.mapper, schemaToPublish));
     }
+    boolean deriveOntology = request == null || request.path("deriveOntology").asBoolean(true);
+    if (deriveOntology) {
+      ResolvedOntology resolvedOntology = this.resolveEffectiveOntology(graph);
+      boolean hasHierarchy = resolvedOntology.explicit()
+          || resolvedOntology.ontology().classes().values().stream()
+              .anyMatch(c -> !c.subClassOfIris().isEmpty());
+      if (hasHierarchy) {
+        OwlRlResult materialized = TableMemberOntologyBridge.materializeInferredTypes(
+            graph, resolvedOntology.ontology());
+        graph.meta("ontology.source", resolvedOntology.source())
+            .meta("ontology.derived", true)
+            .meta("ontology.inferredTypeCount", materialized.inferredTypeCount())
+            .meta("ontology.inferredFuzzyTypeCount", materialized.inferredFuzzyTypeCount());
+      }
+    }
     LocalProjectGraphBackend.FinalLearningSummary finalLearning =
         lifecycle.canonicalLearning() != null
             ? (LocalProjectGraphBackend.FinalLearningSummary) lifecycle.canonicalLearning()
@@ -1008,6 +1032,9 @@ public final class LocalProjectGraphBackend {
               this.localOverview(action, params, context);
           case "owl_reasoning", "ontology_conformance" ->
               this.localOwl(action, params, context);
+          case "bind_ontology" -> this.localBindOntology(params, context);
+          case "unbind_ontology" -> this.localUnbindOntology(params, context);
+          case "get_ontology" -> this.localGetOntology(params, context);
           case "list_nodes", "search_nodes", "search_entity", "find_by_topic" ->
               this.localNodes(action, params, context);
           case "get_node", "node_provenance" -> this.localNode(action, params, context);
@@ -1134,7 +1161,20 @@ public final class LocalProjectGraphBackend {
       if (factSheetId != null) additions.factSheetId(factSheetId);
       String kbNode = "knowledge-base:" + stableId(kb);
       additions.addEntity(GraphEntity.builder(kbNode).type("KNOWLEDGE_BASE").label(kb).build());
-      mergeSemanticGraph(additions, kbNode, kb, result.graph(), result.errors());
+      mergeSemanticGraph(additions, kbNode, kb, result.graph(), result.errors(),
+          result.canonicalGraphSchema(), result.schemaFingerprint());
+      if (result.canonicalGraphSchema() != null) {
+        additions.putArtifact(CanonicalGraphSchemaArtifact.ARTIFACT_NAME,
+            CanonicalGraphSchemaArtifact.encode(this.mapper, result.canonicalGraphSchema()));
+      }
+      if (params.path("deriveOntology").asBoolean(true)) {
+        ResolvedOntology resolvedOntology = this.resolveEffectiveOntology(additions);
+        if (resolvedOntology.explicit()
+            || resolvedOntology.ontology().classes().values().stream()
+                .anyMatch(c -> !c.subClassOfIris().isEmpty())) {
+          TableMemberOntologyBridge.materializeInferredTypes(additions, resolvedOntology.ontology());
+        }
+      }
       withGraphWriteLock(target, () -> {
         if (Files.isRegularFile(target) && compactArchive(target)) {
           UnifiedGraphArchiveEditor.rewrite(target, target, additions, entity -> true, relation -> true,
@@ -1342,44 +1382,246 @@ public final class LocalProjectGraphBackend {
     return value instanceof Number number ? number.doubleValue() : 1.0;
   }
 
+  private record ResolvedOntology(OwlOntology ontology, String source, boolean explicit) {}
+
+  private static final Set<String> STRUCTURAL_ENTITY_TYPES = Set.of(
+      "KOMPILE_PROJECT", "KNOWLEDGE_BASE", "DOCUMENT", "CHUNK",
+      "CODE_PROJECT", "CODE_FILE", "CODE_SYMBOL", "CODE_SYMBOL_REFERENCE");
+
+  /**
+   * Resolve the effective OWL ontology for a project-local graph:
+   * 1. Declared {@code ontology.ttl} artifact;
+   * 2. Persisted crawl {@code schema/canonical-graph-schema.json} bridged via {@link GraphSchemaOntologyBridge};
+   * 3. Graph-derived ontology (including {@code schema.parentType}/{@code schema.typeAncestors} hierarchy).
+   */
+  private ResolvedOntology resolveEffectiveOntology(UnifiedGraph graph) {
+    Optional<OwlOntology> declared = TableMemberOntologyBridge.declaredOntology(graph);
+    if (declared.isPresent()) {
+      return new ResolvedOntology(declared.get(), "declared-artifact", true);
+    }
+    Optional<OwlOntology> fromSchema = Optional.empty();
+    try {
+      fromSchema = GraphSchemaOntologyBridge.fromGraphArtifact(graph, this.mapper);
+    } catch (RuntimeException ignored) {
+      // Malformed optional schema falls back to graph-derived ontology below.
+    }
+    if (fromSchema.isPresent()) {
+      return new ResolvedOntology(
+          TableMemberOntologyBridge.ontologyFromTableMembers(graph, fromSchema.get()),
+          "canonical-graph-schema",
+          true);
+    }
+    return new ResolvedOntology(
+        TableMemberOntologyBridge.ontologyFromGraph(graph),
+        "derived-from-graph",
+        false);
+  }
+
+  private TypeHierarchy resolveTypeHierarchy(UnifiedGraph graph) {
+    return this.resolveEffectiveOntology(graph).ontology().toTypeRegistry().buildFor(graph);
+  }
+
+  private static double effectiveTypeDegree(
+      GraphEntity entity, String expectedType, TypeHierarchy hierarchy) {
+    return LocalGraphReasoningBridge.effectiveTypeDegree(entity, expectedType, hierarchy);
+  }
+
   /**
    * Local OWL 2 RL reasoning snapshot and ontology conformance: the TBox comes from a stored
-   * ontology.ttl artifact when present, otherwise it is derived from the graph itself (the same
-   * bridge crawls use). owl_reasoning returns class/property/sameAs counts, inferred-type and
-   * inferred-relation entailments, and the consistency verdict; ontology_conformance adds the
-   * conformanceScore (share of entities consistent with the ontology).
+   * ontology.ttl artifact when present, otherwise from {@code schema/canonical-graph-schema.json},
+   * otherwise derived from the graph itself. {@code owl_reasoning} returns class/property/sameAs
+   * counts, crisp and fuzzy inferred-type counts, inferred-relation entailments, and consistency;
+   * {@code ontology_conformance} computes conformance against actual OWL inconsistencies,
+   * undeclared types (when an explicit ontology/schema is bound), and {@link TypeConstraint}
+   * violations — without penalizing valid subclass entailments.
    */
   private ToolResult localOwl(String action, JsonNode params, ToolContext context)
       throws Exception {
     LocalProjectGraphBackend.GraphSelection selection = this.selectGraph(context, params);
     UnifiedGraph graph = selection.graph();
-    Optional<OwlOntology> declared = TableMemberOntologyBridge.declaredOntology(graph);
-    OwlOntology ontology = declared.orElseGet(() -> TableMemberOntologyBridge.ontologyFromGraph(graph));
+    ResolvedOntology resolved = this.resolveEffectiveOntology(graph);
+    OwlOntology ontology = resolved.ontology();
     OwlRlResult result = new OwlRlReasoner().reason(graph, ontology);
 
     ObjectNode json = this.mapper.createObjectNode();
     json.put("backend", "project-local");
     json.put("graphId", graph.graphId());
-    json.put("ontologySource", declared.isPresent() ? "declared-artifact" : "derived-from-graph");
+    json.put("ontologySource", resolved.source());
     json.put("classCount", ontology.classes().size());
     json.put("objectPropertyCount", ontology.objectProperties().size());
     json.put("dataPropertyCount", ontology.dataProperties().size());
     json.put("sameAsCount", ontology.sameAs().size());
     json.put("inferredTypeCount", result.inferredTypeCount());
+    json.put("inferredFuzzyTypeCount", result.inferredFuzzyTypeCount());
     json.put("inferredRelationCount", result.inferredRelations().size());
     json.put("consistent", result.isConsistent());
     ArrayNode inconsistencies = json.putArray("inconsistencies");
     result.inconsistencies().forEach(item -> inconsistencies.add(String.valueOf(item)));
 
     if ("ontology_conformance".equals(action)) {
+      TypeRegistry registry = ontology.toTypeRegistry();
+      TypeHierarchy hierarchy = registry.buildFor(graph);
+      Set<String> declaredClassesLower = new LinkedHashSet<>();
+      ontology.classes().values().forEach(c -> declaredClassesLower.add(c.localName().toLowerCase(Locale.ROOT)));
+
+      Set<String> violatingEntityIds = new LinkedHashSet<>();
+      for (var inconsistency : result.inconsistencies()) {
+        if (inconsistency.entityId() != null && !inconsistency.entityId().isBlank()) {
+          violatingEntityIds.add(inconsistency.entityId());
+        }
+      }
+      int undeclaredTypeViolations = 0;
+      if (resolved.explicit()) {
+        for (GraphEntity entity : graph.entities()) {
+          String primary = entity.type() == null ? "" : entity.type().trim();
+          if (primary.isEmpty() || STRUCTURAL_ENTITY_TYPES.contains(primary.toUpperCase(Locale.ROOT))) {
+            continue;
+          }
+          if (!declaredClassesLower.contains(primary.toLowerCase(Locale.ROOT))) {
+            violatingEntityIds.add(entity.id());
+            undeclaredTypeViolations++;
+          }
+        }
+      }
+      int constraintViolations = 0;
+      for (TypeNode node : hierarchy.allTypes()) {
+        for (TypeConstraint constraint : node.getConstraints()) {
+          if (constraint instanceof TypeConstraint.RelationConstraint relConstraint) {
+            if (!relConstraint.isSatisfiedBy(graph, hierarchy)) {
+              constraintViolations++;
+              for (GraphRelation rel : graph.relations()) {
+                if (!relConstraint.relationLabel().equalsIgnoreCase(rel.type())) continue;
+                graph.entity(rel.sourceId()).ifPresent(src -> {
+                  if (effectiveTypeDegree(src, relConstraint.domainType(), hierarchy) < 1.0) {
+                    violatingEntityIds.add(src.id());
+                  }
+                });
+                graph.entity(rel.targetId()).ifPresent(tgt -> {
+                  if (effectiveTypeDegree(tgt, relConstraint.rangeType(), hierarchy) < 1.0) {
+                    violatingEntityIds.add(tgt.id());
+                  }
+                });
+              }
+            }
+          } else if (constraint instanceof TypeConstraint.CardinalityConstraint cardConstraint) {
+            if (!cardConstraint.isSatisfiedBy(graph)) {
+              constraintViolations++;
+            }
+          }
+        }
+      }
+
       long total = graph.entities().size();
-      long conforming = total - result.inferredTypeCandidates().size();
+      long violating = Math.min(total, violatingEntityIds.size());
+      long conforming = total - violating;
       double score = total == 0 ? 1.0 : (double) conforming / total;
       json.put("conformanceScore", score);
       json.put("totalEntities", total);
-      json.put("entitiesNeedingTypeResolution", result.inferredTypeCandidates().size());
+      json.put("conformingEntities", conforming);
+      json.put("violatingEntities", violating);
+      json.put("undeclaredTypeViolations", undeclaredTypeViolations);
+      json.put("constraintViolationCount", constraintViolations);
+      json.put("entitiesWithInferredTypes", result.inferredTypeCandidates().size());
     }
     return this.localSuccess(action, json);
+  }
+
+  private ToolResult localBindOntology(JsonNode params, ToolContext context) throws Exception {
+    String turtle = this.firstNonBlank(
+        this.text(params, "ontology_turtle"),
+        this.text(params, "turtle"),
+        this.text(params, "text"));
+    String schemaJson = this.text(params, "ontology_schema_json");
+    OwlOntology ontology;
+    String canonicalTurtle;
+    if (turtle != null && !turtle.isBlank()) {
+      ontology = new OwlTurtleReader().read(turtle);
+      canonicalTurtle = turtle;
+    } else if (schemaJson != null && !schemaJson.isBlank()) {
+      GraphSchema schema = this.mapper.readValue(schemaJson, GraphSchema.class);
+      ontology = GraphSchemaOntologyBridge.toOwlOntology(schema);
+      canonicalTurtle = new OwlTurtleWriter().write(ontology);
+    } else {
+      return ToolResult.error("bind_ontology locally requires ontology_turtle (Turtle) or ontology_schema_json (GraphSchema JSON)");
+    }
+
+    LocalProjectGraphBackend.GraphSelection selected = this.writableSelection(context, params);
+    return this.withGraphWriteLock(selected.path(), () -> {
+      UnifiedGraph graph = UnifiedGraph.load(selected.path());
+      graph.putArtifactText(TableMemberOntologyBridge.ONTOLOGY_ARTIFACT, canonicalTurtle);
+      OwlRlResult materialized = TableMemberOntologyBridge.materializeInferredTypes(graph, ontology);
+      graph.meta("ontology.source", "declared-artifact")
+          .meta("ontology.inferredTypeCount", materialized.inferredTypeCount())
+          .meta("ontology.inferredFuzzyTypeCount", materialized.inferredFuzzyTypeCount())
+          .meta("updatedAt", Instant.now().toString());
+      this.saveAtomic(graph, selected.path());
+      LOCAL_KB_VERSION.incrementAndGet();
+
+      ObjectNode out = this.localEnvelope(selected);
+      out.put("status", "BOUND");
+      out.put("ontologySource", "declared-artifact");
+      out.put("classCount", ontology.classes().size());
+      out.put("objectPropertyCount", ontology.objectProperties().size());
+      out.put("dataPropertyCount", ontology.dataProperties().size());
+      out.put("inferredTypeCount", materialized.inferredTypeCount());
+      out.put("inferredFuzzyTypeCount", materialized.inferredFuzzyTypeCount());
+      out.put("consistent", materialized.isConsistent());
+      return this.localSuccess("bind_ontology", out);
+    });
+  }
+
+  private ToolResult localUnbindOntology(JsonNode params, ToolContext context) throws Exception {
+    LocalProjectGraphBackend.GraphSelection selected = this.writableSelection(context, params);
+    return this.withGraphWriteLock(selected.path(), () -> {
+      UnifiedGraph graph = UnifiedGraph.load(selected.path());
+      boolean removed = graph.removeArtifact(TableMemberOntologyBridge.ONTOLOGY_ARTIFACT) != null;
+      graph.meta("updatedAt", Instant.now().toString());
+      this.saveAtomic(graph, selected.path());
+      LOCAL_KB_VERSION.incrementAndGet();
+      ObjectNode out = this.localEnvelope(selected);
+      out.put("status", removed ? "UNBOUND" : "NO_DECLARED_ONTOLOGY");
+      out.put("removed", removed);
+      return this.localSuccess("unbind_ontology", out);
+    });
+  }
+
+  private ToolResult localGetOntology(JsonNode params, ToolContext context) throws Exception {
+    LocalProjectGraphBackend.GraphSelection selection = this.selectGraph(context, params);
+    UnifiedGraph graph = selection.graph();
+    ResolvedOntology resolved = this.resolveEffectiveOntology(graph);
+    OwlOntology ontology = resolved.ontology();
+    TypeHierarchy hierarchy = ontology.toTypeRegistry().buildFor(graph);
+
+    ObjectNode out = this.localEnvelope(selection);
+    out.put("ontologySource", resolved.source());
+    out.put("explicit", resolved.explicit());
+    out.put("ontologyIri", ontology.ontologyIri() == null ? "" : ontology.ontologyIri());
+    ArrayNode classes = out.putArray("classes");
+    for (OwlClass cls : ontology.classes().values()) {
+      ObjectNode c = classes.addObject();
+      c.put("name", cls.localName());
+      c.put("iri", cls.classIri());
+      ArrayNode parents = c.putArray("subClassOf");
+      for (String superIri : cls.subClassOfIris()) {
+        parents.add(OwlClass.of(superIri).build().localName());
+      }
+      c.put("crispMemberCount", hierarchy.membersOf(cls.localName()).size());
+      c.put("fuzzyMemberCount", hierarchy.fuzzyMembersOf(cls.localName(), 0.01, false).size());
+    }
+    ArrayNode props = out.putArray("objectProperties");
+    for (OwlObjectProperty prop : ontology.objectProperties().values()) {
+      ObjectNode p = props.addObject();
+      p.put("name", prop.localName());
+      p.put("transitive", prop.isTransitive());
+      p.put("functional", prop.isFunctional());
+      if (prop.domainClassIri() != null) {
+        p.put("domain", OwlClass.of(prop.domainClassIri()).build().localName());
+      }
+      if (prop.rangeClassIri() != null) {
+        p.put("range", OwlClass.of(prop.rangeClassIri()).build().localName());
+      }
+    }
+    return this.localSuccess("get_ontology", out);
   }
 
   private ToolResult localFactSheetInventory(ToolContext context) throws Exception {
@@ -1555,6 +1797,12 @@ public final class LocalProjectGraphBackend {
             this.text(params, "entity_name"),
             this.text(params, "topic"));
     String type = this.text(params, "node_type");
+    boolean includeFuzzyTypes = params.path("include_fuzzy_types").asBoolean(false)
+        || params.hasNonNull("min_type_confidence");
+    double minTypeConfidence = params.hasNonNull("min_type_confidence")
+        ? Math.max(0.0, Math.min(1.0, params.path("min_type_confidence").asDouble(0.3)))
+        : (includeFuzzyTypes ? 0.3 : 1.0);
+    TypeHierarchy typeHierarchy = type != null ? this.resolveTypeHierarchy(selection.graph()) : null;
     int limit = Math.max(1, Math.min(500, params.path("limit").asInt(50)));
     List<GraphEntity> entities = new ArrayList<>(selection.graph().entities());
     entities.sort(
@@ -1563,7 +1811,8 @@ public final class LocalProjectGraphBackend {
     ArrayNode nodes = this.mapper.createArrayNode();
 
     for (GraphEntity entity : entities) {
-      if (type == null || type.equalsIgnoreCase(entity.type())) {
+      double typeDegree = type == null ? 1.0 : effectiveTypeDegree(entity, type, typeHierarchy);
+      if (type == null || (typeDegree > 0.0 && typeDegree >= minTypeConfidence)) {
         if (query != null) {
           String haystack =
               (entity.id()
@@ -1572,6 +1821,8 @@ public final class LocalProjectGraphBackend {
                       + "\n"
                       + entity.type()
                       + "\n"
+                      + entity.typeMemberships()
+                      + "\n"
                       + entity.attributes())
                   .toLowerCase(Locale.ROOT);
           if (!haystack.contains(query.toLowerCase(Locale.ROOT))) {
@@ -1579,7 +1830,11 @@ public final class LocalProjectGraphBackend {
           }
         }
 
-        nodes.add(this.localNodeJson(entity));
+        ObjectNode nodeJson = this.localNodeJson(entity);
+        if (type != null && typeDegree < 1.0) {
+          nodeJson.put("matchedTypeDegree", typeDegree);
+        }
+        nodes.add(nodeJson);
         if (nodes.size() >= limit) {
           break;
         }
@@ -1704,6 +1959,14 @@ public final class LocalProjectGraphBackend {
     ObjectNode node = this.mapper.createObjectNode();
     node.put("id", entity.id());
     node.put("type", entity.type());
+    node.set("typeMemberships", this.mapper.valueToTree(new ArrayList<>(entity.typeMemberships())));
+    List<Map<String, Object>> fuzzy = entity.fuzzyTypeMemberships().stream()
+        .filter(m -> !m.asserted())
+        .map(FuzzyTypeMembership::toMap)
+        .toList();
+    if (!fuzzy.isEmpty()) {
+      node.set("fuzzyTypes", this.mapper.valueToTree(fuzzy));
+    }
     node.put("label", entity.label());
     node.set("tags", this.mapper.valueToTree(entity.tags()));
     node.set("attributes", this.mapper.valueToTree(entity.attributes()));
@@ -1781,9 +2044,13 @@ public final class LocalProjectGraphBackend {
     // Use the same retrieval-only lexical + stored entity-prior resolver as graph_reasoning_query instead of
     // requiring the complete natural-language query to occur as one literal substring.
     // Rank within the requested scope, not a globally truncated candidate list.
+    TypeHierarchy searchHierarchy = entityType != null ? this.resolveTypeHierarchy(graph) : null;
+    double minTypeConfidence = params.hasNonNull("min_type_confidence")
+        ? Math.max(0.0, Math.min(1.0, params.path("min_type_confidence").asDouble(0.3)))
+        : (params.path("include_fuzzy_types").asBoolean(false) ? 0.3 : 1.0);
     UnifiedGraph searchScope = new UnifiedGraph();
     for (GraphEntity entity : graph.entities()) {
-      if (matchesGraphSearchScope(entity, codeProjectId, entityType)
+      if (matchesGraphSearchScope(entity, codeProjectId, entityType, searchHierarchy, minTypeConfidence)
           && matchesGraphSearchTerms(entity, query)) searchScope.addEntity(entity);
     }
     int candidateLimit = Math.max(limit, limit * (expansionDepth + 2));
@@ -1810,7 +2077,8 @@ public final class LocalProjectGraphBackend {
     ranked.entities().stream()
         .filter(view ->
             graph.entity(view.id())
-                .filter(entity -> this.matchesGraphSearchScope(entity, codeProjectId, entityType))
+                .filter(entity -> this.matchesGraphSearchScope(
+                    entity, codeProjectId, entityType, searchHierarchy, minTypeConfidence))
                 .filter(entity -> this.matchesGraphSearchTerms(entity, query))
                 .isPresent())
         .limit(seedLimit)
@@ -1833,7 +2101,8 @@ public final class LocalProjectGraphBackend {
         GraphEntity neighbor = graph.entity(neighborId).orElse(null);
         if (neighbor == null
             || scores.containsKey(neighborId)
-            || !this.matchesGraphSearchScope(neighbor, codeProjectId, entityType)) {
+            || !this.matchesGraphSearchScope(
+                neighbor, codeProjectId, entityType, searchHierarchy, minTypeConfidence)) {
           continue;
         }
         scores.put(neighborId, scores.getOrDefault(current, 1.0) * 0.5);
@@ -1940,12 +2209,18 @@ public final class LocalProjectGraphBackend {
   }
 
   private boolean matchesGraphSearchScope(
-      GraphEntity entity, String codeProjectId, String entityType) {
+      GraphEntity entity,
+      String codeProjectId,
+      String entityType,
+      TypeHierarchy hierarchy,
+      double minTypeConfidence) {
     if (codeProjectId != null
         && !codeProjectId.equals(this.string(entity.attributes().get("codeProjectId")))) {
       return false;
     }
-    return entityType == null || entity.hasTypeMembership(entityType);
+    if (entityType == null) return true;
+    double degree = effectiveTypeDegree(entity, entityType, hierarchy);
+    return degree > 0.0 && degree >= minTypeConfidence;
   }
 
   private boolean matchesGraphSearchTerms(GraphEntity entity, String query) {
@@ -1993,9 +2268,16 @@ public final class LocalProjectGraphBackend {
     } else {
       String attribute = this.text(params, "numeric_attribute");
       String aggregation = params.path("aggregation").asText("COUNT").toUpperCase(Locale.ROOT);
+      TypeHierarchy hierarchy = this.resolveTypeHierarchy(selection.graph());
+      double minTypeConfidence = params.hasNonNull("min_type_confidence")
+          ? Math.max(0.0, Math.min(1.0, params.path("min_type_confidence").asDouble(0.3)))
+          : (params.path("include_fuzzy_types").asBoolean(false) ? 0.3 : 1.0);
       List<GraphEntity> matches =
           selection.graph().entities().stream()
-              .filter(entityx -> entityx.hasTypeMembership(rootType))
+              .filter(entityx -> {
+                double deg = effectiveTypeDegree(entityx, rootType, hierarchy);
+                return deg > 0.0 && deg >= minTypeConfidence;
+              })
               .toList();
       List<Double> values = new ArrayList<>();
       Map<String, List<Double>> byType = new LinkedHashMap<>();
@@ -2046,8 +2328,13 @@ public final class LocalProjectGraphBackend {
       Map<String, List<Double>> buckets = new TreeMap<>();
       int matched = 0;
 
+      TypeHierarchy hierarchy = this.resolveTypeHierarchy(selection.graph());
+      double minTypeConfidence = params.hasNonNull("min_type_confidence")
+          ? Math.max(0.0, Math.min(1.0, params.path("min_type_confidence").asDouble(0.3)))
+          : (params.path("include_fuzzy_types").asBoolean(false) ? 0.3 : 1.0);
       for (GraphEntity entity : selection.graph().entities()) {
-        if (entity.hasTypeMembership(rootType)) {
+        double typeDeg = effectiveTypeDegree(entity, rootType, hierarchy);
+        if (typeDeg > 0.0 && typeDeg >= minTypeConfidence) {
           Double value =
               "COUNT".equals(aggregation) ? 1.0 : this.number(entity.attributes().get(attribute));
           Instant instant = this.entityInstant(entity);
@@ -2175,6 +2462,10 @@ public final class LocalProjectGraphBackend {
     if (ontologyArtifact != null) {
       filtered.putArtifact(TableMemberOntologyBridge.ONTOLOGY_ARTIFACT, ontologyArtifact);
     }
+    byte[] schemaArtifact = selected.graph().artifact(CanonicalGraphSchemaArtifact.ARTIFACT_NAME);
+    if (schemaArtifact != null) {
+      filtered.putArtifact(CanonicalGraphSchemaArtifact.ARTIFACT_NAME, schemaArtifact);
+    }
     filtered.meta("query.validAt", validAt.toString());
     return new GraphSelection(filtered, selected.path());
   }
@@ -2273,12 +2564,43 @@ public final class LocalProjectGraphBackend {
     double authoritativeConfidence = authoritative.stream().mapToDouble(GraphRelation::confidence)
         .filter(Double::isFinite).max().orElse(0.0);
 
-    Optional<OwlOntology> declaredOntology = TableMemberOntologyBridge.declaredOntology(graph);
+    ResolvedOntology resolvedOntology = this.resolveEffectiveOntology(graph);
+    Optional<OwlOntology> declaredOntology = resolvedOntology.explicit()
+        ? Optional.of(resolvedOntology.ontology())
+        : Optional.empty();
     OwlEvidence owlEvidence = declaredOntology.isPresent()
         ? this.owlEvidence(graph, atom, declaredOntology.get())
         : OwlEvidence.empty();
+
+    // Handle 1-argument entity type assertions (e.g. PERSON(alice)) directly, including crisp
+    // memberships and graded fuzzy memberships even when no ontology.ttl is attached.
+    boolean directTypeMatched = false;
+    boolean fuzzyTypeMatched = false;
+    double directTypeConfidence = 0.0;
+    double fuzzyTypeConfidence = 0.0;
+    if (atom.args().size() == 1) {
+      GraphEntity targetEntity = this.resolveEntity(graph, atom.args().get(0));
+      if (targetEntity != null) {
+        TypeHierarchy hierarchy = resolvedOntology.ontology().toTypeRegistry().buildFor(graph);
+        if (targetEntity.hasTypeMembership(atom.predicate())) {
+          directTypeMatched = true;
+          directTypeConfidence = unitInterval(targetEntity.confidence());
+        } else {
+          double degree = effectiveTypeDegree(targetEntity, atom.predicate(), hierarchy);
+          if (degree >= 1.0) {
+            directTypeMatched = true;
+            directTypeConfidence = unitInterval(targetEntity.confidence());
+          } else if (degree > 0.0) {
+            fuzzyTypeMatched = true;
+            fuzzyTypeConfidence = unitInterval(degree);
+          }
+        }
+      }
+    }
     double inferredConfidence = owlEvidence.confidence();
-    double supportConfidence = Math.max(authoritativeConfidence, inferredConfidence);
+    double supportConfidence = Math.max(
+        Math.max(authoritativeConfidence, inferredConfidence),
+        Math.max(directTypeConfidence, fuzzyTypeConfidence));
     // Learned PSL/MEBN results are not evidence for an OWL entailment and are deliberately
     // excluded whenever a declared ontology was evaluated. They were learned over the whole
     // graph, so a valid-time view does not use them either.
@@ -2298,8 +2620,16 @@ public final class LocalProjectGraphBackend {
     }
     // A heuristic code call is not a verified fact, so it never decides a verdict.
     boolean heuristicOnly = !evidence.isEmpty() && authoritative.isEmpty();
-    String basis = owlEvidence.supported() ? "owl-entailment" : evidence.isEmpty() ? "no-evidence" : "direct-evidence";
-    String verdict = authoritative.isEmpty() && !owlEvidence.supported()
+    boolean anyDirectOrInferred = !authoritative.isEmpty() || owlEvidence.supported()
+        || directTypeMatched || fuzzyTypeMatched;
+    String basis = owlEvidence.supported()
+        ? "owl-entailment"
+        : directTypeMatched
+            ? "direct-type"
+            : fuzzyTypeMatched
+                ? "fuzzy-type"
+                : evidence.isEmpty() ? "no-evidence" : "direct-evidence";
+    String verdict = !anyDirectOrInferred
         ? "UNKNOWN"
         : supportConfidence <= 0.0
             ? "REFUTED"
@@ -2437,6 +2767,7 @@ public final class LocalProjectGraphBackend {
     }
     if (conjuncts.isArray() && !conjuncts.isEmpty()) {
       LocalProjectGraphBackend.GraphSelection selection = this.selectEvidenceGraph(context, params);
+      TypeHierarchy queryHierarchy = null;
       List<ConfidenceBinding> bindings = new ArrayList<>();
       bindings.add(new ConfidenceBinding(Map.of(), 1.0, false));
       Map<String, String> typeKeys = new HashMap<>();
@@ -2452,24 +2783,72 @@ public final class LocalProjectGraphBackend {
         String predicate = PredicateNames.key(pattern.predicate());
         List<ConfidenceBinding> next = new ArrayList<>();
 
-        for (ConfidenceBinding existing : bindings) {
-          for (GraphRelation relation : selection.graph().relations()) {
-            if (++work > maxWork) {
-              return ToolResult.error("Local graph query exceeded maxWork=" + maxWork
-                  + " relation examinations; no partial bindings returned. Narrow the conjuncts "
-                  + "or increase maxWork explicitly (maximum 1000000).");
+        if (pattern.args().size() == 1) {
+          if (queryHierarchy == null) {
+            queryHierarchy = this.resolveTypeHierarchy(selection.graph());
+          }
+          for (ConfidenceBinding existing : bindings) {
+            for (GraphEntity entity : selection.graph().entities()) {
+              if (++work > maxWork) {
+                return ToolResult.error("Local graph query exceeded maxWork=" + maxWork
+                    + " examinations; no partial bindings returned. Narrow the conjuncts "
+                    + "or increase maxWork explicitly (maximum 1000000).");
+              }
+              if (!this.matchesArgument(selection.graph(), pattern.args().get(0), entity.id(), existing.variables())) {
+                continue;
+              }
+              double degree = effectiveTypeDegree(entity, pattern.predicate(), queryHierarchy);
+              if (degree <= 0.0) continue;
+              double atomConf = degree >= 1.0 ? unitInterval(entity.confidence()) : unitInterval(degree);
+              double confidence = Math.max(0.0, existing.confidence() + atomConf - 1.0);
+              if (confidence < threshold || confidence <= 0.0) continue;
+              Map<String, String> joined = new LinkedHashMap<>(existing.variables());
+              if (this.bindArgument(pattern.args().get(0), entity.id(), joined)) {
+                next.add(new ConfidenceBinding(joined, confidence, existing.heuristic()));
+              }
             }
-            if (!predicate.equals(typeKeys.computeIfAbsent(relation.type(), PredicateNames::key))
-                || !this.matchesArgument(selection.graph(), pattern.args().get(0), relation.sourceId(), existing.variables())
-                || (pattern.args().size() == 2 && !this.matchesArgument(selection.graph(),
-                    pattern.args().get(1), relation.targetId(), existing.variables()))) continue;
-            if (!Double.isFinite(relation.confidence()) || relation.confidence() <= 0.0) continue;
-            double confidence = Math.max(0.0, existing.confidence() + relation.confidence() - 1.0);
-            if (confidence < threshold || confidence <= 0.0) continue;
-            Map<String, String> joined = this.bind(pattern, relation, existing.variables());
-            if (joined != null) {
-              next.add(new ConfidenceBinding(joined, confidence,
-                  existing.heuristic() || !authoritativeRelation(relation)));
+          }
+          // Fall back to 1-arg relation match if no entity type matched (preserves legacy unary relation edge queries).
+          if (next.isEmpty()) {
+            for (ConfidenceBinding existing : bindings) {
+              for (GraphRelation relation : selection.graph().relations()) {
+                if (++work > maxWork) {
+                  return ToolResult.error("Local graph query exceeded maxWork=" + maxWork
+                      + " relation examinations; no partial bindings returned. Narrow the conjuncts "
+                      + "or increase maxWork explicitly (maximum 1000000).");
+                }
+                if (!predicate.equals(typeKeys.computeIfAbsent(relation.type(), PredicateNames::key))
+                    || !this.matchesArgument(selection.graph(), pattern.args().get(0), relation.sourceId(), existing.variables())) continue;
+                if (!Double.isFinite(relation.confidence()) || relation.confidence() <= 0.0) continue;
+                double confidence = Math.max(0.0, existing.confidence() + relation.confidence() - 1.0);
+                if (confidence < threshold || confidence <= 0.0) continue;
+                Map<String, String> joined = this.bind(pattern, relation, existing.variables());
+                if (joined != null) {
+                  next.add(new ConfidenceBinding(joined, confidence,
+                      existing.heuristic() || !authoritativeRelation(relation)));
+                }
+              }
+            }
+          }
+        } else {
+          for (ConfidenceBinding existing : bindings) {
+            for (GraphRelation relation : selection.graph().relations()) {
+              if (++work > maxWork) {
+                return ToolResult.error("Local graph query exceeded maxWork=" + maxWork
+                    + " relation examinations; no partial bindings returned. Narrow the conjuncts "
+                    + "or increase maxWork explicitly (maximum 1000000).");
+              }
+              if (!predicate.equals(typeKeys.computeIfAbsent(relation.type(), PredicateNames::key))
+                  || !this.matchesArgument(selection.graph(), pattern.args().get(0), relation.sourceId(), existing.variables())
+                  || !this.matchesArgument(selection.graph(), pattern.args().get(1), relation.targetId(), existing.variables())) continue;
+              if (!Double.isFinite(relation.confidence()) || relation.confidence() <= 0.0) continue;
+              double confidence = Math.max(0.0, existing.confidence() + relation.confidence() - 1.0);
+              if (confidence < threshold || confidence <= 0.0) continue;
+              Map<String, String> joined = this.bind(pattern, relation, existing.variables());
+              if (joined != null) {
+                next.add(new ConfidenceBinding(joined, confidence,
+                    existing.heuristic() || !authoritativeRelation(relation)));
+              }
             }
           }
         }
@@ -2896,7 +3275,17 @@ public final class LocalProjectGraphBackend {
           MTheory queryTheory = RelationalMTheoryArtifactCodec.restrictToEntityIds(theory, nodes);
           long started = System.nanoTime();
           MebnInferenceService inference = new MebnInferenceService();
-          Map<String, Double> learnedPriors = inference.infer(selection.graph(), queryTheory, Map.of());
+          ResolvedOntology resolvedOnt = this.resolveEffectiveOntology(selection.graph());
+          TypeHierarchy scopedHierarchy = null;
+          if (resolvedOnt.ontology().classes().values().stream().anyMatch(c -> !c.subClassOfIris().isEmpty())) {
+            UnifiedGraph scopedGraph = new UnifiedGraph();
+            for (String nid : nodes) {
+              selection.graph().entity(nid).ifPresent(scopedGraph::addEntity);
+            }
+            scopedHierarchy = resolvedOnt.ontology().toTypeRegistry().buildFor(scopedGraph);
+          }
+          Map<String, Double> learnedPriors = inference.infer(
+              selection.graph(), queryTheory, Map.of(), scopedHierarchy);
           String unknownEvidence = AskGraphMebnTool.unknownEvidence(evidence, learnedPriors.keySet());
           if (unknownEvidence != null) {
             return ToolResult.error(unknownEvidence);
@@ -2904,7 +3293,7 @@ public final class LocalProjectGraphBackend {
           // Without evidence the conditioned pass would reproduce the priors.
           Map<String, Double> learnedPosteriors = evidence.isEmpty()
               ? learnedPriors
-              : inference.infer(selection.graph(), queryTheory, evidence);
+              : inference.infer(selection.graph(), queryTheory, evidence, scopedHierarchy);
           ObjectNode result = this.localEnvelope(selection);
           ObjectNode priors = result.putObject("priors");
           ObjectNode posteriors = result.putObject("posteriors");
@@ -3061,13 +3450,19 @@ public final class LocalProjectGraphBackend {
     } else {
       LocalProjectGraphBackend.GraphSelection selection = this.selectGraph(context, params);
       String expectedType = this.text(params, "expectedType");
+      TypeHierarchy synthHierarchy = expectedType != null ? this.resolveTypeHierarchy(selection.graph()) : null;
       int max = Math.max(1, Math.min(100, params.path("maxCandidates").asInt(10)));
       Set<String> terms =
           new LinkedHashSet<>(List.of(query.toLowerCase(Locale.ROOT).split("[^a-z0-9_]+")));
       ArrayNode answers = this.mapper.createArrayNode();
       selection.graph().entities().stream()
-          .filter(entity -> expectedType == null || entity.hasTypeMembership(expectedType))
-          .map(entity -> Map.entry(entity, this.lexicalScore(this.entityText(entity), terms)))
+          .filter(entity -> expectedType == null
+              || effectiveTypeDegree(entity, expectedType, synthHierarchy) > 0.0)
+          .map(entity -> {
+            double lex = this.lexicalScore(this.entityText(entity), terms);
+            double typeDeg = expectedType == null ? 1.0 : effectiveTypeDegree(entity, expectedType, synthHierarchy);
+            return Map.entry(entity, lex * (expectedType == null ? 1.0 : (0.5 + 0.5 * typeDeg)));
+          })
           .filter(entry -> entry.getValue() > 0.0)
           .sorted(
               Comparator.comparingDouble((Map.Entry<GraphEntity, Double> entry) -> entry.getValue())
@@ -3081,6 +3476,10 @@ public final class LocalProjectGraphBackend {
                 answer.put("entityId", entry.getKey().id());
                 answer.put("retrievalScore", entry.getValue());
                 answer.put("recordedConfidence", entry.getKey().confidence());
+                if (expectedType != null) {
+                  answer.put("typeMembershipDegree",
+                      effectiveTypeDegree(entry.getKey(), expectedType, synthHierarchy));
+                }
               });
       ObjectNode result = this.localEnvelope(selection);
       result.set("answers", answers);
@@ -4963,8 +5362,19 @@ public final class LocalProjectGraphBackend {
                         call -> this.persistLlmTrace(projectRoot, crawlJobId, call),
                         trace -> this.persistExtractionTrace(projectRoot, crawlJobId, trace));
 
-                try {
-                  ai.kompile.crawl.graph.HeadlessUnifiedCorpusExtractor.Result result =
+                Path checkpointFile = directory.resolve("graph-extraction-checkpoints.json");
+                boolean forceFullRecrawl =
+                    request.path("forceFullRecrawl").asBoolean(false)
+                        || request.path("replacement").asBoolean(false)
+                        || "REPLACE".equalsIgnoreCase(request.path("mode").asText(""));
+                if (forceFullRecrawl) {
+                  Files.deleteIfExists(checkpointFile);
+                }
+                extractor.setCheckpointFile(checkpointFile);
+
+                try (AutoCloseable ignored =
+                    LocalCrawlJobRegistry.registerCancelListener(crawlJobId, extractor::cancel)) {
+                  HeadlessUnifiedCorpusExtractor.Result result =
                       extractor.extract(
                           corpus,
                           extraction,

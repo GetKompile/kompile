@@ -289,8 +289,10 @@ public final class ChatSidebar {
 
     /** Main-pane projection; classic is deliberately unchanged unless overridden. */
     public synchronized String inline(ChatDisplayBlock block, ChatUiConfig config) {
-        if (config.getPreset().equals("classic") && !config.hasContentOverrides())
-            return renderer.isAnsiEnabled() ? block.classic() : TerminalRenderer.printableToolOutput(block.classic());
+        if (config.getPreset().equals("classic") && !config.hasContentOverrides()) {
+            String base = renderer.isAnsiEnabled() ? block.classic() : TerminalRenderer.printableToolOutput(block.classic());
+            return renderer.attachMessageTimestamp(block.kind(), base, block.timestamp(), false);
+        }
         ChatUiConfig.Policy parent = policy(block, config);
         boolean childInline = block.sections().stream().anyMatch(s -> !config.sectionPolicy(s.kind(), block.toolName(), parent).inline().equals("none"));
         if (parent.inline().equals("none") && !block.error() && !childInline) return "";
@@ -300,11 +302,13 @@ public final class ChatSidebar {
             text.append(parent.inline().equals("full") && renderer.isAnsiEnabled() ? block.classic()
                     : parent.inline().equals("full") ? plain : plain.lines().filter(line -> !line.isBlank()).findFirst().orElse(block.kind()));
         }
+        boolean hasFullSection = false;
         for (ChatDisplayBlock.Section s : block.sections()) {
             ChatUiConfig.Policy p = config.sectionPolicy(s.kind(), block.toolName(), parent);
             if (!p.inline().equals("full")) continue;
             // Text bursts use their classic renderer (markdown/thinking styling), once only.
             if (block.summary().isBlank() && s.id().equals("body") && parent.inline().equals("full")) continue;
+            hasFullSection = true;
             if (!text.isEmpty()) text.append('\n');
             if (!s.title().isBlank()) text.append(renderer.dim("  ↳ " + s.title() + ":")).append('\n');
             String body = ChatDisplayBlock.boundedStyledText(renderer.renderDisplaySection(s), 2_400);
@@ -314,6 +318,7 @@ public final class ChatSidebar {
                 text.append(line).append('\n');
             }
         }
-        return text.toString().stripTrailing();
+        boolean singleLine = !parent.inline().equals("full") && !hasFullSection;
+        return renderer.attachMessageTimestamp(block.kind(), text.toString().stripTrailing(), block.timestamp(), singleLine);
     }
 }

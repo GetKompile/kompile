@@ -1,6 +1,6 @@
 # Project-backed curated spin distributions
 
-Status: proposed design; no runtime implementation or build validation performed.
+Status: v2 project-backed spin schema, component CLI (`kompile spin init --project`, `kompile spin component add|remove|list`), deterministic `spin-lock.json`, native web handoff (`WebChatContext`), spin target closure overlay (`SpinTargetBackendResolver`), and `/spin` chat integration are implemented; per-hardware target qualification remains an explicit runtime gate.
 
 ## Confirmed product contract
 

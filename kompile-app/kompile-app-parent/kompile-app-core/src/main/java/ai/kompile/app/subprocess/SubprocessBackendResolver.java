@@ -275,12 +275,11 @@ public final class SubprocessBackendResolver {
             if (!entry.endsWith(".jar")) {
                 continue;
             }
-            String deviceType = descriptorDeviceType(Paths(entry));
-            if (deviceType == null) {
-                continue;
-            }
-            if (cuda == isCudaDeviceType(deviceType)) {
-                return true;
+            List<String> descriptors = registeredBackendDescriptors(Paths(entry));
+            for (String deviceType : descriptors) {
+                if (cuda == isCudaDeviceType(deviceType)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -644,38 +643,51 @@ public final class SubprocessBackendResolver {
      * Returns the device type, or null when the jar registers no backend.
      */
     static String descriptorDeviceType(Path jar) {
-        if (jar == null || !Files.isRegularFile(jar)) {
+        List<String> descriptors = registeredBackendDescriptors(jar);
+        if (descriptors.isEmpty()) {
             return null;
+        }
+        for (String descriptor : descriptors) {
+            if (isCudaDeviceType(descriptor)) {
+                return descriptor;
+            }
+        }
+        return descriptors.get(0);
+    }
+
+    /**
+     * Read all {@code META-INF/services/org.nd4j.linalg.factory.Nd4jBackend} registrations from a jar.
+     * Shaded companion jars such as {@code kompile-local-runtime.jar} can carry merged service files
+     * containing more than one backend entry; returning every registration ensures GPU/accelerator
+     * backends are not masked by an earlier CPU entry.
+     */
+    static List<String> registeredBackendDescriptors(Path jar) {
+        if (jar == null || !Files.isRegularFile(jar)) {
+            return List.of();
         }
         URI uri;
         try {
             uri = URI.create("jar:" + jar.toUri());
         } catch (Exception e) {
-            return null;
+            return List.of();
         }
         try (FileSystem fs = FileSystems.newFileSystem(uri, Map.of())) {
             Path services = fs.getPath(BACKEND_SERVICES_FILE);
             if (!Files.exists(services)) {
-                return null; // not a registered backend artifact (e.g. a shaded application jar)
+                return List.of();
             }
-            // The registration names the backend class; the descriptor follows the class-derived
-            // naming (…/JCublasBackend → nd4j-jcublas.properties). Confirm via the closure so the
-            // check stays valid wherever the descriptor artifact sits.
             try (var in = Files.newInputStream(services)) {
-                // Services files carry license comment lines; the class name is the first
-                // non-comment, non-blank token line.
-                String registered = new String(in.readAllBytes()).lines()
+                return new String(in.readAllBytes()).lines()
                         .map(String::trim)
                         .filter(l -> !l.isEmpty() && !l.startsWith("#"))
-                        .findFirst()
-                        .orElse("");
-                return registered.isBlank() ? null : SERVICES_REGISTERED_MARKER + registered;
+                        .map(registered -> SERVICES_REGISTERED_MARKER + registered)
+                        .toList();
             } catch (IOException e) {
-                return null;
+                return List.of();
             }
         } catch (Exception e) {
             logger.debug("[BACKEND] Could not read registration from {}: {}", jar, e.getMessage());
-            return null;
+            return List.of();
         }
     }
 
@@ -772,18 +784,42 @@ public final class SubprocessBackendResolver {
      * to the class-name segment when the descriptor isn't reachable locally.
      */
     private static boolean isCudaDeviceType(String deviceType) {
+        return isAcceleratorDeviceType(deviceType);
+    }
+
+    /**
+     * Classify whether a registered backend or descriptor represents a GPU / hardware accelerator
+     * lane (CUDA, ZLUDA/ROCm, Vulkan, Metal, OpenCL, TPU/PJRT, Hexagon, OpenVINO) rather than CPU.
+     */
+    static boolean isAcceleratorDeviceType(String deviceType) {
         if (deviceType == null) {
             return false;
         }
+        String token;
         if (deviceType.startsWith(SERVICES_REGISTERED_MARKER)) {
             String backendClass = deviceType.substring(SERVICES_REGISTERED_MARKER.length()).trim();
             String simple = backendClass.substring(backendClass.lastIndexOf('.') + 1);
-            // JCublasBackend → descriptor resource "nd4j-jcublas.properties"
-            String base = simple.endsWith("Backend") ? simple.substring(0, simple.length() - "Backend".length()) : simple;
-            String upper = base.toUpperCase(Locale.ROOT);
-            return upper.contains("CUDA") || upper.contains("CUBLAS") || upper.contains("GPU");
+            String base = simple.endsWith("Backend")
+                    ? simple.substring(0, simple.length() - "Backend".length()) : simple;
+            token = base.toUpperCase(Locale.ROOT);
+        } else {
+            token = deviceType.toUpperCase(Locale.ROOT);
         }
-        return deviceType.toUpperCase(Locale.ROOT).contains("CUDA");
+        return token.contains("CUDA")
+                || token.contains("CUBLAS")
+                || token.contains("GPU")
+                || token.contains("VULKAN")
+                || token.contains("ZLUDA")
+                || token.contains("ROCM")
+                || token.contains("HIP")
+                || token.contains("METAL")
+                || token.contains("OPENCL")
+                || token.contains("HEXAGON")
+                || token.contains("TPU")
+                || token.contains("PJRT")
+                || token.contains("OPENVINO")
+                || token.contains("NPU")
+                || token.contains("ACCELERATOR");
     }
 
     private static Path Paths(String entry) { // wrapper keeps call sites terse; not java.nio.Paths

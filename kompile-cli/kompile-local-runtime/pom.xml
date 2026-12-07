@@ -53,6 +53,11 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-subprocess-serving</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
             <artifactId>kompile-pipelines-framework-api</artifactId>
             <version>${project.version}</version>
         </dependency>

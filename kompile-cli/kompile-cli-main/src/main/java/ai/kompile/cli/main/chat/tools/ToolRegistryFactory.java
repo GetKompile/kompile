@@ -16,8 +16,10 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionContext;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionLoader;
+import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.KompileService;
 import ai.kompile.cli.common.routing.KompileServiceEndpoints;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
@@ -148,13 +150,17 @@ public class ToolRegistryFactory {
         String graphBaseUrl = resolveGraphBaseUrl(baseUrl, graphResolution);
         String crawlRoutingUrl = crawlBaseUrlOverride == null || crawlBaseUrlOverride.isBlank()
                 ? baseUrl : crawlBaseUrlOverride;
+        CompanionModuleDetector.Status companionStatus = CompanionModuleDetector.detect();
+        boolean localRuntimePresent = InstalledCliExtensions.isLocalRuntimePresent();
         String crawlBaseUrl = crawlRoutingUrl == null || crawlRoutingUrl.isBlank()
-                ? null
+                ? CompanionModuleDetector.resolveCrawlManagerForCli(baseUrl, localRuntimePresent, companionStatus)
                 : KompileServiceEndpoints.resolve(KompileService.CRAWL, crawlRoutingUrl).baseUrl();
+        String contextualIntelligenceUrl = CompanionModuleDetector.resolveContextualIntelligenceForCli(
+                baseUrl, localRuntimePresent, companionStatus);
 
         ToolExtensionLoader sharedTools = ToolExtensionLoader.builtins(new ToolExtensionContext(
-                objectMapper, baseUrl, graphBaseUrl, crawlBaseUrl, resolvedWorkingDirectory,
-                ToolExtensionContext.Surface.CHAT));
+                objectMapper, baseUrl, graphBaseUrl, crawlBaseUrl, contextualIntelligenceUrl,
+                resolvedWorkingDirectory, ToolExtensionContext.Surface.CHAT));
 
         // File I/O tools
         registry.register(new ReadTool());
@@ -266,13 +272,14 @@ public class ToolRegistryFactory {
         }
         registerShared(registry, highMemoryGuard, sharedTools,
                 "subprocess_watchdog", "process_mining", "ask_graph_claim", "graph_reasoning_query",
-                "graph_bayes", "graph_embeddings", "graph_simulate");
+                "graph_bayes", "graph_embeddings", "graph_psl", "graph_simulate", "graph_extraction");
         registry.register(new MemoryTool());
         registry.register(new GcTool(objectMapper));
         registry.register(new BlobStoreTool(objectMapper));
 
         // Provider-neutral lifecycle tools that do not own background workers.
         registry.register(new SkillManagerTool(objectMapper, resolvedWorkingDirectory));
+        registry.register(new SpinTool(objectMapper, resolvedWorkingDirectory));
         try {
             registry.register(new ResumeTool(true));
         } catch (IOException e) {

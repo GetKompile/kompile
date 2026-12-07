@@ -22,6 +22,9 @@ import ai.kompile.graph.reasoning.fol.grounding.DefaultKbVerifier;
 import ai.kompile.graph.reasoning.fol.grounding.DerivationTree;
 import ai.kompile.graph.reasoning.fol.grounding.QueryBinding;
 import ai.kompile.graph.reasoning.fol.grounding.VerifyResult;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
+import ai.kompile.graph.reasoning.model.GraphEntity;
+import ai.kompile.graph.reasoning.model.GraphEntityBuilder;
 import ai.kompile.graph.reasoning.tms.BeliefReviser;
 import ai.kompile.graph.reasoning.tms.BeliefRevisionResult;
 import ai.kompile.graph.reasoning.tms.ContradictionDetector;
@@ -123,7 +126,8 @@ public final class GroundingHandlers {
 
         LocalKbState kb = session.kbState();
         DefaultKbVerifier verifier = new DefaultKbVerifier(
-                kb.inferredFactStore(), kb.factStore(), threshold);
+                kb.inferredFactStore(), kb.factStore(), threshold)
+                .withOntology(kb.ontology());
         VerifyResult result;
         try {
             result = verifier.verify(atom.trim());
@@ -131,10 +135,10 @@ public final class GroundingHandlers {
             return error("Verify failed: " + e.getMessage());
         }
 
-        // Check contradictions in the fact store
+        // Check contradictions in the fact store (including ontology functional & disjointWith axioms)
         List<ContradictionDetector.Pair<Fact, Fact>> contradictions;
         try {
-            contradictions = ContradictionDetector.findFactContradictions(kb.factStore());
+            contradictions = ContradictionDetector.findFactContradictions(kb.factStore(), kb.ontology());
         } catch (Exception e) {
             contradictions = List.of();
         }
@@ -359,7 +363,8 @@ public final class GroundingHandlers {
         LocalKbState kb = session.kbState();
 
         // Verify first to get verdict + confidence
-        DefaultKbVerifier verifier = new DefaultKbVerifier(kb.inferredFactStore(), kb.factStore());
+        DefaultKbVerifier verifier = new DefaultKbVerifier(kb.inferredFactStore(), kb.factStore())
+                .withOntology(kb.ontology());
         VerifyResult verifyResult;
         try {
             verifyResult = verifier.verify(target);
@@ -477,16 +482,44 @@ public final class GroundingHandlers {
 
             // Re-prime so the new relation's fact appears in the fact store on next verify
             session.reprimeKb();
-        } else if (parsed != null && parsed.args.size() == 1) {
-            // Unary type atom: entity type membership (no structural graph change needed —
-            // the fact is already in the store; reprimeKb would re-add from graph topology)
-            // We leave the fact in the store directly since the graph's typeMemberships are immutable.
+        } else if (parsed != null && parsed.args.size() == 1
+                && !atom.startsWith("~")
+                && !parsed.predicate.toUpperCase(Locale.ROOT).startsWith("NOT_")
+                && value > 0.0) {
+            // Positive unary type atom: persist onto the entity as an additional crisp or fuzzy
+            // type membership so subsequent reprimeKb() calls retain the assertion.
+            UnifiedGraph g = session.graph();
+            String entityId = parsed.args.get(0);
+            String typeName = parsed.predicate;
+            GraphEntity existing = g.entity(entityId).orElse(null);
+            GraphEntityBuilder builder = GraphEntity.builder(entityId);
+            if (existing != null) {
+                builder.type(existing.type())
+                        .label(existing.label())
+                        .weight(existing.weight())
+                        .confidence(existing.confidence())
+                        .tags(existing.tags())
+                        .embedding(existing.embedding())
+                        .timestamp(existing.timestamp())
+                        .attributes(existing.attributes());
+            } else {
+                builder.type(hard ? typeName : "ENTITY").label(entityId);
+            }
+            if (hard) {
+                if (existing != null && !typeName.equalsIgnoreCase(existing.type())) {
+                    builder.additionalType(typeName);
+                }
+            } else {
+                builder.fuzzyType(FuzzyTypeMembership.of(typeName, value, source));
+            }
+            g.addEntity(builder.build());
+            session.reprimeKb();
         }
 
-        // Contradiction detection
+        // Contradiction detection (including ontology functional & disjointWith axioms)
         List<ContradictionDetector.Pair<Fact, Fact>> contradictions;
         try {
-            contradictions = ContradictionDetector.findFactContradictions(kb.factStore());
+            contradictions = ContradictionDetector.findFactContradictions(kb.factStore(), kb.ontology());
         } catch (Exception e) {
             contradictions = List.of();
         }

@@ -1,0 +1,270 @@
+name: Publish Companion Overlay
+
+# Reusable build-and-publish pipeline for standalone Kompile companion overlays
+# (crawl-manager, model-staging, pipeline-serving, local-runtime, contextual-intelligence).
+#
+# Delegates compilation, packaging, and archive smoke verification to the canonical
+# build-java-distributions.yml workflow, uploads the verified archives + .sha256 checksums
+# to the target GitHub Release, and optionally refreshes the Cloudflare R2 release mirror.
+
+on:
+  workflow_call:
+    inputs:
+      component:
+        description: Companion overlay to build and publish (crawl-manager, model-staging, pipeline-serving, local-runtime, contextual-intelligence)
+        required: true
+        type: string
+      release_tag:
+        description: Target GitHub Release tag (e.g. v0.1.0-rc.3). Leave blank to attach to the latest v* release.
+        type: string
+        default: ''
+      platforms:
+        description: Comma-separated platform ids (defaults to any for contextual-intelligence, or linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64)
+        type: string
+        default: ''
+      create_release:
+        description: Create the GitHub Release if it does not already exist
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark a newly created release as prerelease (used only when create_release=true)
+        type: boolean
+        default: true
+      clobber:
+        description: Overwrite existing companion assets on the target release
+        type: boolean
+        default: true
+      publish:
+        description: Upload overlay archives to the GitHub Release (set false for build+smoke dry-run)
+        type: boolean
+        default: true
+      mirror_r2:
+        description: Refresh the Cloudflare R2 release mirror after publishing
+        type: boolean
+        default: true
+    secrets:
+      DL4J_MAVEN_USERNAME:
+        required: false
+      DL4J_MAVEN_PASSWORD:
+        required: false
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      component:
+        description: Companion overlay to build and publish
+        required: true
+        type: choice
+        options:
+          - crawl-manager
+          - model-staging
+          - pipeline-serving
+          - local-runtime
+          - contextual-intelligence
+        default: crawl-manager
+      release_tag:
+        description: Target GitHub Release tag (e.g. v0.1.0-rc.3). Leave blank to attach to the latest v* release.
+        required: false
+        type: string
+        default: ''
+      platforms:
+        description: Comma-separated platform ids (blank = default for component)
+        required: false
+        type: string
+        default: ''
+      create_release:
+        description: Create the GitHub Release if it does not already exist
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark a newly created release as prerelease (used only when create_release=true)
+        required: false
+        type: boolean
+        default: true
+      clobber:
+        description: Overwrite existing companion assets on the target release
+        required: false
+        type: boolean
+        default: true
+      publish:
+        description: Upload overlay archives to the GitHub Release (set false for build+smoke dry-run)
+        required: false
+        type: boolean
+        default: true
+      mirror_r2:
+        description: Refresh the Cloudflare R2 release mirror after publishing
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-companion-${{ inputs.component }}-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve target release & platforms
+    runs-on: ubuntu-24.04
+    outputs:
+      component: ${{ steps.target.outputs.component }}
+      release_tag: ${{ steps.target.outputs.release_tag }}
+      version: ${{ steps.target.outputs.version }}
+      platforms: ${{ steps.target.outputs.platforms }}
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Resolve release tag and platforms
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_COMPONENT: ${{ inputs.component }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          case "${INPUT_COMPONENT}" in
+            crawl-manager|model-staging|pipeline-serving|local-runtime|contextual-intelligence) ;;
+            *) echo "ERROR: unsupported companion component: ${INPUT_COMPONENT}" >&2; exit 2 ;;
+          esac
+
+          TAG="${INPUT_TAG//[[:space:]]/}"
+          if [ -z "${TAG}" ]; then
+            TAG="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 20 --json tagName \
+              --jq '[.[] | select(.tagName | startswith("v"))][0].tagName // ""' 2>/dev/null || true)"
+          fi
+          if [ -z "${TAG}" ]; then
+            TAG="v0.1.0-SNAPSHOT"
+          fi
+          VERSION="${TAG#v}"
+          if [[ ! "${VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: invalid release version '${VERSION}' from tag '${TAG}'" >&2
+            exit 2
+          fi
+
+          PLATFORMS="${INPUT_PLATFORMS//[[:space:]]/}"
+          if [ -z "${PLATFORMS}" ]; then
+            if [ "${INPUT_COMPONENT}" = "contextual-intelligence" ]; then
+              PLATFORMS="any"
+            else
+              PLATFORMS="linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64"
+            fi
+          fi
+
+          echo "component=${INPUT_COMPONENT}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "platforms=${PLATFORMS}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved ${INPUT_COMPONENT} -> ${TAG} (version ${VERSION}, platforms: ${PLATFORMS})"
+
+  build:
+    name: Build & smoke ${{ needs.resolve.outputs.component }}
+    needs: [resolve]
+    uses: ./.github/workflows/build-java-distributions.yml
+    with:
+      version: ${{ needs.resolve.outputs.version }}
+      distribution: ${{ needs.resolve.outputs.component }}
+      platforms: ${{ needs.resolve.outputs.platforms }}
+      upload_r2: false
+    secrets:
+      DL4J_MAVEN_USERNAME: ${{ secrets.DL4J_MAVEN_USERNAME }}
+      DL4J_MAVEN_PASSWORD: ${{ secrets.DL4J_MAVEN_PASSWORD }}
+
+  publish:
+    name: Publish ${{ needs.resolve.outputs.component }} to release
+    needs: [resolve, build]
+    if: ${{ !cancelled() && inputs.publish }}
+    runs-on: ubuntu-24.04
+    environment: release
+    outputs:
+      published: ${{ steps.upload.outputs.published }}
+      release_tag: ${{ needs.resolve.outputs.release_tag }}
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Download built overlay artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: java-${{ needs.resolve.outputs.component }}-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Upload overlay assets to GitHub Release
+        id: upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMPONENT: ${{ needs.resolve.outputs.component }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          CLOBBER: ${{ inputs.clobber }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(artifacts/kompile-dist-*"-${COMPONENT}-"*)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "ERROR: no built ${COMPONENT} overlay assets found under artifacts/" >&2
+            ls -la artifacts || true
+            exit 1
+          fi
+
+          if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            if [ "${CREATE_RELEASE}" != "true" ]; then
+              echo "ERROR: Release ${RELEASE_TAG} does not exist and create_release=false." >&2
+              exit 1
+            fi
+            CREATE_ARGS=(
+              release create "${RELEASE_TAG}"
+              --repo "${GITHUB_REPOSITORY}"
+              --title "Kompile ${RELEASE_TAG}"
+              --notes "Kompile ${COMPONENT} companion overlay (${RELEASE_TAG}). Install with: kompile install ${COMPONENT}"
+            )
+            if [ "${PRERELEASE}" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh "${CREATE_ARGS[@]}"
+          fi
+
+          UPLOAD_FLAGS=()
+          if [ "${CLOBBER}" = "true" ]; then
+            UPLOAD_FLAGS+=(--clobber)
+          fi
+
+          gh release upload "${RELEASE_TAG}" \
+            "${ASSETS[@]}" \
+            "${UPLOAD_FLAGS[@]}" \
+            --repo "${GITHUB_REPOSITORY}"
+
+          echo "published=true" >> "${GITHUB_OUTPUT}"
+          echo "Published ${COMPONENT} overlay assets to ${RELEASE_TAG}:"
+          for f in "${ASSETS[@]}"; do
+            echo "  - $(basename "${f}")"
+          done
+
+  mirror-r2:
+    name: Mirror release to R2
+    needs: [publish]
+    if: ${{ !cancelled() && inputs.publish && inputs.mirror_r2 && needs.publish.outputs.published == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/mirror-release-to-r2.yml
+    with:
+      tag: ${{ needs.publish.outputs.release_tag }}
+    secrets:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

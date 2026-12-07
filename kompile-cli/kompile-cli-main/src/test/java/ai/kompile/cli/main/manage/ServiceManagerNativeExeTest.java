@@ -90,7 +90,7 @@ public class ServiceManagerNativeExeTest {
         // Create a fake native executable that prints its arguments and exits
         Path script = tempDir.resolve("kompile-app-main");
         Files.writeString(script,
-                "#!/bin/bash\necho \"ARGS: $@\"\necho \"PROJECT_ROOT: $KOMPILE_PROJECT_ROOT\"\n");
+                "#!/bin/bash\necho \"ARGS: $@\"\necho \"PROJECT_ROOT: $KOMPILE_PROJECT_ROOT\"\necho \"TMPDIR: $TMPDIR\"\n");
         Set<PosixFilePermission> perms = Set.of(
                 PosixFilePermission.OWNER_READ,
                 PosixFilePermission.OWNER_WRITE,
@@ -118,8 +118,13 @@ public class ServiceManagerNativeExeTest {
                 "Should pass port arg: " + stdout);
         assertTrue(stdout.contains("PROJECT_ROOT: " + tempDir.toAbsolutePath()),
                 "Should propagate the managed project launch context: " + stdout);
+        String expectedTmp = ai.kompile.cli.common.gc.SessionTmpPaths.kompileTmpRoot().toAbsolutePath().normalize().toString();
+        assertTrue(stdout.contains("-Djava.io.tmpdir=" + expectedTmp),
+                "Should pin java.io.tmpdir to Kompile tmp: " + stdout);
+        assertTrue(stdout.contains("TMPDIR: " + expectedTmp),
+                "Should set TMPDIR to Kompile tmp: " + stdout);
         // The key assertion: the script ran directly, not via "java -jar"
-        assertFalse(stdout.contains("java"), "Should NOT be launched via java: " + stdout);
+        assertFalse(stdout.contains("-jar"), "Should NOT be launched via java -jar: " + stdout);
     }
 
     @Test

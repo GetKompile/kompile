@@ -23,7 +23,9 @@ public final class PipelineDefinitionValidator {
     private static final Set<String> CHAT_FIELDS = Set.of(
             "type", "provider", "modelId", "modelSource", "thinking", "prompt", "systemPrompt", "outputFormat",
             "operation", "jsonSchema", "maxInputChars", "maxResponseChars", "maxImageBytes",
-            "pdfRenderDpi", "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes");
+            "pdfRenderDpi", "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes",
+            "promptCacheKey", "promptCacheRetention");
+    public static final Set<String> PROMPT_CACHE_RETENTIONS = Set.of("none", "short", "long");
     private static final Set<String> CHAT_OPERATIONS = Set.of(
             "text", "graph_extraction", "image", "pdf", "json_schema");
     private static final Set<String> SECRET_FIELDS = Set.of(
@@ -132,11 +134,16 @@ public final class PipelineDefinitionValidator {
         for (String field : processor.keySet()) {
             if (field == null || !supportedFields.contains(field)) errors.add("Unsupported CHAT_MODEL processor field: " + field);
         }
-        for (String field : List.of("provider", "modelId", "modelSource", "thinking", "prompt", "systemPrompt", "outputFormat", "operation")) {
+        for (String field : List.of("provider", "modelId", "modelSource", "thinking", "prompt", "systemPrompt",
+                "outputFormat", "operation", "promptCacheKey", "promptCacheRetention")) {
             Object value = processor.get(field);
             if (value != null && (!(value instanceof String text) || text.isBlank())) {
                 errors.add("CHAT_MODEL processor." + field + " must be a non-empty string");
             }
+        }
+        if (processor.get("promptCacheRetention") instanceof String retention && !retention.isBlank()
+                && !PROMPT_CACHE_RETENTIONS.contains(retention.strip().toLowerCase(Locale.ROOT))) {
+            errors.add("CHAT_MODEL processor.promptCacheRetention must be one of none, short, or long");
         }
         if (processor.containsKey("modelSource") && !"chat".equals(processor.get("modelSource"))) {
             errors.add("CHAT_MODEL modelSource must be chat");

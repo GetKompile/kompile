@@ -356,4 +356,41 @@ describe('Browser conversation lifecycle', () => {
     expect(request.message).toBe('next');
     expect(request.chatHistory).toEqual([{ role: 'USER', content: 'before' }, { role: 'ASSISTANT', content: 'answer' }]);
   });
+
+  it('loads workspace transcripts tail-first, pages older turns on demand, and omits message bodies from workspace localStorage', () => {
+    const first = openWorkspace();
+    expect(first.request.params.get('limit')).toBe('50');
+    expect(first.request.params.get('before')).toBeNull();
+    first.flush({
+      sessionId: workspaceId,
+      turns: [{ role: 'user', content: 'turn-8' }, { role: 'assistant', content: 'turn-9' }],
+      totalTurns: 10,
+      startIndex: 8,
+      hasMore: true
+    });
+    expect(component.messages.map(m => m.content)).toEqual(['turn-8', 'turn-9']);
+    expect(component.hasMoreAbove).toBeTrue();
+    expect(component.remainingOlderTurns).toBe(8);
+    expect(component.currentSession?.messageCount).toBe(10);
+    // Workspace localStorage should keep session metadata without dumping multi-MB message arrays.
+    const persisted = JSON.parse(localStorage.getItem(workspaceKey) || '[]');
+    expect(persisted[0].id).toBe(workspaceId);
+    expect(persisted[0].messages).toEqual([]);
+
+    // Request older turns via loadOlderMessages() and prepend them cleanly.
+    component.loadOlderMessages();
+    const older = http.expectOne(request => request.url.endsWith('/agents/chat/workspace/transcript'));
+    expect(older.request.params.get('limit')).toBe('50');
+    expect(older.request.params.get('before')).toBe('8');
+    older.flush({
+      sessionId: workspaceId,
+      turns: [{ role: 'user', content: 'turn-0' }, { role: 'assistant', content: 'turn-1' }],
+      totalTurns: 10,
+      startIndex: 0,
+      hasMore: false
+    });
+    expect(component.messages.map(m => m.content)).toEqual(['turn-0', 'turn-1', 'turn-8', 'turn-9']);
+    expect(component.hasMoreAbove).toBeFalse();
+    expect(component.remainingOlderTurns).toBe(0);
+  });
 });

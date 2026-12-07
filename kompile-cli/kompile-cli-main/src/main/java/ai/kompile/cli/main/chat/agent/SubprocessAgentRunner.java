@@ -327,6 +327,45 @@ public class SubprocessAgentRunner {
         transcriptChanged.run();
     }
 
+    private record PendingTimedTool(String name, String input, long startedNanos,
+                                    ai.kompile.cli.main.chat.ToolUsageAccounting.Invocation usage) {}
+    private final java.util.Deque<PendingTimedTool> pendingTimedTools = new java.util.ArrayDeque<>();
+
+    private PendingTimedTool pollPendingTimedTool(String toolName) {
+        synchronized (pendingTimedTools) {
+            if (pendingTimedTools.isEmpty()) return null;
+            if (toolName != null && !toolName.isBlank()) {
+                for (Iterator<PendingTimedTool> it = pendingTimedTools.iterator(); it.hasNext(); ) {
+                    PendingTimedTool candidate = it.next();
+                    if (toolName.equals(candidate.name())) {
+                        it.remove();
+                        return candidate;
+                    }
+                }
+            }
+            return pendingTimedTools.pollFirst();
+        }
+    }
+
+    private void flushPendingTimedTools(ChatSessionMetrics metrics, ChatHistory history) {
+        List<PendingTimedTool> remaining;
+        synchronized (pendingTimedTools) {
+            if (pendingTimedTools.isEmpty()) return;
+            remaining = new ArrayList<>(pendingTimedTools);
+            pendingTimedTools.clear();
+        }
+        for (PendingTimedTool started : remaining) {
+            if (metrics != null) metrics.recordToolCall(started.name(), false, 0L);
+            if (history != null) history.logToolCall(started.name(), false, 0L);
+            ToolCallIndex.getInstance().record(
+                    metrics != null ? metrics.getSessionId() : "", started.name(), started.input(),
+                    agent, "emulated-passthrough", false, 0L, new File(workingDir).getAbsolutePath());
+            if (started.usage() != null) {
+                started.usage().finish(null, null, ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.EXECUTED);
+            }
+        }
+    }
+
     private void recordToolStart(String name, String input) {
         if (transcript == null) return;
         String id = "tool-" + ++transcriptToolSequence;
@@ -465,9 +504,11 @@ public class SubprocessAgentRunner {
             Process child = process;
             // Native interactive input cannot be serviced by this one-turn transport.
             child.getOutputStream().close();
+            java.util.concurrent.atomic.AtomicLong lastOutputNanos = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
             stdout = new Thread(() -> {
                 try {
                     readBoundedLines(child.getInputStream(), line -> {
+                        lastOutputNanos.set(System.nanoTime());
                         if (childLaunch) failOnContainment(SubagentContainment.violationInLine(agent, line));
                         for (var event : parseAgentLineMulti(agent.toLowerCase(Locale.ROOT), line)) {
                             if (childLaunch && event instanceof PassthroughStreamParser.ToolUse use) {
@@ -507,9 +548,10 @@ public class SubprocessAgentRunner {
             stderr.setDaemon(true);
             stdout.start();
             stderr.start();
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs > 0 ? timeoutMs : 300_000L);
+            long timeoutNanos = timeoutMs > 0 ? TimeUnit.MILLISECONDS.toNanos(timeoutMs) : 0L;
             while (!child.waitFor(100, TimeUnit.MILLISECONDS)) {
-                if (cancelSignal.get() || System.nanoTime() >= deadline) {
+                boolean stalled = timeoutNanos > 0 && System.nanoTime() - lastOutputNanos.get() >= timeoutNanos;
+                if (cancelSignal.get() || stalled) {
                     failure.compareAndSet(null, cancelSignal.get() ? "Native run cancelled" : "Native run timed out");
                     destroyHeadlessTree(child);
                     child.waitFor(2, TimeUnit.SECONDS);
@@ -937,6 +979,17 @@ public class SubprocessAgentRunner {
                 registered = agent;
                 break;
             }
+        }
+
+        // Prefer an explicit user-configured binary/directory in vendor-paths.json, then a
+        // Kompile-managed harness under ~/.kompile/harnesses/<name>/bin.
+        String configured = HarnessInstaller.findConfiguredBinary(registered);
+        if (configured != null) {
+            return configured;
+        }
+        String managed = HarnessInstaller.findManagedBinary(registered);
+        if (managed != null) {
+            return managed;
         }
 
         String path = System.getenv("PATH");
@@ -1612,12 +1665,16 @@ public class SubprocessAgentRunner {
             emitLine(renderer.renderToolCallStart(tu.name(), tu.input()));
             recordToolStart(tu.name(), tu.input());
             toolCalls.add(tu.name());
-            metrics.recordToolCall(tu.name(), false, 0);
-            history.logToolCall(tu.name(), false, 0);
-            ToolCallIndex.getInstance().record(
-                    metrics.getSessionId(), tu.name(), tu.input(),
-                    agent, "emulated-passthrough", false, 0,
-                    new File(workingDir).getAbsolutePath());
+            String rawInput = tu.input() != null ? tu.input() : "";
+            ai.kompile.cli.main.chat.ToolUsageAccounting.Invocation usageInv =
+                    ai.kompile.cli.main.chat.ToolUsageAccounting.isKompileMcpTool(tu.name()) || metrics == null
+                    ? null
+                    : ai.kompile.cli.main.chat.ToolUsageAccounting.shared().begin(metrics.getSessionId(), tu.name(),
+                            agent, "emulated-passthrough",
+                            ai.kompile.cli.main.chat.ToolUsageAccounting.parseArgumentsNode(rawInput), null);
+            synchronized (pendingTimedTools) {
+                pendingTimedTools.addLast(new PendingTimedTool(tu.name(), rawInput, System.nanoTime(), usageInv));
+            }
             currentToolName = tu.name();
             String toolActivity = formatToolActivity(tu.name(), tu.input());
             updateActivity(getAgentDisplayName() + ": " + toolActivity);
@@ -1638,11 +1695,42 @@ public class SubprocessAgentRunner {
                 spinner.stop();
                 emitLine("");
             }
+            PendingTimedTool started = pollPendingTimedTool(toolComplete.name());
+            long durationMs = started == null ? 0L
+                    : Math.max(0L, (System.nanoTime() - started.startedNanos()) / 1_000_000L);
+            boolean failed = toolComplete.error() || toolComplete.exitCode() > 0;
+            String toolName = toolComplete.name() != null && !toolComplete.name().isBlank()
+                    ? toolComplete.name() : (started != null ? started.name() : "tool");
+            String inputStr = started != null ? started.input() : "";
+            String output = toolComplete.output() == null ? "" : toolComplete.output();
+            if (metrics != null) metrics.recordToolCall(toolName, failed, durationMs);
+            if (history != null) history.logToolCall(toolName, failed, durationMs);
+            ai.kompile.cli.main.chat.tools.ToolResult observedResult = failed
+                    ? ai.kompile.cli.main.chat.tools.ToolResult.error(output)
+                    : ai.kompile.cli.main.chat.tools.ToolResult.success(toolName, output);
+            String invId = started != null && started.usage() != null ? started.usage().invocationId() : null;
+            ToolCallIndex.getInstance().recordWithDetails(
+                    metrics != null ? metrics.getSessionId() : "", toolName, inputStr,
+                    agent, "emulated-passthrough", failed, durationMs,
+                    new File(workingDir).getAbsolutePath(), null, observedResult, observedResult, invId);
+            if (started != null && started.usage() != null) {
+                var finalized = started.usage().finish(observedResult, observedResult,
+                        ai.kompile.cli.common.metrics.ToolCallUsage.ExecutionOutcome.EXECUTED);
+                if (metrics != null) {
+                    if (finalized != null && finalized.payloadMeasurement() != null
+                            && finalized.payloadMeasurement().isMeasured()) {
+                        metrics.recordToolPayloadTokens(finalized.payloadMeasurement().tokens(), true);
+                    } else {
+                        metrics.recordToolPayloadTokens(0, false);
+                    }
+                }
+            }
             printExternalToolOutput(toolComplete.output());
             String status = toolComplete.exitCode() >= 0
                     ? "exit " + toolComplete.exitCode()
                     : "completed";
-            emitLine(renderer.dim("  [" + toolComplete.name() + " " + status + "]"));
+            String timing = TerminalRenderer.formatToolDuration(durationMs);
+            emitLine(renderer.dim("  [" + toolName + " " + status + (timing.isEmpty() ? "" : " · " + timing) + "]"));
             String completedId = openTranscriptTool(toolComplete.name(), true);
             if (completedId != null) {
                 recordTranscript(t -> t.toolComplete(completedId,
@@ -1664,6 +1752,7 @@ public class SubprocessAgentRunner {
                     + (tu.cacheReadTokens() > 0 ? " \u00b7 " + FormatUtils.formatNumber(tu.cacheReadTokens()) + " cached" : "")
                     + "]"));
         } else if (event instanceof PassthroughStreamParser.TurnComplete tc) {
+            flushPendingTimedTools(metrics, history);
             flushThinkingBurst();
             flushPendingText(pendingText, spinner, spinnerStopped);
 
@@ -2403,7 +2492,7 @@ public class SubprocessAgentRunner {
                     failOnContainment(SubagentContainment.violation(agent, use.name()));
                 }
                 events.accept(event);
-            }, cancelSignal::get, timeoutMs > 0 ? timeoutMs : 300_000L);
+            }, cancelSignal::get, timeoutMs > 0 ? timeoutMs : 0L);
             firstMessageSent = true;
             return new NativeResult(0, null, agentSessionId);
         } catch (AgyAcpSession.TurnFailedException e) {

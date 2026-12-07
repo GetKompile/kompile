@@ -176,6 +176,8 @@ class SyncHarnessTest {
         };
         assertEquals(2, runCli(noTransport, "workstation", "--only", CREDS).exit());
         assertEquals(2, runCli(noTransport, "workstation", "--only", SETTINGS, "--local", "--yes").exit());
+        assertEquals(2, runCli(noTransport, "workstation", "--only", SETTINGS, "--local",
+                "--remote-user-home", temp.resolve("local").toString(), "--yes").exit());
         assertEquals(2, runCli(noTransport, "workstation", "--only", CREDS, "--scope", "project:" + temp, "--yes").exit());
     }
     @Test void sshArgumentsAreQuotedNotShellInterpolated() {

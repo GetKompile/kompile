@@ -21,6 +21,7 @@ import ai.kompile.graph.reasoning.confidence.OpinionStore;
 import ai.kompile.graph.reasoning.embedding.kge.KgeEmbeddingTableBridge;
 import ai.kompile.graph.reasoning.embedding.learn.EmbeddingTable;
 import ai.kompile.graph.reasoning.fol.Fact;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.model.MutableReasoningGraph;
@@ -41,6 +42,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -470,6 +472,11 @@ public final class UnifiedGraph implements ReasoningGraph {
         return putArtifact(name, text.getBytes(StandardCharsets.UTF_8));
     }
 
+    /** Remove a named artifact, returning its previous bytes or {@code null}. */
+    public byte[] removeArtifact(String name) {
+        return artifacts.remove(Objects.requireNonNull(name, "name"));
+    }
+
     /** The raw bytes of a named artifact, or {@code null}. */
     public byte[] artifact(String name) {
         return artifacts.get(name);
@@ -517,11 +524,43 @@ public final class UnifiedGraph implements ReasoningGraph {
         return all;
     }
 
+    /**
+     * Every distinct type across entities including both crisp {@link GraphEntity#typeMemberships()}
+     * and graded {@link GraphEntity#fuzzyTypeMemberships()}.
+     */
+    public Set<String> allTypes() {
+        Set<String> all = new LinkedHashSet<>(types());
+        for (GraphEntity e : graph.entities()) {
+            for (FuzzyTypeMembership fm : e.fuzzyTypeMemberships()) {
+                if (fm.type() != null && !fm.type().isBlank() && fm.degree() > 0.0) {
+                    all.add(fm.type());
+                }
+            }
+        }
+        return all;
+    }
+
     /** All entities that are members of {@code type} (case-insensitive) — the instances of that class. */
     public List<GraphEntity> entitiesOfType(String type) {
         List<GraphEntity> out = new ArrayList<>();
         for (GraphEntity e : graph.entities()) {
             if (e.hasTypeMembership(type)) out.add(e);
+        }
+        return out;
+    }
+
+    /**
+     * All entities whose crisp or fuzzy membership degree in {@code type} is at least
+     * {@code minDegree} (in {@code [0.0, 1.0]}).
+     */
+    public List<GraphEntity> entitiesOfType(String type, double minDegree) {
+        double floor = Math.max(0.0, Math.min(1.0, minDegree));
+        List<GraphEntity> out = new ArrayList<>();
+        for (GraphEntity e : graph.entities()) {
+            double degree = e.typeMembershipDegree(type);
+            if (degree >= floor && degree > 0.0) {
+                out.add(e);
+            }
         }
         return out;
     }
@@ -532,18 +571,26 @@ public final class UnifiedGraph implements ReasoningGraph {
 
     /**
      * The graph as a flat list of {@link Fact}s: each relation becomes a binary fact
-     * {@code type(source, target)} and each entity's crisp type membership a unary fact
-     * {@code Type(id)}. This is the fact base you can feed straight to the FOL / PSL / contradiction
-     * machinery (e.g. {@code ContradictionDetector.findFactContradictions}).
+     * {@code type(source, target)}, each entity's crisp type membership becomes a hard unary fact
+     * {@code Type(id)}, and each non-crisp fuzzy type membership becomes a soft unary fact with
+     * its membership degree as truth value.
      */
     public List<Fact> facts() {
         List<Fact> facts = new ArrayList<>();
+        Instant now = Instant.now();
         for (GraphRelation r : graph.relations()) {
             facts.add(Fact.observed(r.type() + "(" + r.sourceId() + ", " + r.targetId() + ")", "graph:relation"));
         }
         for (GraphEntity e : graph.entities()) {
+            Set<String> crispLower = new LinkedHashSet<>();
             for (String t : e.typeMemberships()) {
                 facts.add(Fact.observed(t + "(" + e.id() + ")", "graph:type"));
+                crispLower.add(t.toLowerCase(Locale.ROOT));
+            }
+            for (FuzzyTypeMembership fm : e.fuzzyTypeMemberships()) {
+                if (fm.type() == null || fm.type().isBlank() || fm.degree() <= 0.0) continue;
+                if (crispLower.contains(fm.type().toLowerCase(Locale.ROOT))) continue;
+                facts.add(new Fact(fm.type() + "(" + e.id() + ")", fm.degree(), "graph:fuzzy-type", now, false));
             }
         }
         return facts;

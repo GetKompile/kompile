@@ -169,6 +169,11 @@
               <span class="owl-stat-value">{{ owlStatus.inferredTypeCount }}</span>
               <span class="owl-stat-label">is-a types</span>
             </div>
+            <div class="owl-stat" *ngIf="owlStatus.inferredFuzzyTypeCount != null && owlStatus.inferredFuzzyTypeCount > 0"
+                 matTooltip="Graded (fuzzy, degree &lt; 100%) inferred type memberships propagated via Gödel supremum">
+              <span class="owl-stat-value">{{ owlStatus.inferredFuzzyTypeCount }}</span>
+              <span class="owl-stat-label">fuzzy types</span>
+            </div>
             <div class="owl-stat" *ngIf="owlStatus.inferredRelationCount != null"
                  matTooltip="Inferred has-a transitive-closure relations (materialized as INFERRED edges in the graph)">
               <span class="owl-stat-value">{{ owlStatus.inferredRelationCount }}</span>
@@ -186,16 +191,202 @@
             </ng-container>
           </div>
           <ul class="owl-inconsistencies" *ngIf="!owlStatus.consistent && owlStatus.inconsistencies?.length">
-            <li *ngFor="let inc of owlStatus.inconsistencies">{{ inc.description }}</li>
+            <li *ngFor="let inc of owlStatus.inconsistencies" class="owl-inconsistency-item">
+              <div class="inc-head">
+                <span class="trace-rule-badge conflict" *ngIf="inc.ruleId">{{ inc.ruleId }}</span>
+                <button type="button" class="entity-jump-btn" *ngIf="inc.entityId"
+                        (click)="onFocusEntity(inc.entityId)" matTooltip="Focus entity on graph">
+                  {{ inc.entityLabel || inc.entityId }}
+                </button>
+                <span class="inc-desc">{{ inc.description }}</span>
+                <span class="inc-degree" *ngIf="inc.violationDegree != null">{{ (inc.violationDegree * 100) | number:'1.0-0' }}%</span>
+              </div>
+              <ul class="trace-premises" *ngIf="inc.premises?.length">
+                <li *ngFor="let p of inc.premises">{{ p }}</li>
+              </ul>
+            </li>
           </ul>
 
-          <!-- Sample entailments -->
-          <div *ngIf="owlStatus.sampleEntailments?.length" class="owl-entailments">
+          <!-- Entailment Decisions & Reasoning Traces -->
+          <div *ngIf="owlStatus.entailmentTraces?.length" class="entailment-traces-section">
+            <div class="section-header-row">
+              <span class="owl-entailments-label">Entailment decisions &amp; reasoning traces ({{ owlStatus.entailmentTraces!.length }})</span>
+              <div class="trace-filter-pills">
+                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'ALL'"
+                        (click)="entailmentFilter = 'ALL'">All</button>
+                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'INFERRED_TYPE'"
+                        *ngIf="countTracesByKind('INFERRED_TYPE') > 0"
+                        (click)="entailmentFilter = 'INFERRED_TYPE'">
+                  is-a ({{ countTracesByKind('INFERRED_TYPE') }})
+                </button>
+                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'FUZZY_TYPE'"
+                        *ngIf="countTracesByKind('FUZZY_TYPE') > 0"
+                        (click)="entailmentFilter = 'FUZZY_TYPE'">
+                  Fuzzy ({{ countTracesByKind('FUZZY_TYPE') }})
+                </button>
+                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'INFERRED_RELATION'"
+                        *ngIf="countTracesByKind('INFERRED_RELATION') > 0"
+                        (click)="entailmentFilter = 'INFERRED_RELATION'">
+                  has-a ({{ countTracesByKind('INFERRED_RELATION') }})
+                </button>
+                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'INCONSISTENCY'"
+                        *ngIf="countTracesByKind('INCONSISTENCY') > 0"
+                        (click)="entailmentFilter = 'INCONSISTENCY'">
+                  Conflicts ({{ countTracesByKind('INCONSISTENCY') }})
+                </button>
+              </div>
+            </div>
+
+            <div class="trace-list">
+              <div *ngFor="let decision of filteredEntailmentTraces; let i = index" class="trace-card"
+                   [class]="'trace-kind-' + decision.kind.toLowerCase()">
+                <div class="trace-card-head" (click)="toggleTraceExpanded(i)">
+                  <span class="trace-kind-pill" [class]="decision.kind.toLowerCase()">
+                    {{ entailmentKindLabel(decision.kind) }}
+                  </span>
+                  <span class="trace-rule-badge" [matTooltip]="decision.ruleLabel || decision.ruleId">
+                    {{ decision.ruleId }}
+                  </span>
+                  <span class="trace-conclusion">{{ decision.conclusion }}</span>
+                  <span class="trace-degree" [matTooltip]="'Entailment confidence / membership degree'">
+                    {{ (decision.degree * 100) | number:'1.0-0' }}%
+                  </span>
+                  <mat-icon class="trace-chevron">
+                    {{ expandedTraceKeys.has(i) ? 'expand_less' : 'expand_more' }}
+                  </mat-icon>
+                </div>
+
+                <div class="trace-entities" *ngIf="decision.subjectId || decision.objectId">
+                  <button type="button" class="entity-jump-btn" *ngIf="decision.subjectId"
+                          (click)="onFocusEntity(decision.subjectId)" matTooltip="Focus subject on graph">
+                    <mat-icon class="jump-icon">my_location</mat-icon>
+                    {{ decision.subjectLabel || decision.subjectId }}
+                  </button>
+                  <span class="trace-pred" *ngIf="decision.predicate">{{ decision.predicate }}</span>
+                  <button type="button" class="entity-jump-btn" *ngIf="decision.objectId"
+                          (click)="onFocusEntity(decision.objectId)" matTooltip="Focus target on graph">
+                    <mat-icon class="jump-icon">my_location</mat-icon>
+                    {{ decision.objectLabel || decision.objectId }}
+                  </button>
+                  <span class="trace-class-chip" *ngIf="!decision.objectId && decision.objectLabel">
+                    {{ decision.objectLabel }}
+                  </span>
+                </div>
+
+                <div class="trace-proof" *ngIf="expandedTraceKeys.has(i)">
+                  <div class="trace-proof-title">
+                    How it worked — {{ decision.ruleLabel || decision.ruleId }}
+                  </div>
+                  <ol class="trace-premises" *ngIf="decision.premises?.length">
+                    <li *ngFor="let step of decision.premises">{{ step }}</li>
+                  </ol>
+                  <div class="trace-conclusion-step">
+                    <strong>&rArr; {{ decision.conclusion }}</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Fallback sample entailments when structured traces are absent -->
+          <div *ngIf="!owlStatus.entailmentTraces?.length && owlStatus.sampleEntailments?.length" class="owl-entailments">
             <span class="owl-entailments-label muted">Inferred (sample):</span>
             <ul class="owl-entailments-list">
               <li *ngFor="let e of owlStatus.sampleEntailments" [matTooltip]="e">{{ entailmentProse(e) }}</li>
             </ul>
           </div>
+
+          <!-- Schema Explorer (Classes, Object Properties, Data Properties) -->
+          <mat-expansion-panel *ngIf="owlStatus.schema && ((owlStatus.schema.classes?.length || 0) > 0 || (owlStatus.schema.objectProperties?.length || 0) > 0 || (owlStatus.schema.dataProperties?.length || 0) > 0)"
+                               class="schema-explorer-panel">
+            <mat-expansion-panel-header>
+              <mat-panel-title>
+                <mat-icon class="schema-panel-icon">account_tree</mat-icon>
+                Schema Explorer
+              </mat-panel-title>
+              <mat-panel-description>
+                {{ owlStatus.schema.classes?.length || 0 }} classes ·
+                {{ owlStatus.schema.objectProperties?.length || 0 }} relations ·
+                {{ owlStatus.schema.dataProperties?.length || 0 }} props
+              </mat-panel-description>
+            </mat-expansion-panel-header>
+
+            <!-- Classes -->
+            <div class="schema-subsection" *ngIf="owlStatus.schema.classes?.length">
+              <h5>Classes (click to inspect matching entities)</h5>
+              <div class="schema-class-list">
+                <div *ngFor="let cls of owlStatus.schema.classes" class="schema-class-row">
+                  <button type="button" class="schema-class-btn"
+                          [class.active]="inspectedClass === cls.name"
+                          (click)="inspectSchemaClass(cls.name)">
+                    <strong>{{ cls.name }}</strong>
+                    <span class="class-count-pill" *ngIf="cls.entityCount != null">{{ cls.entityCount }}</span>
+                  </button>
+                  <div class="schema-axioms">
+                    <span class="axiom-chip sub" *ngFor="let sup of cls.superClasses">⊑ {{ sup }}</span>
+                    <span class="axiom-chip eq" *ngFor="let eq of cls.equivalentClasses">≡ {{ eq }}</span>
+                    <span class="axiom-chip disj" *ngFor="let disj of cls.disjointWith">⊥ {{ disj }}</span>
+                    <span class="axiom-chip restr" *ngFor="let r of cls.restrictions">{{ r }}</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Live class entity lookup results -->
+              <div class="class-lookup-box" *ngIf="inspectedClass">
+                <div class="class-lookup-header">
+                  <strong>Entities of type "{{ inspectedClass }}" (direct &amp; inherited)</strong>
+                  <mat-spinner *ngIf="classLookupLoading" diameter="16"></mat-spinner>
+                </div>
+                <div class="derive-error" *ngIf="classLookupError">{{ classLookupError }}</div>
+                <div *ngIf="classLookupResult as res">
+                  <div class="muted" *ngIf="res.matches.length === 0">No matching entities found in this graph.</div>
+                  <div class="lookup-match-list" *ngIf="res.matches.length > 0">
+                    <div *ngFor="let m of res.matches" class="lookup-match-row">
+                      <button type="button" class="entity-jump-btn" (click)="onFocusEntity(m.nodeId)">
+                        {{ m.title || m.nodeId }}
+                      </button>
+                      <span class="lookup-types" *ngIf="m.directTypes?.length">direct: {{ m.directTypes.join(', ') }}</span>
+                      <span class="lookup-types inherited" *ngIf="m.inheritedTypes?.length">via is-a: {{ m.inheritedTypes.join(', ') }}</span>
+                      <span class="trace-degree">{{ (m.confidence * 100) | number:'1.0-0' }}%</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Object properties -->
+            <div class="schema-subsection" *ngIf="owlStatus.schema.objectProperties?.length">
+              <h5>Object Properties (Relations)</h5>
+              <div class="schema-prop-list">
+                <div *ngFor="let p of owlStatus.schema.objectProperties" class="schema-prop-row">
+                  <span class="prop-sig">
+                    <span class="muted">{{ p.domain || 'Thing' }}</span>
+                    &mdash;[<strong>{{ p.name }}</strong>]&rarr;
+                    <span class="muted">{{ p.range || 'Thing' }}</span>
+                  </span>
+                  <div class="schema-axioms">
+                    <span class="axiom-chip char" *ngFor="let c of p.characteristics">{{ c }}</span>
+                    <span class="axiom-chip eq" *ngIf="p.inverseOf">inv({{ p.inverseOf }})</span>
+                    <span class="axiom-chip sub" *ngFor="let sp of p.subProperties">⊑ {{ sp }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Data properties -->
+            <div class="schema-subsection" *ngIf="owlStatus.schema.dataProperties?.length">
+              <h5>Data Properties (Attributes)</h5>
+              <div class="schema-prop-list">
+                <div *ngFor="let dp of owlStatus.schema.dataProperties" class="schema-prop-row">
+                  <span class="prop-sig">
+                    <span class="muted" *ngIf="dp.domain">{{ dp.domain }}.</span><strong>{{ dp.name }}</strong>
+                    <span class="muted" *ngIf="dp.datatype"> : {{ dp.datatype }}</span>
+                  </span>
+                  <span class="axiom-chip char" *ngIf="dp.functional">functional</span>
+                </div>
+              </div>
+            </div>
+          </mat-expansion-panel>
         </ng-container>
       </mat-card-content>
     </mat-card>
@@ -244,7 +435,12 @@
                 <thead><tr><th>Entity</th><th>Type</th><th>Issues</th></tr></thead>
                 <tbody>
                   <tr *ngFor="let v of r.violations">
-                    <td>{{ v.title || v.nodeId }}</td>
+                    <td>
+                      <button type="button" class="entity-jump-btn" (click)="onFocusEntity(v.nodeId)"
+                              matTooltip="Focus entity on graph">
+                        {{ v.title || v.nodeId }}
+                      </button>
+                    </td>
                     <td>{{ v.entityType }}<span class="badge" *ngIf="v.unknownType">unknown</span></td>
                     <td>{{ v.messages.join('; ') }}</td>
                   </tr>

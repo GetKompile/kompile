@@ -19,6 +19,8 @@ package ai.kompile.cli.main.chat;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
+import ai.kompile.cli.main.sources.HarnessComponent;
+import ai.kompile.cli.main.sources.HarnessSourceService;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -81,6 +83,7 @@ public class ChatHistory {
     private final Path transcriptFile;
     private final Path conversationsDir;
     private PrintWriter writer;
+    private volatile String lastOffloadNotice;
 
     // Deferred header fields — stored on open(), written on first actual content
     private boolean opened;
@@ -103,6 +106,13 @@ public class ChatHistory {
         this.conversationsDir = this.kompileHome.resolve("conversations");
         this.transcriptFile = conversationsDir.resolve(sessionId + ".txt");
     }
+
+    public record OffloadResult(
+            boolean attempted,
+            boolean offloaded,
+            boolean prunedLocal,
+            String targetSource,
+            String notice) { }
 
     /**
      * Marks this history as open but does NOT create the file yet.
@@ -135,6 +145,9 @@ public class ChatHistory {
         if (!opened) return;
         try {
             Files.createDirectories(conversationsDir);
+            if (!Files.exists(transcriptFile)) {
+                hydrateFromRemoteIfConfigured();
+            }
             boolean isNew = !Files.exists(transcriptFile);
 
             writer = new PrintWriter(new BufferedWriter(
@@ -350,12 +363,14 @@ public class ChatHistory {
 
     /**
      * Reads the full transcript content for display during resume.
+     * Falls back transparently to the configured remote {@code transcripts} write source
+     * when the local copy was pruned after offloading.
      */
     public String readTranscript() throws IOException {
         if (Files.exists(transcriptFile)) {
             return Files.readString(transcriptFile, StandardCharsets.UTF_8);
         }
-        return null;
+        return readFromConfiguredRemoteSource();
     }
 
     /**
@@ -364,8 +379,24 @@ public class ChatHistory {
      */
     public List<Turn> readTurns() throws IOException {
         List<Turn> turns = new ArrayList<>();
-        for (ChatTurn turn : KompileTranscriptFormat.readTurns(transcriptFile)) {
-            turns.add(new Turn(turn.role(), turn.content()));
+        if (Files.exists(transcriptFile)) {
+            for (ChatTurn turn : KompileTranscriptFormat.readTurns(transcriptFile)) {
+                turns.add(new Turn(turn.role(), turn.content(), null, turn.timestamp()));
+            }
+            return turns;
+        }
+        String remoteText = readFromConfiguredRemoteSource();
+        if (remoteText == null || remoteText.isBlank()) {
+            return turns;
+        }
+        Path tmp = Files.createTempFile("kompile-remote-transcript-", ".txt");
+        try {
+            Files.writeString(tmp, remoteText, StandardCharsets.UTF_8);
+            for (ChatTurn turn : KompileTranscriptFormat.readTurns(tmp)) {
+                turns.add(new Turn(turn.role(), turn.content(), null, turn.timestamp()));
+            }
+        } finally {
+            Files.deleteIfExists(tmp);
         }
         return turns;
     }
@@ -397,6 +428,75 @@ public class ChatHistory {
         if (writer != null) {
             writer.close();
             writer = null;
+        }
+        offloadToRemoteIfConfigured();
+    }
+
+    /**
+     * When a remote source is configured as {@code defaultWriteFor: ["transcripts"]}, uploads the
+     * completed local transcript buffer to that source and prunes the local copy to save disk space.
+     * If the remote target is unreachable, retains the local copy for safety and surfaces clear
+     * offline-storage reconfiguration guidance.
+     */
+    public synchronized OffloadResult offloadToRemoteIfConfigured() {
+        String remoteSource = HarnessSourceService.resolveDefaultWriteSource(kompileHome, HarnessComponent.TRANSCRIPTS);
+        if (remoteSource == null || !Files.isRegularFile(transcriptFile)) {
+            return new OffloadResult(false, false, false, remoteSource, null);
+        }
+        if (writer != null) {
+            writer.flush();
+            writer.close();
+            writer = null;
+        }
+        String fileName = sessionId + ".txt";
+        if (!HarnessComponent.TRANSCRIPTS.isAllowedRelativePath(fileName)) {
+            return new OffloadResult(false, false, false, remoteSource, null);
+        }
+        try {
+            String content = Files.readString(transcriptFile, StandardCharsets.UTF_8);
+            HarnessSourceService svc = new HarnessSourceService(kompileHome, pendingWorkingDirectory);
+            svc.write(remoteSource, HarnessComponent.TRANSCRIPTS, fileName, content);
+            boolean pruned = Files.deleteIfExists(transcriptFile);
+            lastOffloadNotice = null;
+            return new OffloadResult(true, true, pruned, remoteSource, null);
+        } catch (Exception e) {
+            String notice = HarnessSourceService.offlineStorageGuidance(
+                    HarnessComponent.TRANSCRIPTS, remoteSource, e.getMessage())
+                    + " Local transcript copy was retained at " + transcriptFile + " so no conversation history was lost.";
+            lastOffloadNotice = notice;
+            System.err.println("Warning: " + notice);
+            return new OffloadResult(true, false, false, remoteSource, notice);
+        }
+    }
+
+    /** Last offline/offload warning emitted during {@link #offloadToRemoteIfConfigured()}, if any. */
+    public String getLastOffloadNotice() {
+        return lastOffloadNotice;
+    }
+
+    private void hydrateFromRemoteIfConfigured() {
+        String text = readFromConfiguredRemoteSource();
+        if (text == null || text.isEmpty()) return;
+        try {
+            Files.writeString(transcriptFile, text, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        } catch (IOException ignored) {
+            // Concurrent creation or read-only dir: fall back to normal open path.
+        }
+    }
+
+    private String readFromConfiguredRemoteSource() {
+        String remoteSource = HarnessSourceService.resolveDefaultWriteSource(kompileHome, HarnessComponent.TRANSCRIPTS);
+        if (remoteSource == null) return null;
+        String fileName = sessionId + ".txt";
+        if (!HarnessComponent.TRANSCRIPTS.isAllowedRelativePath(fileName)) return null;
+        try {
+            HarnessSourceService svc = new HarnessSourceService(kompileHome, pendingWorkingDirectory);
+            var resp = svc.read(remoteSource, HarnessComponent.TRANSCRIPTS, fileName, 1, 200_000);
+            String content = resp.path("content").asText("");
+            return content.isEmpty() ? null : content;
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
@@ -791,10 +891,17 @@ public class ChatHistory {
     private record TranscriptFile(File file, long lastModified) {
     }
 
-    public static record Turn(String role, String content, com.fasterxml.jackson.databind.node.ArrayNode rawContentBlocks) {
-        /** Convenience constructor for plain-text turns (no structured blocks). */
+    public static record Turn(String role, String content,
+                              com.fasterxml.jackson.databind.node.ArrayNode rawContentBlocks,
+                              Instant timestamp) {
+        /** Convenience constructor for plain-text turns (no structured blocks or timestamp). */
         public Turn(String role, String content) {
-            this(role, content, null);
+            this(role, content, null, null);
+        }
+
+        /** Convenience constructor preserving structured blocks without an explicit timestamp. */
+        public Turn(String role, String content, com.fasterxml.jackson.databind.node.ArrayNode rawContentBlocks) {
+            this(role, content, rawContentBlocks, null);
         }
     }
 

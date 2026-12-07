@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Public Hugging Face discovery and app-owned model transfer only. Inference remains local. -->
+    <!-- Network access for provider auth/chat, paired TLS peers, unified sources, and public Hugging Face transfer. Local SDX inference remains 100% offline-capable. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -27,6 +29,17 @@
             android:name=".model.SdxModelPreparationService"
             android:exported="false"
             android:process=":sdx_model_import" />
+
+        <!--
+            Isolated GraalVM AOT mobile Kompile CLI harness (providers, OAuth, TLS peers,
+            unified sources, memories, skills, roles, transcripts, remote MCP, compiled plugins).
+            Runs in its own process so its GraalVM isolate stays isolated from local graph AOT
+            and SDX accelerator native state.
+        -->
+        <service
+            android:name=".harness.KompileHarnessService"
+            android:exported="false"
+            android:process=":kompile_harness" />
 
         <!-- Keeps a user-started import foreground while the activity is backgrounded. -->
         <service

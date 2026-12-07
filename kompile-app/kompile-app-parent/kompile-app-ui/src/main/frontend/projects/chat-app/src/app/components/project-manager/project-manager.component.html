@@ -624,6 +624,10 @@
             <mat-form-field appearance="outline">
               <mat-label>External Root Path</mat-label>
               <input matInput [(ngModel)]="newCodingProject.rootPath" [ngModelOptions]="{standalone: true}">
+              <button mat-icon-button matSuffix type="button" (click)="browseCodingProjectPath()" [disabled]="saving"
+                aria-label="Browse coding project directory" matTooltip="Browse host directories">
+                <mat-icon>folder_open</mat-icon>
+              </button>
             </mat-form-field>
             <mat-form-field appearance="outline">
               <mat-label>Code Index ID</mat-label>

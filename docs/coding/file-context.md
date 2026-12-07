@@ -43,31 +43,19 @@ Related graph edges:
 
 ---
 
-## Two ways to use `file_context`
+## Two ways the harness uses `file_context`
 
-### 1. Standalone lookup (before reading a file)
+### 1. Standalone triage (before opening a large file)
 
-Use `file_context` when triaging candidate files from search results or checking who depends on a file before deciding whether to open it:
+When triaging search hits or checking who depends on a file before paying the token cost to read it, ask the agent:
 
-```json
-{
-  "file_path": "kompile-cli/kompile-cli-main/src/main/java/ai/kompile/cli/main/chat/tools/LspTool.java",
-  "max_chars": 4000
-}
-```
+> *"Check `file_context` for `LspTool.java` first so we can see its open incidents, pinned notes, symbols, and callers before reading it."*
 
-### 2. Inline while reading (`read` with `include_context=true`)
+The harness returns the bounded structural dossier (default `6,000` chars, tunable via `max_chars`) without reading the raw file body.
 
-When you already know you want to read a file, pass `include_context=true` to `read` to append the exact same bounded `file_context` block directly beneath the line-numbered file contents — saving a round-trip tool call:
+### 2. Inline while reading (`include_context=true`)
 
-```json
-{
-  "file_path": "src/main/java/com/example/AuthService.java",
-  "offset": 1,
-  "limit": 120,
-  "include_context": true
-}
-```
+When the agent already intends to open a file, it can request `include_context=true` on `read` so the bounded `file_context` block appears right beneath the line-numbered file contents — saving an extra round-trip tool call.
 
 ---
 
@@ -102,7 +90,7 @@ When parallel subagents or peer sessions work in the same repository, **`file_ac
 
 **Pair with `edit_coordinator` & `diff_index`:**
 - Before multi-agent edits, lock target files with `edit_coordinator` (`register_edits` → edit → `release_edits`).
-- To audit historical edits made by coding agents across sessions, query `diff_index` (see [Auditing & Provenance](../concepts/auditing.md)).
+- To audit historical edits made by coding agents across sessions, query `diff_index` (see **[Diff Index (`diff_index`)](./diff-index.md)** and [Auditing & Provenance](../concepts/auditing.md)).
 
 ## Next steps
 

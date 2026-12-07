@@ -94,5 +94,12 @@ while :; do
     sleep 1
 done
 
+REAL_HOME="$(cd "${HOME}" 2>/dev/null && pwd -P || echo "${HOME}")"
+KOMPILE_TMP_DIR="${KOMPILE_HOME:-${REAL_HOME}/.kompile}/tmp"
+mkdir -p "${KOMPILE_TMP_DIR}" 2>/dev/null || true
+export TMPDIR="${KOMPILE_TMP_DIR}"
+export TMP="${KOMPILE_TMP_DIR}"
+export TEMP="${KOMPILE_TMP_DIR}"
+
 echo "[kompile-demo] starting kompile-server in foreground"
-"${SERVER_BIN}" "$@"
+"${SERVER_BIN}" -Djava.io.tmpdir="${KOMPILE_TMP_DIR}" "$@"

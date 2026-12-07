@@ -21,16 +21,25 @@ import ai.kompile.graph.reasoning.fol.InMemoryInferredFactStore;
 import ai.kompile.graph.reasoning.fol.InferredFact;
 import ai.kompile.graph.reasoning.fol.grounding.RecursiveQueryEngine;
 import ai.kompile.graph.reasoning.fol.grounding.RecursiveQueryEngine.DatalogRule;
-import ai.kompile.graph.reasoning.fol.materialization.FolDatalogAdapter;
+import ai.kompile.graph.reasoning.fol.materialization.ForwardChainingMaterializer;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlRlReasoner;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlRlResult;
+import ai.kompile.graph.reasoning.mebn.type.owl.TableMemberOntologyBridge;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
+import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.tms.JustificationIndex;
 import ai.kompile.graph.reasoning.unified.UnifiedGraph;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.time.Instant;
-import java.util.List;
-import java.util.Map;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Infra-free analogue of {@code KbGroundingService.FactSheetKbState} for local (no-Spring) use.
@@ -65,17 +74,21 @@ public final class LocalKbState {
     private Map<String, Object> rulesActivation = Map.of("status", "ABSENT");
     /** Null until the first MAP solve runs and builds the index via {@link JustificationIndex#build}. */
     private volatile JustificationIndex justificationIndex;
+    /** Declared ontology resolved from the graph's {@code ontology.ttl} artifact, or {@code null}. */
+    private volatile OwlOntology ontology;
 
     private LocalKbState(FactStore factStore,
                          InMemoryInferredFactStore inferredFactStore) {
         this.factStore = factStore;
         this.inferredFactStore = inferredFactStore;
         this.justificationIndex = null;
+        this.ontology = null;
     }
 
     public FactStore factStore() { return factStore; }
     public InMemoryInferredFactStore inferredFactStore() { return inferredFactStore; }
     public Map<String, Object> rulesActivation() { return rulesActivation; }
+    public OwlOntology ontology() { return ontology; }
 
     /**
      * The current justification index, or {@code null} if no MAP solve has been run yet.
@@ -139,13 +152,92 @@ public final class LocalKbState {
                 factStore.assertFact(new Fact(atom, value, relation.id(), timestamp, true));
             }
         }
+        Instant now = Instant.now();
         for (var entity : graph.entities()) {
+            double entityStrength = bounded(Math.min(entity.weight(), entity.confidence()));
+            Set<String> crispLower = new LinkedHashSet<>();
             for (String type : entity.typeMemberships()) {
                 factStore.assertFact(new Fact(type + "(" + entity.id() + ")",
-                        bounded(Math.min(entity.weight(), entity.confidence())), entity.id(), Instant.now(), true));
+                        entityStrength, entity.id(), now, true));
+                crispLower.add(type.toLowerCase(Locale.ROOT));
+            }
+            for (FuzzyTypeMembership fuzzy : entity.fuzzyTypeMemberships()) {
+                if (fuzzy.type() == null || fuzzy.type().isBlank() || fuzzy.degree() <= 0.0) continue;
+                if (crispLower.contains(fuzzy.type().toLowerCase(Locale.ROOT))) continue;
+                double degree = bounded(fuzzy.degree());
+                String atom = fuzzy.type() + "(" + entity.id() + ")";
+                factStore.assertFact(new Fact(atom, degree, "fuzzy:" + entity.id(), now, false));
+                inferredFactStore.store(new InferredFact(atom, degree, degree,
+                        List.of("fuzzy-type:" + entity.id()), List.of(), "local:fuzzy-type", 0, now));
             }
         }
+        ontology = TableMemberOntologyBridge.declaredOntology(graph).orElse(null);
+        if (ontology != null) {
+            materializeOwlEntailments(graph, ontology, inferredFactStore, now);
+        }
         rulesActivation = materializeBundledRules(graph, factStore, inferredFactStore);
+    }
+
+    private static void materializeOwlEntailments(UnifiedGraph graph,
+                                                  OwlOntology ontology,
+                                                  InMemoryInferredFactStore ifs,
+                                                  Instant now) {
+        try {
+            OwlRlResult owlResult = new OwlRlReasoner().reason(graph, ontology);
+            long version = 0L;
+            for (Map.Entry<String, String> entry : owlResult.inferredTypes().entrySet()) {
+                String entityId = entry.getKey();
+                String inferredType = entry.getValue();
+                if (inferredType == null || inferredType.isBlank()) continue;
+                String atom = inferredType + "(" + entityId + ")";
+                if (ifs.latest(atom).isEmpty()) {
+                    ifs.store(new InferredFact(atom, 1.0, 1.0,
+                            List.of("owl-rl:entity:" + entityId),
+                            List.of("OWL_RL/DEDUCTIVE"),
+                            "local:owl-rl", version++, now));
+                }
+            }
+            for (Map.Entry<String, List<String>> entry : owlResult.inferredTypeCandidates().entrySet()) {
+                String entityId = entry.getKey();
+                for (String inferredType : entry.getValue()) {
+                    if (inferredType == null || inferredType.isBlank()) continue;
+                    String atom = inferredType + "(" + entityId + ")";
+                    if (ifs.latest(atom).isEmpty()) {
+                        ifs.store(new InferredFact(atom, 1.0, 1.0,
+                                List.of("owl-rl:entity:" + entityId),
+                                List.of("OWL_RL/DEDUCTIVE"),
+                                "local:owl-rl", version++, now));
+                    }
+                }
+            }
+            for (Map.Entry<String, Map<String, Double>> entry : owlResult.inferredFuzzyTypes().entrySet()) {
+                String entityId = entry.getKey();
+                for (Map.Entry<String, Double> typeDeg : entry.getValue().entrySet()) {
+                    double deg = bounded(typeDeg.getValue());
+                    if (deg <= 0.0) continue;
+                    String atom = typeDeg.getKey() + "(" + entityId + ")";
+                    if (ifs.latest(atom).map(InferredFact::confidence).orElse(0.0) < deg) {
+                        ifs.store(new InferredFact(atom, deg, deg,
+                                List.of("owl-rl:fuzzy:" + entityId),
+                                List.of("OWL_RL/FUZZY"),
+                                "local:owl-rl", version++, now));
+                    }
+                }
+            }
+            for (GraphRelation rel : owlResult.inferredRelations()) {
+                String atom = rel.type() + "(" + rel.sourceId() + ", " + rel.targetId() + ")";
+                double val = bounded(Math.min(rel.weight(), rel.confidence()));
+                if (ifs.latest(atom).map(InferredFact::confidence).orElse(0.0) < val) {
+                    ifs.store(new InferredFact(atom, val, val,
+                            List.of("owl-rl:relation:" + rel.id()),
+                            List.of("OWL_RL/DEDUCTIVE"),
+                            "local:owl-rl", version++, now));
+                }
+            }
+        } catch (Exception e) {
+            log.warn("LocalKbState: OWL RL materialization failed (continuing with observed KB): {}",
+                    e.getMessage());
+        }
     }
 
     private static double bounded(double value) {
@@ -154,13 +246,8 @@ public final class LocalKbState {
 
     /**
      * Run bounded synchronous Datalog materialization if the graph carries a
-     * {@value DatalogRulesBundle#ARTIFACT_KEY} artifact. Derived facts are stored into
-     * {@code ifs}. Errors are logged at WARN and returned as INVALID activation — callers
-     * always get at least the observed-only KB state.
-     *
-     * <p>Bound: {@link RecursiveQueryEngine#DEFAULT_MAX_ROUNDS} rounds and
-     * {@link RecursiveQueryEngine#DEFAULT_MAX_DERIVED_FACTS} derived facts — same defaults as
-     * the engine itself. These limits prevent runaway materialization over large graphs.</p>
+     * {@value DatalogRulesBundle#ARTIFACT_KEY} artifact. Uses {@link ForwardChainingMaterializer}
+     * with Viterbi soft-truth propagation so fuzzy and graded observed facts flow through rules.
      */
     private static Map<String, Object> materializeBundledRules(UnifiedGraph graph,
                                                 FactStore fs,
@@ -170,18 +257,19 @@ public final class LocalKbState {
 
         try {
             List<DatalogRule> rules = DatalogRulesBundle.fromJsonStrict(new String(rulesBytes, StandardCharsets.UTF_8));
-            RecursiveQueryEngine.EdbProvider edb = FolDatalogAdapter.factStoreEdb(fs);
-            RecursiveQueryEngine.FixpointResult result = RecursiveQueryEngine.evaluate(rules, edb);
+            ForwardChainingMaterializer materializer = new ForwardChainingMaterializer(
+                    RecursiveQueryEngine.DEFAULT_MAX_ROUNDS,
+                    RecursiveQueryEngine.DEFAULT_MAX_DERIVED_FACTS);
+            ForwardChainingMaterializer.MaterializationResult result =
+                    materializer.materializeSoft(fs, rules, ifs);
 
-            List<InferredFact> derived = result.toInferredFacts("local:datalog");
-            for (InferredFact fact : derived) {
-                ifs.store(fact);
-            }
             log.debug("LocalKbState: materialized {} derived facts from {} bundled rules",
-                    derived.size(), rules.size());
-            return Map.of("status", "ACTIVE", "ruleCount", rules.size(), "derivedFactCount", derived.size(),
-                    "complete", result.isComplete(), "terminationReason", result.terminationReason(),
-                    "semantics", "crisp Datalog; observed values >= 0.5 are binarized");
+                    result.derivedFactCount(), rules.size());
+            return Map.of("status", "ACTIVE", "ruleCount", rules.size(),
+                    "derivedFactCount", result.derivedFactCount(),
+                    "complete", result.reachedFixpoint(),
+                    "terminationReason", result.terminationReason(),
+                    "semantics", "Viterbi soft-truth Datalog; positive observed facts propagate");
         } catch (Exception e) {
             log.warn("LocalKbState: Datalog materialization failed (falling back to observed-only): {}",
                     e.getMessage());

@@ -15,7 +15,7 @@
  */
 
 import { Injectable } from '@angular/core';
-import { Subject } from 'rxjs';
+import { BehaviorSubject, Subject } from 'rxjs';
 
 @Injectable({
   providedIn: 'root'
@@ -23,6 +23,23 @@ import { Subject } from 'rxjs';
 export class MainPanelNavigationService {
   private readonly focusMainPanelSubject = new Subject<void>();
   readonly focusMainPanel$ = this.focusMainPanelSubject.asObservable();
+
+  private readonly mobileChatsOpenSubject = new BehaviorSubject<boolean>(false);
+  readonly mobileChatsOpen$ = this.mobileChatsOpenSubject.asObservable();
+
+  get mobileChatsOpen(): boolean {
+    return this.mobileChatsOpenSubject.value;
+  }
+
+  setMobileChatsOpen(open: boolean): void {
+    if (this.mobileChatsOpenSubject.value !== open) {
+      this.mobileChatsOpenSubject.next(open);
+    }
+  }
+
+  toggleMobileChats(): void {
+    this.mobileChatsOpenSubject.next(!this.mobileChatsOpenSubject.value);
+  }
 
   requestMainPanelFocus(): void {
     this.focusMainPanelSubject.next();

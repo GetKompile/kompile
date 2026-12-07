@@ -8,6 +8,7 @@ import androidx.activity.viewModels
 import ai.kompile.chat.local.android.ui.navigation.AppNavigation
 import ai.kompile.chat.local.android.ui.theme.KompileChatTheme
 import ai.kompile.chat.local.android.viewmodel.ChatViewModel
+import ai.kompile.chat.local.android.viewmodel.HarnessViewModel
 
 /**
  * Single-activity host. Navigation is handled entirely inside Compose via
@@ -16,13 +17,14 @@ import ai.kompile.chat.local.android.viewmodel.ChatViewModel
 class MainActivity : ComponentActivity() {
 
     private val chatViewModel: ChatViewModel by viewModels()
+    private val harnessViewModel: HarnessViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             KompileChatTheme {
-                AppNavigation(vm = chatViewModel)
+                AppNavigation(vm = chatViewModel, harnessVm = harnessViewModel)
             }
         }
     }

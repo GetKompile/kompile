@@ -19,6 +19,7 @@ import { MatDialog } from '@angular/material/dialog';
 import { Subject } from 'rxjs';
 import { takeUntil, filter } from 'rxjs/operators';
 import { ChatFolder, CreateFolderRequest } from '@shared/models/api-models';
+import { isHarnessBackendMode } from '@shared/services/config.service';
 import { FolderService } from '@shared/services/folder.service';
 import { FolderFilesDialogComponent } from '../folder-files-dialog/folder-files-dialog.component';
 import { ConfirmDialogComponent, ConfirmDialogData } from '@shared/components/confirm-dialog/confirm-dialog.component';
@@ -57,7 +58,9 @@ export class FolderSidebarComponent implements OnInit, OnDestroy {
   ) {}
 
   ngOnInit(): void {
-    this.loadFolders();
+    if (!isHarnessBackendMode()) {
+      this.loadFolders();
+    }
 
     // Subscribe to folder changes
     this.folderService.folders$
@@ -80,6 +83,12 @@ export class FolderSidebarComponent implements OnInit, OnDestroy {
   }
 
   loadFolders(): void {
+    if (isHarnessBackendMode()) {
+      this.folders = [];
+      this.isLoading = false;
+      this.error = null;
+      return;
+    }
     this.isLoading = true;
     this.error = null;
 

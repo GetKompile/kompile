@@ -1,0 +1,882 @@
+<section class="storage-page">
+  <header class="page-header">
+    <div>
+      <h1>Storage &amp; Disk Space</h1>
+      <p class="subtitle">
+        Inspect disk usage across every Kompile subsystem, browse directories largest-first, and run all <code>kompile gc</code> / <code>/gc</code> cleanup commands.
+        <span *ngIf="overview?.kompileHome" class="mono small"> · {{ overview!.kompileHome }}</span>
+      </p>
+    </div>
+    <div class="header-actions">
+      <mat-form-field appearance="outline" class="workdir-field">
+        <mat-label>Project directory (optional)</mat-label>
+        <input matInput [(ngModel)]="workingDirectory" placeholder="/path/to/project"
+               (keyup.enter)="refreshAll()">
+        <button mat-icon-button matSuffix type="button" (click)="browseProjectDirectory()"
+                aria-label="Browse project directory" matTooltip="Browse host directories">
+          <mat-icon>folder_open</mat-icon>
+        </button>
+      </mat-form-field>
+      <button mat-stroked-button type="button" (click)="runQuickAction('report', false)" [disabled]="runningGc"
+              matTooltip="Run a safe dry-run GC report across every store">
+        <mat-icon>assessment</mat-icon>
+        GC Report
+      </button>
+      <button mat-flat-button color="primary" type="button" (click)="refreshAll()" [disabled]="loadingOverview || loadingBrowse">
+        <mat-icon>refresh</mat-icon>
+        Refresh
+      </button>
+    </div>
+  </header>
+
+  <div *ngIf="error" class="error-banner" role="alert">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+    <button mat-icon-button type="button" (click)="error = ''" aria-label="Dismiss error">
+      <mat-icon>close</mat-icon>
+    </button>
+  </div>
+
+  <!-- Low-Disk Pressure Banner -->
+  <div *ngIf="isLowDisk && overview" class="low-disk-banner" role="alert" data-testid="low-disk-banner">
+    <mat-icon>warning_amber</mat-icon>
+    <div class="low-disk-text">
+      <strong>Disk critically low ({{ overview.filesystem.usedPercent }}% full · {{ overview.filesystem.usableFormatted }} free).</strong>
+      <span>
+        Managed caches use <strong>{{ overview.managedCachesTotalFormatted || '0 B' }}</strong>
+        <ng-container *ngIf="(overview.externalCachesTotalBytes || 0) > 0">
+          (including <strong>{{ overview.externalCachesTotalFormatted }}</strong> outside ~/.kompile)
+        </ng-container>
+        <ng-container *ngIf="(overview.tmpSummary?.totalBytes || 0) > 0">
+          · Kompile tmp &amp; scratch uses <strong>{{ overview.tmpSummary!.totalFormatted }}</strong>
+        </ng-container>.
+      </span>
+    </div>
+    <button mat-flat-button color="warn" type="button" (click)="openCachesTmpTab()">
+      Inspect Caches &amp; Tmp
+    </button>
+  </div>
+
+  <!-- KPI Strip -->
+  <div class="kpi-strip" *ngIf="overview" data-testid="storage-kpi-strip">
+    <div class="kpi-pill kpi-primary">
+      <span class="kpi-num">{{ overview.kompileHomeFormatted }}</span>
+      <span class="kpi-label">~/.kompile Used</span>
+    </div>
+    <div class="kpi-pill clickable-pill" *ngIf="(overview.externalCachesTotalBytes || 0) > 0"
+         [class.kpi-warn]="(overview.externalCachesTotalBytes || 0) >= 1073741824"
+         (click)="openCachesTmpTab()"
+         matTooltip="Caches outside ~/.kompile (~/.nd4j, ~/.javacpp/cache, ~/.cache/huggingface)">
+      <span class="kpi-num">{{ overview.externalCachesTotalFormatted }}</span>
+      <span class="kpi-label">External Caches</span>
+    </div>
+    <div class="kpi-pill clickable-pill" *ngIf="(overview.tmpSummary?.totalBytes || 0) > 0"
+         [class.kpi-warn]="(overview.tmpSummary?.totalBytes || 0) >= 1073741824"
+         (click)="openCachesTmpTab()"
+         matTooltip="Combined ~/.kompile/tmp, conversations/*/tmp, truncated-outputs, run staging, and OS tmp leftovers">
+      <span class="kpi-num">{{ overview.tmpSummary!.totalFormatted }}</span>
+      <span class="kpi-label">All Kompile Tmp</span>
+    </div>
+    <div class="kpi-pill" [class.kpi-active]="overview.totalReclaimableBytes > 0">
+      <span class="kpi-num">{{ overview.totalReclaimableFormatted }}</span>
+      <span class="kpi-label">Reclaimable Now</span>
+    </div>
+    <div class="kpi-pill" *ngIf="overview.filesystem.available"
+         [class.kpi-warn]="overview.filesystem.usedPercent >= 90">
+      <span class="kpi-num">{{ overview.filesystem.usableFormatted }}</span>
+      <span class="kpi-label">Volume Free ({{ 100 - overview.filesystem.usedPercent | number:'1.0-1' }}%)</span>
+    </div>
+    <div class="kpi-pill" *ngIf="overview.projectKompileBytes > 0">
+      <span class="kpi-num">{{ overview.projectKompileFormatted }}</span>
+      <span class="kpi-label">Project .kompile</span>
+    </div>
+    <div class="kpi-pill">
+      <span class="kpi-num">{{ totalHotSessionCount }}</span>
+      <span class="kpi-label">Active Chats</span>
+    </div>
+    <div class="kpi-pill" [class.kpi-warn]="totalScratchCount > 0">
+      <span class="kpi-num">{{ totalScratchCount }}</span>
+      <span class="kpi-label">Scratch Dirs</span>
+    </div>
+    <div class="kpi-pill">
+      <span class="kpi-num">{{ totalArchivedCount }}</span>
+      <span class="kpi-label">Archived Trash</span>
+    </div>
+  </div>
+
+  <!-- System Disk Breakdown Card -->
+  <mat-card class="section-card overview-card" *ngIf="overview" data-testid="storage-aspect-breakdown">
+    <div class="card-head">
+      <div>
+        <h2>System Disk Breakdown</h2>
+        <p class="muted small">
+          Non-overlapping size across every directory under <code>{{ overview.kompileHome }}</code>
+          <span *ngIf="overview.filesystem.available">
+            · Volume {{ overview.filesystem.name }} ({{ overview.filesystem.type }}): {{ overview.filesystem.usedFormatted }} used / {{ overview.filesystem.totalFormatted }} total
+          </span>
+        </p>
+      </div>
+      <div class="volume-meter" *ngIf="overview.filesystem.available">
+        <span class="small muted">Disk {{ overview.filesystem.usedPercent }}% full</span>
+        <mat-progress-bar mode="determinate"
+                          [value]="overview.filesystem.usedPercent"
+                          [color]="overview.filesystem.usedPercent >= 90 ? 'warn' : 'primary'">
+        </mat-progress-bar>
+      </div>
+    </div>
+
+    <!-- Stacked Proportional Aspect Bar -->
+    <div class="stacked-bar" role="img" aria-label="Kompile disk usage by system aspect">
+      <div *ngFor="let cat of overview.categories"
+           class="stacked-segment"
+           [style.width.%]="cat.percentOfTotal"
+           [style.background]="cat.color"
+           [matTooltip]="cat.label + ': ' + cat.formatted + ' (' + cat.percentOfTotal + '%)'"
+           (click)="inspectCategory(cat)">
+      </div>
+    </div>
+
+    <!-- Aspect Cards -->
+    <div class="aspect-grid">
+      <div *ngFor="let cat of overview.categories"
+           class="aspect-card"
+           (click)="inspectCategory(cat)"
+           data-testid="aspect-card">
+        <div class="aspect-head">
+          <span class="swatch" [style.background]="cat.color"></span>
+          <strong class="aspect-title">{{ cat.label }}</strong>
+          <span class="aspect-size">{{ cat.formatted }}</span>
+        </div>
+        <div class="aspect-meta small muted">
+          {{ cat.percentOfTotal }}% of ~/.kompile · {{ cat.entryCount }} top-level item{{ cat.entryCount === 1 ? '' : 's' }}
+        </div>
+        <div class="aspect-entries" *ngIf="cat.topEntries.length">
+          <span *ngFor="let top of cat.topEntries" class="mini-chip">
+            <span class="mono">{{ top.name }}</span> {{ top.sizeFormatted }}
+          </span>
+        </div>
+        <div class="aspect-note small muted" *ngIf="(cat.nestedSessionScratchBytes || 0) > 0">
+          <ng-container *ngIf="cat.id === 'conversations'">
+            Includes <strong>{{ cat.nestedSessionScratchFormatted }}</strong> in <code>conversations/*/tmp</code>
+          </ng-container>
+          <ng-container *ngIf="cat.id === 'scratch-temp'">
+            + <strong>{{ cat.nestedSessionScratchFormatted }}</strong> nested in <code>conversations/*/tmp</code>
+          </ng-container>
+        </div>
+      </div>
+    </div>
+
+    <!-- Cache Breakdown Strip -->
+    <div class="cache-strip" *ngIf="overview.cacheBreakdown?.length || (overview.externalCachesTotalBytes || 0) > 0">
+      <span class="small muted"><strong>Managed caches:</strong></span>
+      <button *ngFor="let c of overview.cacheBreakdown"
+              type="button" class="pill-btn"
+              (click)="openCacheSubdir(c.relativePath)">
+        <span class="mono">{{ c.name }}</span> · {{ c.sizeFormatted }} ({{ c.percentOfCache }}%)
+      </button>
+      <button *ngFor="let ext of externalBrowseCaches"
+              type="button" class="pill-btn ext-pill"
+              (click)="browseManagedCache(ext)"
+              [matTooltip]="ext.path">
+        <span class="mono">~/{{ ext.name }}</span> · {{ ext.sizeFormatted }}
+      </button>
+      <button type="button" class="pill-btn active" (click)="openCachesTmpTab()">
+        Manage Caches &amp; Tmp →
+      </button>
+    </div>
+  </mat-card>
+
+  <div *ngIf="loadingOverview && !overview" class="center-pad">
+    <mat-spinner diameter="32"></mat-spinner>
+  </div>
+
+  <!-- Main Tabs -->
+  <mat-tab-group [(selectedIndex)]="selectedTabIndex">
+    <!-- ── TAB 1: DISK BROWSER ───────────────────────────────────────────── -->
+    <mat-tab label="Disk Browser">
+      <div class="tab-body">
+        <mat-card class="section-card">
+          <div class="toolbar-row">
+            <div class="filter-pills" role="group" aria-label="Storage root">
+              <button type="button" class="pill-btn" [class.active]="browseRoot === 'kompile-home'"
+                      (click)="switchBrowseRoot('kompile-home')">~/.kompile</button>
+              <button type="button" class="pill-btn" [class.active]="browseRoot === 'project-kompile'"
+                      (click)="switchBrowseRoot('project-kompile')">.kompile (Project)</button>
+              <button type="button" class="pill-btn" [class.active]="browseRoot === 'project'"
+                      (click)="switchBrowseRoot('project')">Project Root</button>
+              <button *ngFor="let ext of externalBrowseCaches"
+                      type="button" class="pill-btn ext-pill" [class.active]="browseRoot === ext.id"
+                      (click)="switchBrowseRoot(ext.id)"
+                      [matTooltip]="ext.path">
+                ~/{{ ext.name }} ({{ ext.sizeFormatted }})
+              </button>
+            </div>
+            <mat-form-field appearance="outline" class="grow-field">
+              <mat-label>Filter entries (name, GC target, session)</mat-label>
+              <input matInput [(ngModel)]="browseFilter" placeholder="e.g. models, cache, conversations">
+            </mat-form-field>
+            <button mat-stroked-button type="button" (click)="navigateBrowseUp()"
+                    [disabled]="!browseResult?.relativePath">
+              <mat-icon>arrow_upward</mat-icon>
+              Up
+            </button>
+          </div>
+
+          <!-- Breadcrumbs -->
+          <div class="breadcrumbs" *ngIf="browseResult" data-testid="browse-breadcrumbs">
+            <ng-container *ngFor="let crumb of browseResult.breadcrumbs; let last = last">
+              <button type="button" class="crumb-btn" [class.active]="last"
+                      (click)="loadBrowse(browseRoot, crumb.path)">
+                {{ crumb.label }}
+              </button>
+              <span *ngIf="!last" class="crumb-sep">/</span>
+            </ng-container>
+            <span class="crumb-summary small muted">
+              · {{ browseResult.totalFormatted }} across {{ browseResult.entryCount }} item{{ browseResult.entryCount === 1 ? '' : 's' }}
+              <span *ngIf="browseResult.truncated"> (showing largest 200)</span>
+            </span>
+          </div>
+
+          <div *ngIf="loadingBrowse" class="center-pad"><mat-spinner diameter="28"></mat-spinner></div>
+
+          <div *ngIf="!loadingBrowse && browseResult" class="browse-table-wrap" data-testid="browse-entries">
+            <div *ngIf="!filteredBrowseEntries.length" class="empty-pad muted">
+              {{ browseResult.exists ? 'No entries match the current filter.' : 'Directory does not exist on disk.' }}
+            </div>
+
+            <div *ngFor="let entry of filteredBrowseEntries" class="browse-row">
+              <div class="browse-name" [class.clickable]="entry.type === 'dir'" (click)="openBrowseEntry(entry)">
+                <mat-icon class="entry-icon">{{ entry.type === 'dir' ? 'folder' : 'description' }}</mat-icon>
+                <span class="mono">{{ entry.name }}</span>
+                <span *ngIf="entry.gcTargetId" class="badge">{{ entry.gcTargetId }}</span>
+                <span *ngIf="entry.pinned" class="badge ok-badge">pinned</span>
+              </div>
+
+              <div class="browse-bar-cell">
+                <div class="inline-bar-track">
+                  <div class="inline-bar-fill" [style.width.%]="entry.percentOfParent"></div>
+                </div>
+                <span class="small muted pct-label">{{ entry.percentOfParent }}%</span>
+              </div>
+
+              <div class="browse-size mono">{{ entry.sizeFormatted }}</div>
+
+              <div class="browse-meta small muted">
+                <span *ngIf="entry.type === 'dir'">{{ entry.itemCount }} item{{ entry.itemCount === 1 ? '' : 's' }}</span>
+                <span *ngIf="entry.type === 'file'">file</span>
+                <span *ngIf="entry.lastModified"> · {{ entry.lastModified | date:'yyyy-MM-dd HH:mm' }}</span>
+              </div>
+
+              <div class="row-actions">
+                <button *ngIf="entry.gcTargetId" mat-stroked-button type="button"
+                        (click)="previewSingleTarget(entry.gcTargetId)"
+                        matTooltip="Inspect and preview GC for this target">
+                  GC
+                </button>
+                <button *ngIf="entry.canClearScratch && entry.sessionId" mat-stroked-button color="warn" type="button"
+                        [disabled]="busySessionId === entry.sessionId"
+                        (click)="clearScratch(entry.sessionId)">
+                  Clear Scratch
+                </button>
+                <button *ngIf="entry.canRestore && entry.sessionId" mat-stroked-button color="primary" type="button"
+                        [disabled]="busySessionId === entry.sessionId"
+                        (click)="restoreArchived(entry.sessionId)">
+                  Restore
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- ── TAB 2: GC & CLEANUP COMMANDS ──────────────────────────────────── -->
+    <mat-tab label="GC &amp; Cleanup">
+      <div class="tab-body">
+        <mat-card class="section-card">
+          <div class="card-head">
+            <div>
+              <h2>Garbage Collection Commands (<code>kompile gc</code> / <code>/gc</code>)</h2>
+              <p class="muted small">
+                Every action defaults to a safe dry-run preview. Irreversible operations require explicit confirmation.
+              </p>
+            </div>
+          </div>
+
+          <!-- Quick Command Buttons -->
+          <div class="quick-actions" data-testid="gc-quick-actions">
+            <button mat-stroked-button type="button" (click)="runQuickAction('report', false)" [disabled]="runningGc">
+              <mat-icon>assessment</mat-icon>
+              Report All (Dry Run)
+            </button>
+            <button mat-stroked-button type="button" (click)="runQuickAction('compress', false)" [disabled]="runningGc">
+              <mat-icon>compress</mat-icon>
+              Preview Compress
+            </button>
+            <button mat-flat-button color="primary" type="button" (click)="runQuickAction('compress', true)" [disabled]="runningGc">
+              <mat-icon>compress</mat-icon>
+              Compress Archives In-Place
+            </button>
+            <button mat-stroked-button type="button" (click)="runQuickAction('chats', true)" [disabled]="runningGc">
+              <mat-icon>archive</mat-icon>
+              Archive Old Chats
+            </button>
+            <button mat-stroked-button type="button" (click)="runQuickAction('memory', false)" [disabled]="runningGc">
+              <mat-icon>psychology</mat-icon>
+              Memory Plan
+            </button>
+            <button mat-stroked-button type="button" (click)="runQuickAction('memory', true)" [disabled]="runningGc">
+              <mat-icon>psychology</mat-icon>
+              Apply Memory Dedupe
+            </button>
+            <button mat-stroked-button type="button" (click)="runQuickAction('drafts', false)" [disabled]="runningGc">
+              <mat-icon>history</mat-icon>
+              Drafts Dry Run
+            </button>
+            <button mat-stroked-button color="warn" type="button" (click)="runQuickAction('purge', true)" [disabled]="runningGc">
+              <mat-icon>delete_forever</mat-icon>
+              Purge Expired Trash &amp; Journals
+            </button>
+          </div>
+
+          <!-- Parameter Overrides -->
+          <div class="params-row">
+            <mat-form-field appearance="outline" class="param-field">
+              <mat-label>--older-than (days)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="gcOlderThanDays" placeholder="config default">
+            </mat-form-field>
+            <mat-form-field appearance="outline" class="param-field">
+              <mat-label>--grace (days, &gt;= 1)</mat-label>
+              <input matInput type="number" min="1" [(ngModel)]="gcGraceDays" placeholder="config default">
+            </mat-form-field>
+            <mat-form-field appearance="outline" class="param-field-wide">
+              <mat-label>--session (optional for session-tmp)</mat-label>
+              <input matInput [(ngModel)]="gcSessionId" placeholder="session-id">
+            </mat-form-field>
+          </div>
+
+          <!-- Irreversible Confirmation Banner -->
+          <div *ngIf="pendingConfirmation" class="confirm-bar" role="alert" data-testid="gc-confirm-bar">
+            <div>
+              <strong>Confirm permanent deletion:</strong>
+              <span>{{ pendingConfirmation.label }}</span>
+              <span class="small"> (irreversible targets: <code>{{ pendingConfirmation.irreversibleIds.join(', ') }}</code>)</span>
+            </div>
+            <div class="row-actions">
+              <button mat-flat-button color="warn" type="button" (click)="confirmPendingGc()" [disabled]="runningGc"
+                      data-testid="gc-confirm-apply">
+                Confirm &amp; Apply
+              </button>
+              <button mat-stroked-button type="button" (click)="cancelPendingGc()">Cancel</button>
+            </div>
+          </div>
+
+          <!-- Target Selection Toolbar -->
+          <div class="toolbar-row">
+            <div class="filter-pills" role="group" aria-label="Filter GC targets">
+              <button type="button" class="pill-btn" [class.active]="targetCategoryFilter === 'all'"
+                      (click)="targetCategoryFilter = 'all'">All ({{ overview?.targets?.length || 0 }})</button>
+              <button type="button" class="pill-btn" [class.active]="targetCategoryFilter === 'cleanable'"
+                      (click)="targetCategoryFilter = 'cleanable'">Cleanable</button>
+              <button type="button" class="pill-btn" [class.active]="targetCategoryFilter === 'purge'"
+                      (click)="targetCategoryFilter = 'purge'">Irreversible / Purge</button>
+              <button type="button" class="pill-btn" [class.active]="targetCategoryFilter === 'report-only'"
+                      (click)="targetCategoryFilter = 'report-only'">Report Only</button>
+            </div>
+            <div class="row-actions">
+              <button mat-button type="button" (click)="selectDefaultTargets()">Select Defaults</button>
+              <button mat-button type="button" (click)="clearSelectedTargets()">Clear</button>
+              <button mat-stroked-button type="button" (click)="runQuickAction('run', false)"
+                      [disabled]="runningGc || selectedTargets.size === 0" data-testid="gc-preview-selected">
+                Preview Selected ({{ selectedTargets.size }})
+              </button>
+              <button mat-flat-button color="primary" type="button" (click)="runQuickAction('run', true)"
+                      [disabled]="runningGc || selectedTargets.size === 0" data-testid="gc-apply-selected">
+                Apply Selected ({{ selectedTargets.size }})
+              </button>
+            </div>
+          </div>
+
+          <div class="cli-preview small mono" *ngIf="selectedTargets.size > 0">
+            CLI equivalent: <code>{{ cliCommandPreview }}</code>
+          </div>
+
+          <!-- GC Targets List -->
+          <div class="item-list" data-testid="gc-targets-list">
+            <div *ngFor="let target of filteredTargets" class="row-item">
+              <div class="target-check">
+                <mat-checkbox [checked]="isTargetSelected(target.id)"
+                              [disabled]="target.reportOnly"
+                              (change)="toggleTarget(target, $event.checked)"
+                              [attr.aria-label]="'Select ' + target.id">
+                </mat-checkbox>
+              </div>
+              <div class="row-main">
+                <div class="row-title">
+                  <strong class="mono">{{ target.id }}</strong>
+                  <span class="badge ok-badge" *ngIf="target.reversible && !target.reportOnly">reversible</span>
+                  <span class="badge warn-badge" *ngIf="!target.reversible && !target.reportOnly">irreversible</span>
+                  <span class="badge warn-badge" *ngIf="target.purgeTarget">purge</span>
+                  <span class="badge muted-badge" *ngIf="target.reportOnly">report only</span>
+                  <span class="badge" *ngIf="target.cliDelegated">CLI</span>
+                  <span class="badge" *ngIf="target.defaultSelected">default</span>
+                </div>
+                <div class="small muted">{{ target.description }}</div>
+                <div *ngFor="let note of target.notes" class="small muted note-line">• {{ note }}</div>
+                <div *ngFor="let fail of target.failures" class="small warn-text">FAILED: {{ fail }}</div>
+              </div>
+              <div class="target-metrics mono">
+                <div><span class="small muted">Scanned:</span> <strong>{{ target.scannedFormatted }}</strong></div>
+                <div><span class="small muted">Reclaimable:</span> <strong>{{ target.reclaimedFormatted }}</strong></div>
+                <div class="small muted" *ngIf="target.items > 0">{{ target.items }} item{{ target.items === 1 ? '' : 's' }}</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Rendered GC Output Console -->
+          <div *ngIf="gcOutput" class="gc-console" data-testid="gc-output-console">
+            <div class="card-head">
+              <div>
+                <h3>Last GC Run — <code>{{ gcOutput.cliCommand }}</code></h3>
+                <p class="small muted">
+                  {{ gcOutput.applied ? 'Applied' : 'Dry Run (no files modified)' }}
+                  · Scanned {{ gcOutput.totalScannedFormatted }}
+                  · {{ gcOutput.applied ? 'Reclaimed' : 'Would reclaim' }} {{ gcOutput.totalReclaimedFormatted }}
+                </p>
+              </div>
+              <button mat-button type="button" (click)="gcOutput = null">Clear Output</button>
+            </div>
+            <pre class="log-viewer">{{ gcOutput.renderedText }}</pre>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- ── TAB 3: MANAGED CACHES & KOMPILE TMP ───────────────────────────── -->
+    <mat-tab [label]="'Caches & Tmp (' + (overview?.managedCachesTotalFormatted || '0 B') + ')'">
+      <div class="tab-body">
+        <!-- Confirmation banner for cache / system-tmp clearing -->
+        <div *ngIf="pendingCacheClear" class="confirm-bar" role="alert" data-testid="cache-clear-confirm-bar">
+          <div>
+            <strong>Confirm cache / tmp deletion:</strong>
+            <span>{{ pendingCacheClear.label }} ({{ pendingCacheClear.sizeFormatted }})</span>
+            <span class="small"> — files are deleted immediately and rebuilt on demand.</span>
+          </div>
+          <div class="row-actions">
+            <button mat-button type="button" (click)="cancelPendingCacheClear()">Cancel</button>
+            <button mat-flat-button color="warn" type="button" (click)="confirmPendingCacheClear()"
+                    data-testid="confirm-cache-clear-btn">
+              Confirm Delete
+            </button>
+          </div>
+        </div>
+
+        <!-- Kompile Tmp & Scratch Directories -->
+        <mat-card class="section-card" *ngIf="overview?.tmpSummary as tmp" data-testid="kompile-tmp-card">
+          <div class="card-head">
+            <div>
+              <h2>Kompile Tmp &amp; Scratch Directories ({{ tmp.totalFormatted }})</h2>
+              <p class="muted small">
+                Unified view across shared <code>~/.kompile/tmp</code>, per-session <code>conversations/&lt;id&gt;/tmp</code>,
+                <code>truncated-outputs</code>, <code>run</code> staging, and OS temp subprocess leftovers.
+              </p>
+            </div>
+            <div class="row-actions">
+              <button mat-stroked-button type="button" (click)="previewSingleTarget('temp')" [disabled]="runningGc">
+                Preview Temp GC
+              </button>
+              <button mat-stroked-button type="button" (click)="previewSingleTarget('session-tmp')" [disabled]="runningGc">
+                Preview Session-Tmp GC
+              </button>
+            </div>
+          </div>
+
+          <div class="item-list">
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>Per-Session Agent Scratch</strong>
+                  <code class="small">conversations/&lt;id&gt;/tmp</code>
+                  <span class="badge" [class.warn-badge]="tmp.sessionScratchBytes >= 1073741824">
+                    {{ tmp.sessionScratchCount }} session{{ tmp.sessionScratchCount === 1 ? '' : 's' }}
+                  </span>
+                </div>
+                <div class="small muted">
+                  Redirected <code>/tmp</code> scratch for individual chats. Active/pinned sessions stay untouched by age GC until cleared explicitly.
+                </div>
+              </div>
+              <div class="target-metrics mono">
+                <strong>{{ tmp.sessionScratchFormatted }}</strong>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" (click)="openSessionsTab()">
+                  Manage Per-Session Scratch
+                </button>
+              </div>
+            </div>
+
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>Shared Kompile Tmp</strong>
+                  <code class="small">{{ tmp.sharedTmpPath }}</code>
+                </div>
+                <div class="small muted">{{ tmp.sharedTmpItems }} direct item{{ tmp.sharedTmpItems === 1 ? '' : 's' }}</div>
+              </div>
+              <div class="target-metrics mono"><strong>{{ tmp.sharedTmpFormatted }}</strong></div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" (click)="openCacheSubdir('tmp')">Browse</button>
+              </div>
+            </div>
+
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>Truncated Tool Outputs</strong>
+                  <code class="small">{{ tmp.truncatedOutputsPath }}</code>
+                </div>
+                <div class="small muted">{{ tmp.truncatedOutputsItems }} file{{ tmp.truncatedOutputsItems === 1 ? '' : 's' }} (7-day TTL in temp GC)</div>
+              </div>
+              <div class="target-metrics mono"><strong>{{ tmp.truncatedOutputsFormatted }}</strong></div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" (click)="openCacheSubdir('truncated-outputs')">Browse</button>
+              </div>
+            </div>
+
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>Runtime &amp; Attachment Staging</strong>
+                  <code class="small">{{ tmp.runStagingPath }}</code>
+                </div>
+                <div class="small muted">{{ tmp.runStagingItems }} item{{ tmp.runStagingItems === 1 ? '' : 's' }}</div>
+              </div>
+              <div class="target-metrics mono"><strong>{{ tmp.runStagingFormatted }}</strong></div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" (click)="openCacheSubdir('run')">Browse</button>
+              </div>
+            </div>
+
+            <div class="row-item" *ngIf="tmp.systemTmpEntries.length > 0">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>OS Temp Kompile / Subprocess Leftovers</strong>
+                  <code class="small">{{ tmp.systemTmpDir }}</code>
+                  <span class="badge warn-badge">{{ tmp.systemTmpEntries.length }} item{{ tmp.systemTmpEntries.length === 1 ? '' : 's' }}</span>
+                </div>
+                <div class="aspect-entries">
+                  <span *ngFor="let e of tmp.systemTmpEntries.slice(0, 6)" class="mini-chip">
+                    <span class="mono">{{ e.name }}</span> {{ e.sizeFormatted }}
+                  </span>
+                </div>
+              </div>
+              <div class="target-metrics mono"><strong>{{ tmp.systemTmpFormatted }}</strong></div>
+              <div class="row-actions">
+                <button mat-stroked-button color="warn" type="button"
+                        [disabled]="clearingCacheKey === 'system-tmp'"
+                        (click)="requestClearSystemTmp()">
+                  Clear OS Tmp Leftovers
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+
+        <!-- Managed & External Caches -->
+        <mat-card class="section-card" data-testid="managed-caches-card">
+          <div class="card-head">
+            <div>
+              <h2>Managed &amp; External Caches ({{ overview?.managedCachesTotalFormatted || '0 B' }})</h2>
+              <p class="muted small">
+                Compiled kernel/shader caches under <code>~/.kompile/cache</code> plus sibling runtime caches outside <code>~/.kompile</code>
+                (<code>~/.nd4j</code>, <code>~/.javacpp/cache</code>, <code>~/.cache/nd4j</code>, <code>~/.cache/huggingface</code>).
+              </p>
+            </div>
+            <div class="filter-pills">
+              <button type="button" class="pill-btn" [class.active]="cacheScopeFilter === 'all'"
+                      (click)="cacheScopeFilter = 'all'">All</button>
+              <button type="button" class="pill-btn" [class.active]="cacheScopeFilter === 'kompile-cache'"
+                      (click)="cacheScopeFilter = 'kompile-cache'">~/.kompile/cache</button>
+              <button type="button" class="pill-btn" [class.active]="cacheScopeFilter === 'external'"
+                      (click)="cacheScopeFilter = 'external'">External</button>
+              <button type="button" class="pill-btn" [class.active]="cacheScopeFilter === 'project'"
+                      (click)="cacheScopeFilter = 'project'">Project</button>
+            </div>
+          </div>
+
+          <div *ngIf="!filteredManagedCaches.length" class="empty-pad muted">
+            No managed caches found for this filter.
+          </div>
+
+          <div class="item-list" data-testid="managed-caches-list">
+            <div *ngFor="let cache of filteredManagedCaches" class="row-item cache-row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong>{{ cache.label }}</strong>
+                  <span class="badge" [class.warn-badge]="cache.scope === 'external'">
+                    {{ cache.scope === 'external' ? 'external' : (cache.scope === 'project' ? 'project' : '~/.kompile/cache') }}
+                  </span>
+                  <span class="badge ok-badge" *ngIf="cache.regenerable">rebuilt on demand</span>
+                </div>
+                <div class="small muted mono">{{ cache.path }}</div>
+                <div class="small muted">{{ cache.description }}</div>
+                <div class="cache-children-list" *ngIf="cache.children?.length">
+                  <div *ngFor="let child of cache.children" class="cache-child-chip">
+                    <button type="button" class="child-browse-link mono"
+                            (click)="browseManagedCache(cache, child.subpath)"
+                            [matTooltip]="'Browse ' + child.name">
+                      {{ child.name }}
+                    </button>
+                    <span class="small muted">{{ child.sizeFormatted }} ({{ child.percentOfParent }}%)</span>
+                    <button *ngIf="cache.cleanable && child.sizeBytes > 0"
+                            type="button" class="child-clear-btn"
+                            [disabled]="clearingCacheKey === (cache.id + ':' + child.subpath)"
+                            (click)="requestClearCache(cache, child)"
+                            [matTooltip]="'Clear ' + child.name">
+                      <mat-icon>delete_outline</mat-icon>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="target-metrics mono">
+                <strong>{{ cache.sizeFormatted }}</strong>
+                <div class="small muted">{{ cache.itemCount }} item{{ cache.itemCount === 1 ? '' : 's' }}</div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button" *ngIf="cache.type === 'dir'"
+                        (click)="browseManagedCache(cache)">
+                  Browse
+                </button>
+                <button mat-stroked-button color="warn" type="button"
+                        *ngIf="cache.cleanable && cache.sizeBytes > 0"
+                        [disabled]="clearingCacheKey === cache.id"
+                        (click)="requestClearCache(cache)">
+                  Clear Cache
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- ── TAB 4: SESSIONS, SCRATCH & TRASH ──────────────────────────────── -->
+    <mat-tab [label]="'Sessions & Trash (' + totalHotSessionCount + ' / ' + totalArchivedCount + ')'">
+      <div class="tab-body">
+        <mat-form-field appearance="outline" class="grow-field">
+          <mat-label>Filter conversations by session ID or title</mat-label>
+          <input matInput [(ngModel)]="sessionSearch" placeholder="Search session ID or title">
+        </mat-form-field>
+
+        <!-- Active (Hot) Conversations -->
+        <mat-card class="section-card">
+          <h2>Active Conversations by Disk Size ({{ filteredHotSessions.length }})</h2>
+          <p class="muted small">Pin important conversations so GC archiving and retention leave them untouched.</p>
+          <div *ngIf="!filteredHotSessions.length" class="empty-pad muted">No active conversations found.</div>
+          <div class="item-list" data-testid="hot-sessions-list">
+            <div *ngFor="let s of filteredHotSessions" class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong class="mono">{{ s.sessionId }}</strong>
+                  <span *ngIf="s.title" class="session-title">{{ s.title }}</span>
+                  <span *ngIf="s.pinned" class="badge ok-badge">pinned</span>
+                  <span *ngIf="s.protected && !s.pinned" class="badge">active / protected</span>
+                </div>
+                <div class="small muted">
+                  Total: <strong>{{ s.sizeFormatted }}</strong>
+                  <span *ngIf="s.scratchBytes > 0"> · Scratch: {{ s.scratchFormatted }}</span>
+                  <span *ngIf="s.lastModified"> · Updated {{ s.lastModified | date:'yyyy-MM-dd HH:mm' }}</span>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button type="button"
+                        [disabled]="busySessionId === s.sessionId"
+                        (click)="togglePin(s.sessionId, s.pinned)">
+                  <mat-icon>{{ s.pinned ? 'push_pin' : 'outlined_flag' }}</mat-icon>
+                  {{ s.pinned ? 'Unpin' : 'Pin' }}
+                </button>
+                <button *ngIf="s.scratchBytes > 0" mat-stroked-button color="warn" type="button"
+                        [disabled]="busySessionId === s.sessionId"
+                        (click)="clearScratch(s.sessionId)">
+                  Clear Scratch ({{ s.scratchFormatted }})
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+
+        <!-- Per-Session Scratch -->
+        <mat-card class="section-card">
+          <h2>Per-Session Scratch Directories (<code>conversations/&lt;id&gt;/tmp</code>) ({{ filteredScratchSessions.length }})</h2>
+          <div *ngIf="!filteredScratchSessions.length" class="empty-pad muted">No per-session scratch directories currently occupy space.</div>
+          <div class="item-list" data-testid="scratch-sessions-list">
+            <div *ngFor="let s of filteredScratchSessions" class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong class="mono">{{ s.sessionId }}</strong>
+                  <span *ngIf="s.protected" class="badge">protected</span>
+                </div>
+                <div class="small muted">
+                  Scratch size: <strong>{{ s.sizeFormatted }}</strong>
+                  <span *ngIf="s.lastModified"> · Modified {{ s.lastModified | date:'yyyy-MM-dd HH:mm' }}</span>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button mat-stroked-button color="warn" type="button"
+                        [disabled]="busySessionId === s.sessionId"
+                        (click)="clearScratch(s.sessionId)">
+                  <mat-icon>delete_sweep</mat-icon>
+                  Clear Scratch
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+
+        <!-- Archived Trash -->
+        <mat-card class="section-card">
+          <h2>Archived Conversations in Trash (<code>conversations/.trash</code>) ({{ filteredArchivedSessions.length }})</h2>
+          <p class="muted small">Archived sessions can be restored intact until permanently removed by <code>/gc purge</code> after the grace period.</p>
+          <div *ngIf="!filteredArchivedSessions.length" class="empty-pad muted">Trash is empty.</div>
+          <div class="item-list" data-testid="archived-sessions-list">
+            <div *ngFor="let a of filteredArchivedSessions" class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <strong class="mono">{{ a.sessionId }}</strong>
+                  <span *ngIf="a.packed" class="badge ok-badge">gzip packed</span>
+                  <span *ngIf="!a.packed" class="badge muted-badge">unpacked</span>
+                  <span *ngIf="a.pinned" class="badge ok-badge">pinned</span>
+                </div>
+                <div class="small muted">
+                  Size: <strong>{{ a.sizeFormatted }}</strong>
+                  · {{ a.archiveCount }} snapshot{{ a.archiveCount === 1 ? '' : 's' }}
+                  <span *ngIf="a.latestArchivedAt"> · Archived {{ a.latestArchivedAt | date:'yyyy-MM-dd HH:mm' }}</span>
+                </div>
+              </div>
+              <div class="row-actions">
+                <button mat-flat-button color="primary" type="button"
+                        [disabled]="busySessionId === a.sessionId"
+                        (click)="restoreArchived(a.sessionId)">
+                  <mat-icon>restore</mat-icon>
+                  Restore
+                </button>
+                <button mat-stroked-button type="button"
+                        [disabled]="busySessionId === a.sessionId"
+                        (click)="togglePin(a.sessionId, a.pinned)">
+                  {{ a.pinned ? 'Unpin' : 'Pin' }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- ── TAB 4: RETENTION POLICIES ─────────────────────────────────────── -->
+    <mat-tab label="Retention Policies">
+      <div class="tab-body">
+        <mat-card class="section-card" data-testid="gc-config-card">
+          <div class="card-head">
+            <div>
+              <h2>GC Retention Defaults (<code>gc-config.json</code>)</h2>
+              <p class="muted small mono">{{ gcConfigDraft.configPath }}</p>
+            </div>
+            <div class="form-actions">
+              <button mat-stroked-button type="button" (click)="saveGcConfig(true)" [disabled]="savingGcConfig">
+                Reset Defaults
+              </button>
+              <button mat-flat-button color="primary" type="button" (click)="saveGcConfig(false)" [disabled]="savingGcConfig"
+                      data-testid="save-gc-config">
+                Save GC Policy
+              </button>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <mat-form-field appearance="outline">
+              <mat-label>Chat max idle age (days, 0=off)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="gcConfigDraft.chatMaxAgeDays">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Chat hot payload cap (MiB, 0=off)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="gcConfigDraft.chatMaxTotalMb">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Max chats per source (0=off)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="gcConfigDraft.chatMaxPerSource">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Trash purge grace (days, &gt;= 1)</mat-label>
+              <input matInput type="number" min="1" [(ngModel)]="gcConfigDraft.trashGraceDays">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Session scratch idle age (days, 0=off)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="gcConfigDraft.sessionTmpMaxIdleDays">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Process output idle age (days, 0=off)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="gcConfigDraft.processOutputMaxIdleDays">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Auxiliary state max age (days, 0=off)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="gcConfigDraft.auxMaxAgeDays">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Memory backups kept per scope (0=off)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="gcConfigDraft.memoryBackupsKeep">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Deploy lib backups kept (0=off)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="gcConfigDraft.libBackupsKeep">
+            </mat-form-field>
+          </div>
+
+          <mat-slide-toggle [(ngModel)]="gcConfigDraft.autoArchiveAtStartup" color="primary">
+            Auto-archive aged unpinned chats at startup (rate-limited every 24h, reversible)
+          </mat-slide-toggle>
+        </mat-card>
+
+        <mat-card class="section-card" data-testid="log-retention-card">
+          <div class="card-head">
+            <div>
+              <h2>Log Retention Policy (<code>log-retention.json</code>)</h2>
+              <p class="muted small mono">{{ logRetentionDraft.configPath }}</p>
+            </div>
+            <div class="form-actions">
+              <button mat-stroked-button type="button" (click)="saveLogRetention(true)" [disabled]="savingLogConfig">
+                Reset Defaults
+              </button>
+              <button mat-flat-button color="primary" type="button" (click)="saveLogRetention(false)" [disabled]="savingLogConfig"
+                      data-testid="save-log-retention">
+                Save Log Policy
+              </button>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <mat-form-field appearance="outline">
+              <mat-label>Log max age (days)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="logRetentionDraft.maxAgeDays">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Log total size cap (MiB)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="logRetentionDraft.maxTotalMb">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Max log files per agent</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="logRetentionDraft.maxFilesPerAgent">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Cold gzip archive retention (days)</mat-label>
+              <input matInput type="number" min="0" [(ngModel)]="logRetentionDraft.coldRetentionDays">
+            </mat-form-field>
+          </div>
+
+          <mat-slide-toggle [(ngModel)]="logRetentionDraft.archiveEnabled" color="primary">
+            Gzip-archive retired logs before eventual cold deletion
+          </mat-slide-toggle>
+        </mat-card>
+      </div>
+    </mat-tab>
+  </mat-tab-group>
+</section>

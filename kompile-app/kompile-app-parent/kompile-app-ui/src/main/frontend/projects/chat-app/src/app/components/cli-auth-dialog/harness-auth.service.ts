@@ -6,6 +6,7 @@
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable } from 'rxjs';
+import { tap } from 'rxjs/operators';
 import { BaseService } from '@shared/services/base.service';
 
 export interface AuthCredentialInfo {
@@ -46,8 +47,85 @@ export interface AuthProviderStatus {
   supportsApiKey: boolean;
   apiKeyLabel?: string;
   interactiveLogin: boolean;
+  harnessCommand?: string;
+  harnessInstalled?: boolean;
   clientRegistration?: AuthClientRegistration;
   credentials: AuthCredentialInfo[];
+}
+
+export interface CliHarnessStatus {
+  id: string;
+  vendorId?: string;
+  name: string;
+  displayName: string;
+  command: string;
+  description?: string;
+  installed: boolean;
+  managedByKompile: boolean;
+  installLocation: 'kompile-managed' | 'custom' | 'external' | 'desktop-app' | 'not-installed' | string;
+  binaryPath?: string;
+  desktopAppPath?: string;
+  desktopInstalled?: boolean;
+  configuredBinaryPath?: string;
+  configuredDataDir?: string;
+  resolvedDataDir?: string;
+  chatStoreAvailable?: boolean;
+  chatSessionCount?: number;
+  chatStoreReason?: string;
+  managedDir?: string;
+  sizeBytes: number;
+  sizeFormatted?: string;
+  version?: string;
+  installCommand?: string;
+  updateCommand?: string;
+  loginHint?: string;
+  canInstall: boolean;
+  canUpdate: boolean;
+  canUninstall: boolean;
+}
+
+export interface VendorChatSourceStatus {
+  id: string;
+  vendorId: string;
+  displayName: string;
+  available: boolean;
+  sessionCount: number;
+  resolvedDataDir?: string;
+  configuredDataDir?: string;
+  configuredBinaryPath?: string;
+  reason?: string;
+}
+
+export interface VendorPathsResponse {
+  ok: boolean;
+  vendor?: string;
+  reset?: boolean;
+  dataDir?: string;
+  binaryPath?: string;
+  vendorPathsFile?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface HarnessActionResponse {
+  ok: boolean;
+  action?: string;
+  harness?: string;
+  displayName?: string;
+  installed?: boolean;
+  alreadyInstalled?: boolean;
+  updated?: boolean;
+  managedByKompile?: boolean;
+  binaryPath?: string;
+  managedDir?: string;
+  previousVersion?: string;
+  version?: string;
+  sizeBytes?: number;
+  sizeFormatted?: string;
+  loginHint?: string;
+  message?: string;
+  error?: string;
+  output?: string[];
 }
 
 export interface ErpConnectionStatus {
@@ -101,6 +179,11 @@ export interface AuthStatusResponse {
   erpSourceTypes?: string[];
   erpConnections?: ErpConnectionStatus[];
   obsidianVaults?: ObsidianVaultStatus[];
+  harnesses?: CliHarnessStatus[];
+  vendorChatSources?: VendorChatSourceStatus[];
+  managedHarnessesRoot?: string;
+  vendorPathsFile?: string;
+  harnessesWarning?: string;
   error?: string;
 }
 
@@ -145,13 +228,29 @@ export interface AuthActionResponse {
 export class HarnessAuthService extends BaseService {
   private readonly url = `${this.backendUrl}/agents/chat/auth`;
   private readonly integrationsUrl = `${this.backendUrl}/agents/chat/integrations`;
+  private cachedStatus: AuthStatusResponse | null = null;
 
   constructor(private readonly http: HttpClient) {
     super();
   }
 
-  getStatus(): Observable<AuthStatusResponse> {
-    return this.http.get<AuthStatusResponse>(`${this.url}/status`);
+  getCachedStatus(): AuthStatusResponse | null {
+    return this.cachedStatus;
+  }
+
+  clearStatusCache(): void {
+    this.cachedStatus = null;
+  }
+
+  getStatus(refresh = false): Observable<AuthStatusResponse> {
+    const endpoint = refresh ? `${this.url}/status?refresh=true` : `${this.url}/status`;
+    return this.http.get<AuthStatusResponse>(endpoint).pipe(
+      tap(res => {
+        if (res?.ok) {
+          this.cachedStatus = res;
+        }
+      })
+    );
   }
 
   saveApiKey(provider: string, apiKey: string, credentialName?: string, activate = true): Observable<AuthActionResponse> {
@@ -264,6 +363,32 @@ export class HarnessAuthService extends BaseService {
 
   removeObsidianVault(name: string): Observable<AuthActionResponse> {
     return this.http.post<AuthActionResponse>(`${this.url}/obsidian/remove`, { name });
+  }
+
+  installHarness(harness: string, force = false): Observable<HarnessActionResponse> {
+    return this.http.post<HarnessActionResponse>(`${this.url}/harnesses/install`, { harness, force });
+  }
+
+  updateHarness(harness: string): Observable<HarnessActionResponse> {
+    return this.http.post<HarnessActionResponse>(`${this.url}/harnesses/update`, { harness });
+  }
+
+  uninstallHarness(harness: string): Observable<HarnessActionResponse> {
+    return this.http.post<HarnessActionResponse>(`${this.url}/harnesses/uninstall`, { harness });
+  }
+
+  saveVendorPaths(options: {
+    vendor: string;
+    dataDir?: string;
+    binaryPath?: string;
+    reset?: boolean;
+  }): Observable<VendorPathsResponse> {
+    return this.http.post<VendorPathsResponse>(`${this.url}/harnesses/paths`, {
+      vendor: options.vendor,
+      dataDir: options.dataDir !== undefined ? options.dataDir : null,
+      binaryPath: options.binaryPath !== undefined ? options.binaryPath : null,
+      reset: Boolean(options.reset)
+    });
   }
 
   getNoteSyncConfig(): Observable<NoteSyncServerConfig> {

@@ -44,6 +44,7 @@
         <module>kompile-cli-chat-contract</module>
         <module>kompile-cli-main</module>
         <module>kompile-cli-harness</module>
+        <module>kompile-cli-mobile-aot</module>
         <module>kompile-local-runtime</module>
     </modules>
 

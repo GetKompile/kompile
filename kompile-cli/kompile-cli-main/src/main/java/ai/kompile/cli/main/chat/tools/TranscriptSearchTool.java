@@ -267,13 +267,13 @@ public class TranscriptSearchTool implements CliTool {
                 return ToolResult.error("Error resolving transcript prefix: " + e.getMessage());
             }
             if (matches.isEmpty()) {
-                if (params.path("include_sources").asBoolean(false) || "all".equalsIgnoreCase(explicitSource)) {
+                if (shouldQuerySources(params)) {
                     ToolResult srcRead = readFromAnySource(sessionId, offset, limit);
                     if (srcRead != null) {
                         return srcRead;
                     }
                 }
-                if (params.path("include_peers").asBoolean(false) || "all".equalsIgnoreCase(explicitPeer)) {
+                if (shouldQueryPeers(params)) {
                     ToolResult peerRead = readFromAnyPeer(sessionId, offset, limit);
                     if (peerRead != null) {
                         return peerRead;
@@ -608,8 +608,35 @@ public class TranscriptSearchTool implements CliTool {
     }
 
     private static boolean shouldQuerySources(JsonNode params) {
-        return params.path("include_sources").asBoolean(false)
-                || !params.path("source").asText("").trim().isEmpty();
+        if (!params.path("source").asText("").trim().isEmpty()) {
+            return true;
+        }
+        if (params.has("include_sources")) {
+            return params.path("include_sources").asBoolean(false);
+        }
+        if (shouldQueryPeers(params)) {
+            return false;
+        }
+        return hasAutoTranscriptSources();
+    }
+
+    private static boolean hasAutoTranscriptSources() {
+        try {
+            Path home = KompileHome.homeDirectory().toPath();
+            if (!Files.isRegularFile(HarnessSourceConfig.configFile(home))) {
+                return false;
+            }
+            HarnessSourceConfig cfg = HarnessSourceConfig.load(home);
+            for (HarnessSourceConfig.SourceEntry se : cfg.sources.values()) {
+                if (se != null && se.enabled && se.autoIncludeInSearch && se.allowsRead()
+                        && se.componentSet().contains(HarnessComponent.TRANSCRIPTS)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall back to local-only when config cannot be read.
+        }
+        return false;
     }
 
     private void appendSourceTranscriptHits(JsonNode params, String query,

@@ -7,25 +7,34 @@ import { CommonModule } from '@angular/common';
 import { Component, Inject, OnDestroy, OnInit, Optional } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
-import { MAT_DIALOG_DATA, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
+import { MAT_DIALOG_DATA, MatDialog, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { Subscription } from 'rxjs';
 import {
+  WorkspaceFolderDialogComponent,
+  WorkspaceFolderDialogData,
+  WorkspaceFolderDialogResult
+} from '../workspace-folder-dialog/workspace-folder-dialog.component';
+import {
   AuthCredentialInfo,
   AuthLoginFlowSnapshot,
   AuthProviderStatus,
+  CliHarnessStatus,
   ErpConnectionStatus,
   HarnessAuthService,
   NoteSyncConnectionSummary,
-  ObsidianVaultStatus
+  ObsidianVaultStatus,
+  VendorChatSourceStatus
 } from './harness-auth.service';
 
-export type CliAuthDialogTab = 'llm' | 'integration' | 'obsidian' | 'erp';
+export type CliAuthDialogTab = 'llm' | 'harnesses' | 'integration' | 'obsidian' | 'erp';
 
 export interface CliAuthDialogData {
   provider?: string;
   tab?: CliAuthDialogTab;
+  /** Optional vendor/harness id (e.g. 'codex', 'agy', 'claude-code') to focus and pin to top of 3rd-Party Harnesses. */
+  harness?: string;
 }
 
 export interface CliAuthDialogResult {
@@ -49,7 +58,7 @@ export interface CliAuthDialogResult {
           <h2 mat-dialog-title>Provider Accounts &amp; Sign-In</h2>
           <p class="auth-subtitle">Backed directly by the local Kompile CLI credential store and native CLI logins.</p>
         </div>
-        <button mat-icon-button type="button" (click)="loadStatus()" [disabled]="loadingStatus"
+        <button mat-icon-button type="button" (click)="loadStatus(undefined, true)" [disabled]="loadingStatus"
           title="Refresh provider login status" aria-label="Refresh provider login status">
           <mat-icon>refresh</mat-icon>
         </button>
@@ -65,6 +74,10 @@ export interface CliAuthDialogResult {
           <button type="button" role="tab" data-testid="auth-tab-llm"
             [class.active]="activeTab === 'llm'" (click)="setTab('llm')">
             LLM Providers ({{ llmProviders.length }})
+          </button>
+          <button type="button" role="tab" data-testid="auth-tab-harnesses"
+            [class.active]="activeTab === 'harnesses'" (click)="setTab('harnesses')">
+            3rd-Party Harnesses ({{ installedHarnessCount }}/{{ harnesses.length }})
           </button>
           <button type="button" role="tab" data-testid="auth-tab-integration"
             [class.active]="activeTab === 'integration'" (click)="setTab('integration')">
@@ -110,6 +123,61 @@ export interface CliAuthDialogResult {
             <p *ngIf="provider.knownAccounts?.length" class="known-accounts">
               Known accounts: {{ provider.knownAccounts!.join(', ') }}
             </p>
+
+            <div class="auth-card harness-missing-banner" data-testid="provider-harness-missing"
+              *ngIf="provider.harnessCommand && provider.harnessInstalled === false">
+              <div class="detail-header">
+                <div>
+                  <h4>{{ provider.harnessCommand }} CLI not installed</h4>
+                  <p class="known-accounts">
+                    Install this 3rd-party harness under <code>{{ managedHarnessesRoot || '~/.kompile/harnesses' }}</code> or specify an existing install location below.
+                  </p>
+                </div>
+                <button mat-stroked-button color="primary" type="button" (click)="openHarnessTab()">
+                  Manage Harnesses
+                </button>
+              </div>
+            </div>
+
+            <!-- Direct CLI install location override for CLI-backed providers (e.g. Codex, Claude, Antigravity) -->
+            <div class="auth-card" *ngIf="provider.harnessCommand" data-testid="provider-install-location-card">
+              <div class="detail-header">
+                <div>
+                  <h4>{{ provider.harnessCommand }} CLI Install Location</h4>
+                  <p class="known-accounts" *ngIf="harnessForProvider(provider)?.binaryPath">
+                    Detected: <code>{{ harnessForProvider(provider)!.binaryPath }}</code>
+                  </p>
+                  <p class="known-accounts" *ngIf="!harnessForProvider(provider)?.binaryPath">
+                    Specify the <code>{{ provider.harnessCommand }}</code> executable or bin folder if it is not on PATH (Windows, WSL, npm/pnpm global bin, or custom install).
+                  </p>
+                </div>
+                <button mat-button type="button" (click)="openHarnessTab()">All Harnesses</button>
+              </div>
+              <div class="vendor-inline-input">
+                <input type="text" [name]="'providerHarnessBin_' + provider.id"
+                  [attr.data-testid]="'provider-binary-input-' + vendorKeyForProvider(provider)"
+                  [(ngModel)]="vendorBinaryInputs[vendorKeyForProvider(provider)]"
+                  placeholder="Auto-detect (e.g. C:\\Users\\you\\AppData\\Roaming\\npm or /custom/bin)"
+                  [disabled]="busy">
+                <button mat-stroked-button type="button"
+                  (click)="pickVendorPath(vendorKeyForProvider(provider), 'binary', provider.label)"
+                  [disabled]="busy">
+                  Browse…
+                </button>
+                <button mat-stroked-button color="primary" type="button"
+                  [attr.data-testid]="'provider-binary-save-' + vendorKeyForProvider(provider)"
+                  (click)="saveVendorPaths(vendorKeyForProvider(provider), provider.label)"
+                  [disabled]="busy">
+                  Save Path
+                </button>
+                <button mat-button type="button"
+                  *ngIf="harnessForProvider(provider)?.configuredBinaryPath"
+                  (click)="resetVendorPaths(vendorKeyForProvider(provider), provider.label)"
+                  [disabled]="busy">
+                  Reset
+                </button>
+              </div>
+            </div>
 
             <!-- OAuth Application Registration (client id / secret / tenant) -->
             <form class="auth-card" *ngIf="provider.clientRegistration as reg" (ngSubmit)="saveClientRegistration()"
@@ -277,6 +345,219 @@ export interface CliAuthDialogResult {
           </section>
         </div>
 
+        <!-- 3rd-Party CLI Harnesses Tab -->
+        <section class="standalone-section" *ngIf="activeTab === 'harnesses'" data-testid="harnesses-panel">
+          <div class="auth-card">
+            <div class="detail-header">
+              <div>
+                <h4>3rd-Party CLI Harnesses</h4>
+                <p class="known-accounts">
+                  Auto-probes PATH, npm/pnpm/bun/volta/scoop/WinGet/Homebrew, IDE extensions, and
+                  <code>{{ managedHarnessesRoot || '~/.kompile/harnesses' }}</code>. Specify any custom install or chat folder below to pull its metadata immediately.
+                </p>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <button mat-stroked-button type="button" data-testid="harnesses-probe-btn"
+                  (click)="loadStatus(undefined, true)" [disabled]="loadingStatus || busy">
+                  <mat-icon>travel_explore</mat-icon> Auto-Discover / Probe
+                </button>
+                <span class="status-pill" [class.connected]="installedHarnessCount > 0">
+                  {{ installedHarnessCount }}/{{ harnesses.length }} installed
+                </span>
+              </div>
+            </div>
+            <p *ngIf="harnessesWarning" class="auth-alert">{{ harnessesWarning }}</p>
+            <p *ngIf="!harnesses.length && !loadingStatus" class="known-accounts">
+              No 3rd-party harnesses reported by the Kompile CLI catalog.
+            </p>
+          </div>
+
+          <div class="auth-card harness-card" *ngFor="let h of orderedHarnesses; trackBy: trackHarness"
+            [class.focused-harness]="isFocusedHarness(h)"
+            [attr.data-testid]="'harness-card-' + h.command">
+            <div class="detail-header">
+              <div>
+                <h4>
+                  {{ h.displayName }}
+                  <code class="harness-cmd">{{ h.command }}</code>
+                  <span *ngIf="h.version" class="cred-badge">{{ h.version }}</span>
+                </h4>
+                <p *ngIf="h.description" class="known-accounts">{{ h.description }}</p>
+              </div>
+              <span class="status-pill"
+                [class.connected]="h.installed || h.desktopInstalled"
+                [class.missing]="!h.installed && !h.desktopInstalled">
+                {{ harnessStatusLabel(h) }}
+              </span>
+            </div>
+
+            <div class="harness-meta">
+              <div *ngIf="h.installed && h.binaryPath">
+                <small>Binary: <code>{{ h.binaryPath }}</code></small>
+              </div>
+              <div *ngIf="h.desktopAppPath">
+                <small>Desktop app: <code>{{ h.desktopAppPath }}</code></small>
+              </div>
+              <div *ngIf="!h.installed && !h.desktopAppPath && h.managedDir">
+                <small>Managed install dir: <code>{{ h.managedDir }}</code></small>
+              </div>
+              <div *ngIf="h.resolvedDataDir">
+                <small>
+                  Chat store: <code>{{ h.resolvedDataDir }}</code>
+                  <span *ngIf="h.chatStoreAvailable"> ({{ h.chatSessionCount ?? 0 }} chats)</span>
+                  <span *ngIf="h.chatStoreAvailable === false"> — not found</span>
+                </small>
+              </div>
+              <div *ngIf="h.sizeBytes > 0">
+                <small>Managed disk usage: <strong>{{ h.sizeFormatted || (h.sizeBytes + ' B') }}</strong></small>
+              </div>
+              <div *ngIf="h.loginHint">
+                <small>Sign-in command: <code>{{ h.loginHint }}</code></small>
+              </div>
+            </div>
+
+            <div class="vendor-paths-details" data-testid="vendor-paths-section">
+              <div class="vendor-paths-heading">
+                Custom install location &amp; chat paths (Windows, WSL, or non-standard location)
+                <span *ngIf="h.configuredBinaryPath || h.configuredDataDir" class="cred-badge active">Custom</span>
+              </div>
+              <div class="key-fields vendor-paths-form">
+                <label>
+                  CLI install location — executable or bin directory (optional)
+                  <div class="vendor-inline-input">
+                    <input type="text" [name]="'harnessBin_' + h.command"
+                      [attr.data-testid]="'vendor-binary-input-' + vendorKeyForHarness(h)"
+                      [(ngModel)]="vendorBinaryInputs[vendorKeyForHarness(h)]"
+                      placeholder="Auto-detect (e.g. C:\\Users\\you\\AppData\\Roaming\\npm or /custom/bin)"
+                      [disabled]="busy">
+                    <button mat-stroked-button type="button"
+                      (click)="pickVendorPath(vendorKeyForHarness(h), 'binary', h.displayName)"
+                      [disabled]="busy">
+                      Browse…
+                    </button>
+                  </div>
+                </label>
+                <label>
+                  Chat data directory (optional)
+                  <div class="vendor-inline-input">
+                    <input type="text" [name]="'harnessData_' + h.command"
+                      [attr.data-testid]="'vendor-data-input-' + vendorKeyForHarness(h)"
+                      [(ngModel)]="vendorDataInputs[vendorKeyForHarness(h)]"
+                      [placeholder]="h.resolvedDataDir || 'Auto-detect vendor chat store path'"
+                      [disabled]="busy">
+                    <button mat-stroked-button type="button"
+                      (click)="pickVendorPath(vendorKeyForHarness(h), 'data', h.displayName)"
+                      [disabled]="busy">
+                      Browse…
+                    </button>
+                  </div>
+                </label>
+                <div class="step-actions">
+                  <button mat-stroked-button color="primary" type="button"
+                    [attr.data-testid]="'vendor-paths-save-' + vendorKeyForHarness(h)"
+                    (click)="saveVendorPaths(vendorKeyForHarness(h), h.displayName)"
+                    [disabled]="busy">
+                    Save &amp; Probe Metadata
+                  </button>
+                  <button mat-button type="button"
+                    *ngIf="h.configuredBinaryPath || h.configuredDataDir"
+                    [attr.data-testid]="'vendor-paths-reset-' + vendorKeyForHarness(h)"
+                    (click)="resetVendorPaths(vendorKeyForHarness(h), h.displayName)"
+                    [disabled]="busy">
+                    Reset to Auto-Detect
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="step-actions">
+              <button mat-flat-button color="primary" type="button"
+                *ngIf="!h.installed && h.canInstall"
+                [attr.data-testid]="'harness-install-' + h.command"
+                (click)="installHarness(h, false)"
+                [disabled]="busy || harnessBusy[h.command]">
+                {{ harnessBusy[h.command] === 'install' ? 'Installing…' : 'Install' }}
+              </button>
+              <button mat-flat-button color="primary" type="button"
+                *ngIf="h.installed && h.canUpdate"
+                [attr.data-testid]="'harness-update-' + h.command"
+                (click)="updateHarness(h)"
+                [disabled]="busy || harnessBusy[h.command]">
+                {{ harnessBusy[h.command] === 'update' ? 'Updating…' : 'Update' }}
+              </button>
+              <button mat-stroked-button type="button"
+                *ngIf="h.installed && !h.managedByKompile && h.canInstall"
+                [attr.data-testid]="'harness-install-managed-' + h.command"
+                (click)="installHarness(h, true)"
+                [disabled]="busy || harnessBusy[h.command]">
+                {{ harnessBusy[h.command] === 'install' ? 'Installing…' : 'Install Kompile-Managed Copy' }}
+              </button>
+              <button mat-stroked-button color="warn" type="button"
+                *ngIf="h.canUninstall"
+                [attr.data-testid]="'harness-uninstall-' + h.command"
+                (click)="uninstallHarness(h)"
+                [disabled]="busy || harnessBusy[h.command]">
+                {{ harnessBusy[h.command] === 'uninstall' ? 'Removing…' : 'Uninstall' }}
+              </button>
+            </div>
+
+            <pre *ngIf="harnessOutput[h.command]?.length" class="harness-output">{{ harnessOutput[h.command].join('\n') }}</pre>
+          </div>
+
+          <div class="auth-card" *ngIf="extraVendorChatSources.length" data-testid="extra-vendor-chat-sources">
+            <div class="detail-header">
+              <div>
+                <h4>Other External Vendor Chat Stores (IDE &amp; Editor Sources)</h4>
+                <p class="known-accounts">
+                  Specify custom chat directories for Windows, portable IDE installs, or non-default locations
+                  <span *ngIf="vendorPathsFile">(saved in <code>{{ vendorPathsFile }}</code>)</span>.
+                </p>
+              </div>
+            </div>
+            <div class="cred-row vendor-source-row" *ngFor="let src of extraVendorChatSources; trackBy: trackVendorSource"
+              [attr.data-testid]="'vendor-source-' + src.vendorId">
+              <div class="vendor-source-body">
+                <div class="detail-header">
+                  <div>
+                    <strong>{{ src.displayName }}</strong>
+                    <code class="harness-cmd">{{ src.id }}</code>
+                  </div>
+                  <span class="status-pill" [class.connected]="src.available" [class.missing]="!src.available">
+                    {{ src.available ? (src.sessionCount + ' chat' + (src.sessionCount === 1 ? '' : 's')) : 'Not found' }}
+                  </span>
+                </div>
+                <small class="known-accounts" *ngIf="src.resolvedDataDir">
+                  Detected: <code>{{ src.resolvedDataDir }}</code>
+                </small>
+                <div class="vendor-inline-input">
+                  <input type="text" [name]="'extraVendorData_' + src.vendorId"
+                    [(ngModel)]="vendorDataInputs[src.vendorId]"
+                    [placeholder]="src.resolvedDataDir || 'Custom chat directory path'"
+                    [disabled]="busy">
+                  <button mat-stroked-button type="button"
+                    (click)="pickVendorPath(src.vendorId, 'data', src.displayName)"
+                    [disabled]="busy">
+                    Browse…
+                  </button>
+                  <button mat-stroked-button color="primary" type="button"
+                    [attr.data-testid]="'vendor-paths-save-' + src.vendorId"
+                    (click)="saveVendorPaths(src.vendorId, src.displayName)"
+                    [disabled]="busy">
+                    Save
+                  </button>
+                  <button mat-button type="button"
+                    *ngIf="src.configuredDataDir"
+                    [attr.data-testid]="'vendor-paths-reset-' + src.vendorId"
+                    (click)="resetVendorPaths(src.vendorId, src.displayName)"
+                    [disabled]="busy">
+                    Reset
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- Obsidian Vault Profiles Tab -->
         <section class="standalone-section" *ngIf="activeTab === 'obsidian'" data-testid="obsidian-vault-card">
           <div class="auth-card" *ngIf="obsidianVaults.length">
@@ -309,7 +590,12 @@ export interface CliAuthDialogResult {
               </label>
               <label>
                 Local vault directory path
-                <input type="text" name="obsVaultPath" [(ngModel)]="obsVaultPath" placeholder="/path/to/MyVault" [disabled]="busy">
+                <div class="vendor-inline-input">
+                  <input type="text" name="obsVaultPath" [(ngModel)]="obsVaultPath" placeholder="/path/to/MyVault" [disabled]="busy">
+                  <button mat-stroked-button type="button" (click)="pickObsidianVaultPath()" [disabled]="busy">
+                    Browse…
+                  </button>
+                </div>
               </label>
               <label>
                 Local REST API URL (optional)
@@ -511,6 +797,20 @@ export interface CliAuthDialogResult {
     .detail-status.connected { color: #2e7d32; }
     .status-pill { font-size: 0.75rem; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: rgba(158, 158, 158, 0.18); white-space: nowrap; }
     .status-pill.connected { background: rgba(46, 125, 50, 0.15); color: #2e7d32; }
+    .status-pill.missing { background: rgba(198, 40, 40, 0.14); color: var(--status-error-text, #c62828); }
+    .harness-missing-banner { border-color: rgba(245, 158, 11, 0.6); background: rgba(245, 158, 11, 0.08); }
+    .harness-cmd { font-size: 0.8rem; font-weight: 500; margin-left: 6px; padding: 1px 6px; border-radius: 4px; background: rgba(127, 127, 127, 0.12); }
+    .harness-meta { display: flex; flex-direction: column; gap: 3px; font-size: 0.8rem; color: var(--text-secondary, #6c757d); }
+    .harness-card.focused-harness { border-color: var(--color-primary, #1976d2); box-shadow: 0 0 0 2px rgba(25, 118, 210, 0.22); }
+    .harness-meta code { font-size: 0.78rem; word-break: break-all; }
+    .harness-output { margin: 0; padding: 8px 10px; border-radius: 6px; background: var(--bg-surface, rgba(127, 127, 127, 0.08)); font-size: 0.75rem; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+    .vendor-paths-details { border-top: 1px solid var(--border-color, #eee); padding-top: 8px; }
+    .vendor-paths-heading { font-size: 0.8rem; font-weight: 600; color: var(--text-secondary, #6c757d); display: flex; align-items: center; gap: 6px; }
+    .vendor-paths-form { margin-top: 8px; }
+    .vendor-source-row { align-items: stretch; }
+    .vendor-source-body { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+    .vendor-inline-input { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .vendor-inline-input input { flex: 1 1 240px; min-width: 0; }
     .known-accounts { margin: 0; font-size: 0.82rem; color: var(--text-secondary, #6c757d); }
     .auth-card { border: 1px solid var(--border-color, #dee2e6); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
     .auth-card h4 { margin: 0; font-size: 0.92rem; }
@@ -547,6 +847,15 @@ export interface CliAuthDialogResult {
 export class CliAuthDialogComponent implements OnInit, OnDestroy {
   activeTab: CliAuthDialogTab = 'llm';
   providers: AuthProviderStatus[] = [];
+  harnesses: CliHarnessStatus[] = [];
+  vendorChatSources: VendorChatSourceStatus[] = [];
+  managedHarnessesRoot = '';
+  vendorPathsFile = '';
+  harnessesWarning = '';
+  harnessBusy: Record<string, 'install' | 'update' | 'uninstall' | undefined> = {};
+  harnessOutput: Record<string, string[]> = {};
+  vendorBinaryInputs: Record<string, string> = {};
+  vendorDataInputs: Record<string, string> = {};
   erpSourceTypes: string[] = [];
   erpConnections: ErpConnectionStatus[] = [];
   obsidianVaults: ObsidianVaultStatus[] = [];
@@ -598,7 +907,8 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
   constructor(
     private readonly auth: HarnessAuthService,
     private readonly dialogRef: MatDialogRef<CliAuthDialogComponent, CliAuthDialogResult>,
-    @Optional() @Inject(MAT_DIALOG_DATA) private readonly data?: CliAuthDialogData
+    @Optional() @Inject(MAT_DIALOG_DATA) private readonly data?: CliAuthDialogData,
+    @Optional() private readonly dialogs?: MatDialog
   ) {}
 
   get llmProviders(): AuthProviderStatus[] {
@@ -613,11 +923,48 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
     return this.activeTab === 'integration' ? this.integrationProviders : this.llmProviders;
   }
 
+  get installedHarnessCount(): number {
+    return this.harnesses.filter(h => h.installed).length;
+  }
+
+  get focusedHarnessKey(): string {
+    return (this.data?.harness || '').trim().toLowerCase();
+  }
+
+  isFocusedHarness(harness: CliHarnessStatus): boolean {
+    const key = this.focusedHarnessKey;
+    if (!key) return false;
+    const vendor = this.vendorKeyForHarness(harness).toLowerCase();
+    const cmd = (harness.command || '').toLowerCase();
+    const id = (harness.id || '').toLowerCase();
+    return key === vendor || key === cmd || key === id
+      || (key === 'claude-code' && cmd === 'claude')
+      || (key === 'antigravity' && cmd === 'agy');
+  }
+
+  get orderedHarnesses(): CliHarnessStatus[] {
+    if (!this.focusedHarnessKey) return this.harnesses;
+    const matched = this.harnesses.filter(h => this.isFocusedHarness(h));
+    if (!matched.length) return this.harnesses;
+    return [...matched, ...this.harnesses.filter(h => !this.isFocusedHarness(h))];
+  }
+
+  get extraVendorChatSources(): VendorChatSourceStatus[] {
+    const harnessVendorIds = new Set(this.harnesses.map(h => this.vendorKeyForHarness(h)));
+    return this.vendorChatSources.filter(src => !harnessVendorIds.has(src.vendorId));
+  }
+
   ngOnInit(): void {
     if (this.data?.tab) {
       this.activeTab = this.data.tab;
+    } else if (this.data?.harness) {
+      this.activeTab = 'harnesses';
     }
-    this.loadStatus(this.data?.provider);
+    const cached = this.auth.getCachedStatus();
+    if (cached?.ok) {
+      this.applyStatusResponse(cached, this.data?.provider);
+    }
+    this.loadStatus(this.data?.provider, false);
     if (this.activeTab === 'obsidian') {
       this.loadNoteSyncConfig();
     }
@@ -632,6 +979,8 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
   }
 
   trackProvider(_: number, item: AuthProviderStatus): string { return item.id; }
+  trackHarness(_: number, item: CliHarnessStatus): string { return item.id || item.command; }
+  trackVendorSource(_: number, item: VendorChatSourceStatus): string { return item.vendorId || item.id; }
   trackCred(_: number, item: AuthCredentialInfo): string { return `${item.providerId}:${item.name}`; }
   trackObsidian(_: number, item: ObsidianVaultStatus): string { return item.name; }
   trackErp(_: number, item: ErpConnectionStatus): string { return `${item.sourceType}:${item.name}`; }
@@ -659,41 +1008,61 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
     }
   }
 
-  loadStatus(preferredProvider?: string): void {
+  loadStatus(preferredProvider?: string, forceRefresh = false): void {
     this.loadingStatus = true;
     this.error = '';
-    this.subs.add(this.auth.getStatus().subscribe({
+    this.subs.add(this.auth.getStatus(forceRefresh).subscribe({
       next: res => {
         this.loadingStatus = false;
         if (!res.ok) {
           this.error = res.error || 'Could not load authentication status.';
           return;
         }
-        this.providers = res.providers || [];
-        this.erpSourceTypes = res.erpSourceTypes || [];
-        this.erpConnections = res.erpConnections || [];
-        this.obsidianVaults = res.obsidianVaults || [];
-        if (!this.erpSourceType && this.erpSourceTypes.length) {
-          this.erpSourceType = this.erpSourceTypes[0];
-        }
-        const target = preferredProvider || this.selected?.id;
-        const matched = this.findMatchingProvider(target);
-        if (preferredProvider && matched && !this.data?.tab) {
-          this.activeTab = matched.category === 'integration' ? 'integration' : 'llm';
-        }
-        const list = this.visibleProviders;
-        const match = (matched && list.some(p => p.id === matched.id) ? matched : list[0]) || null;
-        if (match) {
-          this.applySelection(match, false);
-        } else {
-          this.selected = null;
-        }
+        this.applyStatusResponse(res, preferredProvider);
       },
       error: err => {
         this.loadingStatus = false;
         this.error = this.errorMessage(err, 'Could not load authentication status from Kompile CLI.');
       }
     }));
+  }
+
+  private applyStatusResponse(res: {
+    providers?: AuthProviderStatus[];
+    harnesses?: CliHarnessStatus[];
+    vendorChatSources?: VendorChatSourceStatus[];
+    managedHarnessesRoot?: string;
+    vendorPathsFile?: string;
+    harnessesWarning?: string;
+    erpSourceTypes?: string[];
+    erpConnections?: ErpConnectionStatus[];
+    obsidianVaults?: ObsidianVaultStatus[];
+  }, preferredProvider?: string): void {
+    this.providers = res.providers || [];
+    this.harnesses = res.harnesses || [];
+    this.vendorChatSources = res.vendorChatSources || [];
+    this.managedHarnessesRoot = res.managedHarnessesRoot || '';
+    this.vendorPathsFile = res.vendorPathsFile || '';
+    this.harnessesWarning = res.harnessesWarning || '';
+    this.syncVendorPathInputs();
+    this.erpSourceTypes = res.erpSourceTypes || [];
+    this.erpConnections = res.erpConnections || [];
+    this.obsidianVaults = res.obsidianVaults || [];
+    if (!this.erpSourceType && this.erpSourceTypes.length) {
+      this.erpSourceType = this.erpSourceTypes[0];
+    }
+    const target = preferredProvider || this.selected?.id;
+    const matched = this.findMatchingProvider(target);
+    if (preferredProvider && matched && !this.data?.tab) {
+      this.activeTab = matched.category === 'integration' ? 'integration' : 'llm';
+    }
+    const list = this.visibleProviders;
+    const match = (matched && list.some(p => p.id === matched.id) ? matched : list[0]) || null;
+    if (match) {
+      this.applySelection(match, false);
+    } else {
+      this.selected = null;
+    }
   }
 
   selectProvider(provider: AuthProviderStatus): void {
@@ -1041,6 +1410,254 @@ export class CliAuthDialogComponent implements OnInit, OnDestroy {
       error: err => {
         this.busy = false;
         this.error = this.errorMessage(err, `NoteSync ${op} failed for connection #${conn.id}.`);
+      }
+    }));
+  }
+
+  openHarnessTab(): void {
+    this.setTab('harnesses');
+  }
+
+  harnessStatusLabel(harness: CliHarnessStatus): string {
+    if (!harness.installed) {
+      return harness.desktopInstalled || harness.installLocation === 'desktop-app'
+        ? 'Desktop App'
+        : 'Not Installed';
+    }
+    if (harness.installLocation === 'custom') {
+      return 'Custom Path';
+    }
+    return harness.managedByKompile ? 'Kompile-Managed' : 'System PATH';
+  }
+
+  vendorKeyForHarness(harness: CliHarnessStatus): string {
+    if (harness.vendorId) return harness.vendorId;
+    return harness.command === 'claude' ? 'claude-code' : harness.command;
+  }
+
+  vendorKeyForProvider(provider: AuthProviderStatus): string {
+    const cmd = (provider.harnessCommand || '').trim().toLowerCase();
+    return cmd === 'claude' ? 'claude-code' : cmd;
+  }
+
+  harnessForProvider(provider: AuthProviderStatus): CliHarnessStatus | null {
+    const cmd = (provider.harnessCommand || '').trim().toLowerCase();
+    if (!cmd) return null;
+    return this.harnesses.find(h => (h.command || '').toLowerCase() === cmd) || null;
+  }
+
+  pickVendorPath(vendorId: string, kind: 'binary' | 'data', label?: string): void {
+    if (!this.dialogs || this.busy) return;
+    const current = kind === 'binary'
+      ? (this.vendorBinaryInputs[vendorId] || '')
+      : (this.vendorDataInputs[vendorId] || '');
+    const ref = this.dialogs.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          includeHidden: true,
+          initialPath: current.trim() || undefined,
+          title: kind === 'binary'
+            ? `Select ${label || vendorId} Install Directory`
+            : `Select ${label || vendorId} Chat Data Directory`,
+          subtitle: kind === 'binary'
+            ? 'Choose the folder containing the CLI executable (you can also append the exact executable filename after selecting).'
+            : 'Choose the folder where this vendor stores its local chat sessions.',
+          confirmLabel: 'Select Folder'
+        }
+      }
+    );
+    this.subs.add(ref.afterClosed().subscribe(result => {
+      if (!result?.path) return;
+      if (kind === 'binary') {
+        this.vendorBinaryInputs[vendorId] = result.path;
+      } else {
+        this.vendorDataInputs[vendorId] = result.path;
+      }
+    }));
+  }
+
+  pickObsidianVaultPath(): void {
+    if (!this.dialogs || this.busy) return;
+    const ref = this.dialogs.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          includeHidden: false,
+          initialPath: this.obsVaultPath.trim() || undefined,
+          title: 'Select Obsidian Vault Directory',
+          subtitle: 'Choose your local Obsidian vault folder on this host.',
+          confirmLabel: 'Select Vault Folder'
+        }
+      }
+    );
+    this.subs.add(ref.afterClosed().subscribe(result => {
+      if (result?.path) {
+        this.obsVaultPath = result.path;
+      }
+    }));
+  }
+
+  private syncVendorPathInputs(): void {
+    const nextBin: Record<string, string> = {};
+    const nextData: Record<string, string> = {};
+    for (const h of this.harnesses) {
+      const key = this.vendorKeyForHarness(h);
+      nextBin[key] = h.configuredBinaryPath || '';
+      nextData[key] = h.configuredDataDir || '';
+    }
+    for (const src of this.vendorChatSources) {
+      if (nextData[src.vendorId] === undefined) {
+        nextData[src.vendorId] = src.configuredDataDir || '';
+      }
+      if (nextBin[src.vendorId] === undefined && src.configuredBinaryPath) {
+        nextBin[src.vendorId] = src.configuredBinaryPath;
+      }
+    }
+    this.vendorBinaryInputs = nextBin;
+    this.vendorDataInputs = nextData;
+  }
+
+  saveVendorPaths(vendorId: string, label: string): void {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    const dataDir = (this.vendorDataInputs[vendorId] || '').trim();
+    const binaryPath = this.vendorBinaryInputs[vendorId] !== undefined
+      ? (this.vendorBinaryInputs[vendorId] || '').trim()
+      : undefined;
+    this.subs.add(this.auth.saveVendorPaths({
+      vendor: vendorId,
+      dataDir,
+      binaryPath
+    }).subscribe({
+      next: res => {
+        this.busy = false;
+        if (!res.ok) {
+          this.error = res.error || res.message || `Could not save custom paths for ${label}.`;
+          return;
+        }
+        this.changed = true;
+        this.notice = res.message || `Saved custom paths for ${label}.`;
+        this.loadStatus(undefined, true);
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, `Could not save custom paths for ${label}.`);
+      }
+    }));
+  }
+
+  resetVendorPaths(vendorId: string, label: string): void {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.saveVendorPaths({ vendor: vendorId, reset: true }).subscribe({
+      next: res => {
+        this.busy = false;
+        if (!res.ok) {
+          this.error = res.error || res.message || `Could not reset custom paths for ${label}.`;
+          return;
+        }
+        this.changed = true;
+        this.notice = res.message || `Reset custom paths for ${label} to auto-detect.`;
+        this.loadStatus(undefined, true);
+      },
+      error: err => {
+        this.busy = false;
+        this.error = this.errorMessage(err, `Could not reset custom paths for ${label}.`);
+      }
+    }));
+  }
+
+  installHarness(harness: CliHarnessStatus, force = false): void {
+    if (this.busy || this.harnessBusy[harness.command]) return;
+    this.busy = true;
+    this.harnessBusy = { ...this.harnessBusy, [harness.command]: 'install' };
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.installHarness(harness.command, force).subscribe({
+      next: res => {
+        this.busy = false;
+        this.harnessBusy = { ...this.harnessBusy, [harness.command]: undefined };
+        if (res.output?.length) {
+          this.harnessOutput = { ...this.harnessOutput, [harness.command]: res.output };
+        }
+        if (!res.ok) {
+          this.error = res.error || res.message || `Could not install ${harness.displayName}.`;
+          return;
+        }
+        this.changed = true;
+        this.notice = res.message || `Installed ${harness.displayName}.`;
+        this.loadStatus();
+      },
+      error: err => {
+        this.busy = false;
+        this.harnessBusy = { ...this.harnessBusy, [harness.command]: undefined };
+        this.error = this.errorMessage(err, `Could not install ${harness.displayName}.`);
+      }
+    }));
+  }
+
+  updateHarness(harness: CliHarnessStatus): void {
+    if (this.busy || this.harnessBusy[harness.command]) return;
+    this.busy = true;
+    this.harnessBusy = { ...this.harnessBusy, [harness.command]: 'update' };
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.updateHarness(harness.command).subscribe({
+      next: res => {
+        this.busy = false;
+        this.harnessBusy = { ...this.harnessBusy, [harness.command]: undefined };
+        if (res.output?.length) {
+          this.harnessOutput = { ...this.harnessOutput, [harness.command]: res.output };
+        }
+        if (!res.ok) {
+          this.error = res.error || res.message || `Could not update ${harness.displayName}.`;
+          return;
+        }
+        this.changed = true;
+        this.notice = res.message || `Updated ${harness.displayName}.`;
+        this.loadStatus();
+      },
+      error: err => {
+        this.busy = false;
+        this.harnessBusy = { ...this.harnessBusy, [harness.command]: undefined };
+        this.error = this.errorMessage(err, `Could not update ${harness.displayName}.`);
+      }
+    }));
+  }
+
+  uninstallHarness(harness: CliHarnessStatus): void {
+    if (this.busy || this.harnessBusy[harness.command]) return;
+    this.busy = true;
+    this.harnessBusy = { ...this.harnessBusy, [harness.command]: 'uninstall' };
+    this.error = '';
+    this.notice = '';
+    this.subs.add(this.auth.uninstallHarness(harness.command).subscribe({
+      next: res => {
+        this.busy = false;
+        this.harnessBusy = { ...this.harnessBusy, [harness.command]: undefined };
+        if (!res.ok) {
+          this.error = res.error || res.message || `Could not uninstall ${harness.displayName}.`;
+          return;
+        }
+        this.changed = true;
+        this.notice = res.message || `Removed Kompile-managed ${harness.displayName}.`;
+        this.loadStatus();
+      },
+      error: err => {
+        this.busy = false;
+        this.harnessBusy = { ...this.harnessBusy, [harness.command]: undefined };
+        this.error = this.errorMessage(err, `Could not uninstall ${harness.displayName}.`);
       }
     }));
   }

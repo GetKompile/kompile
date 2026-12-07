@@ -526,12 +526,63 @@ class OAuthProviderFlowsTest {
     }
 
     @Test
+    void openAiCodexLoginAndRefreshUseDefaultPublicClientIdWithoutPrompting() throws Throwable {
+        withoutConfiguredClients(OpenAiCodexOAuthFlow.CLIENT_ID_ENV, () -> {
+            QueueTransport transport = new QueueTransport(
+                    json(200, """
+                            {"device_auth_id":"device-id","user_code":"USER-CODE","interval":0}
+                            """),
+                    json(200, """
+                            {"authorization_code":"authorization-code","code_verifier":"server-verifier"}
+                            """),
+                    json(200, """
+                            {"access_token":"%s","refresh_token":"refresh-1","expires_in":3600}
+                            """.formatted(openAiJwt("account-default"))),
+                    json(200, """
+                            {"access_token":"%s","refresh_token":"refresh-2","expires_in":3600}
+                            """.formatted(openAiJwt("account-default"))));
+            OAuthProviderFlow.Interaction noPromptInteraction = new OAuthProviderFlow.Interaction() {
+                @Override
+                public void info(String message) {
+                }
+
+                @Override
+                public void authorizationUrl(URI url, String instructions) {
+                }
+
+                @Override
+                public void deviceCode(String userCode, URI verificationUri, Integer intervalSeconds, Integer timeoutSeconds) {
+                }
+
+                @Override
+                public String prompt(String label) {
+                    throw new AssertionError("OpenAI Codex must not prompt for a client id: " + label);
+                }
+            };
+            OpenAiCodexOAuthFlow flow = new OpenAiCodexOAuthFlow(transport, immediatePoller(), null);
+
+            ManagedCredential credential = flow.login(
+                    new OAuthProviderFlow.LoginOptions("device", false, null, null),
+                    noPromptInteraction);
+            assertEquals("account-default", credential.getMetadata("accountId"));
+            assertTrue(transport.requests.get(0).body().contains(OpenAiCodexOAuthFlow.DEFAULT_CLIENT_ID),
+                    transport.requests.get(0).body());
+            assertTrue(transport.requests.get(2).body().contains("client_id=" + OpenAiCodexOAuthFlow.DEFAULT_CLIENT_ID),
+                    transport.requests.get(2).body());
+
+            ManagedCredential refreshed = flow.refresh(credential);
+            assertEquals("refresh-2", refreshed.getRefresh());
+            assertTrue(transport.requests.get(3).body().contains("client_id=" + OpenAiCodexOAuthFlow.DEFAULT_CLIENT_ID),
+                    transport.requests.get(3).body());
+        });
+    }
+
+    @Test
     void publicClientFlowsRequireAConfiguredClientId() throws Throwable {
         OAuthSupport.HttpTransport noHttp = request -> {
             throw new AssertionError("no HTTP before a client id exists");
         };
         Map<String, OAuthProviderFlow> flows = Map.of(
-                OpenAiCodexOAuthFlow.CLIENT_ID_ENV, new OpenAiCodexOAuthFlow(noHttp, immediatePoller(), null),
                 XaiOAuthFlow.CLIENT_ID_ENV, new XaiOAuthFlow(noHttp, immediatePoller(), null),
                 RadiusOAuthFlow.CLIENT_ID_ENV, new RadiusOAuthFlow(noHttp, immediatePoller(), null));
         for (Map.Entry<String, OAuthProviderFlow> entry : flows.entrySet()) {

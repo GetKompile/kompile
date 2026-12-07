@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.common.chat.aggregate;
 
+import ai.kompile.cli.common.metrics.ToolJournalFiles;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -69,6 +70,9 @@ public class ChatTranscriptRetention {
     private static final String PACK_NAME = "files.tar.gz";
     private static final String PACK_TEMPORARY = PACK_NAME + ".tmp";
     private static final String UNPACK_TEMPORARY = "files.unpack.tmp";
+    private static final long EXCLUSIVE_LOCK_WAIT_MS = 1500L;
+
+    private enum RetireOutcome { RETIRED, PROTECTED, ALREADY_GONE }
 
     private final Policy policy;
 
@@ -87,14 +91,13 @@ public class ChatTranscriptRetention {
         try {
             safe(root);
             if (dryRun) return applyLocked(root, true);
-            Path lockPath = root.resolve(".retention.lock");
-            safe(lockPath);
-            try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                 FileLock lock = channel.tryLock()) {
-                if (lock == null) throw new IOException("Another retention operation is running");
+            // Serialize maintenance passes via .maintenance.lock so the read-only directory
+            // scan never blocks active chat sessions; acquire exclusive .retention.lock only
+            // briefly per retired/recovered session.
+            return ToolJournalFiles.exclusiveMaintenance(root, "Another retention operation is running", () -> {
                 recover(root);
                 return applyLocked(root, false);
-            }
+            });
         } catch (IOException | OverlappingFileLockException e) {
             log.warn("Conversation retention skipped: {}", e.getMessage());
             return new Result(0, 0, 0, List.of(), 0, 0, 0, List.of(e.getMessage()));
@@ -121,21 +124,35 @@ public class ChatTranscriptRetention {
         for (String id : ids) {
             if (!safeId(id)) continue;
             List<Path> paths = artifacts(root, id);
-            long bytes = 0, modified = 0;
+            long bytes = 0, budgetBytes = 0, modified = 0;
+            Path scratchDir = root.resolve(id).resolve("tmp");
             for (Path path : paths) {
-                bytes += size(path);
+                long pathBytes = size(path);
+                bytes += pathBytes;
+                // Disposable per-session scratch (conversations/<id>/tmp) is managed by
+                // SessionTmpGcTarget; counting it against the transcript size cap would
+                // let one session's scratch files evict unrelated idle conversations.
+                long scratchBytes = path.equals(root.resolve(id)) && Files.isDirectory(scratchDir, NOFOLLOW_LINKS)
+                        ? size(scratchDir) : 0;
+                budgetBytes += Math.max(0L, pathBytes - scratchBytes);
                 modified = Math.max(modified, lastModified(path));
             }
-            sessions.add(new Session(id, root.resolve(id + ".txt"), paths, bytes, modified));
+            boolean isProtected = Files.exists(root.resolve(id + ".pinned"), NOFOLLOW_LINKS)
+                    || active.contains(id) || publisherAlive(root, id);
+            sessions.add(new Session(id, root.resolve(id + ".txt"), paths, bytes, budgetBytes, modified, isProtected));
         }
         sessions.sort(Comparator.comparingLong(Session::modified).thenComparing(Session::id));
         Map<String, Integer> counts = new HashMap<>();
-        long total = 0;
+        long initialBytes = 0;
+        long retirableBytes = 0;
         for (Session session : sessions) {
-            counts.merge(source(session.id), 1, Integer::sum);
-            total += session.bytes;
+            initialBytes += session.bytes;
+            if (!session.initiallyProtected) {
+                counts.merge(source(session.id), 1, Integer::sum);
+                retirableBytes += session.budgetBytes;
+            }
         }
-        long initialBytes = total, archivedBytes = 0;
+        long archivedBytes = 0;
         int byAge = 0, byCount = 0, bySize = 0, protectedCount = 0;
         List<File> retired = new ArrayList<>();
         List<String> failures = new ArrayList<>();
@@ -144,39 +161,109 @@ public class ChatTranscriptRetention {
         for (Session session : sessions) {
             boolean aged = session.modified < cutoff;
             boolean counted = policy.maxFilesPerSource > 0
-                    && counts.get(source(session.id)) > policy.maxFilesPerSource;
-            boolean sized = policy.maxTotalBytes > 0 && total > policy.maxTotalBytes;
+                    && counts.getOrDefault(source(session.id), 0) > policy.maxFilesPerSource;
+            boolean sized = policy.maxTotalBytes > 0 && retirableBytes > policy.maxTotalBytes;
             if (!aged && !counted && !sized) continue;
-            if (Files.exists(root.resolve(session.id + ".pinned"), NOFOLLOW_LINKS)
+            if (session.initiallyProtected
+                    || Files.exists(root.resolve(session.id + ".pinned"), NOFOLLOW_LINKS)
                     || active.contains(session.id) || publisherAlive(root, session.id)) {
                 protectedCount++;
+                if (!session.initiallyProtected) {
+                    retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
+                    counts.merge(source(session.id), -1, Integer::sum);
+                }
                 continue;
             }
-            // Reuse the stable writer-lock inode used by TranscriptLogScope. Holding it
-            // until every move completes prevents a normal CLI resume from racing cleanup.
-            Path writer = writerLock(root, session.id);
-            safe(writer);
-            if (!dryRun) Files.createDirectories(writer.getParent());
-            try (FileChannel channel = dryRun && !Files.exists(writer, NOFOLLOW_LINKS) ? null
-                    : FileChannel.open(writer, dryRun ? new OpenOption[]{StandardOpenOption.WRITE}
-                    : new OpenOption[]{StandardOpenOption.CREATE, StandardOpenOption.WRITE});
-                 FileLock lock = channel == null ? null : channel.tryLock()) {
-                if (channel != null && lock == null) { protectedCount++; continue; }
-                if (activeSessions(root).contains(session.id) || publisherAlive(root, session.id)
-                        || Files.exists(root.resolve(session.id + ".pinned"), NOFOLLOW_LINKS)) {
-                    protectedCount++; continue;
+            if (dryRun) {
+                // Reuse the stable writer-lock inode used by TranscriptLogScope without creating
+                // any lock files on dry run.
+                Path writer = writerLock(root, session.id);
+                safe(writer);
+                try (FileChannel channel = !Files.exists(writer, NOFOLLOW_LINKS) ? null
+                        : FileChannel.open(writer, StandardOpenOption.WRITE);
+                     FileLock lock = channel == null ? null : channel.tryLock()) {
+                    if (channel != null && lock == null) {
+                        protectedCount++;
+                        retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
+                        counts.merge(source(session.id), -1, Integer::sum);
+                        continue;
+                    }
+                    if (activeSessions(root).contains(session.id) || publisherAlive(root, session.id)
+                            || Files.exists(root.resolve(session.id + ".pinned"), NOFOLLOW_LINKS)) {
+                        protectedCount++;
+                        retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
+                        counts.merge(source(session.id), -1, Integer::sum);
+                        continue;
+                    }
+                    retired.add(session.transcript.toFile());
+                    archivedBytes += session.bytes;
+                    retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
+                    counts.merge(source(session.id), -1, Integer::sum);
+                    if (aged) byAge++; else if (counted) byCount++; else bySize++;
+                } catch (OverlappingFileLockException busy) {
+                    protectedCount++;
+                    retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
+                    counts.merge(source(session.id), -1, Integer::sum);
+                } catch (IOException failure) {
+                    log.warn("Could not retire conversation {}: {}", session.id, failure.getMessage());
+                    failures.add(session.id + ": " + failure.getMessage());
                 }
-                if (!dryRun) archive(root, session);
-                retired.add(session.transcript.toFile());
-                archivedBytes += session.bytes;
-                total -= session.bytes;
-                counts.merge(source(session.id), -1, Integer::sum);
-                if (aged) byAge++; else if (counted) byCount++; else bySize++;
-            } catch (OverlappingFileLockException busy) {
-                protectedCount++;
-            } catch (IOException failure) {
-                log.warn("Could not retire conversation {}: {}", session.id, failure.getMessage());
-                failures.add(session.id + ": " + failure.getMessage());
+                continue;
+            }
+            // Acquire exclusive .retention.lock only for this single session's archive moves
+            // so concurrent active chat sessions can interleave cleanly between sessions.
+            try {
+                RetireOutcome outcome = ToolJournalFiles.exclusiveRetention(root, EXCLUSIVE_LOCK_WAIT_MS,
+                        "Another retention operation is running", () -> {
+                            Path writer = writerLock(root, session.id);
+                            safe(writer);
+                            Files.createDirectories(writer.getParent());
+                            try (FileChannel channel = FileChannel.open(writer, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                                 FileLock lock = channel.tryLock()) {
+                                if (lock == null) return RetireOutcome.PROTECTED;
+                                if (activeSessions(root).contains(session.id) || publisherAlive(root, session.id)
+                                        || Files.exists(root.resolve(session.id + ".pinned"), NOFOLLOW_LINKS)) {
+                                    return RetireOutcome.PROTECTED;
+                                }
+                                List<Path> currentPaths = artifacts(root, session.id);
+                                if (currentPaths.isEmpty()) return RetireOutcome.ALREADY_GONE;
+                                long currentModified = shallowLastModified(currentPaths);
+                                if (currentModified > session.modified) {
+                                    // Session received a write after the unlocked scan; skip it on this pass.
+                                    return RetireOutcome.PROTECTED;
+                                }
+                                Session refreshed = new Session(session.id, session.transcript, currentPaths,
+                                        session.bytes, session.budgetBytes, session.modified, false);
+                                try {
+                                    archive(root, refreshed);
+                                    return RetireOutcome.RETIRED;
+                                } catch (IOException archiveFailure) {
+                                    log.warn("Could not retire conversation {}: {}", session.id, archiveFailure.getMessage());
+                                    failures.add(session.id + ": " + archiveFailure.getMessage());
+                                    return RetireOutcome.ALREADY_GONE;
+                                }
+                            } catch (OverlappingFileLockException busy) {
+                                return RetireOutcome.PROTECTED;
+                            }
+                        });
+                if (outcome == RetireOutcome.PROTECTED) {
+                    protectedCount++;
+                    retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
+                    counts.merge(source(session.id), -1, Integer::sum);
+                } else if (outcome == RetireOutcome.RETIRED) {
+                    retired.add(session.transcript.toFile());
+                    archivedBytes += session.bytes;
+                    retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
+                    counts.merge(source(session.id), -1, Integer::sum);
+                    if (aged) byAge++; else if (counted) byCount++; else bySize++;
+                } else {
+                    retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
+                    counts.merge(source(session.id), -1, Integer::sum);
+                }
+            } catch (IOException retentionBusy) {
+                // Propagate retention-lock contention out of applyLocked instead of stalling
+                // once per remaining candidate session.
+                throw retentionBusy;
             }
         }
         return new Result(byAge, byCount, bySize, List.copyOf(retired), archivedBytes,
@@ -302,30 +389,41 @@ public class ChatTranscriptRetention {
         Path trash = root.resolve(".trash");
         safe(trash);
         if (!Files.isDirectory(trash, NOFOLLOW_LINKS)) return;
+        List<Path> pendingManifests = new ArrayList<>();
         try (Stream<Path> paths = Files.walk(trash, 3)) {
             for (Path path : paths.filter(p -> p.getFileName().toString().equals("manifest.json")
                     && Files.isRegularFile(p, NOFOLLOW_LINKS)).toList()) {
                 JsonNode manifest = JsonUtils.standardMapper().readTree(path.toFile());
                 if (manifest.path("complete").asBoolean(false) || manifest.path("restoring").asBoolean(false)) continue;
-                String id = manifest.path("sessionId").asText();
-                if (!safeId(id) || activeSessions(root).contains(id) || publisherAlive(root, id)
-                        || Files.exists(root.resolve(id + ".pinned"), NOFOLLOW_LINKS)) continue;
-                List<String> relative = new ArrayList<>();
-                manifest.path("paths").forEach(n -> relative.add(n.asText()));
-                // Only paths originally owned by this ID may be recovered.
-                for (String name : relative) {
-                    if (!ownedPath(id, name)) throw new IOException("Invalid archive manifest");
-                }
-                Path writer = writerLock(root, id);
-                safe(writer); Files.createDirectories(writer.getParent());
-                try (FileChannel channel = FileChannel.open(writer, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                     FileLock lock = channel.tryLock()) {
-                    if (lock == null) continue;
-                    finishArchive(root, path.getParent(), id, relative);
-                    ((com.fasterxml.jackson.databind.node.ObjectNode) manifest).put("complete", true);
-                    writeManifest(path, manifest);
-                } catch (OverlappingFileLockException busy) { /* active local writer */ }
+                pendingManifests.add(path);
             }
+        }
+        for (Path path : pendingManifests) {
+            JsonNode manifest = JsonUtils.standardMapper().readTree(path.toFile());
+            if (manifest.path("complete").asBoolean(false) || manifest.path("restoring").asBoolean(false)) continue;
+            String id = manifest.path("sessionId").asText();
+            if (!safeId(id)) continue;
+            List<String> relative = new ArrayList<>();
+            manifest.path("paths").forEach(n -> relative.add(n.asText()));
+            // Only paths originally owned by this ID may be recovered.
+            for (String name : relative) {
+                if (!ownedPath(id, name)) throw new IOException("Invalid archive manifest");
+            }
+            ToolJournalFiles.exclusiveRetention(root, EXCLUSIVE_LOCK_WAIT_MS,
+                    "Another retention operation is running", () -> {
+                        if (activeSessions(root).contains(id) || publisherAlive(root, id)
+                                || Files.exists(root.resolve(id + ".pinned"), NOFOLLOW_LINKS)) return null;
+                        Path writer = writerLock(root, id);
+                        safe(writer); Files.createDirectories(writer.getParent());
+                        try (FileChannel channel = FileChannel.open(writer, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                             FileLock lock = channel.tryLock()) {
+                            if (lock == null) return null;
+                            finishArchive(root, path.getParent(), id, relative);
+                            ((com.fasterxml.jackson.databind.node.ObjectNode) manifest).put("complete", true);
+                            writeManifest(path, manifest);
+                        } catch (OverlappingFileLockException busy) { /* active local writer */ }
+                        return null;
+                    });
         }
     }
 
@@ -336,13 +434,9 @@ public class ChatTranscriptRetention {
         Path root = conversationsDir.toPath().toAbsolutePath().normalize();
         Path trash = root.resolve(".trash"); safe(trash);
         if (!Files.isDirectory(trash, NOFOLLOW_LINKS)) return 0;
-        Path lockPath = root.resolve(".retention.lock"); safe(lockPath);
         if (dryRun) return purgeUnlocked(trash, grace, true);
-        try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-             FileLock lock = channel.tryLock()) {
-            if (lock == null) throw new IOException("Another retention operation is running");
-            return purgeUnlocked(trash, grace, false);
-        } catch (OverlappingFileLockException busy) { throw new IOException("Retention is running", busy); }
+        return ToolJournalFiles.exclusiveMaintenance(root, "Another retention operation is running",
+                () -> ToolJournalFiles.sharedRetention(root, false, () -> purgeUnlocked(trash, grace, false)));
     }
 
     private static long purgeUnlocked(Path trash, Duration grace, boolean dryRun) throws IOException {
@@ -390,64 +484,89 @@ public class ChatTranscriptRetention {
         Path root = conversationsDir.toPath().toAbsolutePath().normalize();
         Path tombstone = root.resolve(".retired").resolve(id); safe(tombstone);
         if (!Files.isRegularFile(tombstone, NOFOLLOW_LINKS)) throw new IOException("No retired session: " + id);
-        Path lockPath = root.resolve(".retention.lock"); safe(lockPath);
-        try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-             FileLock lock = channel.tryLock()) {
-            if (lock == null || activeSessions(root).contains(id)) throw new IOException("Session or retention is active");
-            Path directory = root.resolve(Files.readString(tombstone).strip()).normalize();
-            if (!directory.startsWith(root.resolve(".trash").resolve(id))) throw new IOException("Invalid archive pointer");
-            safe(directory);
-            Path manifestPath = directory.resolve("manifest.json"); safe(manifestPath);
-            var manifest = JsonUtils.standardMapper().readTree(manifestPath.toFile());
-            if (manifest == null || !manifest.isObject() || !id.equals(manifest.path("sessionId").asText()))
-                throw new IOException("Invalid restore manifest");
-            boolean resuming = manifest.path("restoring").asBoolean(false);
-            List<String> names = new ArrayList<>();
-            manifest.path("paths").forEach(n -> names.add(n.asText()));
-            names.sort(Comparator.comparing(name -> name.equals(id + ".txt"))); // publish listing last on restore
-            Path pack = directory.resolve(PACK_NAME); safe(pack);
-            if (manifest.path("packed").asBoolean(false)) {
-                // Refuse cheaply before decompressing: a packed archive is never mid-restore.
+        ToolJournalFiles.exclusiveMaintenance(root, "Session or retention is active", () -> {
+            // Phase 1: unpack any gzipped archive under shared .retention.lock so active chat
+            // sessions are never blocked during decompression.
+            Path directory = ToolJournalFiles.sharedRetention(root, false, () -> {
+                if (activeSessions(root).contains(id)) throw new IOException("Session or retention is active");
+                Path dir = root.resolve(Files.readString(tombstone).strip()).normalize();
+                if (!dir.startsWith(root.resolve(".trash").resolve(id))) throw new IOException("Invalid archive pointer");
+                safe(dir);
+                Path manifestPath = dir.resolve("manifest.json"); safe(manifestPath);
+                var manifest = JsonUtils.standardMapper().readTree(manifestPath.toFile());
+                if (manifest == null || !manifest.isObject() || !id.equals(manifest.path("sessionId").asText()))
+                    throw new IOException("Invalid restore manifest");
+                List<String> names = new ArrayList<>();
+                manifest.path("paths").forEach(n -> names.add(n.asText()));
+                Path pack = dir.resolve(PACK_NAME); safe(pack);
+                if (manifest.path("packed").asBoolean(false)) {
+                    // Refuse cheaply before decompressing: a packed archive is never mid-restore.
+                    for (String name : names) {
+                        if (!ownedPath(id, name)) throw new IOException("Invalid restore path");
+                        Path original = root.resolve(name); safe(original);
+                        if (Files.exists(original, NOFOLLOW_LINKS)) throw new IOException("Restore would overwrite: " + name);
+                    }
+                    unpack(dir, manifest);
+                    ObjectNode unpacked = (ObjectNode) manifest;
+                    unpacked.put("packed", false);
+                    unpacked.remove(List.of("packSha256", "packedBytes", "packEntries"));
+                    writeManifest(manifestPath, unpacked);
+                }
+                // Either just unpacked, or a stale leftover from an interrupted pack: files/ is authoritative now.
+                Files.deleteIfExists(pack);
+                return dir;
+            });
+
+            // Phase 2: briefly hold exclusive .retention.lock only for the atomic move-back and tombstone removal.
+            ToolJournalFiles.exclusiveRetention(root, EXCLUSIVE_LOCK_WAIT_MS, "Session or retention is active", () -> {
+                if (activeSessions(root).contains(id)) throw new IOException("Session or retention is active");
+                Path manifestPath = directory.resolve("manifest.json"); safe(manifestPath);
+                var manifest = JsonUtils.standardMapper().readTree(manifestPath.toFile());
+                if (manifest == null || !manifest.isObject() || !id.equals(manifest.path("sessionId").asText()))
+                    throw new IOException("Invalid restore manifest");
+                boolean resuming = manifest.path("restoring").asBoolean(false);
+                List<String> names = new ArrayList<>();
+                manifest.path("paths").forEach(n -> names.add(n.asText()));
+                names.sort(Comparator.comparing(name -> name.equals(id + ".txt"))); // publish listing last on restore
                 for (String name : names) {
                     if (!ownedPath(id, name)) throw new IOException("Invalid restore path");
                     Path original = root.resolve(name); safe(original);
-                    if (Files.exists(original, NOFOLLOW_LINKS)) throw new IOException("Restore would overwrite: " + name);
+                    Path archived = directory.resolve("files").resolve(name); safe(archived);
+                    if (Files.exists(original, NOFOLLOW_LINKS)
+                            && (!resuming || Files.exists(archived, NOFOLLOW_LINKS)))
+                        throw new IOException("Restore would overwrite: " + name);
+                    if (!Files.exists(original, NOFOLLOW_LINKS) && !Files.exists(archived, NOFOLLOW_LINKS))
+                        throw new IOException("Archive payload was purged: " + name);
                 }
-                unpack(directory, manifest);
-                ObjectNode unpacked = (ObjectNode) manifest;
-                unpacked.put("packed", false);
-                unpacked.remove(List.of("packSha256", "packedBytes", "packEntries"));
-                writeManifest(manifestPath, unpacked);
-            }
-            // Either just unpacked, or a stale leftover from an interrupted pack: files/ is authoritative now.
-            Files.deleteIfExists(pack);
-            for (String name : names) {
-                if (!ownedPath(id, name)) throw new IOException("Invalid restore path");
-                Path original = root.resolve(name); safe(original);
-                Path archived = directory.resolve("files").resolve(name); safe(archived);
-                if (Files.exists(original, NOFOLLOW_LINKS)
-                        && (!resuming || Files.exists(archived, NOFOLLOW_LINKS)))
-                    throw new IOException("Restore would overwrite: " + name);
-                if (!Files.exists(original, NOFOLLOW_LINKS) && !Files.exists(archived, NOFOLLOW_LINKS))
-                    throw new IOException("Archive payload was purged: " + name);
-            }
-            Path writer = writerLock(root, id); safe(writer); Files.createDirectories(writer.getParent());
-            try (FileChannel writerChannel = FileChannel.open(writer, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                 FileLock writerLease = writerChannel.tryLock()) {
-                if (writerLease == null) throw new IOException("Session is active");
-                var object = (com.fasterxml.jackson.databind.node.ObjectNode) manifest;
-                object.put("restoring", true); writeManifest(manifestPath, object);
-                for (String name : names) {
-                    Path original = root.resolve(name), archived = directory.resolve("files").resolve(name);
-                    if (!Files.exists(archived, NOFOLLOW_LINKS)) continue;
-                    Files.createDirectories(original.getParent());
-                    Files.move(archived, original);
+                Path writer = writerLock(root, id); safe(writer); Files.createDirectories(writer.getParent());
+                try (FileChannel writerChannel = FileChannel.open(writer, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                     FileLock writerLease = writerChannel.tryLock()) {
+                    if (writerLease == null) throw new IOException("Session is active");
+                    var object = (com.fasterxml.jackson.databind.node.ObjectNode) manifest;
+                    object.put("restoring", true); writeManifest(manifestPath, object);
+                    for (String name : names) {
+                        Path original = root.resolve(name), archived = directory.resolve("files").resolve(name);
+                        if (!Files.exists(archived, NOFOLLOW_LINKS)) continue;
+                        Files.createDirectories(original.getParent());
+                        Files.move(archived, original);
+                    }
+                    object.put("restoring", false).put("restored", true);
+                    writeManifest(manifestPath, object);
+                    // Protect restored sessions from being immediately re-archived on the next GC pass
+                    // while preserving their original file timestamps.
+                    Path pinMarker = root.resolve(id + ".pinned"); safe(pinMarker);
+                    if (!Files.exists(pinMarker, NOFOLLOW_LINKS)) {
+                        Files.writeString(pinMarker, "Protected from transcript retention (restored from archive)\n",
+                                StandardOpenOption.CREATE);
+                    }
+                    Files.delete(tombstone);
+                } catch (OverlappingFileLockException busy) {
+                    throw new IOException("Session or retention is active", busy);
                 }
-                object.put("restoring", false).put("restored", true);
-                writeManifest(manifestPath, object);
-                Files.delete(tombstone);
-            }
-        } catch (OverlappingFileLockException busy) { throw new IOException("Session or retention is active", busy); }
+                return null;
+            });
+            return null;
+        });
     }
 
     /**
@@ -462,12 +581,10 @@ public class ChatTranscriptRetention {
         Path trash = root.resolve(".trash"); safe(trash);
         if (!Files.isDirectory(trash, NOFOLLOW_LINKS)) return PackResult.empty(dryRun);
         if (dryRun) return packUnlocked(root, trash, true);
-        Path lockPath = root.resolve(".retention.lock"); safe(lockPath);
-        try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-             FileLock lock = channel.tryLock()) {
-            if (lock == null) throw new IOException("Another retention operation is running");
-            return packUnlocked(root, trash, false);
-        } catch (OverlappingFileLockException busy) { throw new IOException("Retention is running", busy); }
+        // .trash archives are already retired; serialize with other maintenance via .maintenance.lock
+        // and hold only a shared .retention.lock so active chat sessions are never blocked during gzip.
+        return ToolJournalFiles.exclusiveMaintenance(root, "Another retention operation is running",
+                () -> ToolJournalFiles.sharedRetention(root, false, () -> packUnlocked(root, trash, false)));
     }
 
     private static PackResult packUnlocked(Path root, Path trash, boolean dryRun) throws IOException {
@@ -738,13 +855,12 @@ public class ChatTranscriptRetention {
 
         Path marker = root.resolve(id + ".pinned"); safe(marker);
         Files.createDirectories(root);
-        Path lockPath = root.resolve(".retention.lock"); safe(lockPath);
-        try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-             FileLock lock = channel.tryLock()) {
-            if (lock == null) throw new IOException("Another retention operation is running");
-            if (pinned) Files.writeString(marker, "Protected from transcript retention\n", StandardOpenOption.CREATE);
-            else Files.deleteIfExists(marker);
-        } catch (OverlappingFileLockException busy) { throw new IOException("Retention is running", busy); }
+        ToolJournalFiles.exclusiveMaintenance(root, "Another retention operation is running",
+                () -> ToolJournalFiles.sharedRetention(root, false, () -> {
+                    if (pinned) Files.writeString(marker, "Protected from transcript retention\n", StandardOpenOption.CREATE);
+                    else Files.deleteIfExists(marker);
+                    return null;
+                }));
     }
 
     /**
@@ -828,7 +944,30 @@ public class ChatTranscriptRetention {
         return latest;
     }
 
-    private record Session(String id, Path transcript, List<Path> paths, long bytes, long modified) {}
+    /**
+     * Bounded O(sidecars) mtime check run inside the brief per-session exclusive lock to catch
+     * sessions that received a write after the unlocked scan without walking deep subtrees.
+     */
+    private static long shallowLastModified(List<Path> paths) throws IOException {
+        long latest = 0L;
+        for (Path path : paths) {
+            if (!Files.exists(path, NOFOLLOW_LINKS)) continue;
+            latest = Math.max(latest, Files.getLastModifiedTime(path, NOFOLLOW_LINKS).toMillis());
+            if (Files.isDirectory(path, NOFOLLOW_LINKS)) {
+                Path scratch = path.resolve("tmp");
+                try (Stream<Path> entries = Files.walk(path, 1)) {
+                    for (Path entry : entries.toList()) {
+                        if (entry.equals(scratch) || Files.isSymbolicLink(entry)) continue;
+                        latest = Math.max(latest, Files.getLastModifiedTime(entry, NOFOLLOW_LINKS).toMillis());
+                    }
+                }
+            }
+        }
+        return latest;
+    }
+
+    private record Session(String id, Path transcript, List<Path> paths,
+                           long bytes, long budgetBytes, long modified, boolean initiallyProtected) {}
 
     public record Policy(Duration maxAge, long maxTotalBytes, int maxFilesPerSource) {
 

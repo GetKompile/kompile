@@ -420,6 +420,7 @@ public class ToolContext implements ToolInvocationContext {
      */
     public Path resolvePath(String path) throws ToolExecutionException {
         Path resolved = workingDirectory.resolve(path).normalize();
+        checkNotAntigravityBrain(path, resolved.toAbsolutePath().normalize());
         if (!resolved.startsWith(workingDirectory)) {
             // External directory access - check permission
             checkPermission("external_directory",
@@ -437,6 +438,7 @@ public class ToolContext implements ToolInvocationContext {
     public Path resolveMutationPath(String path) throws ToolExecutionException {
         Path candidate = workingDirectory.resolve(path).normalize();
         Path normalized = candidate.toAbsolutePath().normalize();
+        checkNotAntigravityBrain(path, normalized);
         if (supervisedChild && (isSupervisionConfiguration(normalized)
                 || isSupervisionConfiguration(resolveThroughExistingAncestors(normalized)))) {
             throw new ToolExecutionException("Subagents cannot modify enforcement or configuration: "
@@ -483,6 +485,47 @@ public class ToolContext implements ToolInvocationContext {
                     || name.equals(".windsurfrules") || name.equals("copilot-instructions.md")
                     || name.equals("kompile.project.json")
                     || name.equals("system-prompt.md") || name.equals("system-prompts")) return true;
+        }
+        return false;
+    }
+
+    private void checkNotAntigravityBrain(String rawPath, Path normalized) throws ToolExecutionException {
+        if (isAntigravityBrainPath(normalized)
+                || isAntigravityBrainPath(resolveThroughExistingAncestors(normalized))) {
+            throw antigravityBrainException(normalized);
+        }
+        if (rawPath != null) {
+            String trimmed = rawPath.trim();
+            if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+                Path expanded = Path.of(System.getProperty("user.home") + trimmed.substring(1))
+                        .toAbsolutePath().normalize();
+                if (isAntigravityBrainPath(expanded)
+                        || isAntigravityBrainPath(resolveThroughExistingAncestors(expanded))) {
+                    throw antigravityBrainException(expanded);
+                }
+            }
+        }
+    }
+
+    private static ToolExecutionException antigravityBrainException(Path path) {
+        return new ToolExecutionException(
+                "Direct access to Antigravity's brain directory is blocked: " + path
+                        + ". Use Kompile's `memory` MCP tool instead (`mcp_kompile_memory` / `memory` "
+                        + "with action=recall, read, list, or save).",
+                true);
+    }
+
+    /** True when {@code path} is inside Antigravity's {@code brain} directory ({@code antigravity-cli/brain} or {@code antigravity/brain}). */
+    public static boolean isAntigravityBrainPath(Path path) {
+        if (path == null) return false;
+        String previous = null;
+        for (Path part : path) {
+            String name = part.toString().toLowerCase(Locale.ROOT);
+            if ("brain".equals(name)
+                    && ("antigravity-cli".equals(previous) || "antigravity".equals(previous))) {
+                return true;
+            }
+            previous = name;
         }
         return false;
     }

@@ -16,6 +16,10 @@ import ai.kompile.graph.reasoning.mebn.MTheory;
 import ai.kompile.graph.reasoning.mebn.RelationalMTheoryArtifactCodec;
 import ai.kompile.graph.reasoning.mebn.RelationalMTheoryBuilder;
 import ai.kompile.graph.reasoning.mebn.RelationalMTheoryBuilder.RelationDescriptor;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlClass;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlObjectProperty;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.mebn.type.owl.TableMemberOntologyBridge;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.GraphRelation;
 import ai.kompile.graph.reasoning.confidence.Opinion;
@@ -357,11 +361,33 @@ public final class UnifiedGraphReasoningLifecycle {
                     .add(source, target, clamp01(relation.confidence()));
         }
 
+        OwlOntology ontology = TableMemberOntologyBridge.declaredOntology(graph).orElse(null);
+        Map<String, OwlObjectProperty> propsBySanitized = new LinkedHashMap<>();
+        if (ontology != null) {
+            for (OwlObjectProperty prop : ontology.objectProperties().values()) {
+                propsBySanitized.putIfAbsent(
+                        sanitizeIdentifier(prop.localName(), "relation").toUpperCase(Locale.ROOT), prop);
+            }
+        }
+
         List<RelationDescriptor> descriptors = new ArrayList<>();
         for (Map.Entry<String, RelationAccumulator> entry : grouped.entrySet()) {
             RelationAccumulator accumulator = entry.getValue();
-            String sourceType = accumulator.dominantSourceType();
-            String targetType = accumulator.dominantTargetType();
+            OwlObjectProperty declaredProp = propsBySanitized.get(entry.getKey().toUpperCase(Locale.ROOT));
+            String declaredDomain = declaredProp != null && declaredProp.domainClassIri() != null
+                    ? sanitizeIdentifier(OwlClass.of(declaredProp.domainClassIri()).build().localName(), "ENTITY")
+                            .toUpperCase(Locale.ROOT)
+                    : null;
+            String declaredRange = declaredProp != null && declaredProp.rangeClassIri() != null
+                    ? sanitizeIdentifier(OwlClass.of(declaredProp.rangeClassIri()).build().localName(), "ENTITY")
+                            .toUpperCase(Locale.ROOT)
+                    : null;
+            String sourceType = (declaredDomain != null && !accumulator.sourceIds(declaredDomain).isEmpty())
+                    ? declaredDomain
+                    : accumulator.dominantSourceType();
+            String targetType = (declaredRange != null && !accumulator.targetIds(declaredRange).isEmpty())
+                    ? declaredRange
+                    : accumulator.dominantTargetType();
             descriptors.add(new RelationDescriptor(entry.getKey(), sourceType, targetType,
                     accumulator.meanWeight(), accumulator.sourceIds(sourceType),
                     accumulator.targetIds(targetType)));
@@ -493,6 +519,14 @@ public final class UnifiedGraphReasoningLifecycle {
             targetTypeCounts.merge(targetType, 1, Integer::sum);
             sourceIds.computeIfAbsent(sourceType, ignored -> new LinkedHashSet<>()).add(source.id());
             targetIds.computeIfAbsent(targetType, ignored -> new LinkedHashSet<>()).add(target.id());
+            for (String membership : source.typeMemberships()) {
+                String normalized = sanitizeIdentifier(membership, "ENTITY").toUpperCase(Locale.ROOT);
+                sourceIds.computeIfAbsent(normalized, ignored -> new LinkedHashSet<>()).add(source.id());
+            }
+            for (String membership : target.typeMemberships()) {
+                String normalized = sanitizeIdentifier(membership, "ENTITY").toUpperCase(Locale.ROOT);
+                targetIds.computeIfAbsent(normalized, ignored -> new LinkedHashSet<>()).add(target.id());
+            }
             weightSum += weight;
             count++;
         }

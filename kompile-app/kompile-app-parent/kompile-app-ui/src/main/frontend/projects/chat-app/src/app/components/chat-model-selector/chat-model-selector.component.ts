@@ -53,19 +53,19 @@ import { suggestedCliAuthProvider } from '../cli-terminal-console/cli-terminal-c
   `,
   styles: [`
     :host { display: block; flex-shrink: 0; }
-    .model-selectors { display: flex; align-items: center; flex-wrap: wrap; gap: 12px;
-      padding: 6px 16px; background: var(--bg-surface); border-bottom: 1px solid var(--border-color);
-      color: var(--text-secondary); font-size: .85em; }
-    label { display: flex; align-items: center; gap: 8px; font-weight: 600; min-width: 0; }
+    .model-selectors { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px;
+      padding: 2px 6px; background: transparent; border-top: 0;
+      color: var(--text-secondary); font-size: .78em; }
+    label { display: flex; align-items: center; gap: 5px; font-weight: 600; min-width: 0; }
     select, input, button { background: var(--bg-body); color: var(--text-primary);
-      border: 1px solid var(--border-color); border-radius: 6px; padding: 6px 10px; }
-    select { min-width: 150px; max-width: 320px; }
+      border: 1px solid var(--border-color); border-radius: 6px; padding: 2px 6px; font-size: inherit; }
+    select { min-width: 100px; max-width: 220px; }
     select:focus-visible, input:focus-visible, button:focus-visible { outline: 2px solid var(--color-primary, #1976d2); }
     button { cursor: pointer; }
     :disabled { opacity: .6; cursor: default; }
     [role=alert] { color: var(--status-error-text, #c62828); }
     @media (max-width: 600px) {
-      .model-selectors { padding: 8px 12px; gap: 8px; }
+      .model-selectors { padding: 6px 10px; gap: 6px; }
       label { width: 100%; } select { flex: 1; min-width: 0; max-width: 100%; }
     }
   `]
@@ -76,6 +76,8 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   @Input() sessionId?: string;
   @Input() workingDirectory?: string;
   @Input() busy = false;
+  /** False while hosted in a hidden workspace tab: skip initial/periodic config probes until shown. */
+  @Input() active = true;
   /** Only this conversation's outcomes; never the shared cross-pane command bus. */
   @Input() outcome: CommandOutcome | null = null;
   @Output() modelSelected = new EventEmitter<string>();
@@ -90,6 +92,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   modelChoice = '';
   loading = false;
   loadError: string | null = null;
+  private pendingRefresh = false;
   private request?: Subscription;
   private pollRequest?: Subscription;
   private pollTimer?: ReturnType<typeof setInterval>;
@@ -116,12 +119,22 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
       this.thinkingChoice = '';
       this.selectedVendor = '';
       this.modelChoice = '';
+      if (this.active) {
+        this.pendingRefresh = false;
+        this.refreshModels();
+      } else {
+        this.pendingRefresh = true;
+      }
+    } else if (changes['active'] && this.active && (this.pendingRefresh || (!this.modelMenu && !this.loading))) {
+      this.pendingRefresh = false;
       this.refreshModels();
     } else if (changes['outcome'] && this.outcome) {
       // Applied outcomes carry state without a catalog. Failed selections also
       // reload so the dropdown never presents a rejected choice as applied.
-      if (!this.outcome.ok || this.outcome.data?.state?.model || this.outcome.data?.menu === 'thinking') this.fetchModels();
-      else if (this.outcome.data?.menu === 'model') {
+      if (!this.outcome.ok || this.outcome.data?.state?.model || this.outcome.data?.menu === 'thinking') {
+        if (this.active) this.fetchModels();
+        else this.pendingRefresh = true;
+      } else if (this.outcome.data?.menu === 'model') {
         this.request?.unsubscribe();
         this.loading = false;
         this.applyMenu(this.outcome.data);
@@ -144,7 +157,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
    * a turn or an explicit load runs, while the page is hidden, and while another vendor is being browsed.
    */
   poll(): void {
-    if (!this.sessionId || this.busy || this.loading || !this.modelMenu || document.visibilityState === 'hidden'
+    if (!this.active || !this.sessionId || this.busy || this.loading || !this.modelMenu || document.visibilityState === 'hidden'
       || this.selectedVendor !== this.currentVendor()) return;
     this.pollRequest?.unsubscribe();
     this.pollRequest = this.agentChat.getSessionConfig(this.sessionId, this.workingDirectory).subscribe({

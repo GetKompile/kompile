@@ -20,9 +20,12 @@ import ai.kompile.cli.common.agent.acp.McpToolsReady;
 import ai.kompile.cli.common.logs.LogPaths;
 import ai.kompile.cli.common.metrics.ModelUsageEvent;
 import ai.kompile.cli.common.metrics.ModelUsageScope;
+import ai.kompile.cli.common.metrics.ToolCallUsage;
+import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionContext;
 import ai.kompile.cli.main.extensions.tools.ToolExtensionLoader;
+import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.KompileService;
 import ai.kompile.cli.common.routing.KompileServiceEndpoints;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -32,6 +35,7 @@ import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import ai.kompile.cli.main.chat.config.SystemPromptManager;
 import ai.kompile.cli.main.chat.config.WorkerToolSurface;
 import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallGuard;
+import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
 import ai.kompile.cli.main.chat.gateway.CliToolGatewayInterceptor;
 import ai.kompile.cli.main.chat.mcp.McpBundleToolLoader;
 import ai.kompile.cli.main.chat.permission.PermissionService;
@@ -55,6 +59,7 @@ import ai.kompile.cli.main.chat.tools.DynamicToolManager;
 import ai.kompile.cli.main.chat.tools.EditCoordinatorTool;
 import ai.kompile.cli.main.chat.tools.EditBatchTool;
 import ai.kompile.cli.main.chat.tools.EditPatchTool;
+import ai.kompile.cli.main.chat.tools.EvalTool;
 import ai.kompile.cli.main.chat.tools.DraftBatchTool;
 import ai.kompile.cli.main.chat.tools.DraftTool;
 import ai.kompile.cli.main.chat.tools.EditTool;
@@ -1007,8 +1012,16 @@ public class McpStdioCommand implements Callable<Integer> {
                     populateInitializationHints(hints, toolsReady.get(), tools.size(),
                             profile != null ? profile : "full");
                     CodeIndexSessionBrief brief = sessionBrief;
-                    initResult.put("instructions",
-                            brief != null ? brief.instructions() : CodeIndexSessionBrief.GUIDANCE);
+                    String instructions = brief != null ? brief.instructions() : CodeIndexSessionBrief.GUIDANCE;
+                    if (toolsReady.get()) {
+                        String ciGuidance = ai.kompile.cli.main.chat.agent.ContextualIntelligenceGuidance.forActiveTools(
+                                tools.keySet(),
+                                CompanionModuleDetector.detect().activeContextualIntelligenceUrl());
+                        if (!ciGuidance.isBlank()) {
+                            instructions = instructions + "\n\n" + ciGuidance;
+                        }
+                    }
+                    initResult.put("instructions", instructions);
                     result.set("result", initResult);
                 }
 
@@ -1256,6 +1269,36 @@ public class McpStdioCommand implements Callable<Integer> {
                             }
                         }
 
+                        // Memory mandate pre-tool gate: when a chat host arms KOMPILE_MEMORY_MANDATE_STATE
+                        // for a provider (e.g. agy or OpenCode), block non-exempt tools until a recall runs.
+                        {
+                            String memoryGateRefusal = MemoryResponseMandate.evaluateToolGateFile(
+                                    System.getenv(MemoryResponseMandate.TOOL_GATE_STATE_ENV),
+                                    toolName,
+                                    om.valueToTree(effectiveArgMap).toString());
+                            if (memoryGateRefusal != null) {
+                                ObjectNode callResult = om.createObjectNode();
+                                callResult.putArray("content").addObject().put("type", "text").put("text", memoryGateRefusal);
+                                callResult.put("isError", true);
+                                result.set("result", callResult);
+                                if (sessionTracker != null) sessionTracker.recordToolCall(toolName, true, 0);
+                                if (progressLogger != null) progressLogger.toolError("memory-mandate-blocked", toolName, 0, memoryGateRefusal);
+                                if (auditLogger != null) {
+                                    auditLogger.recordDecision(toolName, originalArgMap, effectiveArgMap,
+                                            "memory_mandate_blocked", memoryGateRefusal, true, 0);
+                                }
+                                if (usageAccounting != null && usageCtx != null) {
+                                    usageAccounting.finalizeCall(usageCtx,
+                                            ToolResult.error(memoryGateRefusal),
+                                            null,
+                                            ToolCallUsage.ExecutionOutcome.DENIED,
+                                            ToolCallUsage.ResponseDisposition.DELIVERED,
+                                            true, System.currentTimeMillis());
+                                }
+                                return result;
+                            }
+                        }
+
                         // Enforcer gate: check the final tool call against policy BEFORE execution.
                         {
                             var guardDecision = EnforcerToolCallGuard.evaluateSession(
@@ -1461,6 +1504,12 @@ public class McpStdioCommand implements Callable<Integer> {
                             var tr = executeWithUsageScope(usageCtx, syncModelEvents,
                                     () -> executeWithLiveLog(td, argMap, liveLog));
                             long callDuration = System.currentTimeMillis() - callStart;
+
+                            MemoryResponseMandate.clearToolGateFileOnRecall(
+                                    System.getenv(MemoryResponseMandate.TOOL_GATE_STATE_ENV),
+                                    toolName,
+                                    om.valueToTree(argMap).toString(),
+                                    !tr.isError());
 
                             // Log completion
                             if (progressLogger != null && callId != null) {
@@ -1901,16 +1950,30 @@ public class McpStdioCommand implements Callable<Integer> {
         String graphBaseUrl = (baseUrl == null || baseUrl.isBlank()) && !graphRemoteConfigured
                 ? null
                 : graphRoute.baseUrl();
+        CompanionModuleDetector.Status companionStatus = CompanionModuleDetector.detect();
+        boolean localRuntimePresent = InstalledCliExtensions.isLocalRuntimePresent();
         String crawlBaseUrl = baseUrl == null || baseUrl.isBlank()
-                ? null
+                ? CompanionModuleDetector.resolveCrawlManagerForCli(baseUrl, localRuntimePresent, companionStatus)
                 : KompileServiceEndpoints.resolve(KompileService.CRAWL, baseUrl).baseUrl();
-        System.err.println(graphBaseUrl == null
+        String contextualIntelligenceUrl = CompanionModuleDetector.resolveContextualIntelligenceForCli(
+                baseUrl, localRuntimePresent, companionStatus);
+        if (contextualIntelligenceUrl != null) {
+            System.err.println("[MCP] Detected Contextual Intelligence companion at "
+                    + contextualIntelligenceUrl + " (source: " + companionStatus.contextualIntelligenceSource() + ")");
+        }
+        if (crawlBaseUrl != null && (baseUrl == null || baseUrl.isBlank())) {
+            System.err.println("[MCP] Detected job-pool Crawl Manager companion at "
+                    + crawlBaseUrl + " (source: " + companionStatus.crawlManagerSource() + ")");
+        }
+        System.err.println(graphBaseUrl == null && contextualIntelligenceUrl == null
                 ? "[MCP] Graph contracts use the in-process project archive"
-                : "[MCP] Graph contracts routed to " + graphBaseUrl
-                        + " (source: " + graphRoute.source() + ")");
+                : "[MCP] Graph contracts routed to "
+                        + (graphBaseUrl != null ? graphBaseUrl : contextualIntelligenceUrl)
+                        + " (source: " + (graphBaseUrl != null ? graphRoute.source() : companionStatus.contextualIntelligenceSource()) + ")");
 
         ToolExtensionLoader sharedTools = ToolExtensionLoader.builtins(new ToolExtensionContext(
-                om, baseUrl, graphBaseUrl, crawlBaseUrl, wd, ToolExtensionContext.Surface.MCP));
+                om, baseUrl, graphBaseUrl, crawlBaseUrl, contextualIntelligenceUrl,
+                wd, ToolExtensionContext.Surface.MCP));
 
         // Reuse SharedResourcePool to avoid duplicating registry/config construction
         // that the daemon path already consolidates. Saves ~35MB of redundant class loading.
@@ -2078,7 +2141,8 @@ public class McpStdioCommand implements Callable<Integer> {
                 "graph_import", "graph_export", "crawl_source", "crawl_documents", "crawl_discover",
                 "model_runtime", "pipeline", "crawl_control", "crawl_result", "subprocess_watchdog",
                 "graph_aggregate", "graph_forecast", "graph_centrality", "ask_graph_claim",
-                "graph_reasoning_query", "graph_bayes", "graph_embeddings", "graph_simulate", "process_mining");
+                "graph_reasoning_query", "graph_bayes", "graph_embeddings", "graph_psl", "graph_simulate",
+                "graph_extraction", "process_mining");
 
         // ── Process management ─────────────────────────────────────────────
         var processNotifyHub = new ProcessNotificationHub(processManager, coordinator);
@@ -2168,6 +2232,12 @@ public class McpStdioCommand implements Callable<Integer> {
         tools.put(harnessTool.id(), new ToolDef(harnessTool.id(), harnessTool.description(), harnessTool.parameterSchema(),
             McpToolAnnotations.READ_ONLY,
             args -> { try { return harnessTool.execute(args); } catch (Exception e) { return ToolResult.error(e.getMessage()); } }));
+
+        // ── Agent evaluation suites ───────────────────────────────────────
+        var evalTool = new EvalTool();
+        tools.put(evalTool.id(), new ToolDef(evalTool.id(), evalTool.description(), evalTool.parameterSchema(),
+            evalTool.mcpAnnotations(),
+            args -> { try { return evalTool.execute(om.valueToTree(args), ctx(wd)); } catch (Exception e) { return ToolResult.error(e.getMessage()); } }));
 
         // Wire session tracker into subagent runner for post-completion evaluation
         subagentRunner.setSessionTracker(sessionTracker);

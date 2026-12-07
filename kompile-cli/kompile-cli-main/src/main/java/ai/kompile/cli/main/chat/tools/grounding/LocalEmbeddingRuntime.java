@@ -11,6 +11,7 @@ import ai.kompile.core.embeddings.EmbeddingModel;
 import ai.kompile.embedding.anserini.subprocess.EmbeddingSubprocessLauncher;
 import ai.kompile.embedding.anserini.subprocess.EmbeddingSubprocessMessage;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
+import ai.kompile.cli.main.project.LocalSubprocessWatchdog;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -138,6 +139,7 @@ public final class LocalEmbeddingRuntime {
     private String requestedPlacement;
     private volatile String effectiveBackend;
     private volatile Integer effectivePid;
+    private volatile String watchdogId;
 
     private final String modelId;
     private final String fingerprint;
@@ -289,6 +291,13 @@ public final class LocalEmbeddingRuntime {
                     runtime.effectiveBackend = st.runtimeInfo().nd4jBackend();
                     runtime.effectivePid = st.runtimeInfo().pid() == null
                             ? null : st.runtimeInfo().pid().intValue();
+                    if (runtime.effectivePid != null && runtime.effectivePid > 0) {
+                        runtime.watchdogId = LocalSubprocessWatchdog.get().register(
+                                "embedding-" + runtime.effectivePid,
+                                runtime.effectivePid.longValue(),
+                                "embedding",
+                                "folder-local embedding subprocess for " + selection.modelId());
+                    }
                 }
             } catch (Exception statusFailure) {
                 // Status is best-effort telemetry; a status failure never fails the load.
@@ -416,6 +425,11 @@ public final class LocalEmbeddingRuntime {
         try {
             process.stop();
         } finally {
+            String trackedWatchdogId = watchdogId;
+            if (trackedWatchdogId != null) {
+                LocalSubprocessWatchdog.get().deregister(trackedWatchdogId);
+                watchdogId = null;
+            }
             synchronized (LocalEmbeddingRuntime.class) {
                 stopping = false;
                 // An unkillable child must remain counted against the hard capacity bound. The

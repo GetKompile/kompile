@@ -80,6 +80,13 @@ done
 export LD_LIBRARY_PATH="${DIST_HOME}/bin:${DIST_HOME}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export DYLD_LIBRARY_PATH="${DIST_HOME}/bin:${DIST_HOME}/lib${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}"
 
+REAL_HOME="$(cd "${HOME}" 2>/dev/null && pwd -P || echo "${HOME}")"
+KOMPILE_TMP_DIR="${KOMPILE_HOME:-${REAL_HOME}/.kompile}/tmp"
+mkdir -p "${KOMPILE_TMP_DIR}" 2>/dev/null || true
+export TMPDIR="${KOMPILE_TMP_DIR}"
+export TMP="${KOMPILE_TMP_DIR}"
+export TEMP="${KOMPILE_TMP_DIR}"
+
 # Heap default (only used in the JVM fallback path). Larger than chat's because this is
 # the process that runs extraction and bulk indexing. Accepts either a bare size ("8g",
 # which is the form project-runtime.json's crawlHeap key uses) or a full JVM flag
@@ -142,6 +149,7 @@ is_compatible_native_binary() {
 
 if is_compatible_native_binary "${NATIVE_BIN}"; then
     exec "${NATIVE_BIN}" \
+        -Djava.io.tmpdir="${KOMPILE_TMP_DIR}" \
         -Dkompile.dist.home="${DIST_HOME}" \
         -Dspring.config.additional-location="optional:file:${DIST_HOME}/conf/" \
         "--server.port=${PORT}" \
@@ -171,6 +179,7 @@ fi
 
 exec "${JAVA_BIN}" \
     ${KOMPILE_CRAWL_HEAP} \
+    -Djava.io.tmpdir="${KOMPILE_TMP_DIR}" \
     -Djava.library.path="${DIST_HOME}/bin:${DIST_HOME}/lib" \
     -Dkompile.dist.home="${DIST_HOME}" \
     -Dspring.config.additional-location="optional:file:${DIST_HOME}/conf/" \

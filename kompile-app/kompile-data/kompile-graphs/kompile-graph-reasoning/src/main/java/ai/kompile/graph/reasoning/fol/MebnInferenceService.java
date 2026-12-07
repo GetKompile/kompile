@@ -25,6 +25,9 @@ import ai.kompile.graph.reasoning.mebn.RandomVariable;
 import ai.kompile.graph.reasoning.mebn.SSBNGenerator;
 import ai.kompile.graph.reasoning.mebn.SsbnConstructionLog;
 import ai.kompile.graph.reasoning.mebn.SsbnConstructionResult;
+import ai.kompile.graph.reasoning.mebn.type.TypeHierarchy;
+import ai.kompile.graph.reasoning.mebn.type.owl.OwlOntology;
+import ai.kompile.graph.reasoning.mebn.type.owl.TableMemberOntologyBridge;
 import ai.kompile.graph.reasoning.model.ReasoningGraph;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,13 +76,26 @@ public final class MebnInferenceService {
      */
     public Map<String, Double> infer(ReasoningGraph graph, MTheory theory,
                                       Map<String, Integer> evidence) {
+        return infer(graph, theory, evidence, resolveTypeHierarchy(graph, theory));
+    }
+
+    /**
+     * Run MEBN inference over {@code graph} using {@code theory}, {@code evidence}, and an
+     * optional {@link TypeHierarchy} for is-a subsumption grounding in {@link SSBNGenerator}.
+     */
+    public Map<String, Double> infer(ReasoningGraph graph, MTheory theory,
+                                      Map<String, Integer> evidence,
+                                      TypeHierarchy typeHierarchy) {
         log.info("MEBN inference: graph={} entities, theory={}", graph.entityCount(), theory.getName());
 
         // Wrap the graph in the in-lib KnowledgeBase
-        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph);
+        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph, typeHierarchy);
 
         // Generate the SSBN
         SSBNGenerator generator = new SSBNGenerator(theory, kb);
+        if (typeHierarchy != null) {
+            generator.typeHierarchy(typeHierarchy);
+        }
         BayesianNetwork ssbn = generator.generate();
 
         // Run variable elimination for all target variables
@@ -105,14 +121,25 @@ public final class MebnInferenceService {
     public Map<String, Double> inferVariables(ReasoningGraph graph, MTheory theory,
                                                Map<String, Integer> evidence,
                                                Collection<String> queryVariables) {
+        return inferVariables(graph, theory, evidence, queryVariables, resolveTypeHierarchy(graph, theory));
+    }
+
+    /** Run targeted MEBN inference with an optional {@link TypeHierarchy} for subsumption grounding. */
+    public Map<String, Double> inferVariables(ReasoningGraph graph, MTheory theory,
+                                               Map<String, Integer> evidence,
+                                               Collection<String> queryVariables,
+                                               TypeHierarchy typeHierarchy) {
         if (queryVariables == null || queryVariables.isEmpty()) {
             return Map.of();
         }
         log.info("MEBN targeted inference: graph={} entities, theory={}, queries={}",
                 graph.entityCount(), theory.getName(), queryVariables.size());
 
-        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph);
+        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph, typeHierarchy);
         SSBNGenerator generator = new SSBNGenerator(theory, kb);
+        if (typeHierarchy != null) {
+            generator.typeHierarchy(typeHierarchy);
+        }
         BayesianNetwork ssbn = generator.generate();
 
         Map<String, Double> posteriors = VariableElimination.querySubset(ssbn, queryVariables, evidence);
@@ -132,10 +159,20 @@ public final class MebnInferenceService {
      */
     public Map<String, Double> inferQuery(ReasoningGraph graph, MTheory theory,
                                            String queryRvName, Map<String, Integer> evidence) {
+        return inferQuery(graph, theory, queryRvName, evidence, resolveTypeHierarchy(graph, theory));
+    }
+
+    /** Query SSBN inference for a specific variable with an optional {@link TypeHierarchy}. */
+    public Map<String, Double> inferQuery(ReasoningGraph graph, MTheory theory,
+                                           String queryRvName, Map<String, Integer> evidence,
+                                           TypeHierarchy typeHierarchy) {
         log.info("MEBN query inference: variable='{}', graph={} entities", queryRvName, graph.entityCount());
 
-        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph);
+        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph, typeHierarchy);
         SSBNGenerator generator = new SSBNGenerator(theory, kb);
+        if (typeHierarchy != null) {
+            generator.typeHierarchy(typeHierarchy);
+        }
         BayesianNetwork ssbn = generator.generateForQuery(queryRvName);
 
         Map<String, Double> posteriors = new LinkedHashMap<>();
@@ -220,8 +257,12 @@ public final class MebnInferenceService {
     public InferenceWithLog inferWithLog(ReasoningGraph graph, MTheory theory,
                                           Map<String, Integer> evidence) {
         log.info("MEBN inference (with log): graph={} entities, theory={}", graph.entityCount(), theory.getName());
-        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph);
+        TypeHierarchy hierarchy = resolveTypeHierarchy(graph, theory);
+        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph, hierarchy);
         SSBNGenerator generator = new SSBNGenerator(theory, kb);
+        if (hierarchy != null) {
+            generator.typeHierarchy(hierarchy);
+        }
         SsbnConstructionResult result = generator.generateWithLog();
         Map<String, Double> posteriors = VariableElimination.queryAll(result.network(), evidence);
         log.info("MEBN inference (with log) complete: {} posteriors", posteriors.size());
@@ -247,8 +288,12 @@ public final class MebnInferenceService {
                                                Map<String, Integer> evidence) {
         log.info("MEBN query inference (with log): variable='{}', graph={} entities",
                 queryRvName, graph.entityCount());
-        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph);
+        TypeHierarchy hierarchy = resolveTypeHierarchy(graph, theory);
+        ReasoningGraphKnowledgeBase kb = new ReasoningGraphKnowledgeBase(graph, hierarchy);
         SSBNGenerator generator = new SSBNGenerator(theory, kb);
+        if (hierarchy != null) {
+            generator.typeHierarchy(hierarchy);
+        }
         SsbnConstructionResult result = generator.generateForQueryWithLog(queryRvName);
 
         Map<String, Double> posteriors = new LinkedHashMap<>();
@@ -388,5 +433,35 @@ public final class MebnInferenceService {
         theory.addMFrag(causeFrag);
         theory.addMFrag(effectFrag);
         return theory;
+    }
+
+    /**
+     * Derive a {@link TypeHierarchy} from the graph's declared or schema-projected ontology when
+     * at least one {@code subClassOf} axiom exists; returns {@code null} for flat graphs so
+     * exact-type grounding and scoped theories keep identical behavior.
+     */
+    static TypeHierarchy resolveTypeHierarchy(ReasoningGraph graph, MTheory theory) {
+        if (graph == null) return null;
+        OwlOntology ontology = TableMemberOntologyBridge.declaredOntology(graph)
+                .orElseGet(() -> TableMemberOntologyBridge.ontologyFromGraph(graph));
+        boolean hasSubClass = ontology.classes().values().stream()
+                .anyMatch(c -> !c.subClassOfIris().isEmpty());
+        if (!hasSubClass) {
+            return null;
+        }
+        ReasoningGraph scope = graph;
+        if (theory != null) {
+            EntityType allNodes = theory.getEntityType("AllNodes");
+            if (allNodes != null && !allNodes.getEntityIds().isEmpty()
+                    && allNodes.getEntityIds().size() < graph.entityCount()) {
+                ai.kompile.graph.reasoning.model.MutableReasoningGraph scoped =
+                        new ai.kompile.graph.reasoning.model.MutableReasoningGraph();
+                for (String id : allNodes.getEntityIds()) {
+                    graph.entity(id).ifPresent(scoped::addEntity);
+                }
+                scope = scoped;
+            }
+        }
+        return ontology.toTypeRegistry().buildFor(scope);
     }
 }

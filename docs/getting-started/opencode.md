@@ -9,18 +9,27 @@ Kompile supports **OpenCode (`opencode`)** as both a native standard-chat provid
 
 ---
 
+## Fastest setup (interactive wizard — recommended)
+
+You don't need to remember provider or model flags. Run the interactive wizard once to connect OpenCode, pick a model from OpenCode's catalog, and save your defaults — after that, just run `kompile chat`:
+
+```bash
+cd /path/to/your/repo
+kompile chat             # Launches SetupWizard on first run (or `kompile chat --setup` anytime)
+```
+
+In `SetupWizard`, choose **Standard Chat → OpenCode** (or **Passthrough → opencode**). You can also sign in or switch credentials at any time with bare **`kompile auth login`** (or **`/auth`** inside chat).
+
+---
+
 ## 1. Authenticate
 
-OpenCode supports two authentication setups with Kompile:
+OpenCode supports two authentication setups with Kompile — both selectable inside **`kompile auth login`** (or **`/auth`** inside chat):
 
 1. **OpenCode's own CLI login (native)**:
-   ```bash
-   # Delegates directly to `opencode auth login`
-   kompile auth login opencode
-   ```
-   Kompile does not store or inspect OpenCode's native credentials.
+   Pick **OpenCode** in `kompile auth login` (or run `kompile auth login opencode`, which delegates directly to `opencode auth login`). Kompile does not store or inspect OpenCode's native credentials.
 2. **Kompile-managed OpenCode API key (for OpenCode Go / Console usage tracking)**:
-   Store an OpenCode API key in Kompile's credential store via `/auth` (or `kompile auth`) when you want Kompile to bill per-message usage and query OpenCode Go's live quota meters (`https://opencode.ai/inference/go/v1/usage`) in `/usage`.
+   Store an OpenCode API key in Kompile's credential store via **`/auth`** (or **`kompile auth login`**) when you want Kompile to bill per-message usage and query OpenCode Go's live quota meters (`https://opencode.ai/inference/go/v1/usage`) in `/usage`.
 
 > [!IMPORTANT]
 > **Understand OpenCode's billing split (`opencode/` vs `opencode-go/`):**
@@ -33,19 +42,18 @@ OpenCode supports two authentication setups with Kompile:
 
 ## 2. Start chatting
 
+Once saved via **`kompile chat --setup`**, simply run **`kompile chat`**. Direct CLI commands for scripts or one-off overrides:
+
 ```bash
 cd /path/to/your/repo
 
-# Standard Chat via OpenCode's native route
+# Interactive setup wizard
+kompile chat --setup
+
+# Direct CLI overrides
 kompile chat --provider opencode
-
-# Explicit model selection (OpenCode Go subscription route)
 kompile chat --provider opencode --model opencode-go/glm-5.2
-
-# Managed passthrough (Kompile TUI + MCP tools + skills + AGENTS.md + optional --rules)
 kompile chat --mode passthrough --agent opencode
-
-# Direct native OpenCode terminal with Kompile MCP injection + post-exit metrics
 kompile passthrough --agent opencode
 ```
 

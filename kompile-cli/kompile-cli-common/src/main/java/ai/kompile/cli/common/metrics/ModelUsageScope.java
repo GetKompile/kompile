@@ -114,9 +114,16 @@ public final class ModelUsageScope {
     public static void capture(Handle handle, String provider, String modelId,
                                long inputTokens, long outputTokens,
                                long cacheReadTokens, long cacheWriteTokens) {
+        capture(handle, provider, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, null);
+    }
+
+    /** Attribute provider usage (and optional resolved USD price; null when unpriced) to an explicit scope. */
+    public static void capture(Handle handle, String provider, String modelId,
+                               long inputTokens, long outputTokens,
+                               long cacheReadTokens, long cacheWriteTokens, Double costUsd) {
         if (handle == null) return;
         try {
-            append(handle.scope, provider, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
+            append(handle.scope, provider, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd);
         } catch (Exception ignored) {
             // never disturb the model call path
         }
@@ -130,12 +137,19 @@ public final class ModelUsageScope {
     public static void capture(String provider, String modelId,
                                long inputTokens, long outputTokens,
                                long cacheReadTokens, long cacheWriteTokens) {
+        capture(provider, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, null);
+    }
+
+    /** Same as {@link #capture(String, String, long, long, long, long)} with an optional resolved USD price. */
+    public static void capture(String provider, String modelId,
+                               long inputTokens, long outputTokens,
+                               long cacheReadTokens, long cacheWriteTokens, Double costUsd) {
         try {
             Deque<OpenScope> stack = STACK.get();
             if (stack.isEmpty()) {
                 return; // uninstrumented path: unavailable, not zero
             }
-            append(stack.peek(), provider, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
+            append(stack.peek(), provider, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd);
         } catch (Exception ignored) {
             // never disturb the model call path
         }
@@ -143,8 +157,9 @@ public final class ModelUsageScope {
 
     private static void append(OpenScope top, String provider, String modelId,
                                long inputTokens, long outputTokens,
-                               long cacheReadTokens, long cacheWriteTokens) {
+                               long cacheReadTokens, long cacheWriteTokens, Double costUsd) {
         long seq = EVENT_SEQ.incrementAndGet();
+        Double validCost = costUsd != null && Double.isFinite(costUsd) && costUsd >= 0.0 ? costUsd : null;
         top.events().add(new ModelUsageEvent(
                 top.invocationId() + "-evt-" + seq,
                 top.invocationId(),
@@ -160,9 +175,10 @@ public final class ModelUsageScope {
                 null,
                 false,                      // boundary delivers per-request totals (not cumulative)
                 inputTokens + outputTokens > 0 ? inputTokens + outputTokens : null,
-                null, null,                 // latency/timestamp not carried by this boundary
+                null, System.currentTimeMillis(),
                 null,                       // provider request id unavailable at this boundary
-                ModelUsageEvent.UsageReporting.PROVIDER_REPORTED));
+                ModelUsageEvent.UsageReporting.PROVIDER_REPORTED,
+                validCost));
     }
 
     /**

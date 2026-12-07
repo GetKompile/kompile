@@ -15,6 +15,7 @@ import ai.kompile.graph.reasoning.fol.EntailmentEngine;
 import ai.kompile.graph.reasoning.fol.EntailmentRecord;
 import ai.kompile.graph.reasoning.fol.Finding;
 import ai.kompile.graph.reasoning.fol.FindingStore;
+import ai.kompile.graph.reasoning.fol.ReasoningGraphKnowledgeBase;
 import ai.kompile.graph.reasoning.mebn.MTheory;
 import ai.kompile.graph.reasoning.mebn.RelationalMTheoryBuilder;
 import ai.kompile.graph.reasoning.mebn.RelationalMTheoryBuilder.RelationDescriptor;
@@ -110,14 +111,17 @@ public final class RelationCandidateMebnEvaluator {
             augmented.addRelation(RelationCandidateDiscovery.candidateRelation(candidate));
         }
 
+        ReasoningGraphKnowledgeBase kb = ReasoningGraphKnowledgeBase.withOntology(graph);
+        Set<String> matchedSources = kb.getEntitiesOfType(sourceType, 0.5);
+        Set<String> matchedTargets = kb.getEntitiesOfType(targetType, 0.5);
         List<String> sourceIds = graph.entities().stream()
-                .filter(e -> e.hasTypeMembership(sourceType))
                 .map(GraphEntity::id)
+                .filter(matchedSources::contains)
                 .sorted()
                 .toList();
         List<String> targetIds = graph.entities().stream()
-                .filter(e -> e.hasTypeMembership(targetType))
                 .map(GraphEntity::id)
+                .filter(matchedTargets::contains)
                 .sorted()
                 .toList();
 

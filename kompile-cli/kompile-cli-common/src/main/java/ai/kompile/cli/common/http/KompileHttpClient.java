@@ -102,6 +102,20 @@ public class KompileHttpClient {
                         .build());
     }
 
+    /**
+     * Installs a process-wide default {@link javax.net.ssl.SSLContext} (for example,
+     * Android's system CA trust store inside a GraalVM AOT mobile harness) and clears
+     * cached shared {@link HttpClient} instances so subsequent requests pick it up.
+     */
+    public static void installDefaultSslContext(javax.net.ssl.SSLContext sslContext) {
+        if (sslContext != null) {
+            javax.net.ssl.SSLContext.setDefault(sslContext);
+            javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(sslContext.getSocketFactory());
+        }
+        SharedHttpClients.BY_TIMEOUT.clear();
+        SharedHttpClients.REDIRECTING_BY_TIMEOUT.clear();
+    }
+
     private static HttpClient newHttpClient() {
         return sharedHttpClient();
     }

@@ -6,13 +6,17 @@
 package ai.kompile.app.web.controllers;
 
 import ai.kompile.app.services.agent.HarnessAuthWebService;
+import ai.kompile.app.services.agent.KompileCliHarnessClient;
+import ai.kompile.cli.common.ProductChatPolicy;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -51,6 +55,9 @@ public class HarnessAuthController {
             Boolean autoWatch,
             Integer syncIntervalMinutes) { }
     public record ObsidianRemoveRequest(String name) { }
+    public record HarnessInstallRequest(String harness, Boolean force) { }
+    public record HarnessActionRequest(String harness) { }
+    public record VendorPathsRequest(String vendor, String dataDir, String binaryPath, Boolean reset) { }
     public record LoginStartRequest(
             String provider,
             String method,
@@ -61,14 +68,25 @@ public class HarnessAuthController {
     public record LoginReplyRequest(String promptId, String value) { }
 
     private final HarnessAuthWebService service;
+    @Autowired(required = false) private KompileCliHarnessClient harnessClient;
+    @Autowired(required = false) private ChatWorkspaceController workspaceController;
 
     public HarnessAuthController(HarnessAuthWebService service) {
         this.service = service;
     }
 
+    private void invalidateDownstreamCaches() {
+        if (harnessClient != null) {
+            harnessClient.invalidateAllCaches();
+        }
+        if (workspaceController != null) {
+            workspaceController.invalidateNativeFolderCache();
+        }
+    }
+
     @GetMapping("/status")
-    public ObjectNode status() {
-        return invoke(service::status);
+    public ObjectNode status(@RequestParam(name = "refresh", defaultValue = "false") boolean refresh) {
+        return invoke(() -> service.status(refresh));
     }
 
     @PostMapping("/api-key")
@@ -76,11 +94,15 @@ public class HarnessAuthController {
         if (request == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
         }
-        return invoke(() -> service.saveApiKey(
-                request.provider(),
-                request.credentialName(),
-                request.apiKey(),
-                request.activate() == null || request.activate()));
+        return invoke(() -> {
+            ObjectNode out = service.saveApiKey(
+                    request.provider(),
+                    request.credentialName(),
+                    request.apiKey(),
+                    request.activate() == null || request.activate());
+            invalidateDownstreamCaches();
+            return out;
+        });
     }
 
     @PostMapping("/switch")
@@ -88,7 +110,11 @@ public class HarnessAuthController {
         if (request == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
         }
-        return invoke(() -> service.switchCredential(request.provider(), request.credentialName()));
+        return invoke(() -> {
+            ObjectNode out = service.switchCredential(request.provider(), request.credentialName());
+            invalidateDownstreamCaches();
+            return out;
+        });
     }
 
     @PostMapping("/logout")
@@ -96,7 +122,11 @@ public class HarnessAuthController {
         if (request == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
         }
-        return invoke(() -> service.logout(request.provider(), request.credentialName()));
+        return invoke(() -> {
+            ObjectNode out = service.logout(request.provider(), request.credentialName());
+            invalidateDownstreamCaches();
+            return out;
+        });
     }
 
     @PostMapping("/client")
@@ -104,8 +134,12 @@ public class HarnessAuthController {
         if (request == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
         }
-        return invoke(() -> service.saveClientRegistration(
-                request.provider(), request.clientId(), request.clientSecret(), request.tenantId()));
+        return invoke(() -> {
+            ObjectNode out = service.saveClientRegistration(
+                    request.provider(), request.clientId(), request.clientSecret(), request.tenantId());
+            invalidateDownstreamCaches();
+            return out;
+        });
     }
 
     @PostMapping("/client/remove")
@@ -113,7 +147,11 @@ public class HarnessAuthController {
         if (request == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
         }
-        return invoke(() -> service.removeClientRegistration(request.provider()));
+        return invoke(() -> {
+            ObjectNode out = service.removeClientRegistration(request.provider());
+            invalidateDownstreamCaches();
+            return out;
+        });
     }
 
     @PostMapping("/erp")
@@ -162,6 +200,60 @@ public class HarnessAuthController {
         return invoke(() -> service.removeObsidianVault(request.name()));
     }
 
+    @PostMapping("/harnesses/install")
+    public ObjectNode installHarness(@RequestBody HarnessInstallRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> {
+            ObjectNode out = service.installHarness(
+                    request.harness(),
+                    Boolean.TRUE.equals(request.force()));
+            invalidateDownstreamCaches();
+            return out;
+        });
+    }
+
+    @PostMapping("/harnesses/update")
+    public ObjectNode updateHarness(@RequestBody HarnessActionRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> {
+            ObjectNode out = service.updateHarness(request.harness());
+            invalidateDownstreamCaches();
+            return out;
+        });
+    }
+
+    @PostMapping("/harnesses/uninstall")
+    public ObjectNode uninstallHarness(@RequestBody HarnessActionRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> {
+            ObjectNode out = service.uninstallHarness(request.harness());
+            invalidateDownstreamCaches();
+            return out;
+        });
+    }
+
+    @PostMapping("/harnesses/paths")
+    public ObjectNode saveVendorPaths(@RequestBody VendorPathsRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> {
+            ObjectNode out = service.saveVendorPaths(
+                    request.vendor(),
+                    request.dataDir(),
+                    request.binaryPath(),
+                    Boolean.TRUE.equals(request.reset()));
+            invalidateDownstreamCaches();
+            return out;
+        });
+    }
+
     @PostMapping("/login/start")
     public ObjectNode startLogin(@RequestBody LoginStartRequest request) {
         if (request == null) {
@@ -178,7 +270,13 @@ public class HarnessAuthController {
 
     @GetMapping("/login/{flowId}")
     public ObjectNode pollLogin(@PathVariable String flowId) {
-        return invoke(() -> service.pollLogin(flowId));
+        return invoke(() -> {
+            ObjectNode out = service.pollLogin(flowId);
+            if (out != null && out.path("done").asBoolean(false) && out.path("ok").asBoolean(false)) {
+                invalidateDownstreamCaches();
+            }
+            return out;
+        });
     }
 
     @PostMapping("/login/{flowId}/reply")
@@ -192,6 +290,17 @@ public class HarnessAuthController {
     @PostMapping("/login/{flowId}/cancel")
     public ObjectNode cancelLogin(@PathVariable String flowId) {
         return invoke(() -> service.cancelLogin(flowId));
+    }
+
+    @GetMapping("/browse")
+    public ChatWorkspaceController.DirectoryBrowse browse(
+            @RequestParam(required = false) String path,
+            @RequestParam(required = false, defaultValue = "true") boolean includeHidden) {
+        if (ProductChatPolicy.configuredPath().isPresent()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "Host directory browsing is disabled in product chat mode");
+        }
+        return ChatWorkspaceController.browseDirectory(path, includeHidden);
     }
 
     @FunctionalInterface

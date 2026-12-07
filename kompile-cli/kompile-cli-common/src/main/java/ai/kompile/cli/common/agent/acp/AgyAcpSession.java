@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -34,6 +35,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /**
  * One long-lived Antigravity ACP server ({@code agy acp}) and the session it serves.
@@ -176,6 +178,12 @@ public final class AgyAcpSession implements AutoCloseable {
     public record TurnResult(String text, String stopReason, long inputTokens, long outputTokens,
                              long cacheReadTokens, long cacheWriteTokens, long thoughtTokens) {}
 
+    /** Context window occupancy and capacity reported by ACP {@code usage_update}. */
+    public record ContextUsage(long usedTokens, long contextWindowTokens) {}
+
+    /** One selectable model entry reported by ACP {@code session/new}. */
+    public record ModelEntry(String id, String name) {}
+
     /** A JSON-RPC error answer. */
     static final class RpcException extends IOException {
         final int code;
@@ -200,16 +208,24 @@ public final class AgyAcpSession implements AutoCloseable {
     /** The session was created by this process and no prompt has used it yet. */
     private volatile boolean sessionFresh;
     private volatile String currentModel;
+    private volatile String currentModelOption;
     /** The models agy offers this sign-in, from the last session it opened; empty when unreported. */
     private volatile Set<String> availableModels = Set.of();
+    private volatile List<ModelEntry> availableModelEntries = List.of();
+    private volatile List<String> configModelOptions = List.of();
     private volatile List<String> skippedMcpServers = List.of();
     private volatile Consumer<AcpEvent> listener;
+    private volatile Consumer<ContextUsage> contextUsageListener;
     private volatile Consumer<String> rawLineObserver;
     private volatile RuntimeException listenerFailure;
     private final StringBuilder turnText = new StringBuilder();
     private final Map<String, String> toolNames = new ConcurrentHashMap<>();
     private final Set<String> announcedTools = ConcurrentHashMap.newKeySet();
     private final Set<String> settledTools = ConcurrentHashMap.newKeySet();
+    private final Map<String, ContextUsage> sessionContextUsage = new ConcurrentHashMap<>();
+    private final Object usageMonitor = new Object();
+    private long usageUpdateSeq;
+    private long availableCommandsSeq;
 
     /** The session the server holds, or null before {@link #open}. */
     public String sessionId() {
@@ -221,9 +237,117 @@ public final class AgyAcpSession implements AutoCloseable {
         return currentModel;
     }
 
+    /** The active {@code configOptions[id="model"].currentValue}, or null when unreported. */
+    public String currentModelOption() {
+        return currentModelOption;
+    }
+
     /** The models agy offers on this sign-in (Google decides the catalog); empty when unreported. */
     public Set<String> availableModels() {
         return availableModels;
+    }
+
+    /** The selectable models (id + display name) reported by {@code models.availableModels}. */
+    public List<ModelEntry> availableModelEntries() {
+        return availableModelEntries;
+    }
+
+    /** The distinct model family option values reported by {@code configOptions[id="model"].options}. */
+    public List<String> configModelOptions() {
+        return configModelOptions;
+    }
+
+    /** Latest context window occupancy/capacity reported by {@code usage_update} for this session, or null. */
+    public ContextUsage contextUsage() {
+        String sid = sessionId;
+        return sid == null ? null : sessionContextUsage.get(sid);
+    }
+
+    /** Observes {@code usage_update} notifications on the active session; null removes it. */
+    public void setContextUsageListener(Consumer<ContextUsage> listener) {
+        this.contextUsageListener = listener;
+    }
+
+    /** Monotonic count of {@code usage_update} notifications observed on this session instance. */
+    public long usageUpdateSequence() {
+        synchronized (usageMonitor) {
+            return usageUpdateSeq;
+        }
+    }
+
+    /** Monotonic count of {@code available_commands_update} notifications observed on this session instance. */
+    public long availableCommandsSequence() {
+        synchronized (usageMonitor) {
+            return availableCommandsSeq;
+        }
+    }
+
+    /**
+     * Wait up to {@code timeoutMs} for a {@code usage_update} reporting a positive context window
+     * on the active session. Returns the latest {@link ContextUsage}, or null when none arrived.
+     */
+    public ContextUsage awaitContextUsage(long timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+        synchronized (usageMonitor) {
+            while (true) {
+                ContextUsage current = contextUsage();
+                if (current != null && current.contextWindowTokens() > 0) {
+                    return current;
+                }
+                if (!isRunning()) {
+                    return current;
+                }
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                if (remainingMs <= 0) {
+                    return current;
+                }
+                try {
+                    usageMonitor.wait(Math.min(remainingMs, 50L));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return contextUsage();
+                }
+            }
+        }
+    }
+
+    /**
+     * Wait for the post-model-switch notification burst after {@link #selectOption}: returns as
+     * soon as a new {@code usage_update} arrives, or after {@code available_commands_update} plus a
+     * short {@code usageGraceMs} window when the switched model shares the previous context window.
+     */
+    public ContextUsage awaitModelSwitchUsage(long previousUsageSeq, long previousCommandsSeq,
+                                              long commandsTimeoutMs, long usageGraceMs) {
+        long commandsDeadline = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, commandsTimeoutMs));
+        long graceDeadline = -1L;
+        synchronized (usageMonitor) {
+            while (true) {
+                if (usageUpdateSeq > previousUsageSeq) {
+                    return contextUsage();
+                }
+                if (!isRunning()) {
+                    return contextUsage();
+                }
+                long now = System.nanoTime();
+                if (graceDeadline < 0L && availableCommandsSeq > previousCommandsSeq) {
+                    graceDeadline = now + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, usageGraceMs));
+                }
+                long targetDeadline = graceDeadline >= 0L
+                        ? Math.min(commandsDeadline, graceDeadline)
+                        : commandsDeadline;
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(targetDeadline - now);
+                if (remainingMs <= 0) {
+                    return contextUsage();
+                }
+                try {
+                    usageMonitor.wait(Math.min(remainingMs, 25L));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return contextUsage();
+                }
+            }
+        }
     }
 
     /** Remote MCP servers the last session left out because the agent takes neither HTTP nor SSE. */
@@ -296,7 +420,10 @@ public final class AgyAcpSession implements AutoCloseable {
                         sessionId = resumeSessionId;
                         sessionFresh = false;
                         currentModel = reportedModel(result);
+                        currentModelOption = reportedModelOption(result);
                         recordModels(result);
+                        ContextUsage initial = sessionContextUsage.get(sessionId);
+                        if (initial != null) notifyContextUsage(initial);
                     }
                 } else if (sessionId == null || !sessionFresh) {
                     JsonNode result = signedIn(c, "session/new", sessionParams(launch, c));
@@ -307,7 +434,10 @@ public final class AgyAcpSession implements AutoCloseable {
                     sessionId = created;
                     sessionFresh = true;
                     currentModel = reportedModel(result);
+                    currentModelOption = reportedModelOption(result);
                     recordModels(result);
+                    ContextUsage initial = sessionContextUsage.get(sessionId);
+                    if (initial != null) notifyContextUsage(initial);
                 }
             } catch (IOException e) {
                 throw new NotStartedException(describe(e, c));
@@ -338,8 +468,9 @@ public final class AgyAcpSession implements AutoCloseable {
         }
         if (c == null || sid == null) throw new NotStartedException("No agy ACP session is open");
         ObjectNode params = mapper.createObjectNode().put("sessionId", sid).put("configId", configId).put("value", value);
+        JsonNode response = null;
         try {
-            c.request("session/set_config_option", params, CONFIG_TIMEOUT_MS);
+            response = c.request("session/set_config_option", params, CONFIG_TIMEOUT_MS);
         } catch (IOException configFailure) {
             if (!model) {
                 throw new NotStartedException("agy rejected " + configId + " '" + value + "': "
@@ -353,7 +484,11 @@ public final class AgyAcpSession implements AutoCloseable {
                         + configFailure.getMessage());
             }
         }
-        if (model) currentModel = value;
+        if (model) {
+            currentModel = value;
+            String updatedOption = response == null ? null : reportedModelOption(response);
+            if (updatedOption != null) currentModelOption = updatedOption;
+        }
     }
 
     /**
@@ -428,7 +563,7 @@ public final class AgyAcpSession implements AutoCloseable {
                     RuntimeException failure = listenerFailure;
                     if (failure != null) throw new TurnFailedException(TurnFailedException.Kind.FAILED,
                             failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage());
-                    return settle(result, onEvent, started);
+                    return settle(c, result, onEvent, started);
                 } catch (TimeoutException waiting) {
                     long now = System.nanoTime();
                     if (stopKind == null && (stop.getAsBoolean() || listenerFailure != null)) {
@@ -453,8 +588,15 @@ public final class AgyAcpSession implements AutoCloseable {
             if (stopKind != null) throw stopped(stopKind, timeoutMs);
             // A caller that cancels by stopping the server process lands here, not on a poll.
             if (stop.getAsBoolean()) throw stopped(TurnFailedException.Kind.CANCELLED, timeoutMs);
-            throw new TurnFailedException(TurnFailedException.Kind.FAILED, "agy turn failed: "
-                    + (cause instanceof IOException io ? describe(io, c) : String.valueOf(cause.getMessage())));
+            String detail = cause instanceof IOException io ? describe(io, c) : String.valueOf(cause.getMessage());
+            if (isModelKeyNotFound(detail)) {
+                // Recycle the wedged agy acp process so the next open starts with a clean model catalog
+                // and resumes the same conversation id (upstream antigravity-cli #2091/#2092/#2099).
+                synchronized (lifecycle) {
+                    if (connection == c) stopProcess();
+                }
+            }
+            throw new TurnFailedException(TurnFailedException.Kind.FAILED, "agy turn failed: " + detail);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             sendCancel(c, sid);
@@ -485,7 +627,81 @@ public final class AgyAcpSession implements AutoCloseable {
 
     // ── turn settlement ─────────────────────────────────────────────────────
 
-    private TurnResult settle(JsonNode result, Consumer<AcpEvent> onEvent, long started) throws TurnFailedException {
+    private static final String WARNING_GLYPH = "\u26A0 ";
+    private static final Pattern ERROR_ID_LINE = Pattern.compile("^Error ID:\\s+[A-Za-z0-9._-]+$");
+
+    record TerminalWarningError(String bannerLine, boolean poisonedModelRegistry, int stripFromOffset) {}
+
+    /** True when an agy error indicates a poisoned in-memory model catalog (upstream #2091/#2092/#2099). */
+    public static boolean isModelKeyNotFound(String text) {
+        if (text == null || text.isBlank()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        return lower.contains("unknown model key ") && lower.contains(": model not found");
+    }
+
+    /** True when an agy error indicates a transient mid-turn backend 404 (upstream #2089/#2123/#1485). */
+    public static boolean isTransientNotFound(String text) {
+        if (text == null || text.isBlank()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        return (lower.contains("not_found (code 404)") || lower.contains("http 404"))
+                && lower.contains("requested entity was not found");
+    }
+
+    /**
+     * Detects an agy ACP executor error emitted as a terminal {@code agent_message_chunk} warning
+     * banner (starting at column 0 with {@code "⚠ "}, optionally followed by {@code Error ID: ...})
+     * and settled with {@code stopReason: "end_turn"}. Quoted or indented occurrences in prose or
+     * markdown lists/code blocks do not match.
+     */
+    static TerminalWarningError detectTerminalWarningError(String text) {
+        if (text == null || text.isEmpty()) return null;
+        int end = text.length();
+        while (end > 0) {
+            int lineStart = text.lastIndexOf('\n', end - 1) + 1;
+            String rawLine = text.substring(lineStart, end);
+            if (!rawLine.trim().isEmpty()) {
+                String trimmedRight = stripTrailingHorizontal(rawLine);
+                if (ERROR_ID_LINE.matcher(trimmedRight).matches()) {
+                    end = lineStart > 0 ? lineStart - 1 : 0;
+                    continue;
+                }
+                if (!trimmedRight.startsWith(WARNING_GLYPH)) {
+                    return null;
+                }
+                if (isModelKeyNotFound(trimmedRight)) {
+                    return new TerminalWarningError(trimmedRight, true, lineStart);
+                }
+                if (isTransientNotFound(trimmedRight)) {
+                    return new TerminalWarningError(trimmedRight, false, lineStart);
+                }
+                return null;
+            }
+            end = lineStart > 0 ? lineStart - 1 : 0;
+        }
+        return null;
+    }
+
+    /**
+     * Strips a trailing agy executor warning banner (and optional {@code Error ID: ...} line) from
+     * partial turn output so continuation prompts only quote real assistant text.
+     */
+    public static String stripTerminalWarningBanner(String text) {
+        if (text == null || text.isEmpty()) return "";
+        TerminalWarningError error = detectTerminalWarningError(text);
+        if (error == null) return text;
+        return text.substring(0, error.stripFromOffset()).stripTrailing();
+    }
+
+    private static String stripTrailingHorizontal(String line) {
+        int end = line.length();
+        while (end > 0 && (line.charAt(end - 1) == ' ' || line.charAt(end - 1) == '\t' || line.charAt(end - 1) == '\r')) {
+            end--;
+        }
+        return line.substring(0, end);
+    }
+
+    private TurnResult settle(Connection c, JsonNode result, Consumer<AcpEvent> onEvent, long started)
+            throws TurnFailedException {
         String stopReason = result.path("stopReason").asText("");
         if ("cancelled".equals(stopReason)) {
             throw new TurnFailedException(TurnFailedException.Kind.CANCELLED, "agy cancelled the turn");
@@ -503,6 +719,17 @@ public final class AgyAcpSession implements AutoCloseable {
         String text;
         synchronized (turnText) {
             text = turnText.toString();
+        }
+        TerminalWarningError terminalError = detectTerminalWarningError(text);
+        if (terminalError != null) {
+            if (terminalError.poisonedModelRegistry()) {
+                // Recycle the wedged agy acp process so the next open starts with a clean model catalog
+                // and resumes the same conversation id (upstream antigravity-cli #2091/#2092/#2099).
+                synchronized (lifecycle) {
+                    if (connection == c) stopProcess();
+                }
+            }
+            throw new TurnFailedException(TurnFailedException.Kind.FAILED, terminalError.bannerLine());
         }
         return new TurnResult(text, stopReason, input, output, cacheRead, cacheWrite, thought);
     }
@@ -723,38 +950,59 @@ public final class AgyAcpSession implements AutoCloseable {
     /** Record the models a session/new or session/resume answer offers, when it reports any. */
     private void recordModels(JsonNode result) {
         Set<String> offered = new LinkedHashSet<>();
+        List<String> options = new ArrayList<>();
         for (JsonNode option : result.path("configOptions")) {
             if ("model".equals(option.path("id").asText())) {
                 for (JsonNode value : option.path("options")) {
                     String id = value.path("value").asText("");
-                    if (!id.isBlank()) offered.add(id);
+                    if (!id.isBlank()) {
+                        offered.add(id);
+                        options.add(id);
+                    }
                 }
             }
         }
+        List<ModelEntry> entries = new ArrayList<>();
         for (JsonNode model : result.path("models").path("availableModels")) {
             String id = model.path("modelId").asText("");
-            if (!id.isBlank()) offered.add(id);
+            if (!id.isBlank()) {
+                offered.add(id);
+                String name = model.path("name").asText("");
+                entries.add(new ModelEntry(id, name.isBlank() ? id : name));
+            }
         }
         if (!offered.isEmpty()) availableModels = Set.copyOf(offered);
+        if (!options.isEmpty()) configModelOptions = List.copyOf(options);
+        if (!entries.isEmpty()) availableModelEntries = List.copyOf(entries);
     }
 
     /** The model a session/new or session/resume answer reports. */
     private static String reportedModel(JsonNode result) {
+        String id = reportedModelOption(result);
+        if (id != null) return id;
+        String current = result.path("models").path("currentModelId").asText("");
+        return current.isBlank() ? null : current;
+    }
+
+    private static String reportedModelOption(JsonNode result) {
         for (JsonNode option : result.path("configOptions")) {
             if ("model".equals(option.path("id").asText())) {
                 String value = option.path("currentValue").asText("");
                 if (!value.isBlank()) return value;
             }
         }
-        String id = result.path("models").path("currentModelId").asText("");
-        return id.isBlank() ? null : id;
+        return null;
     }
 
     private void stopProcess() {
         Connection c = connection;
         connection = null;
-        if (c == null) return;
-        c.shutdown();
+        if (c != null) {
+            c.shutdown();
+        }
+        synchronized (usageMonitor) {
+            usageMonitor.notifyAll();
+        }
     }
 
     private static void deleteAll(List<Path> files) {
@@ -784,9 +1032,23 @@ public final class AgyAcpSession implements AutoCloseable {
         if (!"session/update".equals(message.path("method").asText())) return;
         JsonNode params = message.path("params");
         String sid = params.path("sessionId").asText("");
-        if (sessionId == null || !sessionId.equals(sid)) return;
         JsonNode update = params.path("update");
-        switch (update.path("sessionUpdate").asText("")) {
+        String kind = update.path("sessionUpdate").asText("");
+        if ("usage_update".equals(kind)) {
+            onUsageUpdate(sid, update);
+            return;
+        }
+        if ("available_commands_update".equals(kind)) {
+            if (!sid.isEmpty() && (sessionId == null || sessionId.equals(sid))) {
+                synchronized (usageMonitor) {
+                    availableCommandsSeq++;
+                    usageMonitor.notifyAll();
+                }
+            }
+            return;
+        }
+        if (sessionId == null || !sessionId.equals(sid)) return;
+        switch (kind) {
             case "agent_message_chunk" -> {
                 String text = chunkText(update);
                 if (text.isEmpty()) return;
@@ -801,8 +1063,34 @@ public final class AgyAcpSession implements AutoCloseable {
             }
             case "tool_call", "tool_call_update" -> onToolUpdate(update);
             default -> {
-                // usage_update, session_info_update, available_commands_update, plan: not reported.
+                // session_info_update, config_option_update, plan: not reported as turn events.
             }
+        }
+    }
+
+    private void onUsageUpdate(String sid, JsonNode update) {
+        if (sid == null || sid.isEmpty()) return;
+        long used = Math.max(0L, update.path("used").asLong(0L));
+        long size = Math.max(0L, update.path("size").asLong(0L));
+        if (size <= 0L && used <= 0L) return;
+        ContextUsage usage = new ContextUsage(used, size);
+        sessionContextUsage.put(sid, usage);
+        synchronized (usageMonitor) {
+            usageUpdateSeq++;
+            usageMonitor.notifyAll();
+        }
+        if (sid.equals(sessionId)) {
+            notifyContextUsage(usage);
+        }
+    }
+
+    private void notifyContextUsage(ContextUsage usage) {
+        Consumer<ContextUsage> target = contextUsageListener;
+        if (target == null || usage == null) return;
+        try {
+            target.accept(usage);
+        } catch (RuntimeException ignored) {
+            // Usage observers are advisory and must never interrupt the ACP reader loop.
         }
     }
 
@@ -1090,6 +1378,9 @@ public final class AgyAcpSession implements AutoCloseable {
             closed = true;
             for (CompletableFuture<JsonNode> future : pending.values()) future.completeExceptionally(cause);
             pending.clear();
+            synchronized (usageMonitor) {
+                usageMonitor.notifyAll();
+            }
         }
 
         void shutdown() {

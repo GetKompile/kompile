@@ -454,4 +454,54 @@ describe('SourcesPageComponent', () => {
     });
     expect(component.hfResults.length).toBe(1);
   });
+
+  it('toggles remote defaultWriteFor overrides, surfaces offline storage notice, and resets to local disk', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+
+    const src = component.sources[0];
+    expect(component.canOverrideWrites(src)).toBeTrue();
+    expect(component.isDefaultWriteTarget(src, 'memories')).toBeFalse();
+
+    component.toggleDefaultWrite(src, 'memories');
+    const cfgReq = http.expectOne('/api/agents/chat/sources/blob-team');
+    expect(cfgReq.request.method).toBe('PUT');
+    expect(cfgReq.request.body).toEqual({ defaultWriteFor: ['memories'] });
+    cfgReq.flush({
+      ok: true,
+      offlineStorageNotice: 'Remote write override active: memories -> source blob-team. For offline chat switch back to local.'
+    });
+
+    // refreshAll updates sources & offlineStorageNotice
+    http.expectOne('/api/agents/chat/sources').flush({
+      ok: true,
+      configuredCount: 1,
+      discoveredUnattachedCount: 0,
+      defaultWriteTargets: { memories: 'blob-team' },
+      offlineStorageNotice: 'Remote write overrides active (memories -> blob-team). For offline chat (e.g. local model) reset to local.',
+      sources: [{ ...src, defaultWriteFor: ['memories'] }],
+      discovered: []
+    });
+    http.expectOne('/api/agents/chat/sources/peers').flush({ ok: true, localIdentityInitialized: true, peers: [] });
+    http.expectOne('/api/agents/chat/sources/peers/listener').flush({ ok: true, listening: false, localIdentityInitialized: true });
+    http.expectOne('/api/agents/chat/sources/blob-stores').flush({ ok: true, count: 0, stores: [] });
+    fixture.detectChanges();
+
+    expect(component.offlineStorageNotice).toContain('offline chat');
+    expect(component.isDefaultWriteTarget(component.sources[0], 'memories')).toBeTrue();
+    expect(fixture.nativeElement.querySelector('[data-testid="remote-storage-notice"]').textContent).toContain('offline chat');
+
+    component.resetDefaultWrites(component.sources[0]);
+    const resetReq = http.expectOne('/api/agents/chat/sources/blob-team');
+    expect(resetReq.request.method).toBe('PUT');
+    expect(resetReq.request.body).toEqual({ defaultWriteFor: [] });
+    resetReq.flush({ ok: true });
+    http.expectOne('/api/agents/chat/sources').flush({
+      ok: true, configuredCount: 1, discoveredUnattachedCount: 0, sources: [src], discovered: []
+    });
+    http.expectOne('/api/agents/chat/sources/peers').flush({ ok: true, localIdentityInitialized: true, peers: [] });
+    http.expectOne('/api/agents/chat/sources/peers/listener').flush({ ok: true, listening: false, localIdentityInitialized: true });
+    http.expectOne('/api/agents/chat/sources/blob-stores').flush({ ok: true, count: 0, stores: [] });
+    expect(component.offlineStorageNotice).toBe('');
+  });
 });

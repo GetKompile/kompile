@@ -36,6 +36,7 @@ import ai.kompile.cli.main.chat.agent.AgenticChatLoop;
 import ai.kompile.cli.main.chat.context.ConversationLedger;
 import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.agent.SubagentBreakdown;
+import ai.kompile.cli.main.extensions.OptionalToolAvailability;
 import ai.kompile.cli.main.chat.config.AutoCompactSettings;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.ClaudeMcpServer;
@@ -3049,8 +3050,13 @@ public class ChatCommandRouter {
 
         CliTool tool = toolRegistry.get(toolName);
         if (tool == null) {
-            System.err.println("Unknown local tool: " + toolName);
-            System.out.println("Available: " + String.join(", ", toolRegistry.ids()));
+            String unavailable = OptionalToolAvailability.unavailableMessage(toolName).orElse(null);
+            if (unavailable != null) {
+                System.err.println(renderer.yellow(unavailable));
+            } else {
+                System.err.println("Unknown local tool: " + toolName);
+                System.out.println("Available: " + String.join(", ", toolRegistry.ids()));
+            }
             return;
         }
 

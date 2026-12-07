@@ -46,6 +46,7 @@ public class ComponentRegistry {
     public static final String KOMPILE_APP_CHAT = "kompile-app-chat";
     public static final String KOMPILE_APP_CHAT_HARNESS = "kompile-app-chat-harness";
     public static final String KOMPILE_APP_CRAWL_MANAGER = "kompile-app-crawl-manager";
+    public static final String KOMPILE_APP_CONTEXTUAL_INTELLIGENCE = "kompile-app-contextual-intelligence";
     public static final String KOMPILE_MODEL_STAGING = "kompile-model-staging";
     public static final String KOMPILE_MODEL_SERVING = "kompile-model-serving";
     public static final String KOMPILE_PIPELINE_SERVING = "kompile-pipeline-serving";
@@ -70,6 +71,8 @@ public class ComponentRegistry {
             Map.entry(KOMPILE_APP_CHAT, List.of("kompile-app-chat", "kompile-chat", "kompile-app-chat-harness", "kompile-chat-harness")),
             Map.entry(KOMPILE_APP_CHAT_HARNESS, List.of("kompile-app-chat-harness", "kompile-chat-harness")),
             Map.entry(KOMPILE_APP_CRAWL_MANAGER, List.of("kompile-app-crawl-manager", "kompile-crawl-manager")),
+            Map.entry(KOMPILE_APP_CONTEXTUAL_INTELLIGENCE, List.of(
+                    "kompile-app-contextual-intelligence", "kompile-contextual-intelligence", "contextual-intelligence")),
             Map.entry(KOMPILE_MODEL_STAGING, List.of("kompile-model-staging")),
             Map.entry(KOMPILE_MODEL_SERVING, List.of("kompile-model-serving", "kompile-serving", "kompile-app-subprocess-serving")),
             Map.entry(KOMPILE_PIPELINE_SERVING, List.of("kompile-pipeline-serving")),
@@ -143,6 +146,18 @@ public class ComponentRegistry {
                 .defaultPort(8082)
                 .mainClass("ai.kompile.app.crawlmanager.CrawlManagerApplication")
                 .artifactId("kompile-app-crawl-manager")
+                .artifactClassifier("exec")
+                .groupId("ai.kompile")
+                .build());
+
+        COMPONENTS.put(KOMPILE_APP_CONTEXTUAL_INTELLIGENCE, ComponentDescriptor.builder()
+                .id(KOMPILE_APP_CONTEXTUAL_INTELLIGENCE)
+                .name("Kompile Contextual Intelligence")
+                .description("Standalone graphs, ontologies, OWL entailment traces, and reasoning application")
+                .type("app")
+                .defaultPort(8083)
+                .mainClass("ai.kompile.app.contextualintelligence.ContextualIntelligenceApplication")
+                .artifactId("kompile-app-contextual-intelligence")
                 .artifactClassifier("exec")
                 .groupId("ai.kompile")
                 .build());

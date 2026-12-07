@@ -8,7 +8,10 @@ const MAX_LABEL_CHARS = 80;
  * that carries a summary posts. MCP-namespaced names (mcp__kompile__progress) count too.
  */
 export function progressReportPosted(call: ToolUseEvent): string | null {
-  const name = (call.toolName || call.tool || '').replace(/^mcp__[^_]+__/, '');
+  const name = (call.toolName || call.tool || '')
+    .replace(/^mcp__[^_]+__/, '')
+    .replace(/^mcp_kompile_/, '')
+    .replace(/^kompile_/, '');
   if (name !== 'progress' || call.status !== 'completed' || call.ok !== true) return null;
   let args: unknown = call.input;
   if (typeof args === 'string') {

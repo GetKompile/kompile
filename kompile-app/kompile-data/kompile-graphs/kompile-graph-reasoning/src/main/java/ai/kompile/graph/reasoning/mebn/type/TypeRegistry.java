@@ -16,8 +16,10 @@
 package ai.kompile.graph.reasoning.mebn.type;
 
 import java.io.Serializable;
+import ai.kompile.graph.reasoning.model.FuzzyTypeMembership;
 import ai.kompile.graph.reasoning.model.GraphEntity;
 import ai.kompile.graph.reasoning.model.ReasoningGraph;
+import java.util.Set;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -209,13 +211,33 @@ public final class TypeRegistry implements Serializable {
             canonical.put(lower, orig);
         }
 
-        // From graph entities (add any type not yet in the registry)
+        // From graph entities (add any crisp or fuzzy type not yet in the registry)
         for (GraphEntity entity : graph.entities()) {
-            String raw   = entity.type();
-            String lower = raw.toLowerCase();
-            if (!nodes.containsKey(lower)) {
-                nodes.put(lower, new TypeNode(raw));
-                canonical.put(lower, raw);
+            Set<String> crispMemberships = entity.typeMemberships();
+            if (crispMemberships.isEmpty()) {
+                String raw = entity.type() == null ? "" : entity.type();
+                String lower = raw.toLowerCase();
+                if (!nodes.containsKey(lower)) {
+                    nodes.put(lower, new TypeNode(raw));
+                    canonical.put(lower, raw);
+                }
+            } else {
+                for (String raw : crispMemberships) {
+                    String lower = raw.toLowerCase();
+                    if (!nodes.containsKey(lower)) {
+                        nodes.put(lower, new TypeNode(raw));
+                        canonical.put(lower, raw);
+                    }
+                }
+            }
+            for (FuzzyTypeMembership fuzzy : entity.fuzzyTypeMemberships()) {
+                if (fuzzy.asserted()) continue;
+                String raw = fuzzy.type();
+                String lower = raw.toLowerCase();
+                if (!nodes.containsKey(lower)) {
+                    nodes.put(lower, new TypeNode(raw));
+                    canonical.put(lower, raw);
+                }
             }
         }
 
@@ -229,10 +251,24 @@ public final class TypeRegistry implements Serializable {
             }
         }
 
-        // Step 2: populate entity IDs from graph
+        // Step 2: populate crisp entity IDs and graded fuzzy degrees from graph
         for (GraphEntity entity : graph.entities()) {
-            String lower = entity.type().toLowerCase();
-            nodes.get(lower).addEntityId(entity.id());
+            Set<String> crispMemberships = entity.typeMemberships();
+            if (crispMemberships.isEmpty()) {
+                String lower = (entity.type() == null ? "" : entity.type()).toLowerCase();
+                nodes.get(lower).addEntityId(entity.id());
+            } else {
+                for (String raw : crispMemberships) {
+                    nodes.get(raw.toLowerCase()).addEntityId(entity.id());
+                }
+            }
+            for (FuzzyTypeMembership fuzzy : entity.fuzzyTypeMemberships()) {
+                if (fuzzy.asserted()) continue;
+                TypeNode node = nodes.get(fuzzy.type().toLowerCase());
+                if (node != null) {
+                    node.addFuzzyEntityDegree(entity.id(), fuzzy.degree());
+                }
+            }
         }
 
         // Step 2b: add extra (OWL-inferred) memberships

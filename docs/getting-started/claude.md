@@ -2,13 +2,24 @@
 
 Whether you use a **Claude Code subscription** or an **Anthropic API key**, Kompile integrates cleanly with Claude in three modes: Kompile's native Claude Code route, direct Anthropic API chat, or standalone Claude Code wired to Kompile's MCP server.
 
+## Fastest setup (interactive wizard — recommended)
+
+You don't need to remember provider or auth flags. Run the interactive wizard once to connect your Claude subscription or API key, pick a model, and save your defaults — after that, just run `kompile chat`:
+
+```bash
+cd /path/to/your/repo
+kompile chat             # Launches SetupWizard on first run (or `kompile chat --setup` anytime)
+```
+
+In `SetupWizard`, choose **Standard Chat** (or **Passthrough → claude**) → **Anthropic / Claude**, sign in on the spot (or run bare `kompile auth login` / `/auth` inside chat), pick your model & effort level, and save your project or global defaults.
+
 ## Choose your path
 
-| Path | Best when you want… | Command |
-|---|---|---|
-| **1. Anthropic Native / Claude Code route** | Your Claude subscription (`claude setup-token` or ambient `claude /login`) with Kompile UI, hooks, MCP tools, skills, and transcripts | `kompile chat --provider anthropic --auth native` |
-| **2. Anthropic Direct API** | Direct API billing with Kompile's own tool loop, explicit Anthropic prompt caching, subagents, enforcer, and exact `/cost` | `kompile chat --provider anthropic --auth api-key` |
-| **3. Passthrough or Standalone Claude Code** | Claude Code's native terminal or standalone `claude` calling Kompile's MCP tools | `kompile passthrough --agent claude` or `.mcp.json` |
+| Path | Best when you want… | Wizard choice | Direct CLI command (scripts / overrides) |
+|---|---|---|---|
+| **1. Anthropic Native / Claude Code route** | Your Claude subscription (`claude setup-token` or ambient `claude /login`) with Kompile UI, hooks, MCP tools, skills, and transcripts | `kompile chat --setup` → Standard → Anthropic (Native) | `kompile chat --provider anthropic --auth native` |
+| **2. Anthropic Direct API** | Direct API billing with Kompile's own tool loop, explicit Anthropic prompt caching, subagents, enforcer, and exact `/cost` | `kompile chat --setup` → Standard → Anthropic (API key) | `kompile chat --provider anthropic --auth api-key` |
+| **3. Passthrough or Standalone Claude Code** | Claude Code's native terminal or standalone `claude` calling Kompile's MCP tools | `kompile chat --setup` → Passthrough → claude | `kompile passthrough --agent claude` or `.mcp.json` |
 
 ---
 
@@ -16,10 +27,12 @@ Whether you use a **Claude Code subscription** or an **Anthropic API key**, Komp
 
 Kompile supports two subscription credential styles:
 
-1. **Managed setup tokens (recommended for multiple accounts)**: `kompile auth login anthropic --oauth` runs `claude setup-token` and stores the token under Kompile's `claude-code` credential store. Kompile injects it as `CLAUDE_CODE_OAUTH_TOKEN` whenever it launches `claude` — never overwriting your ambient `claude /login` state.
+1. **Managed setup tokens (recommended for multiple accounts)**: Choose **Anthropic → OAuth / setup-token** in `kompile auth login` (or run `kompile auth login anthropic --oauth`), which runs `claude setup-token` and stores the token under Kompile's `claude-code` credential store. Kompile injects it as `CLAUDE_CODE_OAUTH_TOKEN` whenever it launches `claude` — never overwriting your ambient `claude /login` state.
 2. **Ambient Claude Code login**: If you already ran `claude /login`, Kompile can use that login directly.
 
 ### 1. Authenticate
+
+Run **`kompile auth login`** (or **`/auth`** inside chat) for the interactive Auth Wizard. Direct CLI commands for scripts or named accounts:
 
 ```bash
 # Capture a managed Claude Code setup token (opens browser approval)
@@ -33,6 +46,8 @@ kompile auth list claude-code
 > Manage or revoke active setup tokens at **claude.ai → Settings → Claude Code**.
 
 ### 2. Start chatting
+
+Once saved via `kompile chat --setup`, just run **`kompile chat`**. Direct CLI flag overrides:
 
 ```bash
 cd /path/to/your/repo

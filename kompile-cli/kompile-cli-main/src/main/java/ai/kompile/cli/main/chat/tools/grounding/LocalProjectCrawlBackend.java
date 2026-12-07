@@ -39,9 +39,13 @@ import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
@@ -296,6 +300,7 @@ public final class LocalProjectCrawlBackend {
         }
         List<Path> temporarySources = new ArrayList<>();
         ReentrantLock crawlLock = null;
+        CrossProcessCrawlLock crossProcessLock = null;
         String crawlLockKey = null;
         try {
             reportStage(params, "VALIDATING", "Validating project, sources, and pipeline bindings", 10);
@@ -318,6 +323,12 @@ public final class LocalProjectCrawlBackend {
             crawlLockKey = project.root() + "\n" + knowledgeBase.id();
             crawlLock = CRAWL_LOCKS.computeIfAbsent(crawlLockKey, ignored -> new ReentrantLock());
             crawlLock.lockInterruptibly();
+            if (!dryRun(params)) {
+                Path lockPath = project.root().resolve("data/crawls")
+                        .resolve(knowledgeBase.id())
+                        .resolve(".crawl.lock");
+                crossProcessLock = acquireCrossProcessCrawlLock(lockPath);
+            }
 
             LinkedHashSet<String> sources = new LinkedHashSet<>();
             LinkedHashSet<String> includePatterns = new LinkedHashSet<>();
@@ -830,6 +841,9 @@ public final class LocalProjectCrawlBackend {
                 output.append("\n").append(summary.toPrettyString());
                 return new ToolResult("crawl_documents", output.toString(), metadata,
                         "FAILED".equals(effectiveStatus));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ToolResult.error("Project-local crawl cancelled: " + message(e));
         } catch (Exception e) {
             return ToolResult.error("Project-local crawl failed: " + message(e));
         } finally {
@@ -840,9 +854,84 @@ public final class LocalProjectCrawlBackend {
                     // Best-effort cleanup of a dry-run download.
                 }
             }
+            if (crossProcessLock != null) {
+                crossProcessLock.close();
+            }
             if (crawlLock != null && crawlLock.isHeldByCurrentThread()) {
                 crawlLock.unlock();
                 // Retain lock identities: removing an unlocked entry can split concurrent writers.
+            }
+        }
+    }
+
+    static CrossProcessCrawlLock acquireCrossProcessCrawlLock(Path lockPath)
+            throws IOException, InterruptedException {
+        Path normalized = lockPath.toAbsolutePath().normalize();
+        Path parent = normalized.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        FileChannel channel = FileChannel.open(
+                normalized, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        try {
+            while (true) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedException("Interrupted while waiting for crawl lock " + normalized);
+                }
+                try {
+                    FileLock lock = channel.tryLock();
+                    if (lock != null) {
+                        return new CrossProcessCrawlLock(channel, lock);
+                    }
+                } catch (OverlappingFileLockException ignored) {
+                    // Another thread in this JVM holds the channel lock; retry briefly.
+                }
+                Thread.sleep(25L);
+            }
+        } catch (Throwable failure) {
+            try {
+                channel.close();
+            } catch (IOException closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            if (failure instanceof IOException io) {
+                throw io;
+            }
+            if (failure instanceof InterruptedException ie) {
+                throw ie;
+            }
+            if (failure instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new IOException("Failed to acquire crawl file lock " + normalized, failure);
+        }
+    }
+
+    static final class CrossProcessCrawlLock implements AutoCloseable {
+        private final FileChannel channel;
+        private final FileLock lock;
+
+        CrossProcessCrawlLock(FileChannel channel, FileLock lock) {
+            this.channel = channel;
+            this.lock = lock;
+        }
+
+        @Override
+        public void close() {
+            try {
+                if (lock != null && lock.isValid()) {
+                    lock.release();
+                }
+            } catch (IOException ignored) {
+                // Best-effort unlock.
+            } finally {
+                try {
+                    if (channel != null && channel.isOpen()) {
+                        channel.close();
+                    }
+                } catch (IOException ignored) {
+                    // Best-effort close.
+                }
             }
         }
     }

@@ -70,4 +70,52 @@ class GraphEntityTypeMembershipTest {
 
         assertEquals(List.of("Account"), new ArrayList<>(entity.typeMemberships()));
     }
+
+    @Test
+    void typeMemberships_includeSchemaParentAndAncestorsAndCategoryKeys() {
+        GraphEntity entity = GraphEntity.builder("e1")
+                .type("FOUNDER")
+                .attribute("schema.parentType", "PERSON")
+                .attribute("schema.typeAncestors", List.of("PERSON", "AGENT"))
+                .attribute("entity_category", "ACTOR")
+                .build();
+
+        List<String> memberships = new ArrayList<>(entity.typeMemberships());
+        assertEquals(List.of("FOUNDER", "PERSON", "AGENT", "ACTOR"), memberships);
+    }
+
+    @Test
+    void fuzzyTypeMemberships_preserveGradedDegreesWithoutPollutingCrispMemberships() {
+        GraphEntity entity = GraphEntity.builder("n1")
+                .type("Account")
+                .additionalType("Customer")
+                .fuzzyType("HighValueCustomer", 0.82, "samediff")
+                .fuzzyType("Supplier", 0.35, "llm")
+                .fuzzyType("Account", 0.40, "llm") // crisp 1.0 must win over lower fuzzy score
+                .build();
+
+        assertEquals(List.of("Account", "Customer"), new ArrayList<>(entity.typeMemberships()));
+        assertEquals(1.0, entity.typeMembershipDegree("Account"), 1e-9);
+        assertEquals(1.0, entity.typeMembershipDegree("Customer"), 1e-9);
+        assertEquals(0.82, entity.typeMembershipDegree("highvaluecustomer"), 1e-9);
+        assertEquals(0.35, entity.typeMembershipDegree("Supplier"), 1e-9);
+        assertEquals(0.0, entity.typeMembershipDegree("UnknownType"), 1e-9);
+        assertEquals(true, entity.hasFuzzyTypeMembership("HighValueCustomer", 0.8));
+        assertFalse(entity.hasFuzzyTypeMembership("Supplier", 0.5));
+        assertEquals(4, entity.fuzzyTypeMemberships().size());
+    }
+
+    @Test
+    void fuzzyTypeMemberships_readLegacyBareProbabilisticMaps() {
+        GraphEntity entity = GraphEntity.builder("n2")
+                .type("Account")
+                .attribute("ontology.typeCandidates", Map.of(
+                        "Customer", 0.8d,
+                        "Supplier", Map.of("confidence", 0.65d, "source", "llm")))
+                .build();
+
+        assertEquals(List.of("Account"), new ArrayList<>(entity.typeMemberships()));
+        assertEquals(0.8d, entity.typeMembershipDegree("Customer"), 1e-9);
+        assertEquals(0.65d, entity.typeMembershipDegree("Supplier"), 1e-9);
+    }
 }

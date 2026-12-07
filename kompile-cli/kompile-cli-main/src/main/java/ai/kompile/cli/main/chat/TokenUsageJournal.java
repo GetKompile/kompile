@@ -95,10 +95,17 @@ public final class TokenUsageJournal {
      */
     public record Detail(long cacheWrite5m, long cacheWrite1h, String source, String requestId, String agentId,
                          String querySource, Long durationMs, Double vendorCostUsd, ModelPriceCatalog.Cost cost,
-                         Instant turnAt, String prompt, String account, String requestedModel, PlanCharge planCharge) {
+                         Instant turnAt, String prompt, String account, String requestedModel, PlanCharge planCharge,
+                         List<String> tools) {
         public static final String SOURCE_KOMPILE = "kompile";
         public static final String QUERY_SOURCE_JUDGE = "judge";
         public static final int PROMPT_PREVIEW_CHARS = 80;
+
+        public Detail {
+            tools = tools == null || tools.isEmpty() ? null
+                    : tools.stream().filter(t -> t != null && !t.isBlank()).map(String::strip).toList();
+            if (tools != null && tools.isEmpty()) tools = null;
+        }
 
         /** True when this request was made by a supervisory judge/enforcer/direction lane. */
         public boolean isJudge() {
@@ -109,22 +116,29 @@ public final class TokenUsageJournal {
 
         public Detail(long cacheWrite5m, long cacheWrite1h, String source, String requestId, String agentId,
                       String querySource, Long durationMs, Double vendorCostUsd, ModelPriceCatalog.Cost cost,
+                      Instant turnAt, String prompt, String account, String requestedModel, PlanCharge planCharge) {
+            this(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs, vendorCostUsd,
+                    cost, turnAt, prompt, account, requestedModel, planCharge, null);
+        }
+
+        public Detail(long cacheWrite5m, long cacheWrite1h, String source, String requestId, String agentId,
+                      String querySource, Long durationMs, Double vendorCostUsd, ModelPriceCatalog.Cost cost,
                       Instant turnAt, String prompt, String account, String requestedModel) {
             this(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs, vendorCostUsd,
-                    cost, turnAt, prompt, account, requestedModel, null);
+                    cost, turnAt, prompt, account, requestedModel, null, null);
         }
 
         public Detail(long cacheWrite5m, long cacheWrite1h, String source, String requestId, String agentId,
                       String querySource, Long durationMs, Double vendorCostUsd, ModelPriceCatalog.Cost cost,
                       Instant turnAt, String prompt, String account) {
             this(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs, vendorCostUsd,
-                    cost, turnAt, prompt, account, null);
+                    cost, turnAt, prompt, account, null, null, null);
         }
 
         public Detail(long cacheWrite5m, long cacheWrite1h, String source, String requestId, String agentId,
                       String querySource, Long durationMs, Double vendorCostUsd, ModelPriceCatalog.Cost cost) {
             this(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs, vendorCostUsd,
-                    cost, null, null, null);
+                    cost, null, null, null, null, null, null);
         }
 
         public static Detail of(long cacheWrite5m, long cacheWrite1h, String source) {
@@ -133,31 +147,37 @@ public final class TokenUsageJournal {
 
         public Detail withCost(ModelPriceCatalog.Cost next) {
             return new Detail(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs,
-                    vendorCostUsd, next, turnAt, prompt, account, requestedModel, planCharge);
+                    vendorCostUsd, next, turnAt, prompt, account, requestedModel, planCharge, tools);
         }
 
         public Detail withTurn(Instant at, String message) {
             return new Detail(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs,
                     vendorCostUsd, cost, at, at == null ? null : promptPreview(message), account, requestedModel,
-                    planCharge);
+                    planCharge, tools);
         }
 
         public Detail withAccount(String next) {
             return new Detail(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs,
                     vendorCostUsd, cost, turnAt, prompt, next == null || next.isBlank() ? null : next, requestedModel,
-                    planCharge);
+                    planCharge, tools);
         }
 
         /** The name the request asked for when another model served it; blank clears it. */
         public Detail withRequestedModel(String next) {
             return new Detail(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs,
                     vendorCostUsd, cost, turnAt, prompt, account, next == null || next.isBlank() ? null : next,
-                    planCharge);
+                    planCharge, tools);
         }
 
         public Detail withPlanCharge(PlanCharge next) {
             return new Detail(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs,
-                    vendorCostUsd, cost, turnAt, prompt, account, requestedModel, next);
+                    vendorCostUsd, cost, turnAt, prompt, account, requestedModel, next, tools);
+        }
+
+        /** Tool calls that immediately preceded this model request in the same turn. */
+        public Detail withTools(List<String> next) {
+            return new Detail(cacheWrite5m, cacheWrite1h, source, requestId, agentId, querySource, durationMs,
+                    vendorCostUsd, cost, turnAt, prompt, account, requestedModel, planCharge, next);
         }
 
         /** The message's first non-blank line, whitespace collapsed, clipped with an ellipsis. */
@@ -264,6 +284,10 @@ public final class TokenUsageJournal {
                 if (d.planCharge().billingSource() != null) node.put("billingSource", d.planCharge().billingSource());
                 if (d.planCharge().allowanceUsd() != null) node.put("planAllowanceUsd", d.planCharge().allowanceUsd());
             }
+            if (d.tools() != null && !d.tools().isEmpty()) {
+                var arr = node.putArray("tools");
+                d.tools().forEach(arr::add);
+            }
             ModelPriceCatalog.Cost c = d.cost();
             if (c != null) {
                 ObjectNode cost = node.putObject("cost");
@@ -355,7 +379,7 @@ public final class TokenUsageJournal {
                 : null;
         boolean any = cost != null || node.has("source") || node.has("cacheWrite5m") || node.has("cacheWrite1h")
                 || node.has("requestId") || node.has("turnAt") || node.has("account") || node.has("requestedModel")
-                || node.has("billingSource") || node.has("planAllowanceUsd");
+                || node.has("billingSource") || node.has("planAllowanceUsd") || node.has("tools");
         if (!any) return null;
         Instant turnAt = null;
         if (node.hasNonNull("turnAt")) {
@@ -365,13 +389,22 @@ public final class TokenUsageJournal {
                 // A hand-edited turn stamp leaves the request outside any turn; the rest still reads.
             }
         }
+        List<String> tools = null;
+        if (node.has("tools") && node.get("tools").isArray()) {
+            List<String> parsedTools = new ArrayList<>();
+            node.get("tools").forEach(t -> {
+                if (t != null && t.isTextual() && !t.asText().isBlank()) parsedTools.add(t.asText().strip());
+            });
+            if (!parsedTools.isEmpty()) tools = List.copyOf(parsedTools);
+        }
         return new Detail(Math.max(0, node.path("cacheWrite5m").asLong(0)), Math.max(0, node.path("cacheWrite1h").asLong(0)),
                 text(node, "source"), text(node, "requestId"), text(node, "agentId"), text(node, "querySource"),
                 node.hasNonNull("durationMs") ? node.get("durationMs").asLong() : null,
                 node.hasNonNull("vendorCostUsd") ? node.get("vendorCostUsd").asDouble() : null, cost,
                 turnAt, text(node, "prompt"), text(node, "account"), text(node, "requestedModel"),
                 PlanCharge.of(text(node, "billingSource"),
-                        node.hasNonNull("planAllowanceUsd") ? node.get("planAllowanceUsd").asDouble() : null));
+                        node.hasNonNull("planAllowanceUsd") ? node.get("planAllowanceUsd").asDouble() : null),
+                tools);
     }
 
     private static String text(JsonNode node, String field) {

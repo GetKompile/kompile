@@ -28,7 +28,7 @@ curl -fsSL https://getkompile.github.io/kompile/skills/kompile-harness/reference
   -o ~/.kompile/skills/kompile-harness/references/harness-configuration.md
 ```
 
-*(New Kompile distributions also bundle `kompile-harness` automatically under `<install>/lib/skills/kompile-harness/` — invoke it anytime in chat with `/kompile-harness`.)*
+Once installed under `~/.kompile/skills/kompile-harness/`, invoke it anytime in chat with `/kompile-harness`.
 
 ---
 

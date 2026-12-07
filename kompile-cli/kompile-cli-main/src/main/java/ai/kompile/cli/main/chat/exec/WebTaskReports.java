@@ -21,7 +21,10 @@ import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import ai.kompile.cli.main.usage.UsageCostCommand;
+import ai.kompile.cli.mcp.stdio.TaskLineage;
+import ai.kompile.cli.mcp.stdio.TaskRecord;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
@@ -30,7 +33,10 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.function.Supplier;
 
 /**
@@ -115,9 +121,13 @@ public final class WebTaskReports {
         if (request.topic().equals("processes")) {
             WebCommandResolver.Resolution answer = processes == null ? null : processes.get();
             if (answer == null) return outcome(false, command, command + " needs this chat's workspace; no report was read.");
+            ObjectNode data = JsonUtils.standardMapper().createObjectNode()
+                    .put("menu", "dashboard")
+                    .put("topic", "processes")
+                    .put("scope", request.scope());
             return new WebCommandResolver.Resolution(answer.status(), command, DashboardCommands.present(request,
                     "Coverage: between-runs /processes answer; this session's recorded and shared processes.\n"
-                            + answer.text()), null);
+                            + answer.text()), null, data);
         }
         if (directory == null || principal == null) {
             return outcome(false, command, command + " needs this chat's workspace and agent; no report was read.");
@@ -125,13 +135,103 @@ public final class WebTaskReports {
         CliTool tool = DashboardCommands.ownerTool(request).equals("todoread") ? new TodoReadTool() : new InsightsTool();
         try {
             DashboardCommands.Report report = DashboardCommands.report(request, arguments, tool, principal, conversations());
-            return outcome(!report.result().isError(), command, report.text());
+            boolean ok = !report.result().isError();
+            ObjectNode data = ok ? dashboardData(request, report, sessionId, directory) : null;
+            return new WebCommandResolver.Resolution(ok ? WebCommandResolver.Status.COMPLETED
+                    : WebCommandResolver.Status.INVALID, command, report.text(), null, data);
         } catch (ToolExecutionException failure) {
             return outcome(false, command, failure.isPermissionDenied()
                     ? "Permission denied: " + failure.getMessage()
                     : "Dashboard report error: " + failure.getMessage());
         } catch (RuntimeException failure) {
             return outcome(false, command, "Dashboard: " + failure.getMessage());
+        }
+    }
+
+    /** Structured companion data for a /dashboard report (chart, usage, tasks, subagent runs). */
+    private static ObjectNode dashboardData(DashboardCommands.Request request, DashboardCommands.Report report,
+                                            String sessionId, Path directory) {
+        ObjectNode data = JsonUtils.standardMapper().createObjectNode()
+                .put("menu", "dashboard")
+                .put("topic", request.topic())
+                .put("scope", request.scope());
+        ToolResult result = report.result();
+        if (result.getTitle() != null && !result.getTitle().isBlank()) {
+            data.put("headline", result.getTitle());
+        }
+        Map<String, Object> meta = result.getMetadata();
+        if (meta != null) {
+            Object chart = meta.get(ToolResult.CHART_METADATA);
+            if (chart instanceof JsonNode node) data.set("chart", node);
+            Object usage = meta.get("usage");
+            if (usage instanceof JsonNode node) data.set("usage", node);
+        }
+        if (request.topic().equals("tasks")) {
+            String targetSession = request.sessionId() != null ? request.sessionId() : sessionId;
+            if (meta != null && meta.containsKey("total")) {
+                ObjectNode counts = data.putObject("counts");
+                putIntIfNumber(counts, "total", meta.get("total"));
+                putIntIfNumber(counts, "pending", meta.get("pending"));
+                putIntIfNumber(counts, "inProgress", meta.get("inProgress"));
+                putIntIfNumber(counts, "completed", meta.get("completed"));
+                putIntIfNumber(counts, "cancelled", meta.get("cancelled"));
+            }
+            List<TodoWriteTool.TodoItem> todos = TodoWriteTool.getTodos(targetSession, directory);
+            ArrayNode items = data.putArray("items");
+            for (TodoWriteTool.TodoItem item : todos) {
+                ObjectNode row = items.addObject()
+                        .put("id", item.id == null ? "" : item.id)
+                        .put("subject", item.subject == null ? "" : item.subject)
+                        .put("status", item.status == null ? "pending" : item.status)
+                        .put("priority", item.priority == null ? "medium" : item.priority);
+                if (item.updatedAt != null) row.put("updatedAt", item.updatedAt);
+            }
+            if (targetSession != null && !targetSession.isBlank()) {
+                List<TaskRecord> runs = TaskLineage.registry(directory).listAll().stream()
+                        .filter(record -> TaskLineage.SUBAGENT_TYPE.equals(record.getTaskType()))
+                        .filter(record -> targetSession.equals(record.getParentSessionId()))
+                        .sorted(Comparator.comparing(
+                                (TaskRecord r) -> r.getStartedAt() != null ? r.getStartedAt() : r.getCreatedAt(),
+                                Comparator.nullsLast(Comparator.reverseOrder())))
+                        .limit(20)
+                        .toList();
+                ArrayNode runNodes = data.putArray("subagentRuns");
+                for (TaskRecord run : runs) {
+                    ObjectNode node = runNodes.addObject()
+                            .put("taskId", run.getTaskId() == null ? "" : run.getTaskId())
+                            .put("agentName", run.getAgentName() == null ? "" : run.getAgentName())
+                            .put("status", run.getStatus() == null ? "unknown"
+                                    : run.getStatus().name().toLowerCase(Locale.ROOT));
+                    Instant started = run.getStartedAt() != null ? run.getStartedAt() : run.getCreatedAt();
+                    if (started != null) node.put("startedAt", started.toString());
+                    if (run.getCompletedAt() != null) node.put("completedAt", run.getCompletedAt().toString());
+                    if (run.getParentSessionId() != null) node.put("parentSessionId", run.getParentSessionId());
+                    appendUsageSnapshot(node, run.getUsageSnapshot());
+                }
+            }
+        }
+        return data;
+    }
+
+    private static void putIntIfNumber(ObjectNode node, String key, Object value) {
+        if (value instanceof Number n) node.put(key, n.intValue());
+    }
+
+    private static void appendUsageSnapshot(ObjectNode target, String snapshotJson) {
+        if (snapshotJson == null || snapshotJson.isBlank()) return;
+        try {
+            JsonNode snap = JsonUtils.standardMapper().readTree(snapshotJson);
+            long input = snap.path("input_tokens").asLong(0);
+            long output = snap.path("output_tokens").asLong(0);
+            long cache = snap.path("cache_read_tokens").asLong(0) + snap.path("cache_creation_tokens").asLong(0);
+            long activeMs = snap.path("active_ms").asLong(0);
+            if (snap.hasNonNull("input_tokens") || snap.hasNonNull("output_tokens")) {
+                target.put("inputTokens", input);
+                target.put("outputTokens", output);
+                target.put("totalTokens", input + output + cache);
+            }
+            if (activeMs > 0) target.put("activeMs", activeMs);
+        } catch (IOException | RuntimeException ignored) {
         }
     }
 
@@ -177,7 +277,10 @@ public final class WebTaskReports {
 
     /** A timeline answer; {@code data.older} tells the Tasks panel whether {@code next} has a page. */
     private static WebCommandResolver.Resolution timelinePage(boolean ok, String command, String text, boolean older) {
-        ObjectNode data = JsonUtils.standardMapper().createObjectNode().put("menu", "timeline").put("older", older);
+        ObjectNode data = JsonUtils.standardMapper().createObjectNode()
+                .put("menu", "timeline")
+                .put("topic", "timeline")
+                .put("older", older);
         return new WebCommandResolver.Resolution(ok ? WebCommandResolver.Status.COMPLETED
                 : WebCommandResolver.Status.INVALID, command, text, null, data);
     }
@@ -256,9 +359,14 @@ public final class WebTaskReports {
         String rest = arguments == null ? "" : arguments.strip();
         if (directory == null) return outcome(false, command, command + " needs this chat's workspace; no report was read.");
         if (rest.isEmpty()) {
-            return outcome(true, command, "Session usage (journaled model requests; live counters such as duration"
-                    + " and turn counts exist only in the terminal process):\n"
-                    + UsageCostCommand.chatReport("session", directory, sessionId));
+            StringBuilder summary = new StringBuilder("Session usage (journaled model requests; live counters such as duration"
+                    + " and turn counts exist only in the terminal process):\n")
+                    .append(UsageCostCommand.chatReport("session", directory, sessionId));
+            String toolLine = sessionToolSummary(sessionId);
+            if (!toolLine.isEmpty()) {
+                summary.append('\n').append(toolLine).append('\n');
+            }
+            return outcome(true, command, summary.toString());
         }
         if (!rest.equals("tools") && !rest.startsWith("tools ")) {
             return outcome(false, command, "Usage: /stats [tools [tokens] [tool:NAME] [session:ID] [call:ID] [offset:N] [last 7 days]]");
@@ -276,6 +384,30 @@ public final class WebTaskReports {
 
     private static Path conversations() {
         return KompileHome.homeDirectory().toPath().resolve("conversations");
+    }
+
+    /** Bounded per-session tool summary for bare web /stats (parity with CLI /stats tool breakdown). */
+    private static String sessionToolSummary(String sessionId) {
+        if (sessionId == null || sessionId.isBlank() || !BackgroundProcessManager.isSafeSessionId(sessionId)) {
+            return "";
+        }
+        try {
+            var config = ai.kompile.cli.insights.InsightsConfig.load();
+            var source = new ai.kompile.cli.insights.ToolUsageInsights(
+                    conversations().resolve("tool-calls"), config);
+            var query = ai.kompile.cli.insights.InsightsQuery.builder()
+                    .sessionIds(java.util.Set.of(sessionId))
+                    .build();
+            var line = source.panelLine(query);
+            if (line == null || line.text().endsWith("no calls yet")) return "";
+            StringBuilder out = new StringBuilder(line.text());
+            if (line.detail() != null && !line.detail().isBlank()) {
+                out.append("\n  ").append(line.detail());
+            }
+            return out.toString();
+        } catch (IOException | RuntimeException ignored) {
+            return "";
+        }
     }
 
     /**

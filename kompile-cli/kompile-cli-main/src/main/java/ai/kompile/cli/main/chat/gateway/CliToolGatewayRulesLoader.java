@@ -113,6 +113,10 @@ public class CliToolGatewayRulesLoader {
         return matching;
     }
 
+    public List<Map<String, Object>> getAllRules() {
+        return Collections.unmodifiableList(rules);
+    }
+
     public String getSystemPrompt() {
         return systemPrompt;
     }

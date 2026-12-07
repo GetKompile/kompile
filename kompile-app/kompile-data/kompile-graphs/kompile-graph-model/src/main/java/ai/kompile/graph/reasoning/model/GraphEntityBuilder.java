@@ -16,9 +16,11 @@
 package ai.kompile.graph.reasoning.model;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -54,6 +56,68 @@ public final class GraphEntityBuilder {
     public GraphEntityBuilder timestamp(Instant timestamp) { this.timestamp = timestamp; return this; }
     public GraphEntityBuilder attribute(String key, Object value) { this.attributes.put(key, value); return this; }
     public GraphEntityBuilder attributes(Map<String, Object> attrs) { if (attrs != null) this.attributes.putAll(attrs); return this; }
+
+    /** Add an additional crisp type membership ({@code additionalTypes} attribute). */
+    public GraphEntityBuilder additionalType(String additionalType) {
+        if (additionalType == null || additionalType.isBlank()) return this;
+        LinkedHashSet<String> types = new LinkedHashSet<>();
+        Object existing = this.attributes.get("additionalTypes");
+        if (existing instanceof Iterable<?> iterable) {
+            for (Object item : iterable) {
+                if (item != null && !String.valueOf(item).isBlank()) {
+                    types.add(String.valueOf(item).trim());
+                }
+            }
+        }
+        types.add(additionalType.trim());
+        this.attributes.put("additionalTypes", List.copyOf(types));
+        return this;
+    }
+
+    /** Add multiple additional crisp type memberships ({@code additionalTypes} attribute). */
+    public GraphEntityBuilder additionalTypes(Collection<String> additionalTypes) {
+        if (additionalTypes != null) {
+            for (String additionalType : additionalTypes) {
+                additionalType(additionalType);
+            }
+        }
+        return this;
+    }
+
+    /** Attach a fuzzy/graded type membership ({@code ontology.typeCandidates} attribute). */
+    public GraphEntityBuilder fuzzyType(String type, double degree) {
+        return fuzzyType(FuzzyTypeMembership.of(type, degree));
+    }
+
+    /** Attach a fuzzy/graded type membership with provenance source. */
+    public GraphEntityBuilder fuzzyType(String type, double degree, String source) {
+        return fuzzyType(FuzzyTypeMembership.of(type, degree, source));
+    }
+
+    /** Attach a {@link FuzzyTypeMembership} entry ({@code ontology.typeCandidates} attribute). */
+    public GraphEntityBuilder fuzzyType(FuzzyTypeMembership membership) {
+        Objects.requireNonNull(membership, "membership");
+        List<Object> list = new ArrayList<>();
+        Object existing = this.attributes.get("ontology.typeCandidates");
+        if (existing instanceof Iterable<?> iterable) {
+            for (Object item : iterable) {
+                if (item != null) list.add(item);
+            }
+        }
+        list.add(membership.toMap());
+        this.attributes.put("ontology.typeCandidates", List.copyOf(list));
+        return this;
+    }
+
+    /** Attach multiple {@link FuzzyTypeMembership} entries. */
+    public GraphEntityBuilder fuzzyTypes(Collection<FuzzyTypeMembership> memberships) {
+        if (memberships != null) {
+            for (FuzzyTypeMembership membership : memberships) {
+                if (membership != null) fuzzyType(membership);
+            }
+        }
+        return this;
+    }
 
     public SimpleGraphEntity build() {
         return new SimpleGraphEntity(id, type, label, weight, confidence, tags, embedding, timestamp, attributes);

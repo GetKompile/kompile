@@ -423,4 +423,40 @@ class UsageCostCommandTest {
         String both = UsageCostCommand.chatReport("subagents main", Path.of(PROJECT), "chat-C", temp.resolve("none"));
         assertTrue(both.contains("cannot be combined"), both);
     }
+
+    @Test
+    void groupsCostByPrecedingToolAndRoundTripsToolsInJournal() throws Exception {
+        ModelPriceCatalog catalog = catalog();
+        Path journal = TokenUsageJournal.pathFor(temp, "chat-tools");
+        Entry initial = new Entry(T0, "chat-tools", PROJECT, "coder", "test", "fixture-m",
+                1000, 100, 0, 0, null, 0,
+                Detail.of(0, 0, Detail.SOURCE_KOMPILE).withTurn(T0, "Inspect project"));
+        Entry afterRead = new Entry(T0.plusSeconds(10), "chat-tools", PROJECT, "coder", "test", "fixture-m",
+                2000, 200, 0, 0, null, 0,
+                Detail.of(0, 0, Detail.SOURCE_KOMPILE).withTurn(T0, "Inspect project").withTools(List.of("read", "read")));
+        Entry afterBatch = new Entry(T0.plusSeconds(20), "chat-tools", PROJECT, "coder", "test", "fixture-m",
+                3000, 300, 0, 0, null, 0,
+                Detail.of(0, 0, Detail.SOURCE_KOMPILE).withTurn(T0, "Inspect project").withTools(List.of("grep", "edit")));
+        TokenUsageJournal.append(journal, initial, catalog);
+        TokenUsageJournal.append(journal, afterRead, catalog);
+        TokenUsageJournal.append(journal, afterBatch, catalog);
+
+        Scan scan = TokenUsageJournal.read(temp, PROJECT, T0.minusSeconds(60), T0.plusSeconds(60), catalog);
+        assertEquals(3, scan.entries().size());
+        assertEquals(List.of("read", "read"), scan.entries().get(1).detail().tools());
+        assertEquals(List.of("grep", "edit"), scan.entries().get(2).detail().tools());
+
+        String byTool = UsageCostCommand.render(
+                new Query(T0.minusSeconds(60), T0.plusSeconds(60), PROJECT, null, GroupBy.tool, null),
+                scan, ZoneOffset.UTC, false);
+        assertTrue(byTool.contains("By preceding tool"), byTool);
+        assertTrue(byTool.lines().anyMatch(l -> l.startsWith("  read")), byTool);
+        assertTrue(byTool.lines().anyMatch(l -> l.startsWith("  edit + grep")), byTool);
+        assertTrue(byTool.lines().anyMatch(l -> l.startsWith("  (no preceding tool)")), byTool);
+
+        String shorthand = UsageCostCommand.chatReport("session tools", Path.of(PROJECT), "chat-tools", temp);
+        assertFalse(shorthand.contains("Invalid value"), shorthand);
+        assertTrue(shorthand.contains("By preceding tool"), shorthand);
+        assertTrue(shorthand.lines().anyMatch(l -> l.startsWith("  read")), shorthand);
+    }
 }

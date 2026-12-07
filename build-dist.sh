@@ -139,7 +139,7 @@ fi
 if [ -z "${VARIANT}" ]; then
     echo "Usage: $0 <variant> [options]"
     echo ""
-    echo "Variants: cli-only, cli-harness, cli-remote, local-runtime, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+    echo "Variants: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
     exit 1
 fi
 
@@ -175,6 +175,8 @@ esac
 # --jars-only) produces platform-specific GraalVM native images plus JVM JAR fallbacks.
 if [ -n "${PLATFORM_OVERRIDE}" ]; then
     PLATFORM="${PLATFORM_OVERRIDE}"
+elif [ "${VARIANT}" = "contextual-intelligence" ]; then
+    PLATFORM="any"
 elif [ "${VARIANT}" = "cli-harness" ] && [ "${JARS_ONLY}" = true ]; then
     PLATFORM="any"
 else
@@ -213,6 +215,11 @@ HARNESS_CLI=false          # lib/kompile-cli.jar from slim kompile-cli-harness (
 CHAT_HARNESS_JAR=false     # lib/kompile-chat-harness.jar (slim Angular chat webapp; no ND4J/Hibernate)
 CHAT_HARNESS_NATIVE=false  # bin/kompile-chat GraalVM native image from kompile-app-chat-harness
 LOCAL_RUNTIME_COMPANION=false # lib/kompile-local-runtime.jar companion overlay archive
+CONTEXTUAL_INTELLIGENCE_COMPANION=false # lib/kompile-contextual-intelligence.jar companion overlay archive
+CRAWL_MANAGER_COMPANION=false # lib/kompile-crawl-manager.jar companion overlay archive
+MODEL_STAGING_COMPANION=false # lib/kompile-model-staging.jar companion overlay archive
+PIPELINE_SERVING_COMPANION=false # lib/kompile-pipeline-serving.jar companion overlay archive
+COMPANION_OVERLAY=false # true for any standalone companion overlay archive (no CLI required)
 ND4J_BACKEND=""            # Java backend artifact; empty = no local models
 KOMPILE_BACKEND_PROFILE="" # exact root-POM profile matching the DL4J classifier matrix
 CUDA_FLAG=""               # -Dkompile.cuda: true = NVIDIA (CPU fallback + NVIDIA redists), zluda = AMD (CPU fallback only)
@@ -271,6 +278,70 @@ case "${VARIANT}" in
         INCLUDE_PRODUCT_EXTRAS=false
         CHAT_JAR=false
         LOCAL_RUNTIME_COMPANION=true
+        COMPANION_OVERLAY=true
+        ND4J_BACKEND="nd4j-native"
+        KOMPILE_BACKEND_PROFILE="cpu"
+        ;;
+    contextual-intelligence)
+        # Downloadable backend-agnostic companion overlay for slim cli-harness / local-runtime
+        # installs: supplies lib/kompile-contextual-intelligence.jar + bin/kompile-contextual-intelligence
+        # (graphs, schemas, ontologies, OWL entailment traces, probabilistic/logical reasoning, GraphRAG QA).
+        JARS_ONLY=true
+        CLI_NATIVE=false
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        CONTEXTUAL_INTELLIGENCE_COMPANION=true
+        COMPANION_OVERLAY=true
+        ;;
+    crawl-manager)
+        # Downloadable standalone Crawl Manager overlay (:8082): supplies
+        # lib/kompile-crawl-manager.jar + bin/kompile-crawl-manager (crawls, ingest, indexing, note sync).
+        JARS_ONLY=true
+        CLI_NATIVE=false
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        CRAWL_MANAGER_COMPANION=true
+        COMPANION_OVERLAY=true
+        ND4J_BACKEND="nd4j-native"
+        KOMPILE_BACKEND_PROFILE="cpu"
+        ;;
+    model-staging)
+        # Downloadable standalone Model Staging overlay (:8090): supplies
+        # lib/kompile-model-staging.jar + bin/kompile-model-staging (model downloads, quantization, registry).
+        JARS_ONLY=true
+        CLI_NATIVE=false
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        MODEL_STAGING_COMPANION=true
+        COMPANION_OVERLAY=true
+        ND4J_BACKEND="nd4j-native"
+        KOMPILE_BACKEND_PROFILE="cpu"
+        ;;
+    pipeline-serving)
+        # Downloadable standalone Pipeline Serving overlay: supplies
+        # lib/kompile-pipeline-serving.jar + bin/kompile-pipeline-serving (isolated pipeline execution worker).
+        JARS_ONLY=true
+        CLI_NATIVE=false
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        PIPELINE_SERVING_COMPANION=true
+        COMPANION_OVERLAY=true
         ND4J_BACKEND="nd4j-native"
         KOMPILE_BACKEND_PROFILE="cpu"
         ;;
@@ -342,7 +413,7 @@ case "${VARIANT}" in
         ;;
     *)
         echo "Unknown variant: ${VARIANT}" >&2
-        echo "Valid: cli-only, cli-harness, cli-remote, local-runtime, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
+        echo "Valid: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
         exit 1
         ;;
 esac
@@ -385,7 +456,7 @@ fi
 if [ "${JARS_ONLY}" = true ]; then
     CLI_NATIVE=false
     SERVER_JARS_ONLY=true
-    if [ "${LOCAL_RUNTIME_COMPANION}" != true ]; then
+    if [ "${COMPANION_OVERLAY}" != true ]; then
         INCLUDE_CLI_JAR=true
     fi
 fi
@@ -554,6 +625,27 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
         local-runtime)
             # Backend-coupled local runtime companion + optional serving workers.
             JAVA_BUILD_MODULES=":kompile-local-runtime,:kompile-app-subprocess-serving,:kompile-pipeline-serving"
+            JAVA_BUILD_ALSO_MAKE=true
+            ;;
+        contextual-intelligence)
+            # Backend-agnostic Contextual Intelligence webapp (graphs, ontologies, reasoning, GraphRAG QA).
+            JAVA_BUILD_MODULES=":kompile-app-contextual-intelligence"
+            JAVA_BUILD_ALSO_MAKE=true
+            BUILD_CMD+=("-Dkompile.skip.nd4j.backend=true")
+            ;;
+        crawl-manager)
+            # Standalone Crawl Manager webapp (:8082): crawls, ingest, indexing, note sync.
+            JAVA_BUILD_MODULES=":kompile-app-crawl-manager"
+            JAVA_BUILD_ALSO_MAKE=true
+            ;;
+        model-staging)
+            # Standalone Model Staging service (:8090): model downloads, quantization, registry.
+            JAVA_BUILD_MODULES=":kompile-model-staging"
+            JAVA_BUILD_ALSO_MAKE=true
+            ;;
+        pipeline-serving)
+            # Standalone Pipeline Serving subprocess worker.
+            JAVA_BUILD_MODULES=":kompile-pipeline-serving"
             JAVA_BUILD_ALSO_MAKE=true
             ;;
         cli-remote)
@@ -1206,7 +1298,144 @@ if [ "${LOCAL_RUNTIME_COMPANION}" = true ]; then
         exit 1
     fi
 fi
-if [ "${CLI_NATIVE}" = false ] && [ "${VARIANT}" != "cli-remote" ] && [ "${LOCAL_RUNTIME_COMPANION}" != true ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
+if [ "${CONTEXTUAL_INTELLIGENCE_COMPANION}" = true ]; then
+    CI_EXEC_JAR="kompile-app/kompile-app-parent/kompile-app-contextual-intelligence/target/kompile-app-contextual-intelligence-${VERSION}-exec.jar"
+    if [ ! -f "${CI_EXEC_JAR}" ]; then
+        CI_EXEC_JAR=$(find kompile-app/kompile-app-parent/kompile-app-contextual-intelligence/target -maxdepth 1 \
+            -name '*-exec.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${CI_EXEC_JAR}" ] && [ -f "${CI_EXEC_JAR}" ]; then
+        cp "${CI_EXEC_JAR}" "${DIST_DIR}/lib/kompile-contextual-intelligence.jar"
+        echo "  lib/kompile-contextual-intelligence.jar ($(du -h "${CI_EXEC_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: contextual-intelligence companion requires kompile-app-contextual-intelligence-*-exec.jar" >&2
+        exit 1
+    fi
+    cat > "${DIST_DIR}/bin/kompile-contextual-intelligence" << 'CIEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-contextual-intelligence.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install contextual-intelligence" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+LOADER_PATHS=()
+if [ -f "${INSTALL_DIR}/lib/kompile-local-runtime.jar" ]; then
+    LOADER_PATHS+=("${INSTALL_DIR}/lib/kompile-local-runtime.jar")
+fi
+if [ -d "${INSTALL_DIR}/lib/backends" ]; then
+    LOADER_PATHS+=("${INSTALL_DIR}/lib/backends")
+fi
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+LOADER_ARG=()
+if [ "${#LOADER_PATHS[@]}" -gt 0 ]; then
+    IFS=,
+    LOADER_ARG=("-Dloader.path=${LOADER_PATHS[*]}")
+    unset IFS
+fi
+exec "${JAVA_BIN}" "${LOADER_ARG[@]}" ${KOMPILE_CI_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+CIEOF
+    chmod +x "${DIST_DIR}/bin/kompile-contextual-intelligence"
+    echo "  bin/kompile-contextual-intelligence (PropertiesLauncher wrapper)"
+fi
+if [ "${CRAWL_MANAGER_COMPANION}" = true ]; then
+    CM_EXEC_JAR="kompile-app/kompile-app-parent/kompile-app-crawl-manager/target/kompile-app-crawl-manager-${VERSION}-exec.jar"
+    if [ ! -f "${CM_EXEC_JAR}" ]; then
+        CM_EXEC_JAR=$(find kompile-app/kompile-app-parent/kompile-app-crawl-manager/target -maxdepth 1 \
+            -name '*-exec.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${CM_EXEC_JAR}" ] && [ -f "${CM_EXEC_JAR}" ]; then
+        cp "${CM_EXEC_JAR}" "${DIST_DIR}/lib/kompile-crawl-manager.jar"
+        echo "  lib/kompile-crawl-manager.jar ($(du -h "${CM_EXEC_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: crawl-manager companion requires kompile-app-crawl-manager-*-exec.jar" >&2
+        exit 1
+    fi
+    cat > "${DIST_DIR}/bin/kompile-crawl-manager" << 'CMEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-crawl-manager.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install crawl-manager" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+exec "${JAVA_BIN}" ${KOMPILE_CRAWL_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+CMEOF
+    chmod +x "${DIST_DIR}/bin/kompile-crawl-manager"
+    echo "  bin/kompile-crawl-manager (JVM launcher)"
+fi
+if [ "${MODEL_STAGING_COMPANION}" = true ]; then
+    MS_EXEC_JAR="kompile-app/kompile-models/kompile-model-staging/target/kompile-model-staging-${VERSION}-exec.jar"
+    if [ ! -f "${MS_EXEC_JAR}" ]; then
+        MS_EXEC_JAR=$(find kompile-app/kompile-models/kompile-model-staging/target -maxdepth 1 \
+            -name '*-exec.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${MS_EXEC_JAR}" ] && [ -f "${MS_EXEC_JAR}" ]; then
+        cp "${MS_EXEC_JAR}" "${DIST_DIR}/lib/kompile-model-staging.jar"
+        echo "  lib/kompile-model-staging.jar ($(du -h "${MS_EXEC_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: model-staging companion requires kompile-model-staging-*-exec.jar" >&2
+        exit 1
+    fi
+    cat > "${DIST_DIR}/bin/kompile-model-staging" << 'MSEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-model-staging.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install model-staging" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+exec "${JAVA_BIN}" ${KOMPILE_STAGING_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+MSEOF
+    chmod +x "${DIST_DIR}/bin/kompile-model-staging"
+    echo "  bin/kompile-model-staging (JVM launcher)"
+fi
+if [ "${PIPELINE_SERVING_COMPANION}" = true ]; then
+    PS_EXEC_JAR="kompile-app/kompile-data/kompile-pipelines/kompile-pipeline-serving/target/kompile-pipeline-serving-${VERSION}-exec.jar"
+    if [ ! -f "${PS_EXEC_JAR}" ]; then
+        PS_EXEC_JAR=$(find kompile-app/kompile-data/kompile-pipelines/kompile-pipeline-serving/target -maxdepth 1 \
+            -name '*-exec.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${PS_EXEC_JAR}" ] && [ -f "${PS_EXEC_JAR}" ]; then
+        cp "${PS_EXEC_JAR}" "${DIST_DIR}/lib/kompile-pipeline-serving.jar"
+        echo "  lib/kompile-pipeline-serving.jar ($(du -h "${PS_EXEC_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: pipeline-serving companion requires kompile-pipeline-serving-*-exec.jar" >&2
+        exit 1
+    fi
+    cat > "${DIST_DIR}/bin/kompile-pipeline-serving" << 'PSEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-pipeline-serving.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install pipeline-serving" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+exec "${JAVA_BIN}" ${KOMPILE_PIPELINE_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+PSEOF
+    chmod +x "${DIST_DIR}/bin/kompile-pipeline-serving"
+    echo "  bin/kompile-pipeline-serving (JVM launcher)"
+fi
+if [ "${CLI_NATIVE}" = false ] && [ "${VARIANT}" != "cli-remote" ] && [ "${COMPANION_OVERLAY}" != true ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
     echo "  ERROR: JVM distribution requires lib/kompile-cli.jar" >&2
     exit 1
 fi
@@ -1217,19 +1446,21 @@ fi
 
 # Model-free remote request CLI. Optional everywhere except the cli-remote
 # variant, where it is the product: absence is a packaging error.
-REMOTE_JAR_PATH="kompile-cli/kompile-cli-remote/target/kompile-cli-remote-${VERSION}-exec.jar"
-if [ ! -f "${REMOTE_JAR_PATH}" ]; then
-    REMOTE_JAR_PATH=$(find kompile-cli/kompile-cli-remote/target -maxdepth 1 \
-        -type f -name '*-exec.jar' -print -quit 2>/dev/null || true)
-fi
-if [ -n "${REMOTE_JAR_PATH}" ] && [ -f "${REMOTE_JAR_PATH}" ]; then
-    cp "${REMOTE_JAR_PATH}" "${DIST_DIR}/lib/kompile-remote.jar"
-    echo "  lib/kompile-remote.jar ($(du -h "${REMOTE_JAR_PATH}" | cut -f1))"
-elif [ "${VARIANT}" = "cli-remote" ]; then
-    echo "  ERROR: cli-remote distribution requires lib/kompile-remote.jar" >&2
-    exit 1
-else
-    echo "  NOTE: kompile-cli-remote exec jar not built — lib/kompile-remote.jar absent (optional component)"
+if [ "${COMPANION_OVERLAY}" != true ]; then
+    REMOTE_JAR_PATH="kompile-cli/kompile-cli-remote/target/kompile-cli-remote-${VERSION}-exec.jar"
+    if [ ! -f "${REMOTE_JAR_PATH}" ]; then
+        REMOTE_JAR_PATH=$(find kompile-cli/kompile-cli-remote/target -maxdepth 1 \
+            -type f -name '*-exec.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${REMOTE_JAR_PATH}" ] && [ -f "${REMOTE_JAR_PATH}" ]; then
+        cp "${REMOTE_JAR_PATH}" "${DIST_DIR}/lib/kompile-remote.jar"
+        echo "  lib/kompile-remote.jar ($(du -h "${REMOTE_JAR_PATH}" | cut -f1))"
+    elif [ "${VARIANT}" = "cli-remote" ]; then
+        echo "  ERROR: cli-remote distribution requires lib/kompile-remote.jar" >&2
+        exit 1
+    else
+        echo "  NOTE: kompile-cli-remote exec jar not built — lib/kompile-remote.jar absent (optional component)"
+    fi
 fi
 if [ "${VARIANT}" = "cli-remote" ]; then
     REMOTE_WRAPPER_SRC="kompile-dist/src/main/scripts/kompile-remote.sh"
@@ -1245,7 +1476,7 @@ fi
 # The JBang wrapper is also installed as bin/kompile so a jars-only archive
 # keeps the canonical command name without shadowing native bin/kompile. In a
 # cli-remote archive it resolves lib/kompile-remote.jar (see kompile.sh).
-if [ "${JARS_ONLY}" = true ] && [ "${LOCAL_RUNTIME_COMPANION}" != true ]; then
+if [ "${JARS_ONLY}" = true ] && [ "${COMPANION_OVERLAY}" != true ]; then
     CLI_WRAPPER_SRC="kompile-dist/src/main/scripts/kompile.sh"
     if [ ! -f "${CLI_WRAPPER_SRC}" ]; then
         echo "  ERROR: missing JBang CLI wrapper: ${CLI_WRAPPER_SRC}" >&2
@@ -1729,13 +1960,13 @@ if [ "${CLI_NATIVE}" = true ]; then
 fi
 fi
 
-# First-party skill packages, including references/scripts, are managed payload.
-# Never collect release skills from the build machine's vendor or user directories.
-# The CLI loads its bundled defaults from lib/skills in every variant, so this
-# stays outside the product-extras block above (dist.xml ships them the same way).
-mkdir -p "${DIST_DIR}/lib/skills"
-cp -R skills/. "${DIST_DIR}/lib/skills/"
-echo "  lib/skills/ (first-party skill packages)"
+# Optional skill packages (e.g. from a downstream spin or overlay) are staged
+# into lib/skills/ when present. Never collect skills from user/vendor dirs.
+if [ -d "skills" ]; then
+    mkdir -p "${DIST_DIR}/lib/skills"
+    cp -R skills/. "${DIST_DIR}/lib/skills/"
+    echo "  lib/skills/ (skill packages)"
+fi
 
 # The agent CLI is part of the full CLI contract, not a product extra. Keep it in
 # native cli-only/local archives as well as full product distributions. Slim cli-harness omits it.
@@ -1755,7 +1986,7 @@ fi
 # main CLI uber JAR. MainCommand resolves these exact names through lib/.
 # The cli-remote variant ships only the remote request CLI — no delegated
 # children, no Lite app, no backend-bearing artifacts.
-if [ "${JARS_ONLY}" = true ] && [ "${VARIANT}" != "cli-remote" ] && [ "${VARIANT}" != "cli-harness" ] && [ "${VARIANT}" != "local-runtime" ]; then
+if [ "${JARS_ONLY}" = true ] && [ "${VARIANT}" != "cli-remote" ] && [ "${VARIANT}" != "cli-harness" ] && [ "${COMPANION_OVERLAY}" != true ]; then
     for CLI_CHILD in \
         "kompile-cli/kompile-agent-cli/target:kompile-agent.jar" \
         "kompile-cli/kompile-app-cli/target:kompile-app-cli.jar" \
@@ -1926,9 +2157,9 @@ component_forms() {
     if [ -f "${DIST_DIR}/bin/$1.exe" ]; then
         binary_present=true
     elif [ -f "${DIST_DIR}/bin/$1" ]; then
-        # jars-only installs use a shell wrapper at bin/kompile. Do not report
-        # that launcher as an AOT binary in the manifest.
-        if [ "$1" != "kompile" ] || ! head -n 1 "${DIST_DIR}/bin/$1" | grep -q '^#!'; then
+        # jars-only installs use shell wrappers (e.g. bin/kompile, bin/kompile-contextual-intelligence).
+        # Do not report a shell launcher as an AOT native binary in the manifest.
+        if ! head -n 1 "${DIST_DIR}/bin/$1" | grep -q '^#!'; then
             binary_present=true
         fi
     fi
@@ -1962,6 +2193,7 @@ cat > "${DIST_DIR}/.dist-info.json" << EOF
   "components": {
     "cli": $(component_forms kompile kompile-cli.jar),
     "local-runtime": $(component_forms kompile-local-runtime kompile-local-runtime.jar),
+    "contextual-intelligence": $(component_forms kompile-contextual-intelligence kompile-contextual-intelligence.jar),
     "remote-cli": $(component_forms kompile-remote kompile-remote.jar),
     "agent-cli": $(component_forms kompile-agent kompile-agent.jar),
     "model-cli": $(component_forms kompile-model kompile-model.jar),

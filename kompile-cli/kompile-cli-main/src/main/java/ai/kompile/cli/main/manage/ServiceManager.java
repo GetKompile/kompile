@@ -19,6 +19,7 @@ package ai.kompile.cli.main.manage;
 import ai.kompile.cli.common.logs.LogPaths;
 import ai.kompile.cli.common.WebChatContext;
 import ai.kompile.cli.common.config.HardwareAutoConfigurator;
+import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
@@ -112,6 +113,9 @@ public class ServiceManager {
         boolean isNative = !jarFile.getName().endsWith(".jar");
         if (isNative) {
             command.add(jarFile.getAbsolutePath());
+            if (!SessionTmpPaths.hasJvmTmpDirArg(appArgs)) {
+                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+            }
         } else {
             command.add(JavaRuntimeLocator.javaExecutable());
 
@@ -124,6 +128,9 @@ public class ServiceManager {
             boolean hasXmx = jvmArgs != null && jvmArgs.stream().anyMatch(arg -> arg.startsWith("-Xmx"));
             if (!hasXmx) {
                 command.add("-Xmx" + defaultHeapFor(componentId));
+            }
+            if (!SessionTmpPaths.hasJvmTmpDirArg(jvmArgs)) {
+                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
             }
 
             command.add("-jar");
@@ -155,10 +162,11 @@ public class ServiceManager {
         }
 
         // Start process
-        Process process = new ProcessBuilder(command)
+        ProcessBuilder componentBuilder = new ProcessBuilder(command)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(logFiles[0]))
-                .redirectError(ProcessBuilder.Redirect.appendTo(logFiles[1]))
-                .start();
+                .redirectError(ProcessBuilder.Redirect.appendTo(logFiles[1]));
+        SessionTmpPaths.applyTmpEnvironment(componentBuilder.environment(), null);
+        Process process = componentBuilder.start();
 
         long pid = process.pid();
         System.out.println("  PID: " + pid);
@@ -392,6 +400,9 @@ public class ServiceManager {
         boolean isNative = !jarFile.getName().endsWith(".jar");
         if (isNative) {
             command.add(jarFile.getAbsolutePath());
+            if (!SessionTmpPaths.hasJvmTmpDirArg(appArgs)) {
+                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+            }
             if (distributionHome != null) {
                 command.add("-Dkompile.dist.home=" + distributionHome.getAbsolutePath());
             }
@@ -403,6 +414,9 @@ public class ServiceManager {
             boolean hasXmx = jvmArgs != null && jvmArgs.stream().anyMatch(arg -> arg.startsWith("-Xmx"));
             if (!hasXmx) {
                 command.add("-Xmx" + defaultHeapFor(type));
+            }
+            if (!SessionTmpPaths.hasJvmTmpDirArg(jvmArgs)) {
+                command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
             }
             if (distributionHome != null) {
                 command.add("-Dkompile.dist.home=" + distributionHome.getAbsolutePath());
@@ -448,6 +462,7 @@ public class ServiceManager {
 
     static void configureProjectEnvironment(Map<String, String> environment, File distributionHome,
                                             File workDir, Map<String, String> launchEnvironment) {
+        SessionTmpPaths.applyTmpEnvironment(environment, null);
         environment.put("KOMPILE_PROJECT_ROOT", workDir.getAbsolutePath());
         configureDistributionEnvironment(environment, distributionHome);
         // Do not propagate the current CHAT server's context to ordinary managed launches.

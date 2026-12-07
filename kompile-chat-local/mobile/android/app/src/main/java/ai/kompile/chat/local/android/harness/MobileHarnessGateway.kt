@@ -1,0 +1,416 @@
+package ai.kompile.chat.local.android.harness
+
+import ai.kompile.graph.reasoning.unified.MiniJson
+
+/**
+ * Strongly-typed Kotlin models and gateway contract for the AOT-compiled Kompile mobile harness
+ * ({@code libkompile_harness_android.so} running in the isolated {@code :kompile_harness} process).
+ */
+interface MobileHarnessGateway {
+    suspend fun callJson(method: String, paramsJson: String = "{}"): String
+    suspend fun chatStart(paramsJson: String): String
+    suspend fun chatPoll(turnId: String, timeoutMs: Long = 250L): String
+    suspend fun chatToolResult(turnId: String, callId: String, resultJson: String, isError: Boolean): String
+    suspend fun chatCancel(turnId: String): String
+}
+
+data class HarnessConfigUi(
+    val provider: String = "kompile-local",
+    val model: String = "",
+    val baseUrl: String = "",
+    val credentialName: String = "",
+    val authMethod: String = "",
+    val thinking: String = "",
+    val defaultMemory: Boolean = true,
+) {
+    val isLocalRoute: Boolean
+        get() = provider.isBlank() || provider.equals("kompile-local", ignoreCase = true)
+
+    val isPeerRoute: Boolean
+        get() = provider.equals("kompile-peer", ignoreCase = true)
+}
+
+data class HarnessCredentialUi(
+    val providerId: String,
+    val name: String,
+    val type: String,
+    val active: Boolean,
+    val summary: String = "",
+)
+
+data class HarnessProviderUi(
+    val id: String,
+    val label: String,
+    val kind: String,
+    val vendor: String = id,
+    val oauthProvider: String = "",
+    val connected: Boolean = false,
+    val activeAccount: String = "",
+    val statusText: String = "",
+    val supportsApiKey: Boolean = false,
+    val interactiveLogin: Boolean = false,
+    val loginMethods: List<String> = emptyList(),
+    val credentials: List<HarnessCredentialUi> = emptyList(),
+)
+
+data class HarnessModelUi(
+    val id: String,
+    val contextWindow: Int = 0,
+    val maxOutputTokens: Int = 0,
+    val defaultVariant: String = "",
+    val variants: List<String> = emptyList(),
+)
+
+data class HarnessPeerUi(
+    val name: String,
+    val address: String,
+    val fingerprint: String = "",
+    val remoteHostname: String = "",
+    val selfPeer: Boolean = false,
+    val validSyncPeer: Boolean = true,
+    val invalidReason: String = "",
+)
+
+data class HarnessDiscoveredPeerUi(
+    val suggestedName: String,
+    val hostname: String,
+    val address: String,
+    val fingerprint: String = "",
+)
+
+data class HarnessSourceUi(
+    val name: String,
+    val type: String,
+    val ref: String,
+    val mode: String,
+    val enabled: Boolean = true,
+    val components: List<String> = emptyList(),
+    val description: String = "",
+)
+
+data class HarnessBlobStoreUi(
+    val name: String,
+    val provider: String,
+    val endpoint: String = "",
+    val bucket: String = "",
+    val region: String = "",
+    val localPath: String = "",
+    val hasCredentials: Boolean = false,
+)
+
+data class HarnessSkillUi(
+    val name: String,
+    val displayName: String,
+    val description: String,
+    val category: String,
+    val builtIn: Boolean,
+    val promptTemplate: String = "",
+)
+
+data class HarnessRoleUi(
+    val name: String,
+    val displayName: String,
+    val description: String,
+    val category: String,
+    val builtIn: Boolean,
+    val active: Boolean,
+)
+
+data class HarnessMcpServerUi(
+    val name: String,
+    val scope: String,
+    val transport: String,
+    val endpoint: String,
+)
+
+data class HarnessPluginUi(
+    val id: String,
+    val version: String,
+    val capabilities: List<String>,
+    val toolIds: List<String>,
+)
+
+data class HarnessSessionSummaryUi(
+    val id: String,
+    val title: String,
+    val timestamp: String,
+    val agent: String,
+    val lastModified: Long = 0L,
+)
+
+data class HarnessOAuthSessionUi(
+    val sessionId: String,
+    val provider: String,
+    val status: String = "running",
+    val authUrl: String? = null,
+    val instructions: String? = null,
+    val deviceUserCode: String? = null,
+    val deviceVerificationUri: String? = null,
+    val promptId: String? = null,
+    val promptMessage: String? = null,
+    val promptSecret: Boolean = false,
+    val statusMessage: String = "",
+    val error: String? = null,
+)
+
+/**
+ * Pure-JVM + Android JSON parser backed by {@link MiniJson} (no Android org.json stubs).
+ */
+object HarnessJsonParser {
+
+    @Suppress("UNCHECKED_CAST")
+    fun parseObject(rawJson: String): Map<String, Any?> =
+        MiniJson.parseObject(rawJson) as Map<String, Any?>
+
+    fun writeJson(value: Any?): String = MiniJson.write(value)
+
+    fun str(map: Map<*, *>?, key: String, default: String = ""): String =
+        (map?.get(key) as? String) ?: default
+
+    fun bool(map: Map<*, *>?, key: String, default: Boolean = false): Boolean =
+        when (val v = map?.get(key)) {
+            is Boolean -> v
+            is String -> v.equals("true", ignoreCase = true)
+            else -> default
+        }
+
+    fun intVal(map: Map<*, *>?, key: String, default: Int = 0): Int =
+        (map?.get(key) as? Number)?.toInt() ?: default
+
+    fun longVal(map: Map<*, *>?, key: String, default: Long = 0L): Long =
+        (map?.get(key) as? Number)?.toLong() ?: default
+
+    @Suppress("UNCHECKED_CAST")
+    fun obj(map: Map<*, *>?, key: String): Map<String, Any?>? =
+        map?.get(key) as? Map<String, Any?>
+
+    fun list(map: Map<*, *>?, key: String): List<Any?> =
+        (map?.get(key) as? List<*>) ?: emptyList()
+
+    fun stringList(raw: Any?): List<String> =
+        (raw as? List<*>)?.mapNotNull { (it as? String)?.takeIf(String::isNotBlank) } ?: emptyList()
+
+    fun parseConfig(root: Map<*, *>?): HarnessConfigUi {
+        if (root == null) return HarnessConfigUi()
+        val provider = str(root, "provider").ifBlank { "kompile-local" }
+        return HarnessConfigUi(
+            provider = provider,
+            model = str(root, "model"),
+            baseUrl = str(root, "baseUrl"),
+            credentialName = str(root, "credentialName"),
+            authMethod = str(root, "authMethod"),
+            thinking = str(root, "thinking"),
+            defaultMemory = bool(root, "defaultMemory", true),
+        )
+    }
+
+    fun parseProviders(rawJson: String): Pair<List<HarnessProviderUi>, HarnessConfigUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) {
+            throw IllegalStateException(str(root, "error", "Failed to list providers"))
+        }
+        val config = parseConfig(obj(root, "config"))
+        val providers = list(root, "providers").mapNotNull { entry ->
+            val p = entry as? Map<*, *> ?: return@mapNotNull null
+            val id = str(p, "id")
+            val creds = list(p, "credentials").mapNotNull { cEntry ->
+                val c = cEntry as? Map<*, *> ?: return@mapNotNull null
+                HarnessCredentialUi(
+                    providerId = str(c, "providerId", id),
+                    name = str(c, "name"),
+                    type = str(c, "type"),
+                    active = bool(c, "active"),
+                    summary = str(c, "summary"),
+                )
+            }
+            HarnessProviderUi(
+                id = id,
+                label = str(p, "label", id),
+                kind = str(p, "kind"),
+                vendor = str(p, "vendor", id),
+                oauthProvider = str(p, "oauthProvider"),
+                connected = bool(p, "connected"),
+                activeAccount = str(p, "activeAccount"),
+                statusText = str(p, "statusText"),
+                supportsApiKey = bool(p, "supportsApiKey"),
+                interactiveLogin = bool(p, "interactiveLogin"),
+                loginMethods = stringList(p["loginMethods"]),
+                credentials = creds,
+            )
+        }
+        return providers to config
+    }
+
+    fun parseModels(rawJson: String): List<HarnessModelUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) {
+            throw IllegalStateException(str(root, "error", "Model discovery failed"))
+        }
+        return list(root, "models").mapNotNull { entry ->
+            val m = entry as? Map<*, *> ?: return@mapNotNull null
+            HarnessModelUi(
+                id = str(m, "id"),
+                contextWindow = intVal(m, "contextWindow"),
+                maxOutputTokens = intVal(m, "maxOutputTokens"),
+                defaultVariant = str(m, "defaultVariant"),
+                variants = stringList(m["variants"]),
+            )
+        }
+    }
+
+    fun parsePeers(rawJson: String): List<HarnessPeerUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) {
+            throw IllegalStateException(str(root, "error", "Peer list failed"))
+        }
+        return list(root, "peers").mapNotNull { entry ->
+            val p = entry as? Map<*, *> ?: return@mapNotNull null
+            HarnessPeerUi(
+                name = str(p, "name"),
+                address = str(p, "address"),
+                fingerprint = str(p, "fingerprint"),
+                remoteHostname = str(p, "remoteHostname"),
+                selfPeer = bool(p, "selfPeer"),
+                validSyncPeer = bool(p, "validSyncPeer", true),
+                invalidReason = str(p, "invalidReason"),
+            )
+        }
+    }
+
+    fun parseDiscoveredPeers(rawJson: String): List<HarnessDiscoveredPeerUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) {
+            throw IllegalStateException(str(root, "error", "Peer discovery failed"))
+        }
+        return list(root, "discovered").mapNotNull { entry ->
+            val d = entry as? Map<*, *> ?: return@mapNotNull null
+            HarnessDiscoveredPeerUi(
+                suggestedName = str(d, "suggestedName", str(d, "hostname", "peer")),
+                hostname = str(d, "hostname"),
+                address = str(d, "address"),
+                fingerprint = str(d, "fingerprint"),
+            )
+        }
+    }
+
+    fun parseSources(rawJson: String): List<HarnessSourceUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) {
+            throw IllegalStateException(str(root, "error", "Sources status failed"))
+        }
+        val data = obj(root, "data") ?: root
+        return list(data, "sources").mapNotNull { entry ->
+            val s = entry as? Map<*, *> ?: return@mapNotNull null
+            HarnessSourceUi(
+                name = str(s, "name"),
+                type = str(s, "type"),
+                ref = str(s, "ref"),
+                mode = str(s, "mode", "read-only"),
+                enabled = bool(s, "enabled", true),
+                components = stringList(s["components"]),
+                description = str(s, "description"),
+            )
+        }
+    }
+
+    fun parseBlobStores(rawJson: String): List<HarnessBlobStoreUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) return emptyList()
+        return list(root, "stores").mapNotNull { entry ->
+            val s = entry as? Map<*, *> ?: return@mapNotNull null
+            HarnessBlobStoreUi(
+                name = str(s, "name"),
+                provider = str(s, "provider"),
+                endpoint = str(s, "endpoint"),
+                bucket = str(s, "bucket"),
+                region = str(s, "region"),
+                localPath = str(s, "localPath"),
+                hasCredentials = bool(s, "hasCredentials"),
+            )
+        }
+    }
+
+    fun parseSkills(rawJson: String): List<HarnessSkillUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) return emptyList()
+        return list(root, "skills").mapNotNull { entry ->
+            val s = entry as? Map<*, *> ?: return@mapNotNull null
+            val name = str(s, "name")
+            HarnessSkillUi(
+                name = name,
+                displayName = str(s, "displayName", name),
+                description = str(s, "description"),
+                category = str(s, "category"),
+                builtIn = bool(s, "builtIn"),
+                promptTemplate = str(s, "promptTemplate"),
+            )
+        }
+    }
+
+    fun parseRoles(rawJson: String): Pair<List<HarnessRoleUi>, String> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) return emptyList<HarnessRoleUi>() to ""
+        val active = str(root, "activeRole")
+        val roles = list(root, "roles").mapNotNull { entry ->
+            val r = entry as? Map<*, *> ?: return@mapNotNull null
+            val name = str(r, "name")
+            HarnessRoleUi(
+                name = name,
+                displayName = str(r, "displayName", name),
+                description = str(r, "description"),
+                category = str(r, "category"),
+                builtIn = bool(r, "builtIn"),
+                active = bool(r, "active"),
+            )
+        }
+        return roles to active
+    }
+
+    fun parseMcpServers(rawJson: String): List<HarnessMcpServerUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) return emptyList()
+        return list(root, "servers").mapNotNull { entry ->
+            val s = entry as? Map<*, *> ?: return@mapNotNull null
+            HarnessMcpServerUi(
+                name = str(s, "name"),
+                scope = str(s, "scope", "user"),
+                transport = str(s, "transport", "http"),
+                endpoint = str(s, "endpoint"),
+            )
+        }
+    }
+
+    fun parsePlugins(rawJson: String): List<HarnessPluginUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) return emptyList()
+        return list(root, "plugins").mapNotNull { entry ->
+            val p = entry as? Map<*, *> ?: return@mapNotNull null
+            val toolIds = list(p, "tools").mapNotNull { t ->
+                val tm = t as? Map<*, *> ?: return@mapNotNull null
+                str(tm, "id").takeIf(String::isNotBlank)
+            }
+            HarnessPluginUi(
+                id = str(p, "id"),
+                version = str(p, "version"),
+                capabilities = stringList(p["capabilities"]),
+                toolIds = toolIds,
+            )
+        }
+    }
+
+    fun parseSessions(rawJson: String): List<HarnessSessionSummaryUi> {
+        val root = parseObject(rawJson)
+        if (!bool(root, "ok")) return emptyList()
+        return list(root, "sessions").mapNotNull { entry ->
+            val s = entry as? Map<*, *> ?: return@mapNotNull null
+            val id = str(s, "id")
+            HarnessSessionSummaryUi(
+                id = id,
+                title = str(s, "title").ifBlank { id },
+                timestamp = str(s, "timestamp"),
+                agent = str(s, "agent"),
+                lastModified = longVal(s, "lastModified"),
+            )
+        }
+    }
+}

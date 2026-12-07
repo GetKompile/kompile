@@ -24,6 +24,13 @@
         <mat-hint>Stored in the managed service-endpoints.json configuration.</mat-hint>
       </mat-form-field>
 
+      <details class="model-status-details" (toggle)="showModelStatus = $any($event.target).open">
+        <summary>Staging, Encoders &amp; Active Model Status</summary>
+        <div class="model-status-mount" *ngIf="showModelStatus">
+          <app-model-status-indicator persona="chat"></app-model-status-indicator>
+        </div>
+      </details>
+
       <p class="error" *ngIf="error" role="alert">{{ error }}</p>
     </mat-card-content>
 

@@ -52,7 +52,7 @@ public final class ToolExtensionLoader {
     }
 
     public static ToolExtensionLoader builtins(ToolExtensionContext context) {
-        return new ToolExtensionLoader(InstalledCliExtensions.discover(), context);
+        return new ToolExtensionLoader(InstalledCliExtensions.discover(context), context);
     }
 
     public CliExtensionCatalog catalog() {

@@ -137,7 +137,7 @@ public class AskGraphMebnTool implements CliTool {
         if (nodeId.isBlank()) {
             return ToolResult.error("nodeId is required");
         }
-        String selectorError = LocalProjectGraphBackend.selectorConflict(params);
+        String selectorError = GroundingBackendClient.selectorConflict(params);
         if (selectorError != null) {
             return ToolResult.error(selectorError);
         }
