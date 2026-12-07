@@ -1057,11 +1057,29 @@ jobs:
           sha256sum -c "${CHECKSUMS[@]}"
           ls -lh
 
-      # When the tag already exists on GITHUB_SHA (tag push or pre-pushed branch tag),
-      # omit target_commitish so GitHub does not reject GITHUB_TOKEN with 403 when a
-      # feature branch's .github/workflows/* differs from the default branch.
-      - name: Publish release (existing verified tag)
+      # When the tag and release already exist, upload/replace assets directly via
+      # `gh release upload --clobber` so GitHub does not reject GITHUB_TOKEN with 403
+      # on `PATCH /releases/{id}` (which softprops/action-gh-release calls even when
+      # updating only assets). When the release object does not exist yet, fall through
+      # to softprops/action-gh-release@v2.
+      - name: Upload assets to existing GitHub Release
+        id: upload_existing
         if: github.event_name == 'push' || steps.verify_tag.outputs.tag_exists == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+            echo "uploaded=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "uploaded=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Publish release (existing verified tag)
+        if: (github.event_name == 'push' || steps.verify_tag.outputs.tag_exists == 'true') && steps.upload_existing.outputs.uploaded != 'true'
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
