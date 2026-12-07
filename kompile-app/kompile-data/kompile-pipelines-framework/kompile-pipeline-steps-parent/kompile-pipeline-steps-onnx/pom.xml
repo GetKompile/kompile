@@ -47,8 +47,20 @@
 
         <dependency>
             <groupId>org.bytedeco</groupId>
-            <artifactId>onnxruntime-platform</artifactId>
+            <artifactId>onnxruntime</artifactId>
             <version>${onnxruntime.javacpp.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>onnxruntime</artifactId>
+            <version>${onnxruntime.javacpp.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>javacpp</artifactId>
+            <version>${bytedeco.version}</version>
+            <classifier>${javacpp.platform}</classifier>
         </dependency>
 
         <dependency>

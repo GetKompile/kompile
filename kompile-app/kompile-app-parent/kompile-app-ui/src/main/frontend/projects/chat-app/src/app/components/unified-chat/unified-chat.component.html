@@ -976,6 +976,11 @@
         <p>Loading conversation transcript…</p>
       </div>
 
+      <!-- Loading workspace transcript -->
+      <div *ngIf="messages.length === 0 && workspaceTranscriptLoading" class="welcome-message" role="status" data-testid="workspace-transcript-loading">
+        <p>Loading conversation transcript…</p>
+      </div>
+
       <!-- Welcome message -->
       <div *ngIf="messages.length === 0 && !workspaceTranscriptLoading" class="welcome-message" data-testid="welcome-message">
         <h3>💬 {{ externalNativeSourceLabel ? (externalNativeSourceLabel + ' Chat') : 'Chat' }}</h3>
