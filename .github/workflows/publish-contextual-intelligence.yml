@@ -302,8 +302,9 @@ jobs:
           with zipfile.ZipFile(jar_path) as jf:
               names = set(jf.namelist())
               manifest = jf.read("META-INF/MANIFEST.MF").decode("utf-8", errors="replace")
-          assert "PropertiesLauncher" in manifest, manifest
-          assert "ContextualIntelligenceApplication" in manifest, manifest
+          unfolded_manifest = manifest.replace("\r\n ", "").replace("\n ", "")
+          assert "PropertiesLauncher" in unfolded_manifest, manifest
+          assert "ContextualIntelligenceApplication" in unfolded_manifest, manifest
           spa_jars = [n for n in names if n.startswith("BOOT-INF/lib/kompile-app-ui-") and n.endswith("-contextual-intelligence.jar")]
           assert spa_jars, "Missing kompile-app-ui contextual-intelligence SPA jar inside exec JAR"
           nd4j_natives = [n for n in names if n.startswith("BOOT-INF/lib/nd4j-native-") and ("linux-" in n or "macosx-" in n or "windows-" in n)]
