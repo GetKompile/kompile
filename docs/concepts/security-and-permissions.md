@@ -4,6 +4,9 @@ Kompile's security and permission model is **intentionally minimal**. Different 
 
 Rather than forcing a heavyweight IAM layer or pretending a prompt-level guardrail is an OS sandbox, Kompile provides **lightweight, transparent primitives** and expects you to layer your own network, OS, and approval posture on top.
 
+> [!TIP]
+> **Looking for how Kompile handles everyday tool permissions?** See **[Permission Model: Guardrails Instead of Prompt Fatigue](./permission-model.md)** — why Kompile skips per-command approval popups and task classifiers in favor of infinite-loop detection (`LoopDetector`), [The Enforcer](./enforcer.md), resource lanes, and subagent budgets.
+
 > [!IMPORTANT]
 > **Guardrails vs. security boundaries:** [The Enforcer](./enforcer.md), [The Judge](./judge.md), and `PermissionService` are **operational safety rails** designed to prevent agent mistakes, drift, and accidental damage. If you need hard adversarial containment (untrusted code, multi-tenant users, or untrusted networks), run Kompile inside your own OS user, container/VM, firewall, VPN, or authenticating reverse proxy.
 
@@ -52,8 +55,8 @@ Delegated children (`task`, `multi_task`, `quorum_task`, `subagent_resume`) cann
 
 Kompile's web processes deliberately keep authentication minimal:
 
-- **No Spring Security in `kompile-app-parent`**: None of the three web processes (`:8080` `kompile-app-main`, `:8081` `kompile-chat-harness` / `kompile-chat`, `:8082` `kompile-app-crawl-manager`) ship a built-in user login wall. Anyone who can reach a process's HTTP port can call the endpoints that process mounts.
-- **Classpath persona isolation**: Instead of UI hiding, Kompile separates admin (`:8080`), end-user chat (`:8081`), and crawl manager (`:8082`) into separate processes whose disallowed controllers are **not on the classpath** (`404`). See [App Persona Boundary](../architecture/app-persona-boundary.md).
+- **No built-in HTTP login wall**: None of the four web processes (`:8080` `kompile-app-main`, `:8081` `kompile-chat-harness` / `kompile-chat`, `:8082` `kompile-app-crawl-manager`, `:8083` `kompile-app-contextual-intelligence`) ship a built-in user login wall. Anyone who can reach a process's HTTP port can call the endpoints that process mounts.
+- **Classpath persona isolation**: Instead of UI hiding, Kompile separates admin (`:8080`), end-user chat (`:8081`), crawl manager (`:8082`), and contextual intelligence (`:8083`) into separate processes whose disallowed controllers are **not on the classpath** (`404`). See [App Persona Boundary](../architecture/app-persona-boundary.md).
 - **Explicit local protections where mounted**:
   - **Embedded PTY terminal** (`/api/agents/chat/terminal/socket/*`): enforces a loopback guard, Spring same-origin checks, a required `Origin` header, and a bound HTTP session.
   - **Workspace roots** (`~/.kompile/chat-workspace.json`): canonical directories must be registered explicitly — registering a parent folder never implicitly authorizes arbitrary subdirectories.

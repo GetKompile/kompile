@@ -169,10 +169,11 @@ export default defineConfig({
             text: 'Guardrails & Supervision',
             collapsed: false,
             items: [
+              { text: 'Permission Model', link: '/concepts/permission-model' },
               { text: 'The Enforcer', link: '/concepts/enforcer' },
               { text: 'The Judge', link: '/concepts/judge' },
               { text: 'Reminders', link: '/concepts/reminders' },
-              { text: 'Security & Permissions', link: '/concepts/security-and-permissions' },
+              { text: 'Security & Isolation', link: '/concepts/security-and-permissions' },
               { text: 'Auditing & Provenance', link: '/concepts/auditing' }
             ]
           },

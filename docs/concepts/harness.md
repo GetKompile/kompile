@@ -46,10 +46,11 @@ How Kompile prevents destructive mistakes, catches drift, and preserves verifiab
 
 | Page | What it covers |
 |---|---|
+| **[Permission Model](./permission-model.md)** | Permissive Pi-like defaults (no per-command approval prompts or task classifiers) backed by live infinite-loop detection, Enforcer rules, resource lanes, and subagent budgets |
 | **[The Enforcer](./enforcer.md)** | Deterministic pre-tool rules: dedicated tool routing, read-before-edit, Build/Script/Lane/Draft enforcers, and `/enforcer` wizard |
 | **[The Judge](./judge.md)** | LLM-backed compliance checks, cross-turn `DirectionJudge` drift detection, `/judge` wizard, and diff-archive rollback |
 | **[Reminders](./reminders.md)** | Persistent project and user behavioral reminders injected cleanly into turns |
-| **[Security & Permissions](./security-and-permissions.md)** | Permission modes, workspace boundaries, secret redaction, and tool-gateway evaluation |
+| **[Security & Isolation](./security-and-permissions.md)** | OS/container containment, network exposure, secret hygiene, pinned-TLS peers, and workspace boundaries |
 | **[Auditing & Provenance](./auditing.md)** | `/policy-enforce` transcript audits, `JudgementLog`, `tool_call_catalog`, `diff_index`, and `build_provenance` |
 
 ## 3. Delegation, Monitors & Sync
