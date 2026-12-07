@@ -6,23 +6,28 @@ This guide follows the natural progression of using Kompile: from your first lin
 
 ---
 
-## First, the mental model: your folder *is* the project
+## First, the mental model: where things live
 
-Kompile does not require a central server or workspace database. When you run Kompile inside any directory, it keeps that project's state right in the folder while inheriting your personal defaults (sign-ins, global preferences) from `~/.kompile/`:
+Kompile does not require a central server or workspace database. Everything lives in two folders on your machine (see **[Projects](./projects.md)** for the full layout):
 
 ```text
-~/.kompile/                  # Your global defaults, provider sign-ins, and installed runtimes
-my-project/
-├── .kompile/                # Auto-created: project memory, guardrails, code index, drafts, logs
-├── .mcp.json & AGENTS.md    # Optional: connects external agents and sets repo instructions
-└── data/crawls/             # Optional (with local-runtime): local search index + .kgraph files
+~/.kompile/                  # Your personal Kompile home: global defaults, provider sign-ins, and installed add-ons
+my-project/                  # Any repository or folder on your machine
+├── .kompile/                # Created automatically: this project's memory, guardrails, code index, drafts, and logs
+├── AGENTS.md & .mcp.json    # Optional: standing agent instructions and MCP tool connections for external agents
+└── data/crawls/             # Optional (with local-runtime): indexed documents and portable .kgraph knowledge graphs
 ```
 
-Switching folders automatically switches memory, rules, code search, and indexed documents. In the browser UI (`kompile chat --web`), you can open multiple project folders side by side and each stays isolated in its own directory. *(For formal manifests or Git-backed knowledge repos, see **[Projects](./projects.md)**.)*
+Each piece has a single job:
+- **`~/.kompile/`** holds settings that follow you across repositories (sign-ins, global preferences, saved transcripts, and installed add-ons).
+- **`<project>/.kompile/`** is created automatically when you run Kompile in a folder and scopes [Persistent Memory](../concepts/memory.md), guardrails ([The Enforcer](../concepts/enforcer.md) and [Tool Hooks](../cli/hooks.md)), the [Local Code Index](../coding/code-index.md), and staged [Drafts](../coding/draft-workflow.md) to that project alone.
+- **`AGENTS.md` & `.mcp.json`** are optional standard files at your repo root for repo-specific instructions and [MCP Integration](/mcp/) (Model Context Protocol — the standard interface Kompile uses to expose its tools to external coding agents).
+
+Switching folders automatically switches memory, rules, code search, and indexed documents. In the browser UI ([The Web Harness](../concepts/web-harness.md), launched with `kompile chat --web`), you can open multiple project folders side by side and each stays isolated in its own directory.
 
 ### The harness is agent-configurable
 
-You do **not** have to hand-edit JSON under `.kompile/` or memorize slash commands to customize how Kompile behaves. Kompile exposes its own harness internals — setup diagnostics, subagent budgets, guardrails, hooks, skills, roles, sources, and peers — as **MCP tools**, so you can describe what you want in plain English and let your agent inspect, preview, and apply the configuration for you (with dry-run previews and confirmation gates before anything changes).
+You do **not** have to hand-edit configuration files or memorize slash commands to customize Kompile. Kompile exposes its own harness controls — setup diagnostics, [Subagent](../concepts/subagents.md) budgets, [Enforcer](../concepts/enforcer.md) guardrails, [Hooks](../cli/hooks.md), [Skills](../concepts/skill-manager.md), roles, and [Peers & Sources](../concepts/peers-and-sources.md) — as MCP tools, so you can describe what you want in plain English and let your agent inspect, preview, and apply changes for you (with dry-run previews and confirmation gates before anything changes).
 
 ---
 

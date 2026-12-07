@@ -1,6 +1,6 @@
 # Quickstarts by Audience
 
-Pick the guide that matches the coding agent or inference provider you already use. Every path starts from the same zero-flag Kompile CLI install and gives you Kompile's managed tools, persistent memory, policy enforcer, judge, subagent orchestration, and cost/quota tracking — usable in either the terminal (`kompile chat`) or the browser ([CLI vs. Web Harness](./cli-vs-web.md)).
+Pick the guide that matches the coding agent or inference provider you already use. Every path starts from the same one-command Kompile install and gives you Kompile's managed [MCP tools](../mcp/tools.md), [Persistent Memory](../concepts/memory.md), [The Enforcer](../concepts/enforcer.md), [The Judge](../concepts/judge.md), [Subagent orchestration](../concepts/subagents.md), and [Cost & Quota Tracking](../concepts/cost-estimation.md) — usable in either the terminal (`kompile chat`) or the browser ([CLI vs. Web Harness](./cli-vs-web.md)).
 
 ## Install Kompile first (all audiences)
 
@@ -60,7 +60,7 @@ Bring an API key from a router or fast open-weight host and set it up through **
 Every Kompile agent uses **`resolve_model`** (`action=providers|families|models`) before launching subagents (`task`, `multi_task`, `quorum_task`). `resolve_model` never runs a model turn or guesses credentials, keeps your vendor of choice whenever it hosts the requested model family (`ModelRouting`), and **automatically omits any model banned by `/subagent-config`**.
 
 > [!WARNING]
-> **Golden rule for subagents:** Never make top-tier models like **Opus** (`*opus*`) or **Fable** (`*fable*`) — or **Astra** / **Neon** — a subagent unless you are sure of the cost. Reserve frontier models for your main lead thread and pin fast, economical worker models in `~/.kompile/config/subagent-config.json` (remembering that subagents never silently borrow the parent chat's Kompile-managed credential).
+> **Golden rule for subagents:** Never make top-tier models like **Opus** (`*opus*`) or **Fable** (`*fable*`) — or **Astra** / **Neon** — a subagent unless you are sure of the cost. Reserve frontier models for your main lead thread and pin fast, economical worker models via `/subagent-config` (saved in your Kompile home folder `~/.kompile/config/subagent-config.json` — see **[Subagents](../concepts/subagents.md)** and **[Projects](./projects.md)**; subagents never silently borrow the parent chat's Kompile-managed credential).
 
 | Vendor / Harness | Recommended Main Agent | Recommended Subagent Worker | Recommended `/subagent-config ban` |
 |---|---|---|---|

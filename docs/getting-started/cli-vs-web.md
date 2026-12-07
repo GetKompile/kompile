@@ -2,7 +2,7 @@
 
 Kompile gives you two first-class ways to drive the exact same AI coding harness: directly in your **terminal (`kompile chat`)** or in a **multi-project browser workspace (`kompile chat --web`)**.
 
-Both ship inside the default slim `cli-harness` installation (no Java or GPU drivers required) and share the **exact same engine, credentials, transcripts, persistent memory, Enforcer rules, Judge checks, and subagent policies**. You never lock yourself into one — you can start a session in the browser and resume it in the terminal (or vice versa) at any time.
+Both ship in the default Kompile installation and share the **exact same engine, credentials, transcripts, [Persistent Memory](../concepts/memory.md), [Enforcer](../concepts/enforcer.md) rules, [Judge](../concepts/judge.md) checks, and [Subagent](../concepts/subagents.md) policies** (stored in your Kompile home folder `~/.kompile/` and per-repo `<project>/.kompile/` — see **[Projects](./projects.md)**). You never lock yourself into one — you can start a session in the browser and resume it in the terminal (or vice versa) at any time.
 
 ---
 

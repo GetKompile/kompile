@@ -1,6 +1,6 @@
 # Modular Companion Apps Quickstart
 
-Kompile installs by default with the core **`cli-harness`** (terminal chat, MCP server, code index/LSP, and the Web Harness on **`:8081`**). You never have to install the full enterprise server just to browse a knowledge graph, schedule crawls, stage models, or serve pipelines.
+Kompile installs by default with the core **`cli-harness`** (terminal chat, [MCP](/mcp/) server, [Code Index](../coding/code-index.md) / [LSP](../coding/lsp.md), and the [Web Harness](../concepts/web-harness.md) on **`:8081`**). You never have to install the full enterprise server just to browse a knowledge graph, schedule crawls, stage models, or serve pipelines.
 
 Instead, every capability ships as an independent **companion add-on** that you can add to an existing install with a single `kompile install <component>` command — and upgrade independently.
 
@@ -10,13 +10,13 @@ Instead, every capability ships as an independent **companion add-on** that you 
 
 | Component | Install Command | Default Port / Binary | What It Gives You & Walkthrough |
 |---|---|---|---|
-| **CLI & Web Harness** *(default)* | `install.sh` / `install.ps1` | `kompile` / `:8081` (`kompile chat --web`) | Interactive coding harness, MCP server, multi-project Web Chat UI, embedded terminal, LSP, Enforcer, Judge, subagents, peers |
-| **Contextual Intelligence** | `kompile install contextual-intelligence` | `:8083` (`kompile web --app contextual-intelligence`) | Dedicated Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), Ontologies & OWL RL Entailment Traces, Entity Extraction Controls, PSL/MEBN/FOL Reasoning, Simulation — **[Walkthrough](./contextual-intelligence-walkthrough.md)** |
-| **Crawl Manager** | `kompile install crawl-manager` | `:8082` (`kompile web --app crawl-manager`) | Managed document & connector crawl pool, ingestion/indexing UI, schedules, chunk/vector inspection, and live Graph-Matrix authority (`:8096`) — **[Walkthrough](./crawl-manager-walkthrough.md)** |
-| **Local Runtime** | `kompile install local-runtime` | Built-in local engine | Folder-local embeddings, dense RAG, OCR/VLMs, local `.kgraph` extraction, and local GGUF LLM inference (`kompile local-models`) — **[Walkthrough](./local-runtime-walkthrough.md)** |
-| **Model Staging** | `kompile install model-staging` | `:8090` (`bin/kompile-model-staging`) | Standalone model download, format conversion (`ONNX`/`TF`/`Keras`/`GGUF`/`SafeTensors` → `.sdz`), quantization, and model registry UI/API — **[Walkthrough](./model-staging-walkthrough.md)** |
-| **Pipeline Serving** | `kompile install pipeline-serving` *(alias: `model-serving`)* | `bin/kompile-pipeline-serving` | Isolated execution worker for `UnifiedPipelineDefinition` chains (`pipeline` MCP tool) — **[Walkthrough](./pipeline-serving-walkthrough.md)** |
-| **Full Platform (`kompile-server`)** | `install.sh --variant full` | `:8080` (`bin/kompile-server`) + all personas | Admin console (`/data`, `/developer`, `/agents`, `/enforcer`), team channels, external DB connectors (`pgvector`, Neo4j, Vespa) |
+| **CLI & Web Harness** *(default)* | `install.sh` / `install.ps1` | `kompile` / `:8081` (`kompile chat --web`) | Interactive coding harness, [MCP](/mcp/) server, multi-project [Web Harness](../concepts/web-harness.md), embedded terminal, [LSP](../coding/lsp.md), [Enforcer](../concepts/enforcer.md), [Judge](../concepts/judge.md), [Subagents](../concepts/subagents.md), [Peers](../concepts/peers-and-sources.md) |
+| **Contextual Intelligence** | `kompile install contextual-intelligence` | `:8083` (`kompile web --app contextual-intelligence`) | Dedicated Graph Explorer, [Fact Sheets](../concepts/fact-sheets.md), GraphRAG QA (`/ask`), [Ontologies & OWL RL](../concepts/ontologies-and-type-schemas.md), Entity Extraction Controls, [Grounded Reasoning](../concepts/graphs-and-reasoning.md), Simulation — **[Walkthrough](./contextual-intelligence-walkthrough.md)** |
+| **Crawl Manager** | `kompile install crawl-manager` | `:8082` (`kompile web --app crawl-manager`) | Managed document & connector [Crawl Jobs](../concepts/crawl-jobs.md), ingestion/indexing UI, schedules, chunk/vector inspection, and live Graph-Matrix authority (`:8096`) — **[Walkthrough](./crawl-manager-walkthrough.md)** |
+| **Local Runtime** | `kompile install local-runtime` | Built-in local engine | Folder-local embeddings, hybrid search, document OCR, local `.kgraph` [Knowledge Graphs](../concepts/graphs-and-reasoning.md), and local open-weight models (`kompile local-models`) — **[Walkthrough](./local-runtime-walkthrough.md)** |
+| **Model Staging** | `kompile install model-staging` | `:8090` (`bin/kompile-model-staging`) | Standalone model download, format conversion (`ONNX`/`TF`/`Keras`/`GGUF`/`SafeTensors` → `.sdz`), quantization, and [Model Staging](../model-staging/README.md) UI/API — **[Walkthrough](./model-staging-walkthrough.md)** |
+| **Pipeline Serving** | `kompile install pipeline-serving` *(alias: `model-serving`)* | `bin/kompile-pipeline-serving` | Isolated execution worker for versioned [Unified Pipelines](../cli/pipelines.md) (`pipeline` MCP tool) — **[Walkthrough](./pipeline-serving-walkthrough.md)** |
+| **Full Platform (`kompile-server`)** | `install.sh --variant full` | `:8080` (`bin/kompile-server`) + all personas | Full [Kompile Server](../server/README.md) admin console, team channels, and external DB connectors (`pgvector`, Neo4j, Vespa) |
 
 > [!TIP]
 > **Every companion can also be added directly via `install.sh`:**
@@ -159,7 +159,7 @@ Across `kompile chat`, `kompile mcp-stdio`, and `kompile chat --web` (`:8081`), 
 
 1. **Configuration property**: `-Dkompile.contextual-intelligence.url=...` / `-Dkompile.crawl-manager.url=...`
 2. **Environment variable**: `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` / `KOMPILE_CRAWL_MANAGER_URL`
-3. **Managed configuration**: `contextualIntelligenceUrl` / `crawlUrl` in `~/.kompile/config/` or `<project>/config/`
+3. **Managed configuration**: `contextualIntelligenceUrl` / `crawlUrl` in your Kompile home (`~/.kompile/config/`) or project config (see **[Projects](./projects.md)**)
 4. **Managed instance registry**: `~/.kompile/instances/` (written automatically when launched via `kompile web --app ...`)
 5. **Localhost default probe**: `http://localhost:8083` (Contextual Intelligence) and `http://localhost:8082` (Crawl Manager)
 

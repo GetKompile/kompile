@@ -69,7 +69,7 @@ Before the model even generates its first token — and through exploration, edi
 
 ### Step 1: Context is assembled automatically
 
-Kompile builds the turn context around your prompt so you don't have to repeat standing instructions or re-explain repo conventions:
+Kompile builds the turn context around your prompt so you don't have to repeat standing instructions or re-explain repo conventions (see **[Projects](./projects.md)** for how `~/.kompile/` global defaults and `<project>/.kompile/` per-repo files are organized):
 
 - **Relevant memories (`<memory_context>`)**: Automatically pulls in standing rules and top matching entries from project (`.kompile/memory/`) and global (`~/.kompile/memory/`) memory — plus warn-only notes from relevant past incidents so the agent avoids repeating known traps. See **[Persistent Memory](../concepts/memory.md)**.
 - **Your reminders (`<kompile_reminders>`)**: Any standing project or user reminders you configured (for example, *"Plan before making changes"*, *"Run tests before finishing"*, or build-command rules) are attached to the turn automatically. See **[Reminders](../concepts/reminders.md)**.

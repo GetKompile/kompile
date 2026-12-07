@@ -16,8 +16,10 @@ irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex
 
 The installer detects your OS/architecture (including Rosetta 2 on Apple Silicon), downloads the
 matching distribution from [GitHub Releases](https://github.com/GetKompile/kompile/releases),
-verifies its SHA-256 checksum, extracts it to `~/.kompile` (`%USERPROFILE%\.kompile` on Windows),
-and adds `bin/` to your shell `PATH` idempotently.
+verifies its SHA-256 checksum, extracts it into your personal Kompile home folder (`~/.kompile`, or
+`%USERPROFILE%\.kompile` on Windows — where Kompile keeps installed binaries, provider sign-ins,
+and global defaults; see **[Projects](./projects.md)**), and adds `bin/` to your shell `PATH`
+idempotently.
 
 Override defaults with flags:
 
