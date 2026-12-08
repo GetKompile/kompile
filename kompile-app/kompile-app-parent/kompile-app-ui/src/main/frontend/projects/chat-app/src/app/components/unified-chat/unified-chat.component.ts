@@ -979,14 +979,21 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const revision = this.lifecycleRevision;
     this.isLoadingMore = true;
     this.cdr.markForCheck();
-    this.http.get<{ sessionId: string; turns: ProductDisplayTurn[]; totalTurns?: number; startIndex?: number; hasMore?: boolean }>(
+    this.http.get<{
+      sessionId: string;
+      turns: Array<ProductDisplayTurn & { thinking?: string | null; toolUses?: ToolUseEvent[]; streaming?: boolean; timestamp?: string | null }>;
+      totalTurns?: number;
+      startIndex?: number;
+      hasMore?: boolean;
+    }>(
       `${this.agentChatService.backendUrl}/agents/chat/workspace/transcript`,
       {
         params: {
           workingDirectory: this.agentWorkingDirectory()!,
           sessionId: chat.id,
           limit: String(WORKSPACE_TRANSCRIPT_PAGE_SIZE),
-          before: String(before)
+          before: String(before),
+          rich: 'true'
         }
       }
     ).pipe(takeUntil(this.destroy$)).subscribe({
@@ -1036,16 +1043,37 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     });
   }
 
-  private mapTranscriptTurns(turns: ProductDisplayTurn[]): UnifiedMessage[] {
-    return turns.map(turn => ({
-      id: this.generateId(),
-      role: turn.role.toLowerCase() === 'user' ? 'user' as const
-        : turn.role.toLowerCase() === 'assistant' ? 'assistant' as const : 'system' as const,
-      content: turn.content,
-      ...(this.hostContext ? { toolUses: projectProductToolPresentations(turn,
-        { sessionId: this.hostContext.chat.id, registrations: this.presentationRegistrations }) } : {}),
-      timestamp: new Date()
-    }));
+  private mapTranscriptTurns(
+    turns: Array<ProductDisplayTurn & { thinking?: string | null; toolUses?: ToolUseEvent[]; streaming?: boolean; timestamp?: string | null }>
+  ): UnifiedMessage[] {
+    return turns.map(turn => {
+      const role = turn.role.toLowerCase() === 'user' ? 'user' as const
+        : turn.role.toLowerCase() === 'assistant' ? 'assistant' as const : 'system' as const;
+      const body = turn.content ?? '';
+      const thinking = typeof turn.thinking === 'string' ? turn.thinking.trim() : '';
+      const streaming = Boolean(turn.streaming);
+      const richTools = Array.isArray(turn.toolUses) && turn.toolUses.length > 0 ? turn.toolUses : undefined;
+      let content = body;
+      if (thinking) {
+        if (streaming && !body.trim() && !richTools) {
+          content = `<thinking>${thinking}`;
+        } else {
+          content = body ? `<thinking>${thinking}</thinking>\n\n${body}` : `<thinking>${thinking}</thinking>`;
+        }
+      }
+      const toolUses = richTools
+        ?? (this.hostContext
+          ? projectProductToolPresentations(turn, { sessionId: this.hostContext.chat.id, registrations: this.presentationRegistrations })
+          : undefined);
+      return {
+        id: this.generateId(),
+        role,
+        content,
+        ...(toolUses && toolUses.length > 0 ? { toolUses } : {}),
+        ...(streaming ? { isStreaming: true } : {}),
+        timestamp: turn.timestamp ? new Date(turn.timestamp) : new Date()
+      };
+    });
   }
 
   private resetWorkspaceTranscriptPagination(): void {
@@ -1062,6 +1090,20 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   private transcriptPollTimer?: ReturnType<typeof setTimeout>;
   private transcriptPollInFlight = false;
   private lastTranscriptFingerprint: string | null = null;
+  private liveTranscriptSource?: EventSource;
+  private liveTranscriptSessionId: string | null = null;
+
+  private closeLiveTranscriptStream(): void {
+    if (this.liveTranscriptSource) {
+      try {
+        this.liveTranscriptSource.close();
+      } catch {
+        // Ignore close errors on already-closed EventSource instances.
+      }
+      this.liveTranscriptSource = undefined;
+    }
+    this.liveTranscriptSessionId = null;
+  }
 
   private stopTranscriptPoll(): void {
     if (this.transcriptPollTimer) {
@@ -1069,11 +1111,20 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.transcriptPollTimer = undefined;
     }
     this.transcriptPollInFlight = false;
+    this.closeLiveTranscriptStream();
   }
 
   private scheduleTranscriptPoll(sessionId: string, delayMs: number): void {
-    this.stopTranscriptPoll();
+    if (this.transcriptPollTimer) {
+      clearTimeout(this.transcriptPollTimer);
+      this.transcriptPollTimer = undefined;
+    }
+    this.transcriptPollInFlight = false;
     if (this.managedEmbedding || this.harnessViewDestroyed || !this.sessionChat || this.sessionChat.id !== sessionId) {
+      this.closeLiveTranscriptStream();
+      return;
+    }
+    if (this.liveTranscriptSource && this.liveTranscriptSessionId === sessionId) {
       return;
     }
     this.ngZone.runOutsideAngular(() => {
@@ -1084,8 +1135,77 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     });
   }
 
+  private attachLiveTranscriptStream(sessionId: string, dir: string, revision: number): void {
+    if (this.managedEmbedding || this.harnessViewDestroyed || this.isStreaming
+        || !this.sessionChat || this.sessionChat.id !== sessionId
+        || typeof EventSource === 'undefined') {
+      return;
+    }
+    if (this.liveTranscriptSource && this.liveTranscriptSessionId === sessionId) {
+      return;
+    }
+    this.closeLiveTranscriptStream();
+    if (this.transcriptPollTimer) {
+      clearTimeout(this.transcriptPollTimer);
+      this.transcriptPollTimer = undefined;
+    }
+    const loadedWindow = Math.min(Math.max(WORKSPACE_TRANSCRIPT_PAGE_SIZE, this.messages.length + 10), 500);
+    const params = new URLSearchParams({
+      workingDirectory: dir,
+      sessionId,
+      limit: String(loadedWindow)
+    });
+    const url = `${this.agentChatService.backendUrl}/agents/chat/workspace/transcript/live?${params.toString()}`;
+    this.ngZone.runOutsideAngular(() => {
+      let es: EventSource;
+      try {
+        es = new EventSource(url);
+      } catch {
+        this.ngZone.run(() => this.scheduleTranscriptPoll(sessionId, 2_500));
+        return;
+      }
+      this.liveTranscriptSource = es;
+      this.liveTranscriptSessionId = sessionId;
+
+      es.addEventListener('snapshot', (event: MessageEvent) => {
+        this.ngZone.run(() => {
+          if (revision !== this.lifecycleRevision || this.harnessViewDestroyed
+              || this.sessionChat?.id !== sessionId || this.isStreaming) {
+            this.closeLiveTranscriptStream();
+            return;
+          }
+          try {
+            const payload = JSON.parse(event.data);
+            this.applyTranscriptSnapshot(payload, sessionId);
+          } catch {
+            // Ignore malformed SSE frames.
+          }
+        });
+      });
+
+      es.addEventListener('idle', () => {
+        this.ngZone.run(() => {
+          this.closeLiveTranscriptStream();
+          if (revision === this.lifecycleRevision && !this.harnessViewDestroyed && this.sessionChat?.id === sessionId) {
+            this.scheduleTranscriptPoll(sessionId, this.viewActive === false ? 12_000 : 5_000);
+          }
+        });
+      });
+
+      es.onerror = () => {
+        this.ngZone.run(() => {
+          this.closeLiveTranscriptStream();
+          if (revision === this.lifecycleRevision && !this.harnessViewDestroyed && this.sessionChat?.id === sessionId) {
+            this.scheduleTranscriptPoll(sessionId, 4_000);
+          }
+        });
+      };
+    });
+  }
+
   private pollTranscriptStatus(sessionId: string): void {
     if (this.managedEmbedding || this.harnessViewDestroyed || !this.sessionChat || this.sessionChat.id !== sessionId) {
+      this.closeLiveTranscriptStream();
       return;
     }
     const dir = this.agentWorkingDirectory();
@@ -1095,6 +1215,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (document.visibilityState === 'hidden' || this.isStreaming || this.workspaceTranscriptLoading
         || this.isLoadingMore || this.lifecycleBusy || this.transcriptPollInFlight) {
       if (this.isStreaming) {
+        this.closeLiveTranscriptStream();
         // Local web run will advance the transcript; re-seed fingerprint once it finishes.
         this.lastTranscriptFingerprint = null;
         if (this.externalUpdateLabel) {
@@ -1132,6 +1253,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         const changed = this.lastTranscriptFingerprint !== null
           && status.fingerprint !== this.lastTranscriptFingerprint;
         this.lastTranscriptFingerprint = status.fingerprint;
+        if (status.externallyActive && !this.isStreaming && typeof EventSource !== 'undefined') {
+          this.attachLiveTranscriptStream(sessionId, dir, revision);
+          return;
+        }
         if (changed && !this.isStreaming) {
           this.refreshTranscriptSilently(sessionId, dir, revision, status.externallyActive);
         } else {
@@ -1149,15 +1274,104 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     });
   }
 
+  private applyTranscriptSnapshot(
+    transcript: {
+      sessionId?: string;
+      turns?: Array<ProductDisplayTurn & { thinking?: string | null; toolUses?: ToolUseEvent[]; streaming?: boolean; timestamp?: string | null }>;
+      totalTurns?: number;
+      startIndex?: number;
+      hasMore?: boolean;
+      externallyActive?: boolean;
+      activeReason?: string | null;
+      fingerprint?: string | null;
+    },
+    sessionId: string
+  ): void {
+    if (this.sessionChat?.id !== sessionId || this.isStreaming) {
+      return;
+    }
+    const container = this.conversationArea?.nativeElement;
+    const wasNearBottom = !container
+      || (container.scrollHeight - container.scrollTop - container.clientHeight) < 80;
+    const prevScrollTop = container ? container.scrollTop : 0;
+
+    const mapped = this.mapTranscriptTurns(transcript.turns || []);
+    for (let i = 0; i < mapped.length && i < this.messages.length; i++) {
+      const prev = this.messages[i];
+      const next = mapped[i];
+      if (prev.role === next.role
+          && prev.content === next.content
+          && Boolean(prev.isStreaming) === Boolean(next.isStreaming)
+          && this.sameToolUses(prev.toolUses, next.toolUses)) {
+        mapped[i] = prev;
+      } else if (prev.role === next.role && i === mapped.length - 1) {
+        // Keep stable DOM identity on the live-updating final turn so markdown/tool cards update smoothly.
+        mapped[i] = { ...next, id: prev.id };
+      }
+    }
+    this.messages = mapped;
+    const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : mapped.length;
+    const startIndex = typeof transcript.startIndex === 'number' ? transcript.startIndex : 0;
+    this.workspaceTranscriptTotalTurns = totalTurns;
+    this.workspaceTranscriptStartIndex = startIndex;
+    this.hasMoreAbove = Boolean(transcript.hasMore) && startIndex > 0;
+    if (typeof transcript.fingerprint === 'string' && transcript.fingerprint) {
+      this.lastTranscriptFingerprint = transcript.fingerprint;
+    }
+    if (typeof transcript.externallyActive === 'boolean') {
+      this.externalUpdateLabel = transcript.externallyActive
+        ? (transcript.activeReason || 'Updating')
+        : null;
+    }
+    if (this.currentSession) {
+      this.currentSession.messages = [...this.messages];
+      this.currentSession.messageCount = totalTurns;
+    }
+    if (wasNearBottom) {
+      this.shouldScrollToBottom = true;
+    }
+    this.cdr.markForCheck();
+    if (container && !wasNearBottom) {
+      container.scrollTop = prevScrollTop;
+    }
+  }
+
+  private sameToolUses(a?: ToolUseEvent[], b?: ToolUseEvent[]): boolean {
+    const lenA = a?.length ?? 0;
+    const lenB = b?.length ?? 0;
+    if (lenA !== lenB) return false;
+    if (lenA === 0) return true;
+    for (let i = 0; i < lenA; i++) {
+      const x = a![i];
+      const y = b![i];
+      if (x.callId !== y.callId || x.tool !== y.tool || x.status !== y.status
+          || x.ok !== y.ok || x.detail?.preview !== y.detail?.preview
+          || x.detail?.error !== y.detail?.error) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private refreshTranscriptSilently(sessionId: string, dir: string, revision: number, externallyActive: boolean): void {
     const loadedWindow = Math.max(WORKSPACE_TRANSCRIPT_PAGE_SIZE, this.messages.length + 10);
-    this.http.get<{ sessionId: string; turns: ProductDisplayTurn[]; totalTurns?: number; startIndex?: number; hasMore?: boolean }>(
+    this.http.get<{
+      sessionId: string;
+      turns: Array<ProductDisplayTurn & { thinking?: string | null; toolUses?: ToolUseEvent[]; streaming?: boolean; timestamp?: string | null }>;
+      totalTurns?: number;
+      startIndex?: number;
+      hasMore?: boolean;
+      externallyActive?: boolean;
+      activeReason?: string | null;
+      fingerprint?: string | null;
+    }>(
       `${this.agentChatService.backendUrl}/agents/chat/workspace/transcript`,
       {
         params: {
           workingDirectory: dir,
           sessionId,
-          limit: String(Math.min(loadedWindow, 500))
+          limit: String(Math.min(loadedWindow, 500)),
+          rich: 'true'
         },
         context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
       }
@@ -1167,35 +1381,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
             || this.sessionChat?.id !== sessionId || this.isStreaming) {
           return;
         }
-        const container = this.conversationArea?.nativeElement;
-        const wasNearBottom = !container
-          || (container.scrollHeight - container.scrollTop - container.clientHeight) < 80;
-        const prevScrollTop = container ? container.scrollTop : 0;
-
-        const mapped = this.mapTranscriptTurns(transcript.turns || []);
-        // Preserve message IDs for unchanged leading turns so rendered markdown doesn't flicker.
-        for (let i = 0; i < mapped.length && i < this.messages.length; i++) {
-          if (this.messages[i].role === mapped[i].role && this.messages[i].content === mapped[i].content) {
-            mapped[i] = this.messages[i];
-          }
-        }
-        this.messages = mapped;
-        const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : mapped.length;
-        const startIndex = typeof transcript.startIndex === 'number' ? transcript.startIndex : 0;
-        this.workspaceTranscriptTotalTurns = totalTurns;
-        this.workspaceTranscriptStartIndex = startIndex;
-        this.hasMoreAbove = Boolean(transcript.hasMore) && startIndex > 0;
-        if (this.currentSession) {
-          this.currentSession.messages = [...this.messages];
-          this.currentSession.messageCount = totalTurns;
-        }
-        if (wasNearBottom) {
-          this.shouldScrollToBottom = true;
-        }
-        this.cdr.markForCheck();
-        if (container && !wasNearBottom) {
-          container.scrollTop = prevScrollTop;
-        }
+        this.applyTranscriptSnapshot(transcript, sessionId);
         this.scheduleTranscriptPoll(sessionId, externallyActive ? 2_500 : 4_000);
       },
       error: () => {
@@ -1304,8 +1490,18 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     };
     if (!this.managedEmbedding) {
       params['limit'] = String(WORKSPACE_TRANSCRIPT_PAGE_SIZE);
+      params['rich'] = 'true';
     }
-    this.http.get<{ sessionId: string; turns: ProductDisplayTurn[]; totalTurns?: number; startIndex?: number; hasMore?: boolean }>(
+    this.http.get<{
+      sessionId: string;
+      turns: Array<ProductDisplayTurn & { thinking?: string | null; toolUses?: ToolUseEvent[]; streaming?: boolean; timestamp?: string | null }>;
+      totalTurns?: number;
+      startIndex?: number;
+      hasMore?: boolean;
+      externallyActive?: boolean;
+      activeReason?: string | null;
+      fingerprint?: string | null;
+    }>(
       `${this.agentChatService.backendUrl}/agents/chat/${this.managedEmbedding ? 'product' : 'workspace'}/transcript`,
       { params }
     ).pipe(takeUntil(this.destroy$)).subscribe({
@@ -1321,6 +1517,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.workspaceTranscriptStartIndex = startIndex;
         this.hasMoreAbove = !this.managedEmbedding && Boolean(transcript.hasMore) && startIndex > 0;
         this.isLoadingMore = false;
+        if (typeof transcript.fingerprint === 'string' && transcript.fingerprint) {
+          this.lastTranscriptFingerprint = transcript.fingerprint;
+        }
+        if (transcript.externallyActive) {
+          this.externalUpdateLabel = transcript.activeReason || 'Updating';
+        }
         session.messages = [...this.messages];
         session.messageCount = totalTurns;
         this.saveSessions();
@@ -1330,7 +1532,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         if (!this.harnessViewDestroyed) {
           this.resumeSavedRun();
           if (!this.managedEmbedding) {
-            this.scheduleTranscriptPoll(chat.id, 3_000);
+            const dir = this.agentWorkingDirectory();
+            if (transcript.externallyActive && dir && !this.isStreaming && typeof EventSource !== 'undefined') {
+              this.attachLiveTranscriptStream(chat.id, dir, revision);
+            } else {
+              this.scheduleTranscriptPoll(chat.id, 3_000);
+            }
           }
         }
       },
@@ -2379,6 +2586,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
 
     const revision = this.invalidateLifecycle();
+    this.closeLiveTranscriptStream();
     this.isStreaming = true;
 
     // Create a session for agent chat if needed

@@ -7,11 +7,14 @@ import ai.kompile.cli.common.chat.aggregate.ChatTranscriptRetention;
 import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.RichTurn;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.SessionLiveState;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
 import ai.kompile.cli.common.chat.sources.adapters.KompileAdapter;
 import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -25,17 +28,24 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 /** CLI project selection only. Never changes the Spring process's global project identity. */
 @RestController
@@ -49,6 +59,24 @@ public class ChatWorkspaceController {
     private static final long NATIVE_FOLDER_CACHE_TTL_MS = 20_000L;
     private static final int MAX_NATIVE_FOLDER_CACHE_ENTRIES = 128;
     private static final long EXTERNAL_ACTIVE_WINDOW_MS = 15_000L;
+    private static final long LIVE_POLL_INTERVAL_MS = 400L;
+    private static final long LIVE_HEARTBEAT_INTERVAL_MS = 15_000L;
+    private static final long LIVE_IDLE_COMPLETE_MS = 20_000L;
+    private static final long LIVE_MAX_DURATION_MS = 10L * 60_000L;
+
+    private final ExecutorService liveStreamExecutor = new ThreadPoolExecutor(
+            0, 16, 30L, TimeUnit.SECONDS,
+            new SynchronousQueue<>(),
+            runnable -> {
+                Thread t = new Thread(runnable, "chat-transcript-live");
+                t.setDaemon(true);
+                return t;
+            });
+
+    @PreDestroy
+    void shutdownLiveStreamExecutor() {
+        liveStreamExecutor.shutdownNow();
+    }
 
     private record CachedNativeFolder(NativeFolder folder, long expiresAtMs) { }
 
@@ -114,6 +142,9 @@ public class ChatWorkspaceController {
             this(sessionId, turns, turns.size(), 0, false);
         }
     }
+
+    public record RichTranscript(String sessionId, List<RichTurn> turns, int totalTurns, int startIndex,
+                                 boolean hasMore, boolean externallyActive, String activeReason, String fingerprint) { }
 
     public record TranscriptStatus(String sessionId, String source, String fingerprint,
                                    long lastModifiedMillis, boolean externallyActive, String activeReason) { }
@@ -816,9 +847,171 @@ public class ChatWorkspaceController {
         }
     }
 
+    /** Convenience overload returning the full rich transcript for direct Java callers. */
+    public RichTranscript richTranscript(String workingDirectory, String sessionId) {
+        return richTranscript(workingDirectory, sessionId, null, null);
+    }
+
+    /**
+     * Rich transcript endpoint preserving vendor thinking/reasoning blocks, tool call cards,
+     * and live streaming turn state (both for external vendor frameworks and active Kompile CLI sessions).
+     */
+    @GetMapping(value = "/transcript", params = "rich=true")
+    public RichTranscript richTranscript(
+            @RequestParam String workingDirectory,
+            @RequestParam String sessionId,
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) Integer before) {
+        requireWorkspace();
+        try {
+            Path directory = store.resolveRegisteredDirectory(workingDirectory);
+            TranscriptStatus status = transcriptStatus(workingDirectory, sessionId);
+            var reference = store.findChat(directory, sessionId);
+            if (reference != null && reference.nativeSource() != null) {
+                if (transcripts.carriesOver(reference.id(), reference.nativeSource(), reference.nativeSessionId())) {
+                    return paginateRichTranscript(reference.id(), transcripts.readRichTurns(reference.id()),
+                            limit, before, status);
+                }
+                var adapter = nativeAdapter(reference.nativeSource());
+                Optional<Path> nativeDirOpt = adapter.resolveWorkingDirectory(reference.nativeSessionId());
+                if (nativeDirOpt.isPresent()) {
+                    Path nativeDirectory = nativeDirOpt.get().toRealPath();
+                    if (!nativeDirectory.equals(directory)) {
+                        throw new IllegalArgumentException("Native session belongs to another folder");
+                    }
+                }
+                List<RichTurn> turns = adapter.readRichTurns(reference.nativeSessionId());
+                List<RichTurn> own = transcripts.carriesOverAny(reference.id())
+                        ? List.of() : transcripts.readRichTurns(reference.id());
+                if (own.isEmpty()) {
+                    return paginateRichTranscript(reference.id(), turns, limit, before, status);
+                }
+                List<RichTurn> merged = new ArrayList<>(turns);
+                merged.add(RichTurn.fromChatTurn(new ChatTurn("system", "Turns taken in Kompile chat:")));
+                merged.addAll(own);
+                return paginateRichTranscript(reference.id(), merged, limit, before, status);
+            }
+            String id = transcripts.resolveSessionId(directory, sessionId);
+            if (id.startsWith("subagent-")) {
+                throw new IllegalArgumentException("Select a top-level chat session");
+            }
+            return paginateRichTranscript(id, readRichTurnsWithRemoteFallback(id), limit, before, status);
+        } catch (IOException | IllegalArgumentException invalid) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
+        }
+    }
+
+    /**
+     * Live SSE pairing endpoint for monitoring an active Kompile CLI or external vendor session.
+     * Pushes rich transcript snapshots (including thinking blocks and live tool cards) whenever
+     * the underlying session fingerprint advances, and completes cleanly after an idle window so
+     * clients can drop back to low-frequency status polling.
+     */
+    @GetMapping(value = "/transcript/live", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter liveTranscript(
+            @RequestParam String workingDirectory,
+            @RequestParam String sessionId,
+            @RequestParam(required = false) Integer limit) {
+        requireWorkspace();
+        // Validate eagerly before opening the SSE stream so bad requests return HTTP 400.
+        RichTranscript initial = richTranscript(workingDirectory, sessionId, limit, null);
+        SseEmitter emitter = new SseEmitter(0L);
+        AtomicBoolean closed = new AtomicBoolean(false);
+        emitter.onCompletion(() -> closed.set(true));
+        emitter.onTimeout(() -> closed.set(true));
+        emitter.onError(err -> closed.set(true));
+
+        try {
+            liveStreamExecutor.execute(() -> streamLiveTranscript(
+                    emitter, closed, workingDirectory, sessionId, limit, initial));
+        } catch (RejectedExecutionException saturated) {
+            // Stream pool saturated: deliver the initial snapshot and complete cleanly so
+            // the client falls back to periodic polling without error noise.
+            try {
+                emitter.send(SseEmitter.event().name("snapshot").data(initial));
+                emitter.complete();
+            } catch (IOException ignored) {
+                emitter.completeWithError(ignored);
+            }
+        }
+        return emitter;
+    }
+
+    private void streamLiveTranscript(SseEmitter emitter,
+                                      AtomicBoolean closed,
+                                      String workingDirectory,
+                                      String sessionId,
+                                      Integer limit,
+                                      RichTranscript initial) {
+        try {
+            emitter.send(SseEmitter.event().name("snapshot").data(initial));
+            String lastFingerprint = initial.fingerprint();
+            boolean lastActive = initial.externallyActive();
+            String lastReason = initial.activeReason();
+            long startedAt = System.currentTimeMillis();
+            long lastHeartbeatAt = startedAt;
+            long idleSince = lastActive ? 0L : startedAt;
+
+            while (!closed.get() && !Thread.currentThread().isInterrupted()) {
+                Thread.sleep(LIVE_POLL_INTERVAL_MS);
+                if (closed.get()) {
+                    break;
+                }
+                long now = System.currentTimeMillis();
+                if (now - startedAt >= LIVE_MAX_DURATION_MS) {
+                    emitter.send(SseEmitter.event().name("idle")
+                            .data(Map.of("reason", "reconnect", "externallyActive", lastActive)));
+                    break;
+                }
+                TranscriptStatus status = transcriptStatus(workingDirectory, sessionId);
+                boolean changed = !Objects.equals(status.fingerprint(), lastFingerprint)
+                        || status.externallyActive() != lastActive
+                        || !Objects.equals(status.activeReason(), lastReason);
+                if (changed) {
+                    RichTranscript next = richTranscript(workingDirectory, sessionId, limit, null);
+                    emitter.send(SseEmitter.event().name("snapshot").data(next));
+                    lastFingerprint = status.fingerprint();
+                    lastActive = status.externallyActive();
+                    lastReason = status.activeReason();
+                    lastHeartbeatAt = now;
+                    idleSince = lastActive ? 0L : now;
+                } else {
+                    if (status.externallyActive()) {
+                        idleSince = 0L;
+                    } else if (idleSince == 0L) {
+                        idleSince = now;
+                    } else if (now - idleSince >= LIVE_IDLE_COMPLETE_MS) {
+                        emitter.send(SseEmitter.event().name("idle")
+                                .data(Map.of("reason", "inactive", "externallyActive", false)));
+                        break;
+                    }
+                    if (now - lastHeartbeatAt >= LIVE_HEARTBEAT_INTERVAL_MS) {
+                        emitter.send(SseEmitter.event().name("heartbeat")
+                                .data(Map.of("ts", now, "externallyActive", status.externallyActive())));
+                        lastHeartbeatAt = now;
+                    }
+                }
+            }
+            if (!closed.get()) {
+                emitter.complete();
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            if (!closed.get()) {
+                emitter.complete();
+            }
+        } catch (IOException | IllegalStateException disconnected) {
+            closed.set(true);
+        } catch (RuntimeException unexpected) {
+            if (!closed.get()) {
+                emitter.completeWithError(unexpected);
+            }
+        }
+    }
+
     /**
      * Lightweight O(1) polling probe for detecting live updates to either an external vendor chat
-     * (Codex, Claude, Antigravity, etc.) or a Kompile CLI chat being monitored from the web UI.
+     * (Codex, Claude, Antigravity, OpenCode) or a Kompile CLI chat being monitored from the web UI.
      */
     @GetMapping("/transcript/status")
     public TranscriptStatus transcriptStatus(
@@ -839,42 +1032,97 @@ public class ChatWorkspaceController {
                         throw new IllegalArgumentException("Native session belongs to another folder");
                     }
                 }
-                Optional<ChatSourceAdapter.SessionFingerprint> fp = adapter.sessionFingerprint(reference.nativeSessionId());
+                Optional<SessionLiveState> liveOpt = adapter.sessionLiveState(reference.nativeSessionId());
                 String token;
                 long lastMod;
-                if (fp.isPresent()) {
-                    token = fp.get().token();
-                    lastMod = fp.get().lastModifiedMillis();
+                boolean active;
+                String reason;
+                if (liveOpt.isPresent()) {
+                    SessionLiveState live = liveOpt.get();
+                    token = live.token();
+                    lastMod = live.lastModifiedMillis();
+                    active = live.active() || (lastMod > 0L && (now - lastMod) < EXTERNAL_ACTIVE_WINDOW_MS);
+                    reason = live.activeReason();
+                    if (active && (reason == null || reason.isBlank())) {
+                        reason = "Updating in " + adapter.displayName();
+                    }
                 } else {
                     List<ChatTurn> turns = adapter.readTurns(reference.nativeSessionId());
                     int tailHash = turns.isEmpty() ? 0 : turns.get(turns.size() - 1).content().hashCode();
                     token = "t:" + turns.size() + ":" + tailHash;
                     lastMod = 0L;
+                    active = false;
+                    reason = null;
                 }
-                Optional<ChatSourceAdapter.SessionFingerprint> ownFp = transcripts.sessionFingerprint(reference.id());
-                if (ownFp.isPresent() && !"missing".equals(ownFp.get().token())) {
-                    token = token + "|k:" + ownFp.get().token();
-                    lastMod = Math.max(lastMod, ownFp.get().lastModifiedMillis());
+                Optional<SessionLiveState> ownLive = transcripts.sessionLiveState(reference.id());
+                if (ownLive.isPresent() && !"missing".equals(ownLive.get().token())) {
+                    SessionLiveState own = ownLive.get();
+                    token = token + "|k:" + own.token();
+                    lastMod = Math.max(lastMod, own.lastModifiedMillis());
+                    if (own.active()) {
+                        active = true;
+                        reason = own.activeReason() != null ? own.activeReason() : "CLI active";
+                    }
                 }
-                boolean updating = lastMod > 0L && (now - lastMod) < EXTERNAL_ACTIVE_WINDOW_MS;
-                String reason = updating ? "Updating in " + adapter.displayName() : null;
-                return new TranscriptStatus(reference.id(), reference.nativeSource(), token, lastMod, updating, reason);
+                return new TranscriptStatus(reference.id(), reference.nativeSource(), token, lastMod, active, reason);
             }
             String id = reference != null ? reference.id() : transcripts.resolveSessionId(directory, sessionId);
             if (id.startsWith("subagent-")) {
                 throw new IllegalArgumentException("Select a top-level chat session");
             }
-            ChatSourceAdapter.SessionFingerprint fp = transcripts.sessionFingerprint(id)
-                    .orElse(new ChatSourceAdapter.SessionFingerprint("missing", 0L));
+            Optional<SessionLiveState> liveOpt = transcripts.sessionLiveState(id);
+            if (liveOpt.isPresent()) {
+                SessionLiveState live = liveOpt.get();
+                boolean active = live.active()
+                        || (live.lastModifiedMillis() > 0L && (now - live.lastModifiedMillis()) < EXTERNAL_ACTIVE_WINDOW_MS);
+                String reason = live.activeReason();
+                if (active && (reason == null || reason.isBlank())) {
+                    reason = "Updating from CLI";
+                }
+                return new TranscriptStatus(id, "kompile", "k:" + live.token(),
+                        live.lastModifiedMillis(), active, reason);
+            }
             boolean liveCli = ChatTranscriptRetention.isLiveCliSession(transcripts.conversationsDirectory(), id);
-            boolean recentlyUpdated = fp.lastModifiedMillis() > 0L
-                    && (now - fp.lastModifiedMillis()) < EXTERNAL_ACTIVE_WINDOW_MS;
-            boolean active = liveCli || recentlyUpdated;
-            String reason = liveCli ? "CLI active" : (recentlyUpdated ? "Updating from CLI" : null);
-            return new TranscriptStatus(id, "kompile", "k:" + fp.token(), fp.lastModifiedMillis(), active, reason);
+            return new TranscriptStatus(id, "kompile", "k:missing", 0L, liveCli, liveCli ? "CLI active" : null);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         }
+    }
+
+    private static RichTranscript paginateRichTranscript(String sessionId, List<RichTurn> allTurns,
+                                                         Integer limit, Integer before,
+                                                         TranscriptStatus status) {
+        int total = allTurns.size();
+        boolean active = status != null && status.externallyActive();
+        String reason = status != null ? status.activeReason() : null;
+        String fingerprint = status != null ? status.fingerprint() : null;
+        if (limit == null && before == null) {
+            return new RichTranscript(sessionId, allTurns, total, 0, false, active, reason, fingerprint);
+        }
+        if (limit != null && limit < 1) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        if (before != null && before < 0) {
+            throw new IllegalArgumentException("before must be non-negative");
+        }
+        int end = before == null ? total : Math.min(before, total);
+        int pageSize = limit == null ? DEFAULT_TRANSCRIPT_PAGE_LIMIT : Math.min(limit, MAX_TRANSCRIPT_PAGE_LIMIT);
+        int start = Math.max(0, end - pageSize);
+        List<RichTurn> page = start >= end ? List.of() : List.copyOf(allTurns.subList(start, end));
+        return new RichTranscript(sessionId, page, total, start, start > 0, active, reason, fingerprint);
+    }
+
+    private List<RichTurn> readRichTurnsWithRemoteFallback(String id) throws IOException {
+        List<RichTurn> local = transcripts.readRichTurns(id);
+        if (!local.isEmpty() || sourcesWebService == null) {
+            return local;
+        }
+        List<ChatTurn> fallback = readTurnsWithRemoteFallback(id);
+        List<RichTurn> rich = new ArrayList<>(fallback.size());
+        for (ChatTurn turn : fallback) {
+            rich.add(RichTurn.fromChatTurn(turn));
+        }
+        return rich;
     }
 
     private static Transcript paginateTranscript(String sessionId, List<ChatTurn> allTurns,

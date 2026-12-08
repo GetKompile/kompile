@@ -4,6 +4,7 @@
  */
 package ai.kompile.cli.main.chat.tools.grounding;
 
+import ai.kompile.cli.main.chat.config.DirectLlmClient;
 import ai.kompile.cli.main.chat.tools.CliTool;
 import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.ProductManagedWorkTracker;
@@ -12,9 +13,11 @@ import ai.kompile.cli.main.chat.tools.ToolExecutionException;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import ai.kompile.cli.main.project.ChatModelPipelineRunner;
 import ai.kompile.cli.main.project.NativeChatModels;
+import ai.kompile.cli.main.project.NativePipelinePerformanceV1;
 import ai.kompile.cli.main.project.LocalCrawlCapabilities;
 import ai.kompile.cli.main.project.LocalModelPipelineRunner;
 import ai.kompile.cli.main.project.PipelineRuntimeSupervisor;
+import ai.kompile.cli.main.project.PipelineTokenUsage;
 import ai.kompile.modelmanager.vlm.dynamic.VlmCustomModelSet;
 import ai.kompile.modelmanager.vlm.registry.VlmPipelineRegistry;
 import ai.kompile.pipeline.serving.definition.PipelineDefinitionIdentity;
@@ -54,7 +57,7 @@ import java.util.function.Consumer;
 public final class PipelineTool implements CliTool {
     private static final Set<String> ACTIONS = Set.of(
             "capabilities", "list_models", "list", "get", "versions", "create", "update",
-            "validate", "test", "diff", "promote", "rollback", "run",
+            "validate", "preflight", "test", "diff", "promote", "rollback", "run",
             "status", "cancel", "delete");
     private static final ExecutorService RUNS = Executors.newCachedThreadPool(runnable -> {
         Thread thread = new Thread(runnable, "mcp-pipeline-run");
@@ -72,10 +75,44 @@ public final class PipelineTool implements CliTool {
     interface HostExecutor {
         String execute(Path root, UnifiedPipelineDefinition definition, Map<String, Object> input,
                        Consumer<Map<String, Object>> progress, Consumer<String> chunks) throws Exception;
+
+        default String execute(Path root, UnifiedPipelineDefinition definition, Map<String, Object> input,
+                               Consumer<Map<String, Object>> progress, Consumer<String> chunks,
+                               NativeChatModels.CallObserver observer) throws Exception {
+            return execute(root, definition, input, progress, chunks);
+        }
     }
 
     public PipelineTool(ObjectMapper mapper) {
-        this(mapper, RUNS, ChatModelPipelineRunner::executeDefinition, ChatModelPipelineRunner::executeProductDefinition);
+        this(mapper, RUNS,
+                new HostExecutor() {
+                    @Override
+                    public String execute(Path root, UnifiedPipelineDefinition definition, Map<String, Object> input,
+                                          Consumer<Map<String, Object>> progress, Consumer<String> chunks) throws Exception {
+                        return ChatModelPipelineRunner.executeDefinition(root, definition, input, progress, chunks);
+                    }
+
+                    @Override
+                    public String execute(Path root, UnifiedPipelineDefinition definition, Map<String, Object> input,
+                                          Consumer<Map<String, Object>> progress, Consumer<String> chunks,
+                                          NativeChatModels.CallObserver observer) throws Exception {
+                        return ChatModelPipelineRunner.executeDefinition(root, definition, input, progress, chunks, observer);
+                    }
+                },
+                new HostExecutor() {
+                    @Override
+                    public String execute(Path root, UnifiedPipelineDefinition definition, Map<String, Object> input,
+                                          Consumer<Map<String, Object>> progress, Consumer<String> chunks) throws Exception {
+                        return ChatModelPipelineRunner.executeProductDefinition(root, definition, input, progress, chunks);
+                    }
+
+                    @Override
+                    public String execute(Path root, UnifiedPipelineDefinition definition, Map<String, Object> input,
+                                          Consumer<Map<String, Object>> progress, Consumer<String> chunks,
+                                          NativeChatModels.CallObserver observer) throws Exception {
+                        return ChatModelPipelineRunner.executeProductDefinition(root, definition, input, progress, chunks, observer);
+                    }
+                });
     }
 
     // Same host lifecycle, with a model-free execution boundary for focused tests.
@@ -117,8 +154,8 @@ public final class PipelineTool implements CliTool {
 
     @Override
     public String compactHint() {
-        return "action=capabilities|list_models|list|get|versions|create|update|validate|test|diff|promote|rollback|run|status|cancel|delete; "
-                + "discover stepCatalog/composition.graphWiring, bind model ids, validate/test, then run";
+        return "action=capabilities|list_models|list|get|versions|create|update|validate|preflight|test|diff|promote|rollback|run|status|cancel|delete; "
+                + "discover stepCatalog/composition.graphWiring, bind model ids, validate/preflight/test, then run";
     }
 
     @Override
@@ -181,8 +218,10 @@ public final class PipelineTool implements CliTool {
         List.of("text", "graph_extraction", "image", "pdf", "json_schema").forEach(operations::add);
         chatProperties.putObject("jsonSchema").put("type", "object")
                 .put("description", "Structured output schema; only eligible native routes can execute json_schema.");
-        for (String key : List.of("maxInputChars", "maxResponseChars", "maxImageBytes", "pdfRenderDpi",
-                "pageBatchSize", "maxPages", "timeoutMinutes")) {
+        chatProperties.putObject("credentialName").put("type", "string")
+                .put("description", "Optional named credential in host auth store for this CHAT_MODEL request.");
+        for (String key : List.of("maxInputChars", "maxResponseChars", "maxImageBytes", "maxImageDimension",
+                "pdfRenderDpi", "pageBatchSize", "maxPages", "timeoutMinutes")) {
             chatProperties.putObject(key).put("type", "integer").put("minimum", 1);
         }
         chatProperties.putObject("pageRange").put("type", "string")
@@ -276,6 +315,8 @@ public final class PipelineTool implements CliTool {
                 .put("description", "Optional per-run CHAT_MODEL prompt-cache retention override (none, short, or long).")
                 .putArray("enum");
         List.of("none", "short", "long").forEach(inputRetentions::add);
+        inputProperties.putObject("credentialName").put("type", "string")
+                .put("description", "Optional per-run CHAT_MODEL named credential selector (references host auth store by alias, never a secret).");
 
         ObjectNode modelRuntime = properties.putObject("modelRuntime");
         modelRuntime.put("type", "object")
@@ -307,6 +348,10 @@ public final class PipelineTool implements CliTool {
                 .put("minimum", 1).put("maximum", 1440).put("default", 30);
         properties.putObject("wait").put("type", "boolean").put("default", false);
         properties.putObject("runId").put("type", "string");
+        properties.putObject("streamCursor").put("type", "integer").put("minimum", 0)
+                .put("description", "status: optional zero-based character cursor for paging streamed CHAT_MODEL output without loss.");
+        properties.putObject("streamMaxChars").put("type", "integer").put("minimum", 1).put("maximum", 1_048_576)
+                .put("description", "status: optional maximum characters returned in streaming.streamChunk per page (default 65536).");
         properties.putObject("actor").put("type", "string");
         properties.putObject("provider").put("type", "string")
                 .put("description", "list_models/capabilities: native provider selector (codex, claude, gemini, custom or registered id); omitted uses configured native chat.");
@@ -367,13 +412,15 @@ public final class PipelineTool implements CliTool {
                 case "create" -> save(store, params, actor, true);
                 case "update" -> save(store, params, actor, false);
                 case "validate" -> validate(definition(params));
+                case "preflight" -> preflight(projectRoot, store, params, product);
                 case "test" -> test(projectRoot, definition(params), object(params, "input"),
                         object(params, "modelRuntime"), timeout(params));
                 case "diff" -> diff(store, params);
                 case "promote", "rollback" -> store.promote(requiredId(params),
                         requiredLong(params, "version"), optionalLong(params, "expectedActiveVersion"), actor);
                 case "run" -> run(projectRoot, store, params, context.getProductManagedWork());
-                case "status" -> status(requiredText(params, "runId"));
+                case "status" -> status(requiredText(params, "runId"),
+                        optionalStreamCursor(params), optionalStreamMaxChars(params));
                 case "cancel" -> cancel(requiredText(params, "runId"));
                 case "delete" -> Map.of("archived", store.archive(requiredId(params),
                         optionalLong(params, "expectedActiveVersion"), actor));
@@ -792,7 +839,8 @@ public final class PipelineTool implements CliTool {
                 HostExecutor selectedExecutor = state != null && state.productManaged ? productHostExecutor : hostExecutor;
                 String text = selectedExecutor.execute(root, prepared, input, event -> {
                     if (state != null) state.progress = event;
-                }, state == null ? null : state::recordChunk);
+                }, state == null ? null : state::recordChunk,
+                        state == null ? null : state::recordCallTelemetry);
                 if (Thread.currentThread().isInterrupted() || (state != null && state.cancelRequested.get())) {
                     throw new InterruptedException("CHAT_MODEL cancelled");
                 }
@@ -1018,8 +1066,8 @@ public final class PipelineTool implements CliTool {
             // The crawl projection supplies bookkeeping alongside the executable processor.
             hostProcessor.keySet().retainAll(Set.of("provider", "modelId", "modelSource", "thinking", "prompt", "systemPrompt",
                     "outputFormat", "operation", "jsonSchema", "maxInputChars", "maxResponseChars", "maxImageBytes",
-                    "pdfRenderDpi", "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes",
-                    "promptCacheKey", "promptCacheRetention"));
+                    "maxImageDimension", "pdfRenderDpi", "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes",
+                    "promptCacheKey", "promptCacheRetention", "credentialName"));
             hostProcessor.putAll(nodeObject(processor));
             for (String field : List.of("registeredBy", "modelBindings", "modelDefinitions", "registeredModelDefinitions", "modelRefs")) {
                 hostProcessor.remove(field);
@@ -1362,10 +1410,52 @@ public final class PipelineTool implements CliTool {
         }
     }
 
-    private Map<String, Object> status(String runId) {
+    private Map<String, Object> preflight(Path root, PipelineDefinitionStore store,
+                                          JsonNode params, boolean product) throws Exception {
+        UnifiedPipelineDefinition raw;
+        JsonNode registration = null;
+        if (params.hasNonNull("definition") && params.get("definition").isObject()) {
+            raw = definition(params);
+        } else {
+            ExecutableDefinition executable = executableDefinition(root, store, params);
+            raw = executable.definition();
+            registration = executable.registration();
+        }
+        requireValid(raw);
+        Map<String, Object> input = object(params, "input");
+        Map<String, Object> runtime = object(params, "modelRuntime");
+        UnifiedPipelineDefinition prepared = prepare(root, raw, input, runtime, registration, false);
+        if (!PipelineDefinitionValidator.isChatModel(prepared)) {
+            throw new IllegalArgumentException("preflight currently supports CHAT_MODEL pipelines");
+        }
+        return product
+                ? ChatModelPipelineRunner.preflightProductBudget(root, prepared, input)
+                : ChatModelPipelineRunner.preflightBudget(root, prepared, input);
+    }
+
+    private Long optionalStreamCursor(JsonNode params) {
+        if (!params.hasNonNull("streamCursor")) return null;
+        JsonNode node = params.get("streamCursor");
+        if (!node.isIntegralNumber() || node.asLong() < 0L) {
+            throw new IllegalArgumentException("streamCursor must be a non-negative integer");
+        }
+        return node.asLong();
+    }
+
+    private int optionalStreamMaxChars(JsonNode params) {
+        if (!params.hasNonNull("streamMaxChars")) return RunState.DEFAULT_STREAM_PAGE_CHARS;
+        JsonNode node = params.get("streamMaxChars");
+        if (!node.isIntegralNumber() || node.asInt() < 1 || node.asInt() > RunState.MAX_STREAM_PAGE_CHARS) {
+            throw new IllegalArgumentException(
+                    "streamMaxChars must be an integer between 1 and " + RunState.MAX_STREAM_PAGE_CHARS);
+        }
+        return node.asInt();
+    }
+
+    private Map<String, Object> status(String runId, Long streamCursor, int streamMaxChars) {
         RunState state = ACTIVE_RUNS.get(runId);
         if (state == null) return Map.of("runId", runId, "status", "NOT_FOUND");
-        return state.snapshot();
+        return state.snapshot(streamCursor, streamMaxChars);
     }
 
     private Map<String, Object> cancel(String runId) {
@@ -1491,8 +1581,12 @@ public final class PipelineTool implements CliTool {
     }
 
     private static final class RunState {
-        /** Status responses stay bounded; the full text only materializes in terminal output. */
+        private static final int STREAM_CURSOR_VERSION = 1;
+        /** Status responses stay bounded; full cursor paging streams through streamBuffer. */
         private static final int MAX_STREAM_PREVIEW_CHARS = 4096;
+        private static final int MAX_STREAM_BUFFER_CHARS = 4 * 1024 * 1024;
+        private static final int DEFAULT_STREAM_PAGE_CHARS = 65_536;
+        private static final int MAX_STREAM_PAGE_CHARS = 1_048_576;
         private final String runId;
         private final String pipelineId;
         private final long version;
@@ -1519,6 +1613,12 @@ public final class PipelineTool implements CliTool {
         private volatile long streamingStartedAt;
         private volatile long streamingLastChunkAt;
         private final StringBuilder streamPreview = new StringBuilder();
+        private final StringBuilder streamBuffer = new StringBuilder();
+        private long streamGeneration = 1L;
+        private long streamStart = 0L;
+        private long streamEnd = 0L;
+        private final PipelineTokenUsage tokenUsage = new PipelineTokenUsage();
+        private final NativePipelinePerformanceV1 performanceV1 = new NativePipelinePerformanceV1();
 
         private RunState(String runId, String pipelineId, long version, boolean host) {
             this.runId = runId;
@@ -1543,6 +1643,12 @@ public final class PipelineTool implements CliTool {
             if (productManaged && outerFinished && hostTerminationConfirmed()) actuallyStopped.complete(null);
         }
 
+        private void recordCallTelemetry(DirectLlmClient.StreamResult result,
+                                         NativePipelinePerformanceV1.RequestTracker tracker) {
+            tokenUsage.record(result);
+            performanceV1.record(tracker);
+        }
+
         /** Observational chunk sink; must never throw into the streaming request. */
         private void recordChunk(String chunk) {
             if (chunk == null || chunk.isEmpty()) return;
@@ -1555,31 +1661,90 @@ public final class PipelineTool implements CliTool {
                 streamPreview.append(chunk);
                 int overflow = streamPreview.length() - MAX_STREAM_PREVIEW_CHARS;
                 if (overflow > 0) streamPreview.delete(0, overflow);
+                streamBuffer.append(chunk);
+                streamEnd += chunk.length();
+                int bufferOverflow = streamBuffer.length() - MAX_STREAM_BUFFER_CHARS;
+                if (bufferOverflow > 0) {
+                    streamBuffer.delete(0, bufferOverflow);
+                    streamStart += bufferOverflow;
+                }
             }
         }
 
         private synchronized Map<String, Object> snapshot() {
+            return snapshot(null, DEFAULT_STREAM_PAGE_CHARS);
+        }
+
+        private synchronized Map<String, Object> snapshot(Long requestedCursor, int maxChunkChars) {
             if (host && cancelRequested.get()) status = hostTerminationConfirmed() ? "CANCELLED" : "CANCELLING";
+            boolean isTerminal = Set.of("COMPLETED", "FAILED", "CANCELLED").contains(status);
             Map<String, Object> result = new LinkedHashMap<>();
             result.put("runId", runId);
             result.put("pipelineId", pipelineId);
             result.put("version", version);
             result.put("status", status);
-            result.put("terminal", Set.of("COMPLETED", "FAILED", "CANCELLED").contains(status));
+            result.put("terminal", isTerminal);
             if (output != null) result.put("output", output);
             if (error != null) result.put("error", error);
             if (diagnostic != null) result.put("diagnostic", diagnostic);
             if (progress != null) result.put("progress", progress);
-            if (streamedChunks.get() > 0 || streamingStartedAt > 0) {
+            if (streamedChunks.get() > 0 || streamingStartedAt > 0 || requestedCursor != null) {
                 Map<String, Object> streaming = new LinkedHashMap<>();
+                streaming.put("cursorVersion", STREAM_CURSOR_VERSION);
                 streaming.put("chunkCount", streamedChunks.get());
                 streaming.put("charCount", streamedChars.get());
-                streaming.put("startedAt", streamingStartedAt);
-                streaming.put("lastChunkAt", streamingLastChunkAt);
+                if (streamingStartedAt > 0L) streaming.put("startedAt", streamingStartedAt);
+                if (streamingLastChunkAt > 0L) streaming.put("lastChunkAt", streamingLastChunkAt);
                 String preview;
-                synchronized (streamPreview) { preview = streamPreview.toString(); }
+                long generation;
+                long startOffset;
+                long endOffset;
+                String chunkSlice = null;
+                long nextCursor = 0L;
+                boolean truncated = false;
+                boolean reset = false;
+                synchronized (streamPreview) {
+                    preview = streamPreview.toString();
+                    generation = streamGeneration;
+                    startOffset = streamStart;
+                    endOffset = streamEnd;
+                    if (requestedCursor != null) {
+                        long cursor = requestedCursor;
+                        if (cursor < startOffset) {
+                            truncated = true;
+                            cursor = startOffset;
+                        } else if (cursor > endOffset) {
+                            reset = true;
+                            cursor = endOffset;
+                        }
+                        int pageLimit = Math.max(1, Math.min(maxChunkChars, MAX_STREAM_PAGE_CHARS));
+                        long sliceEnd = Math.min(endOffset, cursor + pageLimit);
+                        int relStart = (int) (cursor - startOffset);
+                        int relEnd = (int) (sliceEnd - startOffset);
+                        chunkSlice = relStart >= relEnd ? "" : streamBuffer.substring(relStart, relEnd);
+                        nextCursor = sliceEnd;
+                    }
+                }
+                streaming.put("generation", generation);
+                streaming.put("streamStart", startOffset);
+                streaming.put("streamEnd", endOffset);
+                streaming.put("terminal", isTerminal);
+                if (requestedCursor != null) {
+                    streaming.put("streamCursor", requestedCursor);
+                    streaming.put("nextCursor", nextCursor);
+                    streaming.put("streamChunk", chunkSlice);
+                    streaming.put("truncated", truncated);
+                    streaming.put("reset", reset);
+                }
                 if (!preview.isEmpty()) streaming.put("outputPreview", preview);
-                result.put("streaming", streaming);
+                result.put("streaming", Map.copyOf(streaming));
+            }
+            if (tokenUsage.hasObservations()) {
+                result.put("tokenUsage", tokenUsage.toMap());
+                result.put("usageTruncated", tokenUsage.usageTruncated());
+            }
+            if (performanceV1.hasObservations()) {
+                result.put("performanceV1", performanceV1.toMap());
             }
             if (host) {
                 result.put("execution", "CHAT_MODEL");

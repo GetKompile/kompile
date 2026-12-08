@@ -37,6 +37,7 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -270,6 +271,9 @@ public class AgentSubprocessClient extends DirectLlmClient implements AutoClosea
                     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY");
             // Apply extra environment variables (e.g. GEMINI_SYSTEM_MD for system prompt)
             pb.environment().putAll(extraEnv);
+            if (agentName != null && agentName.toLowerCase(Locale.ROOT).contains("claude")) {
+                ClaudeProcessEnvironment.apply(pb.environment(), workingDir != null ? workingDir.toPath() : null);
+            }
 
             Process process = pb.start();
             activeProcess = process;

@@ -37,8 +37,10 @@ import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -324,6 +326,423 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
             return "(SELECT COUNT(*) FROM message m WHERE m.session_id = s.id)";
         }
         return "0";
+    }
+
+    @Override
+    public List<RichTurn> readRichTurns(String sessionId) throws IOException {
+        if (!ChatAdapterSupport.sqliteAvailable()) {
+            return Collections.emptyList();
+        }
+        Path db = dbPath();
+        if (!Files.isRegularFile(db)) {
+            return Collections.emptyList();
+        }
+
+        try (Connection conn = open(db)) {
+            boolean hasSessionMessages = tableExists(conn, SESSION_MESSAGE_TABLE);
+            boolean hasLegacyMessages = tableExists(conn, LEGACY_MESSAGE_TABLE);
+
+            if (hasSessionMessages && hasConversationalSessionRows(conn, sessionId)) {
+                return readRichSessionMessages(conn, sessionId);
+            }
+            if (hasLegacyMessages && hasSessionRows(conn, LEGACY_MESSAGE_TABLE, sessionId)) {
+                return readRichLegacyMessages(conn, sessionId);
+            }
+            if (hasSessionMessages && hasSessionRows(conn, SESSION_MESSAGE_TABLE, sessionId)) {
+                return readRichSessionMessages(conn, sessionId);
+            }
+            return Collections.emptyList();
+        } catch (SQLException e) {
+            throw new IOException("Failed to read rich OpenCode session: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public Optional<SessionFingerprint> sessionFingerprint(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank() || !ChatAdapterSupport.sqliteAvailable()) {
+            return Optional.empty();
+        }
+        Path db = dbPath();
+        if (!Files.isRegularFile(db)) {
+            return Optional.empty();
+        }
+        try (Connection conn = open(db)) {
+            long updated = 0L;
+            boolean found = false;
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT time_updated FROM session WHERE id = ?")) {
+                ps.setString(1, sessionId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        found = true;
+                        updated = normalizeEpochMillis(nullableLong(rs, "time_updated"));
+                    }
+                }
+            }
+            if (!found) {
+                return Optional.empty();
+            }
+            long partCount = 0L;
+            if (tableExists(conn, LEGACY_PART_TABLE) && tableExists(conn, LEGACY_MESSAGE_TABLE)) {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT COUNT(*), COALESCE(MAX(p.time_updated), 0) "
+                                + "FROM part p JOIN message m ON p.message_id = m.id "
+                                + "WHERE m.session_id = ?")) {
+                    ps.setString(1, sessionId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            partCount = rs.getLong(1);
+                            long partUpdated = normalizeEpochMillis(rs.getLong(2));
+                            updated = Math.max(updated, partUpdated);
+                        }
+                    }
+                } catch (SQLException ignored) {
+                    // time_updated may not exist on older part schemas
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "SELECT COUNT(*) FROM part p JOIN message m ON p.message_id = m.id "
+                                    + "WHERE m.session_id = ?")) {
+                        ps.setString(1, sessionId);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) {
+                                partCount = rs.getLong(1);
+                            }
+                        }
+                    }
+                }
+            }
+            long msgCount = 0L;
+            if (tableExists(conn, SESSION_MESSAGE_TABLE)) {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT COUNT(*) FROM session_message WHERE session_id = ?")) {
+                    ps.setString(1, sessionId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) {
+                            msgCount = rs.getLong(1);
+                        }
+                    }
+                }
+            }
+            long walSize = 0L;
+            Path wal = Path.of(db.toAbsolutePath() + "-wal");
+            if (Files.isRegularFile(wal)) {
+                walSize = Files.size(wal);
+            }
+            String token = updated + ":" + partCount + ":" + msgCount + ":" + walSize;
+            return Optional.of(new SessionFingerprint(token, updated));
+        } catch (SQLException e) {
+            return Optional.empty();
+        }
+    }
+
+    @Override
+    public Optional<SessionLiveState> sessionLiveState(String sessionId) throws IOException {
+        Optional<SessionFingerprint> fpOpt = sessionFingerprint(sessionId);
+        if (fpOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        SessionFingerprint fp = fpOpt.get();
+        long ageMs = System.currentTimeMillis() - fp.lastModifiedMillis();
+        boolean recentlyUpdated = ageMs >= 0L && ageMs <= 15_000L;
+        if (recentlyUpdated) {
+            return Optional.of(new SessionLiveState(
+                    fp.token(), fp.lastModifiedMillis(), true, "Updating in OpenCode"));
+        }
+        return Optional.of(new SessionLiveState(
+                fp.token(), fp.lastModifiedMillis(), false, null));
+    }
+
+    private static long normalizeEpochMillis(long raw) {
+        if (raw <= 0L) {
+            return 0L;
+        }
+        return raw < 10_000_000_000L ? raw * 1000L : raw;
+    }
+
+    private static List<RichTurn> readRichSessionMessages(Connection conn, String sessionId)
+            throws SQLException {
+        List<RichTurn> out = new ArrayList<>();
+        String orderBy = columnExists(conn, SESSION_MESSAGE_TABLE, "seq")
+                ? "seq ASC, time_created ASC, id ASC"
+                : "time_created ASC, id ASC";
+        String sql = "SELECT type, data, time_created FROM session_message "
+                + "WHERE session_id = ? ORDER BY " + orderBy;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String type = rs.getString("type");
+                    String data = rs.getString("data");
+                    long created = nullableLong(rs, "time_created");
+                    RichTurn turn = parseRichSessionMessage(type, data, created);
+                    if (turn != null) {
+                        appendOrMergeRichTurn(out, turn);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    private static RichTurn parseRichSessionMessage(String storedType, String data, long created) {
+        if (data == null || data.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode node = ChatAdapterSupport.MAPPER.readTree(data);
+            String type = storedType;
+            if (type == null || type.isBlank()) {
+                type = node.path("type").asText("");
+            }
+            String normalized = type.toLowerCase(Locale.ROOT);
+            if ("assistant".equals(normalized) && node.path("content").isArray()) {
+                StringBuilder text = new StringBuilder();
+                StringBuilder thinking = new StringBuilder();
+                List<ToolCallView> tools = new ArrayList<>();
+                boolean hasOpenTool = false;
+                for (JsonNode part : node.path("content")) {
+                    hasOpenTool |= accumulateRichPart(part, text, thinking, tools);
+                }
+                if (text.length() == 0 && thinking.length() == 0 && tools.isEmpty()) {
+                    return null;
+                }
+                return new RichTurn(
+                        "assistant",
+                        text.toString().trim(),
+                        thinking.length() == 0 ? null : thinking.toString().trim(),
+                        List.copyOf(tools),
+                        extractTimestamp(node, created),
+                        hasOpenTool);
+            }
+            ChatTurn plain = parseSessionMessage(storedType, data, created);
+            return plain == null ? null : RichTurn.fromChatTurn(plain);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static List<RichTurn> readRichLegacyMessages(Connection conn, String sessionId)
+            throws SQLException {
+        List<RichTurn> out = new ArrayList<>();
+        boolean hasParts = tableExists(conn, LEGACY_PART_TABLE);
+        String sql = hasParts
+                ? "SELECT m.id AS mid, m.data AS mdata, m.time_created AS mcreated, "
+                    + "p.data AS pdata FROM message m "
+                    + "LEFT JOIN part p ON m.id = p.message_id "
+                    + "WHERE m.session_id = ? "
+                    + "ORDER BY m.time_created ASC, m.id ASC, p.time_created ASC, p.id ASC"
+                : "SELECT m.id AS mid, m.data AS mdata, m.time_created AS mcreated, "
+                    + "NULL AS pdata FROM message m WHERE m.session_id = ? "
+                    + "ORDER BY m.time_created ASC, m.id ASC";
+
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                String currentMessageId = null;
+                String currentRole = null;
+                String currentMessageData = null;
+                long currentCreated = 0L;
+                StringBuilder text = new StringBuilder();
+                StringBuilder thinking = new StringBuilder();
+                List<ToolCallView> tools = new ArrayList<>();
+                boolean hasOpenTool = false;
+
+                while (rs.next()) {
+                    String messageId = rs.getString("mid");
+                    if (!Objects.equals(messageId, currentMessageId)) {
+                        flushRichLegacyTurn(out, currentRole, currentMessageData, currentCreated,
+                                text, thinking, tools, hasOpenTool);
+                        currentMessageId = messageId;
+                        currentMessageData = rs.getString("mdata");
+                        currentRole = normalizeRole(extractRoleFromMessage(currentMessageData));
+                        currentCreated = nullableLong(rs, "mcreated");
+                        text.setLength(0);
+                        thinking.setLength(0);
+                        tools.clear();
+                        hasOpenTool = false;
+                    }
+                    String partData = rs.getString("pdata");
+                    if (partData != null && !partData.isBlank()) {
+                        try {
+                            JsonNode partNode = ChatAdapterSupport.MAPPER.readTree(partData);
+                            hasOpenTool |= accumulateRichPart(partNode, text, thinking, tools);
+                        } catch (Exception ignored) {
+                            // Ignore malformed part row.
+                        }
+                    }
+                }
+                flushRichLegacyTurn(out, currentRole, currentMessageData, currentCreated,
+                        text, thinking, tools, hasOpenTool);
+            }
+        }
+        return out;
+    }
+
+    private static void flushRichLegacyTurn(List<RichTurn> out,
+                                            String role,
+                                            String messageData,
+                                            long created,
+                                            StringBuilder text,
+                                            StringBuilder thinking,
+                                            List<ToolCallView> tools,
+                                            boolean hasOpenTool) {
+        if (role == null) {
+            return;
+        }
+        String content = text.length() > 0 ? text.toString().trim() : extractMessageText(messageData);
+        String thinkingText = thinking.length() == 0 ? null : thinking.toString().trim();
+        if ((content == null || content.isBlank()) && thinkingText == null && tools.isEmpty()) {
+            return;
+        }
+        RichTurn turn = new RichTurn(
+                role,
+                content != null ? content : "",
+                thinkingText,
+                List.copyOf(tools),
+                extractTimestamp(messageData, created),
+                "assistant".equals(role) && hasOpenTool);
+        appendOrMergeRichTurn(out, turn);
+    }
+
+    private static void appendOrMergeRichTurn(List<RichTurn> out, RichTurn next) {
+        if (!out.isEmpty()
+                && "assistant".equals(next.role())
+                && "assistant".equals(out.get(out.size() - 1).role())) {
+            RichTurn prev = out.get(out.size() - 1);
+            String mergedContent = mergeTextBlocks(prev.content(), next.content());
+            String mergedThinking = mergeNullableBlocks(prev.thinking(), next.thinking());
+            List<ToolCallView> mergedTools = new ArrayList<>(prev.toolUses());
+            int offsetShift = prev.content().isEmpty() ? 0 : prev.content().length() + 2;
+            for (ToolCallView tool : next.toolUses()) {
+                int adjustedOffset = (tool.textOffset() != null ? tool.textOffset() : 0) + offsetShift;
+                mergedTools.add(new ToolCallView(
+                        tool.callId(), tool.tool(), tool.toolName(), tool.input(),
+                        tool.status(), tool.ok(), adjustedOffset, tool.detail()));
+            }
+            out.set(out.size() - 1, new RichTurn(
+                    "assistant",
+                    mergedContent,
+                    mergedThinking,
+                    List.copyOf(mergedTools),
+                    prev.timestamp() != null ? prev.timestamp() : next.timestamp(),
+                    next.streaming()));
+            return;
+        }
+        out.add(next);
+    }
+
+    private static String mergeTextBlocks(String a, String b) {
+        if (a == null || a.isBlank()) {
+            return b == null ? "" : b;
+        }
+        if (b == null || b.isBlank()) {
+            return a;
+        }
+        return a + "\n\n" + b;
+    }
+
+    private static String mergeNullableBlocks(String a, String b) {
+        String merged = mergeTextBlocks(a, b);
+        return merged.isBlank() ? null : merged;
+    }
+
+    private static boolean accumulateRichPart(JsonNode node,
+                                              StringBuilder text,
+                                              StringBuilder thinking,
+                                              List<ToolCallView> tools) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return false;
+        }
+        String type = node.path("type").asText("").toLowerCase(Locale.ROOT);
+        switch (type) {
+            case "reasoning" -> {
+                String reasoning = node.path("text").asText("");
+                if (!reasoning.isBlank()) {
+                    if (thinking.length() > 0) {
+                        thinking.append("\n\n");
+                    }
+                    thinking.append(reasoning.trim());
+                }
+                return false;
+            }
+            case "tool" -> {
+                ToolCallView view = buildRichToolCall(node, text.length(), tools.size());
+                tools.add(view);
+                return "started".equals(view.status());
+            }
+            case "text" -> {
+                appendLine(text, node.path("text").asText(null));
+                return false;
+            }
+            case "file" -> {
+                appendLine(text, filePartText(node));
+                return false;
+            }
+            case "subtask" -> {
+                appendLine(text, subtaskPartText(node));
+                return false;
+            }
+            case "agent" -> {
+                appendLine(text, prefix("[agent:", node.path("name").asText(null), "]"));
+                return false;
+            }
+            case "compaction" -> {
+                appendLine(text, "[compaction]");
+                return false;
+            }
+            case "retry" -> {
+                appendLine(text, prefix("[retry] ", jsonValue(node.path("error"))));
+                return false;
+            }
+            default -> {
+                appendLine(text, ChatAdapterSupport.extractContent(node));
+                return false;
+            }
+        }
+    }
+
+    private static ToolCallView buildRichToolCall(JsonNode node, int textOffset, int index) {
+        String name = firstText(node, "tool", "name");
+        if (name == null) {
+            name = "unknown";
+        }
+        String callId = firstText(node, "callID", "callId", "id");
+        if (callId == null) {
+            callId = "opencode-tool-" + index;
+        }
+        JsonNode state = node.path("state");
+        JsonNode inputNode = state.path("input");
+        if (inputNode.isMissingNode() || inputNode.isNull()) {
+            inputNode = node.path("input");
+        }
+        String rawInput = jsonValue(inputNode);
+        String input = rawInput == null ? "" : truncateToolPreview(rawInput);
+        String rawStatus = state.path("status").asText("");
+        String result = firstNonBlank(
+                jsonValue(state.path("output")),
+                contentArrayText(state.path("content")),
+                jsonValue(state.path("result")));
+        String error = jsonValue(state.path("error"));
+        boolean isRunning = "pending".equalsIgnoreCase(rawStatus)
+                || "running".equalsIgnoreCase(rawStatus);
+        boolean isError = !error.isBlank() || "error".equalsIgnoreCase(rawStatus);
+        String status = isRunning ? "started" : "completed";
+        Boolean ok = isRunning ? null : !isError;
+        ToolCallDetailView detail = new ToolCallDetailView(
+                name,
+                (!isError && !result.isBlank()) ? truncateToolPreview(result) : null,
+                isError ? truncateToolPreview(error.isBlank() ? rawStatus : error) : null);
+        return new ToolCallView(callId, name, name, input, status, ok, textOffset, detail);
+    }
+
+    private static String truncateToolPreview(String text) {
+        if (text == null) {
+            return null;
+        }
+        String trimmed = text.trim();
+        if (trimmed.length() <= 400) {
+            return trimmed;
+        }
+        return trimmed.substring(0, 400) + "...";
     }
 
     @Override

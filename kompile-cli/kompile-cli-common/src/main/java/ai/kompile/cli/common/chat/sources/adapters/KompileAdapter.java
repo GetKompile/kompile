@@ -17,10 +17,12 @@
 package ai.kompile.cli.common.chat.sources.adapters;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.chat.aggregate.ChatTranscriptRetention;
 import ai.kompile.cli.common.chat.sources.ChatAdapterSupport;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 
@@ -92,13 +94,77 @@ public class KompileAdapter implements ChatSourceAdapter {
             return Optional.empty();
         }
         Path file = conversationsDirectory.resolve(sessionId + ".txt");
-        if (!Files.isRegularFile(file)) {
-            return Optional.of(new SessionFingerprint("missing", 0L));
+        String baseToken = "missing";
+        long maxMtime = 0L;
+        if (Files.isRegularFile(file)) {
+            BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
+            long mtime = attrs.lastModifiedTime().toMillis();
+            long size = attrs.size();
+            baseToken = mtime + ":" + size;
+            maxMtime = mtime;
         }
-        BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
-        long mtime = attrs.lastModifiedTime().toMillis();
-        long size = attrs.size();
-        return Optional.of(new SessionFingerprint(mtime + ":" + size, mtime));
+        Optional<SessionFingerprint> liveFp = CliLiveEventLog.fingerprint(conversationsDirectory, sessionId);
+        if (liveFp.isPresent()) {
+            baseToken = baseToken + "|l:" + liveFp.get().token();
+            maxMtime = Math.max(maxMtime, liveFp.get().lastModifiedMillis());
+        }
+        return Optional.of(new SessionFingerprint(baseToken, maxMtime));
+    }
+
+    @Override
+    public Optional<SessionLiveState> sessionLiveState(String sessionId) throws IOException {
+        Optional<SessionFingerprint> fp = sessionFingerprint(sessionId);
+        if (fp.isEmpty()) {
+            return Optional.empty();
+        }
+        boolean liveOwner = ChatTranscriptRetention.isLiveCliSession(conversationsDirectory, sessionId);
+        Optional<CliLiveEventLog.LiveTurnSnapshot> liveSnap =
+                CliLiveEventLog.readSnapshot(conversationsDirectory, sessionId, liveOwner);
+        boolean inProgress = liveSnap.isPresent() && liveSnap.get().inProgress();
+        long lastMod = fp.get().lastModifiedMillis();
+        boolean recent = lastMod > 0L && (System.currentTimeMillis() - lastMod) < 15_000L;
+        boolean active = inProgress || liveOwner || recent;
+        String reason = inProgress ? "CLI responding"
+                : (liveOwner ? "CLI active" : (recent ? "Updating from CLI" : null));
+        return Optional.of(new SessionLiveState(fp.get().token(), lastMod, active, reason));
+    }
+
+    @Override
+    public List<RichTurn> readRichTurns(String sessionId) throws IOException {
+        List<RichTurn> turns = new ArrayList<>(readTurns(sessionId).stream().map(RichTurn::fromChatTurn).toList());
+        boolean liveOwner = ChatTranscriptRetention.isLiveCliSession(conversationsDirectory, sessionId);
+        Optional<CliLiveEventLog.LiveTurnSnapshot> snapOpt =
+                CliLiveEventLog.readSnapshot(conversationsDirectory, sessionId, liveOwner);
+        if (snapOpt.isEmpty()) {
+            return turns;
+        }
+        CliLiveEventLog.LiveTurnSnapshot snap = snapOpt.get();
+        RichTurn liveAssistant = snap.assistantTurn();
+        if (snap.inProgress()) {
+            // Append live user prompt if not already flushed to the .txt transcript.
+            String prompt = snap.userPrompt();
+            if (prompt != null && !prompt.isBlank()) {
+                boolean alreadyLastUser = !turns.isEmpty()
+                        && "user".equalsIgnoreCase(turns.get(turns.size() - 1).role())
+                        && prompt.trim().equals(turns.get(turns.size() - 1).content().trim());
+                if (!alreadyLastUser) {
+                    turns.add(new RichTurn("user", prompt, null, List.of(), liveAssistant.timestamp(), false));
+                }
+            }
+            turns.add(liveAssistant);
+        } else if (!turns.isEmpty() && "assistant".equalsIgnoreCase(turns.get(turns.size() - 1).role())
+                && (liveAssistant.thinking() != null || !liveAssistant.toolUses().isEmpty())) {
+            // Enrich the just-completed final assistant turn with its preserved thinking & tool cards.
+            RichTurn last = turns.get(turns.size() - 1);
+            turns.set(turns.size() - 1, new RichTurn(
+                    last.role(),
+                    last.content(),
+                    liveAssistant.thinking(),
+                    liveAssistant.toolUses(),
+                    last.timestamp(),
+                    false));
+        }
+        return turns;
     }
 
     @Override

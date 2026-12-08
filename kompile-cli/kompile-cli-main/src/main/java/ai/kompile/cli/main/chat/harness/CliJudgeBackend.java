@@ -16,8 +16,10 @@
 
 package ai.kompile.cli.main.chat.harness;
 
+import ai.kompile.cli.main.auth.oauth.ClaudeCodeOAuthFlow;
 import ai.kompile.cli.main.chat.agent.AgentLaunchDefaults;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.ClaudeProcessEnvironment;
 import ai.kompile.cli.main.chat.enforcer.EnforcerDiagnostics;
 import ai.kompile.cli.main.chat.config.JudgeDefaults;
 import ai.kompile.cli.main.chat.agent.PersistentAgentProcess;
@@ -253,6 +255,9 @@ public class CliJudgeBackend implements JudgeBackend {
         pb.directory(workingDirectory.toFile());
         pb.redirectErrorStream(false);
         inheritEnv(pb.environment());
+        if (ClaudeCodeOAuthFlow.isClaudeBinary(agentBinary)) {
+            ClaudeProcessEnvironment.apply(pb.environment(), workingDirectory);
+        }
 
         Process process = pb.start();
         try {

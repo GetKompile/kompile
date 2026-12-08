@@ -1168,9 +1168,11 @@ final class ClaudeCliClient implements AutoCloseable {
             // stdout buffering. A PTY would merge stderr into stdout and mask
             // the real exit code, so it is deliberately NOT used.
             process = withSubagentDepth(withKompileTmp(withParentSession(withSetupToken(
-                    withoutApiKeyEnvironment(new ProcessBuilder(
-                            buildCommand(model, effort, fastMode, instructionsFile, resume, id, mcpConfig))
-                            .directory(workingDirectory.toFile())),
+                    ClaudeProcessEnvironment.apply(
+                            withoutApiKeyEnvironment(new ProcessBuilder(
+                                    buildCommand(model, effort, fastMode, instructionsFile, resume, id, mcpConfig))
+                                    .directory(workingDirectory.toFile())),
+                            workingDirectory),
                     token),
                     panel), panel)).start();
         } catch (IOException e) {

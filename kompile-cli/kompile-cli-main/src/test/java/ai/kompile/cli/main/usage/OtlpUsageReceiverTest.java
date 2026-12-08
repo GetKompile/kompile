@@ -189,6 +189,24 @@ class OtlpUsageReceiverTest {
     }
 
     @Test
+    void kompileEntrypointSessionsAreSkippedUnlessIncluded() throws Exception {
+        String kompileSession = "22222222-3333-4444-5555-666666666666";
+        Path transcriptDir = Files.createDirectories(claudeProjects.resolve("-work-app"));
+        Files.writeString(transcriptDir.resolve(kompileSession + ".jsonl"),
+                "{\"type\":\"session-owner\"}\n{\"cwd\":\"/work/app\",\"entrypoint\":\"kompile\",\"sessionId\":\""
+                        + kompileSession + "\"}\n", StandardCharsets.UTF_8);
+        OtlpUsageReceiver r = newReceiver();
+        r.ingest(false, json(logs(str("service.name", "claude-code"), apiRequest(kompileSession, "req_kompile"))));
+        assertTrue(journal().isEmpty());
+        assertEquals(1, r.counts().managedSkipped());
+
+        OtlpUsageReceiver included = newReceiver().includeHeadless(true);
+        included.ingest(false, json(logs(str("service.name", "claude-code"), apiRequest(kompileSession, "req_kompile"))));
+        assertEquals(1, journal().size());
+        assertEquals(1, included.counts().appended());
+    }
+
+    @Test
     void theHeadlessOptionIsReadFromTheReceiverConfig() throws Exception {
         Path file = Files.createDirectories(claudeProjects.resolve("cfg")).resolve("usage-telemetry.json");
         Files.writeString(file, "{\"receiver\":{\"includeHeadless\":true}}", StandardCharsets.UTF_8);

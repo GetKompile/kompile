@@ -204,7 +204,7 @@ class UnifiedPipelineDefinitionTest {
                 value -> value.setProcessor(Map.of("type", "REMOTE_TENSOR")),
                 value -> value.setProcessor(Map.of("type", "CHAT_MODEL", "operation", "embedding")),
                 value -> value.setProcessor(Map.of("type", "CHAT_MODEL", "apiKey", "never-persist")),
-                value -> value.setProcessor(Map.of("type", "CHAT_MODEL", "maxPages", 201)),
+                value -> value.setProcessor(Map.of("type", "CHAT_MODEL", "maxPages", 0)),
                 value -> value.setProcessor(Map.of("type", "CHAT_MODEL", "operation", "json_schema")),
                 value -> value.setModelBindings(Map.of("embedding", "remote-generator")),
                 value -> value.setModelBindings(Map.of("default", "first", "generator", "second")),

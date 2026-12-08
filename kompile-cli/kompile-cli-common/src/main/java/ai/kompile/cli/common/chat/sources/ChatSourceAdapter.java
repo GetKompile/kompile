@@ -18,6 +18,7 @@ package ai.kompile.cli.common.chat.sources;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -82,11 +83,88 @@ public interface ChatSourceAdapter {
     /** Cheap version token + last-modified timestamp for polling a live transcript without reparsing it. */
     record SessionFingerprint(String token, long lastModifiedMillis) { }
 
+    /** Structured detail payload matching frontend ToolCallDetail for expandable tool cards. */
+    record ToolCallDetailView(String displayName, String preview, String error) { }
+
+    /** Structured tool call matching frontend ToolUseEvent so polled/live chats render native tool cards. */
+    record ToolCallView(
+            String callId,
+            String tool,
+            String toolName,
+            String input,
+            String status,
+            Boolean ok,
+            Integer textOffset,
+            ToolCallDetailView detail) {
+
+        public static ToolCallView started(String callId, String tool, String input, int textOffset) {
+            String safeTool = tool == null || tool.isBlank() ? "tool" : tool;
+            return new ToolCallView(callId, safeTool, safeTool, input == null ? "" : input,
+                    "started", null, textOffset, new ToolCallDetailView(safeTool, null, null));
+        }
+
+        public static ToolCallView completed(String callId, String tool, String input, boolean ok,
+                                             int textOffset, String preview, String error) {
+            String safeTool = tool == null || tool.isBlank() ? "tool" : tool;
+            return new ToolCallView(callId, safeTool, safeTool, input == null ? "" : input,
+                    "completed", ok, textOffset, new ToolCallDetailView(safeTool, preview, error));
+        }
+    }
+
+    /** Rich turn projection carrying thinking, inline tool calls, and live streaming state. */
+    record RichTurn(
+            String role,
+            String content,
+            String thinking,
+            List<ToolCallView> toolUses,
+            Instant timestamp,
+            boolean streaming) {
+
+        public static RichTurn fromChatTurn(ChatTurn turn) {
+            return new RichTurn(
+                    turn.role(),
+                    turn.content() == null ? "" : turn.content(),
+                    null,
+                    List.of(),
+                    turn.timestamp(),
+                    false);
+        }
+    }
+
+    /** Per-vendor live session state combining an O(1) change fingerprint with active-session detection. */
+    record SessionLiveState(String token, long lastModifiedMillis, boolean active, String activeReason) { }
+
     /**
      * Lightweight O(1) change fingerprint for a single session (typically file mtime + byte size).
      * Returns empty when an adapter does not have a fast stat path.
      */
     default Optional<SessionFingerprint> sessionFingerprint(String sessionId) throws IOException {
         return Optional.empty();
+    }
+
+    /**
+     * Vendor-specific live session state (e.g. live PID session file, writer lock, open task_started,
+     * or recent transcript mtime). Defaults to a 15-second recency window over {@link #sessionFingerprint}.
+     */
+    default Optional<SessionLiveState> sessionLiveState(String sessionId) throws IOException {
+        Optional<SessionFingerprint> fp = sessionFingerprint(sessionId);
+        if (fp.isEmpty()) {
+            return Optional.empty();
+        }
+        long lastMod = fp.get().lastModifiedMillis();
+        boolean recent = lastMod > 0L && (System.currentTimeMillis() - lastMod) < 15_000L;
+        return Optional.of(new SessionLiveState(
+                fp.get().token(),
+                lastMod,
+                recent,
+                recent ? "Updating in " + displayName() : null));
+    }
+
+    /**
+     * Read turns including thinking blocks, tool call cards, and live streaming status where supported.
+     * Defaults to wrapping {@link #readTurns(String)}.
+     */
+    default List<RichTurn> readRichTurns(String sessionId) throws IOException {
+        return readTurns(sessionId).stream().map(RichTurn::fromChatTurn).toList();
     }
 }

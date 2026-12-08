@@ -27,6 +27,7 @@ import ai.kompile.cli.main.chat.ReminderManager;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.ToolResultStore;
+import ai.kompile.cli.main.project.NativePipelinePerformanceV1;
 import ai.kompile.cli.main.sync.PeerModelClient;
 import ai.kompile.cli.remote.transport.OpenAiChatExchange;
 import ai.kompile.cli.remote.transport.OpenAiChatRequestBody;
@@ -333,6 +334,16 @@ public class DirectLlmClient implements AutoCloseable {
 
     public java.util.function.Consumer<ConnectivityEvent> getConnectivityEventConsumer() {
         return connectivityEventConsumer;
+    }
+
+    private volatile NativePipelinePerformanceV1.RequestTracker pipelinePerformanceRequest;
+
+    public void setPipelinePerformanceRequest(NativePipelinePerformanceV1.RequestTracker tracker) {
+        this.pipelinePerformanceRequest = tracker;
+    }
+
+    public NativePipelinePerformanceV1.RequestTracker getPipelinePerformanceRequest() {
+        return pipelinePerformanceRequest;
     }
 
     public void setProviderActivityListener(ProviderActivityListener listener) {
@@ -3209,6 +3220,7 @@ public class DirectLlmClient implements AutoCloseable {
             isolated.setOutputConsumer(outputConsumer);
             isolated.setProviderActivityListener(providerActivityListener);
             isolated.setConnectivityEventConsumer(connectivityEventConsumer);
+            isolated.pipelinePerformanceRequest = pipelinePerformanceRequest;
             isolated.requestedJsonOutput = new JsonOutputSpec(
                     normalizeJsonSchemaName(schemaName), schema.deepCopy(), strict);
             return isolated.streamChat(prompt, systemPrompt, null, null, modelOverride,
@@ -3868,6 +3880,7 @@ public class DirectLlmClient implements AutoCloseable {
                 == ProviderPromptCacheCapabilities.RetentionControl.OPENAI) {
             applyOpenAiRetentionControls(request, model, config.promptCacheRetention());
         }
+        recordWirePerformance(request);
     }
 
     private void applyOpenAiCompatiblePromptCacheControls(
@@ -3892,6 +3905,18 @@ public class DirectLlmClient implements AutoCloseable {
                 cacheControl.put("ttl", "1h");
             }
         }
+        recordWirePerformance(request);
+    }
+
+    private void recordWirePerformance(ObjectNode request) {
+        NativePipelinePerformanceV1.RequestTracker tracker = this.pipelinePerformanceRequest;
+        if (tracker == null || request == null) return;
+        boolean responseFormat = request.has("response_format") || request.path("text").has("format");
+        boolean cacheKey = request.has("prompt_cache_key");
+        String cacheRetention = request.hasNonNull("prompt_cache_retention")
+                ? request.path("prompt_cache_retention").asText(null)
+                : null;
+        tracker.recordWireRequest(responseFormat, cacheKey, cacheRetention);
     }
 
     private static boolean isOpenRouterAnthropicModel(String model) {
@@ -4023,6 +4048,7 @@ public class DirectLlmClient implements AutoCloseable {
                 request.putArray("include").add("reasoning.encrypted_content");
             }
             applyResponsesJsonOutput(request, codex);
+            recordWirePerformance(request);
 
             if (toolDefs != null && !toolDefs.isEmpty()) {
                 request.set("tools", convertToolDefsToResponses(toolDefs, codex));
@@ -4438,6 +4464,9 @@ public class DirectLlmClient implements AutoCloseable {
                     }
                     case "response.completed", "response.incomplete" -> {
                         state.terminal = true;
+                        if ("response.completed".equals(type)) {
+                            result.terminalEventSeen = true;
+                        }
                         JsonNode response = event.path("response");
                         for (JsonNode item : response.path("output")) {
                             result.refusalDetected |= responsesContainRefusal(item.path("content"));
@@ -4586,6 +4615,8 @@ public class DirectLlmClient implements AutoCloseable {
         result.inputTokens = Math.max(0L, totalInput - result.cacheReadTokens - result.cacheCreationTokens);
         // output_tokens already includes reasoning: never add its detail twice.
         result.outputTokens = usageCount(usage, "output_tokens", result.outputTokens);
+        result.reasoningTokens = usageCount(usage.path("output_tokens_details"),
+                "reasoning_tokens", result.reasoningTokens);
         readReportedCharge(usage, result);
     }
 
@@ -4609,6 +4640,9 @@ public class DirectLlmClient implements AutoCloseable {
         // endpoint); completion_tokens_details is a breakdown, not extra output.
         result.outputTokens = usageCount(usage, "completion_tokens",
                 usageCount(usage, "output_tokens", result.outputTokens));
+        result.reasoningTokens = usageCount(usage.path("completion_tokens_details"),
+                "reasoning_tokens",
+                usageCount(usage.path("output_tokens_details"), "reasoning_tokens", result.reasoningTokens));
         result.cacheReadTokens = cacheRead;
         result.cacheCreationTokens = cacheWrite;
         readReportedCharge(usage, result);
@@ -5852,6 +5886,7 @@ public class DirectLlmClient implements AutoCloseable {
         applyFastMode(request, effectiveModel);
         applyOpenAiCompatiblePromptCacheControls(request, effectiveModel);
         applyChatCompletionsJsonOutput(request);
+        recordWirePerformance(request);
         boolean openAi = "openai".equals(config.getProvider());
         if (wireMaxOutputTokens > 0 && (openAi || acceptsMaxTokens(effectiveModel))) {
             // API-key OpenAI uses Chat Completions, not the subscription Responses
@@ -7383,6 +7418,7 @@ public class DirectLlmClient implements AutoCloseable {
 
                         case "message_stop":
                             terminal = true;
+                            result.terminalEventSeen = true;
                             break;
 
                         case "message_delta": {
@@ -8223,6 +8259,7 @@ public class DirectLlmClient implements AutoCloseable {
         public long outputTokens = 0;
         public long cacheReadTokens = 0;
         public long cacheCreationTokens = 0;
+        public long reasoningTokens = 0;
         /** The top-level cache writes by the lifetime the provider reported; 0 when it reported no split. */
         public long cacheWrite5mTokens = 0;
         public long cacheWrite1hTokens = 0;

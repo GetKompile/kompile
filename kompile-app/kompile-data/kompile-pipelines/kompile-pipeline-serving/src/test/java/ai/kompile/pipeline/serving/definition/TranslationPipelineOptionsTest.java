@@ -175,6 +175,40 @@ class TranslationPipelineOptionsTest {
         assertEquals(request.sourceLanguage(), request.targetLanguage());
     }
 
+    @Test
+    void acceptsCredentialNameAndValidatesMaxImageDimensionInPipelineValidator() {
+        Map<String, Object> translationProcessor = processor(Map.of("targetLanguage", "ja"));
+        translationProcessor.put("credentialName", "reader-account-1");
+        translationProcessor.put("promptCacheKey", "novel-42");
+        translationProcessor.put("promptCacheRetention", "long");
+        assertDoesNotThrow(() -> TranslationPipelineOptions.toRequest(
+                translationProcessor, "Hello", null, "openai", "gpt-5.4"));
+
+        UnifiedPipelineDefinition chatDef = UnifiedPipelineDefinition.builder()
+                .pipelineId("reader-ocr")
+                .kind(UnifiedPipelineDefinition.PipelineKind.LLM)
+                .topology(UnifiedPipelineDefinition.ExecutionTopology.SEQUENCE)
+                .processor(Map.of(
+                        "type", "CHAT_MODEL",
+                        "provider", "openai",
+                        "modelId", "gpt-5.4",
+                        "credentialName", "work-acct",
+                        "maxImageDimension", 1536))
+                .build();
+        PipelineDefinitionValidator.Validation ok = PipelineDefinitionValidator.validate(chatDef);
+        assertTrue(ok.valid(), String.join("; ", ok.errors()));
+
+        UnifiedPipelineDefinition badDim = UnifiedPipelineDefinition.builder()
+                .pipelineId("reader-ocr-bad")
+                .kind(UnifiedPipelineDefinition.PipelineKind.LLM)
+                .topology(UnifiedPipelineDefinition.ExecutionTopology.SEQUENCE)
+                .processor(Map.of(
+                        "type", "CHAT_MODEL",
+                        "maxImageDimension", 16))
+                .build();
+        assertFalse(PipelineDefinitionValidator.validate(badDim).valid());
+    }
+
     private static Map<String, Object> processor(Map<String, Object> options) {
         return new LinkedHashMap<>(Map.of("type", "CHAT_MODEL", "operation", "translation", "translation", options));
     }
