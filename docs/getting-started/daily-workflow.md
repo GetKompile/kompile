@@ -1,8 +1,8 @@
-# Standard Daily Workflow: Working With an Agent
+# Standard Daily Workflow: From First Session to a 24/7 Software Factory
 
-Most developers don't configure every knob up front — you start chatting on a real repository, observe how the agent behaves with your quota and codebase, teach it your recurring workflows as skills and rules, and use real cost data to lock down subagents and failover.
+Most developers and engineering teams don't configure every knob up front — you start chatting on a real repository, observe how agents behave with your quota and codebase, codify recurring tasks into reusable skills and review rules, lock down subagent budgets and failover from real spend, and share the playbook across your team's machines.
 
-This guide walks through that **standard day-to-day workflow** from first chat to a self-improving, cost-controlled setup.
+This guide walks through that **compounding engineering workflow** — from your first session to a controlled, reviewable, 24/7 team setup (see also **[24/7 Software Factories](./software-factories.md)**).
 
 ---
 

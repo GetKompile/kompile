@@ -1,9 +1,10 @@
 # Platform & Knowledge Concepts
 
-This section explains how Kompile's **document ingestion, hybrid retrieval, knowledge graph, and platform** subsystems fit together.
+This section explains how Kompile's **federated data ingestion, type sorting, knowledge graphs, multi-hop reasoning, and inspectable reasoning traces** work together — designed for wrangling tons of messy, heterogeneous data (such as **large-SKU logistics**, supplier catalogs, ERP exports, invoices, and compliance PDFs) where ambiguous types break naive search.
 
 > [!TIP]
-> **Looking for the CLI/Web agent harness internals** (Surfaces, Enforcer, Judge, Subagents, Monitors, Memory, Skills, and Cost Estimation)? Start at the dedicated **[Harness Deep Dive Overview](./harness.md)**.
+> - **Want the operational playbook for messy data & large-SKU logistics?** Start with **[Data Wrangling & SKU Logistics](../getting-started/data-wrangling-and-logistics.md)**.
+> - **Looking for the 24/7 software factory & agent runtime internals** (Surfaces, Enforcer, Judge, Subagents, Monitors, Peers, Memory, Skills, and Cost Estimation)? Start at **[Harness Deep Dive Overview](./harness.md)**.
 
 ## In this section
 

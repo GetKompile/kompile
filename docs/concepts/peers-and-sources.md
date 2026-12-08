@@ -1,8 +1,8 @@
-# Peers & Sources: Multi-Machine Federation & Shared Harness State
+# Peers & Sources: Federated Agent Runtime Across Machines & Systems
 
-Modern developer setups rarely live on a single machine — you might write code on a laptop, keep heavy GPUs and local models on a workstation, store team skills and memories in S3/R2 or a shared drive, and still have historical chats spread across Claude Code, Codex, or Antigravity.
+Real agent workloads rarely fit on one machine or inside one silo. In a **24/7 software factory**, your team runs coding agents across developer laptops, dedicated build boxes, GPU workstations, and shared team storage. In **large-scale data wrangling and SKU logistics**, agents need to read messy records scattered across ERP exports, shared drives, cloud buckets, Slack, Jira, Confluence, email, and peer machines.
 
-Kompile connects all of these through two complementary primitives:
+Kompile federates all of these machines and data systems through two complementary primitives:
 
 > [!TIP]
 > **Looking for a step-by-step setup tutorial?** Follow **[Walkthrough: Connecting Two Peers & Sharing Remote Memories, Transcripts, and Tools (CLI & Web)](../getting-started/peer-walkthroughs.md)** to pair a main workstation and a laptop behind a VPN, pull memories/skills/extensions, and offload writes remotely.

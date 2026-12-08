@@ -1,8 +1,8 @@
 # Harness Deep Dive
 
-Kompile's harness is the execution layer that sits between your coding agents (or direct LLM sessions) and your repositories, terminals, and quotas. It is deliberately opinionated: instead of trusting prompts to enforce discipline, it combines **deterministic pre-tool enforcement**, **bounded coding tools**, **fail-closed verification**, **controlled subagent delegation**, and **evidence-backed auditing**.
+Kompile's harness is the **federated agent runtime** that sits between a wide variety of AI agents (across machines, providers, and external CLIs) and your team's repositories, data systems, terminals, and quotas. Built for **24/7 software factories** and **large-scale messy data wrangling**, it is deliberately opinionated: instead of trusting prompts to enforce discipline, it combines **deterministic pre-tool enforcement**, **bounded coding & code-review tools**, **fail-closed verification**, **controlled subagent delegation**, **cross-machine federation**, and **evidence-backed reasoning and auditing**.
 
-If you want the philosophy first, start with **[Why Kompile Is Opinionated](./opinionated-harness.md)**. Otherwise, use the map below to jump straight to the subsystem you need.
+If you want the operational playbooks first, start with **[24/7 Software Factories](../getting-started/software-factories.md)** or **[Data Wrangling & SKU Logistics](../getting-started/data-wrangling-and-logistics.md)**. For the design philosophy, read **[Why Kompile Is Opinionated](./opinionated-harness.md)**. Otherwise, use the map below to jump straight to the subsystem you need.
 
 ## How the harness fits together
 

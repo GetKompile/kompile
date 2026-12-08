@@ -1,8 +1,8 @@
 # Reasoning Traces & Explainability
 
-Every inference in Kompile — whether from Datalog/FOL rules, Probabilistic Soft Logic (PSL), MEBN/Bayesian networks, Subjective Logic fusion, quantitative formulas, or process mining — can be normalized into a single, walkable, serializable proof tree: **`ReasoningTrace`**.
+When an agent answers a complex multi-hop question over messy operational data — such as routing around a supplier delay across thousands of SKUs, reconciling conflicting catalog sheets, or auditing compliance rules — an unreferenced answer cannot be trusted. Every inference in Kompile — whether from Datalog/FOL rules, Probabilistic Soft Logic (PSL), MEBN/Bayesian networks, Subjective Logic fusion, quantitative formulas, or process mining — is normalized into a single, walkable, serializable proof tree: **`ReasoningTrace`**.
 
-Instead of exposing opaque scores or engine-specific internals, reasoning traces give agents, auditors, and UIs one consistent contract to inspect **why** a conclusion holds, **which sources support or rebut it**, **what evidence is missing or contested**, and **how to export provenance to W3C PROV**.
+Instead of exposing opaque scores or engine-specific internals, reasoning traces leave a durable evidence chain that **agents themselves examine before answering** (and humans or UIs inspect alongside the answer): **why** a multi-hop conclusion holds, **which exact source sheets, PDFs, or facts support or rebut it**, **what evidence is missing or contested**, and **how to export provenance to W3C PROV** — so every agent shows its references instead of guessing. *(See **[Data Wrangling & SKU Logistics](../getting-started/data-wrangling-and-logistics.md)** for a full logistics walkthrough.)*
 
 ---
 

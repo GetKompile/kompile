@@ -1,11 +1,13 @@
 # Hands-On Walkthroughs
 
-Once Kompile is installed and you have run your first session ([Quick Start](/getting-started/)), use these step-by-step walkthroughs to wire Kompile into your daily environment, customize its guardrails, connect multiple machines, or package your own extensions and personas.
+Once Kompile is installed and you have run your first session ([Quick Start](/getting-started/)), use these step-by-step guides to stand up a **federated agent runtime** across machines and data systems — whether you are building a **24/7 team software factory** or **wrangling messy large-SKU logistics data** with verifiable reasoning traces.
 
 ## Pick your goal
 
 | If you want to… | Start with | Time | What you will build or configure |
 |---|---|---|---|
+| **Run a 24/7 team software factory with diverse agents & built-in code review** | **[24/7 Software Factories](./software-factories.md)** | ~10 min | Mixed agent fleets across machines, Enforcer/edit locks/resource lanes, staged Drafts, Diff Index, fail-closed LSP, and quorum reviews |
+| **Wrangle messy data & large-SKU logistics with type sorting and reasoning traces** | **[Data Wrangling & SKU Logistics](./data-wrangling-and-logistics.md)** | ~10 min | Multi-system ingestion, schema/ontology/fuzzy-type reconciliation, multi-hop graph reasoning, and inspectable reasoning traces with references |
 | **Start chatting, sign in remotely (SSH/headless), or switch between CLI and browser** | **[Starting & Remote Sign-In Walkthroughs](./agent-walkthroughs.md)** | ~5 min | First agent run, remote OAuth / device-code / API-key sign-in over SSH, and launching `kompile chat --web` |
 | **Configure guardrails, subagent budgets, hooks, and project rules interactively** | **[Customizing the Harness With an Agent](./customize-harness-with-agent.md)** | ~10 min | Numbered interactive wizards (`/enforcer`, `/judge`, `/subagent-config`, `/hooks`, `/resources`), per-repo [Projects](./projects.md) files (`.kompile/`), and reusable [Workflows](../cli/workflows.md) |
 | **Delegate research, parallel edits, and quorum reviews to governed child agents** | **[Hands-On Guide to Subagents](./subagent-walkthrough.md)** | ~10 min | [Subagent](../concepts/subagents.md) caps & failover, `task` / `multi_task` / `quorum_task`, live Process & Subagent Browser, `subagent_resume`, custom `/roles`, and `/subagent-breakdown` |
