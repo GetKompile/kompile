@@ -287,4 +287,24 @@ class AgyAdapterTest {
         assertEquals(Boolean.TRUE, assistant.toolUses().get(0).ok());
         assertEquals("class App {}", assistant.toolUses().get(0).detail().preview());
     }
+
+    @Test
+    void resolveAppDataDirDistinguishesCliAndDesktopRoots() throws Exception {
+        Path cliRoot = Files.createDirectories(tempDir.resolve("antigravity-cli"));
+        Path desktopRoot = Files.createDirectories(tempDir.resolve("antigravity"));
+        Files.createDirectories(cliRoot.resolve("brain").resolve("cli-session-1"));
+        Files.createDirectories(desktopRoot.resolve("conversations"));
+        Files.write(desktopRoot.resolve("conversations").resolve("desktop-session-1.pb"), new byte[]{1, 2, 3});
+
+        AgyAdapter merged = new AgyAdapter() {
+            @Override
+            protected Path rootDir() {
+                return tempDir;
+            }
+        };
+
+        assertEquals(Optional.of("antigravity-cli"), merged.resolveAppDataDir("cli-session-1"));
+        assertEquals(Optional.of("antigravity"), merged.resolveAppDataDir("desktop-session-1"));
+        assertEquals(Optional.empty(), merged.resolveAppDataDir("nonexistent-session"));
+    }
 }

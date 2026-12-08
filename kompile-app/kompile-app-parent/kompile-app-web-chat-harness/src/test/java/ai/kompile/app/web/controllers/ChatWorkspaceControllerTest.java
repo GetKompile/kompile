@@ -193,8 +193,8 @@ class ChatWorkspaceControllerTest {
         var request = new ChatWorkspaceController.NativeRequest("claude-code", "original-id");
         var selected = controller.openNative(request);
         assertEquals(selected.chat(), controller.openNative(request).chat());
-        // Opens in Kompile chat; the vendor's framework stays one model-menu choice away.
-        assertEquals("standard", selected.chat().framework());
+        // Opens directly in the vendor's native framework so typing is bidirectional by default.
+        assertEquals("claude", selected.chat().framework());
         assertEquals("claude-code", selected.chat().nativeSource());
         assertEquals("original-id", selected.chat().nativeSessionId());
         assertEquals(selected.chat(), controller.workspace().projects().get(0).chats().get(0));
@@ -251,24 +251,59 @@ class ChatWorkspaceControllerTest {
         assertEquals("system", shown.turns().get(1).role());
     }
 
-    @Test void aVendorChatRecordedBeforeKompileChatWasTheDefaultStartsThereUntilItTakesATurn() throws Exception {
+    @Test void untouchedLegacyStandardNativeChatsUpgradeToBilateralNativeFramework() throws Exception {
         Path transcript = temp.resolve("vendor.jsonl"); Files.writeString(transcript, "original");
         var store = new ChatWorkspaceStore(temp.resolve("workspace.json"));
         controller = new ChatWorkspaceController(store, new KompileAdapter(temp.resolve("conversations")),
                 ai.kompile.cli.common.chat.sources.ChatSourceRegistry.of(java.util.List.of(nativeReader("codex", transcript, temp))));
-        var unstarted = store.referenceNativeChat(temp, "codex", "original-id", "codex", "Original");
-        var started = store.referenceNativeChat(temp, "codex", "started-id", "codex", "Started");
+        var unstarted = store.referenceNativeChat(temp, "codex", "original-id", "standard", "Original");
+        var started = store.referenceNativeChat(temp, "codex", "started-id", "standard", "Started");
         Path conversations = Files.createDirectories(temp.resolve("conversations"));
         Files.writeString(conversations.resolve(started.id() + ".txt"), String.join("\n",
                 "CWD:     " + temp.toRealPath(), "", "> asked", "", "< answered", ""));
         var listed = controller.workspace().projects().get(0).chats();
-        assertEquals("standard", listed.get(0).framework());
+        assertEquals("codex", listed.get(0).framework());
         assertEquals("codex", listed.get(0).nativeSource());
-        assertEquals("standard", store.findChat(temp, unstarted.id()).framework());
-        // One that already ran keeps the settings its own session recorded.
-        assertEquals("codex", listed.get(1).framework());
-        assertEquals("standard",
+        assertEquals("codex", store.findChat(temp, unstarted.id()).framework());
+        // One that already ran Kompile-only turns keeps the settings its own session recorded.
+        assertEquals("standard", listed.get(1).framework());
+        assertEquals("codex",
                 controller.openNative(new ChatWorkspaceController.NativeRequest("codex", "original-id")).chat().framework());
+    }
+
+    @Test void everyVendorOpensInItsBilateralNativeFrameworkAndDeduplicatesSyncedTurns() throws Exception {
+        var adapters = new java.util.ArrayList<ai.kompile.cli.common.chat.sources.ChatSourceAdapter>();
+        var transcriptsByVendor = new java.util.LinkedHashMap<String, Path>();
+        for (String source : java.util.List.of("claude-code", "codex", "gemini", "qwen", "opencode", "pi", "agy")) {
+            Path file = temp.resolve(source + ".jsonl");
+            Files.writeString(file, "original-" + source);
+            transcriptsByVendor.put(source, file);
+            adapters.add(nativeReader(source, file, temp));
+        }
+        var store = new ChatWorkspaceStore(temp.resolve("workspace.json"));
+        controller = new ChatWorkspaceController(store, new KompileAdapter(temp.resolve("conversations")),
+                ai.kompile.cli.common.chat.sources.ChatSourceRegistry.of(adapters));
+
+        for (var entry : ChatWorkspaceStore.NATIVE_FRAMEWORKS.entrySet()) {
+            var opened = controller.openNative(new ChatWorkspaceController.NativeRequest(entry.getKey(), "original-id"));
+            assertEquals(entry.getValue(), opened.chat().framework(),
+                    "Expected bilateral native framework for vendor " + entry.getKey());
+            assertEquals(entry.getKey(), opened.chat().nativeSource());
+        }
+
+        // Bilateral turns written to BOTH the vendor transcript and Kompile ChatHistory must not duplicate.
+        Path codexFile = transcriptsByVendor.get("codex");
+        var codexChat = controller.openNative(new ChatWorkspaceController.NativeRequest("codex", "original-id")).chat();
+        Files.writeString(codexFile, "synced reply");
+        Path conversations = Files.createDirectories(temp.resolve("conversations"));
+        Files.writeString(conversations.resolve(codexChat.id() + ".txt"), String.join("\n",
+                "CWD:     " + temp.toRealPath(), "", "< synced reply", ""));
+        var shown = controller.transcript(temp.toString(), codexChat.id());
+        assertEquals(java.util.List.of("synced reply"),
+                shown.turns().stream().map(ai.kompile.cli.common.chat.sources.ChatTurn::content).toList());
+        var shownRich = controller.richTranscript(temp.toString(), codexChat.id());
+        assertEquals(java.util.List.of("synced reply"),
+                shownRich.turns().stream().map(ai.kompile.cli.common.chat.sources.ChatSourceAdapter.RichTurn::content).toList());
     }
 
     @Test void unknownNativeIdsAndSourcesAreRejectedAndUnavailableVendorsAreIsolated() throws Exception {

@@ -117,4 +117,59 @@ class SubprocessAgentRunnerAgyAcpTest {
         assertEquals(3, done.cacheReadTokens());
         assertEquals(1, done.cacheCreationTokens());
     }
+
+    @Test
+    void restoringDesktopAgySessionPassesAppDataDirProactively() throws Exception {
+        SubprocessAgentRunner runner = new SubprocessAgentRunner("agy", dir.toString(), false, false,
+                null, 0, null, null, null) {
+            @Override
+            protected String resolveHeadlessBinary() {
+                return fake.toString();
+            }
+
+            @Override
+            protected String resolveAgyAppDataDir(String sessionId) {
+                return "d1e0501f-65cc-4f22-86ea-6dfd3ceb03a8".equals(sessionId) ? "antigravity" : null;
+            }
+        };
+        runner.setExtraEnvironment(new HashMap<>(Map.of("FAKE_ACP_LOG", log.toString())));
+        try {
+            runner.restoreNativeSession("d1e0501f-65cc-4f22-86ea-6dfd3ceb03a8");
+            SubprocessAgentRunner.NativeResult result = runner.runHeadless("hi", 10_000, event -> { });
+            assertEquals(0, result.exitCode(), result.error());
+            assertEquals("d1e0501f-65cc-4f22-86ea-6dfd3ceb03a8", result.nativeSessionId());
+            List<String> lines = FakeAcpServer.logLines(log);
+            assertTrue(lines.stream().anyMatch(line -> line.startsWith("ARGS ")
+                    && line.contains("--app-data-dir antigravity")), lines.toString());
+        } finally {
+            runner.cleanup();
+        }
+    }
+
+    @Test
+    void buildManagedCommandEmitsExactResumeFlagsForEveryVendor() {
+        List<String> claude = SubprocessAgentRunner.buildManagedCommand(
+                "claude", "claude", "follow up", true, "claude-uuid-1", true, dir, null);
+        assertTrue(claude.contains("--resume") && claude.contains("claude-uuid-1"), claude.toString());
+
+        List<String> codex = SubprocessAgentRunner.buildManagedCommand(
+                "codex", "codex", "follow up", true, "codex-uuid-1", true, dir, null);
+        assertTrue(codex.contains("exec") && codex.contains("resume") && codex.contains("codex-uuid-1"), codex.toString());
+
+        List<String> gemini = SubprocessAgentRunner.buildManagedCommand(
+                "gemini", "gemini", "follow up", true, "gemini-uuid-1", true, dir, null);
+        assertTrue(gemini.contains("--resume") && gemini.contains("gemini-uuid-1"), gemini.toString());
+
+        List<String> qwen = SubprocessAgentRunner.buildManagedCommand(
+                "qwen", "qwen", "follow up", true, "qwen-uuid-1", true, dir, null);
+        assertTrue(qwen.contains("--resume") && qwen.contains("qwen-uuid-1"), qwen.toString());
+
+        List<String> opencode = SubprocessAgentRunner.buildManagedCommand(
+                "opencode", "opencode", "follow up", true, "ses_open123", true, dir, null);
+        assertTrue(opencode.contains("--session") && opencode.contains("ses_open123"), opencode.toString());
+
+        List<String> pi = SubprocessAgentRunner.buildManagedCommand(
+                "pi", "pi", "follow up", true, "pi-uuid-1", true, dir, null);
+        assertTrue(pi.contains("--session") && pi.contains("pi-uuid-1"), pi.toString());
+    }
 }

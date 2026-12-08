@@ -145,6 +145,79 @@ public class AgyAdapter implements ChatSourceAdapter {
         return roots;
     }
 
+    /**
+     * Resolve the relative {@code --app-data-dir} name (for example {@code antigravity} for
+     * Antigravity Desktop or {@code antigravity-cli} for Antigravity CLI) that owns
+     * {@code sessionId}. {@code agy acp} refuses {@code session/resume} when launched against a
+     * different app data dir than the one that created the conversation.
+     */
+    public Optional<String> resolveAppDataDir(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        String id = sessionId.trim();
+        for (Path root : allStateRoots()) {
+            if (stateRootOwnsSession(root, id)) {
+                Path name = root.getFileName();
+                if (name != null) {
+                    String rel = name.toString();
+                    if (isSafeAppDataDirName(rel)) {
+                        return Optional.of(rel);
+                    }
+                }
+            }
+        }
+        // Desktop-only sessions recorded in state.vscdb belong to the Desktop "antigravity" app data dir.
+        if (readDesktopStateVscdbSummaries().containsKey(id)) {
+            return Optional.of("antigravity");
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isSafeAppDataDirName(String name) {
+        return name != null && !name.isBlank() && !name.equals(".") && !name.equals("..")
+                && name.matches("[A-Za-z0-9._-]+");
+    }
+
+    private static boolean stateRootOwnsSession(Path root, String sessionId) {
+        if (root == null || !Files.isDirectory(root)) {
+            return false;
+        }
+        if (Files.isDirectory(root.resolve("brain").resolve(sessionId))) {
+            return true;
+        }
+        if (Files.isRegularFile(root.resolve("conversations").resolve(sessionId + ".pb"))) {
+            return true;
+        }
+        Path db = root.resolve("conversation_summaries.db");
+        if (Files.isRegularFile(db)) {
+            try (Connection conn = openReadOnlySqlite(db);
+                 PreparedStatement ps = conn.prepareStatement(
+                         "SELECT 1 FROM conversation_summaries WHERE conversation_id = ? LIMIT 1")) {
+                ps.setString(1, sessionId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return true;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fall through to metadata cache checks.
+            }
+        }
+        Path meta = root.resolve("cache").resolve("conversation_metadata.json");
+        if (Files.isRegularFile(meta)) {
+            try {
+                JsonNode node = ChatAdapterSupport.MAPPER.readTree(meta.toFile());
+                if (node != null && node.has(sessionId)) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+                // Best effort.
+            }
+        }
+        return false;
+    }
+
     protected Path summariesDb() {
         return rootDir().resolve("conversation_summaries.db");
     }

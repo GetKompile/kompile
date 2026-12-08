@@ -1544,23 +1544,34 @@ public class ChatCommand implements Callable<Integer> {
                 : ChatConfig.loadOrFromEnv(effectiveWorkingDirectory());
         if ("passthrough".equalsIgnoreCase(mode)) return configFromExplicitRoute();
         if (config != null && "standard".equalsIgnoreCase(mode)) config.setChatMode("standard");
-        if (config == null && id != null && !id.isBlank()) {
-            ChatConfig nativeFallback = resolveNativeWorkspaceFallback(effectiveWorkingDirectory(), id);
-            if (nativeFallback != null) return nativeFallback;
+        if (id != null && !id.isBlank() && !"standard".equalsIgnoreCase(mode)) {
+            ChatConfig nativeRoute = resolveNativeWorkspaceRoute(effectiveWorkingDirectory(), id, config == null);
+            if (nativeRoute != null) return nativeRoute;
         }
         return config;
     }
 
     /**
-     * When a workspace chat references an external vendor session (for example Antigravity {@code agy}
-     * or Codex) and no standard Kompile chat config has been created yet, fall back to managed
-     * passthrough on that vendor's CLI if it is installed and headless-capable.
+     * When a workspace chat references an external vendor session (for example Antigravity {@code agy},
+     * Claude Code, Codex, Gemini, Qwen, OpenCode, or Pi), resolve its managed passthrough config so
+     * typing into it continues the vendor's native session bilaterally. When {@code allowFallbackForStandard}
+     * is false, only chats whose workspace framework is already set to that native vendor route here;
+     * when true (no standard Kompile config exists), any native chat falls back to its vendor CLI.
      */
     static ChatConfig resolveNativeWorkspaceFallback(Path workDir, String sessionId) {
         return resolveNativeWorkspaceFallback(workDir, sessionId, new ChatWorkspaceStore());
     }
 
     static ChatConfig resolveNativeWorkspaceFallback(Path workDir, String sessionId, ChatWorkspaceStore store) {
+        return resolveNativeWorkspaceRoute(workDir, sessionId, store, true);
+    }
+
+    static ChatConfig resolveNativeWorkspaceRoute(Path workDir, String sessionId, boolean allowFallbackForStandard) {
+        return resolveNativeWorkspaceRoute(workDir, sessionId, new ChatWorkspaceStore(), allowFallbackForStandard);
+    }
+
+    static ChatConfig resolveNativeWorkspaceRoute(Path workDir, String sessionId, ChatWorkspaceStore store,
+                                                  boolean allowFallbackForStandard) {
         if (workDir == null || sessionId == null || sessionId.isBlank() || store == null) {
             return null;
         }
@@ -1573,6 +1584,9 @@ public class ChatCommand implements Callable<Integer> {
             if (nativeFramework == null
                     || !SubprocessAgentRunner.supportsHeadless(nativeFramework)
                     || SubprocessAgentRunner.resolveAgentBinary(nativeFramework) == null) {
+                return null;
+            }
+            if (!allowFallbackForStandard && !nativeFramework.equalsIgnoreCase(wsChat.framework())) {
                 return null;
             }
             ChatConfig fallback = new ChatConfig(null, null, null, null);
