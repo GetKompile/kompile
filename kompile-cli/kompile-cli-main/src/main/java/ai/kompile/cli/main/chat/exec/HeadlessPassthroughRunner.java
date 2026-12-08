@@ -573,8 +573,38 @@ public final class HeadlessPassthroughRunner {
                 new WebCommandResolver.RunPermissions(principalAgent, null, opts.autoApproveTools()));
     }
 
+    /**
+     * Model-section payload for a passthrough chat's config snapshot: either the chat's own framework,
+     * another browsed framework, or a browsed standard vendor (keeping the chat's own framework current).
+     */
+    static ObjectNode configModelSection(ChatConfig config, String sessionId, Path cwd,
+                                         String modelVendor, ModelDiscovery.Result discovery) {
+        String agent = config.getPassthroughAgent();
+        String target = modelVendor == null || modelVendor.isBlank() ? agent : modelVendor.trim();
+        if (target != null && (target.equals(agent) || ChatConfig.getPassthroughAgents().containsKey(target))) {
+            boolean own = target.equals(agent);
+            WebCommandResolver.Resolution resolved = frameworkModel("/config",
+                    own ? config : config.copy(), sessionId, cwd, target, "",
+                    own ? route -> discovery : WebModelCatalog::discover);
+            if (resolved.data() instanceof ObjectNode menu) return menu;
+        } else if (target != null && !target.isBlank()) {
+            ChatConfig standard = standardBase(cwd);
+            String canonical = WebModelCatalog.canonicalVendor(standard, target);
+            if (canonical != null) {
+                ObjectNode data = WebCommandResolver.standardVendorModels(standard, canonical);
+                if (data != null) {
+                    data.putNull("currentModel");
+                    nativeRoute(data, config);
+                    WebModelCatalog.putVendors(data, config);
+                    return data;
+                }
+            }
+        }
+        return (ObjectNode) frameworkModel("/config", config, sessionId, cwd, agent, "", route -> discovery).data();
+    }
+
     /** The framework's effort levels for the selected model, from its live model metadata, like the new-chat wizard. */
-    private static ObjectNode nativeThinking(ChatConfig config, ModelDiscovery.Result discovery) {
+    static ObjectNode nativeThinking(ChatConfig config, ModelDiscovery.Result discovery) {
         String agent = config.getPassthroughAgent();
         List<LiveModelDiscovery.Variant> variants = nativeThinkingVariants(config, discovery);
         ObjectNode data = JsonUtils.standardMapper().createObjectNode();

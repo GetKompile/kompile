@@ -97,6 +97,10 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   @Input() sessionMetadata: ChatSessionMetadata | null = null;
   /** True when viewing a 3rd-party vendor session (e.g. Claude Code, Codex, Gemini, OpenCode, Agy, Pi). */
   @Input() isThirdPartySession = false;
+  /** Launch framework recorded on the workspace chat (e.g. 'claude', 'codex', 'agy', 'standard'). */
+  @Input() workspaceFramework: string | null = null;
+  /** Native 3rd-party source recorded on the workspace chat (e.g. 'claude-code', 'codex', 'agy'). */
+  @Input() nativeSource: string | null = null;
   @Output() modelSelected = new EventEmitter<string>();
   @Output() thinkingSelected = new EventEmitter<string>();
   @Output() authRequested = new EventEmitter<string>();
@@ -161,8 +165,9 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
         this.applyMenu(this.outcome.data);
       }
     }
-    if (changes['sessionMetadata'] || changes['isThirdPartySession']) {
-      if (!this.isThirdPartySession) {
+    if (changes['sessionMetadata'] || changes['isThirdPartySession']
+      || changes['workspaceFramework'] || changes['nativeSource']) {
+      if (!this.isThirdPartyContext()) {
         this.userBrowsedVendor = false;
         if (this.modelMenu) {
           this.restoreVendor();
@@ -226,12 +231,14 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
     return this.selectedVendor;
   }
   currentModel(): string {
+    const listed = this.models().find(model => model.current)?.id
+      || (this.selectedVendor === this.currentVendor() ? this.modelMenu?.currentModel : '') || '';
     if (this.isThirdPartyMetadataActive()) {
+      if (this.modelMenu?.nativeModelSelection && listed) return listed;
       const metaModel = (this.sessionMetadata?.model || '').trim();
       if (metaModel) return metaModel;
     }
-    return this.models().find(model => model.current)?.id
-      || (this.selectedVendor === this.currentVendor() ? this.modelMenu?.currentModel : '') || '';
+    return listed;
   }
   currentListed(): boolean { return this.models().some(model => model.id === this.currentModel()); }
 
@@ -284,45 +291,130 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
       || this.modelMenu?.currentVendor || this.modelMenu?.provider || '';
   }
 
+  private static readonly NATIVE_SOURCE_TO_FRAMEWORK: Record<string, string> = {
+    'claude-code': 'claude',
+    'codex': 'codex',
+    'gemini': 'gemini',
+    'qwen': 'qwen',
+    'opencode': 'opencode',
+    'pi': 'pi',
+    'agy': 'agy'
+  };
+  private static readonly NATIVE_FRAMEWORK_LABELS: Record<string, string> = {
+    'claude': 'Claude Code',
+    'codex': 'Codex',
+    'gemini': 'Gemini CLI',
+    'qwen': 'Qwen Code',
+    'opencode': 'OpenCode',
+    'pi': 'Pi',
+    'agy': 'Antigravity'
+  };
+
+  private isThirdPartyContext(): boolean {
+    return this.isThirdPartySession || Boolean((this.nativeSource || '').trim());
+  }
+
   private isThirdPartyMetadataActive(): boolean {
-    return this.isThirdPartySession && !this.userBrowsedVendor && !!this.sessionMetadata;
+    return this.isThirdPartyContext()
+      && !this.userBrowsedVendor
+      && Boolean(this.sessionMetadata || (this.workspaceFramework || '').trim() || (this.nativeSource || '').trim());
+  }
+
+  private normalizeNativeFramework(value: string | null | undefined): string | null {
+    const trimmed = (value || '').trim().toLowerCase();
+    if (!trimmed || trimmed === 'kompile' || trimmed === 'standard') return null;
+    return ChatModelSelectorComponent.NATIVE_SOURCE_TO_FRAMEWORK[trimmed] || trimmed;
+  }
+
+  private findListedVendor(candidate: string): { vendor: string; display?: string; current?: boolean } | undefined {
+    const lower = candidate.toLowerCase();
+    const label = ChatModelSelectorComponent.NATIVE_FRAMEWORK_LABELS[lower]?.toLowerCase();
+    return this.vendors().find(v => {
+      const vendorId = v.vendor.toLowerCase();
+      const display = (v.display || '').toLowerCase();
+      const displayBase = display.includes(' (') ? display.slice(0, display.indexOf(' (')).trim() : display;
+      return vendorId === lower
+        || display === lower
+        || displayBase === lower
+        || (label !== undefined && (display === label || displayBase === label));
+    });
   }
 
   private resolveThirdPartyVendor(): { id: string; display: string } | null {
     const meta = this.sessionMetadata;
-    if (!meta) return null;
-    const candidates = [meta.source, meta.provider, meta.framework]
-      .map(v => (v || '').trim())
-      .filter(v => v.length > 0 && v.toLowerCase() !== 'kompile');
-    if (!candidates.length) return null;
-    const existing = this.vendors();
-    for (const candidate of candidates) {
-      const lower = candidate.toLowerCase();
-      const exact = existing.find(v =>
-        v.vendor.toLowerCase() === lower
-        || (v.display || '').toLowerCase() === lower);
-      if (exact) {
-        return { id: exact.vendor, display: exact.display || exact.vendor };
+    const explicitFramework = (this.workspaceFramework || meta?.framework || '').trim().toLowerCase();
+    const isExplicitStandard = explicitFramework === 'standard';
+
+    // Prefer the workspace chat's native framework (claude, codex, agy, gemini, qwen, opencode, pi)
+    // before any underlying API provider so e.g. Claude Code selects 'claude', not 'anthropic'.
+    const frameworkCandidates: string[] = [];
+    const addUnique = (value: string | null | undefined): void => {
+      const trimmed = (value || '').trim();
+      if (!trimmed || trimmed.toLowerCase() === 'kompile' || trimmed.toLowerCase() === 'standard') return;
+      if (!frameworkCandidates.some(item => item.toLowerCase() === trimmed.toLowerCase())) {
+        frameworkCandidates.push(trimmed);
+      }
+    };
+    if (!isExplicitStandard) {
+      addUnique(this.normalizeNativeFramework(this.workspaceFramework));
+      addUnique(this.normalizeNativeFramework(meta?.framework));
+      addUnique(this.normalizeNativeFramework(this.nativeSource));
+      addUnique(this.normalizeNativeFramework(meta?.source));
+      addUnique(this.nativeSource);
+      addUnique(meta?.source);
+    }
+    for (const candidate of frameworkCandidates) {
+      const match = this.findListedVendor(candidate);
+      if (match) {
+        return { id: match.vendor, display: match.display || match.vendor };
       }
     }
-    const id = candidates[0];
-    const display = (meta.sourceDisplayName || '').trim() || id;
-    return { id, display };
+    if (isExplicitStandard) {
+      const provider = (meta?.provider || '').trim();
+      if (provider && provider.toLowerCase() !== 'kompile') {
+        const match = this.findListedVendor(provider);
+        if (match) {
+          return { id: match.vendor, display: match.display || match.vendor };
+        }
+        return { id: provider, display: provider };
+      }
+    }
+    const fallbackId = frameworkCandidates[0]
+      || this.normalizeNativeFramework(this.nativeSource)
+      || this.normalizeNativeFramework(meta?.source)
+      || (meta?.provider || '').trim();
+    if (!fallbackId || fallbackId.toLowerCase() === 'kompile') return null;
+    const lower = fallbackId.toLowerCase();
+    const display = (meta?.sourceDisplayName || '').trim()
+      || ChatModelSelectorComponent.NATIVE_FRAMEWORK_LABELS[lower]
+      || fallbackId;
+    return { id: fallbackId, display };
   }
 
   private applyThirdPartyMetadata(): void {
     if (!this.isThirdPartyMetadataActive()) return;
-    const meta = this.sessionMetadata!;
-    const resolvedVendor = this.resolveThirdPartyVendor();
-    if (resolvedVendor) {
-      this.selectedVendor = resolvedVendor.id;
+    const meta = this.sessionMetadata;
+    // When the backend already resolved this chat's authoritative passthrough framework,
+    // preserve that framework (including after a user switches frameworks) rather than
+    // overwriting it with static transcript metadata.
+    if (this.modelMenu?.nativeModelSelection && this.currentVendor()) {
+      this.selectedVendor = this.currentVendor();
+    } else {
+      const resolvedVendor = this.resolveThirdPartyVendor();
+      if (resolvedVendor) {
+        this.selectedVendor = resolvedVendor.id;
+      }
     }
-    const metaModel = (meta.model || '').trim();
-    if (metaModel) {
+    const backendModel = this.modelMenu?.nativeModelSelection
+      ? (this.models().find(m => m.current)?.id || this.modelMenu?.currentModel || '').trim()
+      : '';
+    const metaModel = (meta?.model || '').trim();
+    if (!backendModel && metaModel) {
       this.modelChoice = metaModel;
     }
-    const metaThinking = (meta.thinkingLevel || '').trim();
-    if (metaThinking) {
+    const backendThinking = (this.thinkingMenu?.currentThinking || '').trim();
+    const metaThinking = (meta?.thinkingLevel || '').trim();
+    if (!backendThinking && metaThinking) {
       this.thinkingChoice = metaThinking;
     }
   }

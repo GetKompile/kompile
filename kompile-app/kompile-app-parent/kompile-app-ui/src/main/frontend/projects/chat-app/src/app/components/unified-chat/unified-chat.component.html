@@ -1847,6 +1847,8 @@
         [outcome]="modelSelectorOutcome"
         [sessionMetadata]="transcriptMetadata"
         [isThirdPartySession]="isThirdPartyWorkspaceChat"
+        [workspaceFramework]="workspaceChat?.framework || null"
+        [nativeSource]="workspaceChat?.nativeSource || null"
         [busy]="!selectedAgent || isStreaming || isLoading || lifecycleBusy || transcriptReadOnly || isCompacting"
         (modelSelected)="selectModel($event)" (thinkingSelected)="selectThinking($event)"
         (routeChanged)="onRouteStateChanged($event)"

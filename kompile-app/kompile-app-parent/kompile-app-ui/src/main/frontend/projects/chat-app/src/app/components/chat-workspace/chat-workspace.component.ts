@@ -958,7 +958,13 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
           project.available = incoming.available;
           project.chats = incoming.chats.map(chat => {
             const existing = project.chats.find(c => c.id === chat.id);
-            if (existing) { existing.name = chat.name; existing.route = chat.route; return existing; }
+            if (existing) {
+              existing.name = chat.name;
+              existing.route = chat.route;
+              if (chat.framework !== undefined) existing.framework = chat.framework;
+              if (chat.model !== undefined) existing.model = chat.model;
+              return existing;
+            }
             return chat;
           });
           return project;
