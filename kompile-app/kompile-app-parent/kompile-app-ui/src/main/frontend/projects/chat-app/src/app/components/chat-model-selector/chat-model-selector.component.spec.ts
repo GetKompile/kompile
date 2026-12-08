@@ -356,6 +356,79 @@ describe('Chat model/vendor dropdowns', () => {
       .toContain('last known good');
     expect(fixture.nativeElement.querySelectorAll('[aria-label="Chat model"] option').length).toBe(2);
   });
+
+  it('displays 3rd-party session vendor, model, and thinking level in the dropdowns and preserves them across refreshes', async () => {
+    fixture.componentRef.setInput('isThirdPartySession', true);
+    fixture.componentRef.setInput('sessionMetadata', {
+      source: 'claude-code',
+      sourceDisplayName: 'Claude Code',
+      provider: 'anthropic',
+      model: 'claude-opus-4-6',
+      thinkingLevel: 'high',
+      gitBranch: 'feat/demo'
+    });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const vendorSelect = fixture.nativeElement.querySelector('[aria-label="Model vendor"]') as HTMLSelectElement;
+    const modelSelect = fixture.nativeElement.querySelector('[aria-label="Chat model"]') as HTMLSelectElement;
+    const thinkingSelect = fixture.nativeElement.querySelector('[aria-label="Thinking effort"]') as HTMLSelectElement;
+    expect(vendorSelect.value).toBe('anthropic');
+    expect(modelSelect.value).toBe('claude-opus-4-6');
+    expect(modelSelect.textContent).toContain('claude-opus-4-6');
+    expect(thinkingSelect.value).toBe('high');
+    expect(thinkingSelect.textContent).toContain('high');
+
+    component.refreshModels();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(modelSelect.value).toBe('claude-opus-4-6');
+    expect(thinkingSelect.value).toBe('high');
+
+    service.getSessionConfig.and.returnValue(of(snapshot({
+      ...menu,
+      provider: 'openai',
+      vendor: 'openai',
+      currentVendor: 'openai',
+      models: [{ id: 'gpt-5', current: true }]
+    })));
+    change('Model vendor', 'openai');
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(service.getSessionConfig).toHaveBeenCalledWith('chat-1', '/project', 'openai');
+    expect(component.selectedVendor).toBe('openai');
+    expect(component.modelChoice).toBe('gpt-5');
+  });
+
+  it('synthesizes a 3rd-party vendor option when the source is absent from the catalog and resets on non-3rd-party chat', async () => {
+    fixture.componentRef.setInput('isThirdPartySession', true);
+    fixture.componentRef.setInput('sessionMetadata', {
+      source: 'codex',
+      sourceDisplayName: 'Codex',
+      provider: 'codex',
+      model: 'gpt-5.4-codex',
+      thinkingLevel: 'xhigh'
+    });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const vendorSelect = fixture.nativeElement.querySelector('[aria-label="Model vendor"]') as HTMLSelectElement;
+    const modelSelect = fixture.nativeElement.querySelector('[aria-label="Chat model"]') as HTMLSelectElement;
+    expect(vendorSelect.value).toBe('codex');
+    expect(vendorSelect.textContent).toContain('Codex');
+    expect(modelSelect.value).toBe('gpt-5.4-codex');
+
+    fixture.componentRef.setInput('isThirdPartySession', false);
+    fixture.componentRef.setInput('sessionMetadata', null);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(vendorSelect.value).toBe('openai');
+    expect(modelSelect.value).toBe('m1');
+  });
 });
 
 /** The chat view is OnPush, like the real one: nothing else re-checks it when the catalog lands. */

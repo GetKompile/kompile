@@ -917,8 +917,23 @@
           aria-label="Refresh this chat" title="Refresh this chat"><mat-icon>refresh</mat-icon></button>
       </div>
       <h2 *ngIf="!managedEmbedding" data-testid="active-chat-title" [title]="activeChatTitle()">{{ activeChatTitleShown() }}</h2>
-      <span *ngIf="!managedEmbedding && activeChatModelDisplay as modelInfo" class="active-chat-model-badge"
-        data-testid="active-chat-model-badge" [title]="modelInfo.tooltip">{{ modelInfo.label }}</span>
+      <details *ngIf="!managedEmbedding && (activeChatModelDisplay || sessionMetadataRows.length > 0)"
+        class="session-metadata-dropdown" data-testid="session-metadata-dropdown">
+        <summary class="active-chat-model-badge" data-testid="active-chat-model-badge"
+          [title]="activeChatModelDisplay?.tooltip || 'Show session metadata'">
+          <span class="active-chat-model-badge-text">{{ activeChatModelDisplay?.label || 'Session info' }}</span>
+          <span class="session-metadata-caret" aria-hidden="true">▾</span>
+        </summary>
+        <div class="session-metadata-panel" data-testid="session-metadata-dropdown-panel" role="region" aria-label="Session metadata">
+          <div class="session-metadata-panel-title">Session metadata</div>
+          <dl class="session-metadata-list">
+            <ng-container *ngFor="let row of sessionMetadataRows">
+              <dt>{{ row.label }}</dt>
+              <dd [title]="row.value">{{ row.value }}</dd>
+            </ng-container>
+          </dl>
+        </div>
+      </details>
       <app-chat-activity-indicator [activity]="activityIndicator"></app-chat-activity-indicator>
       <button *ngIf="!managedEmbedding && !workspaceChat && currentSession && !transcriptReadOnly" mat-icon-button type="button"
         (click)="startEditSessionName(currentSession)" aria-label="Rename current chat"><mat-icon>edit</mat-icon></button>
@@ -1830,6 +1845,8 @@
         [sessionId]="currentSession?.id" [workingDirectory]="workingDirectory"
         [active]="viewActive"
         [outcome]="modelSelectorOutcome"
+        [sessionMetadata]="transcriptMetadata"
+        [isThirdPartySession]="isThirdPartyWorkspaceChat"
         [busy]="!selectedAgent || isStreaming || isLoading || lifecycleBusy || transcriptReadOnly || isCompacting"
         (modelSelected)="selectModel($event)" (thinkingSelected)="selectThinking($event)"
         (routeChanged)="onRouteStateChanged($event)"
