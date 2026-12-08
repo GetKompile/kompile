@@ -11,8 +11,8 @@
 <h1 align="center">Kompile</h1>
 
 <p align="center">
-  <strong>The Enterprise Context Layer for AI That Reasons</strong><br />
-  Native CLI harness, local knowledge graphs, hybrid RAG, and self-hosted model serving — running on your own hardware.
+  <strong>The Federated Agent Runtime</strong><br />
+  Set up and govern diverse agents across machines and data systems — built for 24/7 software factories and large-scale data wrangling over messy, ambiguous data.
 </p>
 
 <p align="center">
@@ -25,13 +25,22 @@
 
 <p align="center">
   <a href="https://getkompile.github.io/kompile/"><strong>Get Started (Docs)</strong></a> ·
-  <a href="https://getkompile.github.io/kompile/getting-started/installation">Installation &amp; Channels</a> ·
+  <a href="https://getkompile.github.io/kompile/getting-started/software-factories">24/7 Software Factories</a> ·
+  <a href="https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics">Data Wrangling &amp; SKU Logistics</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/quickstarts">Quickstarts</a> ·
-  <a href="https://getkompile.github.io/kompile/getting-started/walkthroughs">Walkthroughs</a> ·
   <a href="https://getkompile.github.io/kompile/concepts/harness">Harness Deep Dive</a> ·
   <a href="https://getkompile.github.io/kompile/SKILL.md">Agent Skill (<code>SKILL.md</code>)</a> ·
   <a href="https://github.com/GetKompile/kompile/releases">Releases</a>
 </p>
+
+---
+
+## Two Workloads Kompile Is Built For
+
+Kompile coordinates a wide variety of agents across different machines, model providers, and data systems under one governed runtime:
+
+- **24/7 Software Factories (Serve a Team & Ship Faster):** Run Claude, Codex, Antigravity (`agy`), GitHub Copilot, OpenCode, open-weight APIs, and local models across developer laptops, build boxes, and shared workspaces around the clock. Built-in tools control execution ([The Enforcer](https://getkompile.github.io/kompile/concepts/enforcer), edit locks, resource lanes, subagent budgets, failover, live monitors), streamline code review (staged [Drafts](https://getkompile.github.io/kompile/coding/draft-workflow), attributable [Diff Index](https://getkompile.github.io/kompile/coding/diff-index), fail-closed [LSP Checks](https://getkompile.github.io/kompile/coding/lsp), quorum reviews, automatic [Test Milestones](https://getkompile.github.io/kompile/coding/test-milestones)), and share team skills and memories across machines. See **[24/7 Software Factories](https://getkompile.github.io/kompile/getting-started/software-factories)**.
+- **Large-Scale Data Wrangling & Large-SKU Logistics:** Connect agents across messy, heterogeneous data (supplier spreadsheets, catalogs, invoices, ERP exports, compliance PDFs, Slack, email) where answering questions over **ambiguous or overlapping types** breaks plain search. Kompile helps agents sort through messy types ([Schemas, Ontologies & Fuzzy Types](https://getkompile.github.io/kompile/concepts/ontologies-and-type-schemas) plus entity deduplication), run **multi-hop reasoning** for complex logistics and operational questions, and leave walkable **[Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces)** so every agent can inspect its proof chain and **show its exact references** (including conflicting evidence and missing-data gaps). See **[Data Wrangling & SKU Logistics](https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics)**.
 
 ---
 
@@ -85,12 +94,12 @@ kompile doctor                    # Verify installation, PATH, and configured ba
 
 | Feature | What you get | Guide |
 |---|---|---|
-| **Fast CLI & Web Harness** | One-command install on Linux, macOS, and Windows with terminal and browser workspaces, release channels, and built-in self-update | [Explore the CLI](https://getkompile.github.io/kompile/cli/) |
-| **Knowledge Graphs & Grounded Reasoning** | Crawl PDFs, codebases, Slack, Confluence, Jira, and Office docs into portable knowledge graphs (`.kgraph`) that verify claims using ontologies, logic, and source-backed derivation trails | [Graphs & Reasoning](https://getkompile.github.io/kompile/concepts/graphs-and-reasoning) |
-| **MCP Tooling & Agent Passthrough** | Connect search, graph reasoning, semantic code indexing, fail-closed LSP checks, `diff_index`, and persistent memory to Claude Code, Codex, Antigravity (`agy`), Copilot, OpenCode, or Kompile's own agentic chat over MCP | [Connect your agents](https://getkompile.github.io/kompile/mcp/) |
-| **Optional Local Models** | Use cloud APIs or subscriptions out of the box, or add `local-runtime` anytime to run embeddings, OCR, and open-weight LLMs directly on your own machine or across paired peers | [Explore local models](https://getkompile.github.io/kompile/local-models/) |
-| **Modular Companion Architecture** | Start with the core CLI & Web Harness (`:8081`) and add `contextual-intelligence` (`:8083`), `crawl-manager` (`:8082`), `local-runtime`, `model-staging` (`:8090`), `pipeline-serving`, or `kompile-server` (`:8080`) only when you need them | [Modular companions quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules) |
-| **Self-Updating Release Channels** | Track `prerelease` candidates by default or pin to `stable` with `kompile update channel`, backed by SHA-256 verification and non-blocking startup update checks | [Manage updates](https://getkompile.github.io/kompile/getting-started/installation#update-an-installed-distribution) |
+| **Federated Across Systems & Vendors** | Pair laptops, build machines, GPU workstations, team storage, external agent CLIs, and workspace data connectors over encrypted peers (`kompile peer`) and unified sources (`/sources`) | [Peers & Sources](https://getkompile.github.io/kompile/concepts/peers-and-sources) |
+| **24/7 Software Factories** | Orchestrate a wide variety of agents across providers to serve a team continuously — with live monitors, auto-compaction, model failover, shared skills/memories, and multi-project browser supervision | [24/7 Software Factories](https://getkompile.github.io/kompile/getting-started/software-factories) |
+| **Built-In Code Control & Review** | Enforce rules mechanically before tools run ([The Enforcer](https://getkompile.github.io/kompile/concepts/enforcer)), lock concurrent file edits, stage reviewable [Drafts](https://getkompile.github.io/kompile/coding/draft-workflow), audit per-agent diffs ([Diff Index](https://getkompile.github.io/kompile/coding/diff-index)), verify with fail-closed [LSP](https://getkompile.github.io/kompile/coding/lsp), and capture [Test Milestones](https://getkompile.github.io/kompile/coding/test-milestones) | [Coding Tools](https://getkompile.github.io/kompile/coding/) |
+| **Messy Data, Ambiguous Types & Multi-Hop Reasoning** | Crawl supplier spreadsheets, large-SKU catalogs, PDFs, ERP exports, Slack, Confluence, and Jira into portable knowledge graphs (`.kgraph`), reconcile overlapping/fuzzy types, run multi-hop queries, and leave walkable [Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces) so agents show their exact references | [Data Wrangling & SKU Logistics](https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics) |
+| **MCP Tooling & Agent Passthrough** | Inject Kompile's code control, memory, search, and graph-reasoning tools directly into Claude Code, Codex, Antigravity (`agy`), Copilot, OpenCode, or Kompile's own agentic chat over MCP | [Connect your agents](https://getkompile.github.io/kompile/mcp/) |
+| **Modular Companions & Any Model** | Start with the core CLI & Web Harness (`:8081`), mix cloud APIs, subscriptions, or optional local models (`local-runtime`), and add `contextual-intelligence` (`:8083`), `crawl-manager` (`:8082`), `model-staging` (`:8090`), or `pipeline-serving` only when needed | [Modular companions quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules) |
 
 ---
 
@@ -105,13 +114,13 @@ kompile doctor                    # Verify installation, PATH, and configured ba
 
 ---
 
-## What the Kompile Harness Assumes
+## What the Kompile Runtime Assumes
 
-Kompile is built around three practical assumptions about running AI agents on real codebases:
+Kompile is built around three practical assumptions about running federated AI agents on real codebases and messy enterprise data:
 
-- **Agents can run 24/7 — but always with live monitoring.** Long autonomous loops, background builds, and parallel subagents are first-class (`process` wake-up monitors, `/auto-compact`, `/model failover`, `kompile resume-all`, and bounded SSE reconnect in the [Web Harness](https://getkompile.github.io/kompile/concepts/web-harness)), paired with continuous visibility (`/usage`, `/cost`, `/subagent-breakdown`, `/test-milestones`, mandatory subagent `progress` reports, and [Auditing & Provenance](https://getkompile.github.io/kompile/concepts/auditing)).
-- **Assume agents will violate rules — enforce strictly, don't rely on prompts.** Prompts are guidance, not a boundary. **[The Enforcer](https://getkompile.github.io/kompile/concepts/enforcer)** blocks violations mechanically before execution (read-before-edit, dedicated file/search/build tools, [Draft Workflow](https://getkompile.github.io/kompile/coding/draft-workflow), `edit_coordinator` locks, resource-policy lanes), **`lsp action=check`** fails closed on touched files, **`/subagent-config`** enforces hard concurrency/model/spend caps, and **[The Judge](https://getkompile.github.io/kompile/concepts/judge)** audits outcomes against observed evidence.
-- **Built for any size model — from small local weights to frontier leads.** Bounded coding tools ([Local Code Index](https://getkompile.github.io/kompile/coding/code-index), [File Context](https://getkompile.github.io/kompile/coding/file-context), [LSP](https://getkompile.github.io/kompile/coding/lsp), [Diff Index](https://getkompile.github.io/kompile/coding/diff-index)), target-aware compaction, reusable [Skills](https://getkompile.github.io/kompile/concepts/skill-manager), and `/workflow` role routing let small local models (`kompile-local`), fast open-weight APIs, and frontier reasoning models run reliably under one harness.
+- **Agents run 24/7 across systems — always with live supervision.** Long autonomous loops, background builds, cross-machine [Peers & Sources](https://getkompile.github.io/kompile/concepts/peers-and-sources), and parallel subagents are first-class (`process` wake-up monitors, `/auto-compact`, `/model failover`, `kompile resume-all`, and bounded SSE reconnect in the [Web Harness](https://getkompile.github.io/kompile/concepts/web-harness)), paired with continuous visibility (`/usage`, `/cost`, `/subagent-breakdown`, `/test-milestones`, mandatory subagent `progress` reports, and [Auditing & Provenance](https://getkompile.github.io/kompile/concepts/auditing)).
+- **Assume agents will violate rules or guess on messy data — verify mechanically.** Prompts are guidance, not a boundary. For software factories, **[The Enforcer](https://getkompile.github.io/kompile/concepts/enforcer)** blocks violations mechanically before execution (read-before-edit, dedicated file/search/build tools, [Draft Workflow](https://getkompile.github.io/kompile/coding/draft-workflow), `edit_coordinator` locks, resource-policy lanes), **`lsp action=check`** fails closed on touched files, **`/subagent-config`** enforces hard concurrency/model/spend caps, and **[The Judge](https://getkompile.github.io/kompile/concepts/judge)** audits outcomes against observed evidence. For messy data and large-SKU logistics, **[Graphs & Grounded Reasoning](https://getkompile.github.io/kompile/concepts/graphs-and-reasoning)** and **[Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces)** require claims to show their references, confidence, and evidence gaps.
+- **Built for a wide variety of models — from small local weights to frontier leads.** Bounded coding tools ([Local Code Index](https://getkompile.github.io/kompile/coding/code-index), [File Context](https://getkompile.github.io/kompile/coding/file-context), [LSP](https://getkompile.github.io/kompile/coding/lsp), [Diff Index](https://getkompile.github.io/kompile/coding/diff-index)), structured type and reasoning tools, target-aware compaction, reusable [Skills](https://getkompile.github.io/kompile/concepts/skill-manager), and `/workflow` role routing let small local models (`kompile-local`), fast open-weight APIs, and frontier reasoning models collaborate reliably under one runtime.
 
 ### What Kompile is not
 

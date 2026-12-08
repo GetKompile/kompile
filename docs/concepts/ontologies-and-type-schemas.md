@@ -1,6 +1,8 @@
 # Ontologies, Type Schemas & Fuzzy Types in `.kgraph`
 
-Kompile treats typing as a **first-class, portable layer** inside every `.kgraph` container — connecting corpus extraction schemas, OWL-RL ontologies, multi-type hierarchies, and graded (fuzzy) memberships across search, verification, FOL, Datalog, PSL, and MEBN.
+When agents wrangle **tons of messy operational data** — especially **large-SKU logistics** across supplier spreadsheets, regional catalogs, warehouse manifests, invoices, and compliance PDFs — the hardest obstacle to answering complex questions is **ambiguous, overlapping, or inconsistent typing**. A single SKU may show up under three supplier names, fit multiple overlapping handling categories (perishable, cold-chain, hazmat-candidate, regional-restricted), or carry missing attributes in half the source files.
+
+Kompile treats typing as a **first-class, portable layer** inside every `.kgraph` container — connecting corpus extraction schemas, OWL-RL ontologies, multi-type hierarchies, entity deduplication, and graded (**fuzzy**) memberships across search, verification, FOL, Datalog, PSL, and MEBN so agents can sort through messy types before running multi-hop reasoning. *(See **[Data Wrangling & SKU Logistics](../getting-started/data-wrangling-and-logistics.md)** for the end-to-end operational workflow.)*
 
 ---
 
@@ -106,7 +108,9 @@ Presets live at `~/.kompile/config/schema-presets/` and can be inspected or appl
 
 ## 3. Multi-typing & first-class fuzzy types
 
-Real-world entities rarely belong to a single crisp bucket: an entity might be asserted as `Subsidiary` (which entails `Organization`), while an LLM or neural classifier also assigns soft candidate memberships like `FinTech: 0.82` or `RegulatedEntity: 0.65`.
+Real-world entities — especially across large-SKU catalogs and logistics feeds — rarely belong to a single crisp bucket. A product might be asserted cleanly as a `SKU` (inheriting from `PRODUCT`), while extraction from supplier PDFs and warehouse sheets assigns soft candidate memberships like `ColdChainEligible: 0.88`, `HazmatCandidate: 0.62`, or `DiscontinuedRisk: 0.74` (just as a corporate entity can be asserted as `Subsidiary` while carrying soft `FinTech: 0.82` and `RegulatedEntity: 0.65` candidates).
+
+Keeping crisp and fuzzy memberships distinct lets agents **sort ambiguous records explicitly** — filtering by confidence thresholds, rolling up counts across hierarchies, and calling out unclassified or borderline SKUs instead of forcing brittle hard-coded buckets.
 
 ### Crisp vs. fuzzy memberships (`FuzzyTypeMembership`)
 
@@ -117,13 +121,13 @@ Every `GraphEntity` separates crisp and soft typing cleanly:
 
 ```json
 {
-  "id": "ent-acme-pay",
-  "name": "Acme Pay",
-  "type": "Subsidiary",
-  "additionalTypes": ["Organization"],
+  "id": "ent-sku-4410",
+  "name": "SKU-4410 Alpine Reserve 750ml",
+  "type": "SKU",
+  "additionalTypes": ["Product", "PerishableGoods"],
   "fuzzyTypes": [
-    { "type": "FinTech", "degree": 0.82, "confidence": 0.82, "source": "llm" },
-    { "type": "RegulatedEntity", "degree": 0.65, "confidence": 0.65, "source": "owl-fuzzy" }
+    { "type": "ColdChainEligible", "degree": 0.88, "confidence": 0.88, "source": "llm" },
+    { "type": "RegionalImportRestricted", "degree": 0.64, "confidence": 0.64, "source": "owl-fuzzy" }
   ]
 }
 ```

@@ -3,8 +3,8 @@ layout: home
 
 hero:
   name: Kompile
-  text: The Enterprise Context Layer for AI That Reasons
-  tagline: Native CLI harness, local knowledge graphs, hybrid RAG, and self-hosted model serving — running on your own hardware.
+  text: The Federated Agent Runtime
+  tagline: Set up and govern diverse agents across machines and data systems — built for 24/7 software factories and large-scale data wrangling over messy, ambiguous data.
   image:
     light: /images/logo/kompile-logo-blue.svg
     dark: /images/logo/kompile-logo-white.svg
@@ -14,50 +14,77 @@ hero:
       text: Get Started
       link: /getting-started/
     - theme: alt
-      text: Installation & Channels
-      link: /getting-started/installation
+      text: 24/7 Software Factories
+      link: /getting-started/software-factories
+    - theme: alt
+      text: Data Wrangling & SKU Logistics
+      link: /getting-started/data-wrangling-and-logistics
     - theme: alt
       text: View on GitHub
       link: https://github.com/GetKompile/kompile
 
 features:
-  - title: Fast CLI & Web Harness
-    details: One-command install on Linux, macOS, and Windows with terminal and browser workspaces, release channels, and built-in self-update.
-    link: /cli/
-    linkText: Explore the CLI
-  - title: Knowledge Graphs & Grounded Reasoning
-    details: Crawl PDFs, codebases, Slack, Confluence, Jira, and Office docs into portable knowledge graphs (.kgraph) that verify claims using ontologies, logic, and source-backed derivation trails.
-    link: /concepts/graphs-and-reasoning
-    linkText: How graphs & reasoning work
-  - title: MCP Tooling & Agent Passthrough
-    details: Connect search, graph reasoning, semantic code indexing, and persistent memory to Claude Code, Codex, Antigravity (agy), GitHub Copilot, OpenCode, or Kompile's own agentic chat over MCP.
-    link: /mcp/
-    linkText: Connect your agents
-  - title: Optional Local Models
-    details: Use cloud APIs or subscriptions out of the box, or add local-runtime anytime to run embeddings, OCR, and open-weight LLMs directly on your own machine or across paired peers.
-    link: /local-models/
-    linkText: Explore local models
-  - title: Modular Companion Architecture
-    details: Start with the core CLI & Web Harness (:8081) and add Contextual Intelligence (:8083), Crawl Manager (:8082), Local Runtime, Model Staging (:8090), or Pipeline Serving whenever you need them.
+  - title: Federated Across Systems & Vendors
+    details: Connect laptops, workstations, team storage, external agent CLIs (Claude, Codex, Antigravity, Copilot, OpenCode), and workspace data sources over encrypted peers and unified sources without vendor lock-in.
+    link: /concepts/peers-and-sources
+    linkText: Explore peers & sources
+  - title: 24/7 Team Software Factories
+    details: Run a wide variety of agents around the clock to serve a team — with live monitors, auto-compaction, model failover, shared memories/skills, and multi-project browser supervision.
+    link: /getting-started/software-factories
+    linkText: Build a software factory
+  - title: Built-In Code Control & Review
+    details: Keep fast-moving agent fleets safe with deterministic pre-tool guardrails, file edit locks, staged reviewable drafts, searchable per-agent diffs, fail-closed language-server checks, and automatic test milestones.
+    link: /coding/
+    linkText: Explore coding & review tools
+  - title: Messy Data & Ambiguous Types
+    details: Tangle with large-SKU logistics, supplier PDFs, spreadsheets, and ERP exports by reconciling aliases, hierarchies, and fuzzy (overlapping or uncertain) types instead of forcing brittle buckets.
+    link: /getting-started/data-wrangling-and-logistics
+    linkText: Wrangle messy data & SKUs
+  - title: Multi-Hop Reasoning With Traces
+    details: Answer complex multi-hop questions across linked entities and rules while leaving walkable reasoning traces so every agent can examine the chain of evidence and show its exact references.
+    link: /concepts/reasoning-traces
+    linkText: Inspect reasoning traces
+  - title: Modular Companions & Any Model
+    details: Start with the core CLI and browser workspace, mix cloud subscriptions, open-weight APIs, or local models, and add Contextual Intelligence (:8083), Crawl Manager (:8082), or Model Staging (:8090) only when needed.
     link: /getting-started/companion-modules
     linkText: Modular companions quickstart
-  - title: Self-Updating Release Channels
-    details: Track prerelease candidates by default or pin to stable releases with kompile update channel, backed by SHA-256 verification and non-blocking startup update checks.
-    link: /getting-started/installation#update-an-installed-distribution
-    linkText: Manage updates
 ---
 
 <InstallWidget />
 
 <div class="vp-doc" style="max-width: 820px; margin: 0 auto 48px;">
 
-## What the Kompile harness assumes
+## Two workloads Kompile is built for
 
-Kompile is built around three practical assumptions about running AI agents on real codebases — and every tool, policy, and configuration layer reflects them:
+Kompile lets you set up and coordinate agents across different machines, models, and data silos under one governed runtime — built specifically for two high-friction jobs:
 
-- **Agents can run 24/7 — but always with live monitoring.** Long autonomous loops, background builds, and parallel [Subagents](/concepts/subagents) are first-class, backed by [Background Monitors](/concepts/monitors), automatic [Context Compaction](/concepts/compaction), model failover, cross-session [Resume](/concepts/import-and-resume), and live reconnect in the [Web Harness](/concepts/web-harness). Continuous execution is paired with continuous visibility: [Cost & Quota Tracking](/concepts/cost-estimation), [Test Milestones](/coding/test-milestones), mandatory subagent progress reports, and full [Auditing & Provenance](/concepts/auditing).
-- **Assume agents will violate rules — enforce strictly, don't rely on prompts.** Prompts are guidance, not a boundary. Kompile expects an agent to eventually skip reading a file, fall back to ad-hoc shell scripts, race another worker, or overclaim a fix — so **[The Enforcer](/concepts/enforcer)** blocks violations before execution (read-before-edit, dedicated file/search/build tools, staged [Draft Workflow](/coding/draft-workflow), [Edit Coordination](/concepts/edit-coordinator-message-bus) locks, and [Resource Policies](/resource-policies)), fail-closed **[LSP Verification](/coding/lsp)** checks touched files, subagent budgets cap concurrency and spend, and **[The Judge](/concepts/judge)** audits outcomes against observed evidence.
-- **Built for any size model — from small local weights to frontier leads.** Smaller and open-weight models break down fastest when forced to wade through raw shell dumps or guess project structure. Kompile's bounded coding tools ([Local Code Index](/coding/code-index), [File Context](/coding/file-context), [LSP](/coding/lsp)), target-aware [Compaction](/concepts/compaction), reusable [Skills](/concepts/skill-manager), and multi-model [Workflows](/cli/workflows) let small local models, fast open-weight APIs, and frontier reasoning models all run reliably under the exact same harness.
+### 1. 24/7 Software Factories (Serving a Team & Shipping Faster)
+Running one coding agent on a laptop is easy; running a **fleet of different agents across machines 24/7 to serve a real engineering team** is where ad-hoc setups break down. Kompile gives your team one federated runtime to orchestrate Claude, Codex, Antigravity (`agy`), GitHub Copilot, OpenCode, open-weight APIs, and local models together:
+
+- **Control execution mechanically:** [The Enforcer](/concepts/enforcer) enforces repo rules before tools run, [Edit Coordination](/concepts/edit-coordinator-message-bus) prevents concurrent workers from clobbering the same file, [Resource Policies](/resource-policies) keep builds out of each other's way, and [Subagent](/concepts/subagents) budgets cap concurrency and spend.
+- **Review code with full attribution:** Stage agent edits cleanly in [Draft Workflow](/coding/draft-workflow) before touching the working tree, audit every edit by agent and model in [Diff Index](/coding/diff-index), verify touched files with fail-closed [LSP Checks](/coding/lsp), require [Quorum Reviews](/concepts/subagents), and track real [Test Milestones](/coding/test-milestones).
+- **Keep teams moving 24/7:** Pair [Background Monitors](/concepts/monitors), automatic [Context Compaction](/concepts/compaction), model failover, [The Judge](/concepts/judge) drift checks, and [Peers & Sources](/concepts/peers-and-sources) so shared team memories, skills, and transcripts stay in sync across machines.
+
+Read the playbook: **[24/7 Software Factories](/getting-started/software-factories)**.
+
+### 2. Large-Scale Data Wrangling & Large-SKU Logistics
+Real operational data is never clean. In **large-SKU logistics** — supplier spreadsheets, warehouse manifests, bills of materials, compliance PDFs, ERP exports, invoices, and email threads — the hardest problem is answering complex questions when **product types are ambiguous, overlapping, or inconsistently named** across systems. Plain keyword or vector search pulls similar-looking paragraphs, misses links across records, and leaves agents guessing.
+
+Kompile equips federated agents with a portable knowledge graph (`.kgraph` — a self-contained archive of entities, relationships, source excerpts, and reasoning models) and structured reasoning tools:
+
+- **Sort through ambiguous types first:** Combine [Type Schemas, Ontologies & Fuzzy Types](/concepts/ontologies-and-type-schemas) with entity resolution so aliases merge cleanly and uncertain or multi-category SKUs carry graded memberships rather than being misclassified or dropped.
+- **Run multi-hop reasoning across messy records:** Walk linked entities and rules (such as SKU → supplier → warehouse → regional tariff or cold-chain rule → open shipment) using [Knowledge Graphs & Grounded Reasoning](/concepts/graphs-and-reasoning) instead of hoping one text chunk holds the whole answer.
+- **Leave reasoning traces so agents show their references:** Every deduction produces an inspectable [Reasoning Trace](/concepts/reasoning-traces) — rules fired, observed source facts, supporting vs. rebutting evidence, and explicit missing-data gaps — so agents can verify their own chain of thought and cite exact references back to your team.
+
+Read the playbook: **[Messy Data Wrangling & Large-SKU Logistics](/getting-started/data-wrangling-and-logistics)**.
+
+## What the Kompile runtime assumes
+
+Kompile is built around three practical assumptions about running federated AI agents on real codebases and real enterprise data — and every tool, policy, and configuration layer reflects them:
+
+- **Agents run 24/7 across systems — always with live supervision.** Long autonomous loops, background builds, cross-machine [Peers & Sources](/concepts/peers-and-sources), and parallel [Subagents](/concepts/subagents) are first-class, backed by [Background Monitors](/concepts/monitors), automatic [Context Compaction](/concepts/compaction), model failover, cross-session [Resume](/concepts/import-and-resume), and live reconnect in the [Web Harness](/concepts/web-harness). Continuous execution is paired with continuous visibility: [Cost & Quota Tracking](/concepts/cost-estimation), [Test Milestones](/coding/test-milestones), mandatory subagent progress reports, and full [Auditing & Provenance](/concepts/auditing).
+- **Assume agents will violate rules or guess on messy data — verify mechanically.** Prompts are guidance, not a boundary. For engineering work, **[The Enforcer](/concepts/enforcer)** blocks rule violations before execution, **[Draft Workflow](/coding/draft-workflow)** and **[Diff Index](/coding/diff-index)** make every change reviewable, fail-closed **[LSP Verification](/coding/lsp)** checks touched files, and **[The Judge](/concepts/judge)** audits outcomes against observed evidence. For data wrangling, **[Graphs & Grounded Reasoning](/concepts/graphs-and-reasoning)** and **[Reasoning Traces](/concepts/reasoning-traces)** force claims to show their references, confidence, and missing-evidence gaps.
+- **Built for a wide variety of models — from small local weights to frontier leads.** Smaller and open-weight models break down fastest when forced to wade through raw shell dumps or unstructured document piles. Kompile's bounded coding tools ([Local Code Index](/coding/code-index), [File Context](/coding/file-context), [LSP](/coding/lsp)), structured type/graph tools, target-aware [Compaction](/concepts/compaction), reusable [Skills](/concepts/skill-manager), and multi-model [Workflows](/cli/workflows) let small local models, fast open-weight APIs, and frontier leads collaborate reliably under one runtime.
 
 ## What Kompile is not
 

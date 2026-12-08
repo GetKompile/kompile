@@ -8,7 +8,7 @@ Every section begins with an entrypoint page that lays out the reading order for
 
 | Step | Section | Local file | Live URL |
 |---|---|---|---|
-| **1** | **Start Here (Quick Start)** | [getting-started/README.md](getting-started/README.md) · [getting-started/companion-modules.md](getting-started/companion-modules.md) | [/getting-started/](https://getkompile.github.io/kompile/getting-started/) · [/getting-started/companion-modules](https://getkompile.github.io/kompile/getting-started/companion-modules) |
+| **1** | **Start Here (Quick Start & Playbooks)** | [getting-started/README.md](getting-started/README.md) · [getting-started/software-factories.md](getting-started/software-factories.md) · [getting-started/data-wrangling-and-logistics.md](getting-started/data-wrangling-and-logistics.md) · [getting-started/companion-modules.md](getting-started/companion-modules.md) | [/getting-started/](https://getkompile.github.io/kompile/getting-started/) · [/getting-started/software-factories](https://getkompile.github.io/kompile/getting-started/software-factories) · [/getting-started/data-wrangling-and-logistics](https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics) |
 | **2** | **Quickstarts by Audience** | [getting-started/quickstarts.md](getting-started/quickstarts.md) | [/getting-started/quickstarts](https://getkompile.github.io/kompile/getting-started/quickstarts) |
 | **3** | **Hands-On Walkthroughs** | [getting-started/walkthroughs.md](getting-started/walkthroughs.md) | [/getting-started/walkthroughs](https://getkompile.github.io/kompile/getting-started/walkthroughs) |
 | **4** | **Harness Deep Dive** | [concepts/harness.md](concepts/harness.md) | [/concepts/harness](https://getkompile.github.io/kompile/concepts/harness) |

@@ -144,7 +144,7 @@ onMounted(async () => {
             No stable release published yet — switch to <strong>prerelease</strong> for the latest RC.
           </span>
           <span v-else>
-            Installs the Kompile CLI &amp; Web Harness with SHA-256 verification and automatic PATH setup.
+            Installs the Kompile federated agent runtime (CLI &amp; Web Harness) with SHA-256 verification and automatic PATH setup.
           </span>
         </div>
 

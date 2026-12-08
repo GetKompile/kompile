@@ -1,6 +1,6 @@
-# Coding Tools
+# Coding Tools: Control, Review & Ship Faster
 
-Kompile organizes its coding tools into two complementary layers — **Code Understanding & Navigation** and **Change Tracking & Verification** — so agents explore without dumping entire files into context, make edits safely, and leave a complete, auditable trail of every change and test run:
+In a **24/7 software factory** serving an engineering team across a wide variety of agents, raw shell access and unreviewed edits slow teams down instead of speeding them up. Kompile organizes its coding tools into two complementary layers — **Code Understanding & Navigation** and **Change Tracking & Verification** — so agents explore large codebases cheaply without dumping files into context, stage clean reviewable changes under mechanical control, verify with real language servers and tests, and leave a complete, per-agent audit trail for faster code review. *(See **[24/7 Software Factories](../getting-started/software-factories.md)** for the full team setup.)*
 
 ### Code Understanding & Navigation
 1. **[Local Code Index](./code-index.md)** (`local_code_index` / `kompile code-index`) — an offline SQLite + FTS5 structural index with background watchers, call graphs, blast-radius analysis, git co-change history, and portable KGraph projection.

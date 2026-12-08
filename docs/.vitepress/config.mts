@@ -7,7 +7,7 @@ export default defineConfig({
   lang: 'en-US',
   title: 'Kompile',
   description:
-    'The Enterprise Context Layer for AI That Reasons — native CLI harness, local knowledge graphs, RAG, and model serving.',
+    'A federated agent runtime for 24/7 software factories and large-scale data wrangling — coordinating diverse agents across systems with built-in code control, type sorting, multi-hop reasoning, and inspectable reasoning traces.',
   base,
   cleanUrls: true,
   lastUpdated: true,
@@ -98,6 +98,8 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Quick Start', link: '/getting-started/' },
+          { text: '24/7 Software Factories', link: '/getting-started/software-factories' },
+          { text: 'Data Wrangling & SKU Logistics', link: '/getting-started/data-wrangling-and-logistics' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
           { text: 'Modular Companion Apps', link: '/getting-started/companion-modules' },
           { text: 'How a Session Works', link: '/getting-started/how-it-works' },
