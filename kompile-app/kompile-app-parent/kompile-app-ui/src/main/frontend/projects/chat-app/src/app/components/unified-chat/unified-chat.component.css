@@ -270,9 +270,20 @@
   gap: 2px;
 }
 
-.active-chat-title { display:flex; flex-wrap:wrap; align-items:center; padding:3px 12px; gap:8px; flex-shrink:0; min-height:30px; max-height:14vh; overflow:auto; border-bottom:1px solid var(--border-color); background-color:var(--bg-surface); }
-.active-chat-title h2 { flex:1; min-width:0; margin:0; font-size:0.95rem; font-weight:600; white-space:normal; overflow-wrap:anywhere; }
-.active-chat-model-badge { display:inline-flex; align-items:center; max-width:340px; padding:2px 8px; border-radius:999px; border:1px solid var(--border-color); background:var(--bg-body); color:var(--text-secondary); font-size:0.75rem; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex-shrink:0; }
+.active-chat-title { display:flex; flex-wrap:wrap; align-items:center; padding:3px 12px; gap:8px; flex-shrink:0; min-height:30px; overflow:visible; position:relative; z-index:20; border-bottom:1px solid var(--border-color); background-color:var(--bg-surface); }
+.active-chat-title h2 { flex:1; min-width:0; margin:0; font-size:0.95rem; font-weight:600; white-space:normal; overflow-wrap:anywhere; max-height:10vh; overflow-y:auto; }
+.session-metadata-dropdown { position:relative; flex-shrink:0; }
+.active-chat-model-badge { display:inline-flex; align-items:center; gap:5px; max-width:360px; padding:2px 9px; border-radius:999px; border:1px solid var(--border-color); background:var(--bg-body); color:var(--text-secondary); font-size:0.75rem; font-weight:500; cursor:pointer; list-style:none; user-select:none; }
+.active-chat-model-badge::-webkit-details-marker { display:none; }
+.active-chat-model-badge:hover { border-color:var(--accent-primary, #1976d2); color:var(--text-primary); }
+.active-chat-model-badge-text { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.session-metadata-caret { font-size:0.7rem; opacity:0.75; flex-shrink:0; transition:transform 0.15s ease; }
+.session-metadata-dropdown[open] .session-metadata-caret { transform:rotate(180deg); }
+.session-metadata-panel { position:absolute; top:calc(100% + 6px); right:0; z-index:100; min-width:260px; max-width:min(420px, 90vw); padding:10px 12px; border-radius:10px; border:1px solid var(--border-color); background:var(--bg-surface); box-shadow:0 8px 24px rgba(0, 0, 0, 0.22); font-size:0.78rem; color:var(--text-primary); }
+.session-metadata-panel-title { font-weight:600; font-size:0.75rem; text-transform:uppercase; letter-spacing:0.04em; color:var(--text-secondary); margin-bottom:6px; padding-bottom:4px; border-bottom:1px solid var(--border-color); }
+.session-metadata-list { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; margin:0; }
+.session-metadata-list dt { color:var(--text-secondary); font-weight:500; white-space:nowrap; }
+.session-metadata-list dd { margin:0; color:var(--text-primary); word-break:break-word; font-family:var(--font-mono, monospace); font-size:0.75rem; }
 .active-chat-title form { width:100%; }
 .active-chat-title textarea { width:100%; box-sizing:border-box; min-height:64px; }
 .chat-name {

@@ -26,7 +26,7 @@ import { throttleTime, takeUntil, filter } from 'rxjs/operators';
 import { ConfirmDialogComponent, ConfirmDialogData } from '@shared/components/confirm-dialog/confirm-dialog.component';
 import { CommandConfigDialogComponent, CommandConfigDialogData } from '../command-config-dialog/command-config-dialog.component';
 import { CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult, CliAuthDialogTab } from '../cli-auth-dialog/cli-auth-dialog.component';
-import { ChatModelSelectorComponent } from '../chat-model-selector/chat-model-selector.component';
+import { ChatModelSelectorComponent, ChatSessionMetadata } from '../chat-model-selector/chat-model-selector.component';
 import { isCostCommand } from '../cost-report/cost-report.component';
 import { isDashboardCommand } from '../dashboard-report/dashboard-report.component';
 import { ChatActivity, chatActivity, IDLE_CHAT_ACTIVITY } from '../chat-activity-indicator/chat-activity-indicator.component';
@@ -345,16 +345,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       || msg.includes('provider/model is incomplete');
   }
 
-  transcriptMetadata: {
-    source?: string | null;
-    sourceDisplayName?: string | null;
-    framework?: string | null;
-    provider?: string | null;
-    model?: string | null;
-    thinkingLevel?: string | null;
-    route?: string | null;
-    gitBranch?: string | null;
-  } | null = null;
+  transcriptMetadata: ChatSessionMetadata | null = null;
   selectedRouteState: {
     vendor?: string;
     vendorDisplay?: string;
@@ -362,6 +353,57 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     thinking?: string;
   } | null = null;
   private userExplicitlyPickedModel = false;
+
+  get isThirdPartyWorkspaceChat(): boolean {
+    return Boolean(this.workspaceChat?.nativeSource);
+  }
+
+  get sessionMetadataRows(): Array<{ label: string; value: string }> {
+    const meta = this.transcriptMetadata;
+    const picked = this.selectedRouteState;
+    const isNativeChat = this.isThirdPartyWorkspaceChat;
+    const rows: Array<{ label: string; value: string }> = [];
+    const add = (label: string, value: string | null | undefined): void => {
+      const trimmed = (value || '').trim();
+      if (trimmed) rows.push({ label, value: trimmed });
+    };
+
+    const sourceDisplay = (meta?.sourceDisplayName || this.externalNativeSourceLabel || '').trim();
+    const sourceId = (meta?.source || this.workspaceChat?.nativeSource || '').trim();
+    if (sourceDisplay && sourceId && sourceDisplay.toLowerCase() !== sourceId.toLowerCase()) {
+      add('Source', `${sourceDisplay} (${sourceId})`);
+    } else {
+      add('Source', sourceDisplay || sourceId);
+    }
+
+    const model = this.userExplicitlyPickedModel
+      ? (picked?.model || meta?.model || this.workspaceChat?.model)
+      : (isNativeChat
+        ? (meta?.model || picked?.model || this.workspaceChat?.model)
+        : (picked?.model || meta?.model || this.workspaceChat?.model));
+    add('Model', model);
+
+    const provider = this.userExplicitlyPickedModel
+      ? (picked?.vendorDisplay || picked?.vendor || meta?.provider)
+      : (isNativeChat
+        ? (meta?.provider || picked?.vendorDisplay || picked?.vendor)
+        : (picked?.vendorDisplay || picked?.vendor || meta?.provider));
+    add('Provider', provider);
+
+    const thinking = this.userExplicitlyPickedModel
+      ? (picked?.thinking || meta?.thinkingLevel)
+      : (isNativeChat
+        ? (meta?.thinkingLevel || picked?.thinking)
+        : (picked?.thinking || meta?.thinkingLevel));
+    add('Thinking', thinking);
+
+    add('Framework', meta?.framework || this.workspaceChat?.framework);
+    add('Route', meta?.route || this.workspaceChat?.route);
+    add('Git branch', meta?.gitBranch);
+    add('Session ID', this.currentSession?.id || this.workspaceChat?.id);
+    add('Directory', this.workingDirectory);
+    return rows;
+  }
 
   onRouteStateChanged(state: { vendor?: string; vendorDisplay?: string; model?: string; thinking?: string }): void {
     this.selectedRouteState = state;

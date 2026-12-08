@@ -6,6 +6,17 @@ import { CommandEventData, CommandModelEntry, CommandOutcome } from '@shared/mod
 import { LocalAgentChatService } from '@shared/services/local-agent-chat.service';
 import { suggestedCliAuthProvider } from '../cli-terminal-console/cli-terminal-console.component';
 
+export interface ChatSessionMetadata {
+  source?: string | null;
+  sourceDisplayName?: string | null;
+  framework?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  thinkingLevel?: string | null;
+  route?: string | null;
+  gitBranch?: string | null;
+}
+
 /** The former configuration-dialog model picker, kept on the conversation surface. */
 @Component({
   selector: 'app-chat-model-selector',
@@ -17,7 +28,8 @@ import { suggestedCliAuthProvider } from '../cli-terminal-console/cli-terminal-c
         <select aria-label="Model vendor" data-testid="model-vendor-select"
           [ngModel]="selectedVendor" (ngModelChange)="pickVendor($event)"
           [disabled]="busy || loading || !vendors().length">
-          <option *ngIf="!vendors().length" [value]="selectedVendor">{{ modelMenu?.provider || 'No vendor available' }}</option>
+          <option *ngIf="!vendors().length" [value]="selectedVendor">{{ selectedVendorDisplay() || modelMenu?.provider || 'No vendor available' }}</option>
+          <option *ngIf="vendors().length && selectedVendor && !vendorListed()" [value]="selectedVendor">{{ selectedVendorDisplay() }}</option>
           <option *ngFor="let vendor of vendors(); trackBy: byVendor" [value]="vendor.vendor">{{ vendor.display || vendor.vendor }}</option>
         </select>
       </label>
@@ -34,7 +46,8 @@ import { suggestedCliAuthProvider } from '../cli-terminal-console/cli-terminal-c
         <select aria-label="Thinking effort" data-testid="chat-thinking-select"
           [ngModel]="thinkingChoice" (ngModelChange)="selectThinking($event)"
           [disabled]="busy || loading || !thinkingMenu?.supported || selectedVendor !== currentVendor()">
-          <option *ngIf="!thinkingMenu?.thinkingOptions?.length" value="">{{ loading ? 'Loading…' : 'Not offered' }}</option>
+          <option *ngIf="!thinkingMenu?.thinkingOptions?.length && !thinkingChoice" value="">{{ loading ? 'Loading…' : 'Not offered' }}</option>
+          <option *ngIf="thinkingChoice && !thinkingListed()" [value]="thinkingChoice">{{ thinkingChoice }}</option>
           <option *ngFor="let option of thinkingMenu?.thinkingOptions; trackBy: byValue" [value]="option.value">{{ option.label }}</option>
         </select>
       </label>
@@ -80,6 +93,10 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   @Input() active = true;
   /** Only this conversation's outcomes; never the shared cross-pane command bus. */
   @Input() outcome: CommandOutcome | null = null;
+  /** Session metadata read from the active conversation transcript (including 3rd-party vendor sessions). */
+  @Input() sessionMetadata: ChatSessionMetadata | null = null;
+  /** True when viewing a 3rd-party vendor session (e.g. Claude Code, Codex, Gemini, OpenCode, Agy, Pi). */
+  @Input() isThirdPartySession = false;
   @Output() modelSelected = new EventEmitter<string>();
   @Output() thinkingSelected = new EventEmitter<string>();
   @Output() authRequested = new EventEmitter<string>();
@@ -94,6 +111,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   loading = false;
   loadError: string | null = null;
   private pendingRefresh = false;
+  private userBrowsedVendor = false;
   private request?: Subscription;
   private pollRequest?: Subscription;
   private pollTimer?: ReturnType<typeof setInterval>;
@@ -120,6 +138,8 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
       this.thinkingChoice = '';
       this.selectedVendor = '';
       this.modelChoice = '';
+      this.userBrowsedVendor = false;
+      this.applyThirdPartyMetadata();
       if (this.active) {
         this.pendingRefresh = false;
         this.refreshModels();
@@ -140,6 +160,18 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
         this.loading = false;
         this.applyMenu(this.outcome.data);
       }
+    }
+    if (changes['sessionMetadata'] || changes['isThirdPartySession']) {
+      if (!this.isThirdPartySession) {
+        this.userBrowsedVendor = false;
+        if (this.modelMenu) {
+          this.restoreVendor();
+        }
+      } else {
+        this.applyThirdPartyMetadata();
+      }
+      this.emitRouteState();
+      this.cdr.markForCheck();
     }
   }
 
@@ -167,6 +199,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
         this.applyMenu(snapshot.model);
         this.thinkingMenu = snapshot.thinking ?? null;
         this.thinkingChoice = snapshot.thinking?.currentThinking ?? '';
+        this.applyThirdPartyMetadata();
         this.emitRouteState();
         this.cdr.markForCheck();
       },
@@ -179,7 +212,24 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
 
   models(): CommandModelEntry[] { return this.modelMenu?.models ?? []; }
   vendors(): { vendor: string; display?: string; current?: boolean }[] { return this.modelMenu?.vendors ?? []; }
+  vendorListed(): boolean { return this.vendors().some(v => v.vendor === this.selectedVendor); }
+  thinkingListed(): boolean {
+    return Boolean(this.thinkingMenu?.thinkingOptions?.some(option => option.value === this.thinkingChoice));
+  }
+  selectedVendorDisplay(): string {
+    const listed = this.vendors().find(v => v.vendor === this.selectedVendor);
+    if (listed) return listed.display || listed.vendor;
+    if (this.isThirdPartyMetadataActive()) {
+      const resolved = this.resolveThirdPartyVendor();
+      if (resolved) return resolved.display;
+    }
+    return this.selectedVendor;
+  }
   currentModel(): string {
+    if (this.isThirdPartyMetadataActive()) {
+      const metaModel = (this.sessionMetadata?.model || '').trim();
+      if (metaModel) return metaModel;
+    }
     return this.models().find(model => model.current)?.id
       || (this.selectedVendor === this.currentVendor() ? this.modelMenu?.currentModel : '') || '';
   }
@@ -188,6 +238,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   /** Browsing vendors uses the existing quiet HTTP snapshot, not a chat turn. */
   pickVendor(vendor: string): void {
     if (this.busy || this.loading || vendor === this.selectedVendor) return;
+    this.userBrowsedVendor = true;
     this.selectedVendor = vendor;
     this.fetchModels(vendor);
   }
@@ -212,6 +263,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
     if (!modelId || this.busy || this.loading || !this.models().some(model => model.id === modelId)) return;
     // Native frameworks are vendors too: "<framework>:<model>" switches the chat's framework.
     const browsingOtherVendor = this.selectedVendor && this.selectedVendor !== this.currentVendor();
+    this.userBrowsedVendor = true;
     this.modelChoice = modelId;
     this.emitRouteState();
     this.modelSelected.emit(browsingOtherVendor ? this.selectedVendor + ':' + modelId : modelId);
@@ -221,6 +273,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
     if (this.busy || this.loading || !this.thinkingMenu?.supported
       || this.selectedVendor !== this.currentVendor()
       || !this.thinkingMenu.thinkingOptions?.some(option => option.value === value)) return;
+    this.userBrowsedVendor = true;
     this.thinkingChoice = value;
     this.emitRouteState();
     this.thinkingSelected.emit(value);
@@ -231,6 +284,49 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
       || this.modelMenu?.currentVendor || this.modelMenu?.provider || '';
   }
 
+  private isThirdPartyMetadataActive(): boolean {
+    return this.isThirdPartySession && !this.userBrowsedVendor && !!this.sessionMetadata;
+  }
+
+  private resolveThirdPartyVendor(): { id: string; display: string } | null {
+    const meta = this.sessionMetadata;
+    if (!meta) return null;
+    const candidates = [meta.source, meta.provider, meta.framework]
+      .map(v => (v || '').trim())
+      .filter(v => v.length > 0 && v.toLowerCase() !== 'kompile');
+    if (!candidates.length) return null;
+    const existing = this.vendors();
+    for (const candidate of candidates) {
+      const lower = candidate.toLowerCase();
+      const exact = existing.find(v =>
+        v.vendor.toLowerCase() === lower
+        || (v.display || '').toLowerCase() === lower);
+      if (exact) {
+        return { id: exact.vendor, display: exact.display || exact.vendor };
+      }
+    }
+    const id = candidates[0];
+    const display = (meta.sourceDisplayName || '').trim() || id;
+    return { id, display };
+  }
+
+  private applyThirdPartyMetadata(): void {
+    if (!this.isThirdPartyMetadataActive()) return;
+    const meta = this.sessionMetadata!;
+    const resolvedVendor = this.resolveThirdPartyVendor();
+    if (resolvedVendor) {
+      this.selectedVendor = resolvedVendor.id;
+    }
+    const metaModel = (meta.model || '').trim();
+    if (metaModel) {
+      this.modelChoice = metaModel;
+    }
+    const metaThinking = (meta.thinkingLevel || '').trim();
+    if (metaThinking) {
+      this.thinkingChoice = metaThinking;
+    }
+  }
+
   private emitRouteState(): void {
     const vendor = this.selectedVendor || this.currentVendor() || undefined;
     const vendorEntry = this.vendors().find(v => v.vendor === vendor);
@@ -239,7 +335,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
     if (vendor || model || thinking) {
       this.routeChanged.emit({
         vendor,
-        vendorDisplay: vendorEntry?.display || vendor,
+        vendorDisplay: vendorEntry?.display || this.selectedVendorDisplay() || vendor,
         model,
         thinking
       });
@@ -250,6 +346,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
     this.modelMenu = menu;
     this.selectedVendor = vendor || menu.vendor || this.currentVendor();
     this.modelChoice = this.currentModel();
+    this.applyThirdPartyMetadata();
     this.emitRouteState();
   }
 
@@ -257,6 +354,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
     this.selectedVendor = this.modelMenu?.vendor || this.currentVendor();
     this.modelChoice = this.currentModel();
     this.thinkingChoice = this.thinkingMenu?.currentThinking ?? '';
+    this.applyThirdPartyMetadata();
   }
 
   private fetchModels(vendor?: string): void {
@@ -275,6 +373,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
           this.applyMenu(snapshot.model, vendor);
           this.thinkingMenu = snapshot.thinking ?? null;
           this.thinkingChoice = snapshot.thinking?.currentThinking ?? '';
+          this.applyThirdPartyMetadata();
           this.emitRouteState();
         }
         this.cdr.markForCheck();
