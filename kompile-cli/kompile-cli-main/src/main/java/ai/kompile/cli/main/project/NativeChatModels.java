@@ -655,6 +655,7 @@ public final class NativeChatModels {
             NativePipelinePerformanceV1.RequestTracker tracker = new NativePipelinePerformanceV1.RequestTracker(
                     selection.provider(), selection.model(), selection.protocol(),
                     schema != null, normalizedCacheKey != null, selection.config.getPromptCacheRetention());
+            tracker.setModality(attachments != null && !attachments.isEmpty() ? "image" : "text");
             DirectLlmClient.StreamResult capturedResponse = null;
             String outcome = "FAILED";
             try (DirectLlmClient client = fixture == null

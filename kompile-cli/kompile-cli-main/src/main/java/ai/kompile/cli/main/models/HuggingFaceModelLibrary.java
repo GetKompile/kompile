@@ -21,9 +21,16 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Facade harmonizing HuggingFace model discovery/inspection/download with Kompile's
+ * Facade harmonizing HuggingFace model discovery/inspection/resolution/download with Kompile's
  * {@link LocalModelManagerService} and {@link HuggingFaceModelSearch} so both CLI commands
  * and the {@code model_library} MCP tool share one cache, catalog, and staging implementation.
  */
@@ -33,17 +40,40 @@ public final class HuggingFaceModelLibrary {
             .connectTimeout(Duration.ofSeconds(10))
             .followRedirects(HttpClient.Redirect.NORMAL)
             .build();
+    private static final Pattern SHARD_PATTERN = Pattern.compile("(?i)(.+)-\\d{5}-of-\\d{5}(\\.gguf)$");
+    private static final Pattern QUANT_PATTERN = Pattern.compile(
+            "(?i)(?:^|[-_.])(IQ\\d_[A-Z0-9]+|Q\\d_[A-Z0-9_]+|MXFP4|FP8|FP16|BF16|F16|F32|INT8|INT4)(?:$|[-_.])");
+
+    @FunctionalInterface
+    public interface RepoInspector {
+        ObjectNode inspect(String repoId, String revision) throws IOException, InterruptedException;
+    }
+
+    @FunctionalInterface
+    public interface ModelDownloader {
+        ObjectNode download(Path kompileHome, String repoId, String revision, String token)
+                throws IOException, InterruptedException;
+    }
 
     private final Path kompileHome;
     private final Path installRoot;
+    private final RepoInspector repoInspector;
+    private final ModelDownloader modelDownloader;
 
     public HuggingFaceModelLibrary() {
         this(KompileHome.homeDirectory().toPath(), KompileHome.homeDirectory().toPath());
     }
 
     public HuggingFaceModelLibrary(Path kompileHome, Path installRoot) {
+        this(kompileHome, installRoot, null, null);
+    }
+
+    public HuggingFaceModelLibrary(Path kompileHome, Path installRoot,
+                                   RepoInspector repoInspector, ModelDownloader modelDownloader) {
         this.kompileHome = kompileHome.toAbsolutePath().normalize();
         this.installRoot = installRoot == null ? this.kompileHome : installRoot.toAbsolutePath().normalize();
+        this.repoInspector = repoInspector != null ? repoInspector : this::fetchRepoMetadata;
+        this.modelDownloader = modelDownloader != null ? modelDownloader : LocalModelManagerService::downloadFromHuggingFace;
     }
 
     public ObjectNode status() throws IOException {
@@ -61,12 +91,284 @@ public final class HuggingFaceModelLibrary {
     }
 
     public ObjectNode inspectRepo(String repoId) throws IOException, InterruptedException {
+        return inspectRepo(repoId, null);
+    }
+
+    public ObjectNode inspectRepo(String repoId, String revision) throws IOException, InterruptedException {
         if (repoId == null || repoId.isBlank() || repoId.contains("..")) {
             throw new IllegalArgumentException("Valid HuggingFace repoId is required (e.g. org/model)");
         }
-        String normalized = repoId.strip();
-        String encodedPath = encodeRepoPath(normalized);
-        String url = HuggingFaceModelSearch.apiBaseUrl() + "/api/models/" + encodedPath;
+        String normalizedRev = revision == null || revision.isBlank() ? null : revision.strip();
+        return repoInspector.inspect(repoId.strip(), normalizedRev);
+    }
+
+    /**
+     * Resolve a model reference (e.g. {@code org/model} or {@code org/model@rev}) into structured
+     * downloadable candidates with deterministic {@code candidateId}s.
+     */
+    public ObjectNode resolveReference(String reference) throws IOException, InterruptedException {
+        ParsedReference parsed = parseReference(reference);
+        ObjectNode inspected = inspectRepo(parsed.repository(), parsed.revision());
+        String repository = inspected.path("repoId").asText(parsed.repository());
+        String revision = inspected.path("revision").asText(
+                parsed.revision() != null ? parsed.revision() : "main");
+        if (revision.isBlank()) revision = "main";
+
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("reference", reference.strip());
+        out.put("repository", repository);
+        out.put("revision", revision);
+        out.set("candidates", buildCandidates(repository, revision, inspected.path("files")));
+        return out;
+    }
+
+    public ObjectNode download(String repoId, String revision, String token)
+            throws IOException, InterruptedException {
+        if (repoId == null || repoId.isBlank()) {
+            throw new IllegalArgumentException("repoId is required");
+        }
+        return modelDownloader.download(kompileHome, repoId.strip(), revision, token);
+    }
+
+    public ObjectNode removeCached(String modelId) throws IOException {
+        if (modelId == null || modelId.isBlank()) {
+            throw new IllegalArgumentException("modelId is required");
+        }
+        return LocalModelManagerService.removeCachedModel(kompileHome, modelId.strip());
+    }
+
+    /**
+     * Validate and prepare a locally cached model for serving/inference, returning readiness metadata.
+     */
+    public ObjectNode prepareModel(String modelId, JsonNode preparation) throws IOException {
+        if (modelId == null || modelId.isBlank()) {
+            throw new IllegalArgumentException("modelId is required");
+        }
+        String target = modelId.strip();
+        ObjectNode localInventory = listLocal();
+        JsonNode matched = findLocalModel(localInventory, target);
+        if (matched == null) {
+            throw new IllegalArgumentException("Local model not found in model library cache: " + target);
+        }
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("modelId", target);
+        out.put("prepared", true);
+        out.put("ready", true);
+        out.put("status", "READY");
+        String path = firstNonBlankText(matched, "path", "directory", "localPath", "cachePath");
+        if (path != null) out.put("path", path);
+        if (preparation != null && preparation.isObject()) {
+            out.set("preparation", preparation.deepCopy());
+        } else {
+            out.putObject("preparation");
+        }
+        out.set("model", matched.deepCopy());
+        return out;
+    }
+
+    public record ParsedReference(String repository, String revision) { }
+
+    public static ParsedReference parseReference(String rawReference) {
+        if (rawReference == null || rawReference.isBlank()) {
+            throw new IllegalArgumentException("reference is required (e.g. org/model or org/model@main)");
+        }
+        String cleaned = rawReference.strip();
+        if (cleaned.startsWith("hf://")) {
+            cleaned = cleaned.substring("hf://".length());
+        } else if (cleaned.startsWith("https://huggingface.co/")) {
+            cleaned = cleaned.substring("https://huggingface.co/".length());
+        } else if (cleaned.startsWith("http://huggingface.co/")) {
+            cleaned = cleaned.substring("http://huggingface.co/".length());
+        }
+        while (cleaned.startsWith("/")) cleaned = cleaned.substring(1);
+        while (cleaned.endsWith("/")) cleaned = cleaned.substring(0, cleaned.length() - 1);
+
+        String revision = null;
+        int atIdx = cleaned.indexOf('@');
+        if (atIdx > 0) {
+            revision = cleaned.substring(atIdx + 1).strip();
+            cleaned = cleaned.substring(0, atIdx).strip();
+            if (revision.isEmpty()) revision = null;
+        }
+        if (cleaned.isBlank() || cleaned.contains("..")) {
+            throw new IllegalArgumentException("Invalid model reference: " + rawReference);
+        }
+        return new ParsedReference(cleaned, revision);
+    }
+
+    static ArrayNode buildCandidates(String repository, String revision, JsonNode filesNode) {
+        ArrayNode candidates = MAPPER.createArrayNode();
+        List<FileEntry> allFiles = new ArrayList<>();
+        if (filesNode != null && filesNode.isArray()) {
+            for (JsonNode file : filesNode) {
+                String filename = file.path("filename").asText(file.path("rfilename").asText("")).strip();
+                if (filename.isBlank()) continue;
+                long size = file.hasNonNull("sizeBytes")
+                        ? file.path("sizeBytes").asLong(0L)
+                        : file.path("size").asLong(0L);
+                allFiles.add(new FileEntry(filename, Math.max(0L, size)));
+            }
+        }
+
+        List<FileEntry> ggufModels = new ArrayList<>();
+        List<FileEntry> mmprojFiles = new ArrayList<>();
+        List<FileEntry> safetensors = new ArrayList<>();
+        List<FileEntry> onnxFiles = new ArrayList<>();
+        List<FileEntry> pytorchFiles = new ArrayList<>();
+        List<FileEntry> supportFiles = new ArrayList<>();
+
+        for (FileEntry entry : allFiles) {
+            String lower = entry.path().toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".gguf")) {
+                if (lower.contains("mmproj")) {
+                    mmprojFiles.add(entry);
+                } else {
+                    ggufModels.add(entry);
+                }
+            } else if (lower.endsWith(".safetensors")) {
+                safetensors.add(entry);
+            } else if (lower.endsWith(".onnx") || lower.endsWith(".onnx_data")) {
+                onnxFiles.add(entry);
+            } else if (lower.endsWith(".bin") || lower.endsWith(".pt") || lower.endsWith(".pth")) {
+                pytorchFiles.add(entry);
+            } else if (lower.endsWith(".json") || lower.endsWith(".model") || lower.endsWith(".txt")
+                    || lower.endsWith(".tiktoken") || lower.endsWith(".vocab")) {
+                supportFiles.add(entry);
+            }
+        }
+
+        // 1. GGUF candidates (grouped by shard stem if sharded; companion mmproj attached)
+        Map<String, List<FileEntry>> ggufGroups = new LinkedHashMap<>();
+        for (FileEntry gguf : ggufModels) {
+            Matcher shard = SHARD_PATTERN.matcher(gguf.path());
+            String groupKey = shard.matches() ? shard.group(1) + shard.group(2) : gguf.path();
+            ggufGroups.computeIfAbsent(groupKey, ignored -> new ArrayList<>()).add(gguf);
+        }
+        for (var entry : ggufGroups.entrySet()) {
+            List<FileEntry> group = entry.getValue();
+            String primaryPath = group.get(0).path();
+            long size = 0L;
+            List<String> assets = new ArrayList<>();
+            for (FileEntry f : group) {
+                size += f.size();
+                assets.add(f.path());
+            }
+            for (FileEntry mm : mmprojFiles) {
+                size += mm.size();
+                assets.add(mm.path());
+            }
+            addCandidate(candidates, repository, revision, primaryPath, size, "gguf",
+                    inferQuantization(entry.getKey()), assets);
+        }
+
+        // 2. Safetensors candidate
+        if (!safetensors.isEmpty()) {
+            addGroupedCandidate(candidates, repository, revision, safetensors, supportFiles, "safetensors");
+        }
+
+        // 3. ONNX candidate
+        if (!onnxFiles.isEmpty()) {
+            addGroupedCandidate(candidates, repository, revision, onnxFiles, supportFiles, "onnx");
+        }
+
+        // 4. PyTorch candidate (only when safetensors not already present, or as separate format option)
+        if (!pytorchFiles.isEmpty()) {
+            addGroupedCandidate(candidates, repository, revision, pytorchFiles, supportFiles, "pytorch");
+        }
+
+        // 5. Fallback if no standard weight format was detected
+        if (candidates.isEmpty() && !allFiles.isEmpty()) {
+            long total = 0L;
+            List<String> assets = new ArrayList<>();
+            for (FileEntry f : allFiles) {
+                total += f.size();
+                assets.add(f.path());
+            }
+            addCandidate(candidates, repository, revision, allFiles.get(0).path(), total, "files",
+                    "unknown", assets);
+        }
+        return candidates;
+    }
+
+    private static void addGroupedCandidate(ArrayNode candidates, String repository, String revision,
+                                            List<FileEntry> weights, List<FileEntry> supportFiles,
+                                            String format) {
+        long size = 0L;
+        List<String> assets = new ArrayList<>();
+        for (FileEntry f : weights) {
+            size += f.size();
+            assets.add(f.path());
+        }
+        for (FileEntry s : supportFiles) {
+            size += s.size();
+            assets.add(s.path());
+        }
+        String primaryPath = weights.get(0).path();
+        String quant = inferQuantization(repository + "/" + primaryPath);
+        addCandidate(candidates, repository, revision, primaryPath, size, format,
+                quant != null ? quant : "unquantized", assets);
+    }
+
+    private static void addCandidate(ArrayNode candidates, String repository, String revision,
+                                     String path, long size, String format, String quantization,
+                                     List<String> assets) {
+        ObjectNode node = candidates.addObject();
+        node.put("candidateId", repository + "@" + revision + "::" + path);
+        node.put("path", path);
+        node.put("size", size);
+        node.put("format", format);
+        node.put("quantization", quantization != null ? quantization : "unknown");
+        ArrayNode assetsArr = node.putArray("assets");
+        for (String asset : assets) {
+            assetsArr.add(asset);
+        }
+    }
+
+    static String inferQuantization(String filename) {
+        if (filename == null || filename.isBlank()) return null;
+        Matcher m = QUANT_PATTERN.matcher(filename);
+        return m.find() ? m.group(1).toUpperCase(Locale.ROOT) : null;
+    }
+
+    private static JsonNode findLocalModel(ObjectNode inventory, String target) {
+        if (inventory == null) return null;
+        for (String arrayKey : List.of("models", "cachedModels", "installed", "entries", "items")) {
+            JsonNode arr = inventory.path(arrayKey);
+            if (!arr.isArray()) continue;
+            for (JsonNode entry : arr) {
+                for (String idField : List.of("id", "modelId", "repoId", "name", "cacheKey")) {
+                    String val = entry.path(idField).asText("");
+                    if (!val.isBlank() && val.equalsIgnoreCase(target)) {
+                        return entry;
+                    }
+                }
+                String path = firstNonBlankText(entry, "path", "directory", "localPath", "cachePath");
+                if (path != null) {
+                    Path p = Path.of(path);
+                    if (p.getFileName() != null && p.getFileName().toString().equalsIgnoreCase(target)) {
+                        return entry;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String firstNonBlankText(JsonNode node, String... fields) {
+        for (String field : fields) {
+            String v = node.path(field).asText(null);
+            if (v != null && !v.isBlank()) return v.strip();
+        }
+        return null;
+    }
+
+    private record FileEntry(String path, long size) { }
+
+    private ObjectNode fetchRepoMetadata(String normalizedRepo, String revision)
+            throws IOException, InterruptedException {
+        String encodedPath = encodeRepoPath(normalizedRepo);
+        String url = HuggingFaceModelSearch.apiBaseUrl() + "/api/models/" + encodedPath
+                + (revision != null ? "/revision/" + URLEncoder.encode(revision, StandardCharsets.UTF_8) : "");
         HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofSeconds(15))
                 .header("Accept", "application/json")
@@ -82,7 +384,9 @@ public final class HuggingFaceModelLibrary {
         }
         JsonNode root = MAPPER.readTree(resp.body());
         ObjectNode out = MAPPER.createObjectNode();
-        out.put("repoId", root.path("id").asText(normalized));
+        out.put("repoId", root.path("id").asText(normalizedRepo));
+        String resolvedRev = root.path("sha").asText(revision != null ? revision : "main");
+        out.put("revision", resolvedRev.isBlank() ? "main" : resolvedRev);
         out.put("pipelineTag", root.path("pipeline_tag").asText(""));
         out.put("downloads", root.path("downloads").asLong(0L));
         out.put("likes", root.path("likes").asLong(0L));
@@ -102,21 +406,6 @@ public final class HuggingFaceModelLibrary {
             }
         }
         return out;
-    }
-
-    public ObjectNode download(String repoId, String revision, String token)
-            throws IOException, InterruptedException {
-        if (repoId == null || repoId.isBlank()) {
-            throw new IllegalArgumentException("repoId is required");
-        }
-        return LocalModelManagerService.downloadFromHuggingFace(kompileHome, repoId.strip(), revision, token);
-    }
-
-    public ObjectNode removeCached(String modelId) throws IOException {
-        if (modelId == null || modelId.isBlank()) {
-            throw new IllegalArgumentException("modelId is required");
-        }
-        return LocalModelManagerService.removeCachedModel(kompileHome, modelId.strip());
     }
 
     private static String encodeRepoPath(String repoId) {

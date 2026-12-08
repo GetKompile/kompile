@@ -161,7 +161,7 @@ public final class PipelineDefinitionValidator {
         boundedInteger(processor, "maxInputChars", 1_000, 10_000_000, errors);
         boundedInteger(processor, "maxResponseChars", 1_000, 20_000_000, errors);
         boundedInteger(processor, "maxImageBytes", 65_536, 33_554_432, errors);
-        boundedInteger(processor, "maxImageDimension", 64, 16_384, errors);
+        boundedIntegerOrZero(processor, "maxImageDimension", 64, 16_384, errors);
         boundedInteger(processor, "pdfRenderDpi", 72, 300, errors);
         boundedInteger(processor, "pageBatchSize", 1, 20, errors);
         boundedInteger(processor, "maxPages", 1, Integer.MAX_VALUE, errors);
@@ -237,6 +237,17 @@ public final class PipelineDefinitionValidator {
             if (value < min || value > max) throw new NumberFormatException();
         } catch (NumberFormatException invalid) {
             errors.add("CHAT_MODEL " + key + " must be an integer between " + min + " and " + max);
+        }
+    }
+
+    private static void boundedIntegerOrZero(Map<String, Object> options, String key, long min, long max,
+                                             List<String> errors) {
+        if (!options.containsKey(key)) return;
+        try {
+            long value = Long.parseLong(String.valueOf(options.get(key)));
+            if (value != 0L && (value < min || value > max)) throw new NumberFormatException();
+        } catch (NumberFormatException invalid) {
+            errors.add("CHAT_MODEL " + key + " must be 0 (disabled) or an integer between " + min + " and " + max);
         }
     }
 

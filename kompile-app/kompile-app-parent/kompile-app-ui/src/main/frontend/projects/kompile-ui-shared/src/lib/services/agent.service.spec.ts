@@ -199,6 +199,32 @@ describe('AgentService', () => {
       expect(service.harnessCommands[2].description).toBe('');
     });
 
+    it('emits valid usageAlarms from harness capabilities and ignores malformed entries', () => {
+      let received: any[] = [];
+      service.usageAlarms$.subscribe(alarms => received = alarms);
+      service.getChatHarnessAgents().subscribe();
+      httpMock.expectOne(r => r.url.endsWith('/agents/chat/capabilities')).flush({
+        available: true, status: 'ready', personas: [], usageAlarms: [
+          {
+            id: 'QUOTA_BURN_REGRESSION|claude:aa|claude-opus-5-5|5-hour window|2026-W50',
+            severity: 'CRITICAL',
+            kind: 'QUOTA_BURN_REGRESSION',
+            provider: 'claude',
+            baselineValue: 1.0,
+            currentValue: 1.8,
+            ratio: 1.8,
+            unit: '%/$',
+            summary: 'claude 5-hour window: quota drain +80% WoW on claude-opus-5-5'
+          },
+          { id: '', summary: 'ignored blank id' },
+          null
+        ]
+      });
+      expect(received.length).toBe(1);
+      expect(received[0].severity).toBe('CRITICAL');
+      expect(service.usageAlarms.length).toBe(1);
+    });
+
     it('maps CLI harness personas and forwards project/refresh selectors', () => {
       service.getChatHarnessAgents(true, '/workspace/project').subscribe(agents => {
         expect(agents.length).toBe(2);

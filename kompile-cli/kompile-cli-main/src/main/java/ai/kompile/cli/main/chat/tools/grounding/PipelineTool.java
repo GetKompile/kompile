@@ -220,10 +220,12 @@ public final class PipelineTool implements CliTool {
                 .put("description", "Structured output schema; only eligible native routes can execute json_schema.");
         chatProperties.putObject("credentialName").put("type", "string")
                 .put("description", "Optional named credential in host auth store for this CHAT_MODEL request.");
-        for (String key : List.of("maxInputChars", "maxResponseChars", "maxImageBytes", "maxImageDimension",
+        for (String key : List.of("maxInputChars", "maxResponseChars", "maxImageBytes",
                 "pdfRenderDpi", "pageBatchSize", "maxPages", "timeoutMinutes")) {
             chatProperties.putObject(key).put("type", "integer").put("minimum", 1);
         }
+        chatProperties.putObject("maxImageDimension").put("type", "integer").put("minimum", 0).put("maximum", 16_384)
+                .put("description", "Optional maximum image width/height in pixels before upload; 0 disables client-side resize, or 64..16384.");
         chatProperties.putObject("pageRange").put("type", "string")
                 .put("description", "Optional inclusive PDF pages, for example 7-9 or 1-3,5; bounds are validated against the source PDF before inference.");
         chatProcessor.putArray("required").add("type");
@@ -352,6 +354,18 @@ public final class PipelineTool implements CliTool {
                 .put("description", "status: optional zero-based character cursor for paging streamed CHAT_MODEL output without loss.");
         properties.putObject("streamMaxChars").put("type", "integer").put("minimum", 1).put("maximum", 1_048_576)
                 .put("description", "status: optional maximum characters returned in streaming.streamChunk per page (default 65536).");
+        ObjectNode budgetSchema = properties.putObject("budget");
+        budgetSchema.put("type", "object")
+                .put("description", "preflight: optional v1 request budget contract ({schemaVersion: 1, maxImages, maxTransportBytes, headroomPercent, reasoningTokens, ocrTokensPerMegapixel, contextTokens?, outputTokens?}).");
+        ObjectNode budgetProps = budgetSchema.putObject("properties");
+        budgetProps.putObject("schemaVersion").put("type", "integer").put("minimum", 1).put("maximum", 1);
+        budgetProps.putObject("maxImages").put("type", "integer").put("minimum", 1);
+        budgetProps.putObject("maxTransportBytes").put("type", "integer").put("minimum", 1);
+        budgetProps.putObject("headroomPercent").put("type", "number").put("minimum", 0).put("maximum", 99);
+        budgetProps.putObject("reasoningTokens").put("type", "integer").put("minimum", 0);
+        budgetProps.putObject("ocrTokensPerMegapixel").put("type", "number").put("exclusiveMinimum", 0);
+        budgetProps.putObject("contextTokens").put("type", "integer").put("minimum", 1);
+        budgetProps.putObject("outputTokens").put("type", "integer").put("minimum", 1);
         properties.putObject("actor").put("type", "string");
         properties.putObject("provider").put("type", "string")
                 .put("description", "list_models/capabilities: native provider selector (codex, claude, gemini, custom or registered id); omitted uses configured native chat.");
@@ -1424,13 +1438,14 @@ public final class PipelineTool implements CliTool {
         requireValid(raw);
         Map<String, Object> input = object(params, "input");
         Map<String, Object> runtime = object(params, "modelRuntime");
+        Map<String, Object> budget = object(params, "budget");
         UnifiedPipelineDefinition prepared = prepare(root, raw, input, runtime, registration, false);
         if (!PipelineDefinitionValidator.isChatModel(prepared)) {
             throw new IllegalArgumentException("preflight currently supports CHAT_MODEL pipelines");
         }
         return product
-                ? ChatModelPipelineRunner.preflightProductBudget(root, prepared, input)
-                : ChatModelPipelineRunner.preflightBudget(root, prepared, input);
+                ? ChatModelPipelineRunner.preflightProductBudget(root, prepared, input, budget)
+                : ChatModelPipelineRunner.preflightBudget(root, prepared, input, budget);
     }
 
     private Long optionalStreamCursor(JsonNode params) {
@@ -1617,7 +1632,7 @@ public final class PipelineTool implements CliTool {
         private long streamGeneration = 1L;
         private long streamStart = 0L;
         private long streamEnd = 0L;
-        private final PipelineTokenUsage tokenUsage = new PipelineTokenUsage();
+        private final PipelineTokenUsage tokenUsage;
         private final NativePipelinePerformanceV1 performanceV1 = new NativePipelinePerformanceV1();
 
         private RunState(String runId, String pipelineId, long version, boolean host) {
@@ -1625,6 +1640,7 @@ public final class PipelineTool implements CliTool {
             this.pipelineId = pipelineId;
             this.version = version;
             this.host = host;
+            this.tokenUsage = new PipelineTokenUsage(runId);
         }
 
         private boolean hostTerminationConfirmed() {
@@ -1645,7 +1661,12 @@ public final class PipelineTool implements CliTool {
 
         private void recordCallTelemetry(DirectLlmClient.StreamResult result,
                                          NativePipelinePerformanceV1.RequestTracker tracker) {
-            tokenUsage.record(result);
+            tokenUsage.record(
+                    result,
+                    tracker != null ? tracker.provider() : null,
+                    tracker != null ? tracker.model() : null,
+                    tracker != null ? tracker.stage() : null,
+                    tracker != null ? tracker.modality() : null);
             performanceV1.record(tracker);
         }
 
@@ -1725,7 +1746,7 @@ public final class PipelineTool implements CliTool {
                         nextCursor = sliceEnd;
                     }
                 }
-                streaming.put("generation", generation);
+                streaming.put("generation", String.valueOf(generation));
                 streaming.put("streamStart", startOffset);
                 streaming.put("streamEnd", endOffset);
                 streaming.put("terminal", isTerminal);
@@ -1740,11 +1761,13 @@ public final class PipelineTool implements CliTool {
                 result.put("streaming", Map.copyOf(streaming));
             }
             if (tokenUsage.hasObservations()) {
-                result.put("tokenUsage", tokenUsage.toMap());
+                result.put("tokenUsage", tokenUsage.toCallsList());
+                result.put("tokenUsageSummary", tokenUsage.toMap());
                 result.put("usageTruncated", tokenUsage.usageTruncated());
             }
             if (performanceV1.hasObservations()) {
-                result.put("performanceV1", performanceV1.toMap());
+                boolean failedOrCancelled = "FAILED".equals(status) || "CANCELLED".equals(status);
+                result.put("performanceV1", performanceV1.toMap(isTerminal, failedOrCancelled));
             }
             if (host) {
                 result.put("execution", "CHAT_MODEL");

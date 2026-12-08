@@ -1273,5 +1273,41 @@ describe('UnifiedChat session configuration modal', () => {
       expect(component.userInput).toBe('Draft in progress');
       expect(component.pendingAttachments).toBe(attachments);
     });
+
+    it('renders week-over-week usage regression alarms banner, runs /cost alarms, and persists dismissal', () => {
+      localStorage.removeItem('kompile.chat.usage-alarms.dismissed');
+      fixture.detectChanges();
+      const sent: string[] = [];
+      spyOn(component, 'sendMessage').and.callFake(() => {
+        sent.push(component.userInput);
+        return Promise.resolve();
+      });
+      component.selectedAgent = { id: 'coder', name: 'Coder' } as any;
+      component.usageAlarms = [{
+        id: 'QUOTA_BURN_REGRESSION|claude:aa|claude-opus-5-5|5-hour window|2026-W50',
+        severity: 'CRITICAL',
+        kind: 'QUOTA_BURN_REGRESSION',
+        provider: 'claude',
+        baselineValue: 1.0,
+        currentValue: 1.8,
+        ratio: 1.8,
+        unit: '%/$',
+        summary: 'claude 5-hour window: quota drain +80% WoW on claude-opus-5-5'
+      }];
+      render();
+
+      const banner: HTMLElement | null = fixture.nativeElement.querySelector('[data-testid="usage-regression-banner"]');
+      expect(banner).not.toBeNull();
+      expect(banner!.classList).toContain('critical');
+      expect(banner!.textContent).toContain('quota drain +80% WoW');
+
+      (banner!.querySelector('[data-testid="usage-alarm-all-btn"]') as HTMLButtonElement).click();
+      expect(sent).toEqual(['/cost alarms']);
+
+      (banner!.querySelector('[data-testid="usage-alarm-dismiss-all"]') as HTMLButtonElement).click();
+      render();
+      expect(fixture.nativeElement.querySelector('[data-testid="usage-regression-banner"]')).toBeNull();
+      localStorage.removeItem('kompile.chat.usage-alarms.dismissed');
+    });
   });
 });

@@ -8,6 +8,7 @@ package ai.kompile.cli.main.project;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,10 +18,13 @@ import java.util.Map;
  *
  * <p>Each {@link RequestTracker} is attached to a {@link DirectLlmClient} (and propagated into
  * the isolated client created inside {@link DirectLlmClient#streamOneShotJson}) so strict-JSON
- * calls record the same transport, TTFT, throughput, and cache-control metrics as {@code streamChat}.</p>
+ * calls record the same transport, TTFT, throughput, stream diagnostics, and cache-control
+ * metrics as {@code streamChat}.</p>
  */
 public final class NativePipelinePerformanceV1 {
     public static final int SCHEMA_VERSION = 1;
+    public static final String SCOPE_CLIENT_OBSERVED = "client_observed";
+    public static final String PROVIDER_INTERNALS_UNOBSERVED = "unobserved";
     private static final int MAX_RECORDED_CALLS = 64;
 
     private final long runStartedAtMillis = System.currentTimeMillis();
@@ -34,7 +38,11 @@ public final class NativePipelinePerformanceV1 {
     private long totalCallDurationMs;
     private long totalStreamedChars;
     private long totalStreamedChunks;
+    private long totalCallbackCount;
     private Long firstTtftMs;
+    private long firstDeltaNanos;
+    private long lastDeltaNanos;
+    private boolean allTerminalEventsSeen = true;
     private boolean jsonSchemaUsed;
     private boolean promptCacheKeyUsed;
     private String promptCacheRetention;
@@ -53,10 +61,15 @@ public final class NativePipelinePerformanceV1 {
         private final String promptCacheRetention;
         private final long startedAtMillis = System.currentTimeMillis();
         private final long startNanos = System.nanoTime();
+        private volatile String stage = "chat";
+        private volatile String modality = "text";
         private volatile long firstTokenNanos;
+        private volatile long lastTokenNanos;
         private volatile long endNanos;
         private volatile long streamedChars;
         private volatile long streamedChunks;
+        private volatile long callbackCount;
+        private volatile boolean terminalEventSeen;
         private volatile int httpStatus;
         private volatile String outcome = "IN_FLIGHT";
         private volatile boolean wireRequestBuilt;
@@ -79,6 +92,18 @@ public final class NativePipelinePerformanceV1 {
             this.promptCacheRetention = promptCacheRetention;
         }
 
+        public void setStage(String stage) {
+            if (stage != null && !stage.isBlank()) {
+                this.stage = stage.strip();
+            }
+        }
+
+        public void setModality(String modality) {
+            if (modality != null && !modality.isBlank()) {
+                this.modality = "image".equalsIgnoreCase(modality.strip()) ? "image" : "text";
+            }
+        }
+
         public void recordWireRequest(boolean responseFormatSent, boolean promptCacheKeySent,
                                       String promptCacheRetentionSent) {
             this.wireRequestBuilt = true;
@@ -95,10 +120,13 @@ public final class NativePipelinePerformanceV1 {
 
         public void recordChunk(String chunk) {
             if (chunk == null || chunk.isEmpty()) return;
+            long now = System.nanoTime();
             if (firstTokenNanos == 0L) {
-                firstTokenNanos = System.nanoTime();
+                firstTokenNanos = now;
             }
+            lastTokenNanos = now;
             streamedChunks++;
+            callbackCount++;
             streamedChars += chunk.length();
         }
 
@@ -111,6 +139,7 @@ public final class NativePipelinePerformanceV1 {
                 } else if (!result.failed && this.httpStatus == 0) {
                     this.httpStatus = 200;
                 }
+                this.terminalEventSeen = result.isTerminalEventSeen();
                 this.inputTokens = Math.max(0L, result.inputTokens);
                 this.outputTokens = Math.max(0L, result.outputTokens);
                 this.cacheReadTokens = Math.max(0L, result.cacheReadTokens);
@@ -118,12 +147,19 @@ public final class NativePipelinePerformanceV1 {
             }
         }
 
+        public String provider() { return provider; }
+        public String model() { return model; }
+        public String protocol() { return protocol; }
+        public String stage() { return stage; }
+        public String modality() { return modality; }
         public boolean wireRequestBuilt() { return wireRequestBuilt; }
         public boolean responseFormatSent() { return responseFormatSent; }
         public boolean promptCacheKeySent() { return promptCacheKeySent; }
         public String promptCacheRetentionSent() { return promptCacheRetentionSent; }
         public long streamedChars() { return streamedChars; }
         public long streamedChunks() { return streamedChunks; }
+        public long callbackCount() { return callbackCount; }
+        public boolean terminalEventSeen() { return terminalEventSeen; }
         public int httpStatus() { return httpStatus; }
         public String outcome() { return outcome; }
 
@@ -141,12 +177,16 @@ public final class NativePipelinePerformanceV1 {
             if (provider != null) map.put("provider", provider);
             if (model != null) map.put("model", model);
             if (protocol != null) map.put("protocol", protocol);
+            map.put("stage", stage);
+            map.put("modality", modality);
             map.put("startedAt", startedAtMillis);
             map.put("durationMs", durationMs());
             Long ttft = ttftMs();
             if (ttft != null) map.put("ttftMs", ttft);
             map.put("streamedChars", streamedChars);
             map.put("streamedChunks", streamedChunks);
+            map.put("callbackCount", callbackCount);
+            map.put("terminalEventSeen", terminalEventSeen);
             map.put("jsonSchema", jsonSchema);
             map.put("wireRequestBuilt", wireRequestBuilt);
             map.put("responseFormatSent", responseFormatSent);
@@ -176,6 +216,14 @@ public final class NativePipelinePerformanceV1 {
         totalCallDurationMs += duration;
         totalStreamedChars += tracker.streamedChars;
         totalStreamedChunks += tracker.streamedChunks;
+        totalCallbackCount += tracker.callbackCount;
+        if (tracker.firstTokenNanos > 0L && (firstDeltaNanos == 0L || tracker.firstTokenNanos < firstDeltaNanos)) {
+            firstDeltaNanos = tracker.firstTokenNanos;
+        }
+        if (tracker.lastTokenNanos > 0L && tracker.lastTokenNanos > lastDeltaNanos) {
+            lastDeltaNanos = tracker.lastTokenNanos;
+        }
+        allTerminalEventsSeen &= tracker.terminalEventSeen;
         Long ttft = tracker.ttftMs();
         if (firstTtftMs == null && ttft != null) {
             firstTtftMs = ttft;
@@ -195,9 +243,41 @@ public final class NativePipelinePerformanceV1 {
     }
 
     public synchronized Map<String, Object> toMap() {
+        return toMap(true, false);
+    }
+
+    public synchronized Map<String, Object> toMap(boolean terminal, boolean failedOrCancelled) {
         long elapsedMs = Math.max(0L, (System.nanoTime() - runStartNanos) / 1_000_000L);
+        boolean terminalSeen = totalCallCount > 0 && allTerminalEventsSeen;
+        String phase;
+        if (!terminal) {
+            phase = "live";
+        } else if (failedOrCancelled || !terminalSeen) {
+            phase = "incomplete";
+        } else {
+            phase = "terminal";
+        }
+
+        Map<String, Object> stream = new LinkedHashMap<>();
+        Long firstDeltaMs = firstDeltaNanos > 0L
+                ? Long.valueOf(Math.max(0L, (firstDeltaNanos - runStartNanos) / 1_000_000L))
+                : firstTtftMs;
+        Long lastDeltaSampleMs = lastDeltaNanos > 0L
+                ? Long.valueOf(Math.max(0L, (lastDeltaNanos - runStartNanos) / 1_000_000L))
+                : null;
+        stream.put("firstDeltaMs", firstDeltaMs);
+        stream.put("lastDeltaSampleMs", lastDeltaSampleMs);
+        stream.put("deltaCount", totalStreamedChunks);
+        stream.put("callbackCount", totalCallbackCount);
+        stream.put("terminalEventSeen", terminalSeen);
+        stream.put("requestCount", totalCallCount);
+
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("schemaVersion", SCHEMA_VERSION);
+        map.put("phase", phase);
+        map.put("scope", SCOPE_CLIENT_OBSERVED);
+        map.put("providerInternals", PROVIDER_INTERNALS_UNOBSERVED);
+        map.put("stream", Collections.unmodifiableMap(stream));
         map.put("startedAt", runStartedAtMillis);
         map.put("elapsedMs", elapsedMs);
         map.put("callCount", totalCallCount);
@@ -218,6 +298,6 @@ public final class NativePipelinePerformanceV1 {
         if (lastHttpStatus > 0) map.put("lastHttpStatus", lastHttpStatus);
         if (lastOutcome != null) map.put("lastOutcome", lastOutcome);
         if (!calls.isEmpty()) map.put("calls", List.copyOf(calls));
-        return Map.copyOf(map);
+        return Collections.unmodifiableMap(map);
     }
 }

@@ -198,15 +198,31 @@ class TranslationPipelineOptionsTest {
         PipelineDefinitionValidator.Validation ok = PipelineDefinitionValidator.validate(chatDef);
         assertTrue(ok.valid(), String.join("; ", ok.errors()));
 
-        UnifiedPipelineDefinition badDim = UnifiedPipelineDefinition.builder()
-                .pipelineId("reader-ocr-bad")
+        UnifiedPipelineDefinition disabledDim = UnifiedPipelineDefinition.builder()
+                .pipelineId("reader-ocr-disabled-resize")
                 .kind(UnifiedPipelineDefinition.PipelineKind.LLM)
                 .topology(UnifiedPipelineDefinition.ExecutionTopology.SEQUENCE)
                 .processor(Map.of(
                         "type", "CHAT_MODEL",
-                        "maxImageDimension", 16))
+                        "provider", "openai",
+                        "modelId", "gpt-5.4",
+                        "maxImageDimension", 0))
                 .build();
-        assertFalse(PipelineDefinitionValidator.validate(badDim).valid());
+        PipelineDefinitionValidator.Validation disabledOk = PipelineDefinitionValidator.validate(disabledDim);
+        assertTrue(disabledOk.valid(), String.join("; ", disabledOk.errors()));
+
+        for (int bad : List.of(-1, 1, 16, 63, 16_385)) {
+            UnifiedPipelineDefinition badDim = UnifiedPipelineDefinition.builder()
+                    .pipelineId("reader-ocr-bad-" + bad)
+                    .kind(UnifiedPipelineDefinition.PipelineKind.LLM)
+                    .topology(UnifiedPipelineDefinition.ExecutionTopology.SEQUENCE)
+                    .processor(Map.of(
+                            "type", "CHAT_MODEL",
+                            "maxImageDimension", bad))
+                    .build();
+            assertFalse(PipelineDefinitionValidator.validate(badDim).valid(),
+                    "Expected maxImageDimension=" + bad + " to be rejected");
+        }
     }
 
     private static Map<String, Object> processor(Map<String, Object> options) {

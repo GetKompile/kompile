@@ -36,6 +36,10 @@ import ai.kompile.cli.main.chat.config.ModelContextResolver;
 import ai.kompile.cli.main.chat.harness.HarnessConfig;
 import ai.kompile.cli.main.chat.roles.RoleConfig;
 import ai.kompile.cli.main.chat.roles.RoleManager;
+import ai.kompile.cli.main.usage.UsageRegressionCache;
+import ai.kompile.cli.main.usage.UsageRegressionDetector;
+import ai.kompile.cli.main.usage.UsageRegressionDetector.Alarm;
+import ai.kompile.cli.main.usage.UsageRegressionDetector.Snapshot;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -85,7 +89,22 @@ public final class ChatHarnessCapabilities {
             boolean ragEnabled,
             boolean workflowEnabled,
             boolean attachmentsSupported,
-            List<Persona> personas) {
+            List<Persona> personas,
+            List<Alarm> usageAlarms) {
+        public Report {
+            personas = personas == null ? List.of() : List.copyOf(personas);
+            usageAlarms = usageAlarms == null ? List.of() : List.copyOf(usageAlarms);
+        }
+
+        public Report(
+                String engine, boolean available, String status, String provider, String model,
+                String chatMode, int contextWindow, int maxOutputTokens, int inputBudgetTokens,
+                double compactTriggerRatio, boolean memoryEnabled, boolean ragEnabled,
+                boolean workflowEnabled, boolean attachmentsSupported, List<Persona> personas) {
+            this(engine, available, status, provider, model, chatMode, contextWindow, maxOutputTokens,
+                    inputBudgetTokens, compactTriggerRatio, memoryEnabled, ragEnabled, workflowEnabled,
+                    attachmentsSupported, personas, List.of());
+        }
     }
 
     public static Report inspect(Path workingDirectory) {
@@ -156,6 +175,10 @@ public final class ChatHarnessCapabilities {
                 attachmentsSupported = client.supportsAttachments(null);
             }
         }
+        List<Alarm> usageAlarms = UsageRegressionCache.readCached()
+                .map(Snapshot::alarms)
+                .orElse(List.of());
+        UsageRegressionCache.refreshAsyncIfStale(null);
         return new Report(
                 "kompile-cli-main",
                 ready,
@@ -171,7 +194,8 @@ public final class ChatHarnessCapabilities {
                 !passthrough && config != null && config.isDefaultRag(),
                 !passthrough && workflowEnabled,
                 attachmentsSupported,
-                List.copyOf(personas));
+                List.copyOf(personas),
+                usageAlarms);
     }
 
     public static String toJson(Report report) {
@@ -294,6 +318,10 @@ public final class ChatHarnessCapabilities {
             node.put("defaultPersona", persona.defaultPersona());
             node.put("custom", persona.custom());
             node.put("available", persona.available());
+        }
+        ArrayNode alarms = root.putArray("usageAlarms");
+        for (Alarm alarm : report.usageAlarms()) {
+            alarms.add(UsageRegressionDetector.alarmToJson(alarm));
         }
         return root.toString();
     }

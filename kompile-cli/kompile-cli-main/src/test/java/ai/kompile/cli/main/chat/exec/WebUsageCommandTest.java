@@ -94,4 +94,19 @@ class WebUsageCommandTest {
         assertFalse(reply.path("queued").asBoolean());
         assertTrue(reply.path("message").asText().contains("no remote vendor allowance"), reply.toString());
     }
+
+    @Test void usageAlarmsAndCostAlarmsResolveOverWebInputWithoutReachingAModel() {
+        ChatConfig cfg = new ChatConfig("kompile-local", null, "local-model", null);
+        var usageAlarms = resolve("/usage alarms", cfg);
+        assertEquals(WebCommandResolver.Status.COMPLETED, usageAlarms.status(), usageAlarms.text());
+        assertEquals("/usage", usageAlarms.command());
+        assertTrue(usageAlarms.text().contains("Usage regression alarms"), usageAlarms.text());
+        assertNull(usageAlarms.modelPrompt());
+
+        var costAlarms = resolve("/cost alarms", cfg);
+        assertEquals(WebCommandResolver.Status.COMPLETED, costAlarms.status(), costAlarms.text());
+        assertEquals("/cost", costAlarms.command());
+        assertTrue(costAlarms.text().contains("Usage regression alarms"), costAlarms.text());
+        assertNull(costAlarms.modelPrompt());
+    }
 }

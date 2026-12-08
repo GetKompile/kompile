@@ -28,6 +28,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import picocli.CommandLine;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -312,8 +313,24 @@ public class UsageCostCommand implements Callable<Integer> {
             scan = renamed(scan, aliases, backfill);
             fitEntries = aliases.apply(fitEntries);
             List<Entry> selected = select(scan.entries(), query);
-            return UsageQuotaReport.render(query, fitFrom, readings, QuotaRates.fit(readings, fitEntries, fitFrom),
+            String rendered = UsageQuotaReport.render(query, fitFrom, readings, QuotaRates.fit(readings, fitEntries, fitFrom),
                     selected, backfill.tally(selected), zone, json, PlanAllowances.load());
+            if (!json) {
+                UsageRegressionDetector.Snapshot alarms = UsageRegressionDetector.analyze(
+                        now, UsageRegressionDetector.DEFAULT_WINDOW, readings, fitEntries);
+                if (to == null) {
+                    try { UsageRegressionCache.write(UsageRegressionCache.defaultPath(), alarms); }
+                    catch (IOException ignored) { }
+                }
+                if (alarms.hasAlarms()) {
+                    StringBuilder withAlarms = new StringBuilder(rendered.stripTrailing()).append("\n\n");
+                    for (UsageRegressionDetector.Alarm alarm : alarms.alarms()) {
+                        withAlarms.append(UsageRegressionDetector.formatWarningLine(alarm)).append('\n');
+                    }
+                    return withAlarms.toString();
+                }
+            }
+            return rendered;
         }
         // The conversation leads, grouped account → model: each model's real plan-quota share (subs)
         // and/or its per-token dollars (API keys), auto by what it was charged to, subagents included.
@@ -533,6 +550,12 @@ public class UsageCostCommand implements Callable<Integer> {
             out.append("  By model       ").append(String.join(" | ", modelLines)).append('\n');
         }
         out.append("  Drill down: /cost session · /cost quota · /cost quota models · /cost quota --by subagent");
+        UsageRegressionDetector.Snapshot alarms = UsageRegressionDetector.analyze(
+                now, UsageRegressionDetector.DEFAULT_WINDOW, readings, fitEntries);
+        String alarmLines = UsageAlarmsCommand.formatMatchingLines(alarms.alarms(), reading.vendor(), account);
+        if (!alarmLines.isEmpty()) {
+            out.append("\n\n").append(alarmLines);
+        }
         return out.toString();
     }
 
@@ -621,6 +644,12 @@ public class UsageCostCommand implements Callable<Integer> {
     }
 
     static String chatReport(String arguments, Path workingDirectory, String currentSessionId, Path conversations) {
+        String trimmed = arguments == null ? "" : arguments.strip();
+        if (trimmed.equalsIgnoreCase("alarms") || trimmed.toLowerCase(Locale.ROOT).startsWith("alarms ")) {
+            String rest = trimmed.length() <= "alarms".length() ? "" : trimmed.substring("alarms".length()).strip();
+            return UsageAlarmsCommand.chatReport(rest, conversations, QuotaReadingJournal.defaultPath(),
+                    UsageRegressionCache.defaultPath(), Instant.now(), ZoneId.systemDefault());
+        }
         List<String> args = new ArrayList<>();
         List<String> dimensions = new ArrayList<>();
         boolean scopeToChat = false;
