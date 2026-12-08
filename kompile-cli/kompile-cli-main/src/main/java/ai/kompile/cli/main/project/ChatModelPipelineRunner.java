@@ -88,13 +88,27 @@ public final class ChatModelPipelineRunner {
     /** Read-only request budget preflight covering text, image, PDF, and jsonSchema overhead. */
     public static Map<String, Object> preflightBudget(Path root, UnifiedPipelineDefinition definition,
                                                       Map<String, Object> input) throws IOException {
-        return ReaderRequestBudget.estimate(root, definition, input, false);
+        return preflightBudget(root, definition, input, Map.of());
+    }
+
+    /** Read-only request budget preflight honoring optional v1 {@code params.budget} overrides. */
+    public static Map<String, Object> preflightBudget(Path root, UnifiedPipelineDefinition definition,
+                                                      Map<String, Object> input,
+                                                      Map<String, Object> budget) throws IOException {
+        return ReaderRequestBudget.estimate(root, definition, input, budget, false);
     }
 
     /** Product-safe read-only request budget preflight. */
     public static Map<String, Object> preflightProductBudget(Path root, UnifiedPipelineDefinition definition,
                                                              Map<String, Object> input) throws IOException {
-        return ReaderRequestBudget.estimate(root, definition, input, true);
+        return preflightProductBudget(root, definition, input, Map.of());
+    }
+
+    /** Product-safe read-only request budget preflight honoring optional v1 {@code params.budget}. */
+    public static Map<String, Object> preflightProductBudget(Path root, UnifiedPipelineDefinition definition,
+                                                             Map<String, Object> input,
+                                                             Map<String, Object> budget) throws IOException {
+        return ReaderRequestBudget.estimate(root, definition, input, budget, true);
     }
 
     /** Execute the host subset only, preflighting every stage before any provider request. */
@@ -196,9 +210,13 @@ public final class ChatModelPipelineRunner {
                 progress.accept(tagged);
             };
             if (product) requireProductStageInput(root, selectedInput, stringOption(pipeline, "operation", null));
+            NativeChatModels.CallObserver stageObserver = callObserver == null ? null : (res, tracker) -> {
+                if (tracker != null) tracker.setStage(stage.name());
+                callObserver.onCallComplete(res, tracker);
+            };
             String text = selectedInput.containsKey("text")
-                    ? extractText(root, (String) selectedInput.get("text"), pipeline, stageProgress, chunkConsumer, product, callObserver)
-                    : extract(root, inputFile(root, selectedInput), pipeline, null, stageProgress, chunkConsumer, product, callObserver);
+                    ? extractText(root, (String) selectedInput.get("text"), pipeline, stageProgress, chunkConsumer, product, stageObserver)
+                    : extract(root, inputFile(root, selectedInput), pipeline, null, stageProgress, chunkConsumer, product, stageObserver);
             checkInterrupted();
             if (text == null || text.isBlank()) throw new IOException("CHAT_MODEL stage returned no text: " + stage.name());
             retained += text.length();
@@ -285,6 +303,12 @@ public final class ChatModelPipelineRunner {
     static NativeChatModels.Selection preflightAndResolve(
             Path root, LocalCrawlCapabilities.ResolvedPipeline pipeline,
             Map<String, Object> input, boolean product) throws IOException {
+        return preflightAndResolve(root, pipeline, input, product, true);
+    }
+
+    static NativeChatModels.Selection preflightAndResolve(
+            Path root, LocalCrawlCapabilities.ResolvedPipeline pipeline,
+            Map<String, Object> input, boolean product, boolean enforceMaxInputChars) throws IOException {
         if (product) requireProductStageInput(root, input, stringOption(pipeline, "operation", null));
         long count = List.of("text", "filePath", "path").stream().filter(input::containsKey).count();
         if (count != 1) throw new IOException("CHAT_MODEL requires exactly one text or file input");
@@ -292,7 +316,8 @@ public final class ChatModelPipelineRunner {
                 && (!(input.get(key) instanceof String text) || text.isBlank())) throw new IOException("Invalid CHAT_MODEL input: " + key);
         MediaKind kind = MediaKind.TEXT;
         if (input.containsKey("text")) {
-            if (((String) input.get("text")).length() > intOption(pipeline, "maxInputChars", DEFAULT_MAX_INPUT_CHARS, 1_000, 10_000_000))
+            if (enforceMaxInputChars
+                    && ((String) input.get("text")).length() > intOption(pipeline, "maxInputChars", DEFAULT_MAX_INPUT_CHARS, 1_000, 10_000_000))
                 throw new IOException("CHAT_MODEL input exceeds maxInputChars");
         } else {
             Path file = inputFile(root, input);
@@ -1070,7 +1095,18 @@ public final class ChatModelPipelineRunner {
         Object configured = firstObject(
                 pipeline.processor().get(key), pipeline.chunkerOptions().get(key));
         if (configured == null) return 0;
-        return intOption(pipeline, key, min, min, max);
+        long value;
+        if (configured instanceof Number number) {
+            value = number.longValue();
+        } else {
+            try {
+                value = Long.parseLong(String.valueOf(configured).trim());
+            } catch (NumberFormatException ignored) {
+                return 0;
+            }
+        }
+        if (value <= 0L) return 0;
+        return (int) Math.max(min, Math.min(max, value));
     }
 
     static long longOption(LocalCrawlCapabilities.ResolvedPipeline pipeline,

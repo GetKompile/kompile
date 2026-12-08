@@ -1637,6 +1637,70 @@
   color: var(--status-warning-text);
 }
 
+.usage-regression-banner {
+  margin: 8px 16px 4px;
+  padding: 10px 14px;
+  background-color: var(--status-warning-bg);
+  color: var(--status-warning-text);
+  border: 1px solid var(--status-warning-border);
+  border-left: 4px solid var(--status-warning-icon);
+  border-radius: 8px;
+  font-size: 0.88em;
+}
+
+.usage-regression-banner.critical {
+  border-left-color: var(--status-error-icon, #d32f2f);
+}
+
+.usage-regression-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.usage-regression-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.usage-regression-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.usage-regression-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.usage-regression-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.usage-alarm-badge {
+  font-size: 0.75em;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  flex-shrink: 0;
+}
+
+.usage-alarm-more {
+  opacity: 0.85;
+  font-style: italic;
+}
+
 /* Message Wrapper */
 .message-wrapper {
   display: flex;

@@ -56,6 +56,23 @@ export interface ChatHarnessPersona {
   available: boolean;
 }
 
+export interface UsageRegressionAlarm {
+  id: string;
+  severity: 'CRITICAL' | 'WARNING' | 'INFO';
+  kind: 'QUOTA_BURN_REGRESSION' | 'CROSS_WINDOW_DIVERGENCE' | 'CACHE_HIT_DROP' | 'PER_REQUEST_SPIKE' | 'WEEKLY_VOLUME_SURGE' | string;
+  provider: string;
+  account?: string;
+  accountLabel?: string;
+  model?: string;
+  window?: string;
+  baselineValue: number;
+  currentValue: number;
+  ratio: number;
+  unit: string;
+  summary: string;
+  detail?: string;
+}
+
 export interface ChatHarnessCapabilities {
   engine: string;
   available: boolean;
@@ -74,6 +91,8 @@ export interface ChatHarnessCapabilities {
   personas: ChatHarnessPersona[];
   /** The CLI's ChatCommandCatalog: every builtin, its web support and the terminal's menu description. */
   commands?: HarnessCatalogCommand[];
+  /** Cached week-over-week provider quota and token-usage regression alarms. */
+  usageAlarms?: UsageRegressionAlarm[];
 }
 
 export interface HarnessSlashSubcommand {
@@ -121,6 +140,7 @@ export class AgentService extends BaseService {
   private loadingSubject = new BehaviorSubject<boolean>(false);
   private errorSubject = new BehaviorSubject<string | null>(null);
   private harnessCommandsSubject = new BehaviorSubject<HarnessSlashCommand[]>([]);
+  private usageAlarmsSubject = new BehaviorSubject<UsageRegressionAlarm[]>([]);
 
   // Polling control
   private pollingStop$ = new Subject<void>();
@@ -132,10 +152,16 @@ export class AgentService extends BaseService {
   diagnosticSummary$ = this.diagnosticSummarySubject.asObservable();
   loading$ = this.loadingSubject.asObservable();
   error$ = this.errorSubject.asObservable();
+  usageAlarms$ = this.usageAlarmsSubject.asObservable();
 
   /** The harness's web slash commands from the last capabilities read; empty until one arrives. */
   get harnessCommands(): HarnessSlashCommand[] {
     return this.harnessCommandsSubject.value;
+  }
+
+  /** Week-over-week provider usage/quota regression alarms from the last capabilities read. */
+  get usageAlarms(): UsageRegressionAlarm[] {
+    return this.usageAlarmsSubject.value;
   }
 
   constructor(private http: HttpClient) {
@@ -213,6 +239,12 @@ export class AgentService extends BaseService {
               ...(subcommands.length ? { subcommands } : {})
             };
           }));
+        const alarms = Array.isArray(capabilities.usageAlarms)
+          ? capabilities.usageAlarms.filter((item): item is UsageRegressionAlarm =>
+              !!item && typeof item.id === 'string' && item.id.trim().length > 0
+              && typeof item.summary === 'string' && item.summary.trim().length > 0)
+          : [];
+        this.usageAlarmsSubject.next(alarms);
       }),
       map(capabilities => (capabilities.personas || []).map(persona => ({
         name: persona.name,

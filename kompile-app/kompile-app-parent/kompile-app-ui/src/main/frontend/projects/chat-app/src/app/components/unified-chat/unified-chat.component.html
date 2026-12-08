@@ -937,6 +937,40 @@
     <!-- Conversation Area -->
     <div class="conversation-area" #conversationArea appStickyBottomScroll data-testid="conversation-area">
 
+      <!-- Automatic week-over-week provider quota / token regression alarms -->
+      <div *ngIf="visibleUsageAlarms.length > 0" class="usage-regression-banner"
+        [class.critical]="visibleUsageAlarms[0].severity === 'CRITICAL'"
+        data-testid="usage-regression-banner" role="alert">
+        <div class="usage-regression-header">
+          <span class="usage-regression-title">
+            <span class="warning-icon" aria-hidden="true">⚠</span>
+            <strong>Provider usage regression{{ visibleUsageAlarms.length > 1 ? 's (' + visibleUsageAlarms.length + ')' : '' }}</strong>
+          </span>
+          <span class="usage-regression-actions">
+            <button mat-button type="button" class="text-btn" (click)="showSessionCostQuota(true)"
+              [disabled]="!selectedAgent || transcriptReadOnly" data-testid="usage-alarm-quota-btn">
+              Inspect quota
+            </button>
+            <button mat-button type="button" class="text-btn" (click)="showUsageAlarms()"
+              [disabled]="!selectedAgent || transcriptReadOnly" data-testid="usage-alarm-all-btn">
+              All alarms
+            </button>
+            <button mat-icon-button type="button" (click)="dismissAllUsageAlarms()"
+              data-testid="usage-alarm-dismiss-all" title="Dismiss alarms for this week"
+              aria-label="Dismiss usage alarms"><mat-icon>close</mat-icon></button>
+          </span>
+        </div>
+        <ul class="usage-regression-list">
+          <li *ngFor="let alarm of visibleUsageAlarms.slice(0, 3)" [attr.data-severity]="alarm.severity">
+            <span class="usage-alarm-badge">{{ alarm.severity }}</span>
+            <span class="usage-alarm-summary">{{ alarm.summary }}</span>
+          </li>
+          <li *ngIf="visibleUsageAlarms.length > 3" class="usage-alarm-more">
+            +{{ visibleUsageAlarms.length - 3 }} more — click “All alarms” or run <code>/usage alarms</code>
+          </li>
+        </ul>
+      </div>
+
       <!-- Vendor account usage: visible readout for the CLI /usage command -->
       <div *ngIf="vendorUsage || vendorUsageLoading" class="live-command-output vendor-usage-panel"
         [class.failed]="vendorUsage && !vendorUsage.ok" data-testid="vendor-usage-panel" role="status" aria-live="polite">

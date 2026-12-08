@@ -35,6 +35,7 @@ import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.chat.config.VendorUsageService;
 import ai.kompile.cli.main.usage.QuotaSampler;
+import ai.kompile.cli.main.usage.UsageAlarmsCommand;
 import ai.kompile.cli.main.usage.UsageCostCommand;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -185,8 +186,15 @@ public final class WebCommandResolver {
             if ("skills".equals(name)) return new Resolution(Status.COMPLETED, command,
                     SkillsMarkdownGenerator.generateCompact(skills.get().all()), null);
             if ("usage".equals(name)) {
-                if (!raw.substring(end).isBlank()) return new Resolution(Status.INVALID, command,
-                        "Usage: /usage (current provider's account allowance; /cost quota shows session/model/subagent shares)", null);
+                String usageArgs = raw.substring(end).strip();
+                if (usageArgs.equalsIgnoreCase("alarms")
+                        || usageArgs.toLowerCase(Locale.ROOT).startsWith("alarms ")) {
+                    String alarmArgs = usageArgs.length() <= "alarms".length()
+                            ? "" : usageArgs.substring("alarms".length()).strip();
+                    return new Resolution(Status.COMPLETED, command, UsageAlarmsCommand.chatReport(alarmArgs), null);
+                }
+                if (!usageArgs.isBlank()) return new Resolution(Status.INVALID, command,
+                        "Usage: /usage [alarms [provider] [--refresh]] (current provider's account allowance; /cost quota shows session/model/subagent shares)", null);
                 ChatConfig config = sessionConfig(configOverride != null ? configOverride.get()
                         : ChatConfig.loadOrFromEnv(directory), stateStore, input.sessionId(), directory);
                 var report = QuotaSampler.usageReport(config);
@@ -194,6 +202,10 @@ public final class WebCommandResolver {
                 if (report.status() == VendorUsageService.Status.AVAILABLE && report.reading() != null) {
                     String breakdown = UsageCostCommand.usageQuotaBreakdown(report.reading(), directory, input.sessionId());
                     if (!breakdown.isEmpty()) text = text + "\n\n" + breakdown;
+                } else {
+                    String providerName = config == null ? null : config.getProvider();
+                    String alarmLines = UsageAlarmsCommand.cachedWarningLinesForProvider(providerName, null);
+                    if (!alarmLines.isEmpty()) text = text + "\n\n" + alarmLines;
                 }
                 return new Resolution(report.status() == VendorUsageService.Status.ERROR
                         ? Status.INVALID : Status.COMPLETED, command, text, null);

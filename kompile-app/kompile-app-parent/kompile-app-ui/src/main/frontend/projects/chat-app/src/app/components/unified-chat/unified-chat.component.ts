@@ -39,7 +39,7 @@ export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
 import { isHarnessBackendMode } from '@shared/services/config.service';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
 import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessRunClosedError, WorkflowTeam } from '@shared/services/local-agent-chat.service';
-import { AgentService, HarnessSlashSubcommand } from '@shared/services/agent.service';
+import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
 import { ChatHistoryService, ChatMessageDto } from '@shared/services/chat-history.service';
 import { CliTranscriptService, CliSessionSummary, CliTranscriptDetail, CliSourceInfo, ChatSyncStatus } from '@shared/services/cli-transcript.service';
@@ -776,6 +776,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.cdr.markForCheck();
       })
     );
+
+    this.loadDismissedUsageAlarms();
+    if (this.agentService.usageAlarms$) {
+      this.subscriptions.push(
+        this.agentService.usageAlarms$.subscribe(alarms => {
+          this.usageAlarms = alarms ?? [];
+          this.cdr.markForCheck();
+        })
+      );
+    }
 
     // Subscribe to folder updates
     this.subscriptions.push(
@@ -4606,6 +4616,65 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    */
   vendorUsage: { command: string; text: string; ok: boolean } | null = null;
   vendorUsageLoading = false;
+  usageAlarms: UsageRegressionAlarm[] = [];
+  private dismissedUsageAlarmIds = new Set<string>();
+  private static readonly DISMISSED_USAGE_ALARMS_KEY = 'kompile.chat.usage-alarms.dismissed';
+
+  get visibleUsageAlarms(): UsageRegressionAlarm[] {
+    return this.usageAlarms.filter(alarm => !this.dismissedUsageAlarmIds.has(alarm.id));
+  }
+
+  dismissUsageAlarm(id: string): void {
+    if (!id) return;
+    this.dismissedUsageAlarmIds.add(id);
+    this.persistDismissedUsageAlarms();
+    this.cdr.markForCheck();
+  }
+
+  dismissAllUsageAlarms(): void {
+    for (const alarm of this.usageAlarms) {
+      this.dismissedUsageAlarmIds.add(alarm.id);
+    }
+    this.persistDismissedUsageAlarms();
+    this.cdr.markForCheck();
+  }
+
+  private loadDismissedUsageAlarms(): void {
+    try {
+      const raw = localStorage.getItem(UnifiedChatComponent.DISMISSED_USAGE_ALARMS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        this.dismissedUsageAlarmIds = new Set(parsed.filter((v): v is string => typeof v === 'string'));
+      }
+    } catch {
+      this.dismissedUsageAlarmIds = new Set();
+    }
+  }
+
+  private persistDismissedUsageAlarms(): void {
+    try {
+      // Bound stored dismissals to the newest 64 alarm ids so localStorage stays tiny.
+      const kept = Array.from(this.dismissedUsageAlarmIds).slice(-64);
+      localStorage.setItem(UnifiedChatComponent.DISMISSED_USAGE_ALARMS_KEY, JSON.stringify(kept));
+    } catch {
+      // Best-effort UI preference only.
+    }
+  }
+
+  showUsageAlarms(): void {
+    if (this.transcriptReadOnly || (this.lifecycleBusy && !this.isStreaming) || !this.selectedAgent) return;
+    const draft = this.userInput;
+    const attachments = this.pendingAttachments;
+    this.pendingAttachments = [];
+    this.userInput = '/cost alarms';
+    try {
+      this.sendMessage();
+    } finally {
+      this.pendingAttachments = attachments;
+      this.userInput = draft;
+    }
+  }
 
   showVendorUsage(): void {
     if (this.vendorUsageLoading || this.transcriptReadOnly || this.lifecycleBusy && !this.isStreaming) return;

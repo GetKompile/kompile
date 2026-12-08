@@ -76,6 +76,11 @@ import ai.kompile.cli.main.chat.harness.PerformanceHarness;
 import ai.kompile.cli.main.chat.harness.ResilientJudgeBackend;
 import ai.kompile.cli.main.usage.UsageCostCommand;
 import ai.kompile.cli.main.usage.UsageCostSummary;
+import ai.kompile.cli.main.usage.UsageRegressionCache;
+import ai.kompile.cli.main.usage.UsageRegressionDetector;
+import ai.kompile.cli.main.usage.UsageRegressionDetector.Alarm;
+import ai.kompile.cli.main.usage.UsageRegressionDetector.Severity;
+import ai.kompile.cli.main.usage.UsageRegressionDetector.Snapshot;
 import ai.kompile.cli.main.chat.mcp.McpBundleToolLoader;
 import ai.kompile.cli.main.chat.mcp.McpDashboardController;
 import ai.kompile.cli.main.chat.mcp.McpDiagnostics;
@@ -2377,6 +2382,8 @@ public class ChatRepl implements AutoCloseable {
             System.out.println(renderer.dim("  Judge policy: " + agenticLoop.describeInlineEnforcer()
                     + " — loaded but OFF, /judge on to enable"));
         }
+
+        showStartupUsageAlarms();
         UpdateCheckNotifier.startInteractiveCheck(
                 notice -> System.out.println(renderer.yellow("  " + notice)),
                 sessionContext.wrapConsumer(notice -> ChatCompleter.showNotice(renderer.yellow("  " + notice))));
@@ -5990,6 +5997,48 @@ public class ChatRepl implements AutoCloseable {
             System.out.println(renderer.dim(
                     "Configuration saved for the next session; this runtime change cannot be applied in-place."));
         }
+    }
+
+    /**
+     * Surfaces cached week-over-week provider usage/quota regression alarms at startup and triggers
+     * a non-blocking refresh when the cache is stale (matching {@link UpdateCheckNotifier}).
+     */
+    private void showStartupUsageAlarms() {
+        String activeProvider = chatConfig == null ? "" : chatConfig.getProvider();
+        Set<String> announced = ConcurrentHashMap.newKeySet();
+        Consumer<Snapshot> emit = snapshot -> {
+            if (snapshot == null || !snapshot.hasAlarms()) return;
+            List<Alarm> active = new ArrayList<>();
+            int otherProviders = 0;
+            for (Alarm alarm : snapshot.alarms()) {
+                if (UsageRegressionDetector.matchesProvider(alarm, activeProvider)) {
+                    if (announced.add(alarm.id())) active.add(alarm);
+                } else if (alarm.severity() == Severity.CRITICAL || alarm.severity() == Severity.WARNING) {
+                    otherProviders++;
+                }
+            }
+            for (Alarm alarm : active) {
+                String line = "  Warning: " + alarm.summary() + " — run /usage alarms or /cost quota";
+                String styled = alarm.severity() == Severity.CRITICAL ? renderer.red(line) : renderer.yellow(line);
+                if (tui != null && tui.isTerminalAttached()) {
+                    ChatCompleter.showNotice(styled);
+                } else {
+                    System.out.println(styled);
+                }
+            }
+            if (otherProviders > 0 && announced.add("other-providers-summary")) {
+                String line = "  Usage alarms: " + otherProviders + " warning" + (otherProviders == 1 ? "" : "s")
+                        + " on other provider(s) — run /usage alarms";
+                String styled = renderer.yellow(line);
+                if (tui != null && tui.isTerminalAttached()) {
+                    ChatCompleter.showNotice(styled);
+                } else {
+                    System.out.println(styled);
+                }
+            }
+        };
+        UsageRegressionCache.readCached().ifPresent(emit);
+        UsageRegressionCache.refreshAsyncIfStale(sessionContext.wrapConsumer(emit));
     }
 
 }

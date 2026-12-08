@@ -30,6 +30,7 @@ import java.util.concurrent.Callable;
         name = "usage",
         description = "Record and report model usage and cost per request, across agent harnesses",
         subcommands = {
+                UsageAlarmsCommand.class,
                 UsageCostCommand.class,
                 UsageImportCommand.class,
                 UsagePricesCommand.class,

@@ -675,6 +675,28 @@ export class InsightsPageComponent implements OnInit, OnDestroy {
     });
   }
 
+  runUsageAlarmsQuery(): void {
+    this.costRead?.unsubscribe();
+    this.costLoading = true;
+    this.costError = '';
+    this.cdr.markForCheck();
+    const dir = this.workingDirectory.trim() || undefined;
+    this.costRead = this.chatService.getCostReport('alarms', undefined, dir).subscribe({
+      next: res => {
+        this.costResult = res;
+        this.costReadAt = new Date();
+        if (!res.ok) this.costError = res.text || 'Usage alarms query failed';
+        this.costLoading = false;
+        this.render();
+      },
+      error: (err: unknown) => {
+        this.costError = failure(err, 'Usage alarms query could not be run');
+        this.costLoading = false;
+        this.render();
+      }
+    });
+  }
+
   runUsageQuery(): void {
     this.usageRead?.unsubscribe();
     this.usageLoading = true;

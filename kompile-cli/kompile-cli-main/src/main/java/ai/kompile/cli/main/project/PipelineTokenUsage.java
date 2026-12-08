@@ -7,15 +7,21 @@ package ai.kompile.cli.main.project;
 
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
- * Aggregated provider token-usage observation for a native {@code CHAT_MODEL} pipeline run,
- * preserving cached input tokens, cache writes, and reported reasoning tokens without
- * double-counting breakdowns into totals.
+ * Per-call and aggregated provider token-usage observation for a native {@code CHAT_MODEL}
+ * pipeline run, preserving cached input tokens, cache writes, reported reasoning tokens,
+ * and optional vendor cost without double-counting breakdowns into totals.
  */
 public final class PipelineTokenUsage {
+    private static final int MAX_CALL_ENTRIES = 512;
+
+    private final String runId;
+    private final List<Map<String, Object>> callEntries = new ArrayList<>();
     private long inputTokens;
     private long outputTokens;
     private long cacheReadTokens;
@@ -25,36 +31,95 @@ public final class PipelineTokenUsage {
     private int callsWithUsage;
     private boolean usageTruncated;
 
+    public PipelineTokenUsage() {
+        this(null);
+    }
+
+    public PipelineTokenUsage(String runId) {
+        this.runId = runId == null || runId.isBlank() ? null : runId.strip();
+    }
+
     public synchronized void record(DirectLlmClient.StreamResult result) {
+        record(result, null, null, null, null);
+    }
+
+    public synchronized void record(DirectLlmClient.StreamResult result,
+                                    String provider,
+                                    String model,
+                                    String stage,
+                                    String modality) {
         calls++;
+        String callId = (runId != null ? runId + "-" : "") + "call-" + calls;
+        long observedAt = System.currentTimeMillis();
+        String safeProvider = provider != null && !provider.isBlank() ? provider.strip() : "unknown";
+        String safeModel = model != null && !model.isBlank() ? model.strip() : "unknown";
+        String safeStage = stage != null && !stage.isBlank() ? stage.strip() : "chat";
+        String safeModality = "image".equalsIgnoreCase(modality) ? "image" : "text";
+
+        long in = 0L;
+        long out = 0L;
+        long cacheRead = 0L;
+        long cacheWrite = 0L;
+        long reasoning = 0L;
+        boolean reported = false;
+        double vendorCostUsd = -1.0;
+
         if (result == null) {
             usageTruncated = true;
-            return;
-        }
-        long in = Math.max(0L, result.inputTokens);
-        long out = Math.max(0L, result.outputTokens);
-        long cacheRead = Math.max(0L, result.cacheReadTokens);
-        long cacheWrite = Math.max(0L, result.cacheCreationTokens);
-        long reasoning = Math.max(0L, result.reasoningTokens);
-        boolean hasAny = in > 0L || out > 0L || cacheRead > 0L || cacheWrite > 0L || reasoning > 0L;
-        if (hasAny) {
-            callsWithUsage++;
-            inputTokens = saturatingAdd(inputTokens, in);
-            outputTokens = saturatingAdd(outputTokens, out);
-            cacheReadTokens = saturatingAdd(cacheReadTokens, cacheRead);
-            cacheCreationTokens = saturatingAdd(cacheCreationTokens, cacheWrite);
-            reasoningTokens = saturatingAdd(reasoningTokens, reasoning);
         } else {
-            usageTruncated = true;
+            in = Math.max(0L, result.inputTokens);
+            out = Math.max(0L, result.outputTokens);
+            cacheRead = Math.max(0L, result.cacheReadTokens);
+            cacheWrite = Math.max(0L, result.cacheCreationTokens);
+            reasoning = Math.max(0L, result.reasoningTokens);
+            vendorCostUsd = result.vendorCostUsd;
+            reported = in > 0L || out > 0L || cacheRead > 0L || cacheWrite > 0L || reasoning > 0L;
+            if (reported) {
+                callsWithUsage++;
+                inputTokens = saturatingAdd(inputTokens, in);
+                outputTokens = saturatingAdd(outputTokens, out);
+                cacheReadTokens = saturatingAdd(cacheReadTokens, cacheRead);
+                cacheCreationTokens = saturatingAdd(cacheCreationTokens, cacheWrite);
+                reasoningTokens = saturatingAdd(reasoningTokens, reasoning);
+            } else {
+                usageTruncated = true;
+            }
+            if (result.isTruncatedDetected() || !result.isTerminalEventSeen()) {
+                usageTruncated = true;
+            }
         }
-        if (result.isTruncatedDetected() || !result.isTerminalEventSeen()) {
+
+        if (callEntries.size() < MAX_CALL_ENTRIES) {
+            long callTotalInput = saturatingAdd(saturatingAdd(in, cacheRead), cacheWrite);
+            long callTotal = saturatingAdd(callTotalInput, out);
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("callId", callId);
+            entry.put("provider", safeProvider);
+            entry.put("model", safeModel);
+            entry.put("stage", safeStage);
+            entry.put("modality", safeModality);
+            entry.put("observedAt", observedAt);
+            entry.put("reported", reported);
+            entry.put("inputTokens", in);
+            entry.put("outputTokens", out);
+            entry.put("cacheReadTokens", cacheRead);
+            entry.put("cacheCreationTokens", cacheWrite);
+            entry.put("totalTokens", callTotal);
+            if (reasoning > 0L) {
+                entry.put("reasoningTokens", reasoning);
+            }
+            if (vendorCostUsd >= 0.0 && Double.isFinite(vendorCostUsd)) {
+                entry.put("cost", vendorCostUsd);
+                entry.put("costUSD", vendorCostUsd);
+            }
+            callEntries.add(Map.copyOf(entry));
+        } else {
             usageTruncated = true;
         }
     }
 
     public synchronized void recordMissingUsage() {
-        calls++;
-        usageTruncated = true;
+        record(null, null, null, null, null);
     }
 
     public synchronized void markUsageTruncated() {
@@ -105,6 +170,12 @@ public final class PipelineTokenUsage {
         return usageTruncated;
     }
 
+    /** Per-call token-usage measurements suitable for deduplication by {@code callId}. */
+    public synchronized List<Map<String, Object>> toCallsList() {
+        return List.copyOf(callEntries);
+    }
+
+    /** Aggregated token-usage totals across all observed calls in the run. */
     public synchronized Map<String, Object> toMap() {
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("inputTokens", inputTokens);

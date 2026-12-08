@@ -943,7 +943,8 @@ class PipelineToolTest {
             assertFalse(statusRes.isError(), statusRes.getOutput());
             JsonNode streaming = mapper.readTree(statusRes.getOutput()).path("streaming");
             assertEquals(1, streaming.path("cursorVersion").asInt());
-            assertEquals(1L, streaming.path("generation").asLong());
+            assertTrue(streaming.path("generation").isTextual(), "streaming.generation must be serialized as a string");
+            assertEquals("1", streaming.path("generation").asText());
             assertEquals(0L, streaming.path("streamStart").asLong());
             assertEquals(fullPayload.length(), streaming.path("streamEnd").asLong());
             assertEquals(cursor, streaming.path("streamCursor").asLong());
@@ -1013,10 +1014,22 @@ class PipelineToolTest {
                     }
                     """));
 
-            // 1. Read-only preflight includes jsonSchema token & transport overhead (zero provider requests).
+            // 1. Read-only preflight includes v1 budget contract and jsonSchema overhead (zero provider requests).
             ObjectNode preflightReq = request("preflight", def);
             preflightReq.putObject("input").put("text", "Chapter 1: The hero enters the library.");
             JsonNode preflight = success(preflightReq);
+            assertEquals(1, preflight.path("schemaVersion").asInt());
+            assertTrue(preflight.path("fits").asBoolean());
+            assertTrue(preflight.path("unavailable").isArray() && preflight.path("unavailable").isEmpty());
+            assertTrue(preflight.path("reasons").isArray() && preflight.path("reasons").isEmpty());
+            assertTrue(preflight.path("estimateOnly").asBoolean());
+            assertEquals("openai", preflight.path("provider").asText());
+            assertEquals("gpt-5.4", preflight.path("model").asText());
+            assertTrue(preflight.path("limits").path("contextTokens").asLong() > 0L);
+            assertTrue(preflight.path("limits").path("outputTokens").asLong() > 0L);
+            assertEquals("catalog", preflight.path("limits").path("source").asText());
+            assertTrue(preflight.path("reservedOutputTokens").asLong() > 0L);
+            assertTrue(preflight.path("estimatedOutputTokens").asLong() > 0L);
             assertTrue(preflight.path("readOnly").asBoolean());
             assertTrue(preflight.path("hasJsonSchema").asBoolean());
             assertTrue(preflight.path("jsonSchemaChars").asLong() > 0L);
@@ -1028,7 +1041,7 @@ class PipelineToolTest {
                     > preflight.path("jsonSchemaBytes").asLong());
             assertTrue(preflight.path("withinBudget").asBoolean());
 
-            // 2. Running the pipeline populates tokenUsage, usageTruncated, and performanceV1 on status.
+            // 2. Running the pipeline populates per-call tokenUsage array, tokenUsageSummary, usageTruncated, and performanceV1.
             success(request("create", def));
             ObjectNode runReq = mapper.createObjectNode().put("action", "run")
                     .put("pipelineId", "strict-budget").put("wait", true);
@@ -1037,15 +1050,144 @@ class PipelineToolTest {
             String runId = runSnap.path("runId").asText();
             JsonNode statusSnap = success(mapper.createObjectNode().put("action", "status").put("runId", runId));
             assertEquals("COMPLETED", statusSnap.path("status").asText());
-            assertEquals(40L, statusSnap.path("tokenUsage").path("cacheReadTokens").asLong());
-            assertEquals(5L, statusSnap.path("tokenUsage").path("reasoningTokens").asLong());
-            assertEquals(14L, statusSnap.path("tokenUsage").path("outputTokens").asLong());
+            JsonNode tokenUsage = statusSnap.path("tokenUsage");
+            assertTrue(tokenUsage.isArray(), "status.tokenUsage must be a per-call array");
+            assertEquals(1, tokenUsage.size());
+            JsonNode call = tokenUsage.get(0);
+            assertFalse(call.path("callId").asText().isBlank());
+            assertEquals("openai", call.path("provider").asText());
+            assertEquals("gpt-5.4", call.path("model").asText());
+            assertEquals("chat", call.path("stage").asText());
+            assertEquals("text", call.path("modality").asText());
+            assertTrue(call.path("observedAt").asLong() > 0L);
+            assertTrue(call.path("reported").asBoolean());
+            assertEquals(40L, call.path("cacheReadTokens").asLong());
+            assertEquals(5L, call.path("reasoningTokens").asLong());
+            assertEquals(14L, call.path("outputTokens").asLong());
+            assertTrue(call.path("totalTokens").asLong() >= 104L);
+
+            JsonNode summary = statusSnap.path("tokenUsageSummary");
+            assertEquals(40L, summary.path("cacheReadTokens").asLong());
+            assertEquals(5L, summary.path("reasoningTokens").asLong());
+            assertEquals(14L, summary.path("outputTokens").asLong());
             assertFalse(statusSnap.path("usageTruncated").asBoolean());
-            assertEquals(1, statusSnap.path("performanceV1").path("schemaVersion").asInt());
-            assertEquals(1, statusSnap.path("performanceV1").path("callCount").asInt());
-            assertTrue(statusSnap.path("performanceV1").path("jsonSchema").asBoolean());
+
+            JsonNode perf = statusSnap.path("performanceV1");
+            assertEquals(1, perf.path("schemaVersion").asInt());
+            assertEquals("terminal", perf.path("phase").asText());
+            assertEquals("client_observed", perf.path("scope").asText());
+            assertEquals("unobserved", perf.path("providerInternals").asText());
+            assertEquals(1, perf.path("callCount").asInt());
+            assertTrue(perf.path("jsonSchema").asBoolean());
+            JsonNode stream = perf.path("stream");
+            assertTrue(stream.isObject());
+            assertEquals(1, stream.path("requestCount").asInt());
+            assertTrue(stream.path("deltaCount").asLong() >= 1L);
+            assertTrue(stream.path("callbackCount").asLong() >= 1L);
+            assertTrue(stream.path("terminalEventSeen").asBoolean());
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void preflightHonorsParamsBudgetUnknownModelsAndMaxImageDimensionZero() throws Exception {
+        new ChatConfig("openai", "test-key", "gpt-5.4", "http://127.0.0.1:1/v1").saveProject(projectRoot);
+
+        // 1. maxImageDimension=0 is accepted by validator & tool schema (no resize).
+        ObjectNode def = mapper.createObjectNode().put("pipelineId", "budget-v1")
+                .put("kind", "LLM").put("topology", "SEQUENCE");
+        def.putObject("processor")
+                .put("type", "CHAT_MODEL")
+                .put("provider", "openai")
+                .put("modelId", "gpt-5.4")
+                .put("maxImageDimension", 0)
+                .put("maxInputChars", 5_000)
+                .put("maxResponseChars", 10_000);
+        JsonNode validRes = success(request("validate", def));
+        assertTrue(validRes.path("valid").asBoolean());
+
+        // 2. Valid params.budget fits and reports exact overrides.
+        ObjectNode okReq = request("preflight", def);
+        okReq.putObject("input").put("text", "Short text within budget");
+        okReq.putObject("budget")
+                .put("schemaVersion", 1)
+                .put("maxImages", 4)
+                .put("maxTransportBytes", 1_000_000)
+                .put("headroomPercent", 15)
+                .put("reasoningTokens", 2_048)
+                .put("ocrTokensPerMegapixel", 1200);
+        JsonNode okPreflight = success(okReq);
+        assertEquals(1, okPreflight.path("schemaVersion").asInt());
+        assertTrue(okPreflight.path("fits").asBoolean());
+        assertTrue(okPreflight.path("unavailable").isEmpty());
+        assertTrue(okPreflight.path("reasons").isEmpty());
+        assertEquals(2_048L, okPreflight.path("reasoningAllowance").asLong());
+        assertTrue(okPreflight.path("reservedOutputTokens").asLong() > 2_048L);
+        assertEquals(4, okPreflight.path("limits").path("maxImages").asInt());
+        assertEquals(1_000_000L, okPreflight.path("limits").path("maxTransportBytes").asLong());
+
+        // 3. Exceeded ceilings populate reasons[] and set fits=false.
+        ObjectNode tightReq = request("preflight", def);
+        tightReq.putObject("input").put("text", "A".repeat(6_000));
+        tightReq.putObject("budget")
+                .put("schemaVersion", 1)
+                .put("maxImages", 1)
+                .put("maxTransportBytes", 128)
+                .put("headroomPercent", 10)
+                .put("reasoningTokens", 5_000)
+                .put("ocrTokensPerMegapixel", 1200)
+                .put("contextTokens", 2_000)
+                .put("outputTokens", 4_000);
+        JsonNode tightPreflight = success(tightReq);
+        assertFalse(tightPreflight.path("fits").asBoolean());
+        assertTrue(tightPreflight.path("unavailable").isEmpty());
+        String reasonsText = tightPreflight.path("reasons").toString();
+        assertTrue(reasonsText.contains("maxInputChars"), reasonsText);
+        assertTrue(reasonsText.contains("maxTransportBytes"), reasonsText);
+        assertTrue(reasonsText.contains("outputTokens"), reasonsText);
+        assertTrue(reasonsText.contains("contextTokens"), reasonsText);
+        assertEquals("budget", tightPreflight.path("limits").path("source").asText());
+
+        // 4. Missing/invalid required budget inputs populate unavailable[] and set fits=false.
+        ObjectNode badBudgetReq = request("preflight", def);
+        badBudgetReq.putObject("input").put("text", "Hello");
+        badBudgetReq.putObject("budget")
+                .put("schemaVersion", 2)
+                .put("maxImages", 0);
+        JsonNode badBudgetPreflight = success(badBudgetReq);
+        assertFalse(badBudgetPreflight.path("fits").asBoolean());
+        assertFalse(badBudgetPreflight.path("unavailable").isEmpty());
+
+        // 5. Unknown model without budget contextTokens/outputTokens populates unavailable[], and fits once supplied.
+        ObjectNode unknownDef = mapper.createObjectNode().put("pipelineId", "budget-unknown")
+                .put("kind", "LLM").put("topology", "SEQUENCE");
+        unknownDef.putObject("processor")
+                .put("type", "CHAT_MODEL")
+                .put("provider", "openai")
+                .put("modelId", "custom-unlisted-model-xyz");
+        ObjectNode unknownReq = request("preflight", unknownDef);
+        unknownReq.putObject("input").put("text", "Hello unknown model");
+        JsonNode unknownPreflight = success(unknownReq);
+        assertFalse(unknownPreflight.path("fits").asBoolean());
+        assertEquals(2, unknownPreflight.path("unavailable").size());
+        assertEquals("unknown", unknownPreflight.path("limits").path("source").asText());
+
+        ObjectNode overrideReq = request("preflight", unknownDef);
+        overrideReq.putObject("input").put("text", "Hello unknown model");
+        overrideReq.putObject("budget")
+                .put("schemaVersion", 1)
+                .put("maxImages", 4)
+                .put("maxTransportBytes", 500_000)
+                .put("headroomPercent", 10)
+                .put("reasoningTokens", 512)
+                .put("ocrTokensPerMegapixel", 1200)
+                .put("contextTokens", 64_000)
+                .put("outputTokens", 8_192);
+        JsonNode overridePreflight = success(overrideReq);
+        assertTrue(overridePreflight.path("fits").asBoolean(), overridePreflight.toPrettyString());
+        assertEquals("budget", overridePreflight.path("limits").path("source").asText());
+        assertEquals(64_000L, overridePreflight.path("limits").path("contextTokens").asLong());
+        assertEquals(8_192L, overridePreflight.path("limits").path("outputTokens").asLong());
     }
 }

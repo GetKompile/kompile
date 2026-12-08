@@ -1070,7 +1070,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         String lower = trimmed.toLowerCase(Locale.ROOT);
         boolean allowed = lower.equals("/cost") || lower.startsWith("/cost ")
                 || lower.equals("/judge cost") || lower.startsWith("/judge cost ")
-                || lower.equals("/usage")
+                || lower.equals("/usage") || lower.equals("/usage alarms") || lower.startsWith("/usage alarms ")
                 || lower.equals("/dashboard") || lower.startsWith("/dashboard ");
         if (!allowed) {
             throw new IllegalArgumentException("Only read-only /cost, /judge cost, /usage, and /dashboard commands are permitted");

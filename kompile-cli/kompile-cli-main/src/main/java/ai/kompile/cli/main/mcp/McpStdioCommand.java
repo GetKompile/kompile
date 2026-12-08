@@ -87,12 +87,14 @@ import ai.kompile.cli.main.chat.tools.GcTool;
 import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.MemoryTool;
 import ai.kompile.cli.main.chat.tools.McpToolResultSerializer;
+import ai.kompile.cli.main.chat.tools.ModelLibraryTool;
 import ai.kompile.cli.main.chat.tools.PatchTool;
 import ai.kompile.cli.main.chat.tools.ProcessLogTool;
 import ai.kompile.cli.main.chat.tools.ProcessManagementTool;
 import ai.kompile.cli.main.chat.tools.ProcessNotificationHub;
 import ai.kompile.cli.main.chat.tools.ProcessNotifyTool;
 import ai.kompile.cli.main.chat.tools.ProjectConfigTool;
+import ai.kompile.cli.main.chat.tools.ProviderAccountsTool;
 import ai.kompile.cli.main.chat.tools.ReadBatchTool;
 import ai.kompile.cli.main.chat.tools.ReadTool;
 import ai.kompile.cli.main.chat.tools.ResumeTool;
@@ -2183,6 +2185,8 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new ToolCallCatalogTool(), om, wd);
         registerCliTool(tools, new DiffIndexTool(baseUrl, om), om, wd);
         registerCliTool(tools, new CostTool(om), om, wd);
+        registerCliTool(tools, new ProviderAccountsTool(om), om, wd);
+        registerCliTool(tools, new ModelLibraryTool(om), om, wd);
 
         // ── Insights (judge verdicts, tool calls, test milestones, crawls, graphs) ──
         // Crawls and graphs are read from where the crawl and graph tools below read them.

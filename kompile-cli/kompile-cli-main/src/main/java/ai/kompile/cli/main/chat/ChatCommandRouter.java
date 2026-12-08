@@ -80,6 +80,7 @@ import ai.kompile.cli.main.chat.tools.*;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.chat.workflow.WorkflowController;
 import ai.kompile.cli.main.usage.QuotaSampler;
+import ai.kompile.cli.main.usage.UsageAlarmsCommand;
 import ai.kompile.cli.main.usage.UsageCostCommand;
 import ai.kompile.cli.main.chat.workflow.WorkflowPolicy;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
@@ -720,13 +721,30 @@ public class ChatCommandRouter {
                 runCostReportInBackground(rest);
                 return true;
 
-            case "/usage":
-                if (rest.isBlank()) {
-                    System.out.println(QuotaSampler.usageReport(repl.getChatConfig()).text());
+            case "/usage": {
+                String trimmedUsage = rest == null ? "" : rest.strip();
+                if (trimmedUsage.equalsIgnoreCase("alarms")
+                        || trimmedUsage.toLowerCase(Locale.ROOT).startsWith("alarms ")) {
+                    String alarmArgs = trimmedUsage.length() <= "alarms".length()
+                            ? "" : trimmedUsage.substring("alarms".length()).strip();
+                    System.out.print(UsageAlarmsCommand.chatReport(alarmArgs));
+                } else if (trimmedUsage.isBlank()) {
+                    var usageReport = QuotaSampler.usageReport(repl.getChatConfig());
+                    System.out.println(usageReport.text());
+                    String providerName = repl.getChatConfig() == null ? null : repl.getChatConfig().getProvider();
+                    String accountName = usageReport.reading() == null ? null : usageReport.reading().account();
+                    String alarmLines = UsageAlarmsCommand.cachedWarningLinesForProvider(providerName, accountName);
+                    if (!alarmLines.isEmpty()) {
+                        System.out.println();
+                        for (String line : alarmLines.split("\n")) {
+                            System.out.println(renderer.yellow("  " + line));
+                        }
+                    }
                 } else {
-                    System.out.println("Usage: /usage (shows the current provider's account allowance; use /cost for local token spend)");
+                    System.out.println("Usage: /usage [alarms [provider] [--refresh]] (shows the current provider's account allowance; use /cost for local token spend)");
                 }
                 return true;
+            }
 
             case "/stats":
                 if (rest.isBlank()) lifecycleManager.printSessionSummary();

@@ -77,6 +77,9 @@
           <button mat-stroked-button type="button" data-testid="usage-run" (click)="runUsageQuery()" [disabled]="usageLoading">
             Refresh Vendor Usage
           </button>
+          <button mat-stroked-button type="button" data-testid="usage-alarms-run" (click)="runUsageAlarmsQuery()" [disabled]="costLoading">
+            Weekly Alarms
+          </button>
           <mat-checkbox name="costQuota" data-testid="cost-quota"
                         [(ngModel)]="costQuota" (change)="runCostQuery()">Quota report</mat-checkbox>
           <mat-checkbox name="costAllProjects" data-testid="cost-all-projects"
