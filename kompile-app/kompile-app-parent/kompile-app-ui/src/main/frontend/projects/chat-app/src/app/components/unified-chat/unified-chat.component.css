@@ -272,6 +272,7 @@
 
 .active-chat-title { display:flex; flex-wrap:wrap; align-items:center; padding:3px 12px; gap:8px; flex-shrink:0; min-height:30px; max-height:14vh; overflow:auto; border-bottom:1px solid var(--border-color); background-color:var(--bg-surface); }
 .active-chat-title h2 { flex:1; min-width:0; margin:0; font-size:0.95rem; font-weight:600; white-space:normal; overflow-wrap:anywhere; }
+.active-chat-model-badge { display:inline-flex; align-items:center; max-width:340px; padding:2px 8px; border-radius:999px; border:1px solid var(--border-color); background:var(--bg-body); color:var(--text-secondary); font-size:0.75rem; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex-shrink:0; }
 .active-chat-title form { width:100%; }
 .active-chat-title textarea { width:100%; box-sizing:border-box; min-height:64px; }
 .chat-name {
@@ -2730,6 +2731,11 @@
 
 .thinking-block summary:hover {
   background: var(--bg-surface-elevated);
+}
+
+.thinking-summary-preview {
+  font-style: normal;
+  opacity: 0.78;
 }
 
 .thinking-content {

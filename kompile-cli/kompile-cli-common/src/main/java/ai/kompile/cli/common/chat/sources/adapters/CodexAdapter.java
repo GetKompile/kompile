@@ -300,7 +300,10 @@ public class CodexAdapter implements ChatSourceAdapter {
                     id(),
                     meta.turnCount(),
                     ChatAdapterSupport.lastModified(path),
-                    cleanWorkingDirectory(meta.workingDirectory())));
+                    cleanWorkingDirectory(meta.workingDirectory()),
+                    meta.model(),
+                    meta.provider(),
+                    meta.thinkingLevel()));
         }
 
         // Older Codex installations may only have history.jsonl. Preserve those sessions for
@@ -352,6 +355,9 @@ public class CodexAdapter implements ChatSourceAdapter {
                         + (cols.contains("originator") ? "t.originator" : "NULL AS originator") + ", "
                         + (cols.contains("name") ? "t.name" : "NULL AS name") + ", "
                         + (cols.contains("git_origin_url") ? "t.git_origin_url" : "NULL AS git_origin_url") + ", "
+                        + (cols.contains("model") ? "t.model" : "NULL AS model") + ", "
+                        + (cols.contains("model_provider") ? "t.model_provider" : "NULL AS model_provider") + ", "
+                        + (cols.contains("reasoning_effort") ? "t.reasoning_effort" : "NULL AS reasoning_effort") + ", "
                         + "COALESCE(NULLIF(t.updated_at_ms, 0), t.updated_at * 1000, "
                         + "NULLIF(t.created_at_ms, 0), t.created_at * 1000, 0) AS modified "
                         + "FROM threads t "
@@ -383,6 +389,9 @@ public class CodexAdapter implements ChatSourceAdapter {
                                 rows.getString("first_user_message"),
                                 rows.getString("preview"));
                         long modified = rows.getLong("modified");
+                        String model = trimmed(rows.getString("model"));
+                        String provider = trimmed(rows.getString("model_provider"));
+                        String effort = trimmed(rows.getString("reasoning_effort"));
                         ChatSessionSummary existing = merged.get(sessionId);
                         if (existing == null || modified > existing.lastModifiedMillis()) {
                             merged.put(sessionId, new ChatSessionSummary(
@@ -392,7 +401,10 @@ public class CodexAdapter implements ChatSourceAdapter {
                                     id(),
                                     -1,
                                     modified,
-                                    cleanedCwd));
+                                    cleanedCwd,
+                                    model.isEmpty() ? null : model,
+                                    provider.isEmpty() ? "openai" : provider,
+                                    effort.isEmpty() ? null : effort));
                         }
                     }
                 }
@@ -758,6 +770,68 @@ public class CodexAdapter implements ChatSourceAdapter {
     }
 
     @Override
+    public Optional<SessionMetadata> readMetadata(String sessionId) throws IOException {
+        Optional<Path> rollout = findRollout(sessionId);
+        if (rollout.isEmpty()) {
+            return Optional.empty();
+        }
+        String model = null;
+        String provider = null;
+        String thinkingLevel = null;
+        String gitBranch = null;
+        try (BufferedReader reader = rolloutReader(rollout.get())) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) continue;
+                try {
+                    JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
+                    String type = node.path("type").asText("");
+                    JsonNode payload = node.path("payload");
+                    if ("session_meta".equalsIgnoreCase(type)) {
+                        String p = trimmed(payload.path("model_provider").asText(""));
+                        if (!p.isEmpty()) provider = p;
+                        String m = trimmed(payload.path("model").asText(""));
+                        if (!m.isEmpty()) model = m;
+                        String b = trimmed(payload.path("git").path("branch").asText(""));
+                        if (!b.isEmpty()) gitBranch = b;
+                    } else if ("turn_context".equalsIgnoreCase(type)) {
+                        String m = firstNonBlank(
+                                payload.path("model").asText(""),
+                                payload.path("collaboration_mode").path("settings").path("model").asText(""));
+                        if (!m.isBlank()) model = m.trim();
+                        String e = firstNonBlank(
+                                payload.path("effort").asText(""),
+                                payload.path("reasoning_effort").asText(""),
+                                payload.path("collaboration_mode").path("settings").path("reasoning_effort").asText(""));
+                        if (!e.isBlank()) thinkingLevel = e.trim();
+                    } else if ("event_msg".equalsIgnoreCase(type)
+                            && "thread_settings_applied".equalsIgnoreCase(payload.path("type").asText(""))) {
+                        JsonNode settings = payload.path("thread_settings");
+                        String m = firstNonBlank(
+                                settings.path("model").asText(""),
+                                settings.path("collaboration_mode").path("settings").path("model").asText(""));
+                        if (!m.isBlank()) model = m.trim();
+                        String p = trimmed(settings.path("model_provider_id").asText(""));
+                        if (!p.isEmpty()) provider = p;
+                        String e = firstNonBlank(
+                                settings.path("reasoning_effort").asText(""),
+                                settings.path("effort").asText(""),
+                                settings.path("collaboration_mode").path("settings").path("reasoning_effort").asText(""));
+                        if (!e.isBlank()) thinkingLevel = e.trim();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        SessionMetadata result = new SessionMetadata(
+                model,
+                provider != null ? provider : "openai",
+                thinkingLevel,
+                gitBranch);
+        return result.isEmpty() ? Optional.empty() : Optional.of(result);
+    }
+
+    @Override
     public List<RichTurn> readRichTurns(String sessionId) throws IOException {
         Optional<Path> rollout = findRollout(sessionId);
         if (rollout.isPresent()) {
@@ -798,12 +872,36 @@ public class CodexAdapter implements ChatSourceAdapter {
                     } else if ("task_complete".equalsIgnoreCase(evType)
                             || "turn_aborted".equalsIgnoreCase(evType)) {
                         taskOpen = false;
-                    } else if ("agent_reasoning".equalsIgnoreCase(evType)) {
-                        String reason = payload.path("text").asText("");
+                    } else if ("agent_reasoning".equalsIgnoreCase(evType)
+                            || "reasoning_summary_text".equalsIgnoreCase(evType)) {
+                        String reason = firstNonBlank(
+                                payload.path("text").asText(""),
+                                payload.path("delta").asText(""),
+                                payload.path("summary").asText(""));
                         if (!reason.isBlank()) {
                             if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
                             assistantThinking.append(reason.trim());
                             hasAssistant = true;
+                        }
+                    } else if ("agent_reasoning_delta".equalsIgnoreCase(evType)
+                            || "reasoning_summary_delta".equalsIgnoreCase(evType)) {
+                        String delta = firstNonBlank(
+                                payload.path("delta").asText(""),
+                                payload.path("text").asText(""));
+                        if (!delta.isEmpty()) {
+                            assistantThinking.append(delta);
+                            hasAssistant = true;
+                        }
+                    } else if ("item_started".equalsIgnoreCase(evType)
+                            || "item_completed".equalsIgnoreCase(evType)) {
+                        JsonNode item = payload.path("item");
+                        if ("reasoning".equalsIgnoreCase(item.path("type").asText(""))) {
+                            String summary = extractCodexReasoning(item);
+                            if (!summary.isBlank() && !assistantThinking.toString().contains(summary)) {
+                                if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
+                                assistantThinking.append(summary);
+                                hasAssistant = true;
+                            }
                         }
                     }
                     continue;
@@ -814,7 +912,7 @@ public class CodexAdapter implements ChatSourceAdapter {
                 String payloadType = payload.path("type").asText("");
                 if ("reasoning".equalsIgnoreCase(payloadType)) {
                     String summary = extractCodexReasoning(payload);
-                    if (!summary.isBlank()) {
+                    if (!summary.isBlank() && !assistantThinking.toString().contains(summary)) {
                         if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
                         assistantThinking.append(summary);
                         hasAssistant = true;
@@ -912,6 +1010,9 @@ public class CodexAdapter implements ChatSourceAdapter {
             if (!direct.isBlank()) {
                 sb.append(direct.trim());
             }
+        }
+        if (sb.isEmpty() && !payload.path("encrypted_content").asText("").isBlank()) {
+            return "Extended reasoning (encrypted by provider)";
         }
         return sb.toString();
     }
@@ -1052,10 +1153,12 @@ public class CodexAdapter implements ChatSourceAdapter {
         String threadSource = null;
         String workingDirectory = null;
         String title = null;
+        String model = null;
+        String provider = null;
+        String thinkingLevel = null;
         int turnCount = -1;
 
-        // The session_meta and initial prompt are at the beginning of Codex rollouts. Do not
-        // scan multi-megabyte transcripts just to populate a resume picker row.
+        // The session_meta, initial turn_context, and initial prompt are at the beginning of Codex rollouts.
         try (BufferedReader reader = rolloutReader(file)) {
             String line;
             int linesRead = 0;
@@ -1066,8 +1169,8 @@ public class CodexAdapter implements ChatSourceAdapter {
                 try {
                     JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
                     String type = node.path("type").asText("");
+                    JsonNode payload = node.path("payload");
                     if ("session_meta".equalsIgnoreCase(type)) {
-                        JsonNode payload = node.path("payload");
                         sessionId = firstNonBlank(
                                 payload.path("id").asText(null),
                                 payload.path("session_id").asText(null),
@@ -1076,17 +1179,44 @@ public class CodexAdapter implements ChatSourceAdapter {
                         originator = nodeFingerprint(payload.get("originator"));
                         threadSource = nodeFingerprint(payload.get("thread_source"));
                         workingDirectory = payload.path("cwd").asText(null);
+                        String p = trimmed(payload.path("model_provider").asText(""));
+                        if (!p.isEmpty()) provider = p;
+                        String m = trimmed(payload.path("model").asText(""));
+                        if (!m.isEmpty()) model = m;
                         if (!isInteractive(source, originator, threadSource)) {
                             return new RolloutMeta(
-                                    sessionId, null, workingDirectory, turnCount, false);
+                                    sessionId, null, workingDirectory, turnCount, false,
+                                    model, provider, thinkingLevel);
                         }
+                        continue;
+                    }
+                    if ("turn_context".equalsIgnoreCase(type)) {
+                        String m = firstNonBlank(
+                                payload.path("model").asText(""),
+                                payload.path("collaboration_mode").path("settings").path("model").asText(""));
+                        if (!m.isBlank()) model = m.trim();
+                        String e = firstNonBlank(
+                                payload.path("effort").asText(""),
+                                payload.path("reasoning_effort").asText(""),
+                                payload.path("collaboration_mode").path("settings").path("reasoning_effort").asText(""));
+                        if (!e.isBlank()) thinkingLevel = e.trim();
+                        continue;
+                    }
+                    if ("event_msg".equalsIgnoreCase(type)
+                            && "thread_settings_applied".equalsIgnoreCase(payload.path("type").asText(""))) {
+                        JsonNode settings = payload.path("thread_settings");
+                        String m = trimmed(settings.path("model").asText(""));
+                        if (!m.isEmpty()) model = m;
+                        String p = trimmed(settings.path("model_provider_id").asText(""));
+                        if (!p.isEmpty()) provider = p;
+                        String e = trimmed(settings.path("reasoning_effort").asText(""));
+                        if (!e.isEmpty()) thinkingLevel = e;
                         continue;
                     }
                     if (!"response_item".equalsIgnoreCase(type)) {
                         continue;
                     }
 
-                    JsonNode payload = node.path("payload");
                     String role = ChatAdapterSupport.extractRole(payload);
                     String content = ChatAdapterSupport.extractContent(payload);
                     if (role == null || content == null || content.isBlank()) {
@@ -1094,7 +1224,7 @@ public class CodexAdapter implements ChatSourceAdapter {
                     }
                     if (title == null && "user".equalsIgnoreCase(role)) {
                         title = meaningfulTitle(content);
-                        if (title != null && sessionId != null && !sessionId.isBlank()) {
+                        if (title != null && sessionId != null && !sessionId.isBlank() && model != null) {
                             break;
                         }
                     }
@@ -1108,7 +1238,10 @@ public class CodexAdapter implements ChatSourceAdapter {
                 title,
                 workingDirectory,
                 turnCount,
-                isInteractive(source, originator, threadSource));
+                isInteractive(source, originator, threadSource),
+                model,
+                provider != null ? provider : "openai",
+                thinkingLevel);
     }
 
     private static boolean isInteractive(
@@ -1661,6 +1794,9 @@ public class CodexAdapter implements ChatSourceAdapter {
             String title,
             String workingDirectory,
             int turnCount,
-            boolean interactive) {
+            boolean interactive,
+            String model,
+            String provider,
+            String thinkingLevel) {
     }
 }

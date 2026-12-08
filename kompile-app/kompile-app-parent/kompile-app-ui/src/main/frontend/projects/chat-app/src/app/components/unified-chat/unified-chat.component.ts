@@ -207,7 +207,14 @@ interface ChatSession {
 })
 export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, AfterViewChecked, AfterViewInit {
   @Input() workingDirectory?: string;
-  @Input() workspaceChat?: { id: string; name: string; nativeSource?: string | null; framework?: string | null };
+  @Input() workspaceChat?: {
+    id: string;
+    name: string;
+    nativeSource?: string | null;
+    framework?: string | null;
+    model?: string | null;
+    route?: string | null;
+  };
   /** Angular template owned by the host. Markdown never supplies templates/components. */
   @Input() toolPresentationTemplate?: TemplateRef<{ $implicit: ToolPresentation; toolCall?: ToolCallView }>;
   private presentationRegistrations: readonly ToolPresentationRegistration[] = [];
@@ -336,6 +343,85 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       || msg.includes('no standard chat configuration')
       || msg.includes('no chat provider configured')
       || msg.includes('provider/model is incomplete');
+  }
+
+  transcriptMetadata: {
+    source?: string | null;
+    sourceDisplayName?: string | null;
+    framework?: string | null;
+    provider?: string | null;
+    model?: string | null;
+    thinkingLevel?: string | null;
+    route?: string | null;
+    gitBranch?: string | null;
+  } | null = null;
+  selectedRouteState: {
+    vendor?: string;
+    vendorDisplay?: string;
+    model?: string;
+    thinking?: string;
+  } | null = null;
+  private userExplicitlyPickedModel = false;
+
+  onRouteStateChanged(state: { vendor?: string; vendorDisplay?: string; model?: string; thinking?: string }): void {
+    this.selectedRouteState = state;
+    this.cdr.markForCheck();
+  }
+
+  get activeChatModelDisplay(): { label: string; tooltip: string } | null {
+    const meta = this.transcriptMetadata;
+    const picked = this.selectedRouteState;
+    const isNativeChat = Boolean(this.workspaceChat?.nativeSource);
+
+    const model = this.userExplicitlyPickedModel
+      ? (picked?.model || meta?.model || this.workspaceChat?.model || '')
+      : (isNativeChat
+        ? (meta?.model || picked?.model || this.workspaceChat?.model || '')
+        : (picked?.model || meta?.model || this.workspaceChat?.model || ''));
+
+    const vendor = this.userExplicitlyPickedModel
+      ? (picked?.vendorDisplay || picked?.vendor || meta?.sourceDisplayName || meta?.provider || '')
+      : (isNativeChat
+        ? (meta?.sourceDisplayName || this.externalNativeSourceLabel || meta?.provider || picked?.vendorDisplay || picked?.vendor || '')
+        : (picked?.vendorDisplay || picked?.vendor || meta?.provider || meta?.sourceDisplayName || ''));
+
+    const thinking = this.userExplicitlyPickedModel
+      ? (picked?.thinking || meta?.thinkingLevel || '')
+      : (isNativeChat
+        ? (meta?.thinkingLevel || picked?.thinking || '')
+        : (picked?.thinking || meta?.thinkingLevel || ''));
+
+    const parts: string[] = [];
+    if (vendor && vendor.trim() && vendor.trim().toLowerCase() !== 'kompile') {
+      parts.push(vendor.trim());
+    }
+    if (model && model.trim()) {
+      parts.push(model.trim());
+    }
+    if (thinking && thinking.trim() && thinking.trim().toLowerCase() !== 'default' && thinking.trim().toLowerCase() !== 'off') {
+      parts.push(thinking.trim());
+    }
+    if (!parts.length) {
+      const fallbackRoute = (meta?.route || this.workspaceChat?.route || '').trim();
+      if (!fallbackRoute) return null;
+      return { label: fallbackRoute, tooltip: fallbackRoute };
+    }
+    const label = parts.join(' · ');
+    const tooltipParts = [...parts];
+    if (meta?.gitBranch) tooltipParts.push(`branch: ${meta.gitBranch}`);
+    return { label, tooltip: tooltipParts.join(' · ') };
+  }
+
+  thinkingSummaryPreview(content: string | null | undefined): string {
+    if (!content) return '';
+    const firstLine = content
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .find(line => line.length > 0) || '';
+    if (!firstLine) return '';
+    return firstLine.length > 90 ? firstLine.slice(0, 89).trimEnd() + '…' : firstLine;
   }
 
   get externalNativeSourceLabel(): string | null {
@@ -1094,6 +1180,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.stopTranscriptPoll();
     this.lastTranscriptFingerprint = null;
     this.externalUpdateLabel = null;
+    this.transcriptMetadata = null;
+    this.selectedRouteState = null;
+    this.userExplicitlyPickedModel = false;
   }
 
   externalUpdateLabel: string | null = null;
@@ -1294,11 +1383,24 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       externallyActive?: boolean;
       activeReason?: string | null;
       fingerprint?: string | null;
+      metadata?: {
+        source?: string | null;
+        sourceDisplayName?: string | null;
+        framework?: string | null;
+        provider?: string | null;
+        model?: string | null;
+        thinkingLevel?: string | null;
+        route?: string | null;
+        gitBranch?: string | null;
+      } | null;
     },
     sessionId: string
   ): void {
     if (this.sessionChat?.id !== sessionId || this.isStreaming) {
       return;
+    }
+    if (transcript.metadata) {
+      this.transcriptMetadata = transcript.metadata;
     }
     const container = this.conversationArea?.nativeElement;
     const wasNearBottom = !container
@@ -1511,6 +1613,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       externallyActive?: boolean;
       activeReason?: string | null;
       fingerprint?: string | null;
+      metadata?: {
+        source?: string | null;
+        sourceDisplayName?: string | null;
+        framework?: string | null;
+        provider?: string | null;
+        model?: string | null;
+        thinkingLevel?: string | null;
+        route?: string | null;
+        gitBranch?: string | null;
+      } | null;
     }>(
       `${this.agentChatService.backendUrl}/agents/chat/${this.managedEmbedding ? 'product' : 'workspace'}/transcript`,
       { params }
@@ -1520,6 +1632,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         // A workspace entry already carries the canonical identity (including legacy web- IDs).
         if (transcript.sessionId !== chat.id) { failed(); return; }
         this.workspaceTranscriptLoading = false;
+        this.transcriptMetadata = transcript.metadata ?? null;
         this.messages = this.mapTranscriptTurns(transcript.turns);
         const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : this.messages.length;
         const startIndex = typeof transcript.startIndex === 'number' ? transcript.startIndex : 0;
@@ -4549,6 +4662,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
    */
   selectModel(modelId: string): void {
     if (this.transcriptReadOnly || this.lifecycleBusy) return;
+    this.userExplicitlyPickedModel = true;
+    const colon = modelId.indexOf(':');
+    const pickedVendor = colon > 0 ? modelId.slice(0, colon) : this.selectedRouteState?.vendor;
+    const pickedModel = colon > 0 ? modelId.slice(colon + 1) : modelId;
+    this.selectedRouteState = {
+      ...this.selectedRouteState,
+      vendor: pickedVendor,
+      vendorDisplay: colon > 0 ? pickedVendor : this.selectedRouteState?.vendorDisplay,
+      model: pickedModel
+    };
     // Header selection must not consume an unfinished composer draft or its files.
     const draft = this.userInput;
     const attachments = this.pendingAttachments;
@@ -4556,16 +4679,23 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.selectCliCommand('/model', modelId);
     this.userInput = draft;
     this.pendingAttachments = attachments;
+    this.cdr.markForCheck();
   }
 
   selectThinking(value: string): void {
     if (this.transcriptReadOnly || this.lifecycleBusy) return;
+    this.userExplicitlyPickedModel = true;
+    this.selectedRouteState = {
+      ...this.selectedRouteState,
+      thinking: value || 'default'
+    };
     const draft = this.userInput;
     const attachments = this.pendingAttachments;
     this.pendingAttachments = [];
     this.selectCliCommand('/thinking', value || 'default');
     this.userInput = draft;
     this.pendingAttachments = attachments;
+    this.cdr.markForCheck();
   }
 
   get modelSelectorOutcome(): CommandOutcome | null {

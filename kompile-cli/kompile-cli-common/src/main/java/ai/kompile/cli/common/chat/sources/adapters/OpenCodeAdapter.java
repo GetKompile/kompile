@@ -206,6 +206,7 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
                 sql += " LIMIT ?";
             }
 
+            Map<String, SessionMetadata> metaBySession = readLatestMetadataBatch(conn);
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 int parameter = 1;
                 if (workingDirectory != null && projectScoped) {
@@ -224,6 +225,7 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
                         String title = rs.getString("title");
                         long modified = rs.getLong("time_updated");
                         int count = rs.getInt("mc");
+                        SessionMetadata meta = metaBySession.get(sid);
                         out.add(new ChatSessionSummary(
                                 sid,
                                 id(),
@@ -231,7 +233,10 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
                                 id(),
                                 count,
                                 modified,
-                                dir));
+                                dir,
+                                meta == null ? null : meta.model(),
+                                meta == null ? null : meta.provider(),
+                                meta == null ? null : meta.thinkingLevel()));
                         if (filterDirectoryInJava && limit >= 0 && out.size() >= limit) {
                             break;
                         }
@@ -326,6 +331,126 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
             return "(SELECT COUNT(*) FROM message m WHERE m.session_id = s.id)";
         }
         return "0";
+    }
+
+    @Override
+    public Optional<SessionMetadata> readMetadata(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank() || !ChatAdapterSupport.sqliteAvailable()) {
+            return Optional.empty();
+        }
+        Path db = dbPath();
+        if (!Files.isRegularFile(db)) {
+            return Optional.empty();
+        }
+        try (Connection conn = open(db)) {
+            SessionMetadata meta = readSessionMetadata(conn, sessionId);
+            return meta == null || meta.isEmpty() ? Optional.empty() : Optional.of(meta);
+        } catch (SQLException e) {
+            return Optional.empty();
+        }
+    }
+
+    private static Map<String, SessionMetadata> readLatestMetadataBatch(Connection conn) {
+        Map<String, SessionMetadata> out = new LinkedHashMap<>();
+        try {
+            if (tableExists(conn, LEGACY_MESSAGE_TABLE)) {
+                String sql = "SELECT session_id, data FROM message ORDER BY time_created DESC, id DESC";
+                try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+                    while (rs.next()) {
+                        String sid = rs.getString("session_id");
+                        if (sid == null || out.containsKey(sid)) continue;
+                        SessionMetadata parsed = parseMessageMetadata(rs.getString("data"));
+                        if (parsed != null && !parsed.isEmpty()) {
+                            out.put(sid, parsed);
+                        }
+                    }
+                }
+            }
+            if (out.isEmpty() && tableExists(conn, SESSION_MESSAGE_TABLE)) {
+                String sql = "SELECT session_id, data FROM session_messages ORDER BY time_created DESC, id DESC";
+                try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+                    while (rs.next()) {
+                        String sid = rs.getString("session_id");
+                        if (sid == null || out.containsKey(sid)) continue;
+                        SessionMetadata parsed = parseMessageMetadata(rs.getString("data"));
+                        if (parsed != null && !parsed.isEmpty()) {
+                            out.put(sid, parsed);
+                        }
+                    }
+                }
+            }
+        } catch (SQLException ignored) {
+            // Best-effort metadata hydration.
+        }
+        return out;
+    }
+
+    private static SessionMetadata readSessionMetadata(Connection conn, String sessionId) throws SQLException {
+        if (tableExists(conn, LEGACY_MESSAGE_TABLE)) {
+            String sql = "SELECT data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 20";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, sessionId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        SessionMetadata parsed = parseMessageMetadata(rs.getString("data"));
+                        if (parsed != null && !parsed.isEmpty()) {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+        }
+        if (tableExists(conn, SESSION_MESSAGE_TABLE)) {
+            String sql = "SELECT data FROM session_messages WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 20";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, sessionId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        SessionMetadata parsed = parseMessageMetadata(rs.getString("data"));
+                        if (parsed != null && !parsed.isEmpty()) {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static SessionMetadata parseMessageMetadata(String data) {
+        if (data == null || data.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode node = ChatAdapterSupport.MAPPER.readTree(data);
+            String model = firstNonBlankText(
+                    node.path("modelID").asText(""),
+                    node.path("model").path("modelID").asText(""),
+                    node.path("model").isTextual() ? node.path("model").asText("") : "");
+            String provider = firstNonBlankText(
+                    node.path("providerID").asText(""),
+                    node.path("model").path("providerID").asText(""),
+                    node.path("provider").asText(""));
+            String variant = firstNonBlankText(
+                    node.path("variant").asText(""),
+                    node.path("reasoningEffort").asText(""),
+                    node.path("thinkingLevel").asText(""));
+            SessionMetadata meta = new SessionMetadata(
+                    model.isBlank() ? null : model.trim(),
+                    provider.isBlank() ? null : provider.trim(),
+                    variant.isBlank() ? null : variant.trim(),
+                    null);
+            return meta.isEmpty() ? null : meta;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String firstNonBlankText(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) return v;
+        }
+        return "";
     }
 
     @Override
@@ -654,8 +779,12 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
         }
         String type = node.path("type").asText("").toLowerCase(Locale.ROOT);
         switch (type) {
-            case "reasoning" -> {
-                String reasoning = node.path("text").asText("");
+            case "reasoning", "thinking", "thought" -> {
+                String reasoning = firstNonBlankText(
+                        node.path("text").asText(""),
+                        node.path("reasoning").asText(""),
+                        node.path("thinking").asText(""),
+                        node.path("content").asText(""));
                 if (!reasoning.isBlank()) {
                     if (thinking.length() > 0) {
                         thinking.append("\n\n");

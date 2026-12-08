@@ -83,6 +83,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
   @Output() modelSelected = new EventEmitter<string>();
   @Output() thinkingSelected = new EventEmitter<string>();
   @Output() authRequested = new EventEmitter<string>();
+  @Output() routeChanged = new EventEmitter<{ vendor?: string; vendorDisplay?: string; model?: string; thinking?: string }>();
   thinkingMenu: CommandEventData | null = null;
   thinkingChoice = '';
   @ViewChild('modelSelect') private modelSelect?: ElementRef<HTMLSelectElement>;
@@ -166,6 +167,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
         this.applyMenu(snapshot.model);
         this.thinkingMenu = snapshot.thinking ?? null;
         this.thinkingChoice = snapshot.thinking?.currentThinking ?? '';
+        this.emitRouteState();
         this.cdr.markForCheck();
       },
       // A failed background read keeps the last good state; the refresh button reports errors.
@@ -211,6 +213,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
     // Native frameworks are vendors too: "<framework>:<model>" switches the chat's framework.
     const browsingOtherVendor = this.selectedVendor && this.selectedVendor !== this.currentVendor();
     this.modelChoice = modelId;
+    this.emitRouteState();
     this.modelSelected.emit(browsingOtherVendor ? this.selectedVendor + ':' + modelId : modelId);
   }
 
@@ -219,6 +222,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
       || this.selectedVendor !== this.currentVendor()
       || !this.thinkingMenu.thinkingOptions?.some(option => option.value === value)) return;
     this.thinkingChoice = value;
+    this.emitRouteState();
     this.thinkingSelected.emit(value);
   }
 
@@ -227,10 +231,26 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
       || this.modelMenu?.currentVendor || this.modelMenu?.provider || '';
   }
 
+  private emitRouteState(): void {
+    const vendor = this.selectedVendor || this.currentVendor() || undefined;
+    const vendorEntry = this.vendors().find(v => v.vendor === vendor);
+    const model = this.modelChoice || this.currentModel() || undefined;
+    const thinking = this.thinkingChoice || this.thinkingMenu?.currentThinking || undefined;
+    if (vendor || model || thinking) {
+      this.routeChanged.emit({
+        vendor,
+        vendorDisplay: vendorEntry?.display || vendor,
+        model,
+        thinking
+      });
+    }
+  }
+
   private applyMenu(menu: CommandEventData, vendor?: string): void {
     this.modelMenu = menu;
     this.selectedVendor = vendor || menu.vendor || this.currentVendor();
     this.modelChoice = this.currentModel();
+    this.emitRouteState();
   }
 
   private restoreVendor(): void {
@@ -255,6 +275,7 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
           this.applyMenu(snapshot.model, vendor);
           this.thinkingMenu = snapshot.thinking ?? null;
           this.thinkingChoice = snapshot.thinking?.currentThinking ?? '';
+          this.emitRouteState();
         }
         this.cdr.markForCheck();
       },

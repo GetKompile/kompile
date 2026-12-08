@@ -18,7 +18,14 @@ import { WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFol
 
 /** framework/model are the launch selection; route is where the chat runs now, after any vendor switch. */
 export interface WorkspaceChat { id: string; name: string; framework?: string | null; model?: string | null; nativeSource?: string | null; route?: string | null; }
-interface NativeChat { sessionId: string; title: string; workingDirectory?: string | null; }
+interface NativeChat {
+  sessionId: string;
+  title: string;
+  workingDirectory?: string | null;
+  model?: string | null;
+  provider?: string | null;
+  thinkingLevel?: string | null;
+}
 interface NativeSource { source: string; name: string; }
 interface NativeFolder extends NativeSource { chats: NativeChat[]; error?: string | null; loading: boolean; }
 interface NativeFramework { id: string; displayName: string; available: boolean; }
@@ -283,7 +290,10 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                   <small class="empty-folder-note" *ngIf="!folder.loading && !nativeChats(folder).length && !folder.error && titleSearch.trim()" role="status">No matching chat titles.</small>
                   <button mat-button type="button" class="chat native-chat" *ngFor="let chat of nativeChats(folder); trackBy: trackNativeChat"
                     [disabled]="saving" (click)="openNative(folder, chat, project)" [title]="chat.title || chat.sessionId">
-                    <span class="chat-title">{{ chat.title || chat.sessionId }}</span>
+                    <span class="chat-item-body">
+                      <span class="chat-title">{{ chat.title || chat.sessionId }}</span>
+                      <span class="chat-subline" *ngIf="nativeChatMetaLabel(chat) as meta" data-testid="native-chat-meta">{{ meta }}</span>
+                    </span>
                   </button>
                 </details>
                 <small class="empty-folder-note" *ngIf="projectHasNoVisibleVendors(project)" role="status">No chats in this project yet.</small>
@@ -894,6 +904,12 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   routeLabel(chat: WorkspaceChat): string {
     if (chat.route) return chat.route;
     return chat.framework ? chat.framework + (chat.model ? ' / ' + chat.model : '') : '';
+  }
+  nativeChatMetaLabel(chat: NativeChat): string {
+    const parts: string[] = [];
+    if (chat.model && chat.model.trim()) parts.push(chat.model.trim());
+    if (chat.thinkingLevel && chat.thinkingLevel.trim()) parts.push(chat.thinkingLevel.trim());
+    return parts.join(' · ');
   }
   private dedupeProjects(incoming: WorkspaceProject[]): WorkspaceProject[] {
     const byKey = new Map<string, WorkspaceProject>();
