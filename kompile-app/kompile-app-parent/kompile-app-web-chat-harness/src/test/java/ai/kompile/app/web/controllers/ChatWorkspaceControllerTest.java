@@ -6,6 +6,7 @@ import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
+import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import ai.kompile.cli.common.chat.sources.adapters.KompileAdapter;
 import org.junit.jupiter.api.AfterEach;
@@ -770,5 +771,60 @@ class ChatWorkspaceControllerTest {
         Files.writeString(vendorFile, "turn 1\nturn 2 appended externally");
         var afterVendor = controller.transcriptStatus(root.toString(), openedVendor.chat().id());
         assertNotEquals(beforeVendor.fingerprint(), afterVendor.fingerprint());
+    }
+
+    @Test void liveCliEventLogStreamsThinkingAndToolCardsIntoRichTranscriptAndSse() throws Exception {
+        Path root = Files.createDirectory(temp.resolve("cli-live-pair"));
+        Path conversations = Files.createDirectories(temp.resolve("conversations"));
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of()));
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+        var cliChat = controller.createChat(project.id(), new ChatWorkspaceController.ChatRequest("Paired CLI"));
+        Path cliTranscript = conversations.resolve(cliChat.id() + ".txt");
+        Files.writeString(cliTranscript, "CWD: " + root.toRealPath() + "\n> First question\n\n< First answer\n");
+
+        // Simulate an active terminal CLI turn streaming thinking + running tool + partial text.
+        CliLiveEventLog.turnStart(conversations, cliChat.id(), "Inspect build");
+        CliLiveEventLog.thinking(conversations, cliChat.id(), "Checking pom dependencies");
+        CliLiveEventLog.toolStart(conversations, cliChat.id(), "call-42", "read", "{\"file_path\":\"pom.xml\"}");
+
+        var status = controller.transcriptStatus(root.toString(), cliChat.id());
+        assertTrue(status.externallyActive());
+        assertEquals("CLI responding", status.activeReason());
+
+        var rich = controller.richTranscript(root.toString(), cliChat.id());
+        assertTrue(rich.externallyActive());
+        assertEquals("CLI responding", rich.activeReason());
+        assertEquals(4, rich.turns().size());
+        assertEquals("Inspect build", rich.turns().get(2).content());
+        var liveAssistant = rich.turns().get(3);
+        assertEquals("assistant", liveAssistant.role());
+        assertEquals("Checking pom dependencies", liveAssistant.thinking());
+        assertTrue(liveAssistant.streaming());
+        assertEquals(1, liveAssistant.toolUses().size());
+        assertEquals("started", liveAssistant.toolUses().get(0).status());
+        assertEquals("read", liveAssistant.toolUses().get(0).toolName());
+
+        // Complete the tool and stream partial answer text.
+        CliLiveEventLog.toolEnd(conversations, cliChat.id(), "call-42", "read", "{\"file_path\":\"pom.xml\"}",
+                true, "<project/>", null);
+        CliLiveEventLog.chunk(conversations, cliChat.id(), "Build looks healthy.");
+
+        var updated = controller.richTranscript(root.toString(), cliChat.id());
+        var updatedAssistant = updated.turns().get(3);
+        assertEquals("Build looks healthy.", updatedAssistant.content());
+        assertEquals("completed", updatedAssistant.toolUses().get(0).status());
+        assertEquals(Boolean.TRUE, updatedAssistant.toolUses().get(0).ok());
+        assertEquals("<project/>", updatedAssistant.toolUses().get(0).detail().preview());
+
+        // Opening the live SSE endpoint validates and returns an emitter cleanly.
+        var emitter = controller.liveTranscript(root.toString(), cliChat.id(), 50);
+        assertNotNull(emitter);
+        emitter.complete();
+
+        CliLiveEventLog.turnEnd(conversations, cliChat.id());
+        controller.shutdownLiveStreamExecutor();
     }
 }

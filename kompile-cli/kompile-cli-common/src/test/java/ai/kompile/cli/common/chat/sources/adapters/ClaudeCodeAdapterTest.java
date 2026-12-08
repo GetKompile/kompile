@@ -17,6 +17,8 @@
 package ai.kompile.cli.common.chat.sources.adapters;
 
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.RichTurn;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.SessionLiveState;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -542,6 +544,51 @@ class ClaudeCodeAdapterTest {
         assertEquals(2, turns.size());
         assertEquals("Refactor auth flow", turns.get(0).content());
         assertEquals("Done refactoring", turns.get(1).content());
+    }
+
+    @Test
+    void readRichTurnsPreservesThinkingAndToolUseAndDetectsLivePidSession() throws Exception {
+        Path claudeHome = Files.createDirectories(tempDir.resolve("claude-home"));
+        Path projects = Files.createDirectories(claudeHome.resolve("projects"));
+        Path project = Files.createDirectories(projects.resolve("-work-project"));
+        Path sessionsDir = Files.createDirectories(claudeHome.resolve("sessions"));
+
+        String sessionId = "99999999-1111-2222-3333-444444444444";
+        Path jsonl = project.resolve(sessionId + ".jsonl");
+        Files.writeString(jsonl, """
+                {"type":"user","message":{"role":"user","content":"Check pom.xml"},"cwd":"/work/project","sessionId":"%s"}
+                {"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Reading the maven file first"},{"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"pom.xml"}}]},"sessionId":"%s"}
+                {"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu-1","content":"<project>ok</project>","is_error":false}]},"sessionId":"%s"}
+                {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The pom looks clean."}]},"sessionId":"%s"}
+                """.formatted(sessionId, sessionId, sessionId, sessionId), StandardCharsets.UTF_8);
+        // Backdate JSONL mtime so active detection proves live PID matching.
+        Files.setLastModifiedTime(jsonl, FileTime.from(Instant.now().minusSeconds(120)));
+
+        long currentPid = ProcessHandle.current().pid();
+        Files.writeString(sessionsDir.resolve(currentPid + ".json"),
+                "{\"pid\":" + currentPid + ",\"sessionId\":\"" + sessionId + "\"}",
+                StandardCharsets.UTF_8);
+
+        ClaudeCodeAdapter adapter = new TestClaudeCodeAdapter(projects);
+        SessionLiveState live = adapter.sessionLiveState(sessionId).orElseThrow();
+        assertTrue(live.active(), "live PID file in sessions/<pid>.json must mark Claude session active");
+        assertEquals("Claude session active", live.activeReason());
+
+        List<RichTurn> turns = adapter.readRichTurns(sessionId);
+        assertEquals(2, turns.size());
+        assertEquals("user", turns.get(0).role());
+        assertEquals("Check pom.xml", turns.get(0).content());
+
+        RichTurn assistant = turns.get(1);
+        assertEquals("assistant", assistant.role());
+        assertEquals("The pom looks clean.", assistant.content());
+        assertEquals("Reading the maven file first", assistant.thinking());
+        assertEquals(1, assistant.toolUses().size());
+        assertEquals("tu-1", assistant.toolUses().get(0).callId());
+        assertEquals("Read", assistant.toolUses().get(0).toolName());
+        assertEquals("completed", assistant.toolUses().get(0).status());
+        assertEquals(Boolean.TRUE, assistant.toolUses().get(0).ok());
+        assertEquals("<project>ok</project>", assistant.toolUses().get(0).detail().preview());
     }
 
     private static class TestClaudeCodeAdapter extends ClaudeCodeAdapter {

@@ -22,9 +22,9 @@ public final class PipelineDefinitionValidator {
     private static final ObjectMapper MAPPER = ObjectMappers.getJsonMapper();
     private static final Set<String> CHAT_FIELDS = Set.of(
             "type", "provider", "modelId", "modelSource", "thinking", "prompt", "systemPrompt", "outputFormat",
-            "operation", "jsonSchema", "maxInputChars", "maxResponseChars", "maxImageBytes",
+            "operation", "jsonSchema", "maxInputChars", "maxResponseChars", "maxImageBytes", "maxImageDimension",
             "pdfRenderDpi", "pageBatchSize", "maxPages", "pageRange", "timeoutMinutes",
-            "promptCacheKey", "promptCacheRetention");
+            "promptCacheKey", "promptCacheRetention", "credentialName");
     public static final Set<String> PROMPT_CACHE_RETENTIONS = Set.of("none", "short", "long");
     private static final Set<String> CHAT_OPERATIONS = Set.of(
             "text", "graph_extraction", "image", "pdf", "json_schema");
@@ -135,7 +135,7 @@ public final class PipelineDefinitionValidator {
             if (field == null || !supportedFields.contains(field)) errors.add("Unsupported CHAT_MODEL processor field: " + field);
         }
         for (String field : List.of("provider", "modelId", "modelSource", "thinking", "prompt", "systemPrompt",
-                "outputFormat", "operation", "promptCacheKey", "promptCacheRetention")) {
+                "outputFormat", "operation", "promptCacheKey", "promptCacheRetention", "credentialName")) {
             Object value = processor.get(field);
             if (value != null && (!(value instanceof String text) || text.isBlank())) {
                 errors.add("CHAT_MODEL processor." + field + " must be a non-empty string");
@@ -161,6 +161,7 @@ public final class PipelineDefinitionValidator {
         boundedInteger(processor, "maxInputChars", 1_000, 10_000_000, errors);
         boundedInteger(processor, "maxResponseChars", 1_000, 20_000_000, errors);
         boundedInteger(processor, "maxImageBytes", 65_536, 33_554_432, errors);
+        boundedInteger(processor, "maxImageDimension", 64, 16_384, errors);
         boundedInteger(processor, "pdfRenderDpi", 72, 300, errors);
         boundedInteger(processor, "pageBatchSize", 1, 20, errors);
         boundedInteger(processor, "maxPages", 1, Integer.MAX_VALUE, errors);

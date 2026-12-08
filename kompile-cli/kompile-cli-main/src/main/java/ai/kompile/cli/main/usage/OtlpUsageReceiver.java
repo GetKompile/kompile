@@ -7,6 +7,7 @@ package ai.kompile.cli.main.usage;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.TokenUsageJournal;
+import ai.kompile.cli.main.chat.config.ClaudeProcessEnvironment;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -85,7 +86,7 @@ public final class OtlpUsageReceiver {
     private final Instant startedAt = Instant.now();
     /** A Claude Code session's transcript facts: where it ran and how it was launched. */
     private record SessionFacts(String cwd, String entrypoint) {
-        boolean headless() { return HEADLESS_ENTRYPOINT.equals(entrypoint); }
+        boolean headless() { return ClaudeProcessEnvironment.isHeadlessEntrypoint(entrypoint); }
     }
     static final String HEADLESS_ENTRYPOINT = "sdk-cli";
     private final Map<String, SessionFacts> factsBySession = new HashMap<>();

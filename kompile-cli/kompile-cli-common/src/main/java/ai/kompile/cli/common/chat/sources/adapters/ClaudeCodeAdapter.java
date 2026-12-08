@@ -479,6 +479,249 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
         return Optional.empty();
     }
 
+    @Override
+    public Optional<SessionLiveState> sessionLiveState(String sessionId) throws IOException {
+        Optional<SessionFingerprint> fp = sessionFingerprint(sessionId);
+        if (fp.isEmpty()) {
+            return Optional.empty();
+        }
+        boolean livePid = hasLiveClaudeSessionPid(sessionId);
+        long lastMod = fp.get().lastModifiedMillis();
+        boolean recent = lastMod > 0L && (System.currentTimeMillis() - lastMod) < 15_000L;
+        boolean active = livePid || recent;
+        String reason = livePid
+                ? (recent ? "Updating in Claude" : "Claude session active")
+                : (recent ? "Updating in Claude" : null);
+        return Optional.of(new SessionLiveState(fp.get().token(), lastMod, active, reason));
+    }
+
+    private boolean hasLiveClaudeSessionPid(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return false;
+        }
+        Path parent = rootDir().getParent();
+        if (parent == null) {
+            return false;
+        }
+        Path sessionsDir = parent.resolve("sessions");
+        if (!Files.isDirectory(sessionsDir)) {
+            return false;
+        }
+        try (Stream<Path> files = Files.list(sessionsDir)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                String name = file.getFileName().toString();
+                if (!name.endsWith(".json")) {
+                    continue;
+                }
+                try {
+                    JsonNode node = ChatAdapterSupport.MAPPER.readTree(file.toFile());
+                    if (!sessionId.equals(node.path("sessionId").asText(""))) {
+                        continue;
+                    }
+                    long pid = node.path("pid").asLong(0L);
+                    if (pid > 0L && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)) {
+                        return true;
+                    }
+                } catch (Exception ignored) {
+                    // Ignore unreadable or transient session PID files.
+                }
+            }
+        } catch (IOException ignored) {
+            // Best-effort probe.
+        }
+        return false;
+    }
+
+    @Override
+    public List<RichTurn> readRichTurns(String sessionId) throws IOException {
+        Optional<Path> file = findSessionFile(sessionId);
+        if (file.isEmpty()) {
+            Optional<DesktopSession> desktop = findDesktopSession(sessionId);
+            if (desktop.isPresent() && desktop.get().transcriptFile() != null
+                    && Files.isRegularFile(desktop.get().transcriptFile())) {
+                file = Optional.of(desktop.get().transcriptFile());
+            }
+        }
+        if (file.isEmpty()) {
+            return Collections.emptyList();
+        }
+        boolean active = hasLiveClaudeSessionPid(sessionId);
+        long mtime = ChatAdapterSupport.lastModified(file.get());
+        boolean recent = mtime > 0L && (System.currentTimeMillis() - mtime) < 15_000L;
+        return parseRichJsonl(file.get(), active || recent);
+    }
+
+    protected static List<RichTurn> parseRichJsonl(Path file, boolean activeHint) throws IOException {
+        List<RichTurn> out = new ArrayList<>();
+        StringBuilder assistantText = new StringBuilder();
+        StringBuilder assistantThinking = new StringBuilder();
+        Map<String, ToolCallView> assistantTools = new LinkedHashMap<>();
+        Instant assistantTs = null;
+        boolean hasAssistant = false;
+        int anonSeq = 0;
+
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                JsonNode node;
+                try {
+                    node = ChatAdapterSupport.MAPPER.readTree(line);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                String role = ChatAdapterSupport.extractRole(node);
+                if (role == null) {
+                    continue;
+                }
+                Instant ts = extractTimestamp(node);
+                JsonNode message = node.path("message");
+                JsonNode contentNode = message.isObject() ? message.path("content") : node.path("content");
+
+                if ("assistant".equalsIgnoreCase(role)) {
+                    boolean addedAnything = false;
+                    if (contentNode.isArray()) {
+                        for (JsonNode block : contentNode) {
+                            String type = block.path("type").asText("");
+                            if ("thinking".equals(type)) {
+                                String t = block.path("thinking").asText(block.path("text").asText(""));
+                                if (!t.isBlank()) {
+                                    if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
+                                    assistantThinking.append(t.trim());
+                                    addedAnything = true;
+                                }
+                            } else if ("text".equals(type)) {
+                                String t = block.path("text").asText("");
+                                if (!t.isBlank()) {
+                                    if (!assistantText.isEmpty()) assistantText.append("\n\n");
+                                    assistantText.append(t);
+                                    addedAnything = true;
+                                }
+                            } else if ("tool_use".equals(type)) {
+                                String callId = block.path("id").asText("");
+                                String name = block.path("name").asText("tool");
+                                String input = summarizeJsonNode(block.path("input"), 220);
+                                String key = callId.isBlank() ? ("claude-tool-" + (++anonSeq)) : callId;
+                                assistantTools.put(key, ToolCallView.started(key, name, input, assistantText.length()));
+                                addedAnything = true;
+                            }
+                        }
+                    } else {
+                        String text = ChatAdapterSupport.extractContent(node);
+                        if (text != null && !text.isBlank()) {
+                            if (!assistantText.isEmpty()) assistantText.append("\n\n");
+                            assistantText.append(text);
+                            addedAnything = true;
+                        }
+                    }
+                    if (addedAnything) {
+                        hasAssistant = true;
+                        if (ts != null) assistantTs = ts;
+                    }
+                } else if ("user".equalsIgnoreCase(role)) {
+                    boolean hadToolResult = false;
+                    StringBuilder userText = new StringBuilder();
+                    if (contentNode.isArray()) {
+                        for (JsonNode block : contentNode) {
+                            String type = block.path("type").asText("");
+                            if ("tool_result".equals(type)) {
+                                hadToolResult = true;
+                                String callId = block.path("tool_use_id").asText("");
+                                boolean isError = block.path("is_error").asBoolean(false);
+                                String resultText = summarizeJsonNode(block.path("content"), 360);
+                                ToolCallView existing = assistantTools.get(callId);
+                                if (existing != null) {
+                                    assistantTools.put(callId, ToolCallView.completed(
+                                            existing.callId(),
+                                            existing.tool(),
+                                            existing.input(),
+                                            !isError,
+                                            existing.textOffset() == null ? 0 : existing.textOffset(),
+                                            isError ? null : resultText,
+                                            isError ? (resultText.isBlank() ? "Tool error" : resultText) : null));
+                                }
+                            } else if ("text".equals(type)) {
+                                String t = block.path("text").asText("");
+                                if (!t.isBlank()) {
+                                    if (!userText.isEmpty()) userText.append('\n');
+                                    userText.append(t);
+                                }
+                            }
+                        }
+                    } else {
+                        String text = ChatAdapterSupport.extractContent(node);
+                        if (text != null && !text.isBlank()) {
+                            userText.append(text);
+                        }
+                    }
+                    // Tool-result carrier user frames stay attached to the active assistant turn.
+                    if (!userText.isEmpty() || !hadToolResult) {
+                        if (hasAssistant) {
+                            out.add(buildAssistantRichTurn(assistantText, assistantThinking, assistantTools, assistantTs, false));
+                            assistantText.setLength(0);
+                            assistantThinking.setLength(0);
+                            assistantTools.clear();
+                            assistantTs = null;
+                            hasAssistant = false;
+                        }
+                        if (!userText.isEmpty()) {
+                            out.add(new RichTurn("user", userText.toString(), null, List.of(), ts, false));
+                        }
+                    }
+                }
+            }
+        }
+        if (hasAssistant) {
+            boolean hasOpenTool = assistantTools.values().stream().anyMatch(t -> "started".equals(t.status()));
+            out.add(buildAssistantRichTurn(
+                    assistantText, assistantThinking, assistantTools, assistantTs,
+                    hasOpenTool || activeHint));
+        }
+        return out;
+    }
+
+    private static RichTurn buildAssistantRichTurn(
+            StringBuilder text,
+            StringBuilder thinking,
+            Map<String, ToolCallView> tools,
+            Instant timestamp,
+            boolean streaming) {
+        String think = thinking.toString().trim();
+        return new RichTurn(
+                "assistant",
+                text.toString(),
+                think.isEmpty() ? null : think,
+                new ArrayList<>(tools.values()),
+                timestamp,
+                streaming);
+    }
+
+    private static String summarizeJsonNode(JsonNode node, int maxChars) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return "";
+        }
+        String raw;
+        if (node.isTextual()) {
+            raw = node.asText("");
+        } else if (node.isArray()) {
+            StringBuilder sb = new StringBuilder();
+            for (JsonNode item : node) {
+                String t = item.isTextual() ? item.asText("") : item.path("text").asText("");
+                if (!t.isBlank()) {
+                    if (!sb.isEmpty()) sb.append(' ');
+                    sb.append(t);
+                }
+            }
+            raw = sb.isEmpty() ? node.toString() : sb.toString();
+        } else {
+            raw = node.toString();
+        }
+        String clean = raw.replaceAll("\\s+", " ").trim();
+        return clean.length() <= maxChars ? clean : clean.substring(0, maxChars - 1).trim() + "…";
+    }
+
     protected Optional<Path> findSessionFile(String sessionId) throws IOException {
         Path dir = rootDir();
         if (!Files.isDirectory(dir)) {

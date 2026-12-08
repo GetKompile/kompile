@@ -24,6 +24,7 @@ import ai.kompile.cli.main.chat.ChatSessionMetrics;
 import ai.kompile.cli.main.chat.McpUrlResolver;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.ClaudeProcessEnvironment;
 import ai.kompile.cli.main.chat.config.SystemPromptManager;
 import ai.kompile.cli.main.chat.mcp.McpDiagnostics;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
@@ -492,6 +493,9 @@ public class SubprocessAgentRunner {
             builder.redirectErrorStream(false);
             if (systemPromptManager != null) builder.environment().putAll(systemPromptManager.getExtraEnv(agent));
             builder.environment().putAll(extraEnvironment);
+            if (SubagentContainment.vendor(agent) == SubagentContainment.Vendor.CLAUDE) {
+                ClaudeProcessEnvironment.apply(builder.environment(), Path.of(workingDir));
+            }
             builder.environment().put("GEMINI_CLI_TRUST_WORKSPACE", "true");
             McpToolInjection.applyLaunchEnvironment(builder.environment(), mcpLaunchConfig());
             applyChildContainment(builder.environment());
@@ -1116,6 +1120,9 @@ public class SubprocessAgentRunner {
                 env.putAll(systemPromptManager.getExtraEnv(agent));
             }
             env.putAll(extraEnvironment);
+            if (SubagentContainment.vendor(agent) == SubagentContainment.Vendor.CLAUDE) {
+                ClaudeProcessEnvironment.apply(env, Path.of(workingDir));
+            }
             McpToolInjection.applyLaunchEnvironment(env, mcpLaunchConfig());
             applyChildContainment(env);
 

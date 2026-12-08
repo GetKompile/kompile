@@ -19,6 +19,7 @@ package ai.kompile.cli.main.chat.agent;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.oauth.ClaudeCodeOAuthFlow;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.ClaudeProcessEnvironment;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -116,6 +117,9 @@ public class PersistentAgentProcess implements AutoCloseable {
                 if (workDir != null) pb.directory(workDir.toFile());
                 pb.redirectErrorStream(false);
                 inheritEnv(pb.environment());
+                if (ClaudeCodeOAuthFlow.isClaudeBinary(agentBinary)) {
+                    ClaudeProcessEnvironment.apply(pb.environment(), workDir);
+                }
                 applyManagedSetupToken(pb.environment());
                 // A judge must not recursively inherit enforcer setup into its own subprocesses.
                 if (!clearEnvPrefixes.isEmpty()) {

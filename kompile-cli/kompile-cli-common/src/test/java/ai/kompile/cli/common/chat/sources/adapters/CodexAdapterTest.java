@@ -17,6 +17,8 @@
 package ai.kompile.cli.common.chat.sources.adapters;
 
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.RichTurn;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.SessionLiveState;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import org.junit.jupiter.api.Test;
@@ -25,6 +27,8 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -443,6 +447,53 @@ class CodexAdapterTest {
         assertEquals(List.of("user", "assistant"), turns.stream().map(ChatTurn::role).toList());
         assertEquals(List.of("visible question", "visible answer"),
                 turns.stream().map(ChatTurn::content).toList());
+    }
+
+    @Test
+    void readRichTurnsPreservesReasoningAndToolCallsAndDetectsOpenTask() throws Exception {
+        Path sessions = tempDir.resolve("sessions").resolve("2026").resolve("08").resolve("01");
+        Files.createDirectories(sessions);
+        String sessionId = "12345678-1111-4222-8333-444444444444";
+        Path rollout = sessions.resolve("rollout-2026-08-01T01-00-00-" + sessionId + ".jsonl");
+        String activeRollout = """
+                {"type":"session_meta","payload":{"id":"%s","cwd":"/work/project","source":"cli"}}
+                {"type":"event_msg","payload":{"type":"task_started"}}
+                {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check tests"}]}}
+                {"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Inspecting test suite first"}]}}
+                {"type":"response_item","payload":{"type":"function_call","call_id":"call-1","name":"exec_command","arguments":"{\\"cmd\\":\\"mvn test\\"}"}}
+                {"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"BUILD SUCCESS"}}
+                {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All tests passed."}]}}
+                """.formatted(sessionId);
+        Files.writeString(rollout, activeRollout, StandardCharsets.UTF_8);
+        // Backdate mtime by 60s so active detection proves task_started parsing, not just mtime.
+        Files.setLastModifiedTime(rollout, FileTime.from(Instant.now().minusSeconds(60)));
+
+        CodexAdapter adapter = new TestCodexAdapter(tempDir);
+        SessionLiveState live = adapter.sessionLiveState(sessionId).orElseThrow();
+        assertTrue(live.active(), "open task_started should mark Codex session active");
+        assertEquals("Codex working", live.activeReason());
+
+        List<RichTurn> rich = adapter.readRichTurns(sessionId);
+        assertEquals(2, rich.size());
+        assertEquals("user", rich.get(0).role());
+        assertEquals("Check tests", rich.get(0).content());
+        RichTurn assistant = rich.get(1);
+        assertEquals("assistant", assistant.role());
+        assertEquals("All tests passed.", assistant.content());
+        assertEquals("Inspecting test suite first", assistant.thinking());
+        assertTrue(assistant.streaming());
+        assertEquals(1, assistant.toolUses().size());
+        assertEquals("exec_command", assistant.toolUses().get(0).toolName());
+        assertEquals("completed", assistant.toolUses().get(0).status());
+        assertEquals(Boolean.TRUE, assistant.toolUses().get(0).ok());
+        assertEquals("BUILD SUCCESS", assistant.toolUses().get(0).detail().preview());
+
+        // Once task_complete is appended (and mtime is old), session becomes inactive.
+        Files.writeString(rollout, activeRollout + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n",
+                StandardCharsets.UTF_8);
+        Files.setLastModifiedTime(rollout, FileTime.from(Instant.now().minusSeconds(60)));
+        SessionLiveState finished = adapter.sessionLiveState(sessionId).orElseThrow();
+        assertFalse(finished.active());
     }
 
     @Test

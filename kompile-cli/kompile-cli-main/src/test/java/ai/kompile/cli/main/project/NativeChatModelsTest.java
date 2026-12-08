@@ -484,25 +484,138 @@ class NativeChatModelsTest {
     }
 
     @Test
-    void fencedAndProseWrappedJsonIsRepairedLocallyWithoutAnotherRequest() throws Exception {
-        List<JsonNode> requests = new CopyOnWriteArrayList<>();
-        HttpServer server = server(exchange -> {
+    void strictJsonSchemaRejectsMarkdownFencesTrailingTextTruncationIncompleteAndMissingTerminalEvent() throws Exception {
+        JsonNode schema = mapper.readTree(
+                "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}");
+
+        // 1. Markdown fences and surrounding prose must be rejected — never silently repaired.
+        AtomicReference<String> ssePayload = new AtomicReference<>(
+                chatResponse("Sure! Here is the JSON:\n```json\n{\"ok\": true}\n```"));
+        HttpServer chatServer = server(exchange -> {
             exchange.getRequestBody().readAllBytes();
-            requests.add(mapper.readTree(exchange.getRequestBody()));
-            respond(exchange, chatResponse("Sure! Here is the JSON you asked for:\n```json\n"
-                    + "{\"ok\": true}\n```\nLet me know if you need anything else."));
+            respond(exchange, ssePayload.get());
+        });
+        HttpServer responsesServer = server(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, ssePayload.get());
+        });
+        try {
+            configure("openai", url(chatServer));
+            NativeChatModels.Selection openAi = NativeChatModels.resolve(root, "openai", "gpt-5.4");
+
+            Exception fenced = assertThrows(IOException.class, () -> NativeChatModels.call(
+                    root, openAi, "return json", "system", List.of(), schema, Duration.ofSeconds(5), 4096));
+            assertTrue(fenced.getMessage().contains("invalid JSON for strict schema output"), fenced.getMessage());
+
+            // 2. Trailing tokens after valid JSON object must be rejected (FAIL_ON_TRAILING_TOKENS).
+            ssePayload.set(chatResponse("{\"ok\": true} trailing prose"));
+            Exception trailing = assertThrows(IOException.class, () -> NativeChatModels.call(
+                    root, openAi, "return json", "system", List.of(), schema, Duration.ofSeconds(5), 4096));
+            assertTrue(trailing.getMessage().contains("invalid JSON for strict schema output"), trailing.getMessage());
+
+            // 3. finish_reason: "length" truncation must be rejected even if text parses as JSON.
+            ssePayload.set("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n");
+            Exception lengthCut = assertThrows(IOException.class, () -> NativeChatModels.call(
+                    root, openAi, "return json", "system", List.of(), schema, Duration.ofSeconds(5), 4096));
+            assertTrue(lengthCut.getMessage().contains("TRUNCATED")
+                    || lengthCut.getMessage().contains("truncated=finish_reason:length"), lengthCut.getMessage());
+
+            // 4. OpenAI Responses API: response.incomplete and EOF without response.completed must be rejected.
+            ai.kompile.cli.main.auth.CredentialStore.create().put(
+                    ai.kompile.cli.main.chat.config.ChatConfig.OPENAI_SUBSCRIPTION_ROUTE,
+                    ai.kompile.cli.common.auth.ManagedCredential.oauth(
+                            "codex-access", "codex-refresh",
+                            System.currentTimeMillis() + 3_600_000L,
+                            Map.of("accountId", "account-strict")));
+            Path configPath = Files.createDirectories(root.resolve(".kompile")).resolve("chat-config.json");
+            mapper.writeValue(configPath.toFile(), Map.of(
+                    "provider", "openai-codex",
+                    "model", "gpt-5.4",
+                    "baseUrl", "http://127.0.0.1:" + responsesServer.getAddress().getPort()));
+            NativeChatModels.Selection codex = NativeChatModels.resolve(root, "openai-codex", "gpt-5.4");
+
+            ssePayload.set("data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"{\\\"ok\\\":true}\"}\n\n"
+                    + "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\","
+                    + "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n");
+            Exception incomplete = assertThrows(IOException.class, () -> NativeChatModels.call(
+                    root, codex, "return json", "system", List.of(), schema, Duration.ofSeconds(5), 4096));
+            assertTrue(incomplete.getMessage().contains("TRUNCATED")
+                    || incomplete.getMessage().contains("truncated=finish_reason:length"), incomplete.getMessage());
+
+            ssePayload.set("data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"{\\\"ok\\\":true}\"}\n\n");
+            Exception eofWithoutCompleted = assertThrows(IOException.class, () -> NativeChatModels.call(
+                    root, codex, "return json", "system", List.of(), schema, Duration.ofSeconds(5), 4096));
+            assertTrue(eofWithoutCompleted.getMessage().contains("noTerminalStreamEvent=true"),
+                    eofWithoutCompleted.getMessage());
+        } finally {
+            chatServer.stop(0);
+            responsesServer.stop(0);
+        }
+    }
+
+    @Test
+    void streamOneShotJsonPropagatesPerformanceRequestTokenUsageAndNamedCredentialWithPromptCache() throws Exception {
+        List<String> authHeaders = new CopyOnWriteArrayList<>();
+        List<JsonNode> bodies = new CopyOnWriteArrayList<>();
+        HttpServer server = server(exchange -> {
+            authHeaders.add(exchange.getRequestHeaders().getFirst("Authorization"));
+            bodies.add(mapper.readTree(exchange.getRequestBody()));
+            respond(exchange,
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":\"stop\"}],"
+                            + "\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":25,\"total_tokens\":145,"
+                            + "\"prompt_tokens_details\":{\"cached_tokens\":80},"
+                            + "\"completion_tokens_details\":{\"reasoning_tokens\":10}}}\n\n"
+                            + "data: [DONE]\n\n");
         });
         try {
             configure("openai", url(server));
-            String result = NativeChatModels.call(root,
-                    NativeChatModels.resolve(root, null, null),
-                    "Return an object with ok set to true.", "system",
-                    List.of(), mapper.readTree(
-                            "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}"),
-                    Duration.ofSeconds(2), 4096);
-            assertEquals("{\"ok\": true}", result, "the strict answer must be the extracted JSON only");
-            assertEquals(1, requests.size(), "repair must be deterministic and request-free");
-        } finally { server.stop(0); }
+            ai.kompile.cli.main.auth.CredentialStore store = ai.kompile.cli.main.auth.CredentialStore.create();
+            store.putApiKey("openai", "reader-named", "sk-named-key-999", false);
+
+            NativeChatModels.Selection selected = NativeChatModels.resolve(
+                    root, "openai", "gpt-5.4", null, "long", "reader-named");
+            JsonNode schema = mapper.readTree(
+                    "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}");
+
+            PipelineTokenUsage usage = new PipelineTokenUsage();
+            NativePipelinePerformanceV1 perf = new NativePipelinePerformanceV1();
+            AtomicReference<NativePipelinePerformanceV1.RequestTracker> trackerRef = new AtomicReference<>();
+
+            String answer = NativeChatModels.call(
+                    root, selected, "check", "system", List.of(), schema,
+                    Duration.ofSeconds(5), 4096, null, "reader:novel-77",
+                    (streamResult, tracker) -> {
+                        usage.record(streamResult);
+                        perf.record(tracker);
+                        trackerRef.set(tracker);
+                    });
+
+            assertEquals("{\"ok\":true}", answer);
+            assertEquals(1, authHeaders.size());
+            assertEquals("Bearer sk-named-key-999", authHeaders.get(0),
+                    "request-scoped credentialName must select the named host credential");
+            assertTrue(bodies.get(0).path("prompt_cache_key").asText().contains("reader:novel-77"));
+            assertEquals("24h", bodies.get(0).path("prompt_cache_retention").asText());
+
+            NativePipelinePerformanceV1.RequestTracker tracker = trackerRef.get();
+            assertNotNull(tracker);
+            assertTrue(tracker.wireRequestBuilt(), "streamOneShotJson must propagate pipelinePerformanceRequest");
+            assertTrue(tracker.responseFormatSent());
+            assertTrue(tracker.promptCacheKeySent());
+            assertEquals("24h", tracker.promptCacheRetentionSent());
+            assertEquals(120L, usage.totalInputTokens());
+            assertEquals(80L, usage.cacheReadTokens());
+            assertEquals(25L, usage.outputTokens());
+            assertEquals(10L, usage.reasoningTokens());
+            assertFalse(usage.usageTruncated());
+            assertEquals(1, perf.toMap().get("schemaVersion"));
+            assertEquals(1, perf.toMap().get("callCount"));
+
+            assertThrows(IOException.class, () -> NativeChatModels.resolve(
+                    root, "openai", "gpt-5.4", null, "long", "does-not-exist"));
+        } finally {
+            server.stop(0);
+        }
     }
 
     @Test

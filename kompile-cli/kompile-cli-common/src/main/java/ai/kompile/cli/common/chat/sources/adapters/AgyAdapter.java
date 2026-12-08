@@ -442,6 +442,261 @@ public class AgyAdapter implements ChatSourceAdapter {
     }
 
     @Override
+    public List<RichTurn> readRichTurns(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Collections.emptyList();
+        }
+        Path transcript = findTranscriptFile(sessionId);
+        if (transcript == null || !Files.isRegularFile(transcript)) {
+            return Collections.emptyList();
+        }
+        boolean active = sessionLiveState(sessionId).map(SessionLiveState::active).orElse(false);
+        return parseRichTranscript(transcript, active);
+    }
+
+    private static List<RichTurn> parseRichTranscript(Path transcript, boolean sessionActive)
+            throws IOException {
+        List<RichTurn> turns = new ArrayList<>();
+        StringBuilder assistantText = new StringBuilder();
+        StringBuilder assistantThinking = new StringBuilder();
+        List<ToolCallView> assistantTools = new ArrayList<>();
+        Map<String, Integer> toolIndexByCallId = new LinkedHashMap<>();
+        Instant assistantTimestamp = null;
+
+        try (BufferedReader reader = Files.newBufferedReader(transcript, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                JsonNode node;
+                try {
+                    node = ChatAdapterSupport.MAPPER.readTree(line);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                String type = node.path("type").asText("").trim().toUpperCase(Locale.ROOT);
+                Instant timestamp = parseInstant(node.path("created_at").asText(""));
+                if ("USER_INPUT".equals(type)) {
+                    flushRichAssistant(turns, assistantText, assistantThinking, assistantTools,
+                            toolIndexByCallId, assistantTimestamp, false);
+                    assistantTimestamp = null;
+                    String cleaned = unwrapUserRequest(node.path("content").asText(""));
+                    if (!cleaned.isBlank()) {
+                        turns.add(new RichTurn("user", cleaned, null, List.of(), timestamp, false));
+                    }
+                    continue;
+                }
+
+                if ("THINKING".equals(type) || "THOUGHT".equals(type) || "REASONING".equals(type)) {
+                    String thought = firstNonBlankText(
+                            node.path("thought").asText(""),
+                            node.path("thinking").asText(""),
+                            node.path("content").asText(""));
+                    if (!thought.isBlank()) {
+                        if (assistantThinking.length() > 0) {
+                            assistantThinking.append("\n\n");
+                        }
+                        assistantThinking.append(thought.trim());
+                        if (assistantTimestamp == null) {
+                            assistantTimestamp = timestamp;
+                        }
+                    }
+                    continue;
+                }
+
+                if ("TOOL_CALL".equals(type) || "TOOL_USE".equals(type) || "ACTION".equals(type)) {
+                    String toolName = firstNonBlankText(
+                            node.path("tool_name").asText(""),
+                            node.path("tool").asText(""),
+                            node.path("name").asText(""));
+                    if (toolName.isBlank()) {
+                        toolName = "tool";
+                    }
+                    String callId = firstNonBlankText(
+                            node.path("call_id").asText(""),
+                            node.path("tool_call_id").asText(""),
+                            node.path("id").asText(""));
+                    if (callId.isBlank()) {
+                        callId = "agy-tool-" + assistantTools.size();
+                    }
+                    String input = stringifyInput(
+                            node.has("arguments") ? node.path("arguments") : node.path("input"));
+                    String inlineResult = firstNonBlankText(
+                            node.path("result").asText(""),
+                            node.path("output").asText(""));
+                    String inlineError = node.path("error").asText("");
+                    boolean done = !inlineResult.isBlank() || !inlineError.isBlank()
+                            || "completed".equalsIgnoreCase(node.path("status").asText(""));
+                    Boolean ok = done ? inlineError.isBlank() : null;
+                    ToolCallDetailView detail = new ToolCallDetailView(
+                            toolName,
+                            inlineResult.isBlank() ? null : truncatePreview(inlineResult),
+                            inlineError.isBlank() ? null : truncatePreview(inlineError));
+                    ToolCallView call = new ToolCallView(
+                            callId, toolName, toolName, input,
+                            done ? "completed" : "started",
+                            ok,
+                            assistantText.length(),
+                            detail);
+                    toolIndexByCallId.put(callId, assistantTools.size());
+                    assistantTools.add(call);
+                    if (assistantTimestamp == null) {
+                        assistantTimestamp = timestamp;
+                    }
+                    continue;
+                }
+
+                if ("TOOL_RESULT".equals(type) || "TOOL_OUTPUT".equals(type)) {
+                    String callId = firstNonBlankText(
+                            node.path("call_id").asText(""),
+                            node.path("tool_call_id").asText(""),
+                            node.path("id").asText(""));
+                    Integer idx = !callId.isBlank() ? toolIndexByCallId.get(callId) : null;
+                    if (idx == null) {
+                        for (int i = assistantTools.size() - 1; i >= 0; i--) {
+                            if ("started".equals(assistantTools.get(i).status())) {
+                                idx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (idx != null && idx >= 0 && idx < assistantTools.size()) {
+                        ToolCallView existing = assistantTools.get(idx);
+                        String output = firstNonBlankText(
+                                node.path("output").asText(""),
+                                node.path("result").asText(""),
+                                node.path("content").asText(""));
+                        String error = node.path("error").asText("");
+                        boolean isError = node.path("is_error").asBoolean(false) || !error.isBlank();
+                        ToolCallDetailView detail = new ToolCallDetailView(
+                                existing.toolName(),
+                                isError ? null : (output.isBlank() ? null : truncatePreview(output)),
+                                isError ? truncatePreview(error.isBlank() ? output : error) : null);
+                        assistantTools.set(idx, new ToolCallView(
+                                existing.callId(), existing.tool(), existing.toolName(), existing.input(),
+                                "completed", !isError, existing.textOffset(), detail));
+                    }
+                    continue;
+                }
+
+                if ("PLANNER_RESPONSE".equals(type)) {
+                    String thought = firstNonBlankText(
+                            node.path("thought").asText(""),
+                            node.path("thinking").asText(""),
+                            node.path("reasoning").asText(""));
+                    if (!thought.isBlank()) {
+                        if (assistantThinking.length() > 0) {
+                            assistantThinking.append("\n\n");
+                        }
+                        assistantThinking.append(thought.trim());
+                    }
+                    JsonNode toolCalls = node.path("tool_calls");
+                    if (toolCalls.isArray()) {
+                        for (JsonNode tc : toolCalls) {
+                            String toolName = firstNonBlankText(
+                                    tc.path("name").asText(""),
+                                    tc.path("tool").asText(""),
+                                    tc.path("function").path("name").asText(""));
+                            if (toolName.isBlank()) {
+                                continue;
+                            }
+                            String callId = firstNonBlankText(
+                                    tc.path("id").asText(""),
+                                    tc.path("call_id").asText(""));
+                            if (callId.isBlank()) {
+                                callId = "agy-call-" + assistantTools.size();
+                            }
+                            String input = stringifyInput(
+                                    tc.has("arguments") ? tc.path("arguments") : tc.path("input"));
+                            ToolCallView view = new ToolCallView(
+                                    callId, toolName, toolName, input,
+                                    "started", null, assistantText.length(),
+                                    new ToolCallDetailView(toolName, null, null));
+                            toolIndexByCallId.put(callId, assistantTools.size());
+                            assistantTools.add(view);
+                        }
+                    }
+                    String content = node.path("content").asText("");
+                    if (!content.isBlank()) {
+                        if (assistantText.length() > 0) {
+                            assistantText.append("\n\n");
+                        }
+                        assistantText.append(content.trim());
+                    }
+                    if (assistantTimestamp == null) {
+                        assistantTimestamp = timestamp;
+                    }
+                }
+            }
+        }
+
+        boolean hasOpenTool = false;
+        for (ToolCallView tool : assistantTools) {
+            if ("started".equals(tool.status())) {
+                hasOpenTool = true;
+                break;
+            }
+        }
+        flushRichAssistant(turns, assistantText, assistantThinking, assistantTools,
+                toolIndexByCallId, assistantTimestamp, sessionActive || hasOpenTool);
+        return turns;
+    }
+
+    private static void flushRichAssistant(List<RichTurn> turns,
+                                           StringBuilder text,
+                                           StringBuilder thinking,
+                                           List<ToolCallView> tools,
+                                           Map<String, Integer> toolIndexByCallId,
+                                           Instant timestamp,
+                                           boolean streaming) {
+        if (text.length() == 0 && thinking.length() == 0 && tools.isEmpty()) {
+            return;
+        }
+        String contentStr = text.toString().trim();
+        String thinkingStr = thinking.length() == 0 ? null : thinking.toString().trim();
+        turns.add(new RichTurn(
+                "assistant",
+                contentStr,
+                thinkingStr,
+                List.copyOf(tools),
+                timestamp,
+                streaming));
+        text.setLength(0);
+        thinking.setLength(0);
+        tools.clear();
+        toolIndexByCallId.clear();
+    }
+
+    private static String firstNonBlankText(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v.trim();
+            }
+        }
+        return "";
+    }
+
+    private static String stringifyInput(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return "";
+        }
+        String raw = node.isTextual() ? node.asText("") : node.toString();
+        return truncatePreview(raw);
+    }
+
+    private static String truncatePreview(String text) {
+        if (text == null) {
+            return null;
+        }
+        String trimmed = text.trim();
+        if (trimmed.length() <= 400) {
+            return trimmed;
+        }
+        return trimmed.substring(0, 400) + "...";
+    }
+
+    @Override
     public Optional<Path> resolveWorkingDirectory(String sessionId) throws IOException {
         if (sessionId == null || sessionId.isBlank()) {
             return Optional.empty();
@@ -529,6 +784,22 @@ public class AgyAdapter implements ChatSourceAdapter {
         return token.length() == 0
                 ? Optional.empty()
                 : Optional.of(new SessionFingerprint(token.toString(), maxMtime));
+    }
+
+    @Override
+    public Optional<SessionLiveState> sessionLiveState(String sessionId) throws IOException {
+        Optional<SessionFingerprint> fpOpt = sessionFingerprint(sessionId);
+        if (fpOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        SessionFingerprint fp = fpOpt.get();
+        long ageMs = System.currentTimeMillis() - fp.lastModifiedMillis();
+        if (ageMs >= 0L && ageMs <= 15_000L) {
+            return Optional.of(new SessionLiveState(
+                    fp.token(), fp.lastModifiedMillis(), true, "Updating in Antigravity"));
+        }
+        return Optional.of(new SessionLiveState(
+                fp.token(), fp.lastModifiedMillis(), false, null));
     }
 
     // ── SQLite catalog reader ────────────────────────────────────────────

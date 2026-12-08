@@ -17,6 +17,7 @@ import ai.kompile.cli.main.chat.config.ModelDiscovery;
 import ai.kompile.cli.main.chat.config.ModelDiscoveryHttp;
 import ai.kompile.cli.main.chat.config.ProviderConnectivityPolicy;
 import ai.kompile.cli.main.chat.config.ProviderStructuredOutputCapabilities;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -122,17 +123,72 @@ public final class NativeChatModels {
      */
     public static Selection resolve(Path root, String provider, String model, String thinking,
                                     String promptCacheRetention) throws IOException {
+        return resolve(root, provider, model, thinking, promptCacheRetention, null);
+    }
+
+    /**
+     * Resolve a native chat selection with optional request-scoped thinking, prompt-cache
+     * retention ({@code none}, {@code short}, or {@code long}), and named credential overrides.
+     * Omitted/blank values retain the inherited project/global chat policy.
+     */
+    public static Selection resolve(Path root, String provider, String model, String thinking,
+                                    String promptCacheRetention, String credentialName) throws IOException {
         ChatConfig selected = configuration(root, provider);
         if (model != null && !model.isBlank()) selected.setModel(model.strip());
         if (thinking != null && !thinking.isBlank()) selected.setThinking(thinking.strip());
         if (promptCacheRetention != null && !promptCacheRetention.isBlank()) {
             selected.setPromptCacheRetention(normalizePromptCacheRetention(promptCacheRetention));
         }
+        if (credentialName != null && !credentialName.isBlank()) {
+            applyRequestCredentialName(selected, credentialName.strip());
+        }
         if (selected.getModel() == null || selected.getModel().isBlank()) throw new IOException(
                 "CHAT_MODEL requires an explicit model when no matching provider model is configured");
         try (DirectLlmClient client = new DirectLlmClient(selected, MAPPER, root)) {
             return new Selection(selected, client.resolveRoute(selected.getModel()).protocol());
         }
+    }
+
+    private static void applyRequestCredentialName(ChatConfig selected, String credentialName) throws IOException {
+        CredentialStore store = CredentialStore.create();
+        String primaryProvider = selected.credentialProvider();
+        ManagedCredential stored = primaryProvider == null ? null : store.read(primaryProvider, credentialName);
+        String resolvedStoreProvider = primaryProvider;
+        if (stored == null && "openai".equals(selected.getProvider())) {
+            String alternate = ChatConfig.OPENAI_SUBSCRIPTION_ROUTE.equals(primaryProvider)
+                    ? "openai" : ChatConfig.OPENAI_SUBSCRIPTION_ROUTE;
+            ManagedCredential altStored = store.read(alternate, credentialName);
+            if (altStored != null) {
+                stored = altStored;
+                resolvedStoreProvider = alternate;
+            }
+        } else if (stored == null && ("gemini".equals(selected.getProvider())
+                || ChatConfig.GEMINI_CODE_ASSIST.equals(selected.getProvider()))) {
+            for (String candidate : List.of("gemini", GeminiCodeAssistOAuthFlow.PROVIDER_ID, ChatConfig.GEMINI_CODE_ASSIST)) {
+                if (candidate.equals(primaryProvider)) continue;
+                ManagedCredential altStored = store.read(candidate, credentialName);
+                if (altStored != null) {
+                    stored = altStored;
+                    resolvedStoreProvider = candidate;
+                    break;
+                }
+            }
+        }
+        if (stored == null) {
+            throw new IOException("Unknown CHAT_MODEL credentialName '" + credentialName
+                    + "' for provider '" + selected.routeProvider() + "'");
+        }
+        if (stored.isOAuth()) {
+            if (ChatConfig.GEMINI_CODE_ASSIST.equals(resolvedStoreProvider)
+                    || GeminiCodeAssistOAuthFlow.PROVIDER_ID.equals(resolvedStoreProvider)) {
+                selected.setProvider(ChatConfig.GEMINI_CODE_ASSIST);
+            }
+            selected.setAuthenticationMethod("oauth");
+        } else if (stored.isApiKey()) {
+            selected.setAuthenticationMethod("api-key");
+        }
+        selected.setApiKey(null);
+        selected.setCredentialName(credentialName);
     }
 
     public static String normalizePromptCacheRetention(String value) {
@@ -433,8 +489,10 @@ public final class NativeChatModels {
 
         public String provider() { return config.getProvider(); }
         public String model() { return config.getModel(); }
+        public String protocol() { return protocol.name(); }
         public String thinking() { return config.getThinking(); }
         public String promptCacheRetention() { return config.getPromptCacheRetention(); }
+        public String credentialName() { return config.getCredentialName(); }
 
         private boolean supports(String operation) {
             return switch (operation) {
@@ -539,6 +597,13 @@ public final class NativeChatModels {
                 chunkConsumer, null);
     }
 
+    /** Observational hook for token usage and v1 transport performance telemetry. */
+    @FunctionalInterface
+    public interface CallObserver {
+        void onCallComplete(DirectLlmClient.StreamResult result,
+                            NativePipelinePerformanceV1.RequestTracker performance);
+    }
+
     /**
      * Bounded isolated call with optional streamed-chunk observer and explicit prompt-cache
      * session affinity key. Omitting or blanking {@code promptCacheKey} leaves provider
@@ -549,6 +614,20 @@ public final class NativeChatModels {
                               Duration timeout, int maxResponseChars,
                               Consumer<String> chunkConsumer,
                               String promptCacheKey) throws Exception {
+        return call(root, selection, prompt, systemPrompt, attachments, schema, timeout, maxResponseChars,
+                chunkConsumer, promptCacheKey, null);
+    }
+
+    /**
+     * Bounded isolated call with optional streamed-chunk observer, explicit prompt-cache
+     * session affinity key, and observational usage/performance callback.
+     */
+    public static String call(Path root, Selection selection, String prompt, String systemPrompt,
+                              List<AttachmentInput> attachments, JsonNode schema,
+                              Duration timeout, int maxResponseChars,
+                              Consumer<String> chunkConsumer,
+                              String promptCacheKey,
+                              CallObserver observer) throws Exception {
         if (timeout == null || timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("Positive chat timeout required");
         if (maxResponseChars < 1) throw new IllegalArgumentException("Positive response limit required");
         selection.requireSupported(schema != null ? "json_schema" : attachments.isEmpty() ? "text" : "image");
@@ -572,12 +651,18 @@ public final class NativeChatModels {
                     timeout, 1, defaults.initialBackoff(), defaults.maxBackoff());
             RequestClientFactory fixture = root == null || TEST_REQUEST_CLIENTS.isEmpty()
                     ? null : TEST_REQUEST_CLIENTS.get(root.toAbsolutePath().normalize());
+            String normalizedCacheKey = normalizePromptCacheKey(promptCacheKey, schema != null);
+            NativePipelinePerformanceV1.RequestTracker tracker = new NativePipelinePerformanceV1.RequestTracker(
+                    selection.provider(), selection.model(), selection.protocol(),
+                    schema != null, normalizedCacheKey != null, selection.config.getPromptCacheRetention());
+            DirectLlmClient.StreamResult capturedResponse = null;
+            String outcome = "FAILED";
             try (DirectLlmClient client = fixture == null
                     ? DirectLlmClient.withConnectivityPolicy(selection.config, MAPPER, policy, root)
                     : fixture.create(selection.config, MAPPER, policy, root)) {
                 // A pipeline stage answers from its prompt: on a CLI route, no tools or MCP servers.
                 client.runToolFree(true, "");
-                String normalizedCacheKey = normalizePromptCacheKey(promptCacheKey, schema != null);
+                client.setPipelinePerformanceRequest(tracker);
                 if (normalizedCacheKey != null) {
                     client.setPromptCacheSessionId(normalizedCacheKey);
                 }
@@ -588,6 +673,7 @@ public final class NativeChatModels {
                     if (chunk == null) return;
                     if (streamedChars.addAndGet(chunk.length()) > maxResponseChars)
                         throw new IllegalStateException("CHAT_MODEL response exceeds maxResponseChars=" + maxResponseChars);
+                    tracker.recordChunk(chunk);
                     if (chunkConsumer == null) return;
                     try {
                         chunkConsumer.accept(chunk);
@@ -603,15 +689,21 @@ public final class NativeChatModels {
                                 schema, true,
                                 ProviderStructuredOutputCapabilities.forProvider(selection.provider()).isJsonObjectOnly()
                                         ? attachments : List.of());
+                capturedResponse = response;
                 if (streamedChars.get() > maxResponseChars) throw new IOException("CHAT_MODEL response exceeds maxResponseChars=" + maxResponseChars);
-                if (cancelled.get() || worker.isInterrupted() || owner.isInterrupted() || (response != null && response.cancelled))
+                if (cancelled.get() || worker.isInterrupted() || owner.isInterrupted() || (response != null && response.cancelled)) {
+                    outcome = "CANCELLED";
                     throw new InterruptedException("CHAT_MODEL cancelled");
+                }
                 if (response == null) throw new IOException("Native chat provider returned no result");
                 if (response.failed) {
                     String detail = safeFailureDetail(response.failureMessage);
                     String suffix = detail == null ? "" : ", detail=" + detail;
+                    String schemaSuffix = schema != null
+                            ? strictSchemaFailureDetail(response, null, response.text) : "";
                     throw new IOException("Native chat request failed: provider=" + selection.provider()
-                            + ", kind=" + response.failureKind + ", HTTP=" + response.failureStatusCode + suffix);
+                            + ", kind=" + response.failureKind + ", HTTP=" + response.failureStatusCode
+                            + suffix + schemaSuffix);
                 }
                 if (response.toolCalls != null && !response.toolCalls.isEmpty()) throw new IOException(
                         "CHAT_MODEL received unexpected tool calls; this operation accepts only text");
@@ -619,18 +711,36 @@ public final class NativeChatModels {
                 if (text.isEmpty()) throw new IOException("Native chat provider returned empty text");
                 if (text.length() > maxResponseChars) throw new IOException("CHAT_MODEL response exceeds maxResponseChars=" + maxResponseChars);
                 if (schema != null) {
+                    if (response.isTruncatedDetected() || response.failureKind == FailureKind.TRUNCATED) {
+                        throw new IOException("Native chat provider returned truncated JSON for strict schema output"
+                                + strictSchemaFailureDetail(response, null, text));
+                    }
+                    if (response.isRefusalDetected()) {
+                        throw new IOException("Native chat provider refused strict schema output"
+                                + strictSchemaFailureDetail(response, null, text));
+                    }
+                    if (!response.isTerminalEventSeen()) {
+                        throw new IOException("Native chat provider ended strict schema stream without a terminal event"
+                                + strictSchemaFailureDetail(response, null, text));
+                    }
                     try {
-                        MAPPER.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(text);
+                        MAPPER.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(text);
                     } catch (IOException invalid) {
-                        String repaired = repairStrictJson(text);
-                        if (repaired == null) {
-                            throw new IOException("Native chat provider returned invalid JSON for strict schema output"
-                                    + strictSchemaFailureDetail(response, invalid, text));
-                        }
-                        text = repaired;
+                        throw new IOException("Native chat provider returned invalid JSON for strict schema output"
+                                + strictSchemaFailureDetail(response, invalid, text));
                     }
                 }
+                outcome = "COMPLETED";
                 return text;
+            } finally {
+                tracker.complete(capturedResponse, outcome);
+                if (observer != null) {
+                    try {
+                        observer.onCallComplete(capturedResponse, tracker);
+                    } catch (RuntimeException ignored) {
+                        // Observational telemetry must never disturb pipeline execution.
+                    }
+                }
             }
         });
         ACTIVE_REQUESTS.merge(owner, 1, Integer::sum);
@@ -828,63 +938,40 @@ public final class NativeChatModels {
     }
 
     /**
-     * Bounded, credential-safe diagnostic for a strict-schema parse failure: parser
+     * Bounded, credential-safe diagnostic for a strict-schema failure: parser
      * reason, stream outcome signals, and a sanitized response prefix. Without these
-     * the failure cannot be attributed to truncation, framing, or malformed JSON.
+     * the failure cannot be attributed to truncation, refusal, dropped streams, framing,
+     * or malformed JSON.
      */
-    /**
-     * Deterministic, bounded repair of a strict-schema answer that arrived wrapped
-     * in markdown fencing or surrounded by prose. The candidate only replaces the
-     * raw text when it parses cleanly; anything else (including a cut-off object)
-     * falls through to the enriched failure diagnostic. One pass, no retries, no
-     * additional model calls.
-     */
-    private static String repairStrictJson(String raw) {
-        String stripped = stripJsonFencing(raw);
-        if (!stripped.equals(raw) && parsesStrictly(stripped)) return stripped;
-        int start = stripped.indexOf('{');
-        int end = stripped.lastIndexOf('}');
-        if (start >= 0 && end > start) {
-            String candidate = stripped.substring(start, end + 1);
-            if (parsesStrictly(candidate)) return candidate;
-        }
-        return null;
-    }
-
-    private static boolean parsesStrictly(String candidate) {
-        try {
-            MAPPER.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(candidate);
-            return true;
-        } catch (IOException invalid) {
-            return false;
-        }
-    }
-
-    private static String stripJsonFencing(String raw) {
-        String trimmed = raw.strip();
-        if (trimmed.startsWith("```")) {
-            int firstBreak = trimmed.indexOf('\n');
-            if (firstBreak > 0) trimmed = trimmed.substring(firstBreak + 1);
-            int fence = trimmed.lastIndexOf("```");
-            if (fence >= 0) trimmed = trimmed.substring(0, fence);
-        }
-        return trimmed.strip();
-    }
-
     private static String strictSchemaFailureDetail(
             DirectLlmClient.StreamResult response, IOException cause, String text) {
         StringBuilder detail = new StringBuilder(160);
-        detail.append("; parser=").append(cause.getClass().getSimpleName()).append(": ")
-                .append(safeFailureDetail(String.valueOf(cause.getMessage())));
+        boolean hasEntry = false;
+        if (cause != null) {
+            detail.append("; parser=").append(cause.getClass().getSimpleName()).append(": ")
+                    .append(safeFailureDetail(String.valueOf(cause.getMessage())));
+            hasEntry = true;
+        }
         if (response != null) {
-            if (response.isTruncatedDetected()) detail.append(", truncated=finish_reason:length");
-            if (response.isRefusalDetected()) detail.append(", refused=content_filter");
-            if (!response.isTerminalEventSeen()) detail.append(", noTerminalStreamEvent=true");
+            if (response.isTruncatedDetected() || response.failureKind == FailureKind.TRUNCATED) {
+                detail.append(hasEntry ? ", " : "; ").append("truncated=finish_reason:length");
+                hasEntry = true;
+            }
+            if (response.isRefusalDetected()) {
+                detail.append(hasEntry ? ", " : "; ").append("refused=content_filter");
+                hasEntry = true;
+            }
+            if (!response.isTerminalEventSeen()) {
+                detail.append(hasEntry ? ", " : "; ").append("noTerminalStreamEvent=true");
+                hasEntry = true;
+            }
         }
         if (text != null && !text.isBlank()) {
-            String prefix = text.replaceAll("[\\r\\n\\t]+", " ").strip();
-            if (prefix.length() > 240) prefix = prefix.substring(0, 240) + "...";
-            detail.append(", responsePrefix=\"").append(prefix).append('\"');
+            String safePrefix = safeFailureDetail(text);
+            if (safePrefix != null && !safePrefix.isBlank()) {
+                if (safePrefix.length() > 240) safePrefix = safePrefix.substring(0, 240) + "...";
+                detail.append(hasEntry ? ", " : "; ").append("responsePrefix=\"").append(safePrefix).append('\"');
+            }
         }
         return detail.toString();
     }

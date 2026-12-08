@@ -16,7 +16,7 @@ import java.util.Set;
 public final class TranslationPipelineOptions {
     static final Set<String> PROCESSOR_FIELDS = Set.of(
             "type", "operation", "provider", "modelId", "modelSource", "timeoutMinutes", "translation",
-            "promptCacheKey", "promptCacheRetention");
+            "promptCacheKey", "promptCacheRetention", "credentialName");
     private static final Set<String> TRANSLATION_FIELDS = Set.of(
             "sourceId", "sourceLanguage", "targetLanguage", "maxCharsPerRequest", "maxResponseChars",
             "maxOutputChars", "preserveTerms", "domainHint", "customInstructions", "failurePolicy");
@@ -41,6 +41,7 @@ public final class TranslationPipelineOptions {
         string(processor, "provider", false);
         string(processor, "modelId", false);
         string(processor, "promptCacheKey", false);
+        string(processor, "credentialName", false);
         String retention = string(processor, "promptCacheRetention", false);
         if (retention != null && !PipelineDefinitionValidator.PROMPT_CACHE_RETENTIONS
                 .contains(retention.strip().toLowerCase(java.util.Locale.ROOT))) {

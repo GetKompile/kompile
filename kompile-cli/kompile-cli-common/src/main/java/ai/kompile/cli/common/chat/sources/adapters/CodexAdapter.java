@@ -668,6 +668,262 @@ public class CodexAdapter implements ChatSourceAdapter {
                 : Optional.of(new SessionFingerprint(token.toString(), maxMtime));
     }
 
+    @Override
+    public Optional<SessionLiveState> sessionLiveState(String sessionId) throws IOException {
+        Optional<SessionFingerprint> fp = sessionFingerprint(sessionId);
+        if (fp.isEmpty()) {
+            return Optional.empty();
+        }
+        boolean writerLock = hasActiveWriterLock(sessionId);
+        Optional<Path> rollout = findRollout(sessionId);
+        boolean openTask = rollout.isPresent() && isRolloutTaskInProgress(rollout.get());
+        long lastMod = fp.get().lastModifiedMillis();
+        boolean recent = lastMod > 0L && (System.currentTimeMillis() - lastMod) < 15_000L;
+        boolean active = openTask || (writerLock && recent) || recent;
+        String reason = openTask
+                ? "Codex working"
+                : (active ? "Updating in Codex" : null);
+        return Optional.of(new SessionLiveState(fp.get().token(), lastMod, active, reason));
+    }
+
+    private boolean hasActiveWriterLock(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return false;
+        }
+        for (Path home : allCodexHomes()) {
+            Path locksDir = home.resolve("thread-writer-locks");
+            if (!Files.isDirectory(locksDir)) {
+                continue;
+            }
+            try (Stream<Path> files = Files.list(locksDir)) {
+                for (Path file : files.filter(Files::isRegularFile).toList()) {
+                    if (file.getFileName().toString().contains(sessionId)) {
+                        return true;
+                    }
+                }
+            } catch (IOException ignored) {
+                // Best-effort check.
+            }
+        }
+        return false;
+    }
+
+    private static boolean isRolloutTaskInProgress(Path rollout) {
+        if (rollout == null || !Files.isRegularFile(rollout)
+                || rollout.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".zst")) {
+            return false;
+        }
+        try {
+            long size = Files.size(rollout);
+            long start = Math.max(0L, size - 64 * 1024L);
+            boolean taskOpen = false;
+            try (InputStream in = Files.newInputStream(rollout)) {
+                if (start > 0L) {
+                    long skipped = in.skip(start);
+                    if (skipped < start) {
+                        return false;
+                    }
+                }
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                    if (start > 0L) {
+                        reader.readLine(); // discard partial first line
+                    }
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        if (!line.contains("\"event_msg\"")) {
+                            continue;
+                        }
+                        try {
+                            JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
+                            if (!"event_msg".equalsIgnoreCase(node.path("type").asText(""))) {
+                                continue;
+                            }
+                            String evType = node.path("payload").path("type").asText("");
+                            if ("task_started".equalsIgnoreCase(evType)) {
+                                taskOpen = true;
+                            } else if ("task_complete".equalsIgnoreCase(evType)
+                                    || "turn_aborted".equalsIgnoreCase(evType)) {
+                                taskOpen = false;
+                            }
+                        } catch (Exception ignored) {
+                            // Ignore malformed line.
+                        }
+                    }
+                }
+            }
+            return taskOpen;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    @Override
+    public List<RichTurn> readRichTurns(String sessionId) throws IOException {
+        Optional<Path> rollout = findRollout(sessionId);
+        if (rollout.isPresent()) {
+            long mtime = ChatAdapterSupport.lastModified(rollout.get());
+            boolean recent = mtime > 0L && (System.currentTimeMillis() - mtime) < 15_000L;
+            return parseRichRollout(rollout.get(), recent || hasActiveWriterLock(sessionId));
+        }
+        return ChatSourceAdapter.super.readRichTurns(sessionId);
+    }
+
+    protected static List<RichTurn> parseRichRollout(Path file, boolean activeHint) throws IOException {
+        List<RichTurn> out = new ArrayList<>();
+        StringBuilder assistantText = new StringBuilder();
+        StringBuilder assistantThinking = new StringBuilder();
+        Map<String, ToolCallView> assistantTools = new LinkedHashMap<>();
+        boolean hasAssistant = false;
+        boolean taskOpen = false;
+        int anonSeq = 0;
+
+        try (BufferedReader reader = rolloutReader(file)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                JsonNode node;
+                try {
+                    node = ChatAdapterSupport.MAPPER.readTree(line);
+                } catch (Exception ignored) {
+                    continue;
+                }
+                String type = node.path("type").asText("");
+                JsonNode payload = node.path("payload");
+                if ("event_msg".equalsIgnoreCase(type)) {
+                    String evType = payload.path("type").asText("");
+                    if ("task_started".equalsIgnoreCase(evType)) {
+                        taskOpen = true;
+                    } else if ("task_complete".equalsIgnoreCase(evType)
+                            || "turn_aborted".equalsIgnoreCase(evType)) {
+                        taskOpen = false;
+                    } else if ("agent_reasoning".equalsIgnoreCase(evType)) {
+                        String reason = payload.path("text").asText("");
+                        if (!reason.isBlank()) {
+                            if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
+                            assistantThinking.append(reason.trim());
+                            hasAssistant = true;
+                        }
+                    }
+                    continue;
+                }
+                if (!"response_item".equalsIgnoreCase(type)) {
+                    continue;
+                }
+                String payloadType = payload.path("type").asText("");
+                if ("reasoning".equalsIgnoreCase(payloadType)) {
+                    String summary = extractCodexReasoning(payload);
+                    if (!summary.isBlank()) {
+                        if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
+                        assistantThinking.append(summary);
+                        hasAssistant = true;
+                    }
+                    continue;
+                }
+                if ("function_call".equalsIgnoreCase(payloadType)
+                        || "custom_tool_call".equalsIgnoreCase(payloadType)) {
+                    String callId = payload.path("call_id").asText(payload.path("id").asText(""));
+                    String name = payload.path("name").asText("tool");
+                    String rawArgs = payload.has("arguments")
+                            ? payload.path("arguments").asText(payload.path("arguments").toString())
+                            : payload.path("input").asText(payload.path("input").toString());
+                    String key = callId.isBlank() ? ("codex-tool-" + (++anonSeq)) : callId;
+                    assistantTools.put(key, ToolCallView.started(
+                            key, name, summarizeCodexText(rawArgs, 220), assistantText.length()));
+                    hasAssistant = true;
+                    continue;
+                }
+                if ("function_call_output".equalsIgnoreCase(payloadType)
+                        || "custom_tool_call_output".equalsIgnoreCase(payloadType)) {
+                    String callId = payload.path("call_id").asText("");
+                    String output = summarizeCodexText(
+                            payload.path("output").asText(payload.path("output").toString()), 360);
+                    ToolCallView prev = assistantTools.get(callId);
+                    if (prev != null) {
+                        boolean err = output.toLowerCase(Locale.ROOT).startsWith("error:");
+                        assistantTools.put(callId, ToolCallView.completed(
+                                prev.callId(),
+                                prev.tool(),
+                                prev.input(),
+                                !err,
+                                prev.textOffset() == null ? 0 : prev.textOffset(),
+                                err ? null : output,
+                                err ? output : null));
+                    }
+                    continue;
+                }
+
+                String role = ChatAdapterSupport.extractRole(payload);
+                String content = ChatAdapterSupport.extractContent(payload);
+                if ("user".equalsIgnoreCase(role) && content != null && !content.isBlank()) {
+                    if (hasAssistant) {
+                        out.add(buildCodexAssistantTurn(assistantText, assistantThinking, assistantTools, false));
+                        assistantText.setLength(0);
+                        assistantThinking.setLength(0);
+                        assistantTools.clear();
+                        hasAssistant = false;
+                    }
+                    out.add(new RichTurn("user", content, null, List.of(), null, false));
+                } else if ("assistant".equalsIgnoreCase(role) && content != null && !content.isBlank()) {
+                    if (!assistantText.isEmpty()) assistantText.append("\n\n");
+                    assistantText.append(content);
+                    hasAssistant = true;
+                }
+            }
+        }
+        if (hasAssistant) {
+            boolean hasOpenTool = assistantTools.values().stream().anyMatch(t -> "started".equals(t.status()));
+            out.add(buildCodexAssistantTurn(
+                    assistantText, assistantThinking, assistantTools,
+                    taskOpen || (hasOpenTool && activeHint)));
+        }
+        return out;
+    }
+
+    private static RichTurn buildCodexAssistantTurn(
+            StringBuilder text, StringBuilder thinking, Map<String, ToolCallView> tools, boolean streaming) {
+        String think = thinking.toString().trim();
+        return new RichTurn(
+                "assistant",
+                text.toString(),
+                think.isEmpty() ? null : think,
+                new ArrayList<>(tools.values()),
+                null,
+                streaming);
+    }
+
+    private static String extractCodexReasoning(JsonNode payload) {
+        StringBuilder sb = new StringBuilder();
+        for (String arrayField : List.of("summary", "content")) {
+            JsonNode arr = payload.path(arrayField);
+            if (arr.isArray()) {
+                for (JsonNode item : arr) {
+                    String text = item.isTextual() ? item.asText("") : item.path("text").asText("");
+                    if (!text.isBlank()) {
+                        if (!sb.isEmpty()) sb.append("\n");
+                        sb.append(text.trim());
+                    }
+                }
+            }
+        }
+        if (sb.isEmpty()) {
+            String direct = payload.path("text").asText("");
+            if (!direct.isBlank()) {
+                sb.append(direct.trim());
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String summarizeCodexText(String raw, int maxChars) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        String clean = raw.replaceAll("\\s+", " ").trim();
+        return clean.length() <= maxChars ? clean : clean.substring(0, maxChars - 1).trim() + "…";
+    }
+
     protected Optional<Path> findRollout(String sessionId) throws IOException {
         Optional<Path> indexed = findIndexedRollout(sessionId);
         if (indexed.isPresent()) {

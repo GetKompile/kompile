@@ -21,6 +21,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.TokenUsageJournal;
 import ai.kompile.cli.main.chat.TokenUsageJournal.Detail;
 import ai.kompile.cli.main.chat.TokenUsageJournal.Entry;
+import ai.kompile.cli.main.chat.config.ClaudeProcessEnvironment;
 import ai.kompile.cli.main.chat.config.ModelPriceCatalog;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -249,7 +250,9 @@ public class UsageImportCommand implements Callable<Integer> {
                     tally.malformed++;
                     continue;
                 }
-                if (agentId == null && HEADLESS_ENTRYPOINT.equals(text(node, "entrypoint"))) session.headless = true;
+                if (agentId == null && ClaudeProcessEnvironment.isHeadlessEntrypoint(text(node, "entrypoint"))) {
+                    session.headless = true;
+                }
                 if (!"assistant".equals(text(node, "type"))) continue;
                 Pending pending = pending(node, agentId);
                 if (pending == null || pending.at().isBefore(since)) continue;

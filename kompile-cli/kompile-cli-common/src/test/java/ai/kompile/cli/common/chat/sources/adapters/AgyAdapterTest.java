@@ -1,6 +1,7 @@
 package ai.kompile.cli.common.chat.sources.adapters;
 
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.RichTurn;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -257,5 +258,33 @@ class AgyAdapterTest {
             out.writeBytes(p);
         }
         return out.toByteArray();
+    }
+
+    @Test
+    void readRichTurnsExtractsThinkingAndToolStepsFromTranscript() throws Exception {
+        String id = "rich-agy-conv-1";
+        Path logs = Files.createDirectories(tempDir.resolve("brain").resolve(id).resolve(".system_generated").resolve("logs"));
+        Files.writeString(logs.resolve("transcript.jsonl"), """
+                {"type":"USER_INPUT","content":"Fix the bug","created_at":"2026-08-01T10:00:00Z"}
+                {"type":"THINKING","thought":"Let me inspect the failing test","created_at":"2026-08-01T10:00:01Z"}
+                {"type":"TOOL_CALL","call_id":"tc-1","tool_name":"read_file","arguments":{"path":"App.java"},"created_at":"2026-08-01T10:00:02Z"}
+                {"type":"TOOL_RESULT","call_id":"tc-1","output":"class App {}","is_error":false,"created_at":"2026-08-01T10:00:03Z"}
+                {"type":"PLANNER_RESPONSE","content":"Fixed the issue.","created_at":"2026-08-01T10:00:04Z"}
+                """, StandardCharsets.UTF_8);
+
+        List<RichTurn> turns = adapter().readRichTurns(id);
+        assertEquals(2, turns.size());
+        assertEquals("user", turns.get(0).role());
+        assertEquals("Fix the bug", turns.get(0).content());
+
+        RichTurn assistant = turns.get(1);
+        assertEquals("assistant", assistant.role());
+        assertEquals("Fixed the issue.", assistant.content());
+        assertEquals("Let me inspect the failing test", assistant.thinking());
+        assertEquals(1, assistant.toolUses().size());
+        assertEquals("read_file", assistant.toolUses().get(0).toolName());
+        assertEquals("completed", assistant.toolUses().get(0).status());
+        assertEquals(Boolean.TRUE, assistant.toolUses().get(0).ok());
+        assertEquals("class App {}", assistant.toolUses().get(0).detail().preview());
     }
 }

@@ -2741,4 +2741,33 @@ class ClaudeCliClientTest {
         assertEquals(List.of("unset"), chat.autoMemoryDisabled());
         assertEquals(List.of("unset"), chat.advisorDisabled());
     }
+
+    @Test
+    void launchedProcessIdentifiesAsKompileAndHonorsSettingsEntrypointOverride() throws Exception {
+        String logEnv = """
+                startup() {
+                  printf '%s\\n' "${CLAUDE_CODE_ENTRYPOINT:-unset}" >> "$DIR/entrypoint.log"
+                  printf '%s\\n' "${CLAUDECODE:-unset}" >> "$DIR/claudecode.log"
+                }
+                """;
+        FakeClaudeCode defaultFake = new FakeClaudeCode(tempDir.resolve("entrypoint-default"), logEnv);
+        try (ClaudeCliClient client = client(defaultFake)) {
+            assertEquals("ok", client.send("sonnet", null, false, null, "hi", "", null, null));
+        }
+        assertEquals(ClaudeProcessEnvironment.DEFAULT_ENTRYPOINT,
+                Files.readString(defaultFake.path("entrypoint.log"), StandardCharsets.UTF_8).strip());
+        assertEquals("unset",
+                Files.readString(defaultFake.path("claudecode.log"), StandardCharsets.UTF_8).strip());
+
+        Path workspace = Files.createDirectories(tempDir.resolve("entrypoint-override-workspace"));
+        Path projectClaude = Files.createDirectories(workspace.resolve(".claude"));
+        Files.writeString(projectClaude.resolve("settings.local.json"),
+                "{\"env\":{\"CLAUDE_CODE_ENTRYPOINT\":\"custom-team-client\"}}", StandardCharsets.UTF_8);
+        FakeClaudeCode overrideFake = new FakeClaudeCode(tempDir.resolve("entrypoint-override"), logEnv);
+        try (ClaudeCliClient client = new ClaudeCliClient(workspace, null, overrideFake.binary())) {
+            assertEquals("ok", client.send("sonnet", null, false, null, "hi", "", null, null));
+        }
+        assertEquals("custom-team-client",
+                Files.readString(overrideFake.path("entrypoint.log"), StandardCharsets.UTF_8).strip());
+    }
 }

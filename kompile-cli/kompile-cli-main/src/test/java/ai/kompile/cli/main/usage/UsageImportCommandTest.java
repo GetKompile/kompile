@@ -206,4 +206,27 @@ class UsageImportCommandTest {
                 SINCE, true, (h, id) -> false, true);
         assertEquals(1, session(included, "sess-p").imported());
     }
+
+    @Test
+    void aKompileEntrypointSessionIsAlsoSkippedAsHeadlessUnlessIncluded() throws Exception {
+        Path projects = temp.resolve("kompile-entrypoint-projects");
+        Path slug = projects.resolve(SLUG_DIR);
+        Files.createDirectories(slug);
+        Files.writeString(slug.resolve("sess-kompile.jsonl"), String.join("\n",
+                "{\"type\":\"user\",\"entrypoint\":\"kompile\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}",
+                "{\"type\":\"assistant\",\"entrypoint\":\"kompile\",\"requestId\":\"req_k\",\"cwd\":\"/work/alpha\","
+                        + "\"timestamp\":\"2026-11-20T10:00:00.000Z\",\"message\":{\"id\":\"msg_k\",\"model\":\"claude-opus-5-5\","
+                        + "\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,"
+                        + "\"output_tokens\":10}}}") + "\n");
+        Path conversations = temp.resolve("conversations-kompile");
+
+        UsageImportCommand.Result skipped = UsageImportCommand.importClaudeCode(projects, conversations, catalog(),
+                SINCE, true, (h, id) -> false, false);
+        assertTrue(session(skipped, "sess-kompile").managed());
+        assertEquals(UsageImportCommand.SKIP_HEADLESS, session(skipped, "sess-kompile").skipReason());
+
+        UsageImportCommand.Result included = UsageImportCommand.importClaudeCode(projects, conversations, catalog(),
+                SINCE, true, (h, id) -> false, true);
+        assertEquals(1, session(included, "sess-kompile").imported());
+    }
 }

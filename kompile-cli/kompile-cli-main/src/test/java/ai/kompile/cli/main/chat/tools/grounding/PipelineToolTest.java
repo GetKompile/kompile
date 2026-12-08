@@ -898,4 +898,154 @@ class PipelineToolTest {
                 }
                 """.formatted(description));
     }
+
+    @Test
+    void streamCursorV1PagesLargeBurstWithoutLossForDelayedConsumer() throws Exception {
+        // Produce >120 KB across multiple bursts before the delayed consumer starts paging.
+        StringBuilder expected = new StringBuilder();
+        for (int i = 0; i < 60; i++) {
+            expected.append("chunk-").append(String.format("%03d", i)).append(':')
+                    .append("X".repeat(2_048)).append('\n');
+        }
+        String fullPayload = expected.toString();
+        assertTrue(fullPayload.length() > 120_000);
+
+        PipelineTool cursorTool = new PipelineTool(mapper, Runnable::run, (root, def, input, progress, chunks) -> {
+            int step = 2_059;
+            for (int offset = 0; offset < fullPayload.length(); offset += step) {
+                chunks.accept(fullPayload.substring(offset, Math.min(fullPayload.length(), offset + step)));
+            }
+            return fullPayload;
+        });
+
+        ObjectNode def = chatDefinition();
+        ToolResult saved = cursorTool.execute(request("create", def), context);
+        assertFalse(saved.isError(), saved.getOutput());
+
+        ObjectNode runReq = mapper.createObjectNode().put("action", "run")
+                .put("pipelineId", "host-chat").put("wait", true);
+        runReq.putObject("input").put("text", "stream a big chapter");
+        ToolResult started = cursorTool.execute(runReq, context);
+        assertFalse(started.isError(), started.getOutput());
+        String runId = mapper.readTree(started.getOutput()).path("runId").asText();
+
+        // Delayed consumer pages from cursor=0 in 32 KiB slices until terminal & nextCursor == streamEnd.
+        StringBuilder reassembled = new StringBuilder();
+        long cursor = 0L;
+        int pages = 0;
+        while (true) {
+            ObjectNode statusReq = mapper.createObjectNode()
+                    .put("action", "status")
+                    .put("runId", runId)
+                    .put("streamCursor", cursor)
+                    .put("streamMaxChars", 32_768);
+            ToolResult statusRes = cursorTool.execute(statusReq, context);
+            assertFalse(statusRes.isError(), statusRes.getOutput());
+            JsonNode streaming = mapper.readTree(statusRes.getOutput()).path("streaming");
+            assertEquals(1, streaming.path("cursorVersion").asInt());
+            assertEquals(1L, streaming.path("generation").asLong());
+            assertEquals(0L, streaming.path("streamStart").asLong());
+            assertEquals(fullPayload.length(), streaming.path("streamEnd").asLong());
+            assertEquals(cursor, streaming.path("streamCursor").asLong());
+            assertFalse(streaming.path("truncated").asBoolean());
+            assertFalse(streaming.path("reset").asBoolean());
+            assertTrue(streaming.path("terminal").asBoolean());
+            reassembled.append(streaming.path("streamChunk").asText());
+            long nextCursor = streaming.path("nextCursor").asLong();
+            assertTrue(nextCursor >= cursor);
+            cursor = nextCursor;
+            pages++;
+            if (cursor == streaming.path("streamEnd").asLong()) break;
+            assertTrue(pages < 20, "paging loop should converge cleanly");
+        }
+        assertTrue(pages >= 4, "120KB+ payload should span multiple 32KB cursor pages");
+        assertEquals(fullPayload, reassembled.toString(), "delayed cursor paging must preserve every byte/char");
+
+        // Requesting a cursor beyond streamEnd reports reset=true and snaps nextCursor to streamEnd.
+        ObjectNode beyondReq = mapper.createObjectNode()
+                .put("action", "status")
+                .put("runId", runId)
+                .put("streamCursor", fullPayload.length() + 500L);
+        JsonNode beyond = mapper.readTree(cursorTool.execute(beyondReq, context).getOutput()).path("streaming");
+        assertTrue(beyond.path("reset").asBoolean());
+        assertEquals(fullPayload.length(), beyond.path("nextCursor").asLong());
+        assertEquals("", beyond.path("streamChunk").asText());
+    }
+
+    @Test
+    void preflightEstimatesJsonSchemaOverheadAndStatusReportsTokenUsageAndPerformanceV1() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            String body = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"summary\\\":\\\"ok\\\"}\"},\"finish_reason\":\"stop\"}],"
+                    + "\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":14,\"total_tokens\":104,"
+                    + "\"prompt_tokens_details\":{\"cached_tokens\":40},"
+                    + "\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\n"
+                    + "data: [DONE]\n\n";
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        server.start();
+        try {
+            new ChatConfig("openai", "test-key", "gpt-5.4",
+                    "http://127.0.0.1:" + server.getAddress().getPort() + "/v1").saveProject(projectRoot);
+
+            ObjectNode def = mapper.createObjectNode().put("pipelineId", "strict-budget")
+                    .put("kind", "LLM").put("topology", "SEQUENCE");
+            ObjectNode proc = def.putObject("processor")
+                    .put("type", "CHAT_MODEL")
+                    .put("provider", "openai")
+                    .put("modelId", "gpt-5.4")
+                    .put("operation", "json_schema")
+                    .put("prompt", "Summarize chapter");
+            proc.set("jsonSchema", mapper.readTree("""
+                    {
+                      "type": "object",
+                      "properties": {
+                        "summary": { "type": "string" }
+                      },
+                      "required": ["summary"],
+                      "additionalProperties": false
+                    }
+                    """));
+
+            // 1. Read-only preflight includes jsonSchema token & transport overhead (zero provider requests).
+            ObjectNode preflightReq = request("preflight", def);
+            preflightReq.putObject("input").put("text", "Chapter 1: The hero enters the library.");
+            JsonNode preflight = success(preflightReq);
+            assertTrue(preflight.path("readOnly").asBoolean());
+            assertTrue(preflight.path("hasJsonSchema").asBoolean());
+            assertTrue(preflight.path("jsonSchemaChars").asLong() > 0L);
+            assertTrue(preflight.path("jsonSchemaBytes").asLong() > 0L);
+            assertTrue(preflight.path("jsonSchemaEstimatedTokens").asLong() > 0L);
+            assertTrue(preflight.path("estimatedInputTokens").asLong()
+                    > preflight.path("jsonSchemaEstimatedTokens").asLong());
+            assertTrue(preflight.path("estimatedTransportBytes").asLong()
+                    > preflight.path("jsonSchemaBytes").asLong());
+            assertTrue(preflight.path("withinBudget").asBoolean());
+
+            // 2. Running the pipeline populates tokenUsage, usageTruncated, and performanceV1 on status.
+            success(request("create", def));
+            ObjectNode runReq = mapper.createObjectNode().put("action", "run")
+                    .put("pipelineId", "strict-budget").put("wait", true);
+            runReq.putObject("input").put("text", "Chapter 1: The hero enters the library.");
+            JsonNode runSnap = success(runReq);
+            String runId = runSnap.path("runId").asText();
+            JsonNode statusSnap = success(mapper.createObjectNode().put("action", "status").put("runId", runId));
+            assertEquals("COMPLETED", statusSnap.path("status").asText());
+            assertEquals(40L, statusSnap.path("tokenUsage").path("cacheReadTokens").asLong());
+            assertEquals(5L, statusSnap.path("tokenUsage").path("reasoningTokens").asLong());
+            assertEquals(14L, statusSnap.path("tokenUsage").path("outputTokens").asLong());
+            assertFalse(statusSnap.path("usageTruncated").asBoolean());
+            assertEquals(1, statusSnap.path("performanceV1").path("schemaVersion").asInt());
+            assertEquals(1, statusSnap.path("performanceV1").path("callCount").asInt());
+            assertTrue(statusSnap.path("performanceV1").path("jsonSchema").asBoolean());
+        } finally {
+            server.stop(0);
+        }
+    }
 }

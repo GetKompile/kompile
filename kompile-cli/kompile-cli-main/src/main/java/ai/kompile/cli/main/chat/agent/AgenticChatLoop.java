@@ -23,6 +23,8 @@ import ai.kompile.cli.main.chat.ForegroundRequestProgress;
 import ai.kompile.cli.main.chat.ReminderManager;
 import ai.kompile.cli.main.chat.ToolCallIndex;
 import ai.kompile.cli.main.chat.ToolUsageAccounting;
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.metrics.ModelUsageScope;
 import ai.kompile.cli.common.metrics.ToolCallUsage;
  
@@ -645,6 +647,9 @@ public class AgenticChatLoop {
             java.util.function.Supplier<java.util.function.Predicate<ProviderChatFailure>> factory) {
         this.providerFailoverFactory = factory;
     }
+
+    private volatile String activeLiveSessionId;
+    private final Path liveConversationsDir = KompileHome.homeDirectory().toPath().resolve("conversations");
 
     public void setToolActivityListener(ToolActivityListener listener) {
         this.toolActivityListener = listener;
@@ -2907,6 +2912,11 @@ public class AgenticChatLoop {
         }
         compileFixAttempts = 0;
         compileFixFindings[0] = null;
+        boolean recordLive = sessionId != null && !sessionId.isBlank() && !SubagentDelegationGuard.isSubagent();
+        if (recordLive) {
+            this.activeLiveSessionId = sessionId;
+            CliLiveEventLog.turnStart(liveConversationsDir, sessionId, originalUserPrompt);
+        }
         try {
             if (planningMode && exitPlanModeTool != null) {
                 return chatWithPlanning(
@@ -2921,6 +2931,10 @@ public class AgenticChatLoop {
             if (directLlmClient != null) directLlmClient.setMemoryToolGate(false);
             turnAgentConfig = null;
             workflowController.completeTurn();
+            if (recordLive) {
+                CliLiveEventLog.turnEnd(liveConversationsDir, sessionId);
+                this.activeLiveSessionId = null;
+            }
         }
     }
 
@@ -6021,6 +6035,10 @@ public class AgenticChatLoop {
             reconnecting.set(false);
             setForegroundActivity("Responding");
             if (requestProgress != null) requestProgress.recordTextDelta(progressSequence, chunk);
+            String liveId = activeLiveSessionId;
+            if (liveId != null && chunk != null && !chunk.isEmpty()) {
+                CliLiveEventLog.chunk(liveConversationsDir, liveId, chunk);
+            }
             thinkingRenderer.flush();
             thinkingBlock.finish();
             String shown = responseHold.offer(chunk, holdingResponse());
@@ -6030,6 +6048,10 @@ public class AgenticChatLoop {
             if (chunk == null || chunk.isEmpty()) return;
             setForegroundActivity("Thinking");
             if (requestProgress != null) requestProgress.recordTextDelta(progressSequence, chunk);
+            String liveId = activeLiveSessionId;
+            if (liveId != null) {
+                CliLiveEventLog.thinking(liveConversationsDir, liveId, chunk);
+            }
             ((PresentationMarkdownRenderer) markdownRenderer).boundary();
             thinkingBlock.appendRaw(chunk);
             thinkingRenderer.accept(chunk);

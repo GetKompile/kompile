@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.mcp.McpSseClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.UpdateCheckNotifier;
@@ -706,10 +707,12 @@ public class ChatRepl implements AutoCloseable {
         attachAuxiliaryRepl(judgeRepl);
         this.enforcerRepl = null;
 
+        Path liveConversationsDir = KompileHome.homeDirectory().toPath().resolve("conversations");
         this.agenticLoop.setToolActivityListener(new AgenticChatLoop.ToolActivityListener() {
             @Override
             public void onToolStart(String callId, String toolName, String rawInput) {
                 timelineLifecycle.toolStarted(callId, toolName);
+                CliLiveEventLog.toolStart(liveConversationsDir, sessionId, callId, toolName, rawInput);
                 sessionContext.wrap(() -> {
                     activityPanel.recordToolStart(callId, toolName, rawInput);
                     auxiliaryActivityRedraw.run();
@@ -741,6 +744,10 @@ public class ChatRepl implements AutoCloseable {
             @Override
             public void onToolComplete(String callId, String toolName,
                                        String rawInput, ToolResult result) {
+                boolean ok = result == null || !result.isError();
+                String outText = result == null ? null : result.getOutput();
+                CliLiveEventLog.toolEnd(liveConversationsDir, sessionId, callId, toolName, rawInput,
+                        ok, ok ? outText : null, ok ? null : outText);
                 sessionContext.wrap(() -> {
                 timelineLifecycle.toolFinished(callId, toolName, result == null ? null : result.isError());
                 activityPanel.recordToolComplete(callId, toolName, rawInput, result);
@@ -759,6 +766,8 @@ public class ChatRepl implements AutoCloseable {
             public void onToolDenied(String callId, String toolName,
                                      String rawInput, String reason) {
                 timelineLifecycle.toolDenied(callId, toolName);
+                CliLiveEventLog.toolEnd(liveConversationsDir, sessionId, callId, toolName, rawInput,
+                        false, null, reason);
                 sessionContext.wrap(() -> {
                     activityPanel.recordToolDenied(callId, toolName, rawInput, reason);
                     auxiliaryActivityRedraw.run();
