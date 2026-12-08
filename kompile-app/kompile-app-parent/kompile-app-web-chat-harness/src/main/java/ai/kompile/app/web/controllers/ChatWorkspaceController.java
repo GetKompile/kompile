@@ -18,6 +18,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.io.File;
@@ -384,10 +385,12 @@ public class ChatWorkspaceController {
                 throw new IllegalArgumentException("Native session has no working directory");
             }
             Path directory = resolved.toRealPath();
-            // Opens in Kompile chat, which carries the vendor's turns over on its first turn; choosing the
-            // vendor's framework in the model menu resumes the original vendor session instead.
-            var chat = inKompileChat(directory, store.referenceNativeChat(directory, adapter.id(), session.sessionId(),
-                    "standard", session.title()));
+            // Opens directly on the vendor's native framework so typing into a 3rd-party chat
+            // resumes that vendor's session bilaterally; switching to another framework in the
+            // model menu remains available at any time.
+            String targetFramework = ChatWorkspaceStore.nativeFramework(adapter.id());
+            var chat = inNativeFramework(directory, store.referenceNativeChat(directory, adapter.id(), session.sessionId(),
+                    targetFramework != null ? targetFramework : "standard", session.title()));
             if (chat.route() == null || chat.route().isBlank()) {
                 SessionMetadata vendorMeta = readSessionMetadataSafe(adapter, session.sessionId(), session);
                 String vendorRoute = formatMetadataRoute(adapter.displayName(), vendorMeta);
@@ -424,12 +427,17 @@ public class ChatWorkspaceController {
         return null;
     }
 
-    /** A vendor chat recorded before Kompile chat was the default starts there too, until it takes a turn. */
-    private ChatWorkspaceStore.Chat inKompileChat(Path directory, ChatWorkspaceStore.Chat chat) throws IOException {
-        if (chat.nativeSource() == null
-                || !java.util.Objects.equals(chat.framework(), ChatWorkspaceStore.nativeFramework(chat.nativeSource()))
+    /**
+     * Upgrade an untouched 3rd-party vendor chat (previously defaulted to Kompile standard chat)
+     * to its native vendor framework so typing into it resumes the vendor session bilaterally.
+     */
+    private ChatWorkspaceStore.Chat inNativeFramework(Path directory, ChatWorkspaceStore.Chat chat) throws IOException {
+        if (chat.nativeSource() == null) return chat;
+        String nativeFramework = ChatWorkspaceStore.nativeFramework(chat.nativeSource());
+        if (nativeFramework == null
+                || java.util.Objects.equals(chat.framework(), nativeFramework)
                 || !transcripts.readTurns(chat.id()).isEmpty()
-                || !store.startInKompileChat(directory, chat.id())) return chat;
+                || !store.useNativeFramework(directory, chat.id())) return chat;
         var updated = store.findChat(directory, chat.id());
         return updated == null ? chat : updated;
     }
@@ -467,7 +475,7 @@ public class ChatWorkspaceController {
             root = realRoot;
             var chats = new LinkedHashMap<String, ChatWorkspaceStore.Chat>();
             for (var chat : project.chats()) {
-                if (chat.nativeSource() != null) { chats.put(chat.id(), inKompileChat(root, chat)); continue; }
+                if (chat.nativeSource() != null) { chats.put(chat.id(), inNativeFramework(root, chat)); continue; }
                 // Resolve old workspace aliases only when their original transcript exists.
                 String id = transcripts.resolveSessionId(root, chat.id());
                 String title = transcripts.readTitle(id);
@@ -850,8 +858,11 @@ public class ChatWorkspaceController {
                     }
                 }
                 List<ChatTurn> turns = adapter.readTurns(reference.nativeSessionId());
-                // A chat that took turns in Kompile before carry-over existed holds them only in its own transcript.
-                List<ChatTurn> own = transcripts.carriesOverAny(reference.id()) ? List.of() : transcripts.readTurns(reference.id());
+                // Bilateral turns run directly against the vendor's native session, so the vendor's own
+                // transcript already holds them. Only append Kompile-only turns not reflected in the vendor
+                // transcript (e.g. turns taken while switched to Kompile chat before carry-over existed).
+                List<ChatTurn> own = transcripts.carriesOverAny(reference.id())
+                        ? List.of() : unmirroredOwnTurns(turns, transcripts.readTurns(reference.id()));
                 if (own.isEmpty()) return paginateTranscript(reference.id(), turns, limit, before);
                 List<ChatTurn> merged = new ArrayList<>(turns);
                 merged.add(new ChatTurn("system", "Turns taken in Kompile chat:"));
@@ -902,7 +913,7 @@ public class ChatWorkspaceController {
                 }
                 List<RichTurn> turns = adapter.readRichTurns(reference.nativeSessionId());
                 List<RichTurn> own = transcripts.carriesOverAny(reference.id())
-                        ? List.of() : transcripts.readRichTurns(reference.id());
+                        ? List.of() : unmirroredOwnRichTurns(turns, transcripts.readRichTurns(reference.id()));
                 if (own.isEmpty()) {
                     return paginateRichTranscript(reference.id(), turns, limit, before, status, metadata);
                 }
@@ -1190,6 +1201,59 @@ public class ChatWorkspaceController {
             if (v != null && !v.isBlank()) return v.trim();
         }
         return null;
+    }
+
+    /**
+     * Filter out Kompile-logged turns that are already present in the vendor's native transcript
+     * (because bilateral passthrough writes turns straight into the vendor session). Uses a
+     * role+content multiset so genuine repeated messages are matched 1-for-1 rather than dropped.
+     */
+    private static List<ChatTurn> unmirroredOwnTurns(List<ChatTurn> vendorTurns, List<ChatTurn> ownTurns) {
+        if (ownTurns == null || ownTurns.isEmpty()) return List.of();
+        if (vendorTurns == null || vendorTurns.isEmpty()) return ownTurns;
+        Map<String, Integer> vendorCounts = new HashMap<>();
+        for (ChatTurn turn : vendorTurns) {
+            String key = normalizedTurnKey(turn.role(), turn.content());
+            if (key != null) vendorCounts.merge(key, 1, Integer::sum);
+        }
+        List<ChatTurn> remaining = new ArrayList<>();
+        for (ChatTurn turn : ownTurns) {
+            String key = normalizedTurnKey(turn.role(), turn.content());
+            Integer count = key == null ? null : vendorCounts.get(key);
+            if (count != null && count > 0) {
+                vendorCounts.put(key, count - 1);
+            } else {
+                remaining.add(turn);
+            }
+        }
+        return remaining;
+    }
+
+    private static List<RichTurn> unmirroredOwnRichTurns(List<RichTurn> vendorTurns, List<RichTurn> ownTurns) {
+        if (ownTurns == null || ownTurns.isEmpty()) return List.of();
+        if (vendorTurns == null || vendorTurns.isEmpty()) return ownTurns;
+        Map<String, Integer> vendorCounts = new HashMap<>();
+        for (RichTurn turn : vendorTurns) {
+            String key = normalizedTurnKey(turn.role(), turn.content());
+            if (key != null) vendorCounts.merge(key, 1, Integer::sum);
+        }
+        List<RichTurn> remaining = new ArrayList<>();
+        for (RichTurn turn : ownTurns) {
+            String key = normalizedTurnKey(turn.role(), turn.content());
+            Integer count = key == null ? null : vendorCounts.get(key);
+            if (count != null && count > 0) {
+                vendorCounts.put(key, count - 1);
+            } else {
+                remaining.add(turn);
+            }
+        }
+        return remaining;
+    }
+
+    private static String normalizedTurnKey(String role, String content) {
+        if (content == null || content.isBlank()) return null;
+        String r = role == null ? "" : role.trim().toLowerCase(java.util.Locale.ROOT);
+        return r + "\0" + content.trim();
     }
 
     private static RichTranscript paginateRichTranscript(String sessionId, List<RichTurn> allTurns,

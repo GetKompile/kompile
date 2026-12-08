@@ -233,6 +233,19 @@ public final class ChatWorkspaceStore {
                 "standard", chat.model(), chat.nativeSource(), chat.nativeSessionId(), chat.route()));
     }
 
+    /**
+     * Upgrade an untouched 3rd-party vendor chat back to its native framework so typing into it
+     * resumes the vendor session bilaterally instead of forking a one-way Kompile copy. True when changed.
+     */
+    public boolean useNativeFramework(Path directory, String chatId) throws IOException {
+        Chat current = findChat(directory, chatId);
+        if (current == null || current.nativeSource() == null) return false;
+        String target = nativeFramework(current.nativeSource());
+        if (target == null || java.util.Objects.equals(current.framework(), target)) return false;
+        return replaceChat(directory.toRealPath().toString(), chatId, chat -> new Chat(chat.id(), chat.name(),
+                target, chat.model(), chat.nativeSource(), chat.nativeSessionId(), chat.route()));
+    }
+
     private boolean replaceChat(String root, String chatId, java.util.function.UnaryOperator<Chat> change) throws IOException {
         boolean[] found = {false};
         locked(true, workspace -> {

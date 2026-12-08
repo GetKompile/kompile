@@ -43,6 +43,8 @@ import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
+import ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport;
+import ai.kompile.cli.common.chat.sources.adapters.AgyAdapter;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.metrics.ModelUsageScope;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -2454,6 +2456,14 @@ public class SubprocessAgentRunner {
             }
         }
         arguments.addAll(managedCommandPrefixArguments);
+        boolean canResume = firstMessageSent && agentSessionId != null;
+        if (canResume) {
+            String appDataDir = resolveAgyAppDataDir(agentSessionId);
+            if (appDataDir != null && !"antigravity-cli".equals(appDataDir)) {
+                arguments.add("--app-data-dir");
+                arguments.add(appDataDir);
+            }
+        }
         Map<String, String> environment = new TreeMap<>();
         if (systemPromptManager != null) environment.putAll(systemPromptManager.getExtraEnv(agent));
         environment.putAll(extraEnvironment);
@@ -2468,8 +2478,7 @@ public class SubprocessAgentRunner {
         }, identity, skipPermissions);
         // agy connects the Kompile server in the background; a new server's first turn waits for it.
         if (launchConfig != null) launch = launch.awaitingKompileTools();
-        boolean canResume = firstMessageSent && agentSessionId != null;
-        String sessionId = agyAcp.open(launch, canResume ? agentSessionId : null);
+        String sessionId = openAgyAcpWithAppDataDirFallback(launch, canResume ? agentSessionId : null);
         if (canResume && !Objects.equals(agentSessionId, sessionId)) {
             throw new AgyAcpSession.NotStartedException("agy changed the exact resumed conversation id");
         }
@@ -2479,6 +2488,17 @@ public class SubprocessAgentRunner {
         agyAcp.selectOption("thought_level", selection.thinking());
         agentSessionId = sessionId;
         return sessionId;
+    }
+
+    /** Resolve the owning Antigravity relative app data dir (e.g. {@code antigravity} for Desktop). */
+    protected String resolveAgyAppDataDir(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return null;
+        return new AgyAdapter().resolveAppDataDir(sessionId).orElse(null);
+    }
+
+    private String openAgyAcpWithAppDataDirFallback(AgyAcpSession.Launch launch, String resumeSessionId)
+            throws AgyAcpSession.NotStartedException {
+        return AgyAppDataDirSupport.openWithAppDataDirRetry(agyAcp, launch, resumeSessionId);
     }
 
     /** {@link #runHeadless} on agy's ACP server: the same events, exit codes and resume contract. */

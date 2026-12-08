@@ -7,8 +7,10 @@ package ai.kompile.cli.main.chat.config;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpContent;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
+import ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.agent.acp.McpToolsReady;
+import ai.kompile.cli.common.chat.sources.adapters.AgyAdapter;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
 import ai.kompile.cli.main.chat.TranscriptLogScope;
@@ -523,7 +525,15 @@ final class AgyCliClient implements AutoCloseable {
         Map<String, String> extraEnvironment = extraLaunchEnvironment;
         String parentSession = utilityToolFree ? null : parentSessionId(processPanel);
         Path gateFile = utilityToolFree || depth > 0 ? null : ensureMemoryGateFile();
-        List<String> arguments = launchArguments();
+        List<String> arguments = new ArrayList<>(launchArguments());
+        if (firstMessageSent && nativeSessionId != null && !nativeSessionId.isBlank()
+                && AgyAppDataDirSupport.currentAppDataDir(arguments) == null) {
+            String appDataDir = new AgyAdapter().resolveAppDataDir(nativeSessionId).orElse(null);
+            if (appDataDir != null && !AgyAppDataDirSupport.DEFAULT_CLI_APP_DATA_DIR.equals(appDataDir)) {
+                arguments.add(AgyAppDataDirSupport.APP_DATA_DIR_FLAG);
+                arguments.add(appDataDir);
+            }
+        }
         String identity = String.join("\u0000", arguments) + "|" + loginIdentity(selected)
                 + "|toolFree=" + utilityToolFree
                 + "|parent=" + (parentSession == null ? "" : parentSession)
@@ -543,7 +553,7 @@ final class AgyCliClient implements AutoCloseable {
         String sessionId;
         acp.setContextUsageListener(onContextUsage);
         try {
-            sessionId = acp.open(launch, firstMessageSent ? nativeSessionId : null);
+            sessionId = AgyAppDataDirSupport.openWithAppDataDirRetry(acp, launch, firstMessageSent ? nativeSessionId : null);
             acp.selectOption("model", model);
             String effort = preferredEffort;
             if (utilityToolFree && !effort.isBlank()) {
