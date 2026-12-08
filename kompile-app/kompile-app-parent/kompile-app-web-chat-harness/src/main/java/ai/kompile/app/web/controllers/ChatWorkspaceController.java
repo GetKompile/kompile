@@ -846,9 +846,8 @@ public class ChatWorkspaceController {
             Path directory = store.resolveRegisteredDirectory(workingDirectory);
             var reference = store.findChat(directory, sessionId);
             if (reference != null && reference.nativeSource() != null) {
-                // Once its turns were carried over, the chat's own transcript holds them and every turn since.
-                if (transcripts.carriesOver(reference.id(), reference.nativeSource(), reference.nativeSessionId()))
-                    return paginateTranscript(reference.id(), transcripts.readTurns(reference.id()), limit, before);
+                boolean carriedOver = transcripts.carriesOver(
+                        reference.id(), reference.nativeSource(), reference.nativeSessionId());
                 var adapter = nativeAdapter(reference.nativeSource());
                 Optional<Path> nativeDirOpt = adapter.resolveWorkingDirectory(reference.nativeSessionId());
                 if (nativeDirOpt.isPresent()) {
@@ -858,14 +857,20 @@ public class ChatWorkspaceController {
                     }
                 }
                 List<ChatTurn> turns = adapter.readTurns(reference.nativeSessionId());
+                if (turns.isEmpty() && carriedOver) {
+                    return paginateTranscript(reference.id(), transcripts.readTurns(reference.id()), limit, before);
+                }
                 // Bilateral turns run directly against the vendor's native session, so the vendor's own
-                // transcript already holds them. Only append Kompile-only turns not reflected in the vendor
-                // transcript (e.g. turns taken while switched to Kompile chat before carry-over existed).
-                List<ChatTurn> own = transcripts.carriesOverAny(reference.id())
+                // transcript already holds them (including any previously carried-over prefix). Only append
+                // Kompile-only turns not reflected in the vendor transcript; never merge turns carried over
+                // from a different vendor session.
+                List<ChatTurn> own = (!carriedOver && transcripts.carriesOverAny(reference.id()))
                         ? List.of() : unmirroredOwnTurns(turns, transcripts.readTurns(reference.id()));
                 if (own.isEmpty()) return paginateTranscript(reference.id(), turns, limit, before);
                 List<ChatTurn> merged = new ArrayList<>(turns);
-                merged.add(new ChatTurn("system", "Turns taken in Kompile chat:"));
+                if (!carriedOver) {
+                    merged.add(new ChatTurn("system", "Turns taken in Kompile chat:"));
+                }
                 merged.addAll(own);
                 return paginateTranscript(reference.id(), merged, limit, before);
             }
@@ -898,12 +903,10 @@ public class ChatWorkspaceController {
             TranscriptStatus status = transcriptStatus(workingDirectory, sessionId);
             var reference = store.findChat(directory, sessionId);
             if (reference != null && reference.nativeSource() != null) {
+                boolean carriedOver = transcripts.carriesOver(
+                        reference.id(), reference.nativeSource(), reference.nativeSessionId());
                 var adapter = nativeAdapter(reference.nativeSource());
                 ChatMetadata metadata = resolveChatMetadata(reference, adapter, reference.nativeSessionId(), reference.id());
-                if (transcripts.carriesOver(reference.id(), reference.nativeSource(), reference.nativeSessionId())) {
-                    return paginateRichTranscript(reference.id(), transcripts.readRichTurns(reference.id()),
-                            limit, before, status, metadata);
-                }
                 Optional<Path> nativeDirOpt = adapter.resolveWorkingDirectory(reference.nativeSessionId());
                 if (nativeDirOpt.isPresent()) {
                     Path nativeDirectory = nativeDirOpt.get().toRealPath();
@@ -912,13 +915,19 @@ public class ChatWorkspaceController {
                     }
                 }
                 List<RichTurn> turns = adapter.readRichTurns(reference.nativeSessionId());
-                List<RichTurn> own = transcripts.carriesOverAny(reference.id())
+                if (turns.isEmpty() && carriedOver) {
+                    return paginateRichTranscript(reference.id(), transcripts.readRichTurns(reference.id()),
+                            limit, before, status, metadata);
+                }
+                List<RichTurn> own = (!carriedOver && transcripts.carriesOverAny(reference.id()))
                         ? List.of() : unmirroredOwnRichTurns(turns, transcripts.readRichTurns(reference.id()));
                 if (own.isEmpty()) {
                     return paginateRichTranscript(reference.id(), turns, limit, before, status, metadata);
                 }
                 List<RichTurn> merged = new ArrayList<>(turns);
-                merged.add(RichTurn.fromChatTurn(new ChatTurn("system", "Turns taken in Kompile chat:")));
+                if (!carriedOver) {
+                    merged.add(RichTurn.fromChatTurn(new ChatTurn("system", "Turns taken in Kompile chat:")));
+                }
                 merged.addAll(own);
                 return paginateRichTranscript(reference.id(), merged, limit, before, status, metadata);
             }
@@ -1054,8 +1063,7 @@ public class ChatWorkspaceController {
             Path directory = store.resolveRegisteredDirectory(workingDirectory);
             long now = System.currentTimeMillis();
             var reference = store.findChat(directory, sessionId);
-            if (reference != null && reference.nativeSource() != null
-                    && !transcripts.carriesOver(reference.id(), reference.nativeSource(), reference.nativeSessionId())) {
+            if (reference != null && reference.nativeSource() != null) {
                 var adapter = nativeAdapter(reference.nativeSource());
                 Optional<Path> nativeDirOpt = adapter.resolveWorkingDirectory(reference.nativeSessionId());
                 if (nativeDirOpt.isPresent()) {
@@ -1092,8 +1100,10 @@ public class ChatWorkspaceController {
                     token = token + "|k:" + own.token();
                     lastMod = Math.max(lastMod, own.lastModifiedMillis());
                     if (own.active()) {
+                        if (!active || reason == null || reason.isBlank()) {
+                            reason = own.activeReason() != null ? own.activeReason() : "CLI active";
+                        }
                         active = true;
-                        reason = own.activeReason() != null ? own.activeReason() : "CLI active";
                     }
                 }
                 return new TranscriptStatus(reference.id(), reference.nativeSource(), token, lastMod, active, reason);

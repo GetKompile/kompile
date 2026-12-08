@@ -442,6 +442,39 @@ describe('Chat model/vendor dropdowns', () => {
     expect(vendorSelect.textContent).toContain('Antigravity');
   });
 
+  it('automatically polls when a 3rd-party conversation loads and keeps polling across metadata vendor updates', async () => {
+    service.getSessionConfig.and.returnValue(of(snapshot({
+      ...menu,
+      vendors: [
+        { vendor: 'openai', display: 'OpenAI', current: true },
+        { vendor: 'claude', display: "Claude Code (requires installed 'claude' CLI)" }
+      ]
+    })));
+    const callsBefore = service.getSessionConfig.calls.count();
+    fixture.componentRef.setInput('isThirdPartySession', true);
+    fixture.componentRef.setInput('workspaceFramework', 'claude');
+    fixture.componentRef.setInput('nativeSource', 'claude-code');
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    // Loading a 3rd-party conversation onto a non-native initial menu triggers a poll immediately.
+    expect(service.getSessionConfig.calls.count()).toBe(callsBefore + 1);
+    expect(component.selectedVendor).toBe('claude');
+
+    // Periodic poll still runs even while selectedVendor differs from standard currentVendor.
+    const callsAfterLoad = service.getSessionConfig.calls.count();
+    component.poll();
+    expect(service.getSessionConfig.calls.count()).toBe(callsAfterLoad + 1);
+
+    // Manually browsing another vendor pauses periodic polling.
+    change('Model vendor', 'openai');
+    await fixture.whenStable();
+    const callsAfterBrowse = service.getSessionConfig.calls.count();
+    component.poll();
+    expect(service.getSessionConfig.calls.count()).toBe(callsAfterBrowse);
+  });
+
   it('keeps an explicitly standard 3rd-party chat on its provider and preserves a backend-switched native framework', async () => {
     fixture.componentRef.setInput('isThirdPartySession', true);
     fixture.componentRef.setInput('workspaceFramework', 'standard');

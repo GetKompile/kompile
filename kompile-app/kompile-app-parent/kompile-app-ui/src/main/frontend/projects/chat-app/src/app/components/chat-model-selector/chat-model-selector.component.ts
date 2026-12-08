@@ -174,6 +174,17 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
         }
       } else {
         this.applyThirdPartyMetadata();
+        // When a 3rd-party conversation loads or its workspace framework arrives after an initial
+        // non-native menu, automatically poll the backend route so vendor/model/thinking stay live.
+        if ((changes['isThirdPartySession'] || changes['workspaceFramework'] || changes['nativeSource'])
+          && !changes['sessionId'] && !changes['workingDirectory']
+          && this.active && this.sessionId && !this.loading && !this.busy && !this.userBrowsedVendor) {
+          if (!this.modelMenu) {
+            this.refreshModels();
+          } else if (!this.modelMenu.nativeModelSelection) {
+            this.poll();
+          }
+        }
       }
       this.emitRouteState();
       this.cdr.markForCheck();
@@ -196,7 +207,8 @@ export class ChatModelSelectorComponent implements OnInit, OnChanges, OnDestroy 
    */
   poll(): void {
     if (!this.active || !this.sessionId || this.busy || this.loading || !this.modelMenu || document.visibilityState === 'hidden'
-      || this.selectedVendor !== this.currentVendor()) return;
+      || this.userBrowsedVendor
+      || (!this.isThirdPartyMetadataActive() && this.selectedVendor !== this.currentVendor())) return;
     this.pollRequest?.unsubscribe();
     this.pollRequest = this.agentChat.getSessionConfig(this.sessionId, this.workingDirectory).subscribe({
       next: snapshot => {

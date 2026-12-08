@@ -482,8 +482,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   ngOnChanges(): void {
-    if (this.viewActive) this.registerSessionConfigOpener();
-    else this.unregisterSessionConfigOpener();
+    if (this.viewActive) {
+      this.registerSessionConfigOpener();
+      if (!this.managedEmbedding && !this.harnessViewDestroyed && this.sessionChat
+          && !this.workspaceTranscriptLoading && !this.isStreaming
+          && !this.transcriptPollTimer && !this.liveTranscriptSource) {
+        this.scheduleTranscriptPoll(this.sessionChat.id, this.isThirdPartyWorkspaceChat ? 1_500 : 3_000);
+      }
+    } else {
+      this.unregisterSessionConfigOpener();
+    }
   }
 
   private get sessionStorageKey(): string {
@@ -1268,6 +1276,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (this.liveTranscriptSource && this.liveTranscriptSessionId === sessionId) {
       return;
     }
+    if (!this.ngZone) return;
     this.ngZone.runOutsideAngular(() => {
       this.transcriptPollTimer = setTimeout(() => {
         this.transcriptPollTimer = undefined;
@@ -1310,9 +1319,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
       es.addEventListener('snapshot', (event: MessageEvent) => {
         this.ngZone.run(() => {
-          if (revision !== this.lifecycleRevision || this.harnessViewDestroyed
-              || this.sessionChat?.id !== sessionId || this.isStreaming) {
+          if (this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
             this.closeLiveTranscriptStream();
+            return;
+          }
+          if (revision !== this.lifecycleRevision || this.isStreaming) {
+            this.closeLiveTranscriptStream();
+            this.scheduleTranscriptPoll(sessionId, 4_000);
             return;
           }
           try {
@@ -1327,7 +1340,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       es.addEventListener('idle', () => {
         this.ngZone.run(() => {
           this.closeLiveTranscriptStream();
-          if (revision === this.lifecycleRevision && !this.harnessViewDestroyed && this.sessionChat?.id === sessionId) {
+          if (!this.harnessViewDestroyed && this.sessionChat?.id === sessionId) {
             this.scheduleTranscriptPoll(sessionId, this.viewActive === false ? 12_000 : 5_000);
           }
         });
@@ -1336,7 +1349,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       es.onerror = () => {
         this.ngZone.run(() => {
           this.closeLiveTranscriptStream();
-          if (revision === this.lifecycleRevision && !this.harnessViewDestroyed && this.sessionChat?.id === sessionId) {
+          if (!this.harnessViewDestroyed && this.sessionChat?.id === sessionId) {
             this.scheduleTranscriptPoll(sessionId, 4_000);
           }
         });
@@ -1383,7 +1396,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }).pipe(takeUntil(this.destroy$)).subscribe({
       next: status => {
         this.transcriptPollInFlight = false;
-        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
+        if (this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
+          return;
+        }
+        if (revision !== this.lifecycleRevision || this.isStreaming) {
+          this.scheduleTranscriptPoll(sessionId, 4_000);
           return;
         }
         const nextLabel = status.externallyActive ? (status.activeReason || 'Updating') : null;
@@ -1407,7 +1424,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       },
       error: () => {
         this.transcriptPollInFlight = false;
-        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
+        if (this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
           return;
         }
         this.scheduleTranscriptPoll(sessionId, 10_000);
@@ -1531,15 +1548,18 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       }
     ).pipe(takeUntil(this.destroy$)).subscribe({
       next: transcript => {
-        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed
-            || this.sessionChat?.id !== sessionId || this.isStreaming) {
+        if (this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
+          return;
+        }
+        if (revision !== this.lifecycleRevision || this.isStreaming) {
+          this.scheduleTranscriptPoll(sessionId, 4_000);
           return;
         }
         this.applyTranscriptSnapshot(transcript, sessionId);
         this.scheduleTranscriptPoll(sessionId, externallyActive ? 2_500 : 4_000);
       },
       error: () => {
-        if (revision !== this.lifecycleRevision || this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
+        if (this.harnessViewDestroyed || this.sessionChat?.id !== sessionId) {
           return;
         }
         this.scheduleTranscriptPoll(sessionId, 8_000);
@@ -3068,6 +3088,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
     // Force final update
     this.cdr.detectChanges();
+
+    // Ensure workspace transcript polling resumes after a local web turn finishes.
+    if (!this.managedEmbedding && !this.harnessViewDestroyed && this.sessionChat
+        && !this.transcriptPollTimer && !this.liveTranscriptSource) {
+      this.scheduleTranscriptPoll(this.sessionChat.id, 3_000);
+    }
   }
 
   private handleError(errorMessage: string): void {

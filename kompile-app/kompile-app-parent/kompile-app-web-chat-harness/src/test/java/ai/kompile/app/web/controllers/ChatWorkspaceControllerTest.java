@@ -7,6 +7,7 @@ import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
+import ai.kompile.cli.common.chat.sources.KompileTranscriptFormat;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
 import ai.kompile.cli.common.chat.sources.adapters.KompileAdapter;
 import org.junit.jupiter.api.AfterEach;
@@ -19,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -925,5 +927,77 @@ class ChatWorkspaceControllerTest {
         assertEquals(2, rich.turns().size());
         assertEquals("Tracing launch config and shared memory.", rich.turns().get(1).thinking());
         assertTrue(rich.turns().get(1).streaming());
+    }
+
+    @Test void nativeVendorTranscriptStatusAndRichTranscriptContinuePollingAfterCarryOver() throws Exception {
+        Path root = Files.createDirectory(temp.resolve("vendor-carryover-poll"));
+        Path conversations = Files.createDirectories(temp.resolve("conversations-carryover"));
+        Path vendorFile = Files.writeString(temp.resolve("claude-live.jsonl"), "turn-1");
+        AtomicBoolean appendedExternally = new AtomicBoolean(false);
+
+        ChatSourceAdapter fakeClaude = new ChatSourceAdapter() {
+            @Override public String id() { return "claude-code"; }
+            @Override public String displayName() { return "Claude Code"; }
+            @Override public SourceInfo discover() { return SourceInfo.available(id(), displayName(), root.toString(), 1); }
+            @Override public List<ChatSessionSummary> list() {
+                return List.of(new ChatSessionSummary(
+                        "claude-co-1", id(), "Bilateral session", id(), 2,
+                        System.currentTimeMillis(), root.toString()));
+            }
+            @Override public List<ChatTurn> readTurns(String sessionId) {
+                if (appendedExternally.get()) {
+                    return List.of(
+                            new ChatTurn("user", "Initial prompt"),
+                            new ChatTurn("assistant", "Initial answer"),
+                            new ChatTurn("user", "External follow-up"),
+                            new ChatTurn("assistant", "External reply"));
+                }
+                return List.of(
+                        new ChatTurn("user", "Initial prompt"),
+                        new ChatTurn("assistant", "Initial answer"));
+            }
+            @Override public Optional<Path> resolveWorkingDirectory(String sessionId) {
+                return Optional.of(root);
+            }
+            @Override public Optional<SessionLiveState> sessionLiveState(String sessionId) throws IOException {
+                long mtime = Files.getLastModifiedTime(vendorFile).toMillis();
+                long size = Files.size(vendorFile);
+                return Optional.of(new SessionLiveState("v:" + size + ":" + mtime, mtime, true, "Updating in Claude Code"));
+            }
+        };
+
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace-carryover.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of(fakeClaude)));
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+        var opened = controller.openNative(
+                new ChatWorkspaceController.NativeRequest("claude-code", "claude-co-1", root.toString(), project.id()));
+
+        // Simulate a carried-over Kompile transcript (created after a bilateral turn).
+        Path kompileTranscript = conversations.resolve(opened.chat().id() + ".txt");
+        Files.writeString(kompileTranscript,
+                "CWD: " + root.toRealPath() + "\n"
+                + "[system] " + KompileTranscriptFormat.carriedOverEvent("claude-code", "claude-co-1") + "\n\n"
+                + "> Initial prompt\n\n"
+                + "< Initial answer\n");
+
+        var before = controller.transcriptStatus(root.toString(), opened.chat().id());
+        assertEquals("claude-code", before.source());
+        assertTrue(before.externallyActive());
+        assertEquals("Updating in Claude Code", before.activeReason());
+
+        // Simulate an external turn written in Claude Code after carry-over.
+        appendedExternally.set(true);
+        Files.writeString(vendorFile, "turn-1\nturn-2-external-update");
+
+        var after = controller.transcriptStatus(root.toString(), opened.chat().id());
+        assertEquals("claude-code", after.source());
+        assertNotEquals(before.fingerprint(), after.fingerprint());
+        assertTrue(after.externallyActive());
+
+        var rich = controller.richTranscript(root.toString(), opened.chat().id());
+        assertEquals(4, rich.turns().size(), "Should return live external turns without duplicating carried-over turns");
+        assertEquals("External reply", rich.turns().get(3).content());
     }
 }
