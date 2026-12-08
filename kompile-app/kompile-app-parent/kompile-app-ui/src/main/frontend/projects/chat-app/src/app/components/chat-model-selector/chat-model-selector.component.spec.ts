@@ -357,16 +357,32 @@ describe('Chat model/vendor dropdowns', () => {
     expect(fixture.nativeElement.querySelectorAll('[aria-label="Chat model"] option').length).toBe(2);
   });
 
-  it('displays 3rd-party session vendor, model, and thinking level in the dropdowns and preserves them across refreshes', async () => {
+  it('prefers the workspace 3rd-party framework over the underlying API provider and preserves it across refreshes', async () => {
+    service.getSessionConfig.and.returnValue(of(snapshot({
+      menu: 'model',
+      provider: 'claude',
+      nativeModelSelection: true,
+      currentModel: '',
+      vendors: [
+        { vendor: 'openai', display: 'OpenAI' },
+        { vendor: 'anthropic', display: 'Anthropic' },
+        { vendor: 'claude', display: "Claude Code (requires installed 'claude' CLI)", current: true }
+      ],
+      models: [{ id: 'claude-opus-4-6' }, { id: 'claude-sonnet-4-6' }]
+    })));
     fixture.componentRef.setInput('isThirdPartySession', true);
+    fixture.componentRef.setInput('workspaceFramework', 'claude');
+    fixture.componentRef.setInput('nativeSource', 'claude-code');
     fixture.componentRef.setInput('sessionMetadata', {
       source: 'claude-code',
       sourceDisplayName: 'Claude Code',
+      framework: 'claude',
       provider: 'anthropic',
       model: 'claude-opus-4-6',
       thinkingLevel: 'high',
       gitBranch: 'feat/demo'
     });
+    component.refreshModels();
     fixture.detectChanges();
     await fixture.whenStable();
     fixture.detectChanges();
@@ -374,7 +390,7 @@ describe('Chat model/vendor dropdowns', () => {
     const vendorSelect = fixture.nativeElement.querySelector('[aria-label="Model vendor"]') as HTMLSelectElement;
     const modelSelect = fixture.nativeElement.querySelector('[aria-label="Chat model"]') as HTMLSelectElement;
     const thinkingSelect = fixture.nativeElement.querySelector('[aria-label="Thinking effort"]') as HTMLSelectElement;
-    expect(vendorSelect.value).toBe('anthropic');
+    expect(vendorSelect.value).toBe('claude');
     expect(modelSelect.value).toBe('claude-opus-4-6');
     expect(modelSelect.textContent).toContain('claude-opus-4-6');
     expect(thinkingSelect.value).toBe('high');
@@ -384,6 +400,7 @@ describe('Chat model/vendor dropdowns', () => {
     fixture.detectChanges();
     await fixture.whenStable();
     fixture.detectChanges();
+    expect(vendorSelect.value).toBe('claude');
     expect(modelSelect.value).toBe('claude-opus-4-6');
     expect(thinkingSelect.value).toBe('high');
 
@@ -400,6 +417,67 @@ describe('Chat model/vendor dropdowns', () => {
     expect(service.getSessionConfig).toHaveBeenCalledWith('chat-1', '/project', 'openai');
     expect(component.selectedVendor).toBe('openai');
     expect(component.modelChoice).toBe('gpt-5');
+  });
+
+  it('updates vendor from workspace framework/nativeSource even before transcript metadata loads', async () => {
+    service.getSessionConfig.and.returnValue(of(snapshot({
+      ...menu,
+      vendors: [
+        { vendor: 'openai', display: 'OpenAI', current: true },
+        { vendor: 'anthropic', display: 'Anthropic' },
+        { vendor: 'agy', display: "Antigravity (requires installed 'agy' CLI)" }
+      ]
+    })));
+    fixture.componentRef.setInput('isThirdPartySession', true);
+    fixture.componentRef.setInput('workspaceFramework', 'agy');
+    fixture.componentRef.setInput('nativeSource', 'agy');
+    fixture.componentRef.setInput('sessionMetadata', null);
+    component.refreshModels();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const vendorSelect = fixture.nativeElement.querySelector('[aria-label="Model vendor"]') as HTMLSelectElement;
+    expect(vendorSelect.value).toBe('agy');
+    expect(vendorSelect.textContent).toContain('Antigravity');
+  });
+
+  it('keeps an explicitly standard 3rd-party chat on its provider and preserves a backend-switched native framework', async () => {
+    fixture.componentRef.setInput('isThirdPartySession', true);
+    fixture.componentRef.setInput('workspaceFramework', 'standard');
+    fixture.componentRef.setInput('nativeSource', 'claude-code');
+    fixture.componentRef.setInput('sessionMetadata', {
+      source: 'claude-code',
+      sourceDisplayName: 'Claude Code',
+      framework: 'standard',
+      provider: 'anthropic',
+      model: 'claude-opus-4-6'
+    });
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const vendorSelect = fixture.nativeElement.querySelector('[aria-label="Model vendor"]') as HTMLSelectElement;
+    expect(vendorSelect.value).toBe('anthropic');
+
+    service.getSessionConfig.and.returnValue(of(snapshot({
+      menu: 'model',
+      provider: 'codex',
+      nativeModelSelection: true,
+      currentModel: 'gpt-5.4-codex',
+      vendors: [
+        { vendor: 'claude', display: 'Claude Code' },
+        { vendor: 'codex', display: 'Codex', current: true }
+      ],
+      models: [{ id: 'gpt-5.4-codex', current: true }]
+    })));
+    fixture.componentRef.setInput('workspaceFramework', 'claude');
+    component.refreshModels();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(vendorSelect.value).toBe('codex');
+    expect(component.modelChoice).toBe('gpt-5.4-codex');
   });
 
   it('synthesizes a 3rd-party vendor option when the source is absent from the catalog and resets on non-3rd-party chat', async () => {
@@ -422,6 +500,8 @@ describe('Chat model/vendor dropdowns', () => {
     expect(modelSelect.value).toBe('gpt-5.4-codex');
 
     fixture.componentRef.setInput('isThirdPartySession', false);
+    fixture.componentRef.setInput('workspaceFramework', null);
+    fixture.componentRef.setInput('nativeSource', null);
     fixture.componentRef.setInput('sessionMetadata', null);
     fixture.detectChanges();
     await fixture.whenStable();

@@ -1593,6 +1593,9 @@ public class ChatCommand implements Callable<Integer> {
             fallback.setChatMode("passthrough");
             fallback.setPassthroughAgent(nativeFramework);
             fallback.setPassthroughManaged(true);
+            if (wsChat.model() != null && !wsChat.model().isBlank()) {
+                fallback.setModel(wsChat.model());
+            }
             return fallback;
         } catch (Exception ignored) {
             return null;
@@ -1604,6 +1607,7 @@ public class ChatCommand implements Callable<Integer> {
         if ("passthrough".equals(normalizedMode)) {
             ChatConfig config = new ChatConfig(null, null, null, null);
             config.setChatMode("passthrough");
+            config.setPassthroughManaged(true);
             if (agentName != null && !agentName.isBlank()) {
                 config.setPassthroughAgent(agentName);
             }

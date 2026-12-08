@@ -1563,16 +1563,22 @@ public final class WebCommandResolver {
                 ? null : input.modelVendor();
         // One live discovery for the session's route feeds both the model and
         // thinking sections, as the terminal picker's model page does.
+        boolean passthrough = config != null && "passthrough".equalsIgnoreCase(config.getChatMode())
+                && config.getPassthroughAgent() != null && !config.getPassthroughAgent().isBlank();
         ModelDiscovery.Result discovery = WebModelCatalog.discover(config);
-        data.set("model", modelSection(config, sessionId == null ? null
-                : store.loadModel(sessionId, workDir), modelVendor, discovery));
+        data.set("model", passthrough
+                ? HeadlessPassthroughRunner.configModelSection(config, sessionId, workDir, modelVendor, discovery)
+                : modelSection(config, sessionId == null ? null
+                        : store.loadModel(sessionId, workDir), modelVendor, discovery));
         ObjectNode modelSectionData = (ObjectNode) data.get("model");
         if (modelVendor != null) modelSectionData.put("vendor", modelVendor);
         RoleManager roleManager = new RoleManager(workDir);
         data.set("role", roleMenu("/config", store, sessionId, workDir, roleManager).data());
         data.set("fast", fastSnapshot(config));
         data.set("ultracode", ultracodeSnapshot(config));
-        data.set("thinking", thinkingSnapshot(config, discovery));
+        data.set("thinking", passthrough
+                ? HeadlessPassthroughRunner.nativeThinking(config, discovery)
+                : thinkingSnapshot(config, discovery));
         try {
             data.set("subagents", WebHarnessSettings.subagents());
         } catch (java.io.IOException invalidPolicy) {
@@ -1831,6 +1837,9 @@ public final class WebCommandResolver {
         if (pinned != null) configured = pinned;
         if (configured == null) return null;
         ChatConfig config = configured.copy();
+        // Native passthrough chats store their agent/model/effort on the session config itself,
+        // never in the standard ChatSessionStateStore overrides.
+        if ("passthrough".equalsIgnoreCase(config.getChatMode())) return config;
         ChatSessionStateStore.SessionState state = store.load(sessionId, directory);
         if (state != null) {
             if (state.provider() != null && !state.provider().isBlank()
