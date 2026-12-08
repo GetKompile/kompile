@@ -28,6 +28,7 @@ import ai.kompile.cli.common.chat.sources.SourceInfo;
 
 import java.io.IOException;
 import java.lang.ref.SoftReference;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -127,6 +128,41 @@ public class KompileAdapter implements ChatSourceAdapter {
         String reason = inProgress ? "CLI responding"
                 : (liveOwner ? "CLI active" : (recent ? "Updating from CLI" : null));
         return Optional.of(new SessionLiveState(fp.get().token(), lastMod, active, reason));
+    }
+
+    @Override
+    public Optional<SessionMetadata> readMetadata(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank()
+                || sessionId.contains("/") || sessionId.contains("\\") || sessionId.contains("..")) {
+            return Optional.empty();
+        }
+        Path file = conversationsDirectory.resolve(sessionId + ".txt");
+        if (!Files.isRegularFile(file)) {
+            return Optional.empty();
+        }
+        String model = null;
+        String provider = null;
+        String thinkingLevel = null;
+        try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            int linesRead = 0;
+            while ((line = reader.readLine()) != null && linesRead++ < 80) {
+                if (line.startsWith("[model:") && line.endsWith("]")) {
+                    String value = line.substring("[model:".length(), line.length() - 1).trim();
+                    if (!value.isEmpty()) model = value;
+                } else if (line.startsWith("[provider:") && line.endsWith("]")) {
+                    String value = line.substring("[provider:".length(), line.length() - 1).trim();
+                    if (!value.isEmpty()) provider = value;
+                } else if (line.startsWith("[thinking:") && line.endsWith("]")) {
+                    String value = line.substring("[thinking:".length(), line.length() - 1).trim();
+                    if (!value.isEmpty()) thinkingLevel = value;
+                }
+            }
+        } catch (IOException ignored) {
+            return Optional.empty();
+        }
+        SessionMetadata meta = new SessionMetadata(model, provider, thinkingLevel, null);
+        return meta.isEmpty() ? Optional.empty() : Optional.of(meta);
     }
 
     @Override

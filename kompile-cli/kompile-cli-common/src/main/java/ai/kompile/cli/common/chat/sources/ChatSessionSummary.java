@@ -23,10 +23,18 @@ public record ChatSessionSummary(
         String agent,
         int messageCount,
         long lastModifiedMillis,
-        String workingDirectory
+        String workingDirectory,
+        String model,
+        String provider,
+        String thinkingLevel
 ) {
     public ChatSessionSummary(String sessionId, String source, String title, String agent,
                               int messageCount, long lastModifiedMillis) {
-        this(sessionId, source, title, agent, messageCount, lastModifiedMillis, null);
+        this(sessionId, source, title, agent, messageCount, lastModifiedMillis, null, null, null, null);
+    }
+
+    public ChatSessionSummary(String sessionId, String source, String title, String agent,
+                              int messageCount, long lastModifiedMillis, String workingDirectory) {
+        this(sessionId, source, title, agent, messageCount, lastModifiedMillis, workingDirectory, null, null, null);
     }
 }

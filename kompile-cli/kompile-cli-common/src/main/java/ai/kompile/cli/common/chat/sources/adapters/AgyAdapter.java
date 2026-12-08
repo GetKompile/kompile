@@ -442,6 +442,51 @@ public class AgyAdapter implements ChatSourceAdapter {
     }
 
     @Override
+    public Optional<SessionMetadata> readMetadata(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank()) {
+            return Optional.empty();
+        }
+        Path transcript = findTranscriptFile(sessionId);
+        if (transcript == null || !Files.isRegularFile(transcript)) {
+            return Optional.empty();
+        }
+        String model = null;
+        String provider = null;
+        String thinkingLevel = null;
+        try (BufferedReader reader = Files.newBufferedReader(transcript, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) continue;
+                try {
+                    JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
+                    String m = firstNonBlankText(
+                            node.path("model").asText(""),
+                            node.path("model_id").asText(""),
+                            node.path("modelId").asText(""),
+                            node.path("metadata").path("model").asText(""));
+                    if (!m.isBlank()) model = m.trim();
+                    String p = firstNonBlankText(
+                            node.path("provider").asText(""),
+                            node.path("metadata").path("provider").asText(""));
+                    if (!p.isBlank()) provider = p.trim();
+                    String t = firstNonBlankText(
+                            node.path("thinking_level").asText(""),
+                            node.path("thinkingLevel").asText(""),
+                            node.path("effort").asText(""));
+                    if (!t.isBlank()) thinkingLevel = t.trim();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        SessionMetadata meta = new SessionMetadata(
+                model,
+                provider != null ? provider : "google",
+                thinkingLevel,
+                null);
+        return meta.isEmpty() ? Optional.empty() : Optional.of(meta);
+    }
+
+    @Override
     public List<RichTurn> readRichTurns(String sessionId) throws IOException {
         if (sessionId == null || sessionId.isBlank()) {
             return Collections.emptyList();
@@ -584,12 +629,34 @@ public class AgyAdapter implements ChatSourceAdapter {
                     String thought = firstNonBlankText(
                             node.path("thought").asText(""),
                             node.path("thinking").asText(""),
-                            node.path("reasoning").asText(""));
+                            node.path("reasoning").asText(""),
+                            node.path("thought_summary").asText(""),
+                            node.path("thinking_summary").asText(""));
                     if (!thought.isBlank()) {
                         if (assistantThinking.length() > 0) {
                             assistantThinking.append("\n\n");
                         }
                         assistantThinking.append(thought.trim());
+                    }
+                    JsonNode parts = node.path("parts");
+                    if (parts.isArray()) {
+                        for (JsonNode part : parts) {
+                            boolean isThought = part.path("thought").asBoolean(false)
+                                    || "thinking".equalsIgnoreCase(part.path("type").asText(""))
+                                    || "reasoning".equalsIgnoreCase(part.path("type").asText(""));
+                            if (isThought) {
+                                String pt = firstNonBlankText(
+                                        part.path("text").asText(""),
+                                        part.path("thinking").asText(""),
+                                        part.path("content").asText(""));
+                                if (!pt.isBlank()) {
+                                    if (assistantThinking.length() > 0) {
+                                        assistantThinking.append("\n\n");
+                                    }
+                                    assistantThinking.append(pt.trim());
+                                }
+                            }
+                        }
                     }
                     JsonNode toolCalls = node.path("tool_calls");
                     if (toolCalls.isArray()) {

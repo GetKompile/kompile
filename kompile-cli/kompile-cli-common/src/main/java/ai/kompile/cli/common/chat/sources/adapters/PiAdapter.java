@@ -29,10 +29,13 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -134,6 +137,32 @@ public class PiAdapter implements ChatSourceAdapter {
     }
 
     @Override
+    public Optional<SessionFingerprint> sessionFingerprint(String sessionId) throws IOException {
+        Optional<Path> file = findSessionFile(sessionId);
+        if (file.isEmpty() || !Files.isRegularFile(file.get())) return Optional.empty();
+        long mtime = ChatAdapterSupport.lastModified(file.get());
+        long size = Files.size(file.get());
+        return Optional.of(new SessionFingerprint(mtime + ":" + size, mtime));
+    }
+
+    @Override
+    public Optional<SessionMetadata> readMetadata(String sessionId) throws IOException {
+        Optional<Path> file = findSessionFile(sessionId);
+        if (file.isEmpty()) return Optional.empty();
+        SessionMetadata meta = parseMetadata(file.get());
+        return meta.isEmpty() ? Optional.empty() : Optional.of(meta);
+    }
+
+    @Override
+    public List<RichTurn> readRichTurns(String sessionId) throws IOException {
+        Optional<Path> file = findSessionFile(sessionId);
+        if (file.isEmpty()) return Collections.emptyList();
+        long mtime = ChatAdapterSupport.lastModified(file.get());
+        boolean recent = mtime > 0L && (System.currentTimeMillis() - mtime) < 15_000L;
+        return parseRichJsonl(file.get(), recent);
+    }
+
+    @Override
     public Optional<Path> resolveWorkingDirectory(String sessionId) throws IOException {
         Optional<Path> file = findSessionFile(sessionId);
         if (file.isEmpty()) return Optional.empty();
@@ -152,6 +181,168 @@ public class PiAdapter implements ChatSourceAdapter {
             }
         }
         return sessionId;
+    }
+
+    public static SessionMetadata parseMetadata(Path file) throws IOException {
+        String model = null;
+        String provider = null;
+        String thinkingLevel = null;
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) continue;
+                try {
+                    JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
+                    String entryType = node.path("type").asText("");
+                    if ("model_change".equalsIgnoreCase(entryType)) {
+                        String m = node.path("modelId").asText(node.path("model").asText(""));
+                        if (!m.isBlank()) model = m.trim();
+                        String p = node.path("provider").asText("");
+                        if (!p.isBlank()) provider = p.trim();
+                    } else if ("thinking_level_change".equalsIgnoreCase(entryType)) {
+                        String lvl = node.path("thinkingLevel").asText(node.path("level").asText(""));
+                        if (!lvl.isBlank()) thinkingLevel = lvl.trim();
+                    } else {
+                        JsonNode msg = node.path("message");
+                        if (msg.isObject()) {
+                            String m = msg.path("model").asText("");
+                            if (!m.isBlank()) model = m.trim();
+                            String p = msg.path("provider").asText("");
+                            if (!p.isBlank()) provider = p.trim();
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return new SessionMetadata(model, provider, thinkingLevel, null);
+    }
+
+    public static List<RichTurn> parseRichJsonl(Path file, boolean activeHint) throws IOException {
+        List<RichTurn> out = new ArrayList<>();
+        StringBuilder assistantText = new StringBuilder();
+        StringBuilder assistantThinking = new StringBuilder();
+        Map<String, ToolCallView> assistantTools = new LinkedHashMap<>();
+        Instant assistantTs = null;
+        boolean hasAssistant = false;
+        int anonSeq = 0;
+
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            String line;
+            boolean firstLine = true;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) continue;
+                if (firstLine) {
+                    firstLine = false;
+                    continue;
+                }
+                try {
+                    JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
+                    JsonNode message = node.path("message");
+                    if (!message.isObject()) continue;
+                    String role = extractPiRole(message);
+                    if (role == null) continue;
+                    Instant ts = parsePiTimestamp(node.path("timestamp").asText(message.path("timestamp").asText("")));
+                    if ("tool".equals(role)) {
+                        String callId = message.path("toolCallId").asText(message.path("id").asText(""));
+                        ToolCallView prev = assistantTools.get(callId);
+                        if (prev != null) {
+                            String resultText = extractPiContent(message);
+                            boolean isError = message.path("isError").asBoolean(false);
+                            String preview = resultText == null ? null
+                                    : (resultText.length() > 360 ? resultText.substring(0, 360) + "…" : resultText);
+                            assistantTools.put(callId, ToolCallView.completed(
+                                    prev.callId(), prev.tool(), prev.input(), !isError,
+                                    prev.textOffset() == null ? 0 : prev.textOffset(),
+                                    isError ? null : preview,
+                                    isError ? (preview == null || preview.isBlank() ? "Tool error" : preview) : null));
+                        }
+                        continue;
+                    }
+                    if ("user".equals(role)) {
+                        if (hasAssistant) {
+                            String think = assistantThinking.toString().trim();
+                            out.add(new RichTurn("assistant", assistantText.toString(),
+                                    think.isEmpty() ? null : think,
+                                    new ArrayList<>(assistantTools.values()), assistantTs, false));
+                            assistantText.setLength(0);
+                            assistantThinking.setLength(0);
+                            assistantTools.clear();
+                            assistantTs = null;
+                            hasAssistant = false;
+                        }
+                        String content = extractPiContent(message);
+                        if (content != null && !content.isBlank()) {
+                            out.add(new RichTurn("user", content, null, List.of(), ts, false));
+                        }
+                        continue;
+                    }
+                    if ("assistant".equals(role)) {
+                        boolean added = false;
+                        JsonNode contentNode = message.path("content");
+                        if (contentNode.isArray()) {
+                            for (JsonNode block : contentNode) {
+                                String type = block.path("type").asText("").toLowerCase(Locale.ROOT);
+                                if ("thinking".equals(type) || "reasoning".equals(type) || "thought".equals(type)) {
+                                    String t = block.path("thinking").asText(block.path("text").asText(""));
+                                    if (!t.isBlank()) {
+                                        if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
+                                        assistantThinking.append(t.trim());
+                                        added = true;
+                                    }
+                                } else if ("text".equals(type)) {
+                                    String t = block.path("text").asText("");
+                                    if (!t.isBlank()) {
+                                        if (!assistantText.isEmpty()) assistantText.append("\n\n");
+                                        assistantText.append(t);
+                                        added = true;
+                                    }
+                                } else if ("toolcall".equals(type) || "tool_use".equals(type)) {
+                                    String callId = block.path("id").asText("");
+                                    String name = block.path("name").asText("tool");
+                                    String key = callId.isBlank() ? ("pi-tool-" + (++anonSeq)) : callId;
+                                    JsonNode argsNode = block.has("arguments") ? block.path("arguments") : block.path("input");
+                                    String input = argsNode.isMissingNode() || argsNode.isNull()
+                                            ? "" : (argsNode.isTextual() ? argsNode.asText("") : argsNode.toString());
+                                    if (input.length() > 220) input = input.substring(0, 220) + "…";
+                                    assistantTools.put(key, ToolCallView.started(key, name, input, assistantText.length()));
+                                    added = true;
+                                }
+                            }
+                        } else {
+                            String content = extractPiContent(message);
+                            if (content != null && !content.isBlank()) {
+                                if (!assistantText.isEmpty()) assistantText.append("\n\n");
+                                assistantText.append(content);
+                                added = true;
+                            }
+                        }
+                        if (added) {
+                            hasAssistant = true;
+                            if (ts != null) assistantTs = ts;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (hasAssistant) {
+            boolean hasOpenTool = assistantTools.values().stream().anyMatch(t -> "started".equals(t.status()));
+            String think = assistantThinking.toString().trim();
+            out.add(new RichTurn("assistant", assistantText.toString(),
+                    think.isEmpty() ? null : think,
+                    new ArrayList<>(assistantTools.values()), assistantTs, hasOpenTool || activeHint));
+        }
+        return out;
+    }
+
+    private static Instant parsePiTimestamp(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            return Instant.parse(raw.trim());
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     // ─── Parsing ───────────────────────────────────────────────────────
@@ -340,8 +531,9 @@ public class PiAdapter implements ChatSourceAdapter {
             }
             String cwd = header.path("cwd").asText(null);
             long lastMod = ChatAdapterSupport.lastModified(path);
+            SessionMetadata meta = parseMetadata(path);
             return new ChatSessionSummary(sessionId, id(), title, id(),
-                    turns.size(), lastMod, cwd);
+                    turns.size(), lastMod, cwd, meta.model(), meta.provider(), meta.thinkingLevel());
         } catch (Exception e) {
             return null;
         }

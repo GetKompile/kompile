@@ -827,4 +827,68 @@ class ChatWorkspaceControllerTest {
         CliLiveEventLog.turnEnd(conversations, cliChat.id());
         controller.shutdownLiveStreamExecutor();
     }
+
+    @Test void nativeVendorChatsSurfaceThinkingAndConversationMetadataOnOpenAndRichPoll() throws Exception {
+        Path root = Files.createDirectory(temp.resolve("vendor-meta-project"));
+        Path conversations = Files.createDirectories(temp.resolve("conversations-meta"));
+
+        ChatSourceAdapter fakeClaude = new ChatSourceAdapter() {
+            @Override public String id() { return "claude-code"; }
+            @Override public String displayName() { return "Claude Code"; }
+            @Override public SourceInfo discover() { return SourceInfo.available(id(), displayName(), root.toString(), 1); }
+            @Override public List<ChatSessionSummary> list() {
+                return List.of(new ChatSessionSummary(
+                        "claude-meta-1", id(), "Fix CUDA kernel", id(), 4,
+                        System.currentTimeMillis(), root.toString(),
+                        "claude-opus-4-6", "anthropic", "high"));
+            }
+            @Override public List<ChatTurn> readTurns(String sessionId) {
+                return List.of(new ChatTurn("user", "Inspect kernel"), new ChatTurn("assistant", "Found issue."));
+            }
+            @Override public Optional<Path> resolveWorkingDirectory(String sessionId) {
+                return Optional.of(root);
+            }
+            @Override public Optional<SessionMetadata> readMetadata(String sessionId) {
+                return Optional.of(new SessionMetadata("claude-opus-4-6", "anthropic", "high", "main"));
+            }
+            @Override public List<RichTurn> readRichTurns(String sessionId) {
+                return List.of(
+                        new RichTurn("user", "Inspect kernel", null, List.of(), null, false),
+                        new RichTurn("assistant", "Found issue.", "Tracing launch config and shared memory.",
+                                List.of(ToolCallView.completed("tc-1", "read", "kernel.cu", true, 0, "ok", null)),
+                                null, true));
+            }
+        };
+
+        controller = new ChatWorkspaceController(
+                new ChatWorkspaceStore(temp.resolve(".kompile/chat-workspace-meta.json")),
+                new KompileAdapter(conversations),
+                ChatSourceRegistry.of(List.of(fakeClaude)));
+        var project = controller.addProject(new ChatWorkspaceController.ProjectRequest(root.toString()));
+
+        // 1. Listing vendor folder exposes model/provider/thinkingLevel on ChatSessionSummary.
+        var folder = controller.projectNativeFolder(project.id(), "claude-code", true);
+        assertEquals(1, folder.chats().size());
+        assertEquals("claude-opus-4-6", folder.chats().get(0).model());
+        assertEquals("anthropic", folder.chats().get(0).provider());
+        assertEquals("high", folder.chats().get(0).thinkingLevel());
+
+        // 2. Opening the vendor chat hydrates its display route from vendor metadata.
+        var opened = controller.openNative(
+                new ChatWorkspaceController.NativeRequest("claude-code", "claude-meta-1", root.toString(), project.id()));
+        assertEquals("Claude Code · claude-opus-4-6 · high", opened.chat().route());
+
+        // 3. Polling richTranscript preserves both thinking blocks and structured ChatMetadata.
+        var rich = controller.richTranscript(root.toString(), opened.chat().id());
+        assertNotNull(rich.metadata());
+        assertEquals("claude-code", rich.metadata().source());
+        assertEquals("Claude Code", rich.metadata().sourceDisplayName());
+        assertEquals("anthropic", rich.metadata().provider());
+        assertEquals("claude-opus-4-6", rich.metadata().model());
+        assertEquals("high", rich.metadata().thinkingLevel());
+        assertEquals("main", rich.metadata().gitBranch());
+        assertEquals(2, rich.turns().size());
+        assertEquals("Tracing launch config and shared memory.", rich.turns().get(1).thinking());
+        assertTrue(rich.turns().get(1).streaming());
+    }
 }

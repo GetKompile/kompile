@@ -9,6 +9,7 @@ import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.RichTurn;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.SessionLiveState;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.SessionMetadata;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
@@ -143,8 +144,18 @@ public class ChatWorkspaceController {
         }
     }
 
+    public record ChatMetadata(String source, String sourceDisplayName, String framework,
+                               String provider, String model, String thinkingLevel,
+                               String route, String gitBranch) { }
+
     public record RichTranscript(String sessionId, List<RichTurn> turns, int totalTurns, int startIndex,
-                                 boolean hasMore, boolean externallyActive, String activeReason, String fingerprint) { }
+                                 boolean hasMore, boolean externallyActive, String activeReason,
+                                 String fingerprint, ChatMetadata metadata) {
+        public RichTranscript(String sessionId, List<RichTurn> turns, int totalTurns, int startIndex,
+                              boolean hasMore, boolean externallyActive, String activeReason, String fingerprint) {
+            this(sessionId, turns, totalTurns, startIndex, hasMore, externallyActive, activeReason, fingerprint, null);
+        }
+    }
 
     public record TranscriptStatus(String sessionId, String source, String fingerprint,
                                    long lastModifiedMillis, boolean externallyActive, String activeReason) { }
@@ -377,6 +388,14 @@ public class ChatWorkspaceController {
             // vendor's framework in the model menu resumes the original vendor session instead.
             var chat = inKompileChat(directory, store.referenceNativeChat(directory, adapter.id(), session.sessionId(),
                     "standard", session.title()));
+            if (chat.route() == null || chat.route().isBlank()) {
+                SessionMetadata vendorMeta = readSessionMetadataSafe(adapter, session.sessionId(), session);
+                String vendorRoute = formatMetadataRoute(adapter.displayName(), vendorMeta);
+                if (vendorRoute != null && store.recordRoute(directory, chat.id(), vendorRoute)) {
+                    var refreshed = store.findChat(directory, chat.id());
+                    if (refreshed != null) chat = refreshed;
+                }
+            }
             var project = store.read().projects().stream()
                     .filter(p -> p.workingDirectory().equals(directory.toString())).findFirst().orElseThrow();
             return new NativeSelection(project, chat);
@@ -868,11 +887,12 @@ public class ChatWorkspaceController {
             TranscriptStatus status = transcriptStatus(workingDirectory, sessionId);
             var reference = store.findChat(directory, sessionId);
             if (reference != null && reference.nativeSource() != null) {
+                var adapter = nativeAdapter(reference.nativeSource());
+                ChatMetadata metadata = resolveChatMetadata(reference, adapter, reference.nativeSessionId(), reference.id());
                 if (transcripts.carriesOver(reference.id(), reference.nativeSource(), reference.nativeSessionId())) {
                     return paginateRichTranscript(reference.id(), transcripts.readRichTurns(reference.id()),
-                            limit, before, status);
+                            limit, before, status, metadata);
                 }
-                var adapter = nativeAdapter(reference.nativeSource());
                 Optional<Path> nativeDirOpt = adapter.resolveWorkingDirectory(reference.nativeSessionId());
                 if (nativeDirOpt.isPresent()) {
                     Path nativeDirectory = nativeDirOpt.get().toRealPath();
@@ -884,18 +904,19 @@ public class ChatWorkspaceController {
                 List<RichTurn> own = transcripts.carriesOverAny(reference.id())
                         ? List.of() : transcripts.readRichTurns(reference.id());
                 if (own.isEmpty()) {
-                    return paginateRichTranscript(reference.id(), turns, limit, before, status);
+                    return paginateRichTranscript(reference.id(), turns, limit, before, status, metadata);
                 }
                 List<RichTurn> merged = new ArrayList<>(turns);
                 merged.add(RichTurn.fromChatTurn(new ChatTurn("system", "Turns taken in Kompile chat:")));
                 merged.addAll(own);
-                return paginateRichTranscript(reference.id(), merged, limit, before, status);
+                return paginateRichTranscript(reference.id(), merged, limit, before, status, metadata);
             }
             String id = transcripts.resolveSessionId(directory, sessionId);
             if (id.startsWith("subagent-")) {
                 throw new IllegalArgumentException("Select a top-level chat session");
             }
-            return paginateRichTranscript(id, readRichTurnsWithRemoteFallback(id), limit, before, status);
+            ChatMetadata metadata = resolveChatMetadata(reference, null, null, id);
+            return paginateRichTranscript(id, readRichTurnsWithRemoteFallback(id), limit, before, status, metadata);
         } catch (IOException | IllegalArgumentException invalid) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, invalid.getMessage(), invalid);
         }
@@ -1089,15 +1110,98 @@ public class ChatWorkspaceController {
         }
     }
 
+    private ChatMetadata resolveChatMetadata(ChatWorkspaceStore.Chat reference,
+                                             ChatSourceAdapter vendorAdapter,
+                                             String nativeSessionId,
+                                             String kompileSessionId) {
+        SessionMetadata vendorMeta = vendorAdapter != null && nativeSessionId != null
+                ? readSessionMetadataSafe(vendorAdapter, nativeSessionId, null) : SessionMetadata.EMPTY;
+        SessionMetadata ownMeta = kompileSessionId != null
+                ? readSessionMetadataSafe(transcripts, kompileSessionId, null) : SessionMetadata.EMPTY;
+
+        String source = vendorAdapter != null ? vendorAdapter.id()
+                : (reference != null && reference.nativeSource() != null ? reference.nativeSource() : "kompile");
+        String sourceDisplayName = vendorAdapter != null ? vendorAdapter.displayName() : "Kompile";
+        String framework = reference != null ? reference.framework() : null;
+        String model = firstNonBlankText(
+                ownMeta.model(),
+                vendorMeta.model(),
+                reference != null ? reference.model() : null);
+        String provider = firstNonBlankText(
+                ownMeta.provider(),
+                vendorMeta.provider());
+        String thinkingLevel = firstNonBlankText(
+                ownMeta.thinkingLevel(),
+                vendorMeta.thinkingLevel());
+        String gitBranch = firstNonBlankText(
+                ownMeta.gitBranch(),
+                vendorMeta.gitBranch());
+        String route = firstNonBlankText(
+                reference != null ? reference.route() : null,
+                formatMetadataRoute(sourceDisplayName, new SessionMetadata(model, provider, thinkingLevel, gitBranch)));
+        return new ChatMetadata(source, sourceDisplayName, framework, provider, model, thinkingLevel, route, gitBranch);
+    }
+
+    private static SessionMetadata readSessionMetadataSafe(ChatSourceAdapter adapter,
+                                                           String sessionId,
+                                                           ChatSessionSummary fallbackSummary) {
+        if (adapter != null && sessionId != null && !sessionId.isBlank()) {
+            try {
+                Optional<SessionMetadata> read = adapter.readMetadata(sessionId);
+                if (read.isPresent() && !read.get().isEmpty()) {
+                    return read.get();
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Best-effort metadata read; never break transcript loading.
+            }
+        }
+        if (fallbackSummary != null) {
+            SessionMetadata fromSummary = new SessionMetadata(
+                    fallbackSummary.model(), fallbackSummary.provider(), fallbackSummary.thinkingLevel(), null);
+            if (!fromSummary.isEmpty()) {
+                return fromSummary;
+            }
+        }
+        return SessionMetadata.EMPTY;
+    }
+
+    private static String formatMetadataRoute(String sourceDisplayName, SessionMetadata meta) {
+        if (meta == null || meta.isEmpty()) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        String prefix = firstNonBlankText(sourceDisplayName, meta.provider());
+        if (prefix != null) {
+            sb.append(prefix);
+        }
+        if (meta.model() != null && !meta.model().isBlank()) {
+            if (!sb.isEmpty()) sb.append(" · ");
+            sb.append(meta.model().trim());
+        }
+        if (meta.thinkingLevel() != null && !meta.thinkingLevel().isBlank()) {
+            if (!sb.isEmpty()) sb.append(" · ");
+            sb.append(meta.thinkingLevel().trim());
+        }
+        return sb.isEmpty() ? null : sb.toString();
+    }
+
+    private static String firstNonBlankText(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) return v.trim();
+        }
+        return null;
+    }
+
     private static RichTranscript paginateRichTranscript(String sessionId, List<RichTurn> allTurns,
                                                          Integer limit, Integer before,
-                                                         TranscriptStatus status) {
+                                                         TranscriptStatus status,
+                                                         ChatMetadata metadata) {
         int total = allTurns.size();
         boolean active = status != null && status.externallyActive();
         String reason = status != null ? status.activeReason() : null;
         String fingerprint = status != null ? status.fingerprint() : null;
         if (limit == null && before == null) {
-            return new RichTranscript(sessionId, allTurns, total, 0, false, active, reason, fingerprint);
+            return new RichTranscript(sessionId, allTurns, total, 0, false, active, reason, fingerprint, metadata);
         }
         if (limit != null && limit < 1) {
             throw new IllegalArgumentException("limit must be positive");
@@ -1109,7 +1213,7 @@ public class ChatWorkspaceController {
         int pageSize = limit == null ? DEFAULT_TRANSCRIPT_PAGE_LIMIT : Math.min(limit, MAX_TRANSCRIPT_PAGE_LIMIT);
         int start = Math.max(0, end - pageSize);
         List<RichTurn> page = start >= end ? List.of() : List.copyOf(allTurns.subList(start, end));
-        return new RichTranscript(sessionId, page, total, start, start > 0, active, reason, fingerprint);
+        return new RichTranscript(sessionId, page, total, start, start > 0, active, reason, fingerprint, metadata);
     }
 
     private List<RichTurn> readRichTurnsWithRemoteFallback(String id) throws IOException {

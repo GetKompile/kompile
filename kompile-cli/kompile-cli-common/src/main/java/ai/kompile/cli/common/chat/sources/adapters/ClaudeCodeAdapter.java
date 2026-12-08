@@ -385,8 +385,12 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                     "(untitled)");
             long modified = parseDesktopTimestamp(node, file);
             Path transcript = findDesktopTranscriptFile(file, fileStem, sessionId, node);
+            String model = firstNonBlank(node.path("model").asText(""), node.path("currentModel").asText(""));
+            String thinkingLevel = firstNonBlank(node.path("thinkingLevel").asText(""), node.path("effort").asText(""));
             ChatSessionSummary summary = new ChatSessionSummary(
-                    sessionId, id(), title.replaceAll("\\s+", " ").trim(), id(), -1, modified, cleanedCwd);
+                    sessionId, id(), title.replaceAll("\\s+", " ").trim(), id(), -1, modified, cleanedCwd,
+                    model.isBlank() ? null : model, defaultProviderId(),
+                    thinkingLevel.isBlank() ? null : thinkingLevel);
             return new DesktopSession(summary, transcript);
         } catch (IOException | RuntimeException ignored) {
             return null;
@@ -533,6 +537,36 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
     }
 
     @Override
+    public Optional<SessionMetadata> readMetadata(String sessionId) throws IOException {
+        Optional<Path> file = findSessionFile(sessionId);
+        if (file.isEmpty()) {
+            Optional<DesktopSession> desktop = findDesktopSession(sessionId);
+            if (desktop.isPresent()) {
+                if (desktop.get().transcriptFile() != null && Files.isRegularFile(desktop.get().transcriptFile())) {
+                    file = Optional.of(desktop.get().transcriptFile());
+                } else {
+                    ChatSessionSummary s = desktop.get().summary();
+                    SessionMetadata m = new SessionMetadata(s.model(), s.provider(), s.thinkingLevel(), null);
+                    return m.isEmpty() ? Optional.empty() : Optional.of(m);
+                }
+            }
+        }
+        if (file.isEmpty()) {
+            return Optional.empty();
+        }
+        SessionMeta meta = readMeta(file.get(), SUMMARY_SCAN_LINES);
+        String model = meta.model() != null && !meta.model().isBlank() ? meta.model() : null;
+        String effort = meta.thinkingLevel() != null && !meta.thinkingLevel().isBlank() ? meta.thinkingLevel() : null;
+        String branch = meta.gitBranch() != null && !meta.gitBranch().isBlank() ? meta.gitBranch() : null;
+        SessionMetadata result = new SessionMetadata(model, defaultProviderId(), effort, branch);
+        return result.isEmpty() ? Optional.empty() : Optional.of(result);
+    }
+
+    protected String defaultProviderId() {
+        return ID.equals(id()) ? "anthropic" : id();
+    }
+
+    @Override
     public List<RichTurn> readRichTurns(String sessionId) throws IOException {
         Optional<Path> file = findSessionFile(sessionId);
         if (file.isEmpty()) {
@@ -582,6 +616,11 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
 
                 if ("assistant".equalsIgnoreCase(role)) {
                     boolean addedAnything = false;
+                    boolean sawVisibleThinking = false;
+                    boolean sawOmittedThinking = false;
+                    boolean sawRedactedThinking = false;
+                    long thinkingTokens = message.path("usage").path("output_tokens_details")
+                            .path("thinking_tokens").asLong(0L);
                     if (contentNode.isArray()) {
                         for (JsonNode block : contentNode) {
                             String type = block.path("type").asText("");
@@ -590,8 +629,13 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                                 if (!t.isBlank()) {
                                     if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
                                     assistantThinking.append(t.trim());
+                                    sawVisibleThinking = true;
                                     addedAnything = true;
+                                } else if (!block.path("signature").asText("").isBlank()) {
+                                    sawOmittedThinking = true;
                                 }
+                            } else if ("redacted_thinking".equals(type)) {
+                                sawRedactedThinking = true;
                             } else if ("text".equals(type)) {
                                 String t = block.path("text").asText("");
                                 if (!t.isBlank()) {
@@ -615,6 +659,23 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                             assistantText.append(text);
                             addedAnything = true;
                         }
+                    }
+                    if (!sawVisibleThinking && (sawOmittedThinking || sawRedactedThinking || thinkingTokens > 0L)) {
+                        String note;
+                        if (sawRedactedThinking) {
+                            note = thinkingTokens > 0L
+                                    ? "Redacted thinking (" + thinkingTokens + " tokens)"
+                                    : "Redacted thinking";
+                        } else if (thinkingTokens > 0L) {
+                            note = "Extended thinking (" + thinkingTokens + " tokens — provider omitted raw trace)";
+                        } else {
+                            note = "Extended thinking (provider omitted raw trace)";
+                        }
+                        if (!assistantThinking.toString().contains(note)) {
+                            if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
+                            assistantThinking.append(note);
+                        }
+                        addedAnything = true;
                     }
                     if (addedAnything) {
                         hasAssistant = true;
@@ -871,7 +932,10 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 id(),
                 indexed.messageCount(),
                 modified,
-                workingDirectory.isBlank() ? null : workingDirectory);
+                workingDirectory.isBlank() ? null : workingDirectory,
+                meta.model() != null && !meta.model().isBlank() ? meta.model() : null,
+                defaultProviderId(),
+                meta.thinkingLevel() != null && !meta.thinkingLevel().isBlank() ? meta.thinkingLevel() : null);
     }
 
     private SessionMeta readMeta(Path path) {
@@ -887,6 +951,9 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
         String firstUserText = null;
         String lastPrompt = null;
         String cwd = null;
+        String model = null;
+        String thinkingLevel = null;
+        String gitBranch = null;
         boolean queuedPrompt = false;
         boolean sidechain = false;
 
@@ -914,6 +981,18 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                         if (candidate != null && !candidate.isBlank()) {
                             cwd = candidate;
                         }
+                    }
+                    String candidateModel = extractNodeModel(node);
+                    if (candidateModel != null) {
+                        model = candidateModel;
+                    }
+                    String candidateThinking = extractNodeThinkingLevel(node);
+                    if (candidateThinking != null) {
+                        thinkingLevel = candidateThinking;
+                    }
+                    String candidateBranch = node.path("gitBranch").asText(null);
+                    if (candidateBranch != null && !candidateBranch.isBlank()) {
+                        gitBranch = candidateBranch.trim();
                     }
 
                     String type = node.path("type").asText("");
@@ -969,7 +1048,10 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 lastPrompt,
                 cwd,
                 queuedPrompt,
-                sidechain);
+                sidechain,
+                model,
+                thinkingLevel,
+                gitBranch);
         return maxLines < 0 ? header : mergeMeta(header, readTailMeta(path));
     }
 
@@ -979,6 +1061,9 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
         String slug = null;
         String agentName = null;
         String lastPrompt = null;
+        String model = null;
+        String thinkingLevel = null;
+        String gitBranch = null;
         boolean sidechain = false;
 
         try (SeekableByteChannel channel = Files.newByteChannel(path, StandardOpenOption.READ)) {
@@ -1011,6 +1096,18 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 try {
                     JsonNode node = ChatAdapterSupport.MAPPER.readTree(line);
                     sidechain = sidechain || node.path("isSidechain").asBoolean(false);
+                    String candidateModel = extractNodeModel(node);
+                    if (candidateModel != null) {
+                        model = candidateModel;
+                    }
+                    String candidateThinking = extractNodeThinkingLevel(node);
+                    if (candidateThinking != null) {
+                        thinkingLevel = candidateThinking;
+                    }
+                    String candidateBranch = node.path("gitBranch").asText(null);
+                    if (candidateBranch != null && !candidateBranch.isBlank()) {
+                        gitBranch = candidateBranch.trim();
+                    }
                     String type = node.path("type").asText("");
                     if ("custom-title".equals(type)) {
                         String candidate = node.path("customTitle").asText(null);
@@ -1053,7 +1150,30 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 lastPrompt,
                 null,
                 false,
-                sidechain);
+                sidechain,
+                model,
+                thinkingLevel,
+                gitBranch);
+    }
+
+    private static String extractNodeModel(JsonNode node) {
+        String candidate = firstNonBlank(
+                node.path("message").path("model").asText(""),
+                node.path("params").path("model").asText(""),
+                node.path("model").asText(""));
+        if (candidate.isBlank() || "<synthetic>".equalsIgnoreCase(candidate)) {
+            return null;
+        }
+        return candidate.trim();
+    }
+
+    private static String extractNodeThinkingLevel(JsonNode node) {
+        String effort = firstNonBlank(
+                node.path("params").path("output_config").path("effort").asText(""),
+                node.path("effort").asText(""),
+                node.path("thinkingLevel").asText(""),
+                node.path("params").path("thinking").path("type").asText(""));
+        return effort.isBlank() ? null : effort.trim();
     }
 
     private static SessionMeta mergeMeta(SessionMeta header, SessionMeta tail) {
@@ -1067,7 +1187,10 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 firstNonBlank(tail.lastPrompt(), header.lastPrompt()),
                 firstNonBlank(header.workingDirectory(), tail.workingDirectory()),
                 header.queuedPrompt(),
-                header.sidechain() || tail.sidechain());
+                header.sidechain() || tail.sidechain(),
+                firstNonBlank(tail.model(), header.model()),
+                firstNonBlank(tail.thinkingLevel(), header.thinkingLevel()),
+                firstNonBlank(tail.gitBranch(), header.gitBranch()));
     }
 
     private static String preferredTitle(SessionMeta meta, IndexedSession indexed) {
@@ -1386,10 +1509,13 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
             String lastPrompt,
             String workingDirectory,
             boolean queuedPrompt,
-            boolean sidechain) {
+            boolean sidechain,
+            String model,
+            String thinkingLevel,
+            String gitBranch) {
         private static final SessionMeta EMPTY =
                 new SessionMeta(
-                        null, null, null, null, null, null, null, null, false, false);
+                        null, null, null, null, null, null, null, null, false, false, null, null, null);
     }
 
     private record IndexedSession(

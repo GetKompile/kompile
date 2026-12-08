@@ -39,7 +39,7 @@ public class GeminiAdapter implements ChatSourceAdapter {
 
     public static final String ID = "gemini";
 
-    private Path rootDir() {
+    protected Path rootDir() {
         Optional<Path> override = ExternalVendorPathsStore.configuredDataDir(ID);
         if (override.isPresent()) {
             Path p = override.get();
@@ -137,6 +137,40 @@ public class GeminiAdapter implements ChatSourceAdapter {
     }
 
     @Override
+    public Optional<SessionFingerprint> sessionFingerprint(String sessionId) throws IOException {
+        Path file = findSession(sessionId).orElse(null);
+        if (file == null || !Files.isRegularFile(file)) {
+            return Optional.empty();
+        }
+        long mtime = ChatAdapterSupport.lastModified(file);
+        long size = Files.size(file);
+        return Optional.of(new SessionFingerprint(mtime + ":" + size, mtime));
+    }
+
+    @Override
+    public Optional<SessionMetadata> readMetadata(String sessionId) throws IOException {
+        Path file = findSession(sessionId).orElse(null);
+        if (file == null) {
+            return Optional.empty();
+        }
+        JsonNode root = readRoot(file);
+        String model = extractLatestModel(root);
+        SessionMetadata meta = new SessionMetadata(model, "google", null, null);
+        return meta.isEmpty() ? Optional.empty() : Optional.of(meta);
+    }
+
+    @Override
+    public List<RichTurn> readRichTurns(String sessionId) throws IOException {
+        Path file = findSession(sessionId).orElse(null);
+        if (file == null) {
+            return Collections.emptyList();
+        }
+        long mtime = ChatAdapterSupport.lastModified(file);
+        boolean recent = mtime > 0L && (System.currentTimeMillis() - mtime) < 15_000L;
+        return parseRich(file, recent);
+    }
+
+    @Override
     public Optional<Path> resolveWorkingDirectory(String sessionId) throws IOException {
         Path file = findSession(sessionId).orElse(null);
         if (file == null) {
@@ -166,8 +200,205 @@ public class GeminiAdapter implements ChatSourceAdapter {
         String cwd = root.path("workingDirectory").asText(null);
         int count = root.path("messages").isArray() ? root.path("messages").size() : -1;
         String title = resolveTitle(root, sessionId);
+        String model = extractLatestModel(root);
         return new ChatSessionSummary(sessionId, id(), title, id(), count,
-                Files.getLastModifiedTime(file).toMillis(), cwd);
+                Files.getLastModifiedTime(file).toMillis(), cwd, model, "google", null);
+    }
+
+    private static String extractLatestModel(JsonNode root) {
+        String latest = null;
+        String top = root.path("model").asText("");
+        if (!top.isBlank()) {
+            latest = top.trim();
+        }
+        JsonNode messages = root.path("messages");
+        if (messages.isArray()) {
+            for (JsonNode message : messages) {
+                String m = message.path("model").asText("");
+                if (!m.isBlank()) {
+                    latest = m.trim();
+                }
+            }
+        }
+        return latest;
+    }
+
+    private List<RichTurn> parseRich(Path file, boolean activeHint) throws IOException {
+        JsonNode root = readRoot(file);
+        JsonNode messages = root.path("messages");
+        if (!messages.isArray()) {
+            return Collections.emptyList();
+        }
+
+        List<RichTurn> turns = new ArrayList<>();
+        StringBuilder assistantText = new StringBuilder();
+        StringBuilder assistantThinking = new StringBuilder();
+        List<ToolCallView> assistantTools = new ArrayList<>();
+        Instant assistantTs = null;
+        boolean hasAssistant = false;
+        int anonSeq = 0;
+
+        for (JsonNode message : messages) {
+            String role = ChatAdapterSupport.extractRole(message);
+            if (role == null || "system".equalsIgnoreCase(role) || "tool".equalsIgnoreCase(role)) {
+                continue;
+            }
+            Instant timestamp = parseTimestamp(message.path("timestamp").asText(null));
+            if ("user".equalsIgnoreCase(role)) {
+                if (hasAssistant) {
+                    turns.add(buildRichAssistant(assistantText, assistantThinking, assistantTools, assistantTs, false));
+                    assistantText.setLength(0);
+                    assistantThinking.setLength(0);
+                    assistantTools.clear();
+                    assistantTs = null;
+                    hasAssistant = false;
+                }
+                String content = ChatAdapterSupport.extractContent(message);
+                if (content != null && !content.isBlank()) {
+                    turns.add(new RichTurn("user", content, null, List.of(), timestamp, false));
+                }
+                continue;
+            }
+            if (!"assistant".equalsIgnoreCase(role)) {
+                continue;
+            }
+
+            boolean added = false;
+            boolean sawVisibleThoughts = false;
+            JsonNode thoughts = message.path("thoughts");
+            if (thoughts.isArray()) {
+                for (JsonNode thought : thoughts) {
+                    String piece = formatGeminiThought(thought);
+                    if (!piece.isBlank()) {
+                        if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
+                        assistantThinking.append(piece);
+                        sawVisibleThoughts = true;
+                        added = true;
+                    }
+                }
+            }
+            if (!sawVisibleThoughts) {
+                long thoughtTokens = message.path("tokens").path("thoughts").asLong(0L);
+                if (thoughtTokens > 0L) {
+                    String note = "Thinking (" + thoughtTokens + " tokens)";
+                    if (!assistantThinking.toString().contains(note)) {
+                        if (!assistantThinking.isEmpty()) assistantThinking.append("\n\n");
+                        assistantThinking.append(note);
+                    }
+                    added = true;
+                }
+            }
+
+            JsonNode toolCalls = message.path("toolCalls");
+            if (toolCalls.isArray()) {
+                for (JsonNode tc : toolCalls) {
+                    String name = firstNonBlank(
+                            tc.path("displayName").asText(""),
+                            tc.path("name").asText(""),
+                            "tool");
+                    String callId = tc.path("id").asText("");
+                    if (callId.isBlank()) {
+                        callId = "gemini-tool-" + (++anonSeq);
+                    }
+                    String args = tc.has("args") ? summarizeGeminiNode(tc.path("args"), 220) : "";
+                    String status = tc.path("status").asText("").toLowerCase(Locale.ROOT);
+                    String displayResult = tc.path("resultDisplay").asText("");
+                    if (displayResult.isBlank() && tc.has("result")) {
+                        displayResult = summarizeGeminiNode(tc.path("result"), 360);
+                    }
+                    boolean running = "running".equals(status) || "pending".equals(status) || "in_progress".equals(status);
+                    boolean error = "error".equals(status) || "failed".equals(status);
+                    if (running) {
+                        assistantTools.add(ToolCallView.started(callId, name, args, assistantText.length()));
+                    } else {
+                        String trimmedResult = truncateGemini(displayResult, 360);
+                        assistantTools.add(ToolCallView.completed(
+                                callId, name, args, !error, assistantText.length(),
+                                error ? null : (trimmedResult.isBlank() ? null : trimmedResult),
+                                error ? (trimmedResult.isBlank() ? "Tool error" : trimmedResult) : null));
+                    }
+                    added = true;
+                }
+            }
+
+            String content = ChatAdapterSupport.extractContent(message);
+            if (content != null && !content.isBlank()) {
+                if (!assistantText.isEmpty()) assistantText.append("\n\n");
+                assistantText.append(content);
+                added = true;
+            }
+            if (added) {
+                hasAssistant = true;
+                if (timestamp != null) assistantTs = timestamp;
+            }
+        }
+
+        if (hasAssistant) {
+            boolean hasOpenTool = assistantTools.stream().anyMatch(t -> "started".equals(t.status()));
+            turns.add(buildRichAssistant(
+                    assistantText, assistantThinking, assistantTools, assistantTs,
+                    hasOpenTool || activeHint));
+        }
+        return turns;
+    }
+
+    private static RichTurn buildRichAssistant(
+            StringBuilder text, StringBuilder thinking, List<ToolCallView> tools,
+            Instant timestamp, boolean streaming) {
+        String think = thinking.toString().trim();
+        return new RichTurn(
+                "assistant",
+                text.toString(),
+                think.isEmpty() ? null : think,
+                List.copyOf(tools),
+                timestamp,
+                streaming);
+    }
+
+    private static String formatGeminiThought(JsonNode thought) {
+        if (thought == null || thought.isNull() || thought.isMissingNode()) {
+            return "";
+        }
+        if (thought.isTextual()) {
+            return thought.asText("").trim();
+        }
+        String subject = thought.path("subject").asText("").trim();
+        String description = firstNonBlank(
+                thought.path("description").asText(""),
+                thought.path("text").asText(""),
+                thought.path("content").asText(""));
+        if (!subject.isBlank() && !description.isBlank()) {
+            return "**" + subject + "**\n" + description.trim();
+        }
+        return !description.isBlank() ? description.trim() : subject;
+    }
+
+    private static Instant parseTimestamp(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            return Instant.parse(raw);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) return v.trim();
+        }
+        return "";
+    }
+
+    private static String summarizeGeminiNode(JsonNode node, int maxLen) {
+        if (node == null || node.isNull() || node.isMissingNode()) return "";
+        String raw = node.isTextual() ? node.asText("") : node.toString();
+        return truncateGemini(raw, maxLen);
+    }
+
+    private static String truncateGemini(String text, int maxLen) {
+        if (text == null) return "";
+        String trimmed = text.trim();
+        return trimmed.length() <= maxLen ? trimmed : trimmed.substring(0, maxLen) + "…";
     }
 
     private String resolveTitle(JsonNode root, String fallback) {

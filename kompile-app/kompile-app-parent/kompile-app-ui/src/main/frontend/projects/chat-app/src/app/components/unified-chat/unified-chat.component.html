@@ -917,6 +917,8 @@
           aria-label="Refresh this chat" title="Refresh this chat"><mat-icon>refresh</mat-icon></button>
       </div>
       <h2 *ngIf="!managedEmbedding" data-testid="active-chat-title" [title]="activeChatTitle()">{{ activeChatTitleShown() }}</h2>
+      <span *ngIf="!managedEmbedding && activeChatModelDisplay as modelInfo" class="active-chat-model-badge"
+        data-testid="active-chat-model-badge" [title]="modelInfo.tooltip">{{ modelInfo.label }}</span>
       <app-chat-activity-indicator [activity]="activityIndicator"></app-chat-activity-indicator>
       <button *ngIf="!managedEmbedding && !workspaceChat && currentSession && !transcriptReadOnly" mat-icon-button type="button"
         (click)="startEditSessionName(currentSession)" aria-label="Rename current chat"><mat-icon>edit</mat-icon></button>
@@ -1195,8 +1197,13 @@
                   [innerHTML]="segment.renderedContent"></div>
 
                 <!-- Thinking blocks -->
-                <details *ngIf="segment.type === 'thinking'" class="thinking-block" [attr.open]="segment.isStreaming ? '' : null">
-                  <summary>Thinking{{ segment.isStreaming ? '...' : '' }}</summary>
+                <details *ngIf="segment.type === 'thinking'" class="thinking-block"
+                  [attr.open]="(segment.isStreaming || message.isStreaming) ? '' : null">
+                  <summary>
+                    <span class="thinking-summary-label">Thinking{{ (segment.isStreaming || message.isStreaming) ? '...' : '' }}</span>
+                    <span *ngIf="!segment.isStreaming && !message.isStreaming && thinkingSummaryPreview(segment.content) as preview"
+                      class="thinking-summary-preview"> · {{ preview }}</span>
+                  </summary>
                   <div class="thinking-content" [innerHTML]="segment.renderedContent"></div>
                 </details>
 
@@ -1825,6 +1832,7 @@
         [outcome]="modelSelectorOutcome"
         [busy]="!selectedAgent || isStreaming || isLoading || lifecycleBusy || transcriptReadOnly || isCompacting"
         (modelSelected)="selectModel($event)" (thinkingSelected)="selectThinking($event)"
+        (routeChanged)="onRouteStateChanged($event)"
         (authRequested)="openCliAuth($event)">
       </app-chat-model-selector>
 

@@ -135,6 +135,33 @@ public interface ChatSourceAdapter {
     record SessionLiveState(String token, long lastModifiedMillis, boolean active, String activeReason) { }
 
     /**
+     * Per-conversation vendor metadata (active model, provider, thinking/reasoning effort, git branch).
+     * All fields are optional and null when unavailable in the underlying vendor store.
+     */
+    record SessionMetadata(String model, String provider, String thinkingLevel, String gitBranch) {
+        public static final SessionMetadata EMPTY = new SessionMetadata(null, null, null, null);
+
+        public SessionMetadata(String model, String provider, String thinkingLevel) {
+            this(model, provider, thinkingLevel, null);
+        }
+
+        public boolean isEmpty() {
+            return (model == null || model.isBlank())
+                    && (provider == null || provider.isBlank())
+                    && (thinkingLevel == null || thinkingLevel.isBlank())
+                    && (gitBranch == null || gitBranch.isBlank());
+        }
+    }
+
+    /**
+     * Read conversation-level metadata (model, provider, thinking effort, git branch) for a single session.
+     * Implementations should prefer fast tail/header scans and return empty when no metadata is recorded.
+     */
+    default Optional<SessionMetadata> readMetadata(String sessionId) throws IOException {
+        return Optional.empty();
+    }
+
+    /**
      * Lightweight O(1) change fingerprint for a single session (typically file mtime + byte size).
      * Returns empty when an adapter does not have a fast stat path.
      */
