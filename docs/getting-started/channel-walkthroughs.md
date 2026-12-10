@@ -259,6 +259,18 @@ Kompile enforces two hard rails on agent delivery:
 
 ---
 
+## 8. Vertical use cases: how teams use each channel
+
+| Channel | Best-Fit Verticals | Example Workflow |
+|---|---|---|
+| **Telegram** | **24/7 Software Factories (On-Call)** & **Field Logistics** | An on-call engineer or operations lead messages `ops-telegram` from mobile, runs `!sessions` → `!attach <id>` to jump into a live overnight build session (or asks *"Which Q4 cold-chain SKUs are exposed to the AlpineFoods port delay?"*), and receives a concise answer with exact test milestones or source-row citations — with zero inbound webhook setup. |
+| **Slack** | **24/7 Software Factories** & **E-Commerce / Merchandising Ops** | Run two named connections side by side: `slack-eng` (pinned to your service repo with `respondToAllMessages=false`) where teammates `@mention` the bot in `#release-ops` to triage failing builds, inspect `/diffs`, stage a `draft` fix, and post nightly build summaries (`allowHarnessSend=true`); and `slack-ops` (pinned to your catalog workspace) where merchandisers ask which storefront bundles violate shipping rules. |
+| **Discord** | **Developer Studios / Open-Source Factories** & **Marketplace Ops** | Pin `eng-discord` (`requireMentionInGuilds=true`) to a dev server so contributors can query `code_graph` callers or check recent test milestones by `@mentioning` the bot without noise — or let marketplace ops teams query which seller listings inherit lithium-battery air-shipping restrictions from component SKUs. |
+| **WhatsApp** | **Warehouse Floors, Freight Logistics** & **Executive Ops** | Allowlisted warehouse managers or freight coordinators message a Meta WhatsApp Business number from the floor (*"Can WH-NE-02 receive SKU-4410 from AlpineFoods?"*) and get an instant grounded reply citing `warehouse-capabilities.pdf` and `vendor-handling-sheets.xlsx`, plus opt-in alerts when high-priority port delays or cold-chain conflicts surface. |
+| **Email** | **Finance / AP Invoice Reconciliation**, **Procurement** & **Async Engineering Digests** | Bind `ap-triage@yourdomain.com` (`imapFolder=AP-Review`, `trustedAuthenticationServer=mx.google.com`, allowlisted finance controllers) to your finance `.kgraph` workspace: forwarding a vendor dispute or scanned invoice triggers a 3-way match (`PO → Invoice → Bank Settlement`) and replies directly in-thread with exact variance citations and duplicate-posting flags. |
+
+---
+
 ## Troubleshooting & day-2 operations
 
 - **Rotate a token without recreating the connection:**

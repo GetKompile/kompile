@@ -140,6 +140,21 @@ Kompile supports **11 ERP connectors** out of the box:
 
 ---
 
+## 9. Vertical use cases: how teams use each integration
+
+| Integration | Best-Fit Verticals | Example Workflow |
+|---|---|---|
+| **Google (Drive, Gmail, Docs, Calendar)** | **E-Commerce Merchandising**, **Logistics** & **Finance Approvals** | Pull supplier handling sheets and SKU catalogs from shared Drive folders (`gdrive:folder:<id>`) alongside port-delay notices and PO price-exception approvals in Gmail (`gmail:label:inbox`), feeding both into a `.kgraph` Fact Sheet so agents cite exact spreadsheets and approval emails in one reasoning trace. |
+| **Microsoft (OneDrive & Outlook)** | **Enterprise Supply Chain**, **Manufacturing BOMs** & **Procurement** | Ingest Excel bills of materials, warehouse capability manuals, and supplier compliance PDFs from OneDrive (`onedrive:folder:<id>`) with Outlook contract exceptions to flag single-source component risks and lead-time SLA slips before orders miss deadlines. |
+| **Notion** | **24/7 Software Factories** & **E-Commerce Policy Ops** | Keep shipping/return eligibility tables, incident runbooks, and release checklists in Notion (`notion:<db-id>`) synced via NoteSync so both coding agents and catalog-compliance agents evaluate against the latest approved policies instead of stale prompts. |
+| **Atlassian (Jira & Confluence)** | **24/7 Software Factories** & **Platform Engineering** | Connect Jira bug/feature boards (`jira:<site>\|PROJ`) and Confluence architecture decision records (`confluence:<site>/wiki\|ARCH`) so coding agents ground `draft` patches, `quorum_task` reviews, and incident root causes in real tickets and design specs. |
+| **Reddit** | **Developer Tooling**, **AI / Hardware Research** & **Market Intelligence** | Attach targeted subreddits (`reddit:r/LocalLLaMA`, ecosystem forums) as read-only sources so research subagents cross-check upstream driver regressions, framework breaking changes, or user bug reports alongside internal notes. |
+| **Slack, Discord & Email** *(shared bilaterally with Channels)* | **Cross-Team Ops**, **Finance Disputes** & **Software Factories** | Pull historical decisions from `#supply-chain`, `#ap-disputes`, or engineering threads to explain conflicts between spreadsheets and verbal overrides (e.g., why an over-cap invoice was approved) — then reuse those exact same encrypted credentials in `/#/channels` to answer live questions. |
+| **Obsidian Vaults & NoteSync** | **Engineering Architecture**, **Operations Playbooks** & **Research** | Connect a team or personal vault (`obsidian:work`) so deterministic extraction converts `[[wikilinks]]`, typed YAML frontmatter, JSON Canvas system maps, Excalidraw diagrams, and Dataview tables straight into searchable graph entities and shared team memory. |
+| **ERP Connectors (All 11 ERPs)** | **Large-SKU Catalogs**, **Logistics** & **AP/AR Invoice Reconciliation** | Connect `ODOO`, `SAP_NETWEAVER`, `NETSUITE`, `DYNAMICS365`, `ORACLE_FUSION`, `SALESFORCE`, `ACUMATICA`, etc. (`erp:<type>:<name>`) directly into Contextual Intelligence (`:8083`) to crawl live SKU masters, inventory snapshots, POs, and AP ledgers — reconciling messy aliases, fuzzy item/spend types, 3-way invoice matching, and stated-vs-computed totals with full reasoning traces. |
+
+---
+
 ## Using your connected integrations everywhere
 
 Once an integration shows **Connected** in `/#/integrations`:
