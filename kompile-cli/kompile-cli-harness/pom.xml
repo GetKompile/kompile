@@ -55,6 +55,7 @@
         <dependency><groupId>ai.kompile</groupId><artifactId>kompile-code-index-core</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>ai.kompile</groupId><artifactId>kompile-cli-insights</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>ai.kompile</groupId><artifactId>kompile-channel-api</artifactId><version>${project.version}</version></dependency>
+        <dependency><groupId>ai.kompile</groupId><artifactId>kompile-channel-runtime</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>ai.kompile</groupId><artifactId>kompile-project-store</artifactId><version>${project.version}</version></dependency>
         <dependency><groupId>ai.kompile</groupId><artifactId>kompile-diff-core</artifactId><version>${project.version}</version></dependency>
 

@@ -23,7 +23,6 @@ import ai.kompile.cli.main.auth.source.LocalChannelCredentialBridge;
 import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
 import ai.kompile.cli.main.auth.source.SourceCredentialResolver;
 import ai.kompile.cli.main.project.LocalExternalSourceLoaderRegistry;
-import ai.kompile.source.erp.ErpSourceConfiguration;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -195,7 +194,7 @@ public final class IntegrationHarnessSource implements HarnessSource {
             if (subColon > 0) {
                 String erpType = normalizeProvider(rawLocator.substring(0, subColon));
                 String connName = rawLocator.substring(subColon + 1).trim();
-                if (SUPPORTED_PROVIDERS.contains(erpType) && ErpSourceConfiguration.isErp(toLoaderSourceType(erpType))) {
+                if (SUPPORTED_PROVIDERS.contains(erpType) && ErpConnectionCredentials.isErp(toLoaderSourceType(erpType))) {
                     return new ParsedRef(erpType, connName);
                 }
             }
@@ -418,7 +417,7 @@ public final class IntegrationHarnessSource implements HarnessSource {
         String effectiveLocator = locator;
         Map<String, Object> props = new LinkedHashMap<>();
 
-        if (ErpSourceConfiguration.isErp(loaderType)) {
+        if (ErpConnectionCredentials.isErp(loaderType)) {
             if (!locator.isEmpty()) {
                 props.put("connectionName", locator);
                 effectiveLocator = "";
@@ -634,10 +633,10 @@ public final class IntegrationHarnessSource implements HarnessSource {
         }
         if (req.locator().isEmpty()
                 && !LocalExternalSourceLoaderRegistry.identityWithoutLocator(req.sourceType(), req.properties())
-                && !ErpSourceConfiguration.isErp(req.sourceType())) {
+                && !ErpConnectionCredentials.isErp(req.sourceType())) {
             return false;
         }
-        if (ErpSourceConfiguration.isErp(req.sourceType()) && !req.properties().containsKey("connectionName")) {
+        if (ErpConnectionCredentials.isErp(req.sourceType()) && !req.properties().containsKey("connectionName")) {
             return false;
         }
         return cached.isEmpty() || isCacheStale();
@@ -894,7 +893,7 @@ public final class IntegrationHarnessSource implements HarnessSource {
     }
 
     private boolean hasStoredCredential(String prov, String loaderType) {
-        if (ErpSourceConfiguration.isErp(loaderType)) {
+        if (ErpConnectionCredentials.isErp(loaderType)) {
             try {
                 if (!locator.isEmpty()) {
                     return credentialStore.read(ErpConnectionCredentials.provider(loaderType), locator) != null;
@@ -981,7 +980,7 @@ public final class IntegrationHarnessSource implements HarnessSource {
     }
 
     private static String authHintFor(String provider) {
-        if (ErpSourceConfiguration.isErp(toLoaderSourceType(provider))) {
+        if (ErpConnectionCredentials.isErp(toLoaderSourceType(provider))) {
             return "Configure ERP connection via '/integrations erp' or Web UI Auth -> ERP tab.";
         }
         return switch (provider) {
@@ -1004,7 +1003,7 @@ public final class IntegrationHarnessSource implements HarnessSource {
     }
 
     private static String locatorHintFor(String provider) {
-        if (ErpSourceConfiguration.isErp(toLoaderSourceType(provider))) {
+        if (ErpConnectionCredentials.isErp(toLoaderSourceType(provider))) {
             return "Add a scoped source with ref=erp:" + provider + ":<connectionName>.";
         }
         return switch (provider) {

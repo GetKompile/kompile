@@ -23,7 +23,6 @@ import ai.kompile.cli.common.chat.sources.SourceInfo;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.source.ErpConnectionCredentials;
 import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
-import ai.kompile.source.erp.ErpSourceConfiguration;
 import ai.kompile.cli.main.blob.BlobStoreRegistry;
 import ai.kompile.cli.main.chat.tools.ExternalHarnessMemoryDiscovery;
 import ai.kompile.cli.main.sync.PeerIdentityGuard;
@@ -403,7 +402,7 @@ public final class HarnessSourceRegistry {
         }
 
         // 4c. Named ERP connections stored in <kompileHome>/auth.json.
-        for (String erpType : ErpSourceConfiguration.TYPES) {
+        for (String erpType : ErpConnectionCredentials.TYPES) {
             try {
                 String credProvider = ErpConnectionCredentials.provider(erpType);
                 String normProv = IntegrationHarnessSource.normalizeProvider(erpType);
@@ -438,7 +437,7 @@ public final class HarnessSourceRegistry {
             try {
                 IntegrationHarnessSource.ParsedRef parsed = IntegrationHarnessSource.parseRef(e.ref);
                 if (!parsed.provider().equalsIgnoreCase(normProvider)) continue;
-                if ("obsidian".equals(normProvider) || ErpSourceConfiguration.isErp(IntegrationHarnessSource.toLoaderSourceType(normProvider))) {
+                if ("obsidian".equals(normProvider) || ErpConnectionCredentials.isErp(IntegrationHarnessSource.toLoaderSourceType(normProvider))) {
                     if (locator != null && !locator.isBlank() && locator.equalsIgnoreCase(parsed.locator())) {
                         return true;
                     }
