@@ -1,0 +1,446 @@
+<div class="kg-page">
+  <header class="kg-header">
+    <div class="kg-title-block">
+      <h1><mat-icon>hub</mat-icon> Portable Knowledge Graphs (<code>.kgraph</code>)</h1>
+      <p>Inspect self-contained <code>.kgraph</code> archives directly — visual topology, fuzzy type memberships, Subjective Logic opinions, and reasoning artifacts.</p>
+    </div>
+
+    <form class="kg-path-bar" (ngSubmit)="selectArchive(customPath)">
+      <button type="button"
+              class="kg-btn"
+              (click)="toggleArchives()"
+              [attr.aria-expanded]="archivesOpen"
+              matTooltip="Toggle discovered .kgraph archives sidebar">
+        <mat-icon>{{ archivesOpen ? 'menu_open' : 'menu' }}</mat-icon>
+        Archives ({{ archives.length }})
+      </button>
+      <input
+        type="text"
+        name="customPath"
+        [(ngModel)]="customPath"
+        placeholder="Open any .kgraph archive path (e.g. data/crawls/.../graph.kgraph)…" />
+      <button type="submit" class="kg-btn primary" [disabled]="!customPath.trim()">
+        <mat-icon>folder_open</mat-icon> Open
+      </button>
+      <button type="button" class="kg-btn" (click)="loadArchives()" matTooltip="Rescan workspace for .kgraph files">
+        <mat-icon>refresh</mat-icon>
+      </button>
+    </form>
+  </header>
+
+  <div class="kg-layout" [class.sidebar-collapsed]="!archivesOpen">
+    <aside class="kg-sidebar" *ngIf="archivesOpen">
+      <div class="kg-sidebar-title">Discovered Archives ({{ archives.length }})</div>
+
+      <div *ngIf="loadingList" class="kg-muted">Scanning workspace for .kgraph files…</div>
+      <div *ngIf="!loadingList && archives.length === 0" class="kg-empty-hint">
+        No <code>.kgraph</code> archives found yet under project <code>data/</code> or <code>~/.kompile/</code>.
+        Paste any archive path above to inspect it directly.
+      </div>
+
+      <div class="kg-archive-list">
+        <button type="button"
+                class="kg-archive-item"
+                *ngFor="let a of archives"
+                [class.selected]="selectedPath === a.path"
+                (click)="selectArchive(a.path)"
+                [title]="a.path">
+          <div class="arch-name">{{ a.name }}</div>
+          <div class="arch-folder" *ngIf="a.parentFolder">{{ a.parentFolder }}</div>
+          <div class="arch-meta">
+            <span>{{ a.entityCount }} nodes · {{ a.linkCount }} edges</span>
+            <span>{{ formatBytes(a.sizeBytes) }}</span>
+          </div>
+          <div class="arch-badges">
+            <span class="badge active-badge" *ngIf="isArchiveActive(a.path)">ACTIVE</span>
+            <span class="badge" *ngIf="a.formatVersion">v{{ a.formatVersion }}</span>
+            <span class="badge ok" *ngIf="a.compactTopology">compact</span>
+            <span class="badge warn" *ngIf="a.hasJournalMutations">journaled</span>
+          </div>
+        </button>
+      </div>
+    </aside>
+
+    <main class="kg-main">
+      <div *ngIf="loadingInspect" class="kg-state">
+        <mat-spinner diameter="28"></mat-spinner>
+        <span>Materializing graph, fuzzy types &amp; opinions…</span>
+      </div>
+
+      <div *ngIf="!loadingInspect && error" class="kg-state error">
+        <mat-icon>error_outline</mat-icon>
+        <span>{{ error }}</span>
+      </div>
+
+      <div *ngIf="!loadingInspect && !error && !data" class="kg-state">
+        <mat-icon>hub</mat-icon>
+        <span>Select a <code>.kgraph</code> archive on the left or enter a path above to explore it.</span>
+      </div>
+
+      <ng-container *ngIf="!loadingInspect && data">
+        <div class="kg-activate-bar" [class.is-active]="isArchiveActive(selectedPath)">
+          <div class="kg-activate-copy">
+            <mat-icon>{{ isArchiveActive(selectedPath) ? 'check_circle' : 'hub' }}</mat-icon>
+            <div>
+              <strong *ngIf="isArchiveActive(selectedPath)">
+                Active across all workspace pages ({{ activeKgraph?.factSheetName }})
+              </strong>
+              <strong *ngIf="!isArchiveActive(selectedPath)">
+                Set <code>{{ data.summary.name }}</code> as your active graph instance
+              </strong>
+              <div class="kg-activate-sub">
+                {{ activationNotice || (isArchiveActive(selectedPath)
+                  ? 'Explore, Ask & QA, Build, Ontology, Reasoning, Grounding, and Audit are all using this .kgraph.'
+                  : 'Mounts this .kgraph as the active workspace graph so Explore, Ask & QA, Ontology, Reasoning, Grounding, and Audit all operate on it.') }}
+              </div>
+            </div>
+          </div>
+
+          <div class="kg-activate-actions">
+            <button type="button"
+                    class="kg-btn primary"
+                    *ngIf="!isArchiveActive(selectedPath)"
+                    [disabled]="activatingWorkspace"
+                    (click)="useArchiveAcrossWorkspace(selectedPath, false)">
+              <mat-icon>{{ activatingWorkspace ? 'hourglass_empty' : 'play_arrow' }}</mat-icon>
+              {{ activatingWorkspace ? 'Loading into workspace…' : 'Use Across All Pages' }}
+            </button>
+            <ng-container *ngIf="isArchiveActive(selectedPath)">
+              <button type="button"
+                      class="kg-btn"
+                      [disabled]="activatingWorkspace"
+                      (click)="useArchiveAcrossWorkspace(selectedPath, true)"
+                      matTooltip="Re-import latest changes from disk into the active workspace">
+                <mat-icon>sync</mat-icon> Reload from disk
+              </button>
+              <button type="button" class="kg-btn" (click)="openWorkspacePage('/explore')">
+                <mat-icon>travel_explore</mat-icon> Explore
+              </button>
+              <button type="button" class="kg-btn primary" (click)="openWorkspacePage('/ask')">
+                <mat-icon>question_answer</mat-icon> Ask &amp; QA
+              </button>
+              <button type="button" class="kg-btn" (click)="openWorkspacePage('/reasoning')">
+                <mat-icon>psychology</mat-icon> Reasoning
+              </button>
+              <button type="button"
+                      class="kg-btn"
+                      (click)="openAssociatedFactSheet()"
+                      matTooltip="Manage sources and run crawls in the associated Fact Sheet">
+                <mat-icon>library_books</mat-icon> Manage Sources
+              </button>
+            </ng-container>
+          </div>
+        </div>
+
+        <div class="kg-kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Entities</span>
+            <strong class="kpi-val">{{ data.summary.entityCount | number }}</strong>
+            <span class="kpi-sub">{{ entityTypes.length }} crisp types</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Relations</span>
+            <strong class="kpi-val">{{ data.summary.linkCount | number }}</strong>
+            <span class="kpi-sub">{{ predicateList.length }} predicates</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Fuzzy / Multi-Type</span>
+            <strong class="kpi-val">{{ data.logicSummary.multiTypeEntityCount }}</strong>
+            <span class="kpi-sub">{{ data.fuzzyTypes.length }} graded types</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Opinions (b / u)</span>
+            <strong class="kpi-val">
+              {{ data.logicSummary.entityOpinionCount + data.logicSummary.relationOpinionCount }}
+            </strong>
+            <span class="kpi-sub">
+              avg b={{ pct(data.logicSummary.averageBelief) }} · u={{ pct(data.logicSummary.averageUncertainty) }}
+            </span>
+          </div>
+          <div class="kpi-card" [class.warn]="data.logicSummary.conflictedOpinionCount > 0">
+            <span class="kpi-label">Conflicted</span>
+            <strong class="kpi-val">{{ data.logicSummary.conflictedOpinionCount }}</strong>
+            <span class="kpi-sub">{{ data.artifacts.length }} reasoning artifacts</span>
+          </div>
+        </div>
+
+        <div class="kg-quick-ask" *ngIf="quickAskPrompts.length > 0">
+          <span class="qa-strip-label"><mat-icon>auto_awesome</mat-icon> Ask or verify:</span>
+          <button type="button"
+                  class="qa-chip"
+                  *ngFor="let p of quickAskPrompts"
+                  (click)="runQuickAsk(p)">
+            {{ p.label }}
+          </button>
+        </div>
+
+        <div class="kg-toolbar">
+          <div class="kg-tabs">
+            <button type="button" [class.active]="activeTab === 'visual'" (click)="activeTab = 'visual'">
+              <mat-icon>scatter_plot</mat-icon> Visual Graph
+            </button>
+            <button type="button" [class.active]="activeTab === 'ontology'" (click)="activeTab = 'ontology'">
+              <mat-icon>schema</mat-icon> Ontology &amp; Fuzzy Types ({{ data.fuzzyTypes.length }})
+            </button>
+            <button type="button" [class.active]="activeTab === 'logic'" (click)="activeTab = 'logic'">
+              <mat-icon>psychology</mat-icon> Logic, Opinions &amp; Triples ({{ data.relations.length }})
+            </button>
+            <button type="button" [class.active]="activeTab === 'artifacts'" (click)="activeTab = 'artifacts'">
+              <mat-icon>description</mat-icon> Reasoning Artifacts ({{ data.artifacts.length }})
+            </button>
+          </div>
+
+          <div class="kg-filters">
+            <input type="text" [(ngModel)]="searchQuery" (ngModelChange)="onFilterChange()" placeholder="Search nodes / predicates…" />
+            <select [(ngModel)]="typeFilter" (ngModelChange)="onFilterChange()">
+              <option value="">All types</option>
+              <option *ngFor="let ft of data.fuzzyTypes" [value]="ft.type">{{ ft.type }} ({{ ft.entityCount }})</option>
+            </select>
+            <select [(ngModel)]="maxEntities" (ngModelChange)="onEntityLimitChange()" matTooltip="Maximum nodes loaded from large .kgraph archives">
+              <option *ngFor="let lim of entityLimitOptions" [ngValue]="lim">Load {{ lim }} nodes</option>
+            </select>
+            <label class="chk">
+              <input type="checkbox" [(ngModel)]="onlyFuzzyMultiType" (ngModelChange)="onFilterChange()" />
+              Fuzzy multi-type
+            </label>
+            <label class="chk">
+              <input type="checkbox" [(ngModel)]="onlyConflicted" (ngModelChange)="onFilterChange()" />
+              Conflicted
+            </label>
+          </div>
+        </div>
+
+        <div *ngIf="data.truncated" class="kg-window-notice">
+          <mat-icon>info</mat-icon>
+          <span>
+            Streaming window: loaded <strong>{{ data.entities.length | number }}</strong> of
+            <strong>{{ data.summary.entityCount | number }}</strong> nodes and
+            <strong>{{ data.relations.length | number }}</strong> of
+            <strong>{{ data.summary.linkCount | number }}</strong> relations.
+            Increase the node limit or filter to focus; scroll to zoom and drag to pan.
+          </span>
+        </div>
+
+        <div *ngIf="activeTab === 'visual'" class="visual-grid">
+          <div class="canvas-card">
+            <div class="legend-row">
+              <span class="legend-item" *ngFor="let t of entityTypes.slice(0, 8)" (click)="filterByFuzzyType(t.type)">
+                <span class="legend-dot" [style.background]="typeColorMap[t.type] || '#2563EB'"></span>
+                {{ t.type }} ({{ t.count }})
+              </span>
+              <span class="spacer"></span>
+              <span class="kg-muted">Showing {{ positionedNodes.length }} nodes · {{ positionedEdges.length }} edges</span>
+              <div class="zoom-controls" aria-label="Graph zoom controls">
+                <button type="button" class="zoom-btn" (click)="zoomOut()" matTooltip="Zoom out">
+                  <mat-icon>remove</mat-icon>
+                </button>
+                <button type="button" class="zoom-btn zoom-readout" (click)="resetView()" matTooltip="Reset to 100%">
+                  {{ zoomPercent }}%
+                </button>
+                <button type="button" class="zoom-btn" (click)="zoomIn()" matTooltip="Zoom in">
+                  <mat-icon>add</mat-icon>
+                </button>
+                <button type="button" class="zoom-btn" (click)="fitToGraph()" matTooltip="Fit all nodes in view">
+                  <mat-icon>fit_screen</mat-icon>
+                </button>
+              </div>
+            </div>
+
+            <div class="svg-stage">
+              <svg class="kg-svg"
+                   [class.panning]="isPanning"
+                   [attr.viewBox]="svgViewBox"
+                   (wheel)="onSvgWheel($event)"
+                   (pointerdown)="onSvgPointerDown($event)"
+                   (pointermove)="onSvgPointerMove($event)"
+                   (pointerup)="onSvgPointerUp($event)"
+                   (pointercancel)="onSvgPointerUp($event)"
+                   role="img"
+                   aria-label="Knowledge graph visualization — scroll to zoom, drag to pan">
+                <g class="edges">
+                  <line *ngFor="let edge of positionedEdges"
+                        [attr.x1]="edge.x1" [attr.y1]="edge.y1"
+                        [attr.x2]="edge.x2" [attr.y2]="edge.y2"
+                        [class.dim]="!isEdgeHighlighted(edge)"
+                        [class.conflicted]="edge.rel.opinion?.conflicted" />
+                </g>
+                <g class="nodes">
+                  <g *ngFor="let node of positionedNodes"
+                     class="node-g"
+                     [class.dim]="!isNodeHighlighted(node)"
+                     [class.selected]="selectedEntity?.id === node.entity.id"
+                     (click)="onNodeClick(node.entity, $event)">
+                    <circle [attr.cx]="node.x" [attr.cy]="node.y" [attr.r]="node.radius" [attr.fill]="node.color" />
+                    <text [attr.x]="node.x" [attr.y]="node.y + node.radius + 11" text-anchor="middle">
+                      {{ node.entity.label | slice:0:18 }}
+                    </text>
+                  </g>
+                </g>
+              </svg>
+              <div class="svg-hint">Scroll to zoom · Drag to pan · Click node to inspect</div>
+            </div>
+          </div>
+
+          <aside class="inspector-card">
+            <div *ngIf="!selectedEntity" class="kg-muted">
+              Click any node in the graph to inspect its crisp/fuzzy type memberships, Subjective Logic opinion, attributes, and incident edges.
+            </div>
+            <ng-container *ngIf="selectedEntity as e">
+              <div class="insp-head">
+                <span class="badge" [style.background]="typeColorMap[e.type] || '#2563EB'" style="color:#fff">{{ e.type }}</span>
+                <h3>{{ e.label }}</h3>
+                <code class="insp-id">{{ e.id }}</code>
+                <button type="button" class="insp-ask-btn" (click)="askAboutEntity(e)">
+                  <mat-icon>question_answer</mat-icon> Ask about entity
+                </button>
+              </div>
+
+              <div class="insp-section">
+                <div class="insp-label">Fuzzy &amp; Crisp Type Memberships ({{ e.fuzzyTypes.length }})</div>
+                <div class="fuzzy-bar-row" *ngFor="let ft of e.fuzzyTypes">
+                  <div class="fb-top">
+                    <span>{{ ft.type }}</span>
+                    <span class="badge" [class.ok]="ft.asserted">{{ ft.asserted ? 'crisp' : 'fuzzy' }} {{ pct(ft.degree) }}</span>
+                  </div>
+                  <div class="fb-track">
+                    <div class="fb-fill" [style.width]="pct(ft.degree)" [class.fuzzy]="!ft.asserted"></div>
+                  </div>
+                  <div class="fb-src" *ngIf="ft.source">source: {{ ft.source }}</div>
+                </div>
+              </div>
+
+              <div class="insp-section" *ngIf="e.opinion as op">
+                <div class="insp-label">Subjective Logic Opinion (E = {{ pct(op.expectation) }})</div>
+                <div class="opinion-simplex">
+                  <div class="op-b" [style.width]="pct(op.belief)" [title]="'Belief: ' + pct(op.belief)"></div>
+                  <div class="op-d" [style.width]="pct(op.disbelief)" [title]="'Disbelief: ' + pct(op.disbelief)"></div>
+                  <div class="op-u" [style.width]="pct(op.uncertainty)" [title]="'Uncertainty: ' + pct(op.uncertainty)"></div>
+                </div>
+                <div class="op-nums">
+                  <span>b={{ op.belief | number:'1.2-2' }}</span>
+                  <span>d={{ op.disbelief | number:'1.2-2' }}</span>
+                  <span>u={{ op.uncertainty | number:'1.2-2' }}</span>
+                  <span>a={{ op.baseRate | number:'1.2-2' }}</span>
+                </div>
+              </div>
+
+              <div class="insp-section" *ngIf="selectedEntityRelations.length">
+                <div class="insp-label">Connected Edges ({{ selectedEntityRelations.length }})</div>
+                <div class="edge-mini" *ngFor="let r of selectedEntityRelations.slice(0, 12)">
+                  <span>{{ r.sourceLabel }}</span>
+                  <span class="pred-chip">{{ r.type }}</span>
+                  <span>{{ r.targetLabel }}</span>
+                </div>
+              </div>
+
+              <div class="insp-section" *ngIf="attributeEntries(e.attributes).length">
+                <div class="insp-label">Attributes</div>
+                <div class="attr-row" *ngFor="let kv of attributeEntries(e.attributes).slice(0, 10)">
+                  <code>{{ kv.key }}</code>
+                  <span>{{ kv.value }}</span>
+                </div>
+              </div>
+            </ng-container>
+          </aside>
+        </div>
+
+        <div *ngIf="activeTab === 'ontology'" class="ontology-panel">
+          <div class="fuzzy-type-grid">
+            <div class="ft-card" *ngFor="let ft of data.fuzzyTypes" (click)="filterByFuzzyType(ft.type)">
+              <div class="ft-top">
+                <strong>{{ ft.type }}</strong>
+                <span class="badge">{{ ft.entityCount }} entities</span>
+              </div>
+              <div class="fb-track">
+                <div class="fb-fill" [style.width]="pct(ft.averageDegree)"></div>
+              </div>
+              <div class="ft-meta">
+                <span>avg degree {{ pct(ft.averageDegree) }}</span>
+                <span>{{ ft.assertedCount }} crisp · {{ ft.fuzzyCount }} fuzzy</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="schema-box" *ngIf="data.schemaIndex">
+            <h4>Archive Schema Index</h4>
+            <pre>{{ data.schemaIndex | json }}</pre>
+          </div>
+        </div>
+
+        <div *ngIf="activeTab === 'logic'" class="logic-panel">
+          <table class="triples-table">
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Predicate</th>
+                <th>Target</th>
+                <th>Strength</th>
+                <th>Subjective Opinion (b / d / u)</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr *ngFor="let r of filteredRelations.slice(0, 150)" [class.conflicted-row]="r.opinion?.conflicted">
+                <td>{{ r.sourceLabel }}</td>
+                <td><span class="pred-chip">{{ r.type }}</span></td>
+                <td>{{ r.targetLabel }}</td>
+                <td>{{ pct(r.strength) }}</td>
+                <td>
+                  <ng-container *ngIf="r.opinion as op; else noOp">
+                    <div class="opinion-simplex mini">
+                      <div class="op-b" [style.width]="pct(op.belief)"></div>
+                      <div class="op-d" [style.width]="pct(op.disbelief)"></div>
+                      <div class="op-u" [style.width]="pct(op.uncertainty)"></div>
+                    </div>
+                    <span class="op-inline">
+                      b={{ op.belief | number:'1.2-2' }} d={{ op.disbelief | number:'1.2-2' }} u={{ op.uncertainty | number:'1.2-2' }}
+                    </span>
+                  </ng-container>
+                  <ng-template #noOp><span class="kg-muted">—</span></ng-template>
+                </td>
+                <td>
+                  <div class="triple-actions">
+                    <button type="button" class="mini-action-btn" (click)="verifyTriple(r)">Verify</button>
+                    <button type="button" class="mini-action-btn" (click)="explainTriple(r)">Explain</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div *ngIf="activeTab === 'artifacts'" class="artifacts-grid">
+          <div class="artifact-list">
+            <div *ngIf="data.artifacts.length === 0" class="kg-muted">
+              No embedded reasoning artifacts (PSL rule legends, OWL axioms, traces) stored inside this archive.
+            </div>
+            <button type="button"
+                    class="artifact-item"
+                    *ngFor="let art of data.artifacts"
+                    [class.selected]="selectedArtifact?.name === art.name"
+                    (click)="openArtifact(art.name)">
+              <mat-icon>description</mat-icon>
+              <span class="art-name">{{ art.name }}</span>
+              <span class="art-size">{{ formatBytes(art.bytes) }}</span>
+            </button>
+          </div>
+
+          <div class="artifact-viewer">
+            <div *ngIf="loadingArtifact" class="kg-muted">Loading artifact…</div>
+            <div *ngIf="!loadingArtifact && !selectedArtifact" class="kg-muted">
+              Select an embedded reasoning artifact to view its contents (e.g. PSL rule legend, OWL axioms, derivation logs).
+            </div>
+            <ng-container *ngIf="!loadingArtifact && selectedArtifact as art">
+              <div class="art-header">
+                <strong>{{ art.name }}</strong>
+                <span class="badge">{{ art.contentType }}</span>
+                <span class="badge" *ngIf="art.truncated">truncated preview</span>
+              </div>
+              <pre class="art-pre">{{ art.content }}</pre>
+            </ng-container>
+          </div>
+        </div>
+      </ng-container>
+    </main>
+  </div>
+</div>

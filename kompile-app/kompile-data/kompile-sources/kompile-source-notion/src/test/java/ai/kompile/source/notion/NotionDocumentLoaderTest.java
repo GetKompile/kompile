@@ -250,6 +250,14 @@ class NotionDocumentLoaderTest {
     }
 
     @Test
+    void cleanIdAcceptsNotionSiteAndTrailingSlashUrls() {
+        String id = "0123456789abcdef0123456789abcdef";
+        assertEquals(id, NotionDocumentLoader.cleanId("https://myteam.notion.site/Release-Notes-" + id + "/"));
+        assertEquals(id, NotionDocumentLoader.cleanId("https://www.notion.so/workspace/Page-" + id + "/?v=abc123"));
+        assertEquals(id, NotionDocumentLoader.cleanId("01234567-89ab-cdef-0123-456789abcdef"));
+    }
+
+    @Test
     void convertsCommonBlockTypes() throws Exception {
         ObjectMapper mapper = new ObjectMapper();
         String markdown = NotionDocumentLoader.blocksToMarkdown(List.of(

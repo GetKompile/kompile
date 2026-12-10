@@ -394,6 +394,28 @@ class AgyAcpSessionTest {
     }
 
     @Test
+    void firstTurnAllowsPostMarkerSettleBeforePrompting() throws Exception {
+        withTemporaryHome(() -> {
+            List<AgyAcpSession.McpServer> servers = List.of(
+                    AgyAcpSession.McpServer.stdio("kompile", "/bin/kompile", List.of("mcp-stdio"), Map.of()));
+            try (AgyAcpSession session = new AgyAcpSession()) {
+                session.kompileToolsSettleMs = 400;
+                session.open(launch("settle", true, Map.of("FAKE_ACP_TOOLS_READY_DELAY", "0"), servers)
+                        .awaitingKompileTools(), null);
+                long started = System.nanoTime();
+                assertEquals("Hello world", session.prompt("hi", event -> { }, () -> false, 10_000).text());
+                long firstMs = (System.nanoTime() - started) / 1_000_000L;
+                assertTrue(firstMs >= 350, "first turn must wait through post-marker settle grace: " + firstMs + " ms");
+
+                long secondStart = System.nanoTime();
+                assertEquals("Hello world", session.prompt("again", event -> { }, () -> false, 10_000).text());
+                long secondMs = (System.nanoTime() - secondStart) / 1_000_000L;
+                assertTrue(secondMs < 350, "second turn on same server must not re-settle: " + secondMs + " ms");
+            }
+        });
+    }
+
+    @Test
     void aServerWhoseToolsNeverComeUpHoldsTheTurnOnlyUntilTheTimeout() throws Exception {
         withTemporaryHome(() -> {
             try (AgyAcpSession session = new AgyAcpSession()) {

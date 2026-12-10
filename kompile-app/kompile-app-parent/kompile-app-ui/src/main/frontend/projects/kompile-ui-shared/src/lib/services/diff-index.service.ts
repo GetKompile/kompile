@@ -41,6 +41,8 @@ export interface DiffIndexEntry {
   draftId?: string | null;
   /** Draft-store commit of the revision, apply or revert. */
   commitId?: string | null;
+  /** Human-readable title of the conversation/session that produced this edit, when known. */
+  conversationTitle?: string | null;
 }
 
 export interface DiffProject {
@@ -66,6 +68,8 @@ export interface DiffAgent {
 
 export interface DiffSession {
   sessionId: string;
+  conversationTitle?: string | null;
+  title?: string | null;
   sessionFingerprint?: string;
   entryCount: number;
   agents: string[];
@@ -104,11 +108,84 @@ export interface DiffSearchParams {
   filePath?: string;
   contentQuery?: string;
   source?: string;
+  sessionId?: string;
+  /** Matches conversation title substring or conversation UUID substring (case-insensitive). */
+  conversation?: string;
+  model?: string;
+  draftId?: string;
+  diffType?: string;
   /** ISO instant or datetime-local lower bound (inclusive). */
   since?: string;
   /** ISO instant or datetime-local upper bound (inclusive). */
   until?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  offset?: number;
   limit?: number;
+  /** When false, returns metadata-only rows without unifiedDiff/oldString/newString bodies. */
+  includeContent?: boolean;
+}
+
+export interface DiffModelSummary {
+  model: string;
+  entryCount: number;
+  fileCount: number;
+  totalLinesAdded: number;
+  totalLinesRemoved: number;
+}
+
+export interface DiffFileSummary {
+  filePath: string;
+  entryCount: number;
+  sessionCount: number;
+  agents: string[];
+  totalLinesAdded: number;
+  totalLinesRemoved: number;
+  lastTimestamp: string | null;
+}
+
+export interface TranscriptContextTurn {
+  index: number;
+  role: string;
+  content: string;
+  timestamp: string | null;
+  anchor: boolean;
+  precedingPrompt: boolean;
+  truncated: boolean;
+  relatedEntryIds: string[];
+  touchedFiles: string[];
+}
+
+export interface TranscriptContextResponse {
+  available: boolean;
+  unavailableReason: string | null;
+  sessionId: string | null;
+  transcriptId: string | null;
+  conversationTitle: string | null;
+  source: string | null;
+  anchorEntryId: string | null;
+  anchorFilePath: string | null;
+  anchorTimestamp: string | null;
+  totalTurns: number;
+  windowStart: number;
+  windowEnd: number;
+  anchorTurnIndex: number;
+  precedingPromptIndex: number;
+  anchorReason: string | null;
+  hasEarlier: boolean;
+  hasLater: boolean;
+  turns: TranscriptContextTurn[];
+}
+
+export interface TranscriptContextParams {
+  entryId?: string | null;
+  timestamp?: string | null;
+  filePath?: string | null;
+  source?: string | null;
+  before?: number;
+  after?: number;
+  startIndex?: number;
+  count?: number;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -125,14 +202,71 @@ export class DiffIndexService {
     if (params.filePath) httpParams = httpParams.set('filePath', params.filePath);
     if (params.contentQuery) httpParams = httpParams.set('contentQuery', params.contentQuery);
     if (params.source) httpParams = httpParams.set('source', params.source);
+    if (params.sessionId) httpParams = httpParams.set('sessionId', params.sessionId);
+    if (params.conversation) httpParams = httpParams.set('conversation', params.conversation);
+    if (params.model) httpParams = httpParams.set('model', params.model);
+    if (params.draftId) httpParams = httpParams.set('draftId', params.draftId);
+    if (params.diffType) httpParams = httpParams.set('diffType', params.diffType);
     if (params.since) httpParams = httpParams.set('since', params.since);
     if (params.until) httpParams = httpParams.set('until', params.until);
+    if (params.sortBy) httpParams = httpParams.set('sortBy', params.sortBy);
+    if (params.sortDir) httpParams = httpParams.set('sortDir', params.sortDir);
+    if (params.offset != null) httpParams = httpParams.set('offset', params.offset.toString());
     if (params.limit) httpParams = httpParams.set('limit', params.limit.toString());
+    if (params.includeContent !== undefined) {
+      httpParams = httpParams.set('includeContent', String(params.includeContent));
+    }
     return this.http.get<DiffIndexEntry[]>(`${this.apiUrl}/search`, { params: httpParams });
   }
 
-  getEntry(id: string): Observable<DiffIndexEntry> {
-    return this.http.get<DiffIndexEntry>(`${this.apiUrl}/entries/${id}`);
+  getEntry(id: string, opts?: { diffOnly?: boolean }): Observable<DiffIndexEntry> {
+    let httpParams = new HttpParams();
+    if (opts?.diffOnly) {
+      httpParams = httpParams.set('diffOnly', 'true');
+    }
+    return this.http.get<DiffIndexEntry>(`${this.apiUrl}/entries/${encodeURIComponent(id)}`, { params: httpParams });
+  }
+
+  /**
+   * Surrounding conversation transcript anchored to a specific diff entry, supporting
+   * progressive browsing earlier and later in the transcript.
+   */
+  getEntryTranscriptContext(
+    entryId: string,
+    opts?: Pick<TranscriptContextParams, 'before' | 'after' | 'startIndex' | 'count'>
+  ): Observable<TranscriptContextResponse> {
+    let httpParams = new HttpParams();
+    if (opts?.before != null) httpParams = httpParams.set('before', opts.before.toString());
+    if (opts?.after != null) httpParams = httpParams.set('after', opts.after.toString());
+    if (opts?.startIndex != null) httpParams = httpParams.set('startIndex', opts.startIndex.toString());
+    if (opts?.count != null) httpParams = httpParams.set('count', opts.count.toString());
+    return this.http.get<TranscriptContextResponse>(
+      `${this.apiUrl}/entries/${encodeURIComponent(entryId)}/transcript-context`,
+      { params: httpParams }
+    );
+  }
+
+  /**
+   * Surrounding conversation transcript for a session, optionally anchored by entryId,
+   * timestamp, and/or filePath.
+   */
+  getSessionTranscriptContext(
+    sessionId: string,
+    opts?: TranscriptContextParams
+  ): Observable<TranscriptContextResponse> {
+    let httpParams = new HttpParams();
+    if (opts?.entryId) httpParams = httpParams.set('entryId', opts.entryId);
+    if (opts?.timestamp) httpParams = httpParams.set('timestamp', opts.timestamp);
+    if (opts?.filePath) httpParams = httpParams.set('filePath', opts.filePath);
+    if (opts?.source) httpParams = httpParams.set('source', opts.source);
+    if (opts?.before != null) httpParams = httpParams.set('before', opts.before.toString());
+    if (opts?.after != null) httpParams = httpParams.set('after', opts.after.toString());
+    if (opts?.startIndex != null) httpParams = httpParams.set('startIndex', opts.startIndex.toString());
+    if (opts?.count != null) httpParams = httpParams.set('count', opts.count.toString());
+    return this.http.get<TranscriptContextResponse>(
+      `${this.apiUrl}/sessions/${encodeURIComponent(sessionId)}/transcript-context`,
+      { params: httpParams }
+    );
   }
 
   listProjects(): Observable<DiffProject[]> {
@@ -143,9 +277,21 @@ export class DiffIndexService {
     return this.http.get<DiffAgent[]>(`${this.apiUrl}/agents`);
   }
 
+  listModels(): Observable<DiffModelSummary[]> {
+    return this.http.get<DiffModelSummary[]>(`${this.apiUrl}/models`);
+  }
+
+  listFiles(projectDirectory?: string): Observable<DiffFileSummary[]> {
+    let httpParams = new HttpParams();
+    if (projectDirectory) httpParams = httpParams.set('projectDirectory', projectDirectory);
+    return this.http.get<DiffFileSummary[]>(`${this.apiUrl}/files`, { params: httpParams });
+  }
+
   /** Per-session aggregates for browsing mined diffs across transcript sessions. */
-  listSessions(): Observable<DiffSession[]> {
-    return this.http.get<DiffSession[]>(`${this.apiUrl}/sessions`);
+  listSessions(query?: string): Observable<DiffSession[]> {
+    let httpParams = new HttpParams();
+    if (query) httpParams = httpParams.set('query', query);
+    return this.http.get<DiffSession[]>(`${this.apiUrl}/sessions`, { params: httpParams });
   }
 
   /** All diff entries for a single transcript session. */

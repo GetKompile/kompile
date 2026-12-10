@@ -36,6 +36,7 @@ import {
   DiffIndexStats,
   DiffSearchParams
 } from '@shared/services/diff-index.service';
+import { TranscriptContextPaneComponent } from '@shared/components/transcript-context-pane/transcript-context-pane.component';
 
 /** Parsed unified-diff line with metadata for rendering. */
 interface DiffLine {
@@ -63,7 +64,8 @@ interface FileTreeNode {
     CommonModule, FormsModule,
     MatButtonModule, MatIconModule, MatFormFieldModule, MatInputModule,
     MatSelectModule, MatChipsModule, MatTooltipModule, MatProgressBarModule,
-    MatDividerModule, MatButtonToggleModule, MatMenuModule
+    MatDividerModule, MatButtonToggleModule, MatMenuModule,
+    TranscriptContextPaneComponent
   ],
   templateUrl: './diff-browser.component.html',
   styleUrls: ['./diff-browser.component.css']
@@ -72,6 +74,7 @@ export class DiffBrowserComponent implements OnInit, OnDestroy, OnChanges {
 
   /** When set, scopes all diffs to these project directories (per-project mode). */
   @Input() projectDirectories: string[] = [];
+  showTranscriptContext = true;
 
   // ── Data ─────────────────────────────────────────────────────────
   allEntries: DiffIndexEntry[] = [];

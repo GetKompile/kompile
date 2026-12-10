@@ -87,6 +87,42 @@
 .dh-path { font-family: monospace; font-size: 12px; color: var(--text-secondary, #6b7280); word-break: break-all; }
 .matched { margin: 8px 0 0; padding: 6px 10px; background: #fff5f5; border: 1px solid #ffd7d7; border-radius: 4px; font-family: monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
 .diff-host { flex: 1; overflow: auto; }
+.policy-diff-bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle, #eceef1);
+  background: var(--surface-muted, #f6f8fa);
+}
+.policy-transcript-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color, #d0d7de);
+  background: var(--bg-surface, #fff);
+  color: var(--text-secondary, #57606a);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.policy-transcript-btn.active {
+  border-color: var(--color-primary, #0969da);
+  color: var(--color-primary, #0969da);
+}
+.policy-transcript-btn mat-icon { font-size: 13px; width: 13px; height: 13px; }
+.policy-diff-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 10px;
+  align-items: start;
+}
+.policy-diff-split.with-transcript {
+  grid-template-columns: minmax(0, 1.3fr) minmax(300px, 0.95fr);
+}
+.policy-diff-main, .policy-diff-transcript { min-width: 0; }
 
 .empty-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 40px 20px; color: var(--text-secondary, #6b7280); text-align: center; }
 .empty-state.small { padding: 24px; }
@@ -94,5 +130,5 @@
 .empty-state p { margin: 0; font-size: 13px; }
 
 @media (max-width: 1100px) {
-  .viol-body, .rules-editor { grid-template-columns: 1fr; }
+  .viol-body, .rules-editor, .policy-diff-split.with-transcript { grid-template-columns: 1fr; }
 }

@@ -25,6 +25,7 @@ describe('TypeResolutionPanelComponent', () => {
     erSpy = jasmine.createSpyObj<EntityResolutionService>('EntityResolutionService', [
       'getTypeHierarchy',
       'previewTypeHierarchy',
+      'compactAdvanced',
       'getIdentifierCollisions',
       'materializeIdentifiers'
     ]);
@@ -52,6 +53,15 @@ describe('TypeResolutionPanelComponent', () => {
       identifierNodes: 12,
       resolveEdges: 14,
       collisions: []
+    }));
+    erSpy.compactAdvanced.and.returnValue(of({
+      originalEntityCount: 10,
+      finalEntityCount: 8,
+      entitiesMerged: 2,
+      edgesRedirected: 3,
+      componentsFound: 2,
+      elapsedMs: 12,
+      decisions: []
     }));
 
     await TestBed.configureTestingModule({
@@ -91,5 +101,23 @@ describe('TypeResolutionPanelComponent', () => {
 
     component.openCompactionDialog();
     expect(dialogSpy.open).toHaveBeenCalled();
+  });
+
+  it('adds structured subtype rules and runs duplicate cleanup with them', () => {
+    component.newChildType = 'Consultant';
+    component.newParentType = 'Person';
+    component.addCustomMapping();
+    component.newPairA = 'Client';
+    component.newPairB = 'Organization';
+    component.addCustomPair();
+
+    component.applyRulesAndCompact();
+
+    expect(erSpy.compactAdvanced).toHaveBeenCalledWith(jasmine.objectContaining({
+      crossTypeMerging: true,
+      typeHierarchy: { Consultant: 'Person' },
+      customCompatibleTypePairs: ['Client:Organization']
+    }));
+    expect(component.compactResult?.entitiesMerged).toBe(2);
   });
 });

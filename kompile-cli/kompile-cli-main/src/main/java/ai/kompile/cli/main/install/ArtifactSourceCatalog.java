@@ -79,6 +79,7 @@ public final class ArtifactSourceCatalog {
 
     public static final String KIND_LOCAL_RUNTIME = "local-runtime";
     public static final String KIND_CONTEXTUAL_INTELLIGENCE = "contextual-intelligence";
+    public static final String KIND_CODING_TOOLS = "coding-tools";
     public static final String KIND_CRAWL_MANAGER = "crawl-manager";
     public static final String KIND_MODEL_STAGING = "model-staging";
     public static final String KIND_PIPELINE_SERVING = "pipeline-serving";
@@ -87,7 +88,7 @@ public final class ArtifactSourceCatalog {
     public static final String KIND_DISTRIBUTION = "distribution";
 
     public static final List<String> KINDS = List.of(
-            KIND_LOCAL_RUNTIME, KIND_CONTEXTUAL_INTELLIGENCE, KIND_CRAWL_MANAGER,
+            KIND_LOCAL_RUNTIME, KIND_CONTEXTUAL_INTELLIGENCE, KIND_CODING_TOOLS, KIND_CRAWL_MANAGER,
             KIND_MODEL_STAGING, KIND_PIPELINE_SERVING, KIND_BACKEND_LIBS, KIND_EXTENSION, KIND_DISTRIBUTION);
 
     public static final String GITHUB_API_BASE_PROP = "kompile.github.api.baseUrl";
@@ -95,7 +96,7 @@ public final class ArtifactSourceCatalog {
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final Pattern DIST_ARCHIVE_PATTERN = Pattern.compile(
-            "^kompile-dist-([0-9A-Za-z._-]+?)-(local-runtime|contextual-intelligence|crawl-manager|model-staging|pipeline-serving|cli-harness|cli-only|cli-remote|full|local|hosted|cuda|cpu-intel|cpu-arm|amd-zluda)-(linux-x86_64|linux-arm64|macosx-arm64|macosx-x86_64|windows-x86_64|any)(?:-([a-z0-9._-]+))?\\.(zip|tar\\.gz|jar)$");
+            "^kompile-dist-([0-9A-Za-z._-]+?)-(local-runtime|contextual-intelligence|coding-tools|crawl-manager|model-staging|pipeline-serving|cli-harness|cli-only|cli-remote|full|local|hosted|cuda|cpu-intel|cpu-arm|amd-zluda)-(linux-x86_64|linux-arm64|macosx-arm64|macosx-x86_64|windows-x86_64|any)(?:-([a-z0-9._-]+))?\\.(zip|tar\\.gz|jar)$");
     private static final Pattern SHA256_HEX = Pattern.compile("[0-9a-fA-F]{64}");
     private static final Set<String> BACKEND_LIB_EXTS = Set.of(
             ".jar", ".so", ".dylib", ".dll", ".properties", ".json");
@@ -135,6 +136,7 @@ public final class ArtifactSourceCatalog {
         return switch (lower) {
             case "local-runtime", "native-runtime", "runtime" -> KIND_LOCAL_RUNTIME;
             case "contextual-intelligence", "kompile-contextual-intelligence", "ci-app" -> KIND_CONTEXTUAL_INTELLIGENCE;
+            case "coding-tools", "kompile-coding-tools", "code-review", "coding" -> KIND_CODING_TOOLS;
             case "crawl-manager", "kompile-crawl-manager", "kompile-app-crawl-manager" -> KIND_CRAWL_MANAGER;
             case "model-staging", "kompile-model-staging" -> KIND_MODEL_STAGING;
             case "pipeline-serving", "kompile-pipeline-serving", "model-serving" -> KIND_PIPELINE_SERVING;
@@ -313,6 +315,13 @@ public final class ArtifactSourceCatalog {
                             + " file(s)) from source '" + resolved.name()
                             + "'. Launch with `kompile web --app contextual-intelligence`.");
                 }
+                case KIND_CODING_TOOLS -> {
+                    int stagedCount = InstallCodingTools.installLocalArtifact(downloaded, normInstall);
+                    out.put("installedFiles", stagedCount);
+                    out.put("message", "Installed coding-tools (" + stagedCount
+                            + " file(s)) from source '" + resolved.name()
+                            + "'. Launch with `kompile web --app coding-tools`.");
+                }
                 case KIND_BACKEND_LIBS -> {
                     String targetBackend = !isBlankOrAny(chosen.backend()) ? chosen.backend() : effectiveBackend;
                     int stagedCount = installBackendLibsArtifact(downloaded, normInstall, targetBackend);
@@ -384,7 +393,7 @@ public final class ArtifactSourceCatalog {
             case KIND_EXTENSION -> "extensions/" + sanitizeSeg(pkgName) + "/" + sanitizeSeg(ver) + "/" + fileName;
             case KIND_BACKEND_LIBS -> "backends/" + sanitizeSeg(plat) + "/" + sanitizeSeg(back) + "/" + fileName;
             case KIND_LOCAL_RUNTIME -> "releases/" + sanitizeSeg(ver) + "/" + sanitizeSeg(plat) + "/" + sanitizeSeg(back) + "/" + fileName;
-            case KIND_CONTEXTUAL_INTELLIGENCE -> "releases/" + sanitizeSeg(ver) + "/any/" + fileName;
+            case KIND_CONTEXTUAL_INTELLIGENCE, KIND_CODING_TOOLS -> "releases/" + sanitizeSeg(ver) + "/any/" + fileName;
             default -> "releases/" + sanitizeSeg(ver) + "/" + fileName;
         };
         String fullKey = resolved.prefix().isEmpty() ? relKey : resolved.prefix() + "/" + relKey;
@@ -741,6 +750,7 @@ public final class ArtifactSourceCatalog {
             String kind = switch (variant) {
                 case "local-runtime" -> KIND_LOCAL_RUNTIME;
                 case "contextual-intelligence" -> KIND_CONTEXTUAL_INTELLIGENCE;
+                case "coding-tools" -> KIND_CODING_TOOLS;
                 case "crawl-manager" -> KIND_CRAWL_MANAGER;
                 case "model-staging" -> KIND_MODEL_STAGING;
                 case "pipeline-serving" -> KIND_PIPELINE_SERVING;
@@ -756,6 +766,14 @@ public final class ArtifactSourceCatalog {
                 || lower.startsWith("kompile-app-contextual-intelligence")) && lower.endsWith(".jar")) {
             String ver = extractSegment(relKey, "releases/", 0, "0.1.0-SNAPSHOT");
             return new ArtifactEntry(relKey, KIND_CONTEXTUAL_INTELLIGENCE, "contextual-intelligence", ver,
+                    "any", "any", sizeBytes, "", sha256Ref, downloadRef, transport, modifiedAt, "", true);
+        }
+
+        // 1c. Direct kompile-coding-tools*.jar under releases/<ver>/
+        if ((lower.startsWith("kompile-coding-tools")
+                || lower.startsWith("kompile-app-coding-tools")) && lower.endsWith(".jar")) {
+            String ver = extractSegment(relKey, "releases/", 0, "0.1.0-SNAPSHOT");
+            return new ArtifactEntry(relKey, KIND_CODING_TOOLS, "coding-tools", ver,
                     "any", "any", sizeBytes, "", sha256Ref, downloadRef, transport, modifiedAt, "", true);
         }
 

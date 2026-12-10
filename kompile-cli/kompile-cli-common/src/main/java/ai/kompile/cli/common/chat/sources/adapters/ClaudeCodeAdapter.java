@@ -44,6 +44,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 public class ClaudeCodeAdapter implements ChatSourceAdapter {
@@ -52,6 +54,11 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
     private static final String SESSION_INDEX = "sessions-index.json";
     private static final int SUMMARY_SCAN_LINES = 32;
     private static final int SUMMARY_TAIL_BYTES = 128 * 1024;
+    private static final Pattern UUID_PATTERN = Pattern.compile(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+
+    private record CachedSummaryMeta(long mtimeMs, long sizeBytes, SessionMeta meta) {}
+    private final Map<Path, CachedSummaryMeta> summaryMetaCache = new ConcurrentHashMap<>();
 
     @Override
     public String id() {
@@ -804,10 +811,20 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
             }
         }
 
-        // Aliases and slugs are not encoded in filenames, so they require metadata inspection.
+        // Aliases, slugs, and slug-named files are not encoded in filenames as UUIDs, so they
+        // require metadata inspection. Check sessions-index.json first, then bounded cached headers
+        // (never unbounded full-file parses).
         Map<String, IndexedSession> index = readSessionIndex(dir);
+        IndexedSession indexedMatch = index.get(needle);
+        if (indexedMatch != null && !indexedMatch.sidechain()
+                && indexedMatch.fullPath() != null && !indexedMatch.fullPath().isBlank()) {
+            Path candidate = Path.of(indexedMatch.fullPath());
+            if (Files.isRegularFile(candidate)) {
+                return Optional.of(candidate);
+            }
+        }
         for (Path path : listRootSessionFiles(dir)) {
-            SessionMeta meta = readMeta(path);
+            SessionMeta meta = readSummaryMetaCached(path);
             IndexedSession indexed = indexedSession(path, meta, index);
             if (meta.sidechain() || indexed.sidechain()) {
                 continue;
@@ -819,6 +836,22 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
             }
         }
         return Optional.empty();
+    }
+
+    private SessionMeta readSummaryMetaCached(Path path) {
+        try {
+            long mtime = ChatAdapterSupport.lastModified(path);
+            long size = Files.size(path);
+            CachedSummaryMeta cached = summaryMetaCache.get(path);
+            if (cached != null && cached.mtimeMs() == mtime && cached.sizeBytes() == size) {
+                return cached.meta();
+            }
+            SessionMeta meta = readMeta(path, SUMMARY_SCAN_LINES);
+            summaryMetaCache.put(path, new CachedSummaryMeta(mtime, size, meta));
+            return meta;
+        } catch (IOException e) {
+            return readMeta(path, SUMMARY_SCAN_LINES);
+        }
     }
 
     private static List<Path> directSessionFiles(Path root, String sessionId) {

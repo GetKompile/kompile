@@ -111,6 +111,19 @@ class AuthSourceCommandTest {
     }
 
     @Test
+    void oauthFillAcceptsMutableBridgedMapWhenNoChannelConnectionIsRequested() {
+        SourceCredentialResolver resolver = new SourceCredentialResolver(
+                provider -> "google".equals(provider) ? "ya29.test-token" : null,
+                (provider, key) -> null,
+                provider -> null,
+                name -> { throw new AssertionError("no channel requested"); });
+
+        Map<String, Object> bridged = new java.util.LinkedHashMap<>(resolver.channelCredentials(null, "GDRIVE"));
+        resolver.fillOAuthAccessToken("GDRIVE", bridged, Map.of());
+        assertEquals("ya29.test-token", bridged.get("accessToken"));
+    }
+
+    @Test
     void oauthMetadataKeysCopyCloudIdForAtlassianTypesOnly() {
         assertEquals(java.util.List.of("cloudId"),
                 AuthSourceCommand.oauthMetadataKeysFor("JIRA"));

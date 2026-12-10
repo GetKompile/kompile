@@ -30,6 +30,23 @@
         Placed at lib/kompile-local-runtime.jar so bin/kompile appends it automatically.
     </description>
 
+    <!-- Pin Spring Framework / Boot / Jackson / Netty versions identically to kompile-app
+         (Spring Boot 3.2.5 / Spring Framework 6.1.6). Without this BOM, spring-ai-model:1.0.0
+         pulls spring-messaging/spring-webflux/spring-context-support 6.2.6 alongside
+         spring-core 6.1.6, which shadows BOOT-INF/lib under PropertiesLauncher -Dloader.path
+         and fails with NoSuchMethodError on PropertyPlaceholderHelper. -->
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring-boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
     <dependencies>
         <!-- Slim harness is provided by lib/kompile-cli.jar at runtime; used in tests to prove
              combined harness + local-runtime restores full local capabilities. -->

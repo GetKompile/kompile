@@ -217,6 +217,7 @@ export interface MebnQueryRequest {
   evidence?: Record<string, number>;
   maxDepth?: number;
   maxNodes?: number;
+  factSheetId?: number;
 }
 
 export interface MebnTypeQueryRequest {
@@ -225,6 +226,7 @@ export interface MebnTypeQueryRequest {
   evidence?: Record<string, number>;
   maxDepth?: number;
   maxNodes?: number;
+  factSheetId?: number;
 }
 
 export interface SensitivityRequest {

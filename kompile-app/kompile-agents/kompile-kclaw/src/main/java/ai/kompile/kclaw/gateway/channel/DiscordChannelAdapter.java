@@ -31,6 +31,7 @@ public class DiscordChannelAdapter extends ai.kompile.gateway.core.gateway.chann
     private final Set<String> allowedChannelIds = new HashSet<>();
     private final Set<String> allowedGuildIds = new HashSet<>();
     private boolean allowAllInbound;
+    private boolean requireMentionInGuilds;
 
     public DiscordChannelAdapter(AgentExecutor agentExecutor) {
         super(agentExecutor);
@@ -59,6 +60,10 @@ public class DiscordChannelAdapter extends ai.kompile.gateway.core.gateway.chann
 
     public void setAllowAllInbound(boolean allowAllInbound) {
         this.allowAllInbound = allowAllInbound;
+    }
+
+    public void setRequireMentionInGuilds(boolean requireMentionInGuilds) {
+        this.requireMentionInGuilds = requireMentionInGuilds;
     }
 
     @Override
@@ -102,11 +107,30 @@ public class DiscordChannelAdapter extends ai.kompile.gateway.core.gateway.chann
             return;
         }
 
+        String content = message.content();
+        String botUserId = apiClient instanceof DefaultDiscordApiClient defaultClient
+                ? defaultClient.getBotUserId()
+                : null;
+        if (message.guildId() != null && requireMentionInGuilds) {
+            if (botUserId == null || botUserId.isBlank()
+                    || (!content.contains("<@" + botUserId + ">") && !content.contains("<@!" + botUserId + ">"))) {
+                return;
+            }
+        }
+        if (botUserId != null && !botUserId.isBlank()) {
+            content = content.replace("<@" + botUserId + ">", "")
+                    .replace("<@!" + botUserId + ">", "")
+                    .trim();
+            if (content.isEmpty()) {
+                return;
+            }
+        }
+
         ChannelAdapter.IncomingMessage incoming = new ChannelAdapter.IncomingMessage(
                 message.id(),
                 message.author().id(),
                 message.author().username(),
-                message.content(),
+                content,
                 message.channelId(),
                 message.timestamp(),
                 message.referencedMessageId(),

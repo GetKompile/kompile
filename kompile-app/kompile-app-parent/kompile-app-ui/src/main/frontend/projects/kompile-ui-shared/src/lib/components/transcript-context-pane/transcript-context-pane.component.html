@@ -1,0 +1,171 @@
+<div class="tcp-root" [class.compact]="compact">
+  <!-- Header -->
+  <div class="tcp-header">
+    <div class="tcp-title-row">
+      <mat-icon class="tcp-icon">forum</mat-icon>
+      <span class="tcp-title" [matTooltip]="displayTitle">{{ displayTitle }}</span>
+      <span class="tcp-chip mono"
+            *ngIf="effectiveSessionId"
+            [matTooltip]="'Session UUID: ' + effectiveSessionId">
+        #{{ shortId(effectiveSessionId) }}
+      </span>
+      <span class="tcp-chip source" *ngIf="context?.source">{{ context?.source }}</span>
+    </div>
+
+    <div class="tcp-actions">
+      <span class="tcp-pos"
+            *ngIf="context?.available && context!.anchorTurnIndex >= 0"
+            [matTooltip]="anchorReasonLabel(context?.anchorReason)">
+        Turn #{{ context!.anchorTurnIndex + 1 }} / {{ context!.totalTurns }}
+      </span>
+      <button *ngIf="context?.available && context!.anchorTurnIndex >= 0"
+              type="button"
+              class="tcp-btn"
+              (click)="jumpToAnchor()"
+              matTooltip="Scroll to the turn where this change occurred">
+        <mat-icon>my_location</mat-icon>
+        <span>Jump to change</span>
+      </button>
+      <a *ngIf="openReviewRoute"
+         class="tcp-btn link"
+         [routerLink]="openReviewRoute"
+         matTooltip="Open full conversation PR review">
+        <mat-icon>open_in_new</mat-icon>
+        <span>PR</span>
+      </a>
+    </div>
+  </div>
+
+  <!-- Subheader / Window Status & Filter -->
+  <div class="tcp-toolbar" *ngIf="context?.available && turns.length > 0">
+    <span class="tcp-range">
+      Showing turns #{{ windowStart + 1 }}–#{{ windowEnd + 1 }} of {{ context!.totalTurns }}
+      <ng-container *ngIf="context?.transcriptId && context?.transcriptId !== context?.sessionId">
+        · worker {{ shortId(context?.transcriptId) }}
+      </ng-container>
+    </span>
+    <input type="text"
+           class="tcp-filter"
+           [(ngModel)]="filterText"
+           placeholder="Filter loaded turns…" />
+  </div>
+
+  <!-- Loading State -->
+  <div *ngIf="loading" class="tcp-state">
+    <mat-spinner diameter="22"></mat-spinner>
+    <span>Loading surrounding transcript…</span>
+  </div>
+
+  <!-- Error State -->
+  <div *ngIf="!loading && error" class="tcp-state error">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+  </div>
+
+  <!-- Unavailable State -->
+  <div *ngIf="!loading && !error && context && !context.available" class="tcp-state muted">
+    <mat-icon>chat_bubble_outline</mat-icon>
+    <div>
+      <strong>No surrounding transcript available</strong>
+      <p>{{ context.unavailableReason }}</p>
+    </div>
+  </div>
+
+  <!-- Missing link state -->
+  <div *ngIf="!loading && !error && !context" class="tcp-state muted">
+    <mat-icon>chat_bubble_outline</mat-icon>
+    <span>Select a change linked to a conversation to browse its surrounding transcript.</span>
+  </div>
+
+  <!-- Scrollable Turn Window -->
+  <div #scrollContainer
+       class="tcp-scroll"
+       *ngIf="!loading && !error && context?.available">
+
+    <!-- Load Earlier -->
+    <div class="tcp-pager" *ngIf="hasEarlier">
+      <button type="button"
+              class="tcp-pager-btn"
+              [disabled]="loadingEarlier"
+              (click)="loadEarlier()">
+        <mat-icon>expand_less</mat-icon>
+        <span *ngIf="!loadingEarlier">
+          Load earlier turns (+{{ pageStep < earlierCount ? pageStep : earlierCount }} · {{ earlierCount }} earlier)
+        </span>
+        <span *ngIf="loadingEarlier">Loading earlier turns…</span>
+      </button>
+    </div>
+
+    <div *ngIf="filteredTurns.length === 0 && filterText.trim()" class="tcp-state muted small">
+      No loaded turns match "{{ filterText }}". Try loading more earlier or later turns.
+    </div>
+
+    <!-- Turn Cards -->
+    <div class="tcp-turn"
+         *ngFor="let t of filteredTurns; trackBy: trackByIndex"
+         [ngClass]="'role-' + t.role"
+         [class.is-anchor]="t.anchor"
+         [class.is-prompt]="t.precedingPrompt && !t.anchor"
+         [class.pulse]="t.anchor && pulseAnchor"
+         [attr.data-anchor-turn]="t.anchor ? 'true' : null">
+
+      <div class="tcp-turn-hdr">
+        <span class="tcp-role" [ngClass]="'role-' + t.role">{{ t.role }}</span>
+        <span class="tcp-turn-idx">#{{ t.index + 1 }}</span>
+
+        <span class="tcp-badge anchor"
+              *ngIf="t.anchor"
+              [matTooltip]="anchorReasonLabel(context?.anchorReason)">
+          <mat-icon>edit</mat-icon> Change occurred here
+        </span>
+
+        <span class="tcp-badge prompt" *ngIf="t.precedingPrompt && !t.anchor">
+          <mat-icon>subdirectory_arrow_right</mat-icon> Prompt before change
+        </span>
+
+        <span class="tcp-spacer"></span>
+        <span class="tcp-time" *ngIf="t.timestamp">{{ formatTime(t.timestamp) }}</span>
+      </div>
+
+      <pre class="tcp-turn-body">{{ displayContent(t) }}</pre>
+
+      <div class="tcp-turn-footer" *ngIf="isLongTurn(t) || t.truncated || t.touchedFiles.length > 0">
+        <button *ngIf="isLongTurn(t)"
+                type="button"
+                class="tcp-expand-btn"
+                (click)="toggleExpand(t)">
+          {{ isExpanded(t) ? 'Show less' : 'Show full turn (' + t.content.length + ' chars)' }}
+        </button>
+
+        <span class="tcp-trunc-note" *ngIf="t.truncated">Turn truncated at server limit</span>
+
+        <div class="tcp-files" *ngIf="t.touchedFiles.length > 0">
+          <button type="button"
+                  class="tcp-file-chip"
+                  *ngFor="let fp of t.touchedFiles"
+                  [class.active]="highlightFilePath === fp"
+                  [class.clickable]="selectFile.observed"
+                  (click)="onClickTouchedFile(fp)"
+                  [matTooltip]="fp">
+            <mat-icon>description</mat-icon>
+            <span>{{ displayPath(fp) }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Load Later -->
+    <div class="tcp-pager" *ngIf="hasLater">
+      <button type="button"
+              class="tcp-pager-btn"
+              [disabled]="loadingLater"
+              (click)="loadLater()">
+        <mat-icon>expand_more</mat-icon>
+        <span *ngIf="!loadingLater">
+          Load later turns (+{{ pageStep < laterCount ? pageStep : laterCount }} · {{ laterCount }} later)
+        </span>
+        <span *ngIf="loadingLater">Loading later turns…</span>
+      </button>
+    </div>
+  </div>
+</div>

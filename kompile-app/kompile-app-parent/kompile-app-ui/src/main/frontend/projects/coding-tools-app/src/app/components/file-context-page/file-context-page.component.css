@@ -1,0 +1,225 @@
+.fcp-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 20px;
+  max-width: 1500px;
+  margin: 0 auto;
+  color: var(--text-primary, #e6edf3);
+}
+
+.fcp-header {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fcp-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.fcp-title-row h1 {
+  margin: 0;
+  font-size: 20px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fcp-subtitle {
+  font-size: 13px;
+  color: var(--text-secondary, #8b949e);
+}
+
+.fcp-lookup-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fcp-lookup-bar input {
+  flex: 1;
+  min-width: 260px;
+  padding: 8px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, #30363d);
+  background: var(--surface-secondary, #161b22);
+  color: var(--text-primary, #e6edf3);
+  font-family: 'Source Code Pro', monospace;
+  font-size: 12.5px;
+}
+
+.fcp-lookup-bar select {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, #30363d);
+  background: var(--surface-secondary, #161b22);
+  color: var(--text-primary, #e6edf3);
+  font-size: 12.5px;
+}
+
+.fcp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, #30363d);
+  background: var(--surface-secondary, #161b22);
+  color: var(--text-primary, #e6edf3);
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.fcp-btn.primary {
+  background: #238636;
+  border-color: #2ea043;
+  color: #fff;
+}
+
+.fcp-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.fcp-body {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .fcp-body {
+    grid-template-columns: 1fr;
+  }
+}
+
+.fcp-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  position: sticky;
+  top: 12px;
+}
+
+.sidebar-block {
+  background: var(--surface-secondary, #161b22);
+  border: 1px solid var(--border-color, #30363d);
+  border-radius: 8px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sidebar-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary, #8b949e);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.symbol-form {
+  display: flex;
+  gap: 6px;
+}
+
+.symbol-form input,
+.filter-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, #30363d);
+  background: var(--surface-primary, #0d1117);
+  color: var(--text-primary, #e6edf3);
+  font-size: 12px;
+}
+
+.file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 55vh;
+  overflow: auto;
+}
+
+.file-list.compact {
+  max-height: 180px;
+}
+
+.file-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary, #e6edf3);
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+}
+
+.file-item:hover {
+  background: rgba(177, 186, 196, 0.08);
+}
+
+.file-item.selected {
+  background: rgba(88, 166, 255, 0.14);
+  border-color: rgba(88, 166, 255, 0.45);
+}
+
+.file-name {
+  font-family: 'Source Code Pro', monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.file-sub {
+  font-size: 11px;
+  color: var(--text-secondary, #8b949e);
+  word-break: break-all;
+}
+
+.sym-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(88, 166, 255, 0.16);
+  color: #79c0ff;
+}
+
+.file-meta {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  font-size: 11px;
+  color: var(--text-secondary, #8b949e);
+}
+
+.file-meta .add {
+  color: #3fb950;
+  margin-right: 4px;
+}
+
+.file-meta .del {
+  color: #f85149;
+}
+
+.muted {
+  color: var(--text-secondary, #8b949e);
+  font-size: 12px;
+  padding: 6px 2px;
+}
+
+.fcp-main {
+  min-width: 0;
+}

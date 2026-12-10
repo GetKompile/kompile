@@ -84,6 +84,7 @@ import { ModelEvalHistoryComponent } from './components/model-eval-history/model
 import { OptimizeDialogComponent } from './components/optimize-dialog/optimize-dialog.component';
 import { ModelGraphDialogComponent } from './components/model-graph-visualizer/model-graph-visualizer.component';
 import { ServiceConnectionsComponent } from './components/service-connections/service-connections.component';
+import { AppInteropBarComponent } from './components/app-interop-bar/app-interop-bar.component';
 import { StagingSecurityInterceptor } from './services/staging-security.interceptor';
 
 // Routes
@@ -191,7 +192,8 @@ const routes: Routes = [
     MatStepperModule,
     // Standalone components
     VlmModelsComponent,
-    ServiceConnectionsComponent
+    ServiceConnectionsComponent,
+    AppInteropBarComponent
   ],
   providers: [
     {

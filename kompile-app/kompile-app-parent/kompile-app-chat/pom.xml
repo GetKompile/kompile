@@ -190,7 +190,7 @@
              scan the classpath the same way and agree on which module owns which base path. -->
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-web-shared</artifactId>
+            <artifactId>kompile-app-web-kernel</artifactId>
             <version>${project.version}</version>
             <type>test-jar</type>
             <scope>test</scope>
@@ -299,7 +299,7 @@
                                      surface the personas share, plus the subprocess types this
                                      binary self-execs (see SubprocessDispatcher). Referenced in
                                      place rather than copied: one traced config, three images. -->
-                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/../kompile-app-main/src/main/resources/META-INF/native-image/main,${project.basedir}/../kompile-app-main/src/main/resources/META-INF/native-image/ingest,${project.basedir}/../kompile-app-main/src/main/resources/META-INF/native-image/vector,${project.basedir}/../kompile-app-main/src/main/resources/META-INF/native-image/embedding,${project.basedir}/../kompile-app-main/src/main/resources/META-INF/native-image/model-init,${project.basedir}/../kompile-app-main/src/main/resources/META-INF/native-image/graph,${project.basedir}/../kompile-app-main/src/main/resources/META-INF/native-image/subprocess-args-shared</buildArg>
+                                <buildArg>-H:ConfigurationFileDirectories=${project.basedir}/../kompile-app-admin/src/main/resources/META-INF/native-image/main,${project.basedir}/../kompile-app-admin/src/main/resources/META-INF/native-image/ingest,${project.basedir}/../kompile-app-admin/src/main/resources/META-INF/native-image/vector,${project.basedir}/../kompile-app-admin/src/main/resources/META-INF/native-image/embedding,${project.basedir}/../kompile-app-admin/src/main/resources/META-INF/native-image/model-init,${project.basedir}/../kompile-app-admin/src/main/resources/META-INF/native-image/graph,${project.basedir}/../kompile-app-admin/src/main/resources/META-INF/native-image/subprocess-args-shared</buildArg>
                                 <!-- Resource inclusion -->
                                 <buildArg>-H:IncludeResources=static/.*</buildArg>
                                 <buildArg>-H:IncludeResources=application.*</buildArg>

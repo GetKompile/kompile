@@ -1,0 +1,178 @@
+<div class="pr-page">
+  <!-- Header Banner -->
+  <div class="page-header">
+    <div>
+      <h1>Pull Requests &amp; Conversation Reviews</h1>
+      <p class="subtitle">
+        Review agent edits and version-controlled drafts grouped by conversation — backed by the Diff Index.
+      </p>
+    </div>
+    <div class="header-actions">
+      <div class="kpi-strip" *ngIf="stats">
+        <span class="kpi"><strong>{{ stats.totalEntries }}</strong> diffs</span>
+        <span class="kpi"><strong>{{ stats.uniqueFiles }}</strong> files</span>
+        <span class="kpi add">+{{ stats.totalLinesAdded }}</span>
+        <span class="kpi del">-{{ stats.totalLinesRemoved }}</span>
+      </div>
+      <button type="button" class="action-btn" (click)="triggerReindex()" [disabled]="reindexing">
+        <mat-icon>refresh</mat-icon>
+        {{ reindexing ? 'Reindexing…' : 'Reindex Diffs' }}
+      </button>
+    </div>
+  </div>
+
+  <!-- Filter & Sort Bar -->
+  <div class="filter-bar">
+    <div class="search-wrap">
+      <mat-icon>search</mat-icon>
+      <input type="text"
+             [(ngModel)]="query"
+             (ngModelChange)="onQueryChange()"
+             (keyup.enter)="loadConversations()"
+             placeholder="Search by conversation title, UUID, file path, agent, or model…" />
+    </div>
+
+    <select [(ngModel)]="selectedProject" (change)="loadConversations()" aria-label="Project">
+      <option value="">All projects</option>
+      <option *ngFor="let p of projects" [value]="p.projectDirectory">
+        {{ p.projectName || projectLabel(p.projectDirectory) }} ({{ p.entryCount }})
+      </option>
+    </select>
+
+    <select [(ngModel)]="selectedAgent" (change)="loadConversations()" aria-label="Agent">
+      <option value="">All agents</option>
+      <option *ngFor="let a of agents" [value]="a.agent">{{ a.agent }} ({{ a.entryCount }})</option>
+    </select>
+
+    <select [(ngModel)]="selectedSource" (change)="loadConversations()" aria-label="Source">
+      <option value="">All sources</option>
+      <option *ngFor="let s of availableSources" [value]="s">{{ s }}</option>
+    </select>
+
+    <select [(ngModel)]="selectedModel" (change)="loadConversations()" aria-label="Model">
+      <option value="">All models</option>
+      <option *ngFor="let m of models" [value]="m.model">{{ m.model }} ({{ m.entryCount }})</option>
+    </select>
+
+    <label class="toggle-chip" [class.active]="onlyWithDrafts">
+      <input type="checkbox" [(ngModel)]="onlyWithDrafts" (change)="loadConversations()" />
+      <span>Has Drafts</span>
+    </label>
+
+    <div class="sort-group">
+      <select [(ngModel)]="sortBy" (change)="loadConversations()" aria-label="Sort by">
+        <option *ngFor="let opt of sortOptions" [value]="opt.value">Sort: {{ opt.label }}</option>
+      </select>
+      <button type="button" class="icon-toggle" (click)="toggleSortDir()" [matTooltip]="sortDir === 'desc' ? 'Descending' : 'Ascending'">
+        <mat-icon>{{ sortDir === 'desc' ? 'arrow_downward' : 'arrow_upward' }}</mat-icon>
+      </button>
+    </div>
+
+    <button type="button" class="link-btn" (click)="clearFilters()">Reset</button>
+  </div>
+
+  <!-- GitHub PR Box -->
+  <div class="pr-box">
+    <div class="pr-box-header">
+      <button type="button" class="status-tab" [class.active]="selectedStatus === ''" (click)="setStatusFilter('')">
+        <mat-icon>inbox</mat-icon> All ({{ conversations.length }})
+      </button>
+      <button type="button" class="status-tab" [class.active]="selectedStatus === 'OPEN'" (click)="setStatusFilter('OPEN')">
+        <mat-icon class="st-open">merge_type</mat-icon> Open
+      </button>
+      <button type="button" class="status-tab" [class.active]="selectedStatus === 'APPROVED'" (click)="setStatusFilter('APPROVED')">
+        <mat-icon class="st-approved">check_circle</mat-icon> Approved
+      </button>
+      <button type="button" class="status-tab" [class.active]="selectedStatus === 'CHANGES_REQUESTED'" (click)="setStatusFilter('CHANGES_REQUESTED')">
+        <mat-icon class="st-changes">error_outline</mat-icon> Changes Requested
+      </button>
+      <button type="button" class="status-tab" [class.active]="selectedStatus === 'COMMENTED'" (click)="setStatusFilter('COMMENTED')">
+        <mat-icon class="st-commented">chat</mat-icon> Commented
+      </button>
+    </div>
+
+    <div *ngIf="loading" class="state-box">
+      <mat-spinner diameter="28"></mat-spinner>
+      <span>Loading conversations from Diff Index…</span>
+    </div>
+
+    <div *ngIf="!loading && error" class="state-box error">
+      <mat-icon>warning</mat-icon>
+      <span>{{ error }}</span>
+    </div>
+
+    <div *ngIf="!loading && !error && conversations.length === 0" class="state-box empty">
+      <mat-icon>difference</mat-icon>
+      <div>
+        <strong>No conversation diffs match these filters.</strong>
+        <p>Click <em>Reindex Diffs</em> to scan recent coding-agent transcripts and drafts, or clear filters.</p>
+      </div>
+    </div>
+
+    <div *ngIf="!loading && !error && conversations.length > 0" class="pr-rows">
+      <a class="pr-row" *ngFor="let conv of conversations" [routerLink]="['/reviews', conv.sessionId]">
+        <div class="pr-row-icon" [ngClass]="'st-' + conv.reviewStatus.toLowerCase()">
+          <mat-icon [matTooltip]="statusLabel(conv.reviewStatus)">{{ statusIcon(conv.reviewStatus) }}</mat-icon>
+        </div>
+
+        <div class="pr-row-main">
+          <div class="pr-title-line">
+            <span class="pr-title">{{ conv.title }}</span>
+            <span class="pill status-pill" [ngClass]="'st-' + conv.reviewStatus.toLowerCase()">
+              {{ statusLabel(conv.reviewStatus) }}
+            </span>
+            <span class="pill draft-pill" *ngIf="conv.draftCount > 0">
+              <mat-icon>edit_note</mat-icon>
+              {{ conv.draftCount }} {{ conv.draftCount === 1 ? 'draft' : 'drafts' }}
+              <ng-container *ngIf="conv.openDraftCount > 0"> ({{ conv.openDraftCount }} open)</ng-container>
+            </span>
+            <span class="pill model-pill" *ngFor="let m of conv.models.slice(0, 2)">{{ m }}</span>
+          </div>
+
+          <div class="pr-meta-line">
+            <span class="session-code"
+                  [matTooltip]="'Copy UUID: ' + conv.sessionId"
+                  (click)="copySessionId($event, conv.sessionId)">#{{ shortId(conv.sessionId) }}</span>
+            <span *ngIf="conv.agent">by <strong>{{ conv.agent }}</strong></span>
+            <span *ngIf="conv.source" class="source-tag">{{ conv.source }}</span>
+            <span *ngFor="let p of conv.projects.slice(0, 2)" class="proj-tag" [title]="p">
+              <mat-icon>folder_open</mat-icon> {{ projectLabel(p) }}
+            </span>
+            <span *ngIf="conv.lastTimestamp">updated {{ relativeTime(conv.lastTimestamp) }}</span>
+          </div>
+        </div>
+
+        <div class="pr-row-stats">
+          <span class="stat-pill" matTooltip="Files changed / viewed">
+            <mat-icon>description</mat-icon>
+            {{ conv.viewedFileCount }}/{{ conv.fileCount }}
+          </span>
+          <span class="stat-pill" matTooltip="Edits in conversation">
+            <mat-icon>commit</mat-icon>
+            {{ conv.diffCount }}
+          </span>
+          <span class="stat-pill" *ngIf="(conv.buildCount || 0) > 0"
+                [style.color]="(conv.failedBuildCount || 0) > 0 ? '#cf222e' : null"
+                [matTooltip]="conv.buildCount + ' builds (' + (conv.failedBuildCount || 0) + ' failed)'">
+            <mat-icon>build</mat-icon>
+            {{ conv.buildCount }}
+          </span>
+          <span class="stat-pill" *ngIf="(conv.scriptRunCount || 0) > 0"
+                [style.color]="(conv.failedScriptRunCount || 0) > 0 ? '#cf222e' : null"
+                [matTooltip]="conv.scriptRunCount + ' script runs (' + (conv.failedScriptRunCount || 0) + ' failed)'">
+            <mat-icon>terminal</mat-icon>
+            {{ conv.scriptRunCount }}
+          </span>
+          <span class="stat-pill comments" *ngIf="conv.commentCount > 0" matTooltip="Review comments">
+            <mat-icon>chat_bubble_outline</mat-icon>
+            {{ conv.commentCount }}
+          </span>
+          <span class="diffstat">
+            <span class="add">+{{ conv.linesAdded }}</span>
+            <span class="del">-{{ conv.linesRemoved }}</span>
+          </span>
+        </div>
+      </a>
+    </div>
+  </div>
+</div>

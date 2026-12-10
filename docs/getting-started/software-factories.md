@@ -105,7 +105,9 @@ Inside chat, run the interactive numbered wizards — or just ask your agent to 
 
 ## Where to go next
 
+- **[Worked Examples: 24/7 Federated Software Factory](./worked-examples.md#example-3-247-federated-software-factory)** — concrete two-machine run with `multi_task`, `draft`, fail-closed `lsp`, `quorum_task`, and `/diffs`
 - **[Hands-On Guide to Subagents](./subagent-walkthrough.md)** — run parallel `multi_task` workers and `quorum_task` code reviews
+- **[Connecting Channels (Telegram, Slack, Discord, WhatsApp, Email)](./channel-walkthroughs.md)** — steer agents and receive allowlisted build/review notifications directly from team messaging apps
 - **[Connecting Peers & Remote Storage](./peer-walkthroughs.md)** — pair workstations, share team memories/skills, and offload work across machines
 - **[Coding Tools Overview](/coding/)** — dive into Local Code Index, LSP checks, Draft Workflow, Diff Index, and Test Milestones
 - **[Customizing the Harness With an Agent](./customize-harness-with-agent.md)** — tailor Enforcer, Judge, hooks, and resource policies interactively

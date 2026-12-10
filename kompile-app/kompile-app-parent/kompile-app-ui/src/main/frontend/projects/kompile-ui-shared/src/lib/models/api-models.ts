@@ -3673,6 +3673,9 @@ export interface LocalAgentChatRequest {
   /** Search type for graph RAG: LOCAL or GLOBAL */
   graphRagSearchType?: string;
 
+  /** Fact sheet scope for graph-grounded chat turns */
+  factSheetId?: number;
+
   /** Conversation ID for graph RAG entity tracking */
   graphRagConversationId?: string;
 

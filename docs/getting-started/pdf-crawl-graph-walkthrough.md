@@ -96,6 +96,9 @@ Once the preview looks right, tell the agent to run the real crawl:
 - **`<project>/data/crawls/`** — extracted markdown, chunks, lexical/dense search index, and job history.
 - **`<project>/.kompile/graph.kgraph`** — self-contained project knowledge graph (`COMPACT_V3`) holding entities, relationships, source provenance, subjective-logic opinions, and learned weights.
 
+> [!TIP]
+> **Want to inspect this `.kgraph` visually?** Run `kompile web --app ci` to launch **[Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)**, open **`/#/kgraph`** to filter ambiguous fuzzy types or conflicted claims and click **Activate** workspace-wide, or use **`/#/fact-sheets`** to add more uploads, URLs, or live connectors with real-time SSE updates.
+
 ---
 
 ## Part 2: Remote Runtime PDF Crawl (`kompile-app`)

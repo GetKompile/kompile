@@ -307,6 +307,162 @@
 
 .empty-note { color: var(--text-tertiary); font-size: var(--font-size-sm); }
 
+.source-mode-toggle {
+  width: 100%;
+  margin-bottom: var(--spacing-2);
+}
+.source-mode-toggle mat-button-toggle {
+  flex: 1;
+}
+
+/* ── bottom timeline & learning curves strip ──────────────────────────────── */
+
+.sim-timeline-strip {
+  display: flex;
+  align-items: stretch;
+  gap: var(--spacing-3);
+  flex-wrap: wrap;
+  padding: var(--spacing-2) var(--spacing-3);
+  border-top: 1px solid var(--border-color);
+  background: var(--bg-surface-elevated);
+}
+
+.timeline-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+  margin-bottom: 4px;
+}
+
+.timeline-metrics-col { flex: 0 1 220px; }
+.timeline-kpis {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.timeline-chart-col { flex: 1 1 220px; min-width: 180px; }
+.f1-sparkline {
+  width: 100%;
+  height: 56px;
+  display: block;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+}
+.spark-axis { stroke: var(--border-color); stroke-width: 1; }
+.spark-grid { stroke: var(--border-color); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.6; }
+.spark-line { fill: none; stroke: var(--color-primary, #4f46e5); stroke-width: 2; }
+.spark-dot { fill: var(--color-primary, #4f46e5); cursor: pointer; }
+
+.timeline-cal-col { flex: 1 1 200px; min-width: 180px; }
+.cal-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  height: 56px;
+  padding: 4px 6px 0;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+}
+.cal-bucket {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  height: 100%;
+}
+.cal-bar-pair {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+}
+.cal-bar {
+  width: 8px;
+  min-height: 2px;
+  border-radius: 2px 2px 0 0;
+}
+.cal-bar.conf { background: rgba(99, 102, 241, 0.45); }
+.cal-bar.acc { background: hsl(var(--success-hue, 142), 65%, 42%); }
+.cal-label { font-size: 9px; color: var(--text-tertiary); white-space: nowrap; }
+
+/* ── interactive learned facts inspector ─────────────────────────────────── */
+
+.fact-hint {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-bottom: 6px;
+}
+.fact-list {
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fact-row-btn {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 4px 6px;
+  text-align: left;
+  font: inherit;
+}
+.fact-row-btn:hover { background: var(--bg-surface-elevated); }
+.fact-row-btn.selected {
+  background: rgba(99, 102, 241, 0.12);
+  border-color: rgba(99, 102, 241, 0.35);
+}
+.fact-explain-drawer {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface-elevated);
+}
+.fact-explain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.fact-explain-head code {
+  font-size: 11px;
+  word-break: break-all;
+}
+.mini-qa-btn {
+  line-height: 24px !important;
+  min-height: 26px !important;
+  padding: 0 8px !important;
+  font-size: 11px !important;
+  flex-shrink: 0;
+}
+.fact-explain-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.fact-explain-summary {
+  margin: 0 0 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
 @media (max-width: 1400px) {
   .sim-layout { grid-template-columns: 280px 1fr 320px; }
 }

@@ -83,8 +83,8 @@ public class DynamicToolManager {
                 Set.of("webfetch", "websearch", "browser")));
 
         GROUPS.put("integrations", new ToolGroup("integrations",
-                "Provider login, channel delivery, harness detection/install, onboarding, unified harness sources (peers + blob stores), encrypted CLI peer sync, federated search, and agent messaging",
-                Set.of("channel", "peer", "sources", "blob_store", "harness_manager", "onboarding")));
+                "External integration status/setup, provider login, channel delivery, harness detection/install, onboarding, unified harness sources (peers + blob stores), encrypted CLI peer sync, federated search, and agent messaging",
+                Set.of("integrations", "channel", "peer", "sources", "blob_store", "harness_manager", "onboarding")));
 
         GROUPS.put("process", new ToolGroup("process",
                 "Background processes, subprocess memory watchdog, result polling, server control, process mining, and agent coordination",

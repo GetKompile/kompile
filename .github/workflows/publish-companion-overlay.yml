@@ -1,7 +1,7 @@
 name: Publish Companion Overlay
 
 # Reusable build-and-publish pipeline for standalone Kompile companion overlays
-# (crawl-manager, model-staging, pipeline-serving, local-runtime, contextual-intelligence).
+# (crawl-manager, model-staging, pipeline-serving, local-runtime, contextual-intelligence, coding-tools).
 #
 # Delegates compilation, packaging, and archive smoke verification to the canonical
 # build-java-distributions.yml workflow, uploads the verified archives + .sha256 checksums
@@ -11,7 +11,7 @@ on:
   workflow_call:
     inputs:
       component:
-        description: Companion overlay to build and publish (crawl-manager, model-staging, pipeline-serving, local-runtime, contextual-intelligence)
+        description: Companion overlay to build and publish (crawl-manager, model-staging, pipeline-serving, local-runtime, contextual-intelligence, coding-tools)
         required: true
         type: string
       release_tag:
@@ -19,7 +19,7 @@ on:
         type: string
         default: ''
       platforms:
-        description: Comma-separated platform ids (defaults to any for contextual-intelligence, or linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64)
+        description: Comma-separated platform ids (defaults to any for contextual-intelligence/coding-tools, or linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64)
         type: string
         default: ''
       backend_profile:
@@ -67,6 +67,7 @@ on:
           - pipeline-serving
           - local-runtime
           - contextual-intelligence
+          - coding-tools
         default: crawl-manager
       release_tag:
         description: Target GitHub Release tag (e.g. v0.1.0-rc.3). Leave blank to attach to the latest v* release.
@@ -145,7 +146,7 @@ jobs:
         run: |
           set -euo pipefail
           case "${INPUT_COMPONENT}" in
-            crawl-manager|model-staging|pipeline-serving|local-runtime|contextual-intelligence) ;;
+            crawl-manager|model-staging|pipeline-serving|local-runtime|contextual-intelligence|coding-tools) ;;
             *) echo "ERROR: unsupported companion component: ${INPUT_COMPONENT}" >&2; exit 2 ;;
           esac
 
@@ -165,7 +166,7 @@ jobs:
 
           PLATFORMS="${INPUT_PLATFORMS//[[:space:]]/}"
           if [ -z "${PLATFORMS}" ]; then
-            if [ "${INPUT_COMPONENT}" = "contextual-intelligence" ]; then
+            if [ "${INPUT_COMPONENT}" = "contextual-intelligence" ] || [ "${INPUT_COMPONENT}" = "coding-tools" ]; then
               PLATFORMS="any"
             else
               PLATFORMS="linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64"

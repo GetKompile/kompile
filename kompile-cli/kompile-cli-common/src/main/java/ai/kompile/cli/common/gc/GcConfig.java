@@ -46,6 +46,7 @@ public final class GcConfig {
     public static final long DEFAULT_AUX_MAX_AGE_DAYS = 30;
     public static final int DEFAULT_MEMORY_BACKUPS_KEEP = 5;
     public static final int DEFAULT_LIB_BACKUPS_KEEP = 2;
+    public static final int DEFAULT_NATIVE_LIBS_KEEP = 1;
 
     private static final Logger log = LoggerFactory.getLogger(GcConfig.class);
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
@@ -64,6 +65,8 @@ public final class GcConfig {
     public int memoryBackupsKeep = DEFAULT_MEMORY_BACKUPS_KEEP;
     /** Number of newest deploy jar backups to retain per artifact in {@code backups/lib/}; 0 disables pruning. */
     public int libBackupsKeep = DEFAULT_LIB_BACKUPS_KEEP;
+    /** Number of newest extracted {@code classpath-*} native library caches to retain per platform; 0 disables pruning. */
+    public int nativeLibsKeep = DEFAULT_NATIVE_LIBS_KEEP;
     /** Whether CLI startup runs a 24h rate-limited reversible archive+pack pass for idle unpinned chats (opt-in; off by default). */
     public boolean autoArchiveAtStartup = false;
 
@@ -80,6 +83,7 @@ public final class GcConfig {
                 .auxMaxAgeDays(auxMaxAgeDays)
                 .memoryBackupsKeep(memoryBackupsKeep)
                 .libBackupsKeep(libBackupsKeep)
+                .nativeLibsKeep(nativeLibsKeep)
                 .build();
     }
 

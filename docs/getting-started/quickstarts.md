@@ -1,6 +1,6 @@
 # Quickstarts by Audience
 
-Pick the guide that matches the coding agents or model providers you want to wire into your federated Kompile runtime. Mix a wide variety of agents across your team's **[24/7 Software Factory](./software-factories.md)** or **[Data Wrangling & SKU Logistics](./data-wrangling-and-logistics.md)** pipelines — every path starts from the same one-command install and gives you Kompile's managed [MCP tools](../mcp/tools.md), [Persistent Memory](../concepts/memory.md), [The Enforcer](../concepts/enforcer.md), [The Judge](../concepts/judge.md), [Subagent orchestration](../concepts/subagents.md), and [Cost & Quota Tracking](../concepts/cost-estimation.md) across both the terminal (`kompile chat`) and browser ([CLI vs. Web Harness](./cli-vs-web.md)).
+Pick the guide that matches the coding agents or model providers you want to wire into your federated Kompile runtime. Mix a wide variety of agents across your team's **[24/7 Software Factory](./software-factories.md)** or **[Data Wrangling & Messy Catalogs](./data-wrangling-and-logistics.md)** pipelines — every path starts from the same one-command install and gives you Kompile's managed [MCP tools](../mcp/tools.md), [Persistent Memory](../concepts/memory.md), [The Enforcer](../concepts/enforcer.md), [The Judge](../concepts/judge.md), [Subagent orchestration](../concepts/subagents.md), and [Cost & Quota Tracking](../concepts/cost-estimation.md) across both the terminal (`kompile chat`) and browser ([CLI vs. Web Harness](./cli-vs-web.md)).
 
 ## Install Kompile first (all audiences)
 

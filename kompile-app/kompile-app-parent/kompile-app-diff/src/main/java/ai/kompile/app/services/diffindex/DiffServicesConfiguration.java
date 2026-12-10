@@ -34,6 +34,11 @@ public class DiffServicesConfiguration {
 
     static class AsyncDiffIndexService extends DiffIndexService {
         @Override
+        public void init() {
+            initNonBlockingIfCold();
+        }
+
+        @Override
         @Async
         public void reindexAll() {
             super.reindexAll();

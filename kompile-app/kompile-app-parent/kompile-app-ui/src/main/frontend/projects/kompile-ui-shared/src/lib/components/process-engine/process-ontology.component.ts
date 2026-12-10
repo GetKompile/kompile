@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, EventEmitter, Input, OnChanges, OnDestroy, OnInit, Optional, Output, SimpleChanges } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { MatIconModule } from '@angular/material/icon';
@@ -34,16 +34,19 @@ import {
   ProcessEngineService,
   OntologySchema,
   EntityTypeDefinition,
+  RelationshipTypeDefinition,
+  FieldDefinition,
   DeriveOntologyRequest,
   OntologyCandidatesResponse,
   DerivationJob
 } from '../../services/process-engine.service';
+import { GraphOntologyService } from '../../services/graph-ontology.service';
 import { FactSheetService } from '../../services/fact-sheet.service';
 import { FactSheet } from '../../models/api-models';
 import { GraphExtractionService, ModelProvider, ModelInfo } from '../../services/graph-extraction.service';
 import { JobLogViewerComponent } from '../../components/job-history/job-log-viewer/job-log-viewer.component';
 
-type ViewMode = 'list' | 'create' | 'detail' | 'derivePrompt' | 'deriveWizard' | 'review' | 'generating';
+type ViewMode = 'list' | 'create' | 'edit' | 'detail' | 'derivePrompt' | 'deriveWizard' | 'review' | 'generating';
 
 @Component({
   standalone: true,
@@ -61,16 +64,16 @@ type ViewMode = 'list' | 'create' | 'detail' | 'derivePrompt' | 'deriveWizard' |
       <!-- Toolbar -->
       <div class="section-toolbar">
         <button mat-raised-button color="primary" (click)="startCreate()" *ngIf="viewMode === 'list'">
-          <mat-icon>add</mat-icon> New Ontology
+          <mat-icon>add</mat-icon> New Type Schema
         </button>
         <button mat-stroked-button color="primary" (click)="openDerivePrompt()" *ngIf="viewMode === 'list'">
-          <mat-icon>auto_awesome</mat-icon> Derive (AI Prompt)
+          <mat-icon>auto_awesome</mat-icon> Auto-Detect (AI Prompt)
         </button>
         <button mat-stroked-button (click)="openDeriveWizard()" *ngIf="viewMode === 'list'">
-          <mat-icon>auto_fix_high</mat-icon> Derive (Wizard)
+          <mat-icon>auto_fix_high</mat-icon> Auto-Detect (Guided Wizard)
         </button>
         <button mat-button (click)="viewMode = 'list'" *ngIf="viewMode !== 'list' && viewMode !== 'generating'">
-          <mat-icon>arrow_back</mat-icon> Back to List
+          <mat-icon>arrow_back</mat-icon> Back to Schemas
         </button>
         <button mat-icon-button (click)="loadOntologies()" matTooltip="Refresh" *ngIf="viewMode === 'list'">
           <mat-icon>refresh</mat-icon>
@@ -81,12 +84,12 @@ type ViewMode = 'list' | 'create' | 'detail' | 'derivePrompt' | 'deriveWizard' |
       <div *ngIf="viewMode === 'list'" class="list-view">
         <div *ngIf="ontologies.length === 0" class="empty-state">
           <mat-icon class="empty-icon">schema</mat-icon>
-          <p>No ontology schemas found</p>
+          <p>No type schemas created yet</p>
           <button mat-raised-button color="primary" (click)="startCreate()">
-            <mat-icon>add</mat-icon> Create First Ontology
+            <mat-icon>add</mat-icon> Build Your First Schema Visually
           </button>
           <button mat-stroked-button color="primary" (click)="openDeriveWizard()" class="empty-derive-btn">
-            <mat-icon>auto_fix_high</mat-icon> Derive from a Fact Sheet
+            <mat-icon>auto_fix_high</mat-icon> Auto-Detect from a Graph
           </button>
         </div>
 
@@ -106,31 +109,171 @@ type ViewMode = 'list' | 'create' | 'detail' | 'derivePrompt' | 'deriveWizard' |
                 <span>{{ ont.entityTypes?.length || 0 }} entity types</span>
               </div>
               <div class="stat">
+                <mat-icon>share</mat-icon>
+                <span>{{ ont.relationshipTypes?.length || 0 }} links</span>
+              </div>
+              <div class="stat">
                 <mat-icon>rule</mat-icon>
                 <span>{{ countRules(ont) }} rules</span>
               </div>
             </div>
-            <div class="card-id" *ngIf="ont.id" [title]="'Ontology ID: ' + ont.id">ID: {{ ont.id | slice:0:8 }}…</div>
+            <div class="card-footer-actions" (click)="$event.stopPropagation()">
+              <button mat-stroked-button (click)="startEdit(ont)">
+                <mat-icon>edit</mat-icon> Edit Types
+              </button>
+              <button mat-raised-button color="primary" *ngIf="factSheetId != null && ont.id"
+                      (click)="activateOnGraph(ont)" [disabled]="activatingId === ont.id">
+                <mat-icon>link</mat-icon> {{ activatingId === ont.id ? 'Activating…' : 'Activate on Graph' }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- Create View -->
-      <div *ngIf="viewMode === 'create'" class="create-view">
-        <h3>Create Ontology Schema</h3>
-        <p class="hint">Paste a valid ontology JSON object below. It must include at least a <code>name</code> field.</p>
+      <!-- Visual Create / Edit Schema Builder View -->
+      <div *ngIf="viewMode === 'create' || viewMode === 'edit'" class="create-view">
+        <div class="builder-header-row">
+          <div>
+            <h3>{{ viewMode === 'edit' ? 'Edit Type Schema' : 'Create Type Schema' }}</h3>
+            <p class="hint">Define entity types, optional parent types ("is a"), fields, and relationships visually — no OWL or JSON required.</p>
+          </div>
+          <button mat-stroked-button type="button" (click)="toggleEditorRawJson()">
+            <mat-icon>{{ editorRawJsonMode ? 'view_agenda' : 'code' }}</mat-icon>
+            {{ editorRawJsonMode ? 'Visual Builder' : 'Advanced: Raw JSON' }}
+          </button>
+        </div>
 
-        <mat-form-field appearance="outline" class="full-width">
-          <mat-label>Ontology JSON</mat-label>
-          <textarea matInput [(ngModel)]="createJson" rows="24" class="json-editor"
-                    placeholder='{"name": "my-ontology", "entityTypes": [...], "globalRules": [...]}'>
-          </textarea>
-        </mat-form-field>
+        <!-- Visual mode -->
+        <ng-container *ngIf="!editorRawJsonMode">
+          <mat-form-field appearance="outline" class="full-width">
+            <mat-label>Schema name</mat-label>
+            <input matInput [(ngModel)]="editorSchema.name" placeholder="e.g. Company Knowledge Schema">
+          </mat-form-field>
+
+          <!-- Entity Types Builder -->
+          <div class="builder-section-head">
+            <h4><mat-icon>category</mat-icon> Entity Types ({{ editorSchema.entityTypes?.length || 0 }})</h4>
+            <button mat-stroked-button color="primary" type="button" (click)="addEditorEntityType()">
+              <mat-icon>add</mat-icon> Add Entity Type
+            </button>
+          </div>
+
+          <div *ngIf="!editorSchema.entityTypes?.length" class="empty-sub">
+            No entity types yet — click <strong>Add Entity Type</strong> to add one (e.g. Person, Organization, Project).
+          </div>
+
+          <div *ngFor="let et of editorSchema.entityTypes; let i = index" class="builder-card">
+            <div class="builder-card-row">
+              <mat-form-field appearance="outline" class="bf-field">
+                <mat-label>Type name *</mat-label>
+                <input matInput [(ngModel)]="et.name" placeholder="e.g. Person">
+              </mat-form-field>
+              <mat-form-field appearance="outline" class="bf-field">
+                <mat-label>Parent type (optional — "is a")</mat-label>
+                <input matInput [(ngModel)]="et.parentType" list="builder-type-names" placeholder="e.g. Actor">
+              </mat-form-field>
+              <mat-form-field appearance="outline" class="bf-field-sm">
+                <mat-label>Kind</mat-label>
+                <mat-select [(ngModel)]="et.classification">
+                  <mat-option *ngFor="let c of classificationOptions" [value]="c">{{ c }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+              <button mat-icon-button color="warn" type="button" (click)="removeEditorEntityType(i)" matTooltip="Remove entity type">
+                <mat-icon>delete</mat-icon>
+              </button>
+            </div>
+            <mat-form-field appearance="outline" class="full-width">
+              <mat-label>Description (optional)</mat-label>
+              <input matInput [(ngModel)]="et.description" placeholder="Short plain-English description of this type">
+            </mat-form-field>
+
+            <!-- Fields sub-editor -->
+            <div class="builder-fields-block">
+              <div class="builder-subhead">
+                <span>Fields ({{ et.fields?.length || 0 }})</span>
+                <button mat-button color="primary" type="button" (click)="addEditorField(et)">
+                  <mat-icon>add</mat-icon> Add Field
+                </button>
+              </div>
+              <div *ngFor="let f of et.fields; let fi = index" class="builder-field-row">
+                <mat-form-field appearance="outline" class="bf-field">
+                  <mat-label>Field name</mat-label>
+                  <input matInput [(ngModel)]="f.name" placeholder="e.g. email">
+                </mat-form-field>
+                <mat-form-field appearance="outline" class="bf-field-sm">
+                  <mat-label>Data type</mat-label>
+                  <mat-select [(ngModel)]="f.type">
+                    <mat-option *ngFor="let ft of fieldTypeOptions" [value]="ft">{{ ft }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-checkbox [(ngModel)]="f.required">Required</mat-checkbox>
+                <button mat-icon-button color="warn" type="button" (click)="removeEditorField(et, fi)" matTooltip="Remove field">
+                  <mat-icon>close</mat-icon>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <datalist id="builder-type-names">
+            <option *ngFor="let et of editorSchema.entityTypes" [value]="et.name"></option>
+          </datalist>
+
+          <!-- Relationships Builder -->
+          <div class="builder-section-head">
+            <h4><mat-icon>share</mat-icon> Allowed Relationships ({{ editorSchema.relationshipTypes?.length || 0 }})</h4>
+            <button mat-stroked-button color="primary" type="button" (click)="addEditorRelationship()">
+              <mat-icon>add_link</mat-icon> Add Relationship
+            </button>
+          </div>
+
+          <div *ngIf="!editorSchema.relationshipTypes?.length" class="empty-sub">
+            No relationships yet — define how your entity types connect (e.g. Person → WORKS_FOR → Organization).
+          </div>
+
+          <div *ngFor="let rt of editorSchema.relationshipTypes; let ri = index" class="builder-card">
+            <div class="builder-card-row">
+              <mat-form-field appearance="outline" class="bf-field">
+                <mat-label>Source type *</mat-label>
+                <input matInput [(ngModel)]="rt.sourceEntityType" list="builder-type-names" placeholder="e.g. Person">
+              </mat-form-field>
+              <mat-form-field appearance="outline" class="bf-field">
+                <mat-label>Relationship name *</mat-label>
+                <input matInput [(ngModel)]="rt.type" placeholder="e.g. WORKS_FOR">
+              </mat-form-field>
+              <mat-form-field appearance="outline" class="bf-field">
+                <mat-label>Target type *</mat-label>
+                <input matInput [(ngModel)]="rt.targetEntityType" list="builder-type-names" placeholder="e.g. Organization">
+              </mat-form-field>
+              <mat-checkbox [(ngModel)]="rt.transitive"
+                            matTooltip="If A links to B and B links to C, infer A links to C">
+                Chains across hops
+              </mat-checkbox>
+              <button mat-icon-button color="warn" type="button" (click)="removeEditorRelationship(ri)" matTooltip="Remove relationship">
+                <mat-icon>delete</mat-icon>
+              </button>
+            </div>
+          </div>
+        </ng-container>
+
+        <!-- Raw JSON mode -->
+        <ng-container *ngIf="editorRawJsonMode">
+          <p class="hint">Edit the full schema JSON directly. It must include at least a <code>name</code> field.</p>
+          <mat-form-field appearance="outline" class="full-width">
+            <mat-label>Schema JSON</mat-label>
+            <textarea matInput [(ngModel)]="createJson" rows="22" class="json-editor"
+                      placeholder='{"name": "my-schema", "entityTypes": [...], "relationshipTypes": [...]}'>
+            </textarea>
+          </mat-form-field>
+        </ng-container>
 
         <div class="editor-actions">
           <button mat-button (click)="viewMode = 'list'">Cancel</button>
-          <button mat-raised-button color="primary" (click)="createOntology()" [disabled]="saving || !createJson.trim()">
-            <mat-icon>save</mat-icon> {{ saving ? 'Saving...' : 'Create' }}
+          <button mat-stroked-button color="primary" (click)="saveEditorSchema(false)" [disabled]="saving || !canSaveEditor()">
+            <mat-icon>save</mat-icon> {{ saving ? 'Saving…' : (viewMode === 'edit' ? 'Save New Version' : 'Save Schema') }}
+          </button>
+          <button mat-raised-button color="primary" *ngIf="factSheetId != null"
+                  (click)="saveEditorSchema(true)" [disabled]="saving || !canSaveEditor()">
+            <mat-icon>check_circle</mat-icon> {{ saving ? 'Saving…' : 'Save & Activate on Graph' }}
           </button>
         </div>
       </div>
@@ -404,8 +547,12 @@ type ViewMode = 'list' | 'create' | 'detail' | 'derivePrompt' | 'deriveWizard' |
 
         <div class="editor-actions">
           <button mat-button (click)="viewMode = 'list'">Discard</button>
-          <button mat-raised-button color="primary" (click)="saveDraft()" [disabled]="saving || !draftJson.trim()">
-            <mat-icon>save</mat-icon> {{ saving ? 'Saving…' : 'Save Ontology' }}
+          <button mat-stroked-button color="primary" (click)="saveDraft(false)" [disabled]="saving || !draftJson.trim()">
+            <mat-icon>save</mat-icon> {{ saving ? 'Saving…' : 'Save Schema' }}
+          </button>
+          <button mat-raised-button color="primary" *ngIf="factSheetId != null"
+                  (click)="saveDraft(true)" [disabled]="saving || !draftJson.trim()">
+            <mat-icon>check_circle</mat-icon> {{ saving ? 'Saving…' : 'Save & Activate on Graph' }}
           </button>
         </div>
       </div>
@@ -417,6 +564,15 @@ type ViewMode = 'list' | 'create' | 'detail' | 'derivePrompt' | 'deriveWizard' |
           <div>
             <h3>{{ selectedOntology.name }}</h3>
             <span class="detail-version">Version {{ selectedOntology.version || 1 }}</span>
+          </div>
+          <div class="detail-header-actions">
+            <button mat-stroked-button (click)="startEdit(selectedOntology)">
+              <mat-icon>edit</mat-icon> Edit Types
+            </button>
+            <button mat-raised-button color="primary" *ngIf="factSheetId != null && selectedOntology.id"
+                    (click)="activateOnGraph(selectedOntology)" [disabled]="activatingId === selectedOntology.id">
+              <mat-icon>link</mat-icon> {{ activatingId === selectedOntology.id ? 'Activating…' : 'Activate on Current Graph' }}
+            </button>
           </div>
         </div>
 
@@ -436,8 +592,8 @@ type ViewMode = 'list' | 'create' | 'detail' | 'derivePrompt' | 'deriveWizard' |
                 <span *ngIf="et.classification"
                       style="display:inline-block;padding:1px 7px;border-radius:8px;background:rgba(102,126,234,0.15);font-size:11px;margin-right:8px;">{{ et.classification }}</span>
                 <span *ngIf="et.parentType"
-                      matTooltip="is-a (OWL subClassOf) parent type"
-                      style="display:inline-block;padding:1px 7px;border-radius:8px;background:rgba(118,75,162,0.18);font-size:11px;margin-right:8px;">⊑ {{ et.parentType }}</span>
+                      matTooltip="Broader parent type this type inherits from"
+                      style="display:inline-block;padding:1px 7px;border-radius:8px;background:rgba(118,75,162,0.18);font-size:11px;margin-right:8px;">is a {{ et.parentType }}</span>
                 <span *ngIf="et.confidence && et.confidence > 0" class="conf-badge">{{ (et.confidence * 100).toFixed(0) }}% conf.</span>
                 {{ et.fields?.length || 0 }} fields &bull; {{ et.rules?.length || 0 }} rules
               </mat-panel-description>
@@ -547,7 +703,7 @@ type ViewMode = 'list' | 'create' | 'detail' | 'derivePrompt' | 'deriveWizard' |
                 </mat-chip-set>
                 <mat-chip-set *ngIf="rt.transitive">
                   <mat-chip class="chip-pk"
-                            matTooltip="owl:TransitiveProperty — has-a / part-of closure (A→B, B→C ⇒ A→C)">transitive</mat-chip>
+                            matTooltip="Chained relationship: if A links to B and B links to C, then A links to C">chains across hops</mat-chip>
                 </mat-chip-set>
               </div>
               <div class="rel-route">
@@ -753,16 +909,38 @@ type ViewMode = 'list' | 'create' | 'detail' | 'derivePrompt' | 'deriveWizard' |
     .rel-entity { color: #e0e0e0; }
     .rel-arrow-icon { font-size: 16px; width: 16px; height: 16px; color: #666; }
     .rel-desc { font-size: 11px; color: #888; }
+    .card-footer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(128,128,128,0.15); }
+    .detail-header-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+    .builder-header-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+    .builder-section-head { display: flex; justify-content: space-between; align-items: center; margin: 16px 0 8px; }
+    .builder-section-head h4 { margin: 0; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+    .builder-card { border: 1px solid rgba(128,128,128,0.25); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: rgba(128,128,128,0.04); }
+    .builder-card-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .bf-field { flex: 1 1 170px; }
+    .bf-field-sm { flex: 0 1 150px; }
+    .builder-fields-block { margin-top: 6px; padding-top: 8px; border-top: 1px dashed rgba(128,128,128,0.25); }
+    .builder-subhead { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+    .builder-field-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   `]
 })
-export class ProcessOntologyComponent implements OnInit, OnDestroy {
+export class ProcessOntologyComponent implements OnInit, OnChanges, OnDestroy {
+  @Input() factSheetId: number | null = null;
+  @Input() focusSchemaId: string | null = null;
+  @Output() schemaChanged = new EventEmitter<void>();
+
   viewMode: ViewMode = 'list';
   ontologies: OntologySchema[] = [];
   selectedOntology: OntologySchema | null = null;
   createJson = '';
+  editorRawJsonMode = false;
+  editorSchema: OntologySchema = { name: '', entityTypes: [], relationshipTypes: [] };
+  editingSchemaId: string | null = null;
+  activatingId: string | null = null;
   saving = false;
   validating = false;
   validationResults: Record<string, any[]> = {};
+
+  readonly fieldTypeOptions = ['STRING', 'NUMBER', 'INTEGER', 'BOOLEAN', 'DATE', 'ENUM'];
 
   // ── Derivation: shared ──────────────────────────────────────────────────────
   readonly classificationOptions = ['REFERENCE', 'TRANSACTIONAL', 'PATTERN', 'CONTROL', 'METRIC', 'ACTOR'];
@@ -802,11 +980,21 @@ export class ProcessOntologyComponent implements OnInit, OnDestroy {
     private processEngineService: ProcessEngineService,
     private factSheetService: FactSheetService,
     private graphExtractionService: GraphExtractionService,
-    private snackBar: MatSnackBar
+    private snackBar: MatSnackBar,
+    @Optional() private graphOntologyService?: GraphOntologyService
   ) {}
 
   ngOnInit(): void {
     this.loadOntologies();
+  }
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['focusSchemaId'] && this.focusSchemaId) {
+      const match = this.ontologies.find(o => o.id === this.focusSchemaId);
+      if (match) {
+        this.startEdit(match);
+      }
+    }
   }
 
   ngOnDestroy(): void {
@@ -815,14 +1003,200 @@ export class ProcessOntologyComponent implements OnInit, OnDestroy {
 
   loadOntologies(): void {
     this.processEngineService.listOntologies().subscribe({
-      next: (result) => { this.ontologies = result; },
+      next: (result) => {
+        this.ontologies = result || [];
+        if (this.focusSchemaId && this.viewMode === 'list') {
+          const match = this.ontologies.find(o => o.id === this.focusSchemaId);
+          if (match) this.startEdit(match);
+        }
+      },
       error: () => { this.ontologies = []; }
     });
   }
 
   startCreate(): void {
     this.viewMode = 'create';
+    this.editingSchemaId = null;
+    this.editorRawJsonMode = false;
     this.createJson = '';
+    this.editorSchema = {
+      name: '',
+      entityTypes: [{ name: '', classification: 'REFERENCE', description: '', fields: [] }],
+      relationshipTypes: []
+    };
+  }
+
+  startEdit(ont: OntologySchema): void {
+    const load = (schema: OntologySchema) => {
+      this.editingSchemaId = schema.id || null;
+      this.editorRawJsonMode = false;
+      this.editorSchema = {
+        ...schema,
+        entityTypes: (schema.entityTypes || []).map(et => ({
+          ...et,
+          fields: (et.fields || []).map(f => ({ ...f }))
+        })),
+        relationshipTypes: (schema.relationshipTypes || []).map(rt => ({
+          ...rt,
+          type: rt.type || rt.name || ''
+        }))
+      };
+      this.createJson = JSON.stringify(this.editorSchema, null, 2);
+      this.viewMode = 'edit';
+    };
+
+    if (ont.id) {
+      this.processEngineService.getOntology(ont.id, ont.version ?? 1).subscribe({
+        next: (full) => load(full),
+        error: () => load(ont)
+      });
+    } else {
+      load(ont);
+    }
+  }
+
+  toggleEditorRawJson(): void {
+    if (!this.editorRawJsonMode) {
+      this.createJson = JSON.stringify(this.cleanEditorSchema(), null, 2);
+      this.editorRawJsonMode = true;
+    } else {
+      try {
+        const parsed = JSON.parse(this.createJson || '{}') as OntologySchema;
+        this.editorSchema = {
+          ...parsed,
+          name: parsed.name || '',
+          entityTypes: (parsed.entityTypes || []).map(et => ({ ...et, fields: (et.fields || []).map(f => ({ ...f })) })),
+          relationshipTypes: (parsed.relationshipTypes || []).map(rt => ({ ...rt, type: rt.type || rt.name || '' }))
+        };
+        this.editorRawJsonMode = false;
+      } catch {
+        this.snackBar.open('Fix invalid JSON before switching back to visual mode', 'Close', { duration: 3000 });
+      }
+    }
+  }
+
+  addEditorEntityType(): void {
+    this.editorSchema.entityTypes = [
+      ...(this.editorSchema.entityTypes || []),
+      { name: '', classification: 'REFERENCE', description: '', fields: [] }
+    ];
+  }
+
+  removeEditorEntityType(index: number): void {
+    this.editorSchema.entityTypes = (this.editorSchema.entityTypes || []).filter((_, i) => i !== index);
+  }
+
+  addEditorField(et: EntityTypeDefinition): void {
+    et.fields = [...(et.fields || []), { name: '', type: 'STRING', required: false }];
+  }
+
+  removeEditorField(et: EntityTypeDefinition, index: number): void {
+    et.fields = (et.fields || []).filter((_, i) => i !== index);
+  }
+
+  addEditorRelationship(): void {
+    this.editorSchema.relationshipTypes = [
+      ...(this.editorSchema.relationshipTypes || []),
+      { type: '', sourceEntityType: '', targetEntityType: '', transitive: false }
+    ];
+  }
+
+  removeEditorRelationship(index: number): void {
+    this.editorSchema.relationshipTypes = (this.editorSchema.relationshipTypes || []).filter((_, i) => i !== index);
+  }
+
+  canSaveEditor(): boolean {
+    if (this.editorRawJsonMode) {
+      return !!this.createJson.trim();
+    }
+    return !!this.editorSchema.name?.trim();
+  }
+
+  private cleanEditorSchema(): OntologySchema {
+    return {
+      ...this.editorSchema,
+      name: (this.editorSchema.name || '').trim(),
+      entityTypes: (this.editorSchema.entityTypes || [])
+        .filter(et => !!et.name?.trim())
+        .map(et => ({
+          ...et,
+          name: et.name.trim(),
+          parentType: et.parentType?.trim() || undefined,
+          description: et.description?.trim() || undefined,
+          fields: (et.fields || [])
+            .filter((f: FieldDefinition) => !!f.name?.trim())
+            .map((f: FieldDefinition) => ({ ...f, name: f.name.trim() }))
+        })),
+      relationshipTypes: (this.editorSchema.relationshipTypes || [])
+        .filter((rt: RelationshipTypeDefinition) => !!(rt.type || rt.name)?.trim() && !!rt.sourceEntityType?.trim() && !!rt.targetEntityType?.trim())
+        .map((rt: RelationshipTypeDefinition) => ({
+          ...rt,
+          type: (rt.type || rt.name || '').trim(),
+          sourceEntityType: rt.sourceEntityType.trim(),
+          targetEntityType: rt.targetEntityType.trim()
+        }))
+    };
+  }
+
+  saveEditorSchema(activateAfter = false): void {
+    let schema: OntologySchema;
+    if (this.editorRawJsonMode) {
+      try {
+        schema = JSON.parse(this.createJson);
+      } catch {
+        this.snackBar.open('Invalid JSON', 'Close', { duration: 3000 });
+        return;
+      }
+    } else {
+      schema = this.cleanEditorSchema();
+      if (!schema.name) {
+        this.snackBar.open('Enter a schema name first', 'Close', { duration: 3000 });
+        return;
+      }
+    }
+
+    this.saving = true;
+    const req$ = this.viewMode === 'edit' && this.editingSchemaId
+      ? this.processEngineService.updateOntology(this.editingSchemaId, schema)
+      : this.processEngineService.createOntology(schema);
+
+    req$.subscribe({
+      next: (result) => {
+        this.ontologies = [...this.ontologies.filter(o => o.id !== result.id), result];
+        this.saving = false;
+        this.viewMode = 'list';
+        this.schemaChanged.emit();
+        if (activateAfter && result.id && this.factSheetId != null) {
+          this.activateOnGraph(result);
+        } else {
+          this.snackBar.open(
+            this.editingSchemaId ? `Updated "${result.name}" (v${result.version || 1})` : `Created "${result.name}"`,
+            'Close',
+            { duration: 3000 }
+          );
+        }
+      },
+      error: (err) => {
+        this.snackBar.open('Failed to save: ' + (err.error?.message || err.message), 'Close', { duration: 4000 });
+        this.saving = false;
+      }
+    });
+  }
+
+  activateOnGraph(ont: OntologySchema): void {
+    if (!ont.id || this.factSheetId == null || !this.graphOntologyService) return;
+    this.activatingId = ont.id;
+    this.graphOntologyService.bind(this.factSheetId, ont.id, ont.version).subscribe({
+      next: () => {
+        this.activatingId = null;
+        this.snackBar.open(`Activated "${ont.name}" on current graph`, 'OK', { duration: 3000 });
+        this.schemaChanged.emit();
+      },
+      error: (err) => {
+        this.activatingId = null;
+        this.snackBar.open('Activation failed: ' + (err.error?.message || err.message), 'Close', { duration: 4000 });
+      }
+    });
   }
 
   createOntology(): void {
@@ -840,6 +1214,7 @@ export class ProcessOntologyComponent implements OnInit, OnDestroy {
         this.ontologies = [...this.ontologies, result];
         this.saving = false;
         this.viewMode = 'list';
+        this.schemaChanged.emit();
       },
       error: (err) => {
         this.snackBar.open('Failed to create: ' + (err.error?.message || err.message), 'Close', { duration: 4000 });
@@ -909,7 +1284,7 @@ export class ProcessOntologyComponent implements OnInit, OnDestroy {
 
   private defaultPromptForm() {
     return {
-      factSheetId: null as number | null,
+      factSheetId: this.factSheetId as number | null,
       name: '',
       guidance: '',
       maxEntityTypes: 12,
@@ -932,6 +1307,9 @@ export class ProcessOntologyComponent implements OnInit, OnDestroy {
     this.viewMode = 'deriveWizard';
     this.loadFactSheets();
     this.loadModelProviders();
+    if (this.wizardFactSheetId != null) {
+      this.loadCandidates(this.wizardFactSheetId);
+    }
   }
 
   private loadFactSheets(): void {
@@ -978,7 +1356,7 @@ export class ProcessOntologyComponent implements OnInit, OnDestroy {
 
   private resetWizard(): void {
     this.wizardStep = 1;
-    this.wizardFactSheetId = null;
+    this.wizardFactSheetId = this.factSheetId;
     this.wizardName = '';
     this.wizardGuidance = '';
     this.wizardMaxEntityTypes = 12;
@@ -1128,7 +1506,7 @@ export class ProcessOntologyComponent implements OnInit, OnDestroy {
     this.viewMode = 'review';
   }
 
-  saveDraft(): void {
+  saveDraft(activateAfter = false): void {
     let schema: OntologySchema;
     try {
       schema = JSON.parse(this.draftJson);
@@ -1139,11 +1517,16 @@ export class ProcessOntologyComponent implements OnInit, OnDestroy {
     this.saving = true;
     this.processEngineService.createOntology(schema).subscribe({
       next: (result) => {
-        this.snackBar.open('Ontology created: ' + result.name, 'Close', { duration: 3000 });
         this.ontologies = [...this.ontologies, result];
         this.saving = false;
         this.draftSchema = null;
         this.viewMode = 'list';
+        this.schemaChanged.emit();
+        if (activateAfter && result.id && this.factSheetId != null) {
+          this.activateOnGraph(result);
+        } else {
+          this.snackBar.open('Schema created: ' + result.name, 'Close', { duration: 3000 });
+        }
       },
       error: (err) => {
         this.saving = false;

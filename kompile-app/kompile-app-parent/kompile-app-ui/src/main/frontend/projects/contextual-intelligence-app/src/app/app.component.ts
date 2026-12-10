@@ -13,8 +13,12 @@ import { ShellNavItem } from '@shared/components/app-shell/app-shell.component';
 
 /**
  * Contextual Intelligence root (:8083) — dedicated standalone workspace for knowledge graphs,
- * schemas, ontologies, OWL entailment traces, probabilistic/logical reasoning, grounding, and
- * graph audit/simulation.
+ * portable .kgraph archives, schemas, fuzzy types, ontologies, OWL entailment traces,
+ * probabilistic/logical reasoning, grounding, and graph audit/simulation.
+ *
+ * Cross-application peer navigation tabs (Chat / Coding Tools / Crawl Manager) and 1-click
+ * peer launch pills are provided automatically by {@link AppShellComponent} via
+ * {@link AppInteropService}.
  */
 @Component({
   standalone: false,
@@ -24,19 +28,24 @@ import { ShellNavItem } from '@shared/components/app-shell/app-shell.component';
       persona="contextual-intelligence"
       [navItems]="navItems"
       [legacyKeyMap]="legacyKeyMap"
-      [showProjectExplorer]="true">
+      [showProjectExplorer]="false">
+      <div shell-header-actions>
+        <app-ci-community-cta></app-ci-community-cta>
+      </div>
     </app-shell>
+    <app-ci-live-refresh-bar></app-ci-live-refresh-bar>
   `
 })
 export class AppComponent {
   readonly navItems: ShellNavItem[] = [
-    { label: 'Ask & QA',    route: '/ask',         icon: 'question_answer' },
-    { label: 'Explore',     route: '/explore',     icon: 'hub' },
-    { label: 'Build',       route: '/build',       icon: 'tune' },
-    { label: 'Ontology',    route: '/ontology',    icon: 'schema' },
-    { label: 'Reasoning',   route: '/reasoning',   icon: 'psychology' },
-    { label: 'Audit',       route: '/audit',       icon: 'fact_check' },
-    { label: 'Fact Sheets', route: '/fact-sheets', icon: 'description' }
+    { label: 'Explore',     shortLabel: 'Explore',  route: '/explore',     icon: 'hub' },
+    { label: '.kgraph',     shortLabel: '.kgraph',  route: '/kgraph',      icon: 'scatter_plot' },
+    { label: 'Ask & QA',    shortLabel: 'Ask',      route: '/ask',         icon: 'question_answer' },
+    { label: 'Build',       shortLabel: 'Build',    route: '/build',       icon: 'tune' },
+    { label: 'Ontology',    shortLabel: 'Ontology', route: '/ontology',    icon: 'schema' },
+    { label: 'Reasoning',   shortLabel: 'Reason',   route: '/reasoning',   icon: 'psychology' },
+    { label: 'Audit',       shortLabel: 'Audit',    route: '/audit',       icon: 'fact_check' },
+    { label: 'Fact Sheets', shortLabel: 'Sheets',   route: '/fact-sheets', icon: 'description' }
   ];
 
   readonly legacyKeyMap: Record<string, string> = {
@@ -44,6 +53,7 @@ export class AppComponent {
     qa: '/ask',
     sources: '/fact-sheets',
     knowledgeGraph: '/explore',
+    kgraph: '/kgraph',
     build: '/build',
     extraction: '/build',
     ontology: '/ontology',

@@ -19,6 +19,7 @@ import { MatCardModule } from '@angular/material/card';
 import { MatTableModule } from '@angular/material/table';
 import { MatSelectModule } from '@angular/material/select';
 import { MatFormFieldModule } from '@angular/material/form-field';
+import { MatInputModule } from '@angular/material/input';
 import { MatChipsModule } from '@angular/material/chips';
 import { MatTooltipModule } from '@angular/material/tooltip';
 import { MatDividerModule } from '@angular/material/divider';
@@ -99,6 +100,7 @@ interface OperationResult {
     MatTableModule,
     MatSelectModule,
     MatFormFieldModule,
+    MatInputModule,
     MatChipsModule,
     MatTooltipModule,
     MatDividerModule,
@@ -107,10 +109,10 @@ interface OperationResult {
     <mat-card class="weights-card">
       <mat-card-header>
         <mat-card-title>
-          <mat-icon>scale</mat-icon> Learned Weights
+          <mat-icon>scale</mat-icon> Rule &amp; Causal Link Weights
         </mat-card-title>
         <mat-card-subtitle>
-          PSL / MEBN rule weights updated incrementally after every grounding cascade — weights persist and warm-start the next run
+          Automatically learned rule weights and causal link strengths that warm-start each reasoning pass
           <span *ngIf="currentVersion > 0">(v{{ currentVersion }})</span>
         </mat-card-subtitle>
       </mat-card-header>
@@ -243,18 +245,84 @@ interface OperationResult {
 
         <mat-divider class="section-div"></mat-divider>
 
-        <!-- Program selector -->
+        <!-- Program selector + automatic strength & search filters -->
         <div class="controls-row">
           <mat-form-field appearance="outline" class="program-select">
-            <mat-label>Program / Ruleset</mat-label>
+            <mat-label>Active Ruleset (auto-detected)</mat-label>
             <mat-select [(ngModel)]="selectedProgram" (selectionChange)="loadWeights()">
-              <mat-option [value]="'default'">default</mat-option>
-              <mat-option *ngFor="let p of availablePrograms" [value]="p">{{ p }}</mat-option>
+              <mat-option *ngFor="let p of programOptions" [value]="p">{{ formatProgramLabel(p) }}</mat-option>
             </mat-select>
           </mat-form-field>
-          <button mat-icon-button (click)="loadWeights()" [disabled]="loadingWeights" matTooltip="Refresh">
+
+          <mat-form-field appearance="outline" class="rule-search-field">
+            <mat-label>Filter rules or causal links…</mat-label>
+            <input matInput [(ngModel)]="ruleFilter" (ngModelChange)="applyWeightFilters()" placeholder="Type predicate or entity type">
+            <mat-icon matSuffix>search</mat-icon>
+          </mat-form-field>
+
+          <div class="strength-chips">
+            <button type="button" class="strength-chip" [class.active]="strengthBandFilter === 'ALL'"
+                    (click)="setStrengthBandFilter('ALL')">All ({{ weightRows.length }})</button>
+            <button type="button" class="strength-chip strong-chip" [class.active]="strengthBandFilter === 'STRONG'"
+                    (click)="setStrengthBandFilter('STRONG')">Strong ≥ 0.8</button>
+            <button type="button" class="strength-chip mid-chip" [class.active]="strengthBandFilter === 'MODERATE'"
+                    (click)="setStrengthBandFilter('MODERATE')">Moderate 0.4–0.8</button>
+            <button type="button" class="strength-chip weak-chip" [class.active]="strengthBandFilter === 'WEAK'"
+                    (click)="setStrengthBandFilter('WEAK')">Weak &lt; 0.4</button>
+          </div>
+
+          <button mat-stroked-button type="button" (click)="trainingWizardOpen = !trainingWizardOpen">
+            <mat-icon>{{ trainingWizardOpen ? 'close' : 'auto_fix_high' }}</mat-icon>
+            {{ trainingWizardOpen ? 'Close Reset Wizard' : 'Training & Reset Wizard' }}
+          </button>
+
+          <button mat-icon-button (click)="loadWeights()" [disabled]="loadingWeights" matTooltip="Refresh learned weights">
             <mat-icon>refresh</mat-icon>
           </button>
+        </div>
+
+        <!-- Guided 2-Step Training & Reset Wizard -->
+        <div *ngIf="trainingWizardOpen" class="training-wizard-card">
+          <div class="tw-head">
+            <mat-icon>model_training</mat-icon>
+            <div>
+              <strong>Training &amp; Reset Wizard</strong>
+              <p>Safely start a fresh weight-learning run. Existing weights are always backed up automatically before resetting.</p>
+            </div>
+          </div>
+
+          <div class="tw-step-label">Step 1 — Choose what to reset</div>
+          <div class="tw-scope-cards">
+            <button type="button" class="tw-scope-card" [class.selected]="wizardResetScope === 'ALL'"
+                    (click)="wizardResetScope = 'ALL'">
+              <strong>All Learned Weights (Recommended)</strong>
+              <span>Resets both fuzzy rule weights and causal link strengths to clean priors for a new training session.</span>
+            </button>
+            <button type="button" class="tw-scope-card" [class.selected]="wizardResetScope === 'PSL'"
+                    (click)="wizardResetScope = 'PSL'">
+              <strong>Fuzzy Rule Weights Only</strong>
+              <span>Resets soft-logic (PSL) rule weights for "{{ formatProgramLabel(selectedProgram) }}" while keeping causal link strengths.</span>
+            </button>
+            <button type="button" class="tw-scope-card" [class.selected]="wizardResetScope === 'MEBN'"
+                    (click)="wizardResetScope = 'MEBN'">
+              <strong>Causal Link Strengths Only</strong>
+              <span>Resets typed causal (MEBN) noisy-OR link strengths to 0.50 prior while keeping fuzzy rule weights.</span>
+            </button>
+          </div>
+
+          <div class="tw-step-label">Step 2 — Confirm backup &amp; reset</div>
+          <div class="tw-actions">
+            <button mat-raised-button color="warn" type="button"
+                    [disabled]="sessionBusy || (wizardResetScope !== 'PSL' && factSheetId == null)"
+                    (click)="executeWizardReset()">
+              <mat-icon>restart_alt</mat-icon>
+              Back Up &amp; Reset Selected Weights
+            </button>
+            <button mat-stroked-button type="button" (click)="backupsExpanded = true; loadPslBackups()">
+              <mat-icon>history</mat-icon> Browse Backups &amp; Restore
+            </button>
+            <button mat-button type="button" (click)="trainingWizardOpen = false">Cancel</button>
+          </div>
         </div>
 
         <!-- Loading -->
@@ -272,13 +340,13 @@ interface OperationResult {
         <!-- Empty / Not available -->
         <div *ngIf="!loadingWeights && !weightsError && weightRows.length === 0 && !weightsNoData && !weightsUnavailable" class="empty-row">
           <mat-icon>info_outline</mat-icon>
-          <span>No weights stored yet for program "{{ selectedProgram }}". Weights appear after the first online learning pass.</span>
+          <span>No learned rule weights yet for "{{ formatProgramLabel(selectedProgram) }}". Weights appear automatically after the first grounding &amp; learning pass.</span>
         </div>
 
         <!-- 404: learning hasn't run yet -->
         <div *ngIf="!loadingWeights && weightsNoData" class="empty-row">
           <mat-icon>pending_actions</mat-icon>
-          <span>No weights stored yet for "{{ selectedProgram }}" — learning hasn't run. Run a crawl with online learning enabled to populate weights.</span>
+          <span>No learned weights stored yet for "{{ formatProgramLabel(selectedProgram) }}" — run a grounding cascade or crawl with online learning enabled to populate them.</span>
         </div>
 
         <!-- 503: backend temporarily unavailable -->
@@ -288,15 +356,20 @@ interface OperationResult {
         </div>
 
         <!-- Weights table -->
-        <table mat-table [dataSource]="weightRows" *ngIf="!loadingWeights && !weightsError && weightRows.length > 0" class="weights-table">
+        <div *ngIf="!loadingWeights && !weightsError && weightRows.length > 0 && filteredWeightRows.length === 0" class="empty-row">
+          <mat-icon>filter_alt_off</mat-icon>
+          <span>No rules match the current filter. <button type="button" class="inline-reset-link" (click)="clearWeightFilters()">Clear filter</button></span>
+        </div>
+
+        <table mat-table [dataSource]="filteredWeightRows" *ngIf="!loadingWeights && !weightsError && filteredWeightRows.length > 0" class="weights-table">
           <ng-container matColumnDef="rule">
-            <th mat-header-cell *matHeaderCellDef>Rule</th>
+            <th mat-header-cell *matHeaderCellDef>Fuzzy Logic Rule</th>
             <td mat-cell *matCellDef="let row" class="rule-cell" [matTooltip]="row.rule">
               <code>{{ row.rule }}</code>
             </td>
           </ng-container>
           <ng-container matColumnDef="weight">
-            <th mat-header-cell *matHeaderCellDef>Weight</th>
+            <th mat-header-cell *matHeaderCellDef>Learned Strength</th>
             <td mat-cell *matCellDef="let row">
               <span class="weight-bar-container" [matTooltip]="row.weight | number:'1.4-4'">
                 <span class="weight-bar" [style.width.%]="weightBarPct(row.weight)"
@@ -311,19 +384,19 @@ interface OperationResult {
 
         <mat-divider *ngIf="factSheetId != null" class="section-div"></mat-divider>
 
-        <!-- D6 MEBN Theory Inspector -->
+        <!-- D6 Causal Link Strengths (MEBN Theory Inspector) -->
         <div class="mebn-section" *ngIf="factSheetId != null">
           <div class="mebn-header">
-            <h4>MEBN Theory Inspector</h4>
-            <button mat-icon-button (click)="loadMebnWeights()" [disabled]="loadingMebn" matTooltip="Refresh MEBN weights">
+            <h4>Causal Link Strengths (Typed Templates / MEBN)</h4>
+            <button mat-icon-button (click)="loadMebnWeights()" [disabled]="loadingMebn" matTooltip="Refresh causal link strengths">
               <mat-icon>refresh</mat-icon>
             </button>
           </div>
-          <p class="mebn-description">MFrag noisy-OR edge strengths updated online each grounding cascade via finite-difference gradient descent, sharing the same mean-normalised SGD substrate as PSL (persisted to mebn-weights.json)</p>
+          <p class="mebn-description">Learned parent → child causal strengths per entity-type template, updated automatically after each grounding cascade.</p>
 
           <div *ngIf="loadingMebn" class="spinner-row">
             <mat-spinner diameter="20"></mat-spinner>
-            <span>Loading MEBN weights…</span>
+            <span>Loading causal link strengths…</span>
           </div>
 
           <div *ngIf="!loadingMebn && mebnError" class="error-row">
@@ -333,18 +406,18 @@ interface OperationResult {
 
           <div *ngIf="!loadingMebn && !mebnError && mebnRows.length === 0" class="empty-row">
             <mat-icon>info_outline</mat-icon>
-            <span>No MEBN weights found. Run online MEBN weight learning to populate.</span>
+            <span>No learned causal link strengths yet — base graph priors (0.50) are used until online learning runs.</span>
           </div>
 
-          <table mat-table [dataSource]="mebnRows" *ngIf="!loadingMebn && !mebnError && mebnRows.length > 0" class="weights-table mebn-table">
+          <table mat-table [dataSource]="filteredMebnRows" *ngIf="!loadingMebn && !mebnError && filteredMebnRows.length > 0" class="weights-table mebn-table">
             <ng-container matColumnDef="mFragName">
-              <th mat-header-cell *matHeaderCellDef>MFrag</th>
+              <th mat-header-cell *matHeaderCellDef>Causal Template</th>
               <td mat-cell *matCellDef="let row" class="rule-cell" [matTooltip]="row.mFragName">
                 <code>{{ row.mFragName }}</code>
               </td>
             </ng-container>
             <ng-container matColumnDef="conditionDescription">
-              <th mat-header-cell *matHeaderCellDef>Condition (parent→child)</th>
+              <th mat-header-cell *matHeaderCellDef>Parent → Child Link</th>
               <td mat-cell *matCellDef="let row" class="rule-cell" [matTooltip]="row.conditionDescription">
                 <code>{{ row.conditionDescription }}</code>
               </td>
@@ -607,9 +680,16 @@ export class KbWeightsPanelComponent extends BaseService implements OnInit, OnCh
 
   selectedProgram = 'default';
   availablePrograms: string[] = [];
+  programOptions: string[] = ['default'];
   currentVersion = 0;
   weightRows: WeightRow[] = [];
+  filteredWeightRows: WeightRow[] = [];
   weightColumns = ['rule', 'weight'];
+
+  ruleFilter = '';
+  strengthBandFilter: 'ALL' | 'STRONG' | 'MODERATE' | 'WEAK' = 'ALL';
+  trainingWizardOpen = false;
+  wizardResetScope: 'ALL' | 'PSL' | 'MEBN' = 'ALL';
 
   loadingWeights = false;
   weightsError: string | null = null;
@@ -621,6 +701,7 @@ export class KbWeightsPanelComponent extends BaseService implements OnInit, OnCh
   loadingHistory = false;
 
   mebnRows: MebnWeightRow[] = [];
+  filteredMebnRows: MebnWeightRow[] = [];
   mebnColumns = ['mFragName', 'conditionDescription', 'learnedStrength'];
   loadingMebn = false;
   mebnError: string | null = null;
@@ -660,6 +741,7 @@ export class KbWeightsPanelComponent extends BaseService implements OnInit, OnCh
     if (this.factSheetId != null) {
       this.selectedProgram = String(this.factSheetId);
     }
+    this.rebuildProgramOptions();
     this.loadWeights();
     this.loadKbConfig();
     if (this.factSheetId != null) {
@@ -675,7 +757,67 @@ export class KbWeightsPanelComponent extends BaseService implements OnInit, OnCh
         this.loadTuningHistory();
         this.loadMebnWeights();
       }
+      this.rebuildProgramOptions();
       this.loadWeights();
+    }
+  }
+
+  rebuildProgramOptions(): void {
+    const opts = new Set<string>();
+    if (this.selectedProgram) opts.add(this.selectedProgram);
+    if (this.factSheetId != null) {
+      opts.add(`${this.factSheetId}:cascade`);
+      opts.add(String(this.factSheetId));
+    }
+    opts.add('default');
+    for (const p of this.availablePrograms) {
+      if (p) opts.add(p);
+    }
+    this.programOptions = Array.from(opts);
+  }
+
+  formatProgramLabel(p: string): string {
+    if (p === 'default') return 'Default ruleset';
+    if (p.endsWith(':cascade')) return `Fact Sheet ${p.replace(':cascade', '')} — Cascade`;
+    return `Ruleset: ${p}`;
+  }
+
+  setStrengthBandFilter(band: 'ALL' | 'STRONG' | 'MODERATE' | 'WEAK'): void {
+    this.strengthBandFilter = band;
+    this.applyWeightFilters();
+  }
+
+  clearWeightFilters(): void {
+    this.ruleFilter = '';
+    this.strengthBandFilter = 'ALL';
+    this.applyWeightFilters();
+  }
+
+  applyWeightFilters(): void {
+    const q = this.ruleFilter.trim().toLowerCase();
+    const matchesStrength = (val: number): boolean => {
+      if (this.strengthBandFilter === 'STRONG') return val >= 0.8;
+      if (this.strengthBandFilter === 'MODERATE') return val >= 0.4 && val < 0.8;
+      if (this.strengthBandFilter === 'WEAK') return val < 0.4;
+      return true;
+    };
+    this.filteredWeightRows = this.weightRows.filter(r =>
+      matchesStrength(r.weight) && (!q || r.rule.toLowerCase().includes(q))
+    );
+    this.filteredMebnRows = this.mebnRows.filter(r =>
+      matchesStrength(r.learnedStrength)
+      && (!q || r.mFragName.toLowerCase().includes(q) || r.conditionDescription.toLowerCase().includes(q))
+    );
+  }
+
+  executeWizardReset(): void {
+    this.trainingWizardOpen = false;
+    if (this.wizardResetScope === 'ALL') {
+      this.confirmNewSession();
+    } else if (this.wizardResetScope === 'PSL') {
+      this.confirmPslReset();
+    } else {
+      this.confirmMebnReset();
     }
   }
 
@@ -691,6 +833,7 @@ export class KbWeightsPanelComponent extends BaseService implements OnInit, OnCh
         this.loadingWeights = false;
         this.currentVersion = resp.version;
         this.availablePrograms = (resp.availablePrograms || []).filter(p => p !== this.selectedProgram);
+        this.rebuildProgramOptions();
         if (resp.weights) {
           this.weightRows = Object.entries(resp.weights)
             .map(([rule, weight]) => ({ rule, weight }))
@@ -698,6 +841,7 @@ export class KbWeightsPanelComponent extends BaseService implements OnInit, OnCh
         } else {
           this.weightRows = [];
         }
+        this.applyWeightFilters();
         if (resp.message) {
           this.weightsError = resp.message;
         }
@@ -708,10 +852,12 @@ export class KbWeightsPanelComponent extends BaseService implements OnInit, OnCh
         if (status === 404) {
           // 404 = no weights stored yet for this program; learning hasn't run
           this.weightRows = [];
+          this.filteredWeightRows = [];
           this.weightsNoData = true;
         } else if (status === 503) {
           // 503 = backend service temporarily unavailable (adapter absent / starting)
           this.weightRows = [];
+          this.filteredWeightRows = [];
           this.weightsUnavailable = true;
         } else {
           this.weightsError = err?.error?.message || err?.message || 'Failed to load weights';
@@ -729,12 +875,14 @@ export class KbWeightsPanelComponent extends BaseService implements OnInit, OnCh
       next: (rows) => {
         this.loadingMebn = false;
         this.mebnRows = rows || [];
+        this.applyWeightFilters();
       },
       error: (err) => {
         this.loadingMebn = false;
         const status = err?.status;
         if (status === 404 || status === 503) {
           this.mebnRows = [];
+          this.filteredMebnRows = [];
           this.mebnError = null;
         } else {
           this.mebnError = err?.error?.message || err?.message || 'Failed to load MEBN weights';

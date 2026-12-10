@@ -25,9 +25,12 @@ import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,6 +63,22 @@ public class HarnessAuthWebService implements AutoCloseable {
     private static final int WORKER_READY_TIMEOUT_SECONDS = 25;
     private static final int MAX_STDOUT_CHARS = 4 * 1024 * 1024;
     private static final int MAX_STDERR_CHARS = 16 * 1024;
+    private static final Set<String> ALLOWED_GOOGLE_SCOPES = Set.of(
+            "https://www.googleapis.com/auth/drive.readonly",
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/documents.readonly",
+            "https://www.googleapis.com/auth/calendar.readonly",
+            "email",
+            "profile",
+            "openid");
+    private static final Set<String> ALLOWED_TEST_SOURCES = Set.of(
+            "gdrive", "gdocs", "gmail", "google_workspace",
+            "notion", "reddit", "onedrive", "jira", "confluence",
+            "obsidian", "slack", "slack_history", "discord", "discord_history",
+            "email", "imap", "pop3",
+            "sap_netweaver", "odata", "dynamics365", "netsuite", "odoo",
+            "salesforce", "oracle_fusion", "oracle_ebs", "jd_edwards",
+            "infor_mongoose", "acumatica");
 
     private record CachedStatus(ObjectNode payload, long fetchedAtMs) {
     }
@@ -74,8 +93,13 @@ public class HarnessAuthWebService implements AutoCloseable {
         Process start(List<String> command) throws IOException;
     }
 
+    @FunctionalInterface
+    interface EnvStarter {
+        Process start(List<String> command, Map<String, String> extraEnv) throws IOException;
+    }
+
     private final Launcher launcher;
-    private final Starter starter;
+    private final EnvStarter starter;
     private final boolean usePersistentWorker;
     private final boolean enableStatusCache;
     private final Map<String, LoginFlow> flows = new ConcurrentHashMap<>();
@@ -111,14 +135,24 @@ public class HarnessAuthWebService implements AutoCloseable {
 
     @Autowired
     public HarnessAuthWebService() {
-        this(KompileCliHarnessClient::resolveLauncher, command -> new ProcessBuilder(command).start(), true, true);
+        this(KompileCliHarnessClient::resolveLauncher, (command, extraEnv) -> {
+            ProcessBuilder pb = new ProcessBuilder(command);
+            if (extraEnv != null && !extraEnv.isEmpty()) {
+                pb.environment().putAll(extraEnv);
+            }
+            return pb.start();
+        }, true, true);
     }
 
     HarnessAuthWebService(Launcher launcher, Starter starter) {
-        this(launcher, starter, false, false);
+        this(launcher, (command, ignoredEnv) -> starter.start(command), false, false);
     }
 
     HarnessAuthWebService(Launcher launcher, Starter starter, boolean usePersistentWorker, boolean enableStatusCache) {
+        this(launcher, (command, ignoredEnv) -> starter.start(command), usePersistentWorker, enableStatusCache);
+    }
+
+    HarnessAuthWebService(Launcher launcher, EnvStarter starter, boolean usePersistentWorker, boolean enableStatusCache) {
         this.launcher = launcher;
         this.starter = starter;
         this.usePersistentWorker = usePersistentWorker;
@@ -486,11 +520,27 @@ public class HarnessAuthWebService implements AutoCloseable {
             Boolean manual,
             String enterpriseDomain,
             String gateway) throws IOException {
+        return startLogin(provider, method, credentialName, manual, enterpriseDomain, gateway, null);
+    }
+
+    public ObjectNode startLogin(
+            String provider,
+            String method,
+            String credentialName,
+            Boolean manual,
+            String enterpriseDomain,
+            String gateway,
+            String scopes) throws IOException {
         validateProvider(provider);
         reapExpiredFlows();
         long running = flows.values().stream().filter(f -> !f.isDone()).count();
         if (running >= MAX_ACTIVE_FLOWS) {
             throw new IllegalStateException("Too many active sign-in flows; cancel an existing flow first");
+        }
+
+        Map<String, String> extraEnv = Map.of();
+        if ("google".equalsIgnoreCase(provider.trim()) && scopes != null && !scopes.isBlank()) {
+            extraEnv = Map.of("KOMPILE_GOOGLE_SCOPES", sanitizeGoogleScopes(scopes));
         }
 
         ObjectNode startPayload = MAPPER.createObjectNode();
@@ -511,13 +561,129 @@ public class HarnessAuthWebService implements AutoCloseable {
         List<String> cmd = new ArrayList<>(launcher.resolve());
         cmd.add("auth");
         cmd.add("--web-login");
-        Process process = starter.start(List.copyOf(cmd));
+        Process process = starter.start(List.copyOf(cmd), extraEnv);
         LoginFlow flow = new LoginFlow(UUID.randomUUID().toString(), provider.trim(), process);
         flows.put(flow.flowId, flow);
         flow.startReaders();
         flow.sendFrame(startPayload);
         flow.awaitActionable(4_000L);
         return flow.snapshot();
+    }
+
+    /**
+     * Runs a bounded zero-persistence dry-run read against a read-only integration using the
+     * locally stored credentials in {@code CredentialStore} so the user can verify connectivity
+     * and preview items directly from the Integrations manager UI.
+     */
+    public ObjectNode testIntegration(String sourceType, String locator, Integer maxDocuments) throws IOException {
+        if (sourceType == null || sourceType.isBlank()) {
+            throw new IllegalArgumentException("sourceType is required");
+        }
+        String normalizedType = sourceType.trim().toLowerCase(Locale.ROOT);
+        if (!ALLOWED_TEST_SOURCES.contains(normalizedType)) {
+            throw new IllegalArgumentException("Unsupported read-only sourceType: " + sourceType);
+        }
+        int cap = maxDocuments == null ? 3 : Math.max(1, Math.min(10, maxDocuments));
+        String trimmedLocator = locator == null ? "" : locator.trim();
+        if (trimmedLocator.length() > 2048 || trimmedLocator.indexOf('\n') >= 0 || trimmedLocator.indexOf('\r') >= 0) {
+            throw new IllegalArgumentException("Invalid locator");
+        }
+
+        List<String> cmd = new ArrayList<>(launcher.resolve());
+        cmd.add("auth");
+        cmd.add("source");
+        cmd.add("ingest");
+        cmd.add(normalizedType);
+        cmd.add("--local");
+        cmd.add("--dry-run");
+        cmd.add("--max-documents");
+        cmd.add(Integer.toString(cap));
+        if (!trimmedLocator.isEmpty()) {
+            cmd.add("--path");
+            cmd.add(trimmedLocator);
+        }
+        if ("reddit".equals(normalizedType)) {
+            cmd.add("--set");
+            cmd.add("postLimit=" + cap);
+            cmd.add("--set");
+            cmd.add("commentLimit=2");
+        } else if ("gdrive".equals(normalizedType)) {
+            cmd.add("--set");
+            cmd.add("maxFiles=" + cap);
+        } else if ("notion".equals(normalizedType)) {
+            cmd.add("--set");
+            cmd.add("maxPages=" + cap);
+        }
+
+        Process process = starter.start(List.copyOf(cmd), Map.of());
+        StringBuilder stdout = new StringBuilder();
+        StringBuilder stderr = new StringBuilder();
+        Thread outThread = drain(process.getInputStream(), stdout, MAX_STDOUT_CHARS, "kompile-web-auth-test-out");
+        Thread errThread = drain(process.getErrorStream(), stderr, MAX_STDERR_CHARS, "kompile-web-auth-test-err");
+        try {
+            try { process.getOutputStream().close(); } catch (IOException ignored) { }
+            if (!process.waitFor(60, TimeUnit.SECONDS)) {
+                terminate(process);
+                ObjectNode timeout = MAPPER.createObjectNode();
+                timeout.put("ok", false);
+                timeout.put("sourceType", normalizedType);
+                timeout.put("locator", trimmedLocator);
+                timeout.put("exitCode", -1);
+                timeout.put("error", "Test read timed out after 60s");
+                return timeout;
+            }
+            outThread.join(2000L);
+            errThread.join(2000L);
+            int exitCode = process.exitValue();
+            String outText = stdout.toString().trim();
+            String errText = stderr.toString().trim();
+            ObjectNode result = MAPPER.createObjectNode();
+            result.put("ok", exitCode == 0);
+            result.put("sourceType", normalizedType);
+            result.put("locator", trimmedLocator);
+            result.put("exitCode", exitCode);
+            result.put("output", outText);
+            if (!errText.isEmpty()) {
+                result.put("stderr", errText);
+            }
+            if (exitCode == 0) {
+                result.put("summary", firstNonBlankLine(outText, "Dry-run read succeeded for " + normalizedType));
+            } else {
+                result.put("error", firstNonBlankLine(errText,
+                        firstNonBlankLine(outText, "Test read failed (exit " + exitCode + ")")));
+            }
+            return result;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            terminate(process);
+            throw new IOException("Interrupted waiting for integration test read", interrupted);
+        }
+    }
+
+    private static String sanitizeGoogleScopes(String rawScopes) {
+        Set<String> selected = new LinkedHashSet<>();
+        for (String token : rawScopes.trim().split("\\s+")) {
+            if (token.isBlank()) continue;
+            if (!ALLOWED_GOOGLE_SCOPES.contains(token)) {
+                throw new IllegalArgumentException("Unsupported Google OAuth scope: " + token);
+            }
+            selected.add(token);
+        }
+        if (selected.isEmpty()) {
+            throw new IllegalArgumentException("At least one Google OAuth scope must be selected");
+        }
+        selected.add("email");
+        selected.add("profile");
+        return String.join(" ", selected);
+    }
+
+    private static String firstNonBlankLine(String text, String fallback) {
+        if (text == null || text.isBlank()) return fallback;
+        for (String line : text.split("\\R")) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty()) return trimmed;
+        }
+        return fallback;
     }
 
     public ObjectNode pollLogin(String flowId) {
@@ -563,7 +729,7 @@ public class HarnessAuthWebService implements AutoCloseable {
     private ObjectNode runSingleJson(List<String> args, ObjectNode stdinPayload, int timeoutSeconds) throws IOException {
         List<String> cmd = new ArrayList<>(launcher.resolve());
         cmd.addAll(args);
-        Process process = starter.start(List.copyOf(cmd));
+        Process process = starter.start(List.copyOf(cmd), Map.of());
         StringBuilder stdout = new StringBuilder();
         StringBuilder stderr = new StringBuilder();
         Thread outThread = drain(process.getInputStream(), stdout, MAX_STDOUT_CHARS, "kompile-web-auth-out");
@@ -649,7 +815,7 @@ public class HarnessAuthWebService implements AutoCloseable {
             List<String> cmd = new ArrayList<>(launcher.resolve());
             cmd.add("auth");
             cmd.add("--web-worker");
-            Process proc = starter.start(List.copyOf(cmd));
+            Process proc = starter.start(List.copyOf(cmd), Map.of());
             AuthWorker candidate = new AuthWorker(proc);
             if (!candidate.awaitReady(WORKER_READY_TIMEOUT_SECONDS)) {
                 boolean unsupported = !proc.isAlive() && proc.exitValue() != 0;

@@ -169,7 +169,8 @@ class GcServiceTest {
                         "components", "harnesses", "native-libs", "code-index", "lib", "backups",
                         "agent-state", "cache", "external-caches"),
                 report.results().stream().map(GcResult::targetId).toList());
-        assertEquals(List.of("chats", "logs", "temp", "session-tmp", "process-output", "aux-state", "compress"),
+        assertEquals(List.of("chats", "logs", "temp", "session-tmp", "process-output", "aux-state", "compress",
+                        "native-libs"),
                 dryRun.results().stream().map(GcResult::targetId).toList());
         GcResult chats = report.results().get(0);
         assertEquals(1, chats.items(), "the idle session would be archived");
@@ -181,7 +182,7 @@ class GcServiceTest {
     @Test void onlyDestructiveTargetsAreIrreversibleAndNoneOfThemRunsByDefault() {
         for (GcTarget target : GcService.withDefaultTargets().targets()) {
             boolean destructive = List.of("trash", "journals", "temp", "session-tmp",
-                    "process-output", "aux-state", "cache", "external-caches").contains(target.id());
+                    "process-output", "aux-state", "native-libs", "cache", "external-caches").contains(target.id());
             assertEquals(!destructive, target.reversible(), target.id());
             if (List.of("trash", "journals", "cache", "external-caches").contains(target.id())) {
                 assertFalse(target.defaultSelected(), target.id());

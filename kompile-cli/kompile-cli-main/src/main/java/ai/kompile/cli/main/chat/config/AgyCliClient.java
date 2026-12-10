@@ -257,9 +257,14 @@ final class AgyCliClient implements AutoCloseable {
         }
         McpToolInjection.applyAgyServerEnvironment(environment, serverEnvironment);
         // Ensure agy's Kompile MCP server registers toolSessionId == parentSessionId
-        // even when no TranscriptLogScope was active when the client was created.
+        // even when no TranscriptLogScope was active when the client was created, replacing any
+        // stale inherited KOMPILE_TRANSCRIPT_ID from an ancestor process (such as chat-harness).
         if (parentSession != null) {
-            environment.putIfAbsent(TranscriptLogScope.TRANSCRIPT_ID_ENV, parentSession);
+            if (serverEnvironment == null || !serverEnvironment.containsKey(TranscriptLogScope.TRANSCRIPT_ID_ENV)) {
+                environment.put(TranscriptLogScope.TRANSCRIPT_ID_ENV, parentSession);
+            } else {
+                environment.putIfAbsent(TranscriptLogScope.TRANSCRIPT_ID_ENV, parentSession);
+            }
         }
     }
 

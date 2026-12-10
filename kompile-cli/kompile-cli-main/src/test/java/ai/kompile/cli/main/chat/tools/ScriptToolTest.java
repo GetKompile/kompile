@@ -122,6 +122,32 @@ class ScriptToolTest {
         assertEquals("string", items.path("type").asText());
     }
 
+    @Test
+    void persistsDurableRunRecordUnderDotKompileScriptRuns() throws Exception {
+        ScriptRegistry registry = new ScriptRegistry(project, project.resolve("user-scripts"));
+        registry.create(new ScriptConfig("probe", "checks env", "bash", 15, true),
+                "echo \"probe-ok $1\"", true);
+
+        ToolResult first = new ScriptTool().execute(runParams("probe", "arg1"), context(project));
+        assertFalse(first.isError(), first.getOutput());
+        assertNotNull(first.getMetadata().get("runId"));
+
+        // Second identical run hits the verification ledger and also records a cached run entry
+        ToolResult second = new ScriptTool().execute(runParams("probe", "arg1"), context(project));
+        assertFalse(second.isError(), second.getOutput());
+        assertEquals(Boolean.TRUE, second.getMetadata().get("cached"));
+        assertNotNull(second.getMetadata().get("runId"));
+
+        var records = ScriptRunStore.loadAll(project);
+        assertEquals(2, records.size());
+        assertTrue(records.stream().anyMatch(r -> "success".equals(r.get("status"))
+                && "probe".equals(r.get("scriptName"))
+                && "script-tool-test".equals(r.get("sessionId"))
+                && String.valueOf(r.get("outputPreview")).contains("probe-ok arg1")));
+        assertTrue(records.stream().anyMatch(r -> "cached".equals(r.get("status"))
+                && Boolean.TRUE.equals(r.get("cached"))));
+    }
+
     /** Small holder so the test file needs no static imports on ObjectMapper. */
     private static final class JsonUtilsHolder {
         static final com.fasterxml.jackson.databind.ObjectMapper OM =

@@ -14,9 +14,10 @@
  * limitations under the License.
  */
 
-import { Component, DestroyRef, inject } from '@angular/core';
+import { Component, DestroyRef, Optional, inject } from '@angular/core';
 import { BreakpointObserver } from '@angular/cdk/layout';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { AppInteropService, AppPeerStatus } from './services/app-interop.service';
 import { StagingPairingService } from './services/staging-pairing.service';
 
 @Component({
@@ -32,12 +33,14 @@ export class AppComponent {
   pairingRequired = false;
   pairingTokenInput = '';
   pairingError = '';
+  runningPeers: AppPeerStatus[] = [];
 
   private readonly destroyRef = inject(DestroyRef);
 
   constructor(
     breakpointObserver: BreakpointObserver,
-    readonly pairing: StagingPairingService
+    readonly pairing: StagingPairingService,
+    @Optional() private readonly interop?: AppInteropService
   ) {
     const mobileQuery = '(max-width: 768px)';
     this.isMobile = breakpointObserver.isMatched(mobileQuery);
@@ -56,6 +59,20 @@ export class AppComponent {
           this.pairingPanelOpen = true;
         }
       });
+
+    if (this.interop) {
+      this.interop.topology$
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe(topo => {
+          this.runningPeers = topo
+            ? topo.peers.filter(p => !p.self && p.running && Boolean(p.url))
+            : [];
+        });
+    }
+  }
+
+  peerHref(peer: AppPeerStatus): string {
+    return peer.deepLinks?.['home'] || peer.url;
   }
 
   get pairingActive(): boolean {

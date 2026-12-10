@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, OnInit, OnDestroy, OnChanges, SimpleChanges, Input, ViewChild } from '@angular/core';
+import { Component, OnInit, OnDestroy, OnChanges, SimpleChanges, Input, Optional, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { MatCardModule } from '@angular/material/card';
@@ -56,6 +56,7 @@ import { GraphService, GraphBuildStatus, FactSheetGraphStatistics } from '../../
 import { SourceWeightService } from '../../services/source-weight.service';
 import { AttributionService } from '../../services/attribution.service';
 import { ProcessEngineService } from '../../services/process-engine.service';
+import { ServiceEndpointRouter } from '../../services/service-endpoint-routing';
 import { KbGroundingService, StrengthBand, confidenceToStrengthBand, ReasoningTrailDto, UnifiedExplainRequest } from '../../services/kb-grounding.service';
 import { AttributionResult, PredictionResult } from '../../models/attribution-models';
 import { Citation } from '../../models/api-models';
@@ -1509,12 +1510,12 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
                   </div>
                   <div class="process-toolbar-actions">
                     <button mat-icon-button (click)="loadProcessCandidates()"
-                            [disabled]="processLoading || !factSheetId"
+                            [disabled]="processLoading || !factSheetId || processServiceUnavailable"
                             matTooltip="Refresh process candidates">
                       <mat-icon>refresh</mat-icon>
                     </button>
                     <button mat-icon-button (click)="runProcessDiscovery()"
-                            [disabled]="processMining || !factSheetId"
+                            [disabled]="processMining || !factSheetId || processServiceUnavailable"
                             matTooltip="Run graph process mining and reasoning">
                       <mat-icon>{{ processMining ? 'hourglass_empty' : 'play_arrow' }}</mat-icon>
                     </button>
@@ -1523,7 +1524,10 @@ const DEFAULT_EDGE_TYPES: EdgeType[] = [
 
                 <mat-progress-bar *ngIf="processLoading || processMining" mode="indeterminate"></mat-progress-bar>
                 <div class="process-error" *ngIf="processError">{{ processError }}</div>
-                <div class="process-empty" *ngIf="!processLoading && !processCandidates.length">
+                <div class="process-empty" *ngIf="processServiceUnavailable">
+                  Process discovery service is offline. Start Kompile Admin (:8080) to browse or mine process candidates.
+                </div>
+                <div class="process-empty" *ngIf="!processServiceUnavailable && !processLoading && !processCandidates.length">
                   No process candidates
                 </div>
 
@@ -3852,6 +3856,7 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
   processLoading = false;
   processMining = false;
   processError: string | null = null;
+  processServiceUnavailable = false;
   selectedProcessCandidate: ProcessSuggestionSummary | null = null;
   selectedProcessTrace: ProcessReasoningTrace | null = null;
   processTraceLoading = false;
@@ -3968,7 +3973,8 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
     private kbGrounding: KbGroundingService,
     private snackBar: MatSnackBar,
     private dialog: MatDialog,
-    private http: HttpClient
+    private http: HttpClient,
+    @Optional() private serviceEndpointRouter?: ServiceEndpointRouter
   ) {}
 
   /** True while a .kgraph export/import is in flight (drives the toolbar spinner icons). */
@@ -4246,6 +4252,16 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
       return;
     }
 
+    if (this.serviceEndpointRouter && !this.serviceEndpointRouter.isPathReachable('/api/process/discovery/suggestions')) {
+      this.processServiceUnavailable = true;
+      this.processLoading = false;
+      this.processError = null;
+      this.processCandidates = [];
+      this.clearProcessSelection();
+      return;
+    }
+    this.processServiceUnavailable = false;
+
     const selectedId = this.selectedProcessCandidate?.id;
     this.processLoading = true;
     this.processError = null;
@@ -4273,6 +4289,10 @@ export class GraphVisualizerComponent implements OnInit, OnDestroy, OnChanges {
 
   runProcessDiscovery(): void {
     if (this.factSheetId == null) {
+      return;
+    }
+    if (this.serviceEndpointRouter && !this.serviceEndpointRouter.isPathReachable('/api/process/discovery/suggestions')) {
+      this.processServiceUnavailable = true;
       return;
     }
     this.processMining = true;

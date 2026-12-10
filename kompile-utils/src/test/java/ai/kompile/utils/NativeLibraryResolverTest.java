@@ -24,6 +24,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.List;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -53,21 +55,97 @@ class NativeLibraryResolverTest {
     }
 
     @Test
-    void classpathNativeCachePrunesOldFingerprintsToABoundedSet() throws Exception {
+    void nativeClasspathFilterExcludesPureJavaJarsAndPreservesCacheAcrossAppRebuilds() throws Exception {
+        Path cache = temporaryDirectory.resolve("cache");
+        Path nativeJar = temporaryDirectory.resolve("kompile-local-runtime.jar");
+        Path pureJavaJar = temporaryDirectory.resolve("kompile-app-contextual-intelligence.jar");
+        String platform = NativeLibraryResolver.currentPlatform();
+        String libName = platform.startsWith("windows") ? "nd4j.dll"
+                : platform.startsWith("macosx") ? "libnd4j.dylib" : "libnd4j.so";
+
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(nativeJar))) {
+            out.putNextEntry(new JarEntry("org/nd4j/nativeblas/" + platform + "/" + libName));
+            out.write("native-binary".getBytes());
+            out.closeEntry();
+        }
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(pureJavaJar))) {
+            out.putNextEntry(new JarEntry("ai/kompile/App.class"));
+            out.write("v1".getBytes());
+            out.closeEntry();
+        }
+
+        List<Path> firstNativeJars = NativeLibraryResolver.filterNativeClasspathJars(
+                List.of(pureJavaJar, nativeJar));
+        assertEquals(List.of(nativeJar), firstNativeJars);
+        Path firstCacheDir = NativeLibraryResolver.versionedClasspathCache(cache, firstNativeJars);
+        assertEquals(1, NativeLibraryResolver.extractNativeJarsWithLock(firstNativeJars, firstCacheDir));
+        assertEquals("native-binary", Files.readString(firstCacheDir.resolve(libName)));
+
+        // Rebuild the pure-Java app JAR: native cache fingerprint must remain identical
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(pureJavaJar))) {
+            out.putNextEntry(new JarEntry("ai/kompile/App.class"));
+            out.write("v2-rebuilt-app".getBytes());
+            out.closeEntry();
+        }
+        List<Path> secondNativeJars = NativeLibraryResolver.filterNativeClasspathJars(
+                List.of(pureJavaJar, nativeJar));
+        assertEquals(List.of(nativeJar), secondNativeJars);
+        Path secondCacheDir = NativeLibraryResolver.versionedClasspathCache(cache, secondNativeJars);
+        assertEquals(firstCacheDir, secondCacheDir);
+
+        // Redeploy the native JAR to a different path with a new mtime AND changed Java classes
+        // while keeping the native .so entry byte-for-byte identical: must STILL reuse the same cache dir.
+        Path redeployedDir = Files.createDirectories(temporaryDirectory.resolve("redeployed-boot-inf"));
+        Path redeployedNativeJar = redeployedDir.resolve("kompile-local-runtime.jar");
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(redeployedNativeJar))) {
+            out.putNextEntry(new JarEntry("ai/kompile/RebuiltClass.class"));
+            out.write("brand-new-java-bytecode-changing-outer-jar-size".getBytes());
+            out.closeEntry();
+            out.putNextEntry(new JarEntry("org/nd4j/nativeblas/" + platform + "/" + libName));
+            out.write("native-binary".getBytes());
+            out.closeEntry();
+        }
+        Files.setLastModifiedTime(redeployedNativeJar, FileTime.fromMillis(System.currentTimeMillis() + 60_000L));
+        Path thirdCacheDir = NativeLibraryResolver.versionedClasspathCache(cache, List.of(redeployedNativeJar));
+        assertEquals(firstCacheDir, thirdCacheDir);
+
+        // Changing the actual native .so payload MUST produce a fresh cache dir to avoid ABI mismatch.
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(redeployedNativeJar))) {
+            out.putNextEntry(new JarEntry("org/nd4j/nativeblas/" + platform + "/" + libName));
+            out.write("native-binary-v2-upgraded".getBytes());
+            out.closeEntry();
+        }
+        Path fourthCacheDir = NativeLibraryResolver.versionedClasspathCache(cache, List.of(redeployedNativeJar));
+        assertNotEquals(firstCacheDir, fourthCacheDir);
+    }
+
+    @Test
+    void classpathNativeCachePrunesOldFingerprintsToABoundedSetAndProtectsLockedCaches() throws Exception {
         Path cache = Files.createDirectories(temporaryDirectory.resolve("cache"));
         for (int index = 0; index < 10; index++) {
             Path old = Files.createDirectories(cache.resolve("classpath-old-" + index));
             Files.writeString(old.resolve("libnative.so"), "old-" + index);
             Files.setLastModifiedTime(old, FileTime.fromMillis(1_000L + index));
         }
-        Path artifact = Files.writeString(temporaryDirectory.resolve("backend.bin"), "current");
+        Path lockedOld = cache.resolve("classpath-old-0");
+        NativeLibraryResolver.acquireCacheInUseLock(lockedOld);
+        try {
+            assertEquals(true, NativeLibraryResolver.isClasspathCacheInUse(lockedOld));
+            Path artifact = Files.writeString(temporaryDirectory.resolve("backend.bin"), "current");
 
-        Path selected = NativeLibraryResolver.versionedClasspathCache(cache, List.of(artifact));
+            Path selected = NativeLibraryResolver.versionedClasspathCache(cache, List.of(artifact));
 
-        try (var children = Files.list(cache)) {
-            assertEquals(8L, children.filter(Files::isDirectory).count());
+            // Keeps selected + lockedOld (total 2); all 9 older unlocked caches are pruned.
+            assertEquals(true, Files.exists(lockedOld));
+            assertEquals(true, Files.exists(selected));
+            try (var children = Files.list(cache)) {
+                assertEquals(2L, children.filter(Files::isDirectory).count());
+            }
+            assertEquals(cache, selected.getParent());
+        } finally {
+            NativeLibraryResolver.releaseCacheInUseLock(lockedOld);
         }
-        assertEquals(cache, selected.getParent());
+        assertEquals(false, NativeLibraryResolver.isClasspathCacheInUse(lockedOld));
     }
 
     @Test

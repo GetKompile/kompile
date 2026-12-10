@@ -18,6 +18,7 @@ import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -455,6 +456,62 @@ class HarnessAuthWebServiceTest {
         assertEquals(s1.path("seq").asInt(), s2.path("seq").asInt(), "Second status() within TTL must hit read cache");
         assertEquals(callsBeforeSources + 1, cliWorkerCalls.get());
         assertEquals(0, fallbackSpawns.get());
+    }
+
+    @Test
+    void testIntegrationRunsDryRunPreviewAndValidatesSourceType() throws Exception {
+        AtomicReference<List<String>> capturedCmd = new AtomicReference<>();
+        AtomicReference<String> ignoredStdin = new AtomicReference<>();
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                (cmd, env) -> {
+                    capturedCmd.set(cmd);
+                    return new FakeOneShotProcess("Dry-run loaded 2 Google Drive documents\n- Roadmap.pdf\n- Spec.docx\n", ignoredStdin);
+                },
+                false,
+                false);
+
+        ObjectNode res = service.testIntegration("gdrive", "root", 3);
+        assertTrue(res.path("ok").asBoolean());
+        assertEquals("gdrive", res.path("sourceType").asText());
+        assertEquals("Dry-run loaded 2 Google Drive documents", res.path("summary").asText());
+        assertTrue(capturedCmd.get().containsAll(List.of("auth", "source", "ingest", "gdrive", "--local", "--dry-run", "--max-documents", "3", "--path", "root", "--set", "maxFiles=3")));
+
+        assertThrows(IllegalArgumentException.class, () -> service.testIntegration("rm -rf /", "", 3));
+    }
+
+    @Test
+    void startLoginPassesValidatedGoogleScopesEnvironmentVariable() throws Exception {
+        AtomicReference<Map<String, String>> capturedEnv = new AtomicReference<>();
+        PipedOutputStream cliStdoutWriter = new PipedOutputStream();
+        PipedInputStream cliStdout = new PipedInputStream(cliStdoutWriter);
+        PipedOutputStream hostStdinWriter = new PipedOutputStream();
+        PipedInputStream ignoredCliStdin = new PipedInputStream(hostStdinWriter);
+        FakeInteractiveProcess proc = new FakeInteractiveProcess(cliStdout, hostStdinWriter);
+        try (PrintWriter out = new PrintWriter(cliStdoutWriter, true, StandardCharsets.UTF_8)) {
+            out.println("{\"type\":\"url\",\"url\":\"https://accounts.google.com/o/oauth2/v2/auth\",\"instructions\":\"Sign in\"}");
+        }
+        service = new HarnessAuthWebService(
+                () -> List.of("/opt/kompile/bin/kompile"),
+                (cmd, env) -> {
+                    capturedEnv.set(env);
+                    return proc;
+                },
+                false,
+                false);
+
+        ObjectNode snap = service.startLogin("google", "browser", null, false, null, null,
+                "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.readonly");
+        assertEquals("https://accounts.google.com/o/oauth2/v2/auth", snap.path("authorizationUrl").asText());
+        String passedScopes = capturedEnv.get().get("KOMPILE_GOOGLE_SCOPES");
+        assertNotNull(passedScopes);
+        assertTrue(passedScopes.contains("drive.readonly"));
+        assertTrue(passedScopes.contains("gmail.readonly"));
+        assertTrue(passedScopes.contains("email"));
+        assertTrue(passedScopes.contains("profile"));
+
+        assertThrows(IllegalArgumentException.class, () -> service.startLogin(
+                "google", "browser", null, false, null, null, "https://evil.example/scope"));
     }
 
     @Test

@@ -23,6 +23,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -281,6 +282,33 @@ class RedditDocumentLoaderTest {
 
         assertEquals(1, docs.size());
         assertTrue(docs.get(0).getText().contains("Personalized feed"));
+    }
+
+    @Test
+    void publicHttp403SurfacesActionableOAuthGuidanceAndAcceptsOldRedditUrls() throws Exception {
+        assertEquals("LocalLLaMA", RedditDocumentLoader.normalizeSubreddit("https://old.reddit.com/r/LocalLLaMA/"));
+        assertEquals("java", RedditDocumentLoader.normalizeSubreddit("https://m.reddit.com/r/java"));
+
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/r/java/hot.json", exchange -> {
+            byte[] html = "<body class=theme-beta><style>.blocked{}</style>Blocked</body>"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(403, html.length);
+            exchange.getResponseBody().write(html);
+            exchange.close();
+        });
+        server.start();
+        RedditDocumentLoader loader = new RedditDocumentLoader(
+                null, new ObjectMapper(), HttpClient.newHttpClient(),
+                "http://127.0.0.1:" + server.getAddress().getPort());
+
+        var err = assertThrows(java.io.IOException.class, () -> loader.load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.REDDIT)
+                .pathOrUrl("https://old.reddit.com/r/java/")
+                .metadata(Map.of("includeComments", false))
+                .build()));
+        assertTrue(err.getMessage().contains("kompile auth login reddit"), err.getMessage());
+        assertFalse(err.getMessage().contains("<style>"), err.getMessage());
     }
 
     @Test

@@ -33,9 +33,13 @@ import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
 import java.io.*;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.Callable;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -100,12 +104,12 @@ public class WebCommand implements Callable<Integer> {
     private File projectDir;
 
     @Option(names = {"--app"},
-            description = "Specific installed web app persona to launch: auto (default), contextual-intelligence, chat-harness, admin.",
+            description = "Specific installed web app persona to launch: auto (default), contextual-intelligence, coding-tools, crawl-manager, chat-harness, admin.",
             defaultValue = "auto")
     private String appPersona;
 
     @Option(names = {"--port", "-p"},
-            description = "Port for the main web application. Default: 8080 (8083 for --app contextual-intelligence)",
+            description = "Port for the main web application. Default: 8080 (8083 for contextual-intelligence, 8084 for coding-tools)",
             defaultValue = "8080")
     private int appPort;
 
@@ -148,6 +152,9 @@ public class WebCommand implements Callable<Integer> {
         if (isContextualIntelligenceRequested()) {
             return runContextualIntelligenceMode();
         }
+        if (isCodingToolsRequested()) {
+            return runCodingToolsMode();
+        }
         if (isCrawlManagerRequested()) {
             return runCrawlManagerMode();
         }
@@ -156,6 +163,83 @@ public class WebCommand implements Callable<Integer> {
         } else {
             return runGlobalMode();
         }
+    }
+
+    private boolean isCodingToolsRequested() {
+        if (appPersona == null) {
+            return false;
+        }
+        String norm = appPersona.trim().toLowerCase(Locale.ROOT);
+        return "coding-tools".equals(norm)
+                || "kompile-coding-tools".equals(norm)
+                || "code".equals(norm)
+                || "code-review".equals(norm)
+                || "diffs".equals(norm);
+    }
+
+    private Integer runCodingToolsMode() throws Exception {
+        System.out.println("Kompile Coding Tools");
+        System.out.println("====================");
+        GlobalBootstrap.ensureHomeDirectory();
+        GlobalBootstrap.ensureConfigs();
+
+        int effectivePort = (appPort == 8080)
+                ? ai.kompile.cli.main.install.InstallCodingTools.DEFAULT_PORT
+                : appPort;
+
+        if (serviceManager.checkHealth(effectivePort)) {
+            String url = "http://localhost:" + effectivePort;
+            System.out.println("\n  kompile-coding-tools is already running at " + url);
+            if (!noOpenBrowser) {
+                openBrowser(url);
+            }
+            return 0;
+        }
+
+        ComponentRegistry registry = new ComponentRegistry();
+        File appJar = registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CODING_TOOLS);
+        if (appJar == null || !appJar.isFile()) {
+            System.err.println("\n  kompile-coding-tools is not installed.");
+            System.err.println("  Install it with: kompile install coding-tools");
+            return 1;
+        }
+
+        File homeDir = Info.homeDirectory();
+        List<String> effectiveJvmArgs = jvmArgs != null ? new ArrayList<>(jvmArgs) : new ArrayList<>();
+        String instanceName = "kompile-coding-tools-" + effectivePort;
+        System.out.println("  App JAR: " + appJar.getAbsolutePath());
+        System.out.println("  Port:    " + effectivePort);
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("\nShutting down...");
+            try {
+                InstanceRegistry.unregister(instanceName);
+            } catch (Exception ignored) { }
+        }));
+
+        System.out.println("\nStarting " + ComponentRegistry.KOMPILE_APP_CODING_TOOLS
+                + " on port " + effectivePort + "...");
+        System.out.println("  Press Ctrl+C to stop.\n");
+
+        if (!noOpenBrowser) {
+            scheduleOpenBrowser(effectivePort);
+        }
+
+        Process appProcess = serviceManager.startProjectComponent(
+                instanceName,
+                ComponentRegistry.KOMPILE_APP_CODING_TOOLS,
+                appJar,
+                effectivePort,
+                homeDir,
+                effectiveJvmArgs,
+                buildGlobalAppArgs(homeDir),
+                null,
+                true);
+
+        System.out.println("  PID: " + appProcess.pid());
+        int exitCode = appProcess.waitFor();
+        InstanceRegistry.unregister(instanceName);
+        return exitCode;
     }
 
     private boolean isCrawlManagerRequested() {
@@ -322,6 +406,12 @@ public class WebCommand implements Callable<Integer> {
     }
 
     static String resolveContextualIntelligenceLoaderPath(File installRoot) {
+        return resolveContextualIntelligenceLoaderPath(installRoot, WebCommand::resolveStandaloneBackendJarsReflective);
+    }
+
+    static String resolveContextualIntelligenceLoaderPath(
+            File installRoot,
+            Function<Boolean, List<Path>> fallbackBackendResolver) {
         if (installRoot == null) {
             return "";
         }
@@ -335,7 +425,73 @@ public class WebCommand implements Callable<Integer> {
         if (backendsDir.isDirectory()) {
             entries.add(backendsDir.getAbsolutePath());
         }
+        if (!entries.isEmpty()) {
+            return String.join(",", entries);
+        }
+
+        // Full / dev installs often have no lib/kompile-local-runtime.jar or lib/backends/,
+        // relying on ~/.m2 or configured extraJarRoots via SubprocessBackendResolver.
+        if (fallbackBackendResolver != null) {
+            boolean preferCuda = prefersCudaBackend(installRoot);
+            List<Path> resolved = fallbackBackendResolver.apply(preferCuda);
+            if (resolved != null && !resolved.isEmpty()) {
+                for (Path jar : resolved) {
+                    if (jar != null) {
+                        entries.add(jar.toAbsolutePath().normalize().toString());
+                    }
+                }
+            }
+        }
         return String.join(",", entries);
+    }
+
+    static boolean prefersCudaBackend(File installRoot) {
+        if (installRoot == null) {
+            return true;
+        }
+        File distInfo = new File(installRoot, ".dist-info.json");
+        if (!distInfo.isFile()) {
+            return true;
+        }
+        try {
+            String json = Files.readString(distInfo.toPath(), StandardCharsets.UTF_8);
+            Matcher m = Pattern.compile("\"(?:backendProfile|backend)\"\\s*:\\s*\"([^\"]+)\"").matcher(json);
+            while (m.find()) {
+                String value = m.group(1).toLowerCase(Locale.ROOT);
+                if (value.contains("cuda") || value.contains("zluda")) {
+                    return true;
+                }
+                if (value.equals("cpu") || value.startsWith("cpu-") || value.contains("nd4j-native")) {
+                    return false;
+                }
+            }
+        } catch (IOException ignored) {
+            // Fall through to default preference (CUDA with automatic CPU fallback).
+        }
+        return true;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Path> resolveStandaloneBackendJarsReflective(boolean preferCuda) {
+        try {
+            Class<?> resolver = Class.forName("ai.kompile.app.subprocess.SubprocessBackendResolver");
+            Method method = resolver.getMethod("resolveStandaloneBackendJars", boolean.class);
+            Object result = method.invoke(null, preferCuda);
+            if (result instanceof List<?> list) {
+                List<Path> out = new ArrayList<>();
+                for (Object item : list) {
+                    if (item instanceof Path path) {
+                        out.add(path);
+                    }
+                }
+                return out;
+            }
+        } catch (ClassNotFoundException ignored) {
+            // Slim CLI harness intentionally omits kompile-app-core; local-runtime handles ND4J there.
+        } catch (Throwable ignored) {
+            // Best-effort fallback; ContextualIntelligenceApplication still boots in subprocess mode.
+        }
+        return List.of();
     }
 
     // ─── Mode detection ────────────────────────────────────────────────────────

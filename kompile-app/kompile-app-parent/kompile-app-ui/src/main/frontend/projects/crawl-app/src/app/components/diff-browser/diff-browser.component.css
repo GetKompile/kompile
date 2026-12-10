@@ -445,6 +445,67 @@
   flex: 1;
 }
 
+.dfh-transcript-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dfh-transcript-btn.active {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.dfh-transcript-btn mat-icon {
+  font-size: 13px;
+  width: 13px;
+  height: 13px;
+}
+
+.diff-body-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  flex: 1;
+  align-items: start;
+}
+
+.diff-body-split.with-transcript {
+  grid-template-columns: minmax(0, 1.35fr) minmax(310px, 0.95fr);
+  padding-right: 10px;
+}
+
+.diff-body-main,
+.diff-body-transcript {
+  min-width: 0;
+}
+
+.diff-body-transcript {
+  position: sticky;
+  top: 10px;
+  padding-top: 10px;
+}
+
+@media (max-width: 1080px) {
+  .diff-body-split.with-transcript {
+    grid-template-columns: 1fr;
+    padding-right: 0;
+  }
+
+  .diff-body-transcript {
+    position: static;
+    padding: 0 10px 10px;
+  }
+}
+
 .diff-file-header {
   display: flex;
   align-items: center;

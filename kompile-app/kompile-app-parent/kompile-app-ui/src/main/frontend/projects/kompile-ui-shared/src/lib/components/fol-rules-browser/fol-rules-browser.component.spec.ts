@@ -55,7 +55,9 @@ describe('FolRulesBrowserComponent', () => {
   let snackBarSpy: jasmine.SpyObj<MatSnackBar>;
 
   beforeEach(async () => {
-    rulesSpy = jasmine.createSpyObj('GraphFolRulesService', ['getRules']);
+    rulesSpy = jasmine.createSpyObj('GraphFolRulesService', [
+      'getRules', 'createRule', 'deleteRule', 'previewRule', 'runEntailment'
+    ]);
     snackBarSpy = jasmine.createSpyObj('MatSnackBar', ['open']);
 
     // MatSnackBar has to be swapped with overrideProvider rather than a `providers` entry. The
@@ -307,5 +309,91 @@ describe('FolRulesBrowserComponent', () => {
     component.refresh();
 
     expect(component.expandedIndices.size).toBe(0);
+  });
+
+  // ─── Guided FOL Rule Wizard & Dual Entailment / Probabilistic Modes ────────
+
+  it('builds true hard FOL rules and probabilistic weighted rules from Wizard drafts', () => {
+    component.openWizard();
+    component.wizardMode = 'ENTAILMENT_AND_PSL';
+    component.wizardBody = [
+      { predicate: 'works_at', arity: 2, arg1: 'X', arg2: 'Y', negated: false },
+      { predicate: 'located_in', arity: 2, arg1: 'Y', arg2: 'Z', negated: false }
+    ];
+    component.wizardHead = { predicate: 'based_in', arity: 2, arg1: 'X', arg2: 'Z', negated: false };
+
+    expect(component.buildRuleTextFromWizard()).toBe('works_at(X, Y) & located_in(Y, Z) -> based_in(X, Z) .');
+
+    component.selectWizardMode('PROBABILISTIC');
+    component.wizardWeight = 2.5;
+    expect(component.buildRuleTextFromWizard()).toBe('2.5: works_at(X, Y) & located_in(Y, Z) -> based_in(X, Z) ^2');
+  });
+
+  it('previews, saves a true FOL rule, and runs normal deductive entailment', () => {
+    const customRule: RuleDto = {
+      kind: 'CUSTOM_FOL',
+      ruleText: 'works_at(X, Y) -> affiliated_with(X, Y) .',
+      weight: Infinity,
+      hard: true,
+      body: 'works_at(X, Y)',
+      head: 'affiliated_with(X, Y)',
+      id: 'rule-1',
+      name: 'Affiliation',
+      mode: 'ENTAILMENT_AND_PSL',
+      enabled: true,
+      deletable: true
+    };
+    const summary = {
+      rulesEvaluated: 1,
+      factsDerived: 2,
+      roundsCompleted: 1,
+      complete: true,
+      elapsedMs: 4,
+      derivedFacts: [
+        { atomKey: 'affiliated_with(alice, acme)', value: 1.0, confidence: 1.0, supportingFacts: [], supportingRules: [] }
+      ],
+      warnings: []
+    };
+    rulesSpy.getRules.and.returnValue(of([PSL_RULE, customRule]));
+    rulesSpy.previewRule.and.returnValue(of({
+      valid: true,
+      canonicalRuleText: customRule.ruleText,
+      hard: true,
+      weight: Infinity,
+      datalogEntailable: true,
+      previewEntailment: summary
+    }));
+    rulesSpy.createRule.and.returnValue(of({
+      rule: customRule,
+      entailment: summary,
+      pslRegroundTriggered: false
+    }));
+    rulesSpy.runEntailment.and.returnValue(of({
+      entailment: summary,
+      pslRegroundTriggered: true,
+      pslVersionsWritten: 3
+    }));
+
+    component.factSheetId = 42;
+    component.openWizard();
+    component.wizardMode = 'ENTAILMENT_AND_PSL';
+    component.wizardBody = [{ predicate: 'works_at', arity: 2, arg1: 'X', arg2: 'Y', negated: false }];
+    component.wizardHead = { predicate: 'affiliated_with', arity: 2, arg1: 'X', arg2: 'Y', negated: false };
+
+    component.previewWizardRule();
+    expect(rulesSpy.previewRule).toHaveBeenCalled();
+    expect(component.wizardPreview?.previewEntailment.factsDerived).toBe(2);
+
+    component.saveWizardRule();
+    expect(rulesSpy.createRule).toHaveBeenCalledWith(42, jasmine.objectContaining({
+      mode: 'ENTAILMENT_AND_PSL',
+      runEntailment: true
+    }));
+    expect(component.wizardOpen).toBeFalse();
+    expect(component.latestEntailment?.factsDerived).toBe(2);
+
+    component.runEntailmentNow(true);
+    expect(rulesSpy.runEntailment).toHaveBeenCalledWith(42, true);
+    expect(component.latestEntailmentIncludedPsl).toBeTrue();
   });
 });

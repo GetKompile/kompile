@@ -19,6 +19,7 @@
         <module>kompile-react-agent</module>
         <module>kompile-agent-graph</module>
         <module>kompile-channel-api</module>
+        <module>kompile-channel-runtime</module>
         <module>kompile-agent-gateway-core</module>
         <module>kompile-kclaw</module>
         <module>kompile-kvcache</module>

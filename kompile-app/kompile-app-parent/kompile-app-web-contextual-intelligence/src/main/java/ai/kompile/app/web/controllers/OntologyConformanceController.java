@@ -16,7 +16,9 @@
 package ai.kompile.app.web.controllers;
 
 import ai.kompile.app.ontology.GraphOntologyBindingService;
+import ai.kompile.app.ontology.OwlReasoningService;
 import ai.kompile.app.web.dto.ontology.GraphConformanceReport;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -40,20 +42,31 @@ import java.util.Map;
 public class OntologyConformanceController {
 
     private final GraphOntologyBindingService bindingService;
+    private final OwlReasoningService owlReasoningService;
+
+    @Autowired
+    public OntologyConformanceController(GraphOntologyBindingService bindingService,
+                                         @Autowired(required = false) OwlReasoningService owlReasoningService) {
+        this.bindingService = bindingService;
+        this.owlReasoningService = owlReasoningService;
+    }
 
     public OntologyConformanceController(GraphOntologyBindingService bindingService) {
-        this.bindingService = bindingService;
+        this(bindingService, null);
     }
 
     /**
      * Validate the fact sheet's graph against its bound ontology.
      *
      * @param factSheetId the fact sheet whose graph to check
+     * @param refresh     when true, bypass the short-TTL conformance cache
      * @return the conformance report ({@code ontologyBound=false} if nothing is bound)
      */
     @GetMapping("/conformance")
-    public ResponseEntity<GraphConformanceReport> checkConformance(@RequestParam Long factSheetId) {
-        return ResponseEntity.ok(bindingService.checkConformance(factSheetId));
+    public ResponseEntity<GraphConformanceReport> checkConformance(
+            @RequestParam Long factSheetId,
+            @RequestParam(defaultValue = "false") boolean refresh) {
+        return ResponseEntity.ok(bindingService.checkConformance(factSheetId, refresh));
     }
 
     /**
@@ -70,6 +83,9 @@ public class OntologyConformanceController {
                                                      @RequestParam(required = false) Integer ontologyVersion) {
         GraphOntologyBindingService.OntologyBinding binding =
                 bindingService.bindOntology(factSheetId, ontologySchemaId, ontologyVersion);
+        if (owlReasoningService != null) {
+            owlReasoningService.invalidateCache(factSheetId);
+        }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("factSheetId", binding.factSheetId());
         body.put("descriptorNodeId", binding.descriptorNodeId());
@@ -82,6 +98,9 @@ public class OntologyConformanceController {
     @DeleteMapping("/binding")
     public ResponseEntity<Void> unbind(@RequestParam Long factSheetId) {
         bindingService.unbindOntology(factSheetId);
+        if (owlReasoningService != null) {
+            owlReasoningService.invalidateCache(factSheetId);
+        }
         return ResponseEntity.noContent().build();
     }
 }

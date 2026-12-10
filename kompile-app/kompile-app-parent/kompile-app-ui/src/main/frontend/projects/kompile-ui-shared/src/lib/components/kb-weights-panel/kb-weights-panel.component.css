@@ -238,6 +238,37 @@ body.dark-theme .conf-val {
   color: #90caf9;
 }
 
+.rule-search-field { flex: 1 1 210px; min-width: 180px; }
+.strength-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.strength-chip {
+  padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border-color, #cbd5e1);
+  background: var(--bg-body, #f8fafc); color: var(--text-secondary, #475569);
+  cursor: pointer; font-size: 11.5px; font-weight: 600;
+}
+.strength-chip.active { background: rgba(79,70,229,0.14); border-color: #4f46e5; color: #3730a3; }
+.strength-chip.strong-chip.active { background: rgba(16,185,129,0.16); border-color: #059669; color: #065f46; }
+.strength-chip.mid-chip.active { background: rgba(245,158,11,0.16); border-color: #d97706; color: #92400e; }
+.strength-chip.weak-chip.active { background: rgba(239,68,68,0.14); border-color: #dc2626; color: #991b1b; }
+.training-wizard-card {
+  margin: 8px 0 14px; padding: 14px; border-radius: 8px;
+  border: 1px solid rgba(79,70,229,0.3); background: rgba(79,70,229,0.04);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.tw-head { display: flex; align-items: flex-start; gap: 10px; }
+.tw-head mat-icon { color: #4f46e5; margin-top: 2px; }
+.tw-head p { margin: 2px 0 0; font-size: 12px; color: var(--text-secondary, #64748b); }
+.tw-step-label { font-size: 12px; font-weight: 700; color: var(--text-primary, #1e293b); }
+.tw-scope-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; }
+.tw-scope-card {
+  text-align: left; padding: 10px 12px; border-radius: 8px; cursor: pointer;
+  border: 1.5px solid var(--border-color, #cbd5e1); background: var(--bg-card, #fff);
+  color: inherit; display: flex; flex-direction: column; gap: 4px; font-size: 12px;
+}
+.tw-scope-card.selected { border-color: #4f46e5; background: rgba(79,70,229,0.08); }
+.tw-scope-card span { color: var(--text-secondary, #64748b); line-height: 1.4; }
+.tw-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.inline-reset-link { border: none; background: transparent; color: #4f46e5; text-decoration: underline; cursor: pointer; font: inherit; }
+
 /* ---- How weights are learned — collapsible explainer ---- */
 .how-learned-card {
   margin-top: 8px;

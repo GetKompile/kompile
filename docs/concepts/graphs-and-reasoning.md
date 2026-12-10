@@ -1,11 +1,11 @@
 # Knowledge Graphs & Grounded Reasoning
 
-Vector search finds paragraphs that *sound* similar to a question, but it breaks down on **large-scale messy data** — especially domains like **large-SKU logistics** where products, suppliers, warehouses, and compliance rules span thousands of spreadsheets, PDFs, ERP exports, and emails with **ambiguous or overlapping types**. Plain retrieval cannot reconcile uncertain types across records, verify a multi-hop claim, weigh conflicting evidence, explain **why** a conclusion follows (or fails), run a counterfactual scenario, or evaluate a quantitative formula.
+Vector search finds paragraphs that *sound* similar to a question, but it breaks down on **large-scale messy data** — especially high-volume item and transaction domains like **e-commerce storefronts, marketplaces, logistics, procurement, invoices & AP/AR ledgers, and payment transaction feeds** where products, bundles, merchants, suppliers, POs, invoices, settlements, and policy rules span thousands of spreadsheets, merchant feeds, PDFs, PIM/ERP exports, and emails with **ambiguous or overlapping types**. Plain retrieval cannot reconcile uncertain types across records, verify a multi-hop claim, weigh conflicting evidence, explain **why** a conclusion follows (or fails), run a counterfactual scenario, or evaluate a quantitative formula.
 
 Kompile pairs hybrid retrieval with a **Unified Knowledge Graph (`.kgraph`)**, first-class **type sorting (schemas, ontologies & fuzzy types)**, and a multi-engine reasoning stack — running both **folder-locally** (offline via `local-runtime` with zero server) and across **federated / server deployments** — while leaving walkable **[Reasoning Traces](./reasoning-traces.md)** so every agent can examine the proof chain and show its exact references without needing to write PSL, MEBN, or first-order logic by hand.
 
 > [!TIP]
-> - **Starting from messy catalogs, ERP exports, or large-SKU logistics?** Read **[Data Wrangling & SKU Logistics](/getting-started/data-wrangling-and-logistics)** first.
+> - **Starting from messy catalogs, e-commerce feeds, ERP exports, or high-volume item data?** Read **[Data Wrangling & Messy Catalogs](/getting-started/data-wrangling-and-logistics)** first.
 > - **Want a step-by-step hands-on tutorial?** Follow **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs (Local & Remote)](/getting-started/pdf-crawl-graph-walkthrough)** to verify out-of-the-box tools, crawl text-native and scanned PDFs in both local and remote modes, and run graph verification and reasoning queries.
 
 ---

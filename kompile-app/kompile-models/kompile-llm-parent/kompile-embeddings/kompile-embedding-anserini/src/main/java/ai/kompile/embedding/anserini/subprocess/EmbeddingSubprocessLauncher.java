@@ -20,6 +20,7 @@ import ai.kompile.app.subprocess.BackendConfigurable;
 import ai.kompile.app.subprocess.ManagedSubprocessLauncher.BackendPreference;
 import ai.kompile.app.subprocess.RestartableSubprocess;
 import ai.kompile.app.subprocess.SubprocessBackendResolver;
+import ai.kompile.app.subprocess.SubprocessClasspathBuilder;
 import ai.kompile.app.subprocess.SubprocessEnvironmentPropagator;
 import ai.kompile.app.subprocess.SubprocessPlacement;
 import ai.kompile.app.subprocess.SubprocessPlacementSupport;
@@ -1386,7 +1387,9 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable, RestartableSu
             }
         }
 
-        // Handle Spring Boot fat JAR: extract BOOT-INF/lib and BOOT-INF/classes
+        // Handle Spring Boot fat JAR: extract BOOT-INF/lib and BOOT-INF/classes FIRST so freshly
+        // deployed app/utils classes take precedence over shaded copies in -Dloader.path companions
+        // (such as kompile-local-runtime.jar).
         Set<String> fatJarExpanded = new LinkedHashSet<>();
         for (String entry : entries) {
             if (entry.endsWith(".jar") && isSpringBootFatJar(entry)) {
@@ -1399,9 +1402,12 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable, RestartableSu
             }
         }
         if (!fatJarExpanded.isEmpty()) {
-            entries.addAll(fatJarExpanded);
-            logger.info("Added {} BOOT-INF entries from fat JAR to classpath", fatJarExpanded.size());
+            Set<String> reordered = new LinkedHashSet<>(fatJarExpanded);
+            reordered.addAll(entries);
+            entries = reordered;
+            logger.info("Added {} BOOT-INF entries from fat JAR to classpath (app-first)", fatJarExpanded.size());
         }
+        SubprocessClasspathBuilder.appendLoaderPathEntries(entries);
 
         logger.info("Built embedding subprocess classpath with {} entries", entries.size());
         return new ArrayList<>(entries);

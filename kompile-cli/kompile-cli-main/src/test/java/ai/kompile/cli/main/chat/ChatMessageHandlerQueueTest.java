@@ -1,5 +1,7 @@
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.chat.SessionChannelInbox;
+import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.agent.AgenticChatLoop;
 import ai.kompile.cli.main.chat.config.ChatConfig;
@@ -52,6 +54,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -2299,6 +2302,68 @@ class ChatMessageHandlerQueueTest {
                 processes.close();
                 ChatCompleter.setActivity(null);
             }
+        }
+    }
+
+    @Test
+    void channelInboxAppendsUserMessageToLiveConversationAndLiveEventLog() throws Exception {
+        List<String> alerts = new CopyOnWriteArrayList<>();
+        List<String> scrollback = new CopyOnWriteArrayList<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext("/", exchange -> {
+            if (skipUtilityRequest(exchange)) return;
+            exchange.getRequestBody().readAllBytes();
+            byte[] body = ("data: {\"choices\":[{\"delta\":{\"content\":\"channel-ok\"},\"finish_reason\":null}]}\n\n"
+                    + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        String sessionId = "channel-live-append-" + System.nanoTime();
+        try (ChatUiSession ui = new ChatUiSession(); var ignored = ui.bind()) {
+            ChatCompleter.setAlertOutput(alerts::add);
+            ChatCompleter.setContentOutput(scrollback::add);
+            ChatRepl repl = new ChatRepl(
+                    null, null, sessionId, false, "default", false,
+                    new ChatConfig("custom", null, "channel-live-test",
+                            "http://127.0.0.1:" + server.getAddress().getPort()));
+            ChatMessageHandler handler = field(repl, "messageHandler", ChatMessageHandler.class);
+            BackgroundProcessManager processes = field(repl, "processManager", BackgroundProcessManager.class);
+            ChatHistory history = field(repl, "chatHistory", ChatHistory.class);
+            try {
+                field(repl, "agenticLoop", AgenticChatLoop.class).setPerformanceHarness(null);
+                history.open("(local)", "default", false);
+                handler.startAcceptingExternalMessages();
+                Path conversationsDir = history.getTranscriptFile().getParent();
+                SessionChannelInbox.Response resp = SessionChannelInbox.submitAndAwait(
+                        conversationsDir, sessionId, "whatsapp:Adam", "Deploy the new build",
+                        Duration.ofSeconds(10));
+                assertNotNull(resp, "Channel inbox request must receive a response from the live CLI session");
+                assertTrue(resp.success(), "Channel inbox turn failed: " + resp.error());
+                assertTrue(resp.output().contains("channel-ok"), resp.output());
+
+                assertTrue(scrollback.stream().anyMatch(line -> line.contains("kompile> [whatsapp:Adam] Deploy the new build")),
+                        "Live CLI conversation scrollback must append the incoming integration user message: " + scrollback);
+                assertTrue(alerts.stream().anyMatch(line -> line.contains("[whatsapp:Adam]")),
+                        "Transient alert notification must still fire: " + alerts);
+                String transcript = history.readTranscript();
+                assertTrue(transcript.contains("[whatsapp:Adam] Deploy the new build"),
+                        "Persisted live transcript must contain the incoming integration user message: " + transcript);
+                Path liveLog = CliLiveEventLog.logFile(conversationsDir, sessionId);
+                assertTrue(Files.isRegularFile(liveLog), "Live event log must be written for Web Harness");
+                String liveContent = Files.readString(liveLog, StandardCharsets.UTF_8);
+                assertTrue(liveContent.contains("[whatsapp:Adam] Deploy the new build"), liveContent);
+            } finally {
+                handler.shutdown();
+                processes.close();
+                ChatCompleter.setActivity(null);
+                ChatCompleter.setAlertOutput(null);
+                ChatCompleter.setContentOutput(null);
+            }
+        } finally {
+            server.stop(0);
         }
     }
 

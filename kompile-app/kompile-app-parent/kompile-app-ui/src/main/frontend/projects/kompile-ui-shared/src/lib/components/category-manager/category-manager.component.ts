@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, Input, OnChanges, OnInit, SimpleChanges } from '@angular/core';
+import { Component, Input, OnChanges, OnInit, Optional, SimpleChanges } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { MatTreeModule, MatTreeNestedDataSource } from '@angular/material/tree';
@@ -35,6 +35,7 @@ import { MatTableModule } from '@angular/material/table';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { MatMenuModule } from '@angular/material/menu';
 import { EnrichmentService } from '../../services/enrichment.service';
+import { ServiceEndpointRouter } from '../../services/service-endpoint-routing';
 import { EntityCategory } from '../../models/api-models';
 
 interface CategoryTreeNode extends EntityCategory {
@@ -53,34 +54,50 @@ interface CategoryTreeNode extends EntityCategory {
     MatMenuModule
   ],
   template: `
+    <div class="cat-header">
+      <div>
+        <h3>Custom Categories</h3>
+        <p class="cat-subtitle">
+          Group entities across different types using custom business tags, or let AI auto-label uncategorized entities.
+        </p>
+      </div>
+    </div>
+
+    <div class="offline-banner" *ngIf="!enrichmentAvailable">
+      <mat-icon>info_outline</mat-icon>
+      <span>
+        Custom categories &amp; auto-labeling require the Crawl / Enrichment service (<code>:8082</code>), which is currently offline.
+        You can still manage entity types and schemas in <strong>1. Setup &amp; Verify</strong> and <strong>2. Type Builder</strong>.
+      </span>
+    </div>
+
     <!-- Toolbar -->
-    <div class="toolbar">
-      <button mat-stroked-button (click)="startCreate(null)">
+    <div class="toolbar" *ngIf="enrichmentAvailable">
+      <button mat-raised-button color="primary" (click)="startCreate(null)">
         <mat-icon>add</mat-icon> Add Category
       </button>
 
       <!-- Auto-Label: Direct (LLM) -->
       <button mat-stroked-button (click)="runDirectAutoLabel()" [disabled]="autoLabeling"
-              matTooltip="Auto-label uncategorized entities using LLM">
-        <mat-icon>auto_awesome</mat-icon> Auto-Label
+              matTooltip="Automatically assign categories to uncategorized entities using AI">
+        <mat-icon>auto_awesome</mat-icon> Auto-Label Entities
       </button>
 
-      <!-- Auto-Label: Agent-based -->
-      <button mat-stroked-button [matMenuTriggerFor]="agentMenu" [disabled]="autoLabeling"
-              matTooltip="Pick a KClaw agent to scan and label entities">
-        <mat-icon>smart_toy</mat-icon> Label via Agent
-        <mat-icon>arrow_drop_down</mat-icon>
-      </button>
-      <mat-menu #agentMenu="matMenu">
-        <button mat-menu-item *ngIf="agents.length === 0" disabled>
-          <mat-icon>warning</mat-icon> No agents available
+      <!-- Auto-Label: Agent-based (only shown when agents are available) -->
+      <ng-container *ngIf="agents.length > 0">
+        <button mat-stroked-button [matMenuTriggerFor]="agentMenu" [disabled]="autoLabeling"
+                matTooltip="Pick an agent to scan and label entities">
+          <mat-icon>smart_toy</mat-icon> Label via Agent
+          <mat-icon>arrow_drop_down</mat-icon>
         </button>
-        <button mat-menu-item *ngFor="let agent of agents" (click)="runAgentAutoLabel(agent.name)">
-          <mat-icon>smart_toy</mat-icon>
-          <span>{{ agent.name }}</span>
-          <span class="agent-desc" *ngIf="agent.description"> - {{ agent.description }}</span>
-        </button>
-      </mat-menu>
+        <mat-menu #agentMenu="matMenu">
+          <button mat-menu-item *ngFor="let agent of agents" (click)="runAgentAutoLabel(agent.name)">
+            <mat-icon>smart_toy</mat-icon>
+            <span>{{ agent.name }}</span>
+            <span class="agent-desc" *ngIf="agent.description"> - {{ agent.description }}</span>
+          </button>
+        </mat-menu>
+      </ng-container>
 
       <span class="spacer"></span>
       <span class="cat-count" *ngIf="categories.length > 0">
@@ -93,7 +110,7 @@ interface CategoryTreeNode extends EntityCategory {
       {{ autoLabelMessage }}
     </div>
 
-    <div class="manager-layout">
+    <div class="manager-layout" *ngIf="enrichmentAvailable">
       <!-- Category Tree -->
       <div class="tree-panel">
         <mat-tree [dataSource]="dataSource" [treeControl]="treeControl" class="category-tree">
@@ -168,7 +185,15 @@ interface CategoryTreeNode extends EntityCategory {
     </div>
   `,
   styles: [`
-    :host { display: block; }
+    :host { display: block; padding: 12px 4px; }
+    .cat-header { margin-bottom: 12px; }
+    .cat-header h3 { margin: 0 0 4px; font-size: 16px; }
+    .cat-subtitle { margin: 0; font-size: 12px; color: var(--text-secondary, #64748b); }
+    .offline-banner {
+      display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 8px;
+      background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.25);
+      color: var(--text-primary, #1e293b); font-size: 13px;
+    }
     .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
     .spacer { flex: 1; }
     .cat-count { font-size: 13px; color: var(--mat-sys-on-surface-variant); }
@@ -224,23 +249,32 @@ export class CategoryManagerComponent implements OnChanges, OnInit {
 
   loading = false;
   userDefinedCount = 0;
+  enrichmentAvailable = true;
 
   constructor(
     private enrichmentService: EnrichmentService,
-    private snackBar: MatSnackBar
+    private snackBar: MatSnackBar,
+    @Optional() private serviceEndpointRouter?: ServiceEndpointRouter
   ) {}
 
   ngOnInit(): void {
-    this.loadAgents();
+    this.enrichmentAvailable = !this.serviceEndpointRouter
+      || this.serviceEndpointRouter.isPathReachable('/api/enrichment');
+    if (this.enrichmentAvailable) {
+      this.loadAgents();
+    }
   }
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['factSheetId'] && this.factSheetId) {
+    this.enrichmentAvailable = !this.serviceEndpointRouter
+      || this.serviceEndpointRouter.isPathReachable('/api/enrichment');
+    if (changes['factSheetId'] && this.factSheetId && this.enrichmentAvailable) {
       this.loadCategories();
     }
   }
 
   loadAgents(): void {
+    if (!this.enrichmentAvailable) return;
     this.enrichmentService.getAvailableAgents().subscribe({
       next: agents => this.agents = agents,
       error: () => this.agents = []
@@ -248,7 +282,7 @@ export class CategoryManagerComponent implements OnChanges, OnInit {
   }
 
   loadCategories(): void {
-    if (!this.factSheetId) return;
+    if (!this.factSheetId || !this.enrichmentAvailable) return;
     this.loading = true;
     this.enrichmentService.getCategories(this.factSheetId, true).subscribe({
       next: categories => {

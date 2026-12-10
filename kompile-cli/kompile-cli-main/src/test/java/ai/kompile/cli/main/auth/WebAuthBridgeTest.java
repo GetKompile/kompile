@@ -1,12 +1,17 @@
 package ai.kompile.cli.main.auth;
 
+import ai.kompile.channel.api.ChannelChatEngine;
+import ai.kompile.channel.runtime.ChannelSecretCipher;
 import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
+import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
 import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
 import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
+import ai.kompile.kclaw.gateway.integration.ChannelConnectionStore;
+import ai.kompile.kclaw.gateway.integration.StoredChannelConnection;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -19,7 +24,10 @@ import java.io.StringReader;
 import java.io.StringWriter;
 import java.net.URI;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -412,6 +420,49 @@ class WebAuthBridgeTest {
                 System.setProperty(ExternalVendorPathsStore.PATH_PROPERTY, previousPaths);
             }
         }
+    }
+
+    @Test
+    void buildStatusReportsSharedChannelCredentialsForSlackDiscordAndEmail() throws Exception {
+        ChannelSecretCipher cipher = new ChannelSecretCipher(tempDir, null);
+        ChannelConnectionStore channelStore = new ChannelConnectionStore(
+                tempDir.resolve("kclaw").resolve("channel-connections.json"), JsonUtils.standardMapper());
+        Instant now = Instant.now();
+        channelStore.save(new StoredChannelConnection(
+                UUID.randomUUID(), "slack", "slack", ChannelChatEngine.KOMPILE_CLI,
+                "coder", null, true, Map.of(),
+                Map.of("botToken", cipher.encrypt("xoxb-shared")), now, now));
+        channelStore.save(new StoredChannelConnection(
+                UUID.randomUUID(), "discord", "discord", ChannelChatEngine.KOMPILE_CLI,
+                "coder", null, true, Map.of(),
+                Map.of("botToken", cipher.encrypt("disc-shared")), now, now));
+        channelStore.save(new StoredChannelConnection(
+                UUID.randomUUID(), "email", "email", ChannelChatEngine.KOMPILE_CLI,
+                "coder", null, true, Map.of("username", "ops@example.com"),
+                Map.of("password", cipher.encrypt("mail-shared")), now, now));
+
+        CredentialStore store = new CredentialStore(tempDir.resolve("auth.json"));
+        ObjectNode status = WebAuthBridge.buildStatus(
+                store,
+                new OAuthProviderRegistry(),
+                new OAuthClientSettings(tempDir.resolve("config").resolve("oauth-clients.json")),
+                new ObsidianVaultRegistry(tempDir.resolve("config").resolve("obsidian.json"), store),
+                fakeProbes(false, null, false));
+
+        for (String id : List.of("slack", "discord", "email")) {
+            JsonNode provider = findProvider(status, id);
+            assertTrue(provider.path("connected").asBoolean(), id + " should be connected via shared channel");
+            assertEquals("channel:" + id, provider.path("activeAccount").asText());
+            assertEquals("channel", provider.path("credentials").get(0).path("type").asText());
+            assertTrue(provider.path("statusText").asText().contains("Shared from Channel"));
+        }
+
+        ObjectNode logoutShared = WebAuthBridge.handleAction(
+                MAPPER.readTree("{\"action\":\"logout\",\"provider\":\"slack\",\"credentialName\":\"channel:slack\"}"),
+                store, new OAuthProviderRegistry());
+        assertTrue(logoutShared.path("ok").asBoolean());
+        assertFalse(logoutShared.path("removed").asBoolean());
+        assertTrue(logoutShared.path("message").asText().contains("Channels"));
     }
 
     private static JsonNode findProvider(ObjectNode status, String id) {

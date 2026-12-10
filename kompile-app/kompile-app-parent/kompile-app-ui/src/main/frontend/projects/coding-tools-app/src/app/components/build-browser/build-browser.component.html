@@ -1,0 +1,224 @@
+<div class="explorer-page">
+  <div class="page-header">
+    <div>
+      <h1>Build Browser</h1>
+      <p class="subtitle">
+        Browse build provenance across projects, aligned with conversations and surrounding transcripts.
+      </p>
+    </div>
+
+    <div class="header-controls">
+      <div class="kpi-strip" *ngIf="summary">
+        <span class="kpi"><strong>{{ summary.total }}</strong> builds</span>
+        <span class="kpi pass"><strong>{{ summary.passed }}</strong> passed</span>
+        <span class="kpi fail" *ngIf="summary.failed + summary.timedOut + summary.aborted > 0">
+          <strong>{{ summary.failed + summary.timedOut + summary.aborted }}</strong> failed
+        </span>
+        <span class="kpi">avg <strong>{{ formatDuration(summary.avgDurationMs) }}</strong></span>
+        <span class="kpi"><strong>{{ summary.uniqueConversations }}</strong> conversations</span>
+      </div>
+
+      <div class="segmented">
+        <button type="button" [class.active]="groupBy === 'conversation'" (click)="groupBy = 'conversation'; rebuildGroups()">By Conversation</button>
+        <button type="button" [class.active]="groupBy === 'project'" (click)="groupBy = 'project'; rebuildGroups()">By Project</button>
+        <button type="button" [class.active]="groupBy === 'tool'" (click)="groupBy = 'tool'; rebuildGroups()">By Tool</button>
+        <button type="button" [class.active]="groupBy === 'status'" (click)="groupBy = 'status'; rebuildGroups()">By Status</button>
+        <button type="button" [class.active]="groupBy === 'none'" (click)="groupBy = 'none'; rebuildGroups()">Flat</button>
+      </div>
+
+      <div class="segmented">
+        <button type="button"
+                [class.active]="showTranscriptContext"
+                (click)="showTranscriptContext = !showTranscriptContext"
+                matTooltip="Show surrounding conversation transcript beside expanded builds">
+          Transcript Context
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Filters -->
+  <div class="filter-grid">
+    <input type="text" [(ngModel)]="query" (keyup.enter)="search()" placeholder="Search command, description, commit, id…" />
+    <input type="text" [(ngModel)]="sessionId" (keyup.enter)="search()" placeholder="Conversation title or UUID…" />
+
+    <select [(ngModel)]="projectDirectory" (change)="search()" aria-label="Project">
+      <option value="">All projects</option>
+      <option *ngFor="let p of facets.projects" [value]="p.projectDirectory">{{ p.projectName }} ({{ p.count }})</option>
+    </select>
+
+    <select [(ngModel)]="buildTool" (change)="search()" aria-label="Build tool">
+      <option value="">All build tools</option>
+      <option *ngFor="let t of facets.buildTools" [value]="t.value">{{ t.value }} ({{ t.count }})</option>
+    </select>
+
+    <select [(ngModel)]="status" (change)="search()" aria-label="Status">
+      <option value="">All statuses</option>
+      <option *ngFor="let s of facets.statuses" [value]="s.value">{{ statusLabel(s.value) }} ({{ s.count }})</option>
+    </select>
+
+    <select [(ngModel)]="branch" (change)="search()" aria-label="Branch">
+      <option value="">All branches</option>
+      <option *ngFor="let b of facets.branches" [value]="b.value">{{ b.value }} ({{ b.count }})</option>
+    </select>
+
+    <div class="sort-wrap">
+      <select [(ngModel)]="sortBy" (change)="search()" aria-label="Sort by">
+        <option *ngFor="let opt of sortOptions" [value]="opt.value">Sort: {{ opt.label }}</option>
+      </select>
+      <button type="button" class="icon-btn" (click)="toggleSortDir()" [matTooltip]="sortDir === 'desc' ? 'Descending' : 'Ascending'">
+        <mat-icon>{{ sortDir === 'desc' ? 'arrow_downward' : 'arrow_upward' }}</mat-icon>
+      </button>
+    </div>
+
+    <div class="filter-actions">
+      <button type="button" class="btn-primary" (click)="search()">Search</button>
+      <button type="button" class="btn-secondary" (click)="resetFilters()">Reset</button>
+    </div>
+  </div>
+
+  <div *ngIf="loading" class="state-box">
+    <mat-spinner diameter="28"></mat-spinner>
+    <span>Loading build provenance records…</span>
+  </div>
+
+  <div *ngIf="!loading && error" class="state-box error">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+  </div>
+
+  <div *ngIf="!loading && !error && builds.length === 0" class="state-box">
+    <mat-icon>build</mat-icon>
+    <span>No build provenance records match your filters. Run builds through the sanctioned <code>build</code> tool to record provenance under <code>.kompile/build-provenance/</code>.</span>
+  </div>
+
+  <!-- Grouped Results -->
+  <div *ngIf="!loading && !error && builds.length > 0" class="groups-wrap">
+    <div class="group-card" *ngFor="let g of groups">
+      <div class="group-header">
+        <strong class="group-title">{{ g.label }}</strong>
+        <span class="chip" *ngIf="g.subLabel">{{ g.subLabel }}</span>
+        <span class="chip">{{ g.builds.length }} {{ g.builds.length === 1 ? 'build' : 'builds' }}</span>
+        <span class="status-count pass" *ngIf="g.passedCount > 0">{{ g.passedCount }} passed</span>
+        <span class="status-count fail" *ngIf="g.failedCount > 0">{{ g.failedCount }} failed</span>
+        <span class="chip">{{ formatDuration(g.totalDurationMs) }}</span>
+        <span class="spacer"></span>
+        <a *ngIf="g.route" class="open-pr-link" [routerLink]="g.route">
+          <mat-icon>rate_review</mat-icon> Open PR Review
+        </a>
+      </div>
+
+      <div class="entry-list">
+        <div class="entry-item" *ngFor="let b of g.builds">
+          <div class="entry-summary" (click)="toggleBuild(b)">
+            <mat-icon class="chev">{{ expanded[b.id] ? 'expand_more' : 'chevron_right' }}</mat-icon>
+            <span class="status-pill" [ngClass]="statusClass(b.status)">
+              <mat-icon>{{ statusIcon(b.status) }}</mat-icon>
+              {{ statusLabel(b.status) }}
+            </span>
+            <span class="tool-pill" *ngIf="b.buildTool">{{ b.buildTool }}</span>
+            <span class="cmd-title" [title]="b.command || b.description || b.id">
+              {{ b.description || b.command || b.id }}
+            </span>
+            <span class="spacer"></span>
+
+            <a *ngIf="b.sessionId"
+               class="ref-chip"
+               [routerLink]="['/reviews', b.sessionId]"
+               (click)="$event.stopPropagation()"
+               [matTooltip]="(b.conversationTitle ? b.conversationTitle + ' · ' : '') + b.sessionId">
+              <mat-icon>forum</mat-icon>
+              <span>{{ b.conversationTitle || shortSession(b.sessionId) }}</span>
+              <span *ngIf="b.conversationTitle" style="opacity:0.7">#{{ b.sessionId.slice(0, 8) }}</span>
+            </a>
+
+            <span class="chip mono" *ngIf="b.branch" [matTooltip]="'Branch: ' + b.branch">{{ b.branch }}</span>
+            <span class="chip mono" *ngIf="b.commitShort" [matTooltip]="'Commit: ' + (b.commit || b.commitShort)">{{ b.commitShort }}</span>
+            <span class="chip" *ngIf="b.exitCode !== null && b.exitCode !== undefined" [class.exit-err]="b.exitCode !== 0">exit {{ b.exitCode }}</span>
+            <span class="chip">{{ formatDuration(b.durationMs) }}</span>
+            <span class="ts">{{ formatTime(b.timestamp) }}</span>
+          </div>
+
+          <div *ngIf="expanded[b.id]"
+               class="entry-detail-wrap"
+               [class.with-transcript]="showTranscriptContext && b.sessionId">
+            <div class="entry-detail-col">
+              <div class="detail-card">
+                <div class="detail-meta-grid">
+                  <div><span class="meta-k">Provenance ID</span><code class="meta-v">{{ b.id }}</code></div>
+                  <div><span class="meta-k">Project</span><span class="meta-v" [title]="b.projectDirectory">{{ b.projectName }}</span></div>
+                  <div><span class="meta-k">Duration</span><span class="meta-v">{{ formatDuration(b.durationMs) }}</span></div>
+                  <div><span class="meta-k">Output Size</span><span class="meta-v">{{ formatChars(b.outputChars) }}</span></div>
+                  <div *ngIf="b.branch"><span class="meta-k">Branch</span><code class="meta-v">{{ b.branch }}</code></div>
+                  <div *ngIf="b.commit"><span class="meta-k">Commit</span><code class="meta-v">{{ b.commit }}</code></div>
+                  <div *ngIf="b.source"><span class="meta-k">Source</span><span class="meta-v">{{ b.source }}</span></div>
+                </div>
+
+                <div class="detail-section" *ngIf="b.command">
+                  <div class="section-head">
+                    <strong>Command</strong>
+                    <button type="button" class="mini-btn" (click)="copyText(b.command, 'cmd-' + b.id, $event)">
+                      <mat-icon>{{ copiedId === 'cmd-' + b.id ? 'check' : 'content_copy' }}</mat-icon>
+                      {{ copiedId === 'cmd-' + b.id ? 'Copied' : 'Copy' }}
+                    </button>
+                  </div>
+                  <pre class="cmd-block">{{ b.command }}</pre>
+                </div>
+
+                <div class="detail-section" *ngIf="b.outputs && b.outputs.length > 0">
+                  <div class="section-head"><strong>Associated Outputs</strong></div>
+                  <ul class="outputs-list">
+                    <li *ngFor="let out of b.outputs"><code>{{ out }}</code></li>
+                  </ul>
+                </div>
+
+                <div class="detail-section">
+                  <div class="section-head">
+                    <strong>Build Output</strong>
+                    <span class="muted-note" *ngIf="detailsById[b.id]?.outputSource && detailsById[b.id].outputSource !== 'none'">
+                      via {{ detailsById[b.id].outputSource }}
+                    </span>
+                    <span class="spacer"></span>
+                    <input *ngIf="detailsById[b.id]?.output"
+                           type="text"
+                           class="output-filter"
+                           [(ngModel)]="outputFilter[b.id]"
+                           placeholder="Filter output lines…" />
+                    <button *ngIf="detailsById[b.id]?.output"
+                            type="button"
+                            class="mini-btn"
+                            (click)="copyText(detailsById[b.id].output, 'out-' + b.id, $event)">
+                      <mat-icon>{{ copiedId === 'out-' + b.id ? 'check' : 'content_copy' }}</mat-icon>
+                      {{ copiedId === 'out-' + b.id ? 'Copied' : 'Copy' }}
+                    </button>
+                  </div>
+
+                  <div *ngIf="loadingDetail[b.id]" class="inline-loading">
+                    <mat-spinner diameter="18"></mat-spinner>
+                    <span>Loading build output…</span>
+                  </div>
+
+                  <pre *ngIf="!loadingDetail[b.id] && detailsById[b.id]?.output" class="output-block">{{ filteredOutput(b.id) }}</pre>
+
+                  <div *ngIf="!loadingDetail[b.id] && !detailsById[b.id]?.output" class="muted-empty">
+                    No captured output log was persisted for this build record ({{ formatChars(b.outputChars) }} recorded at runtime).
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <aside *ngIf="showTranscriptContext && b.sessionId" class="entry-transcript-col">
+              <app-transcript-context-pane
+                [sessionId]="b.sessionId"
+                [timestamp]="b.timestamp"
+                [conversationTitle]="b.conversationTitle"
+                [openReviewRoute]="['/reviews', b.sessionId]"
+                [compact]="true">
+              </app-transcript-context-pane>
+            </aside>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>

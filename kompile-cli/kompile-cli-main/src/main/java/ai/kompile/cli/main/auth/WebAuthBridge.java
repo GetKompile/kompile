@@ -18,6 +18,7 @@ import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
 import ai.kompile.cli.main.auth.source.ErpConnectionCredentials;
+import ai.kompile.cli.main.auth.source.LocalChannelCredentialBridge;
 import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
 import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
@@ -710,6 +711,8 @@ public final class WebAuthBridge {
         }
 
         // 4. Remaining built-in OAuth flows (e.g. github-copilot for LLM; google/microsoft/notion/reddit/atlassian/slack for integrations)
+        LocalChannelCredentialBridge localChannelBridge =
+                LocalChannelCredentialBridge.forDataDir(store.getAuthPath().getParent());
         List<OAuthProviderFlow> remainingFlows = registry.flows().stream()
                 .sorted(Comparator.comparing(OAuthProviderFlow::providerId))
                 .toList();
@@ -722,7 +725,13 @@ public final class WebAuthBridge {
             try {
                 boolean supportsStaticToken = flow.supportsApiKey() || INTEGRATION_STATIC_TOKEN_PROVIDERS.contains(id);
                 List<CredentialStore.CredentialInfo> creds = byProvider.getOrDefault(id, List.of());
+                List<LocalChannelCredentialBridge.SharedChannelSummary> sharedChannels =
+                        localChannelBridge.listMetadataForProvider(id);
                 String active = safeActiveCredentialName(store, id);
+                boolean connected = !creds.isEmpty() || !sharedChannels.isEmpty();
+                String effectiveActive = active != null && !active.isBlank()
+                        ? active
+                        : (!sharedChannels.isEmpty() ? sharedChannels.get(0).credentialName() : null);
                 ObjectNode node = providers.addObject();
                 node.put("id", id);
                 node.put("label", integrationLabel(id, ChatProviderRegistry.label(id)));
@@ -730,14 +739,11 @@ public final class WebAuthBridge {
                 node.put("category", isIntegration ? "integration" : "llm");
                 node.put("kind", supportsStaticToken ? "oauth+api-key" : "oauth");
                 node.put("oauthProvider", id);
-                node.put("connected", !creds.isEmpty());
-                if (active != null && !active.isBlank()) {
-                    node.put("activeAccount", active);
+                node.put("connected", connected);
+                if (effectiveActive != null && !effectiveActive.isBlank()) {
+                    node.put("activeAccount", effectiveActive);
                 }
-                node.put("statusText", creds.isEmpty()
-                        ? "Not signed in"
-                        : creds.size() + " stored credential" + (creds.size() == 1 ? "" : "s")
-                        + (active != null ? " (active: " + active + ")" : ""));
+                node.put("statusText", integrationStatusText(creds, active, sharedChannels, "Not signed in"));
                 ArrayNode methods = node.putArray("loginMethods");
                 flow.loginMethods().forEach(m -> methods.add(m.id()));
                 node.put("supportsApiKey", supportsStaticToken);
@@ -747,7 +753,9 @@ public final class WebAuthBridge {
                 }
                 node.put("interactiveLogin", true);
                 appendClientRegistration(node, id, clientSettings);
-                appendCredentials(node.putArray("credentials"), creds, active);
+                ArrayNode credsArray = node.putArray("credentials");
+                appendCredentials(credsArray, creds, active);
+                appendSharedChannelCredentials(credsArray, sharedChannels, creds.isEmpty());
             } catch (Throwable failure) {
                 emitted.remove(id);
                 appendDegradedProvider(providers, emitted, id, integrationLabel(id, id),
@@ -762,21 +770,24 @@ public final class WebAuthBridge {
             }
             try {
                 List<CredentialStore.CredentialInfo> creds = byProvider.getOrDefault(id, List.of());
+                List<LocalChannelCredentialBridge.SharedChannelSummary> sharedChannels =
+                        localChannelBridge.listMetadataForProvider(id);
                 String active = safeActiveCredentialName(store, id);
+                boolean connected = !creds.isEmpty() || !sharedChannels.isEmpty();
+                String effectiveActive = active != null && !active.isBlank()
+                        ? active
+                        : (!sharedChannels.isEmpty() ? sharedChannels.get(0).credentialName() : null);
                 ObjectNode node = providers.addObject();
                 node.put("id", id);
                 node.put("label", integrationLabel(id, id));
                 node.put("vendor", id);
                 node.put("category", "integration");
                 node.put("kind", "api-key");
-                node.put("connected", !creds.isEmpty());
-                if (active != null && !active.isBlank()) {
-                    node.put("activeAccount", active);
+                node.put("connected", connected);
+                if (effectiveActive != null && !effectiveActive.isBlank()) {
+                    node.put("activeAccount", effectiveActive);
                 }
-                node.put("statusText", creds.isEmpty()
-                        ? "No token configured"
-                        : creds.size() + " stored credential" + (creds.size() == 1 ? "" : "s")
-                        + (active != null ? " (active: " + active + ")" : ""));
+                node.put("statusText", integrationStatusText(creds, active, sharedChannels, "No token configured"));
                 node.putArray("loginMethods");
                 node.put("supportsApiKey", true);
                 String tokenLabel = integrationTokenLabel(id);
@@ -784,7 +795,9 @@ public final class WebAuthBridge {
                     node.put("apiKeyLabel", tokenLabel);
                 }
                 node.put("interactiveLogin", false);
-                appendCredentials(node.putArray("credentials"), creds, active);
+                ArrayNode credsArray = node.putArray("credentials");
+                appendCredentials(credsArray, creds, active);
+                appendSharedChannelCredentials(credsArray, sharedChannels, creds.isEmpty());
             } catch (Throwable failure) {
                 emitted.remove(id);
                 appendDegradedProvider(providers, emitted, id, integrationLabel(id, id),
@@ -997,6 +1010,15 @@ public final class WebAuthBridge {
             out.put("provider", "agy");
             out.put("message", "Antigravity signs out inside its CLI (`agy` -> /logout). "
                     + "To switch Google accounts, click Sign in instead.");
+            return out;
+        }
+        if (credentialName != null && credentialName.trim().toLowerCase(Locale.ROOT).startsWith("channel:")) {
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("ok", true);
+            out.put("provider", provider);
+            out.put("removed", false);
+            out.put("message", "Credential '" + credentialName.trim() + "' is shared from the Channels tab. "
+                    + "Edit or disconnect it under Channels.");
             return out;
         }
         OAuthCredentialManager manager = new OAuthCredentialManager(store, registry);
@@ -1709,7 +1731,7 @@ public final class WebAuthBridge {
         if (stored != null && stored.tenantId() != null && !stored.tenantId().isBlank()) {
             reg.put("tenantId", stored.tenantId());
         }
-        String hint = requirement.setupHint();
+        String hint = requirement.setupHintFor(providerId);
         if (hint != null && !hint.isBlank()) {
             reg.put("setupHint", hint);
         }
@@ -1754,6 +1776,43 @@ public final class WebAuthBridge {
             case "email" -> "IMAP / Mail App Password";
             default -> null;
         };
+    }
+
+    private static String integrationStatusText(
+            List<CredentialStore.CredentialInfo> creds,
+            String active,
+            List<LocalChannelCredentialBridge.SharedChannelSummary> sharedChannels,
+            String disconnectedText) {
+        if (creds.isEmpty() && sharedChannels.isEmpty()) {
+            return disconnectedText;
+        }
+        if (creds.isEmpty()) {
+            LocalChannelCredentialBridge.SharedChannelSummary first = sharedChannels.get(0);
+            return "Shared from Channel '" + first.connectionName() + "'"
+                    + (sharedChannels.size() > 1 ? " (+" + (sharedChannels.size() - 1) + " more)" : "");
+        }
+        String base = creds.size() + " stored credential" + (creds.size() == 1 ? "" : "s")
+                + (active != null ? " (active: " + active + ")" : "");
+        if (!sharedChannels.isEmpty()) {
+            base += " · also shared with Channel '" + sharedChannels.get(0).connectionName() + "'";
+        }
+        return base;
+    }
+
+    private static void appendSharedChannelCredentials(
+            ArrayNode target,
+            List<LocalChannelCredentialBridge.SharedChannelSummary> sharedChannels,
+            boolean markFirstActive) {
+        for (int i = 0; i < sharedChannels.size(); i++) {
+            LocalChannelCredentialBridge.SharedChannelSummary ch = sharedChannels.get(i);
+            ObjectNode item = target.addObject();
+            item.put("providerId", ch.providerId());
+            item.put("name", ch.credentialName());
+            item.put("type", "channel");
+            item.put("identity", ch.identity());
+            item.put("status", ch.enabled() ? "shared channel" : "shared channel (disabled)");
+            item.put("active", markFirstActive && i == 0);
+        }
     }
 
     private static void appendCredentials(

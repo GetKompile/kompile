@@ -96,8 +96,8 @@ export const SPECULATIVE_SATURATION_THRESHOLD = 0.8;
   template: `
     <mat-card class="facts-tier-card">
       <mat-card-header>
-        <mat-card-title>Facts by Tier</mat-card-title>
-        <mat-card-subtitle *ngIf="factSheetId != null">Fact Sheet {{ factSheetId }}</mat-card-subtitle>
+        <mat-card-title>Confidence Tiers</mat-card-title>
+        <mat-card-subtitle *ngIf="factSheetId != null">How corroborated facts climb from Speculative to Established (Fact Sheet {{ factSheetId }})</mat-card-subtitle>
       </mat-card-header>
 
       <mat-card-content>
@@ -118,19 +118,21 @@ export const SPECULATIVE_SATURATION_THRESHOLD = 0.8;
           </span>
         </div>
 
-        <!-- D8: Band-count stacked bar -->
+        <!-- D8: Clickable Band-count stacked bar -->
         <div class="band-bar-wrapper" *ngIf="bandSegments.length > 0" aria-label="Band count overview">
           <div class="band-bar-track">
             <div
               *ngFor="let seg of bandSegments"
-              class="band-bar-segment"
+              class="band-bar-segment clickable-segment"
               [style.width.%]="seg.pct"
               [style.background]="seg.color"
-              [matTooltip]="seg.band + ': ' + seg.count + ' (' + (seg.pct | number:'1.1-1') + '%)'">
+              (click)="selectTier(selectedTier === seg.band ? null : seg.band)"
+              [matTooltip]="seg.band + ': ' + seg.count + ' (' + (seg.pct | number:'1.1-1') + '%) — click to filter'">
             </div>
           </div>
           <div class="band-bar-legend">
-            <span *ngFor="let seg of bandSegments" class="band-legend-item">
+            <span *ngFor="let seg of bandSegments" class="band-legend-item clickable-segment"
+                  (click)="selectTier(selectedTier === seg.band ? null : seg.band)">
               <span class="legend-dot" [style.background]="seg.color"></span>
               <span class="legend-label">{{ seg.band | titlecase }}</span>
               <span class="legend-count">{{ seg.count }}</span>
@@ -138,33 +140,67 @@ export const SPECULATIVE_SATURATION_THRESHOLD = 0.8;
           </div>
         </div>
 
-        <!-- Tier filter chips -->
-        <div class="tier-chips">
-          <button
-            *ngFor="let chip of tierChips"
-            class="tier-chip"
-            [class.active]="selectedTier === chip.value"
-            [style.--chip-color]="chip.color"
-            (click)="selectTier(chip.value)"
-            matTooltip="{{ chip.value ?? 'All tiers' }}">
-            <span class="chip-dot" [style.background]="chip.color"></span>
-            {{ chip.label }}
+        <!-- Tier filter chips + live search -->
+        <div class="tier-search-bar">
+          <div class="tier-chips">
+            <button
+              *ngFor="let chip of tierChips"
+              class="tier-chip"
+              [class.active]="selectedTier === chip.value"
+              [style.--chip-color]="chip.color"
+              (click)="selectTier(chip.value)"
+              matTooltip="{{ chip.value ?? 'All confidence tiers' }}">
+              <span class="chip-dot" [style.background]="chip.color"></span>
+              {{ chip.label }}
+            </button>
+          </div>
+          <input type="text"
+                 class="tier-search-input"
+                 [(ngModel)]="factSearchQuery"
+                 (ngModelChange)="applyTierClientFilters()"
+                 placeholder="Filter facts or relations…" />
+        </div>
+
+        <!-- Auto-discovered relation/predicate filter chips -->
+        <div class="predicate-chips-row" *ngIf="discoveredPredicates.length > 0">
+          <span class="temporal-label">Relation:</span>
+          <button type="button" class="range-chip" [class.active]="!selectedPredicate"
+                  (click)="selectPredicate(null)">All</button>
+          <button type="button" class="range-chip"
+                  *ngFor="let p of discoveredPredicates.slice(0, 14)"
+                  [class.active]="selectedPredicate === p.name"
+                  (click)="selectPredicate(p.name)">
+            {{ p.name }} ({{ p.count }})
           </button>
         </div>
 
-        <!-- D7: Temporal filter -->
+        <!-- D7: Quick Time-Range Presets (automatic, zero manual date typing by default) -->
         <div class="temporal-filter">
           <span class="temporal-label">
             <mat-icon class="temporal-icon">schedule</mat-icon>
-            Time range:
+            Time window:
           </span>
-          <div class="temporal-inputs">
+          <div class="range-chips">
+            <button type="button" class="range-chip" [class.active]="timeRangePreset === 'ANY'"
+                    (click)="selectTimeRangePreset('ANY')">Any time</button>
+            <button type="button" class="range-chip" [class.active]="timeRangePreset === '24H'"
+                    (click)="selectTimeRangePreset('24H')">Last 24h</button>
+            <button type="button" class="range-chip" [class.active]="timeRangePreset === '7D'"
+                    (click)="selectTimeRangePreset('7D')">Last 7 days</button>
+            <button type="button" class="range-chip" [class.active]="timeRangePreset === '30D'"
+                    (click)="selectTimeRangePreset('30D')">Last 30 days</button>
+            <button type="button" class="range-chip" [class.active]="timeRangePreset === '90D'"
+                    (click)="selectTimeRangePreset('90D')">Last 90 days</button>
+            <button type="button" class="range-chip" [class.active]="timeRangePreset === 'CUSTOM'"
+                    (click)="selectTimeRangePreset('CUSTOM')">Custom dates</button>
+          </div>
+          <div class="temporal-inputs" *ngIf="timeRangePreset === 'CUSTOM' || validFromDate || validToDate">
             <label class="date-label">From
               <input
                 type="date"
                 class="date-input"
                 [(ngModel)]="validFromDate"
-                (change)="onTemporalChange()"
+                (change)="timeRangePreset = 'CUSTOM'; onTemporalChange()"
                 aria-label="Valid from date" />
             </label>
             <label class="date-label">To
@@ -172,7 +208,7 @@ export const SPECULATIVE_SATURATION_THRESHOLD = 0.8;
                 type="date"
                 class="date-input"
                 [(ngModel)]="validToDate"
-                (change)="onTemporalChange()"
+                (change)="timeRangePreset = 'CUSTOM'; onTemporalChange()"
                 aria-label="Valid to date" />
             </label>
             <label class="exclude-label">
@@ -183,10 +219,10 @@ export const SPECULATIVE_SATURATION_THRESHOLD = 0.8;
               Exclude undated
             </label>
             <button
-              *ngIf="validFromDate || validToDate"
+              *ngIf="validFromDate || validToDate || excludeUndated"
               class="clear-dates-btn"
               (click)="clearTemporalFilter()"
-              matTooltip="Clear date filter">
+              matTooltip="Reset to Any time">
               <mat-icon>clear</mat-icon>
             </button>
           </div>
@@ -204,35 +240,35 @@ export const SPECULATIVE_SATURATION_THRESHOLD = 0.8;
         </div>
 
         <!-- Empty -->
-        <div *ngIf="!loading && !error && rows.length === 0 && factSheetId != null" class="empty-msg">
+        <div *ngIf="!loading && !error && filteredRows.length === 0 && factSheetId != null" class="empty-msg">
           <mat-icon>info_outline</mat-icon>
-          <span>No facts found{{ selectedTier ? ' for tier ' + selectedTier : '' }}.</span>
+          <span>No facts match the current filter{{ selectedTier ? ' in tier ' + selectedTier : '' }}.</span>
         </div>
 
         <!-- No fact sheet selected -->
         <div *ngIf="!loading && !error && factSheetId == null" class="empty-msg">
           <mat-icon>info_outline</mat-icon>
-          <span>Select a fact sheet to browse facts by tier.</span>
+          <span>Select a fact sheet to browse facts by confidence tier.</span>
         </div>
 
         <!-- Results table -->
-        <table mat-table [dataSource]="rows" *ngIf="!loading && !error && rows.length > 0" class="facts-table">
+        <table mat-table [dataSource]="filteredRows" *ngIf="!loading && !error && filteredRows.length > 0" class="facts-table">
           <ng-container matColumnDef="atomKey">
-            <th mat-header-cell *matHeaderCellDef>Atom Key</th>
+            <th mat-header-cell *matHeaderCellDef>Fact</th>
             <td mat-cell *matCellDef="let row" class="atom-key-cell" [matTooltip]="row.atomKey">{{ row.displayLabel || row.atomKey }}</td>
           </ng-container>
 
           <ng-container matColumnDef="band">
-            <th mat-header-cell *matHeaderCellDef>Band</th>
+            <th mat-header-cell *matHeaderCellDef>Confidence Tier</th>
             <td mat-cell *matCellDef="let row">
-              <span class="band-badge" [style.background]="bandColor(row.band)">{{ row.band }}</span>
+              <span class="band-badge" [style.background]="bandColor(row.band)">{{ row.band | titlecase }}</span>
             </td>
           </ng-container>
 
           <ng-container matColumnDef="confidence">
             <th mat-header-cell *matHeaderCellDef>Confidence</th>
             <td mat-cell *matCellDef="let row">
-              {{ row.confidence | number:'1.3-3' }}
+              {{ (row.confidence * 100) | number:'1.0-0' }}%
               <app-source-citation [compact]="true"
                                    [citation]="toCitation(row)">
               </app-source-citation>
@@ -240,8 +276,8 @@ export const SPECULATIVE_SATURATION_THRESHOLD = 0.8;
           </ng-container>
 
           <ng-container matColumnDef="promotionStatus">
-            <th mat-header-cell *matHeaderCellDef>Promotion Status</th>
-            <td mat-cell *matCellDef="let row">{{ row.promotionStatus }}</td>
+            <th mat-header-cell *matHeaderCellDef>Status</th>
+            <td mat-cell *matCellDef="let row">{{ row.promotionStatus | titlecase }}</td>
           </ng-container>
 
           <ng-container matColumnDef="corroborationCount">
@@ -281,6 +317,11 @@ export class FactsByTierPanelComponent extends BaseService implements OnInit, On
   tierChips: TierChip[] = TIER_CHIPS;
   selectedTier: string | null = null;
   rows: FactTierRow[] = [];
+  filteredRows: FactTierRow[] = [];
+  factSearchQuery = '';
+  selectedPredicate: string | null = null;
+  discoveredPredicates: { name: string; count: number }[] = [];
+  timeRangePreset: 'ANY' | '24H' | '7D' | '30D' | '90D' | 'CUSTOM' = 'ANY';
   loading = false;
   error: string | null = null;
 
@@ -346,12 +387,62 @@ export class FactsByTierPanelComponent extends BaseService implements OnInit, On
   }
 
   clearTemporalFilter(): void {
+    this.timeRangePreset = 'ANY';
     this.validFromDate = '';
     this.validToDate = '';
     this.excludeUndated = false;
     if (this.factSheetId != null) {
       this.loadFacts();
     }
+  }
+
+  selectTimeRangePreset(preset: 'ANY' | '24H' | '7D' | '30D' | '90D' | 'CUSTOM'): void {
+    this.timeRangePreset = preset;
+    if (preset === 'CUSTOM') return;
+    if (preset === 'ANY') {
+      this.validFromDate = '';
+      this.validToDate = '';
+      this.excludeUndated = false;
+    } else {
+      const days = preset === '24H' ? 1 : preset === '7D' ? 7 : preset === '30D' ? 30 : 90;
+      const now = new Date();
+      const from = new Date(now.getTime() - days * 86_400_000);
+      this.validFromDate = from.toISOString().slice(0, 10);
+      this.validToDate = now.toISOString().slice(0, 10);
+    }
+    this.onTemporalChange();
+  }
+
+  selectPredicate(name: string | null): void {
+    this.selectedPredicate = this.selectedPredicate === name ? null : name;
+    this.applyTierClientFilters();
+  }
+
+  applyTierClientFilters(): void {
+    const q = this.factSearchQuery.trim().toLowerCase();
+    this.filteredRows = this.rows.filter(r => {
+      if (this.selectedPredicate) {
+        const key = (r.atomKey || '').replace(/^derived_/, '');
+        if (!key.startsWith(this.selectedPredicate + '(')) return false;
+      }
+      if (q) {
+        const hay = `${r.displayLabel || ''} ${r.atomKey || ''} ${r.promotionStatus || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  private rebuildDiscoveredPredicates(): void {
+    const counts = new Map<string, number>();
+    for (const r of this.rows) {
+      const idx = (r.atomKey || '').indexOf('(');
+      const pred = idx > 0 ? r.atomKey.slice(0, idx).replace(/^derived_/, '').trim() : '';
+      if (pred) counts.set(pred, (counts.get(pred) || 0) + 1);
+    }
+    this.discoveredPredicates = Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   }
 
   // ── D8: Band-count stacked bar ──────────────────────────────────────────────
@@ -435,6 +526,8 @@ export class FactsByTierPanelComponent extends BaseService implements OnInit, On
     this.http.get<FactTierRow[]>(url).subscribe({
       next: (data) => {
         this.rows = [...data].sort((a, b) => b.confidence - a.confidence);
+        this.rebuildDiscoveredPredicates();
+        this.applyTierClientFilters();
         this.loading = false;
       },
       error: (err) => {

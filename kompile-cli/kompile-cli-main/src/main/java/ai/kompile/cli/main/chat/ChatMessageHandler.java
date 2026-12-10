@@ -17,6 +17,8 @@
 package ai.kompile.cli.main.chat;
 
 import ai.kompile.utils.StringUtils;
+import ai.kompile.cli.common.chat.SessionChannelInbox;
+import ai.kompile.cli.common.chat.sources.CliLiveEventLog;
 import ai.kompile.cli.common.mcp.McpSseClient;
 import ai.kompile.cli.main.chat.config.AttachmentInput;
 import ai.kompile.cli.main.chat.config.ConnectivityEvent;
@@ -64,6 +66,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -221,6 +225,11 @@ public class ChatMessageHandler {
     private final AtomicReference<String> lastAssistantResponse = new AtomicReference<>();
 
     private record BackgroundInput(String content, String formerQueueId) { }
+    private record PendingChannelRequest(SessionChannelInbox.Request request, String formattedPrompt) { }
+
+    private final ConcurrentLinkedDeque<PendingChannelRequest> pendingChannelRequests =
+            new ConcurrentLinkedDeque<>();
+    private volatile AutoCloseable channelInboxWatcher;
 
     // Mutable llmBusy flag — read/written by ChatRepl main loop as well
     // We access it via ChatRepl accessors to keep a single source of truth.
@@ -593,6 +602,7 @@ public class ChatMessageHandler {
             acceptingDispatches.set(true);
             acceptingExternalMessages.set(true);
             pendingEventsWritable = true;
+            startChannelInboxWatcher();
             List<String> restored = restorePendingEvents();
             if (restored.isEmpty()) return;
             ChatCompleter.showNotice(renderer.cyan("  ↻ Delivering " + restored.size()
@@ -608,6 +618,7 @@ public class ChatMessageHandler {
     }
 
     void stopAcceptingExternalMessages() {
+        stopChannelInboxWatcher();
         Thread externalOwner;
         synchronized (turnDispatchLock) {
             acceptingExternalMessages.set(false);
@@ -626,6 +637,122 @@ public class ChatMessageHandler {
                 }
             }
         }
+    }
+
+    private Path channelInboxConversationsDir() {
+        Path transcript = chatHistory == null ? null : chatHistory.getTranscriptFile();
+        return transcript != null && transcript.getParent() != null
+                ? transcript.getParent()
+                : SessionChannelInbox.defaultConversationsDir();
+    }
+
+    private void startChannelInboxWatcher() {
+        if (sessionId == null || sessionId.isBlank() || channelInboxWatcher != null) {
+            return;
+        }
+        Path conversationsDir = channelInboxConversationsDir();
+        try {
+            SessionChannelInbox.registerListener(conversationsDir, sessionId);
+            this.channelInboxWatcher = SessionChannelInbox.watchRequests(
+                    conversationsDir, sessionId, sessionContext.wrap(() -> drainChannelInbox(conversationsDir)));
+        } catch (IOException ignored) {
+            SessionChannelInbox.unregisterListener(conversationsDir, sessionId);
+        }
+    }
+
+    private void stopChannelInboxWatcher() {
+        AutoCloseable watcher = this.channelInboxWatcher;
+        this.channelInboxWatcher = null;
+        if (watcher != null) {
+            try {
+                watcher.close();
+            } catch (Exception ignored) {
+                // Best effort during shutdown.
+            }
+        }
+        Path conversationsDir = channelInboxConversationsDir();
+        SessionChannelInbox.unregisterListener(conversationsDir, sessionId);
+        PendingChannelRequest pending;
+        while ((pending = pendingChannelRequests.poll()) != null) {
+            try {
+                SessionChannelInbox.writeResponse(
+                        conversationsDir, sessionId, pending.request().requestId(),
+                        false, "", "Interactive chat session stopped before handling message.");
+            } catch (IOException ignored) {
+                // Best effort during shutdown.
+            }
+        }
+    }
+
+    private void drainChannelInbox(Path conversationsDir) {
+        if (!acceptingExternalMessages.get() || repl.isForceAgentic()) {
+            return;
+        }
+        List<SessionChannelInbox.Request> claimed =
+                SessionChannelInbox.claimPendingRequests(conversationsDir, sessionId);
+        for (SessionChannelInbox.Request req : claimed) {
+            String formatted = "[" + req.source() + "] " + req.prompt();
+            PendingChannelRequest item = new PendingChannelRequest(req, formatted);
+            synchronized (turnDispatchLock) {
+                if (!acceptingExternalMessages.get()) {
+                    try {
+                        SessionChannelInbox.writeResponse(
+                                conversationsDir, sessionId, req.requestId(),
+                                false, "", "Interactive chat session is closing.");
+                    } catch (IOException ignored) {}
+                    continue;
+                }
+                if (repl.isLlmBusy()) {
+                    pendingChannelRequests.add(item);
+                    ChatCompleter.showNotice(renderer.cyan(
+                            "  ↻ Channel message from " + req.source() + " queued behind active turn"));
+                    repl.requestStatusRedraw();
+                } else {
+                    dispatchChannelInboxTurn(conversationsDir, item);
+                }
+            }
+        }
+    }
+
+    private boolean dispatchPendingChannelInboxAfterTurnRelease() {
+        PendingChannelRequest next = pendingChannelRequests.poll();
+        if (next == null) {
+            return false;
+        }
+        dispatchChannelInboxTurn(channelInboxConversationsDir(), next);
+        return true;
+    }
+
+    private void dispatchChannelInboxTurn(Path conversationsDir, PendingChannelRequest item) {
+        SessionChannelInbox.Request req = item.request();
+        ChatCompleter.showAlert(renderer.cyan(
+                "  ✉ [" + req.source() + "] " + StringUtils.truncate(req.prompt(), 100)));
+        // Append the incoming integration user message into the live CLI conversation
+        // (matching typed input in ChatRepl) and publish a live event so Web Harness sees it immediately.
+        ChatCompleter.printAbove("kompile> " + item.formattedPrompt());
+        CliLiveEventLog.turnStart(conversationsDir, sessionId, item.formattedPrompt());
+        dispatchTurn(item.formattedPrompt(), () -> {
+            try {
+                handleAcceptedChatMessage(item.formattedPrompt());
+                String reply = lastAssistantResponse.get();
+                try {
+                    SessionChannelInbox.writeResponse(
+                            conversationsDir, sessionId, req.requestId(),
+                            true, reply == null ? "" : reply, null);
+                } catch (IOException ignored) {}
+            } catch (Throwable failure) {
+                try {
+                    SessionChannelInbox.writeResponse(
+                            conversationsDir, sessionId, req.requestId(),
+                            false, "", failure.getMessage() == null
+                                    ? failure.getClass().getSimpleName()
+                                    : failure.getMessage());
+                } catch (IOException ignored) {}
+                throw failure;
+            } finally {
+                CliLiveEventLog.turnEnd(conversationsDir, sessionId);
+            }
+        }, "standard-chat-channel-inbox");
     }
 
     /** Stop all dispatch before the owning REPL closes shared session resources. */
@@ -799,6 +926,8 @@ public class ChatMessageHandler {
         if (!stopped && dispatchPendingUserFeedbackAfterTurnRelease()) return;
         if (!stopped && acceptingExternalMessages.get()
                 && dispatchPendingExternalAfterTurnRelease()) return;
+        if (!stopped && acceptingExternalMessages.get()
+                && dispatchPendingChannelInboxAfterTurnRelease()) return;
         if (dispatchPendingBackgroundInputAfterTurnRelease()) return;
         if (stopped) {
             lastAssistantResponse.set(null);

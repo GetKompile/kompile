@@ -19,7 +19,9 @@ import ai.kompile.gateway.core.gateway.channel.*;
 import ai.kompile.gateway.core.service.AgentExecutor;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -27,12 +29,21 @@ import java.util.Set;
 @Slf4j
 public class SlackChannelAdapter extends ai.kompile.gateway.core.gateway.channel.BaseChannelAdapter implements SlackApiClient.SlackMessageHandler {
 
+    private static final int DEDUP_CACHE_SIZE = 512;
+
     private SlackApiClient apiClient;
     private String botToken;
     private String appToken;
     private final Set<String> allowedChannelIds = new HashSet<>();
     private boolean respondToAllMessages = false;
     private boolean allowAllInbound;
+    private final Set<String> seenEvents = Collections.synchronizedSet(
+            Collections.newSetFromMap(new LinkedHashMap<String, Boolean>(DEDUP_CACHE_SIZE, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > DEDUP_CACHE_SIZE;
+                }
+            }));
 
     public SlackChannelAdapter(AgentExecutor agentExecutor) {
         super(agentExecutor);
@@ -96,7 +107,7 @@ public class SlackChannelAdapter extends ai.kompile.gateway.core.gateway.channel
 
     @Override
     public void onMessage(SlackApiClient.SlackMessage message) {
-        if (!respondToAllMessages) {
+        if (!respondToAllMessages && !isDirectMessage(message)) {
             return;
         }
         processMessage(message);
@@ -105,6 +116,19 @@ public class SlackChannelAdapter extends ai.kompile.gateway.core.gateway.channel
     @Override
     public void onAppMention(SlackApiClient.SlackMessage message) {
         processMessage(message);
+    }
+
+    private static boolean isDirectMessage(SlackApiClient.SlackMessage message) {
+        if (message == null) {
+            return false;
+        }
+        if (message.metadata() != null) {
+            Object channelType = message.metadata().get("channel_type");
+            if ("im".equals(channelType)) {
+                return true;
+            }
+        }
+        return message.channelId() != null && message.channelId().startsWith("D");
     }
 
     @Override
@@ -135,6 +159,13 @@ public class SlackChannelAdapter extends ai.kompile.gateway.core.gateway.channel
 
         if (message.text() == null || message.text().isEmpty()) {
             return;
+        }
+
+        if (message.ts() != null && !message.ts().isBlank()) {
+            String dedupKey = message.channelId() + ":" + message.ts();
+            if (!seenEvents.add(dedupKey)) {
+                return;
+            }
         }
 
         String cleanText = cleanMention(message.text());

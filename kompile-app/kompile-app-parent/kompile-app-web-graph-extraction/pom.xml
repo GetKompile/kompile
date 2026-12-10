@@ -33,17 +33,16 @@
     <dependencies>
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-web-shared</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>ai.kompile</groupId>
             <artifactId>kompile-app-core</artifactId>
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-crawl</artifactId>
+            <artifactId>kompile-app-config</artifactId>
             <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-orchestrator</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>

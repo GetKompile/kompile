@@ -30,13 +30,22 @@ export interface AppConfig {
   logoAlt?: string;
   showLogo?: boolean;
   faviconUrl?: string;
-  /** Backend runtime mode: 'harness' for slim CLI-backed chat webapp, undefined/other for full server. */
+  /** Backend runtime mode: 'harness' for slim CLI-backed chat webapp, 'contextual-intelligence' for :8083, undefined/other for full server. */
   mode?: string;
   ragAvailable?: boolean;
+  ingestAvailable?: boolean;
   graphAvailable?: boolean;
+  chatHarnessInstalled?: boolean;
+  chatRunning?: boolean;
+  chatUrl?: string;
+  chatSettingsUrl?: string;
+  chatSourcesUrl?: string;
   contextualIntelligenceInstalled?: boolean;
   contextualIntelligenceRunning?: boolean;
   contextualIntelligenceUrl?: string;
+  codingToolsInstalled?: boolean;
+  codingToolsRunning?: boolean;
+  codingToolsUrl?: string;
   localRuntimeInstalled?: boolean;
   installedModules?: Record<string, boolean>;
   installHint?: string;
@@ -48,18 +57,38 @@ export interface AppConfig {
  * triggering `/api/config` in isolated HTTP unit tests).
  */
 let _runtimeBackendMode: string | undefined;
+let _runtimeIngestAvailable: boolean | undefined;
 let _runtimeContextualIntelligenceUrl: string | undefined;
+let _runtimeChatUrl: string | undefined;
 
 export function isHarnessBackendMode(): boolean {
   return _runtimeBackendMode === 'harness';
+}
+
+export function isIngestBackendAvailable(): boolean {
+  if (_runtimeIngestAvailable === false) return false;
+  if (_runtimeBackendMode === 'harness'
+    || _runtimeBackendMode === 'coding-tools'
+    || _runtimeBackendMode === 'contextual-intelligence') {
+    return false;
+  }
+  return true;
 }
 
 export function getRuntimeContextualIntelligenceUrl(): string | undefined {
   return _runtimeContextualIntelligenceUrl;
 }
 
+export function getRuntimeChatUrl(): string | undefined {
+  return _runtimeChatUrl;
+}
+
 export function setRuntimeBackendModeForTests(mode: string | undefined): void {
   _runtimeBackendMode = mode;
+}
+
+export function setRuntimeIngestAvailableForTests(available: boolean | undefined): void {
+  _runtimeIngestAvailable = available;
 }
 
 export function setRuntimeContextualIntelligenceUrlForTests(url: string | undefined): void {
@@ -102,7 +131,9 @@ export class ConfigService {
           // omits branding fields doesn't wipe the bundled white-label defaults.
           const merged = { ...this.configSubject.getValue(), ...config };
           _runtimeBackendMode = merged.mode;
+          _runtimeIngestAvailable = merged.ingestAvailable;
           _runtimeContextualIntelligenceUrl = merged.contextualIntelligenceUrl || undefined;
+          _runtimeChatUrl = merged.chatRunning && merged.chatUrl ? merged.chatUrl : undefined;
           this.configSubject.next(merged);
           this.configLoadedSubject.next(merged);
         }),
@@ -169,5 +200,98 @@ export class ConfigService {
 
   getSystemComponents(): Observable<any[]> {
     return this.http.get<any[]>(`${backendUrl}/system/components`);
+  }
+
+  /**
+   * Ensure a Kompile Web Harness instance is running (launches one via the local CLI if needed)
+   * and immediately updates {@link config$} with the live URLs.
+   */
+  launchWebHarness(): Observable<{
+    ok: boolean;
+    started: boolean;
+    chatRunning: boolean;
+    chatUrl: string;
+    chatSettingsUrl: string;
+    chatSourcesUrl: string;
+    error?: string;
+  }> {
+    return this.http.post<{
+      ok: boolean;
+      started: boolean;
+      chatRunning: boolean;
+      chatUrl: string;
+      chatSettingsUrl: string;
+      chatSourcesUrl: string;
+      error?: string;
+    }>(`${environment.apiUrl}/config/launch-web-harness`, {}).pipe(
+      tap(res => {
+        if (res?.ok && res.chatUrl) {
+          const merged: AppConfig = {
+            ...this.configSubject.getValue(),
+            chatHarnessInstalled: true,
+            chatRunning: true,
+            chatUrl: res.chatUrl,
+            chatSettingsUrl: res.chatSettingsUrl || `${res.chatUrl}/#/settings`,
+            chatSourcesUrl: res.chatSourcesUrl || `${res.chatUrl}/#/sources`
+          };
+          _runtimeChatUrl = merged.chatUrl;
+          this.configSubject.next(merged);
+        }
+      })
+    );
+  }
+
+  /**
+   * Ensure an installed companion module ('contextual-intelligence' or 'coding-tools') is running
+   * from the Web Harness and immediately update {@link config$} with its active URL.
+   */
+  launchCompanion(module: 'contextual-intelligence' | 'coding-tools'): Observable<{
+    ok: boolean;
+    started: boolean;
+    module: string;
+    url: string;
+    contextualIntelligenceRunning?: boolean;
+    contextualIntelligenceUrl?: string;
+    codingToolsRunning?: boolean;
+    codingToolsUrl?: string;
+    error?: string;
+  }> {
+    return this.http.post<{
+      ok: boolean;
+      started: boolean;
+      module: string;
+      url: string;
+      contextualIntelligenceRunning?: boolean;
+      contextualIntelligenceUrl?: string;
+      codingToolsRunning?: boolean;
+      codingToolsUrl?: string;
+      error?: string;
+    }>(`${environment.apiUrl}/config/launch-companion/${encodeURIComponent(module)}`, {}).pipe(
+      tap(res => {
+        if (res?.ok && res.url) {
+          const current = this.configSubject.getValue();
+          if (module === 'contextual-intelligence') {
+            const merged: AppConfig = {
+              ...current,
+              graphAvailable: true,
+              contextualIntelligenceInstalled: true,
+              contextualIntelligenceRunning: true,
+              contextualIntelligenceUrl: res.url,
+              installHint: ''
+            };
+            _runtimeContextualIntelligenceUrl = res.url;
+            this.configSubject.next(merged);
+          } else {
+            const merged: AppConfig = {
+              ...current,
+              codingToolsInstalled: true,
+              codingToolsRunning: true,
+              codingToolsUrl: res.url
+            };
+            this.configSubject.next(merged);
+          }
+        }
+      })
+    );
   }
 }

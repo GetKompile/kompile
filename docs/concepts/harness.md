@@ -2,7 +2,7 @@
 
 Kompile's harness is the **federated agent runtime** that sits between a wide variety of AI agents (across machines, providers, and external CLIs) and your team's repositories, data systems, terminals, and quotas. Built for **24/7 software factories** and **large-scale messy data wrangling**, it is deliberately opinionated: instead of trusting prompts to enforce discipline, it combines **deterministic pre-tool enforcement**, **bounded coding & code-review tools**, **fail-closed verification**, **controlled subagent delegation**, **cross-machine federation**, and **evidence-backed reasoning and auditing**.
 
-If you want the operational playbooks first, start with **[24/7 Software Factories](../getting-started/software-factories.md)** or **[Data Wrangling & SKU Logistics](../getting-started/data-wrangling-and-logistics.md)**. For the design philosophy, read **[Why Kompile Is Opinionated](./opinionated-harness.md)**. Otherwise, use the map below to jump straight to the subsystem you need.
+If you want the operational playbooks first, start with **[24/7 Software Factories](../getting-started/software-factories.md)** or **[Data Wrangling & Messy Catalogs](../getting-started/data-wrangling-and-logistics.md)**. For the design philosophy, read **[Why Kompile Is Opinionated](./opinionated-harness.md)**. Otherwise, use the map below to jump straight to the subsystem you need.
 
 ## How the harness fits together
 
@@ -35,7 +35,8 @@ Where you interact with Kompile and how external CLIs or editors connect to it:
 | **[Why Kompile Is Opinionated](./opinionated-harness.md)** | Core design principles: mechanical guardrails over prompt-only advice, containment, and honest cost accounting |
 | **[CLI Harness (TUI & Config)](./cli-harness.md)** | Terminal UI layout, status bar, keybindings, `/ui` presets, and `kompile configure` wizards |
 | **[How the Chat REPL Works](./chat-repl.md)** | Turn loop internals, streaming, compaction, command routing, and session lifecycle |
-| **[Web Harness](./web-harness.md)** | Multi-project browser workspace (`kompile chat --web`), SSE controls, embedded PTY terminal, processes, and insights |
+| **[Web Harness](./web-harness.md)** | Multi-project browser workspace (`kompile chat --web`), SSE controls, embedded PTY terminal, processes, channels, and insights |
+| **[Channels (Messaging Surfaces)](./channels.md)** | Connect Telegram, Slack, Discord, WhatsApp, and Email directly to harness agents with allowlists, in-channel `/status`/`/use`/`/cd` commands, and opt-in `channel` MCP delivery |
 | **[ACP v1 (Server & Client)](./acp.md)** | Running Kompile as an Agent Client Protocol stdio server for Zed, JetBrains, Neovim, and Emacs |
 | **[Installable Client Harnesses](./installable-harnesses.md)** | Installing and managing supported external agent CLIs directly from `/install` |
 | **[Embeddable Mobile Harness (C ABI)](./mobile-embeddable-harness.md)** | Embedding Kompile's harness inside mobile and native host apps over its C ABI |
@@ -63,6 +64,7 @@ How Kompile runs background work, coordinates concurrent agents, and carries wor
 | **[Edit Coordinator & Message Bus](./edit-coordinator-message-bus.md)** | File-level edit locks (`edit_coordinator`) and agent-to-agent coordination |
 | **[Monitors & Reactive Wake-Ups](./monitors.md)** | Background process monitors, timers, and event-driven wake-ups without polling loops |
 | **[Peers & Sources](./peers-and-sources.md)** | Encrypted TLS peer federation (`kompile peer`), `kompile sync`, and unified artifact/storage sources |
+| **[Integrations (Workspace, Obsidian & ERP)](./integrations.md)** | Zero-env-var read-only connectors (`/#/integrations`, `/integrations`, `integrations` MCP) for Google, Microsoft, Notion, Atlassian, Reddit, Slack, Discord, Email, Obsidian + NoteSync, and 11 ERPs |
 | **[Import, Resume & Vendor Switching](./import-and-resume.md)** | Importing transcripts from 11 external CLIs/IDEs, per-vendor resume (`claude`, `codex`, `agy`, `opencode`, `qwen`, `gemini`, `pi`, `kompile`), changing vendor mid-conversation (`/auth`, `/provider`, `/model`, `/model failover`), and `kompile resume-all` |
 
 ## 4. Memory, Context, Storage & Cost

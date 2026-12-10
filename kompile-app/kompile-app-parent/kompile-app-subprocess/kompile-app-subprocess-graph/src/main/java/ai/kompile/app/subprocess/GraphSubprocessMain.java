@@ -440,13 +440,15 @@ public class GraphSubprocessMain {
 
     private static void initializeNd4j(String nd4jConfigJson) {
         try {
-            DifferentialFunctionClassHolder.initInstance();
-            Nd4jBackend backend = Nd4jBackend.load();
-            Nd4j.backend = backend;
+            // Initialize ND4J BEFORE DifferentialFunctionClassHolder to avoid reentrant
+            // operation registry initialization (EqualsWithEps.<init> -> Nd4j.<clinit>).
+            Nd4jBackend backend = Nd4j.getBackend();
             logger.info("Loaded ND4J backend: {}", backend.getClass().getSimpleName());
 
             NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
             nativeOps.initializeDevicesAndFunctions();
+
+            DifferentialFunctionClassHolder.initInstance();
 
             // Apply ND4J environment config if provided
             if (nd4jConfigJson != null && !nd4jConfigJson.isBlank()) {

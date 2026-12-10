@@ -32,6 +32,7 @@ import { DiffBrowserComponent } from '../diff-browser/diff-browser.component';
 import { DiffPolicyPanelComponent } from '../diff-policy-panel/diff-policy-panel.component';
 import { GitDiffService, GitCommit, GitFileDiff, GitStatus } from '@shared/services/git-diff.service';
 import { DiffIndexService, DiffIndexEntry, DiffSession } from '@shared/services/diff-index.service';
+import { TranscriptContextPaneComponent } from '@shared/components/transcript-context-pane/transcript-context-pane.component';
 
 type DiffMode = 'git' | 'agent' | 'compare' | 'sessions' | 'policy';
 
@@ -51,7 +52,7 @@ type DiffMode = 'git' | 'agent' | 'compare' | 'sessions' | 'policy';
     CommonModule, FormsModule,
     MatButtonModule, MatButtonToggleModule, MatIconModule, MatFormFieldModule,
     MatInputModule, MatSelectModule, MatTooltipModule, MatProgressBarModule, MatChipsModule,
-    DiffViewComponent, DiffBrowserComponent, DiffPolicyPanelComponent
+    DiffViewComponent, DiffBrowserComponent, DiffPolicyPanelComponent, TranscriptContextPaneComponent
   ],
   templateUrl: './code-diff-browser.component.html',
   styleUrls: ['./code-diff-browser.component.css']
@@ -63,6 +64,7 @@ export class CodeDiffBrowserComponent implements OnInit {
   // ── Shared view options ──────────────────────────────────────────
   viewMode: 'unified' | 'split' = 'split';
   showLineNumbers = true;
+  showTranscriptContext = true;
 
   // ── Git mode ─────────────────────────────────────────────────────
   gitStatus: GitStatus | null = null;

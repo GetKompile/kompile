@@ -163,13 +163,38 @@
         <mat-progress-bar mode="indeterminate" *ngIf="loadingEntry"></mat-progress-bar>
 
         <div class="diff-host" *ngIf="selectedEntry">
-          <app-diff-view
-            [unifiedDiff]="selectedEntry.unifiedDiff"
-            [oldString]="selectedEntry.oldString"
-            [newString]="selectedEntry.newString"
-            [filePath]="selectedEntry.filePath"
-            [viewMode]="viewMode">
-          </app-diff-view>
+          <div class="policy-diff-bar" *ngIf="selectedEntry.sessionId">
+            <button type="button"
+                    class="policy-transcript-btn"
+                    [class.active]="showTranscriptContext"
+                    (click)="showTranscriptContext = !showTranscriptContext">
+              <mat-icon>forum</mat-icon>
+              {{ showTranscriptContext ? 'Hide Transcript Context' : 'Show Transcript Context' }}
+            </button>
+          </div>
+          <div class="policy-diff-split" [class.with-transcript]="showTranscriptContext && selectedEntry.sessionId">
+            <div class="policy-diff-main">
+              <app-diff-view
+                [unifiedDiff]="selectedEntry.unifiedDiff"
+                [oldString]="selectedEntry.oldString"
+                [newString]="selectedEntry.newString"
+                [filePath]="selectedEntry.filePath"
+                [viewMode]="viewMode">
+              </app-diff-view>
+            </div>
+            <aside *ngIf="showTranscriptContext && selectedEntry.sessionId" class="policy-diff-transcript">
+              <app-transcript-context-pane
+                [entryId]="selectedEntry.id"
+                [sessionId]="selectedEntry.sessionId"
+                [timestamp]="selectedEntry.timestamp"
+                [filePath]="selectedEntry.filePath"
+                [source]="selectedEntry.source"
+                [conversationTitle]="selectedEntry.conversationTitle"
+                [highlightFilePath]="selectedEntry.filePath"
+                [compact]="true">
+              </app-transcript-context-pane>
+            </aside>
+          </div>
         </div>
         <div *ngIf="!loadingEntry && !selectedEntry" class="empty-state small">
           <mat-icon>info</mat-icon><p>The underlying diff is no longer in the index.</p>

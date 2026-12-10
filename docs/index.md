@@ -17,7 +17,7 @@ hero:
       text: 24/7 Software Factories
       link: /getting-started/software-factories
     - theme: alt
-      text: Data Wrangling & SKU Logistics
+      text: Data Wrangling & Messy Catalogs
       link: /getting-started/data-wrangling-and-logistics
     - theme: alt
       text: View on GitHub
@@ -37,9 +37,9 @@ features:
     link: /coding/
     linkText: Explore coding & review tools
   - title: Messy Data & Ambiguous Types
-    details: Tangle with large-SKU logistics, supplier PDFs, spreadsheets, and ERP exports by reconciling aliases, hierarchies, and fuzzy (overlapping or uncertain) types instead of forcing brittle buckets.
+    details: Wrangle high-volume catalogs, invoices, and transaction ledgers across e-commerce, marketplaces, logistics, finance, and ERP/PIM exports by reconciling aliases, hierarchies, and fuzzy (overlapping or uncertain) types instead of forcing brittle buckets.
     link: /getting-started/data-wrangling-and-logistics
-    linkText: Wrangle messy data & SKUs
+    linkText: Wrangle messy data & catalogs
   - title: Multi-Hop Reasoning With Traces
     details: Answer complex multi-hop questions across linked entities and rules while leaving walkable reasoning traces so every agent can examine the chain of evidence and show its exact references.
     link: /concepts/reasoning-traces
@@ -67,16 +67,16 @@ Running one coding agent on a laptop is easy; running a **fleet of different age
 
 Read the playbook: **[24/7 Software Factories](/getting-started/software-factories)**.
 
-### 2. Large-Scale Data Wrangling & Large-SKU Logistics
-Real operational data is never clean. In **large-SKU logistics** — supplier spreadsheets, warehouse manifests, bills of materials, compliance PDFs, ERP exports, invoices, and email threads — the hardest problem is answering complex questions when **product types are ambiguous, overlapping, or inconsistently named** across systems. Plain keyword or vector search pulls similar-looking paragraphs, misses links across records, and leaves agents guessing.
+### 2. Large-Scale Data Wrangling & High-Volume Catalogs
+Real operational data is never clean. Across **e-commerce storefronts, marketplaces, logistics & supply chains, procurement, manufacturing BOMs, invoices & AP/AR ledgers, payment transaction streams, and any system packed with thousands of items or records** — spanning vendor spreadsheets, PIM/ERP exports, product catalogs, bank feeds, PDF invoices, compliance docs, and email threads — the hardest problem is answering complex questions when **types are ambiguous, overlapping, or inconsistently named** across systems. Plain keyword or vector search pulls similar-looking paragraphs, misses links across records, and leaves agents guessing.
 
 Kompile equips federated agents with a portable knowledge graph (`.kgraph` — a self-contained archive of entities, relationships, source excerpts, and reasoning models) and structured reasoning tools:
 
-- **Sort through ambiguous types first:** Combine [Type Schemas, Ontologies & Fuzzy Types](/concepts/ontologies-and-type-schemas) with entity resolution so aliases merge cleanly and uncertain or multi-category SKUs carry graded memberships rather than being misclassified or dropped.
-- **Run multi-hop reasoning across messy records:** Walk linked entities and rules (such as SKU → supplier → warehouse → regional tariff or cold-chain rule → open shipment) using [Knowledge Graphs & Grounded Reasoning](/concepts/graphs-and-reasoning) instead of hoping one text chunk holds the whole answer.
-- **Leave reasoning traces so agents show their references:** Every deduction produces an inspectable [Reasoning Trace](/concepts/reasoning-traces) — rules fired, observed source facts, supporting vs. rebutting evidence, and explicit missing-data gaps — so agents can verify their own chain of thought and cite exact references back to your team.
+- **Sort through ambiguous types first:** Combine [Type Schemas, Ontologies & Fuzzy Types](/concepts/ontologies-and-type-schemas) with entity resolution so duplicate listings, vendor aliases, and revised invoices merge cleanly and uncertain or multi-category items/transactions carry graded memberships rather than being misclassified or dropped.
+- **Run multi-hop reasoning across messy records:** Walk linked entities and rules (such as product/SKU → bundle → fulfillment zone → shipping policy, or PO → vendor invoice → credit memo → bank settlement) using [Knowledge Graphs & Grounded Reasoning](/concepts/graphs-and-reasoning) instead of hoping one text chunk holds the whole answer.
+- **Leave reasoning traces so agents show their references:** Every deduction produces an inspectable [Reasoning Trace](/concepts/reasoning-traces) — rules fired, calculations, observed source facts, supporting vs. rebutting evidence, and explicit missing-data gaps — so agents can verify their own chain of thought and cite exact references back to your team.
 
-Read the playbook: **[Messy Data Wrangling & Large-SKU Logistics](/getting-started/data-wrangling-and-logistics)**.
+Read the playbook: **[Large-Scale Data Wrangling & High-Volume Catalogs](/getting-started/data-wrangling-and-logistics)**, dive into **[SKUs, Logistics & Type Hierarchies](/getting-started/sku-catalog-type-hierarchies)**, or walk through concrete scenarios in **[Worked Examples & Test Cases (Large SKUs & Invoices)](/getting-started/worked-examples)**.
 
 ## What the Kompile runtime assumes
 

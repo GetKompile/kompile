@@ -26,7 +26,8 @@ import { GraphsHubComponent, GraphsSection } from '@shared/components/graphs-hub
   template: `
     <app-graphs-hub
       [initialSection]="initialSection"
-      [focusNodeId]="focusNodeId">
+      [focusNodeId]="focusNodeId"
+      [hideOuterChrome]="true">
     </app-graphs-hub>
   `
 })

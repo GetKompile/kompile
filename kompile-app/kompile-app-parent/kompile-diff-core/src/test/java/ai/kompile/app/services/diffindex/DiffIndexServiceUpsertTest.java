@@ -41,8 +41,12 @@ class DiffIndexServiceUpsertTest {
 
         assertEquals("opus", service.get("e1").getModel());
         try (Stream<Path> files = Files.list(directory)) {
-            assertEquals(List.of("e1.json"), files.map(p -> p.getFileName().toString()).toList(),
+            List<String> names = files.map(p -> p.getFileName().toString()).toList();
+            assertEquals(List.of("e1.json"),
+                    names.stream().filter(n -> !n.startsWith("_catalog.")).toList(),
                     "write-then-rename leaves no partial files");
+            assertFalse(names.stream().anyMatch(n -> n.endsWith(".partial") || n.endsWith(".tmp")),
+                    "no temporary or partial files remain in index directory");
         }
     }
 

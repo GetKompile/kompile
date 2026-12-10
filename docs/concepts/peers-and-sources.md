@@ -1,13 +1,13 @@
 # Peers & Sources: Federated Agent Runtime Across Machines & Systems
 
-Real agent workloads rarely fit on one machine or inside one silo. In a **24/7 software factory**, your team runs coding agents across developer laptops, dedicated build boxes, GPU workstations, and shared team storage. In **large-scale data wrangling and SKU logistics**, agents need to read messy records scattered across ERP exports, shared drives, cloud buckets, Slack, Jira, Confluence, email, and peer machines.
+Real agent workloads rarely fit on one machine or inside one silo. In a **24/7 software factory**, your team runs coding agents across developer laptops, dedicated build boxes, GPU workstations, and shared team storage. In **large-scale data wrangling** (e-commerce catalogs, marketplaces, logistics, procurement, and other item-heavy operations), agents need to read messy records scattered across PIM/ERP exports, shared drives, cloud buckets, Slack, Jira, Confluence, email, and peer machines.
 
 Kompile federates all of these machines and data systems through two complementary primitives:
 
 > [!TIP]
 > **Looking for a step-by-step setup tutorial?** Follow **[Walkthrough: Connecting Two Peers & Sharing Remote Memories, Transcripts, and Tools (CLI & Web)](../getting-started/peer-walkthroughs.md)** to pair a main workstation and a laptop behind a VPN, pull memories/skills/extensions, and offload writes remotely.
 
-- **Unified Harness Sources (`kompile sources`, `/sources`, `sources` MCP, Web `/#/sources`)** — one registry (`~/.kompile/config/sources.json`, zero secrets) that lets you search, read, write, pull, push, and install harness components and runtime artifacts across **TLS peers, object/blob stores, GitHub Releases, local directories, external CLIs, and workspace integrations (Obsidian, Reddit, Notion, Slack, Discord, Jira, Confluence, Google, OneDrive, Email)**.
+- **Unified Harness Sources (`kompile sources`, `/sources`, `sources` MCP, Web `/#/sources`)** — one registry (`~/.kompile/config/sources.json`, zero secrets) that lets you search, read, write, pull, push, and install harness components and runtime artifacts across **TLS peers, object/blob stores, GitHub Releases, local directories, external CLIs, and workspace integrations** (Obsidian, Reddit, Notion, Slack, Discord, Jira, Confluence, Google, OneDrive, Email, and 11 ERPs — see **[Integrations](./integrations.md)** and **[Connecting Integrations Walkthrough](../getting-started/integrations-walkthrough.md)**).
 - **Encrypted CLI-to-CLI Peers (`kompile peer`, `peer` MCP)** — direct pinned-TLS connections (`tls://host:port`, default `:7337`) between Kompile machines for **zero-copy federated search**, **scoped state & runtime artifact sync**, **shared GPU model serving**, **agent-to-agent messaging**, and **advisory remote judging** — with no SSH or central cloud server required.
 
 ---

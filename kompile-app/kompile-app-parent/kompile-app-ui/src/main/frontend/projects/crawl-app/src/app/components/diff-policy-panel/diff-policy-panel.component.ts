@@ -31,6 +31,7 @@ import {
   DiffPolicyService, DiffPolicyViolation, DiffPolicyRules, PathRule
 } from '@shared/services/diff-policy.service';
 import { DiffIndexService, DiffIndexEntry } from '@shared/services/diff-index.service';
+import { TranscriptContextPaneComponent } from '@shared/components/transcript-context-pane/transcript-context-pane.component';
 
 /**
  * Governance view over captured agent file-changes: scan the mined diffs against
@@ -44,7 +45,7 @@ import { DiffIndexService, DiffIndexEntry } from '@shared/services/diff-index.se
     CommonModule, FormsModule,
     MatButtonModule, MatIconModule, MatFormFieldModule, MatInputModule,
     MatSelectModule, MatTooltipModule, MatProgressBarModule, MatCheckboxModule,
-    DiffViewComponent
+    DiffViewComponent, TranscriptContextPaneComponent
   ],
   templateUrl: './diff-policy-panel.component.html',
   styleUrls: ['./diff-policy-panel.component.css']
@@ -78,6 +79,7 @@ export class DiffPolicyPanelComponent implements OnInit {
 
   // View options + selection.
   viewMode: 'unified' | 'split' = 'split';
+  showTranscriptContext = true;
   selectedViolation: DiffPolicyViolation | null = null;
   selectedEntry: DiffIndexEntry | null = null;
   loadingEntry = false;

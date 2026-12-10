@@ -16,7 +16,8 @@
 
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { Observable } from 'rxjs';
+import { Observable, of } from 'rxjs';
+import { tap } from 'rxjs/operators';
 import { BaseService } from './base.service';
 
 /** A non-conforming ENTITY node. Mirrors GraphConformanceReport.NodeViolation. */
@@ -187,15 +188,47 @@ export interface GraphConformanceReport {
 @Injectable({ providedIn: 'root' })
 export class GraphOntologyService extends BaseService {
   private readonly apiPath = '/process/ontology';
+  private readonly CACHE_TTL_MS = 30_000;
+  private readonly MAX_CACHED_SHEETS = 16;
+
+  private readonly conformanceCache = new Map<number, { data: GraphConformanceReport; ts: number }>();
+  private readonly owlCache = new Map<number, { data: OwlReasoningStatus; ts: number }>();
 
   constructor(private http: HttpClient) {
     super();
   }
 
-  /** Validate the fact sheet's graph against its bound ontology. */
-  conformance(factSheetId: number): Observable<GraphConformanceReport> {
+  /** Clear cached conformance and OWL status for one fact sheet (or all when omitted). */
+  invalidate(factSheetId?: number | null): void {
+    if (factSheetId == null) {
+      this.conformanceCache.clear();
+      this.owlCache.clear();
+    } else {
+      this.conformanceCache.delete(factSheetId);
+      this.owlCache.delete(factSheetId);
+    }
+  }
+
+  /** Validate the fact sheet's graph against its bound ontology (cached for 30s unless force=true). */
+  conformance(factSheetId: number, force = false): Observable<GraphConformanceReport> {
+    if (!force) {
+      const hit = this.conformanceCache.get(factSheetId);
+      if (hit && Date.now() - hit.ts < this.CACHE_TTL_MS) {
+        return of(hit.data);
+      }
+    }
+    const params: { [k: string]: string | number | boolean } = { factSheetId };
+    if (force) params['refresh'] = true;
     return this.http.get<GraphConformanceReport>(
-      `${this.backendUrl}${this.apiPath}/conformance`, { params: { factSheetId } });
+      `${this.backendUrl}${this.apiPath}/conformance`, { params }).pipe(
+      tap(data => {
+        if (this.conformanceCache.size >= this.MAX_CACHED_SHEETS) {
+          const oldest = this.conformanceCache.keys().next().value;
+          if (oldest !== undefined) this.conformanceCache.delete(oldest);
+        }
+        this.conformanceCache.set(factSheetId, { data, ts: Date.now() });
+      })
+    );
   }
 
   /** Bind an ontology to the fact sheet's graph (omit version for the latest). */
@@ -204,36 +237,62 @@ export class GraphOntologyService extends BaseService {
     if (ontologyVersion != null) {
       params['ontologyVersion'] = ontologyVersion;
     }
-    return this.http.put<any>(`${this.backendUrl}${this.apiPath}/binding`, {}, { params });
+    return this.http.put<any>(`${this.backendUrl}${this.apiPath}/binding`, {}, { params }).pipe(
+      tap(() => this.invalidate(factSheetId))
+    );
   }
 
   /** Clear the fact sheet's explicit ontology binding. */
   unbind(factSheetId: number): Observable<void> {
-    return this.http.delete<void>(`${this.backendUrl}${this.apiPath}/binding`, { params: { factSheetId } });
+    return this.http.delete<void>(`${this.backendUrl}${this.apiPath}/binding`, { params: { factSheetId } }).pipe(
+      tap(() => this.invalidate(factSheetId))
+    );
   }
 
-  /** Load OWL reasoning status for the fact sheet (GET /api/graph-ontology/owl). */
-  owl(factSheetId: number): Observable<OwlReasoningStatus> {
+  /** Load OWL reasoning status for the fact sheet (GET /api/graph-ontology/owl, cached 30s unless force=true). */
+  owl(factSheetId: number, force = false): Observable<OwlReasoningStatus> {
+    if (!force) {
+      const hit = this.owlCache.get(factSheetId);
+      if (hit && Date.now() - hit.ts < this.CACHE_TTL_MS) {
+        return of(hit.data);
+      }
+    }
+    const params: { [k: string]: string | number | boolean } = { factSheetId };
+    if (force) params['refresh'] = true;
     return this.http.get<OwlReasoningStatus>(
-      `${this.backendUrl}/graph-ontology/owl`, { params: { factSheetId } });
+      `${this.backendUrl}/graph-ontology/owl`, { params }).pipe(
+      tap(data => {
+        if (this.owlCache.size >= this.MAX_CACHED_SHEETS) {
+          const oldest = this.owlCache.keys().next().value;
+          if (oldest !== undefined) this.owlCache.delete(oldest);
+        }
+        this.owlCache.set(factSheetId, { data, ts: Date.now() });
+      })
+    );
   }
 
   /** Run the full schema pass: OWL, LLM schema update, then OWL again if changed. */
   classify(factSheetId: number): Observable<OwlClassificationResult> {
     return this.http.post<OwlClassificationResult>(
-      `${this.backendUrl}/graph-ontology/classify`, {}, { params: { factSheetId } });
+      `${this.backendUrl}/graph-ontology/classify`, {}, { params: { factSheetId } }).pipe(
+      tap(() => this.invalidate(factSheetId))
+    );
   }
 
   /** Run only OWL classification and persist inferred is-a / has-a closure results. */
   classifyOwlOnly(factSheetId: number): Observable<OwlClassificationResult> {
     return this.http.post<OwlClassificationResult>(
-      `${this.backendUrl}/graph-ontology/owl/classify`, {}, { params: { factSheetId } });
+      `${this.backendUrl}/graph-ontology/owl/classify`, {}, { params: { factSheetId } }).pipe(
+      tap(() => this.invalidate(factSheetId))
+    );
   }
 
   /** Run only the post-OWL LLM schema/type induction pass. */
   induceTypes(factSheetId: number): Observable<OntologyTypeInductionResult> {
     return this.http.post<OntologyTypeInductionResult>(
-      `${this.backendUrl}/graph-ontology/types/induce`, {}, { params: { factSheetId } });
+      `${this.backendUrl}/graph-ontology/types/induce`, {}, { params: { factSheetId } }).pipe(
+      tap(() => this.invalidate(factSheetId))
+    );
   }
 
   /** Find entities that directly have or inherit a canonical type/alias/localized label. */

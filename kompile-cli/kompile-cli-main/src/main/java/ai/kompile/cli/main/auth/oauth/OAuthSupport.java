@@ -509,7 +509,7 @@ final class OAuthSupport {
                     sendHtml(exchange, 400, "OAuth callback did not include an authorization code.");
                     return;
                 }
-                sendHtml(exchange, 200, "Authentication completed. You may close this window.");
+                sendHtml(exchange, 200, "Authorization code received. Return to Kompile to confirm sign-in completed.");
                 result.complete(new AuthorizationInput(code, state));
             } finally {
                 exchange.close();

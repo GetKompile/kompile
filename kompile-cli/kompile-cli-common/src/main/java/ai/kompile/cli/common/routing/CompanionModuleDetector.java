@@ -41,6 +41,7 @@ import java.util.stream.Stream;
 public final class CompanionModuleDetector {
 
     public static final String CONTEXTUAL_INTELLIGENCE_MODULE = "contextual-intelligence";
+    public static final String CODING_TOOLS_MODULE = "coding-tools";
     public static final String CRAWL_MANAGER_MODULE = "crawl-manager";
     public static final String LOCAL_RUNTIME_MODULE = "local-runtime";
 
@@ -48,6 +49,11 @@ public final class CompanionModuleDetector {
     public static final String CONTEXTUAL_INTELLIGENCE_JAR = "kompile-contextual-intelligence.jar";
     public static final String CONTEXTUAL_INTELLIGENCE_INFO_FILE = ".contextual-intelligence-info.json";
     public static final String CONTEXTUAL_INTELLIGENCE_URL_CONFIG_KEY = "contextualIntelligenceUrl";
+
+    public static final String CODING_TOOLS_COMPONENT_ID = "kompile-app-coding-tools";
+    public static final String CODING_TOOLS_JAR = "kompile-coding-tools.jar";
+    public static final String CODING_TOOLS_INFO_FILE = ".coding-tools-info.json";
+    public static final String CODING_TOOLS_URL_CONFIG_KEY = "codingToolsUrl";
 
     public static final String CRAWL_MANAGER_COMPONENT_ID = "kompile-app-crawl-manager";
     public static final String CRAWL_MANAGER_JAR = "kompile-crawl-manager.jar";
@@ -72,6 +78,26 @@ public final class CompanionModuleDetector {
     public static final String CRAWL_MANAGER_URL_PROPERTY = "kompile.crawl-manager.url";
     public static final String CRAWL_MANAGER_URL_ENV = "KOMPILE_CRAWL_MANAGER_URL";
     public static final String CRAWL_MANAGER_PROBE_PROPERTY = "kompile.crawl-manager.probe";
+
+    public static final int CODING_TOOLS_DEFAULT_PORT = 8084;
+    public static final String CODING_TOOLS_DEFAULT_URL =
+            "http://localhost:" + CODING_TOOLS_DEFAULT_PORT;
+    public static final String CODING_TOOLS_URL_PROPERTY = "kompile.coding-tools.url";
+    public static final String CODING_TOOLS_URL_ENV = "KOMPILE_CODING_TOOLS_URL";
+    public static final String CODING_TOOLS_PROBE_PROPERTY = "kompile.coding-tools.probe";
+
+    /**
+     * API path prefixes served by {@code kompile-app-coding-tools} (:8084) when running
+     * alongside a slim harness.
+     */
+    public static final List<String> CODING_TOOLS_ROUTE_PREFIXES = List.of(
+            "/api/diff-index",
+            "/api/drafts",
+            "/api/code-reviews",
+            "/api/coding/conversations",
+            "/api/coding/code-index",
+            "/api/git"
+    );
 
     /**
      * API path prefixes served by {@code kompile-app-crawl-manager} (:8082, the job-pool crawl
@@ -128,6 +154,8 @@ public final class CompanionModuleDetector {
     private static volatile boolean lastProbeReachable = false;
     private static volatile long lastCrawlProbeAtMs = 0L;
     private static volatile boolean lastCrawlProbeReachable = false;
+    private static volatile long lastCodingToolsProbeAtMs = 0L;
+    private static volatile boolean lastCodingToolsProbeReachable = false;
 
     private CompanionModuleDetector() {
     }
@@ -150,9 +178,13 @@ public final class CompanionModuleDetector {
             boolean crawlManagerInstalled,
             boolean crawlManagerRunning,
             String crawlManagerUrl,
-            Source crawlManagerSource) {
+            Source crawlManagerSource,
+            boolean codingToolsInstalled,
+            boolean codingToolsRunning,
+            String codingToolsUrl,
+            Source codingToolsSource) {
 
-        /** Backwards-compatible 5-arg constructor (Crawl Manager undetected). */
+        /** Backwards-compatible 5-arg constructor (Crawl Manager & Coding Tools undetected). */
         public Status(
                 boolean contextualIntelligenceInstalled,
                 boolean contextualIntelligenceRunning,
@@ -160,7 +192,26 @@ public final class CompanionModuleDetector {
                 Source contextualIntelligenceSource,
                 boolean localRuntimeInstalled) {
             this(contextualIntelligenceInstalled, contextualIntelligenceRunning, contextualIntelligenceUrl,
-                    contextualIntelligenceSource, localRuntimeInstalled, false, false, null, Source.NONE);
+                    contextualIntelligenceSource, localRuntimeInstalled,
+                    false, false, null, Source.NONE,
+                    false, false, null, Source.NONE);
+        }
+
+        /** Backwards-compatible 9-arg constructor (Coding Tools undetected). */
+        public Status(
+                boolean contextualIntelligenceInstalled,
+                boolean contextualIntelligenceRunning,
+                String contextualIntelligenceUrl,
+                Source contextualIntelligenceSource,
+                boolean localRuntimeInstalled,
+                boolean crawlManagerInstalled,
+                boolean crawlManagerRunning,
+                String crawlManagerUrl,
+                Source crawlManagerSource) {
+            this(contextualIntelligenceInstalled, contextualIntelligenceRunning, contextualIntelligenceUrl,
+                    contextualIntelligenceSource, localRuntimeInstalled,
+                    crawlManagerInstalled, crawlManagerRunning, crawlManagerUrl, crawlManagerSource,
+                    false, false, null, Source.NONE);
         }
 
         /** Active URL when Contextual Intelligence is running/configured, else {@code null}. */
@@ -178,10 +229,18 @@ public final class CompanionModuleDetector {
                     : null;
         }
 
+        /** Active URL when Coding Tools (:8084) is running/configured, else {@code null}. */
+        public String activeCodingToolsUrl() {
+            return codingToolsRunning && codingToolsUrl != null && !codingToolsUrl.isBlank()
+                    ? codingToolsUrl
+                    : null;
+        }
+
         /** Summary map of companion modules detected on disk or classpath. */
         public Map<String, Boolean> installedModules() {
             Map<String, Boolean> modules = new LinkedHashMap<>();
             modules.put(CONTEXTUAL_INTELLIGENCE_MODULE, contextualIntelligenceInstalled);
+            modules.put(CODING_TOOLS_MODULE, codingToolsInstalled);
             modules.put(CRAWL_MANAGER_MODULE, crawlManagerInstalled);
             modules.put(LOCAL_RUNTIME_MODULE, localRuntimeInstalled);
             return Map.copyOf(modules);
@@ -217,11 +276,27 @@ public final class CompanionModuleDetector {
             return Map.copyOf(routes);
         }
 
-        /** Combined route table for all running companion modules (Contextual Intelligence + Crawl Manager). */
+        /**
+         * Prefix-to-persona route table for {@code /api/service-endpoints} when Coding Tools
+         * (:8084) is running, or an empty map when stopped.
+         */
+        public Map<String, String> codingToolsRoutes() {
+            if (!codingToolsRunning || activeCodingToolsUrl() == null) {
+                return Map.of();
+            }
+            Map<String, String> routes = new LinkedHashMap<>();
+            for (String prefix : CODING_TOOLS_ROUTE_PREFIXES) {
+                routes.put(prefix, CODING_TOOLS_MODULE);
+            }
+            return Map.copyOf(routes);
+        }
+
+        /** Combined route table for all running companion modules. */
         public Map<String, String> companionRoutes() {
             Map<String, String> routes = new LinkedHashMap<>();
             routes.putAll(contextualIntelligenceRoutes());
             routes.putAll(crawlManagerRoutes());
+            routes.putAll(codingToolsRoutes());
             return Map.copyOf(routes);
         }
     }
@@ -231,6 +306,7 @@ public final class CompanionModuleDetector {
         List<Path> roots = candidateInstallRoots();
         boolean ciInstalled = isContextualIntelligenceInstalled(roots);
         boolean crawlInstalled = isCrawlManagerInstalled(roots);
+        boolean codingInstalled = isCodingToolsInstalled(roots);
         boolean lrInstalled = isLocalRuntimeInstalled(roots, isLocalRuntimeOnClasspath());
         return detect(
                 ciInstalled,
@@ -247,7 +323,14 @@ public final class CompanionModuleDetector {
                 readConfiguredUrl(CRAWL_MANAGER_URL_CONFIG_KEY),
                 discoverRegisteredUrl(CRAWL_MANAGER_COMPONENT_ID, CRAWL_MANAGER_MODULE),
                 isProbeEnabled(CRAWL_MANAGER_PROBE_PROPERTY)
-                        ? CompanionModuleDetector::probeDefaultCrawlPortCached : () -> false);
+                        ? CompanionModuleDetector::probeDefaultCrawlPortCached : () -> false,
+                codingInstalled,
+                System.getProperty(CODING_TOOLS_URL_PROPERTY),
+                System.getenv(CODING_TOOLS_URL_ENV),
+                readConfiguredUrl(CODING_TOOLS_URL_CONFIG_KEY),
+                discoverRegisteredUrl(CODING_TOOLS_COMPONENT_ID, CODING_TOOLS_MODULE),
+                isProbeEnabled(CODING_TOOLS_PROBE_PROPERTY)
+                        ? CompanionModuleDetector::probeDefaultCodingToolsPortCached : () -> false);
     }
 
     /** Deterministic seam for unit tests — Contextual Intelligence only (backwards-compatible). */
@@ -261,10 +344,11 @@ public final class CompanionModuleDetector {
             BooleanSupplier localPortProbe) {
         return detect(contextualIntelligenceInstalled, localRuntimeInstalled,
                 propertyUrl, envUrl, managedConfigUrl, registeredInstanceUrl, localPortProbe,
+                false, null, null, null, null, () -> false,
                 false, null, null, null, null, () -> false);
     }
 
-    /** Full deterministic seam for unit tests covering both Contextual Intelligence and Crawl Manager. */
+    /** Deterministic seam for unit tests covering Contextual Intelligence and Crawl Manager. */
     public static Status detect(
             boolean contextualIntelligenceInstalled,
             boolean localRuntimeInstalled,
@@ -279,18 +363,51 @@ public final class CompanionModuleDetector {
             String crawlManagedConfigUrl,
             String crawlRegisteredInstanceUrl,
             BooleanSupplier crawlLocalPortProbe) {
+        return detect(contextualIntelligenceInstalled, localRuntimeInstalled,
+                ciPropertyUrl, ciEnvUrl, ciManagedConfigUrl, ciRegisteredInstanceUrl, ciLocalPortProbe,
+                crawlManagerInstalled, crawlPropertyUrl, crawlEnvUrl, crawlManagedConfigUrl,
+                crawlRegisteredInstanceUrl, crawlLocalPortProbe,
+                false, null, null, null, null, () -> false);
+    }
+
+    /** Full deterministic seam for unit tests covering Contextual Intelligence, Crawl Manager, and Coding Tools. */
+    public static Status detect(
+            boolean contextualIntelligenceInstalled,
+            boolean localRuntimeInstalled,
+            String ciPropertyUrl,
+            String ciEnvUrl,
+            String ciManagedConfigUrl,
+            String ciRegisteredInstanceUrl,
+            BooleanSupplier ciLocalPortProbe,
+            boolean crawlManagerInstalled,
+            String crawlPropertyUrl,
+            String crawlEnvUrl,
+            String crawlManagedConfigUrl,
+            String crawlRegisteredInstanceUrl,
+            BooleanSupplier crawlLocalPortProbe,
+            boolean codingToolsInstalled,
+            String codingPropertyUrl,
+            String codingEnvUrl,
+            String codingManagedConfigUrl,
+            String codingRegisteredInstanceUrl,
+            BooleanSupplier codingLocalPortProbe) {
         EndpointResolution ci = resolveEndpoint(
                 contextualIntelligenceInstalled, CONTEXTUAL_INTELLIGENCE_DEFAULT_URL,
                 ciPropertyUrl, ciEnvUrl, ciManagedConfigUrl, ciRegisteredInstanceUrl, ciLocalPortProbe);
         EndpointResolution crawl = resolveEndpoint(
                 crawlManagerInstalled, CRAWL_MANAGER_DEFAULT_URL,
                 crawlPropertyUrl, crawlEnvUrl, crawlManagedConfigUrl, crawlRegisteredInstanceUrl, crawlLocalPortProbe);
+        EndpointResolution coding = resolveEndpoint(
+                codingToolsInstalled, CODING_TOOLS_DEFAULT_URL,
+                codingPropertyUrl, codingEnvUrl, codingManagedConfigUrl, codingRegisteredInstanceUrl, codingLocalPortProbe);
         return new Status(
                 contextualIntelligenceInstalled || ci.running(),
                 ci.running(), ci.url(), ci.source(),
                 localRuntimeInstalled,
                 crawlManagerInstalled || crawl.running(),
-                crawl.running(), crawl.url(), crawl.source());
+                crawl.running(), crawl.url(), crawl.source(),
+                codingToolsInstalled || coding.running(),
+                coding.running(), coding.url(), coding.source());
     }
 
     private record EndpointResolution(boolean running, String url, Source source) { }
@@ -340,6 +457,28 @@ public final class CompanionModuleDetector {
                 return true;
             }
             Path componentDir = root.resolve("components").resolve(CRAWL_MANAGER_COMPONENT_ID);
+            if (containsJar(componentDir)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Check whether Coding Tools (:8084) artifacts exist under any of the given install roots. */
+    public static boolean isCodingToolsInstalled(List<Path> installRoots) {
+        if (installRoots == null) {
+            return false;
+        }
+        for (Path root : installRoots) {
+            if (root == null) {
+                continue;
+            }
+            if (Files.isRegularFile(root.resolve("lib").resolve(CODING_TOOLS_JAR))
+                    || Files.isRegularFile(root.resolve(CODING_TOOLS_JAR))
+                    || Files.isRegularFile(root.resolve(CODING_TOOLS_INFO_FILE))) {
+                return true;
+            }
+            Path componentDir = root.resolve("components").resolve(CODING_TOOLS_COMPONENT_ID);
             if (containsJar(componentDir)) {
                 return true;
             }
@@ -402,6 +541,8 @@ public final class CompanionModuleDetector {
         lastProbeReachable = false;
         lastCrawlProbeAtMs = 0L;
         lastCrawlProbeReachable = false;
+        lastCodingToolsProbeAtMs = 0L;
+        lastCodingToolsProbeReachable = false;
     }
 
     /**
@@ -572,6 +713,17 @@ public final class CompanionModuleDetector {
         boolean reachable = probeSetupStatus(CRAWL_MANAGER_DEFAULT_URL);
         lastCrawlProbeReachable = reachable;
         lastCrawlProbeAtMs = now;
+        return reachable;
+    }
+
+    private static boolean probeDefaultCodingToolsPortCached() {
+        long now = System.currentTimeMillis();
+        if (now - lastCodingToolsProbeAtMs < PROBE_CACHE_TTL_MS) {
+            return lastCodingToolsProbeReachable;
+        }
+        boolean reachable = probeSetupStatus(CODING_TOOLS_DEFAULT_URL);
+        lastCodingToolsProbeReachable = reachable;
+        lastCodingToolsProbeAtMs = now;
         return reachable;
     }
 

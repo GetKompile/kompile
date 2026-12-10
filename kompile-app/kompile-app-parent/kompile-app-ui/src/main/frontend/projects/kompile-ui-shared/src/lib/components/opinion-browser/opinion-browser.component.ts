@@ -153,18 +153,17 @@ function simplexPoint(
   template: `
     <mat-card class="opinion-browser-card">
       <mat-card-header>
-        <mat-card-title>Facts &amp; Opinions</mat-card-title>
-        <mat-card-subtitle>Full epistemic view per fact</mat-card-subtitle>
+        <mat-card-title>Belief &amp; Uncertainty</mat-card-title>
+        <mat-card-subtitle>How confident vs. uncertain the graph is about every fact</mat-card-subtitle>
       </mat-card-header>
 
       <mat-card-content>
 
         <!-- Panel intro -->
         <p class="opinion-intro">
-          Each fact is scored using <strong>Subjective Logic</strong>: a triplet of &#123;<em>belief</em>, <em>disbelief</em>, <em>uncertainty</em>&#125;
-          over a prior base rate. The <strong>expectation</strong> = belief + baseRate × uncertainty —
-          roughly "how likely is this fact to be true, accounting for what we don't yet know?"
-          High uncertainty means the KB hasn't seen enough evidence yet, not necessarily that the fact is wrong.
+          Every fact tracks <strong>Belief</strong> (evidence for), <strong>Disbelief</strong> (evidence against), and
+          <strong>Uncertainty</strong> (how much is still unknown). Use the quick triage presets or sliders below
+          to surface high-confidence facts or facts that still need corroboration.
         </p>
 
         <!-- D2: SPECULATIVE-saturation cold-start banner -->
@@ -184,6 +183,21 @@ function simplexPoint(
           </span>
         </div>
 
+        <!-- Quick Triage Presets (zero manual decimal typing) -->
+        <div class="triage-presets-row">
+          <span class="basis-label">Quick Triage:</span>
+          <button type="button" class="triage-chip" [class.active]="activeTriagePreset === 'ALL'"
+                  (click)="applyTriagePreset('ALL')">All Facts</button>
+          <button type="button" class="triage-chip triage-good" [class.active]="activeTriagePreset === 'HIGH_CONFIDENCE'"
+                  (click)="applyTriagePreset('HIGH_CONFIDENCE')">High Confidence (≥75% likely, ≤25% uncertain)</button>
+          <button type="button" class="triage-chip triage-warn" [class.active]="activeTriagePreset === 'NEEDS_EVIDENCE'"
+                  (click)="applyTriagePreset('NEEDS_EVIDENCE')">Needs More Evidence (≥50% uncertain)</button>
+          <button type="button" class="triage-chip" [class.active]="activeTriagePreset === 'LIKELY_TRUE'"
+                  (click)="applyTriagePreset('LIKELY_TRUE')">Likely True (≥60%)</button>
+          <button type="button" class="triage-chip triage-low" [class.active]="activeTriagePreset === 'CONTESTED'"
+                  (click)="applyTriagePreset('CONTESTED')">Low Likelihood (&lt;40%)</button>
+        </div>
+
         <!-- Filter controls row -->
         <div class="filter-row">
           <!-- Tier chips -->
@@ -200,34 +214,52 @@ function simplexPoint(
             </button>
           </div>
 
-          <!-- D5: Corpus-level search box (filters on fact text / atom key client-side) -->
+          <!-- D5: Corpus-level search box (filters on display label + atom key client-side) -->
           <mat-form-field appearance="outline" class="search-field">
-            <mat-label>Search facts, subjects, predicates…</mat-label>
+            <mat-label>Search facts, entities, relations…</mat-label>
             <input matInput [(ngModel)]="searchQuery" (ngModelChange)="applyClientFilters()">
           </mat-form-field>
 
-          <!-- Max uncertainty -->
-          <mat-form-field appearance="outline" class="filter-field">
-            <mat-label>Max uncertainty</mat-label>
-            <input matInput type="number" [(ngModel)]="maxUncertainty"
-                   min="0" max="1" step="0.05"
-                   (ngModelChange)="applyFilters()"
-                   placeholder="e.g. 0.4">
-          </mat-form-field>
+          <!-- Automatic interactive sliders (replace manual numeric typing) -->
+          <div class="slider-filter-box">
+            <label class="slider-filter-label">
+              Max Uncertainty:
+              <strong>{{ maxUncertainty != null ? ((maxUncertainty * 100) | number:'1.0-0') + '%' : 'Any' }}</strong>
+              <button type="button" class="mini-clear" *ngIf="maxUncertainty != null" (click)="clearMaxUncertainty()">×</button>
+            </label>
+            <input type="range" min="0" max="1" step="0.05"
+                   [ngModel]="maxUncertainty ?? 1"
+                   (ngModelChange)="onMaxUncertaintySlider($event)">
+          </div>
 
-          <!-- Min expectation -->
-          <mat-form-field appearance="outline" class="filter-field">
-            <mat-label>Min expectation</mat-label>
-            <input matInput type="number" [(ngModel)]="minExpectation"
-                   min="0" max="1" step="0.05"
-                   (ngModelChange)="applyFilters()"
-                   placeholder="e.g. 0.5">
-          </mat-form-field>
+          <div class="slider-filter-box">
+            <label class="slider-filter-label">
+              Min Likelihood:
+              <strong>{{ minExpectation != null ? ((minExpectation * 100) | number:'1.0-0') + '%' : 'Any' }}</strong>
+              <button type="button" class="mini-clear" *ngIf="minExpectation != null" (click)="clearMinExpectation()">×</button>
+            </label>
+            <input type="range" min="0" max="1" step="0.05"
+                   [ngModel]="minExpectation ?? 0"
+                   (ngModelChange)="onMinExpectationSlider($event)">
+          </div>
+        </div>
+
+        <!-- Auto-discovered relation/predicate quick chips -->
+        <div class="basis-type-filter-row" *ngIf="discoveredPredicates.length > 0">
+          <span class="basis-label">Relation:</span>
+          <button type="button" class="basis-chip all-chip" [class.all-active]="!selectedPredicate"
+                  (click)="selectPredicate(null)">All</button>
+          <button type="button" class="basis-chip"
+                  *ngFor="let p of discoveredPredicates.slice(0, 14)"
+                  [class.active]="selectedPredicate === p.name"
+                  (click)="selectPredicate(p.name)">
+            {{ p.name }} ({{ p.count }})
+          </button>
         </div>
 
         <!-- D4: BasisType multi-select filter chips -->
         <div class="basis-type-filter-row">
-          <span class="basis-label">Basis:</span>
+          <span class="basis-label">Source:</span>
           <button
             *ngFor="let chip of basisTypeChips"
             class="basis-chip"
@@ -236,7 +268,7 @@ function simplexPoint(
             [class.all-active]="chip.value === null && selectedBasisTypes.size === 0"
             [style.--basis-color]="chip.color"
             (click)="toggleBasisType(chip.value)"
-            [matTooltip]="chip.value ?? 'All basis types'">
+            [matTooltip]="chip.value ?? 'All evidence sources'">
             <span class="chip-dot" [style.background]="chip.color"></span>
             {{ chip.label }}
           </button>
@@ -284,14 +316,14 @@ function simplexPoint(
 
           <!-- atomKey column -->
           <ng-container matColumnDef="atomKey">
-            <th mat-header-cell *matHeaderCellDef>Atom Key</th>
+            <th mat-header-cell *matHeaderCellDef>Fact</th>
             <td mat-cell *matCellDef="let row" class="atom-key-cell"
                 [matTooltip]="row.atomKey">{{ row.displayLabel || row.atomKey }}</td>
           </ng-container>
 
           <!-- D4: basisType column -->
           <ng-container matColumnDef="basisType">
-            <th mat-header-cell *matHeaderCellDef>Basis</th>
+            <th mat-header-cell *matHeaderCellDef>Source</th>
             <td mat-cell *matCellDef="let row">
               <span class="basis-badge"
                     [style.background]="basisTypeColor(row.basisType)"
@@ -303,7 +335,7 @@ function simplexPoint(
 
           <!-- band column -->
           <ng-container matColumnDef="band">
-            <th mat-header-cell *matHeaderCellDef>Band</th>
+            <th mat-header-cell *matHeaderCellDef>Tier</th>
             <td mat-cell *matCellDef="let row">
               <app-strength-badge
                 [band]="row.band"
@@ -320,11 +352,11 @@ function simplexPoint(
 
           <!-- opinion bar column -->
           <ng-container matColumnDef="opinion">
-            <th mat-header-cell *matHeaderCellDef>Opinion (b/d/u)</th>
+            <th mat-header-cell *matHeaderCellDef>Belief Split (For / Against / Unknown)</th>
             <td mat-cell *matCellDef="let row">
               <ng-container *ngIf="row.belief != null && row.disbelief != null && row.uncertainty != null; else noOpinion">
                 <div class="opinion-bar"
-                     [matTooltip]="'b=' + (row.belief | number:'1.2-2') + ' d=' + (row.disbelief | number:'1.2-2') + ' u=' + (row.uncertainty | number:'1.2-2')">
+                     [matTooltip]="'Belief=' + (row.belief | number:'1.2-2') + ' Disbelief=' + (row.disbelief | number:'1.2-2') + ' Uncertainty=' + (row.uncertainty | number:'1.2-2')">
                   <span class="opinion-bar-b"
                         [style.width.%]="(row.belief * 100)"></span>
                   <span class="opinion-bar-d"
@@ -341,9 +373,9 @@ function simplexPoint(
 
           <!-- expectation column -->
           <ng-container matColumnDef="expectation">
-            <th mat-header-cell *matHeaderCellDef>Expectation</th>
+            <th mat-header-cell *matHeaderCellDef>Likelihood</th>
             <td mat-cell *matCellDef="let row">
-              {{ row.expectation != null ? (row.expectation | number:'1.3-3') : '—' }}
+              {{ row.expectation != null ? ((row.expectation * 100) | number:'1.0-0') + '%' : '—' }}
             </td>
           </ng-container>
 
@@ -351,7 +383,7 @@ function simplexPoint(
           <ng-container matColumnDef="uncertainty">
             <th mat-header-cell *matHeaderCellDef>Uncertainty</th>
             <td mat-cell *matCellDef="let row">
-              {{ row.uncertainty != null ? (row.uncertainty | number:'1.3-3') : '—' }}
+              {{ row.uncertainty != null ? ((row.uncertainty * 100) | number:'1.0-0') + '%' : '—' }}
             </td>
           </ng-container>
 
@@ -827,6 +859,60 @@ function simplexPoint(
       color: var(--text-primary);
       font-weight: 600;
     }
+
+    .triage-presets-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 16px 10px;
+    }
+
+    .triage-chip {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border-color, #cbd5e1);
+      background: var(--bg-body, #f8fafc);
+      color: var(--text-secondary, #475569);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .triage-chip.active { background: rgba(79,70,229,0.14); border-color: #4f46e5; color: #3730a3; }
+    .triage-chip.triage-good.active { background: rgba(16,185,129,0.16); border-color: #059669; color: #065f46; }
+    .triage-chip.triage-warn.active { background: rgba(245,158,11,0.16); border-color: #d97706; color: #92400e; }
+    .triage-chip.triage-low.active { background: rgba(239,68,68,0.14); border-color: #dc2626; color: #991b1b; }
+
+    .slider-filter-box {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 155px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-color, #e2e8f0);
+      background: var(--bg-body, #f8fafc);
+    }
+
+    .slider-filter-label {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11.5px;
+      color: var(--text-secondary, #475569);
+    }
+
+    .mini-clear {
+      border: none;
+      background: transparent;
+      color: #4f46e5;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 13px;
+      padding: 0 3px;
+      margin-left: auto;
+    }
   `]
 })
 export class OpinionBrowserComponent extends BaseService implements OnInit, OnChanges {
@@ -844,6 +930,12 @@ export class OpinionBrowserComponent extends BaseService implements OnInit, OnCh
   searchQuery = '';
   maxUncertainty: number | null = null;
   minExpectation: number | null = null;
+  minUncertaintyClient: number | null = null;
+  maxExpectationClient: number | null = null;
+  activeTriagePreset: 'ALL' | 'HIGH_CONFIDENCE' | 'NEEDS_EVIDENCE' | 'LIKELY_TRUE' | 'CONTESTED' | 'CUSTOM' = 'ALL';
+  selectedPredicate: string | null = null;
+  discoveredPredicates: { name: string; count: number }[] = [];
+  private sliderTimer: any = null;
 
   /** D4: multi-select set of active basisType values (empty = all). */
   selectedBasisTypes: Set<BasisTypeValue> = new Set();
@@ -920,6 +1012,77 @@ export class OpinionBrowserComponent extends BaseService implements OnInit, OnCh
     }
   }
 
+  applyTriagePreset(preset: 'ALL' | 'HIGH_CONFIDENCE' | 'NEEDS_EVIDENCE' | 'LIKELY_TRUE' | 'CONTESTED'): void {
+    this.activeTriagePreset = preset;
+    this.minUncertaintyClient = null;
+    this.maxExpectationClient = null;
+    if (preset === 'ALL') {
+      this.maxUncertainty = null;
+      this.minExpectation = null;
+    } else if (preset === 'HIGH_CONFIDENCE') {
+      this.maxUncertainty = 0.25;
+      this.minExpectation = 0.75;
+    } else if (preset === 'NEEDS_EVIDENCE') {
+      this.maxUncertainty = null;
+      this.minExpectation = null;
+      this.minUncertaintyClient = 0.5;
+    } else if (preset === 'LIKELY_TRUE') {
+      this.maxUncertainty = null;
+      this.minExpectation = 0.6;
+    } else if (preset === 'CONTESTED') {
+      this.maxUncertainty = null;
+      this.minExpectation = null;
+      this.maxExpectationClient = 0.4;
+    }
+    this.applyFilters();
+  }
+
+  onMaxUncertaintySlider(val: number): void {
+    this.activeTriagePreset = 'CUSTOM';
+    this.minUncertaintyClient = null;
+    this.maxUncertainty = Number(val) >= 0.99 ? null : Number(val);
+    this.scheduleSliderReload();
+  }
+
+  clearMaxUncertainty(): void {
+    this.maxUncertainty = null;
+    this.applyFilters();
+  }
+
+  onMinExpectationSlider(val: number): void {
+    this.activeTriagePreset = 'CUSTOM';
+    this.maxExpectationClient = null;
+    this.minExpectation = Number(val) <= 0.01 ? null : Number(val);
+    this.scheduleSliderReload();
+  }
+
+  clearMinExpectation(): void {
+    this.minExpectation = null;
+    this.applyFilters();
+  }
+
+  selectPredicate(name: string | null): void {
+    this.selectedPredicate = this.selectedPredicate === name ? null : name;
+    this.applyClientFilters();
+  }
+
+  private scheduleSliderReload(): void {
+    clearTimeout(this.sliderTimer);
+    this.sliderTimer = setTimeout(() => this.applyFilters(), 220);
+  }
+
+  private rebuildDiscoveredPredicates(source: FactOpinionRow[]): void {
+    const counts = new Map<string, number>();
+    for (const r of source) {
+      const idx = (r.atomKey || '').indexOf('(');
+      const pred = idx > 0 ? r.atomKey.slice(0, idx).replace(/^derived_/, '').trim() : '';
+      if (pred) counts.set(pred, (counts.get(pred) || 0) + 1);
+    }
+    this.discoveredPredicates = Array.from(counts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }
+
   /** D5: client-side search — called on every keystroke; no network request. */
   applyClientFilters(): void {
     this.filteredRows = this.clientFilter(this.rows);
@@ -984,7 +1147,8 @@ export class OpinionBrowserComponent extends BaseService implements OnInit, OnCh
     this.http.get<FactOpinionRow[]>(opinionsUrl).subscribe({
       next: (data) => {
         this.rows = [...data].sort((a, b) => b.confidence - a.confidence);
-        // Apply client-side filters (basisType multi-select + D5 text filter)
+        this.rebuildDiscoveredPredicates(this.rows);
+        // Apply client-side filters (basisType multi-select + predicate + text + triage presets)
         this.filteredRows = this.clientFilter(this.rows);
         this.loading = false;
       },
@@ -1014,8 +1178,19 @@ export class OpinionBrowserComponent extends BaseService implements OnInit, OnCh
   clientFilter(source: FactOpinionRow[]): FactOpinionRow[] {
     const qLower = this.searchQuery.trim().toLowerCase();
     return source.filter(row => {
-      // D5: corpus-level text search on the full atomKey string (covers subject, predicate, args)
-      if (qLower && !row.atomKey.toLowerCase().includes(qLower)) {
+      // D5: corpus-level text search on displayLabel + full atomKey
+      if (qLower) {
+        const hay = `${row.displayLabel || ''} ${row.atomKey || ''}`.toLowerCase();
+        if (!hay.includes(qLower)) return false;
+      }
+      if (this.selectedPredicate) {
+        const key = (row.atomKey || '').replace(/^derived_/, '');
+        if (!key.startsWith(this.selectedPredicate + '(')) return false;
+      }
+      if (this.minUncertaintyClient != null && (row.uncertainty == null || row.uncertainty < this.minUncertaintyClient)) {
+        return false;
+      }
+      if (this.maxExpectationClient != null && (row.expectation == null || row.expectation >= this.maxExpectationClient)) {
         return false;
       }
       // D4: basisType multi-select filter

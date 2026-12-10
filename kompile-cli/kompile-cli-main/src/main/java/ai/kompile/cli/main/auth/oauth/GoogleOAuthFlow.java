@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -19,15 +20,17 @@ import java.util.Map;
  * Google OAuth for Kompile-managed local crawls (Gmail, Drive, Docs, Workspace).
  *
  * <p>Browser PKCE with {@code access_type=offline} and {@code prompt=consent} so the
- * stored credential carries a refresh token. Google desktop/loopback clients do not use
- * a client secret, but a registered Google Cloud OAuth client id is required; supply it
- * with {@code KOMPILE_GOOGLE_CLIENT_ID}. Scopes mirror the app-side
+ * stored credential carries a refresh token. Google Cloud "Desktop app" OAuth clients
+ * require both a client id and client secret at token exchange and refresh; store them in
+ * {@code ~/.kompile/config/oauth-clients.json} (or set {@code KOMPILE_GOOGLE_CLIENT_ID}
+ * / {@code KOMPILE_GOOGLE_CLIENT_SECRET}). Scopes mirror the app-side
  * {@code GoogleOAuthHandler} defaults (drive/gmail read + profile) so a locally stored
  * credential grants the same read surface as a server-side connection.</p>
  */
 public final class GoogleOAuthFlow implements OAuthProviderFlow {
     static final String PROVIDER_ID = "google";
     static final String CLIENT_ID_ENV = "KOMPILE_GOOGLE_CLIENT_ID";
+    static final String CLIENT_SECRET_ENV = "KOMPILE_GOOGLE_CLIENT_SECRET";
 
     private static final String AUTHORIZATION_ENDPOINT =
             "https://accounts.google.com/o/oauth2/v2/auth";
@@ -45,19 +48,26 @@ public final class GoogleOAuthFlow implements OAuthProviderFlow {
 
     private final OAuthSupport.HttpTransport http;
     private final String configuredClientId;
+    private final String configuredClientSecret;
 
     public GoogleOAuthFlow() {
-        this(OAuthSupport.defaultTransport(), null);
+        this(OAuthSupport.defaultTransport(), null, null);
     }
 
     GoogleOAuthFlow(OAuthSupport.HttpTransport http) {
-        this(http, null);
+        this(http, null, null);
     }
 
     /** Test/distribution hook: pins the client id instead of reading the environment. */
     GoogleOAuthFlow(OAuthSupport.HttpTransport http, String configuredClientId) {
+        this(http, configuredClientId, null);
+    }
+
+    /** Test/distribution hook: pins both client id and client secret. */
+    GoogleOAuthFlow(OAuthSupport.HttpTransport http, String configuredClientId, String configuredClientSecret) {
         this.http = http;
         this.configuredClientId = configuredClientId;
+        this.configuredClientSecret = configuredClientSecret;
     }
 
     @Override
@@ -161,12 +171,17 @@ public final class GoogleOAuthFlow implements OAuthProviderFlow {
             if (authorization.code() == null || authorization.code().isBlank()) {
                 throw new IOException("Google login returned no authorization code" + SCOPE_HINT);
             }
-            return requestToken(Map.of(
-                    "grant_type", "authorization_code",
-                    "client_id", clientId,
-                    "code", authorization.code(),
-                    "code_verifier", pkce.verifier(),
-                    "redirect_uri", redirectForExchange(callbackUri)), null);
+            Map<String, String> fields = new LinkedHashMap<>();
+            fields.put("grant_type", "authorization_code");
+            fields.put("client_id", clientId);
+            String clientSecret = optionalClientSecret();
+            if (clientSecret != null) {
+                fields.put("client_secret", clientSecret);
+            }
+            fields.put("code", authorization.code());
+            fields.put("code_verifier", pkce.verifier());
+            fields.put("redirect_uri", redirectForExchange(callbackUri));
+            return requestToken(fields, null);
         } finally {
             if (callback != null) {
                 callback.close();
@@ -181,10 +196,15 @@ public final class GoogleOAuthFlow implements OAuthProviderFlow {
         if (clientId == null || clientId.isBlank()) {
             clientId = clientId();
         }
-        return requestToken(Map.of(
-                "grant_type", "refresh_token",
-                "client_id", clientId,
-                "refresh_token", credential.getRefresh()), credential);
+        Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("grant_type", "refresh_token");
+        fields.put("client_id", clientId);
+        String clientSecret = optionalClientSecret();
+        if (clientSecret != null) {
+            fields.put("client_secret", clientSecret);
+        }
+        fields.put("refresh_token", credential.getRefresh());
+        return requestToken(fields, credential);
     }
 
     @Override
@@ -222,7 +242,19 @@ public final class GoogleOAuthFlow implements OAuthProviderFlow {
                         "Accept", "application/json",
                         "Content-Type", "application/x-www-form-urlencoded"),
                 OAuthSupport.form(fields)));
-        OAuthSupport.requireSuccess(response, "Google OAuth token request");
+        try {
+            OAuthSupport.requireSuccess(response, "Google OAuth token request");
+        } catch (IOException failure) {
+            String message = failure.getMessage();
+            if (message != null && message.contains("client_secret")) {
+                throw new IOException(
+                        "Google Cloud Desktop OAuth clients require a Client Secret at token exchange. "
+                                + "Paste your Google OAuth Client Secret in Kompile Integrations (OAuth App Registration) "
+                                + "and sign in again. (" + message + ")",
+                        failure);
+            }
+            throw failure;
+        }
         JsonNode body = OAuthSupport.json(response, "Google OAuth token request");
         String refreshToken = OAuthSupport.optionalText(body, "refresh_token");
         if (refreshToken == null && previous != null) {
@@ -257,6 +289,22 @@ public final class GoogleOAuthFlow implements OAuthProviderFlow {
                     + "type 'Desktop app'; loopback redirect http://127.0.0.1 is allowed automatically).");
         }
         return configured.trim();
+    }
+
+    private String optionalClientSecret() {
+        if (configuredClientSecret != null && !configuredClientSecret.isBlank()) {
+            return configuredClientSecret.trim();
+        }
+        if (configuredClientId != null && !configuredClientId.isBlank()) {
+            // Tests injecting only a synthetic clientId should not pick up host store/env secrets.
+            return null;
+        }
+        String stored = storedClientField("clientSecret");
+        if (stored != null && !stored.isBlank()) {
+            return stored.trim();
+        }
+        String configured = System.getenv(CLIENT_SECRET_ENV);
+        return configured != null && !configured.isBlank() ? configured.trim() : null;
     }
 
     /** Reads one field from the local oauth-clients store; absent store yields null. */

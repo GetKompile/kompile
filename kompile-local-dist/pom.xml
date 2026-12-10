@@ -68,7 +68,7 @@
         <!-- app-main currently owns only the dedicated VLM native entrypoint. -->
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-main</artifactId>
+            <artifactId>kompile-app-admin</artifactId>
             <version>${project.version}</version>
             <optional>true</optional>
         </dependency>

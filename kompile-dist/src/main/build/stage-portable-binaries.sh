@@ -86,7 +86,7 @@ stage_binary "kompile-cli/kompile-model-cli/target/kompile-model" "kompile-model
 stage_binary "kompile-cli/kompile-component-cli/target/kompile-component" "kompile-component" true
 # Model-free remote request CLI: required alongside its sibling CLIs.
 stage_binary "kompile-cli/kompile-cli-remote/target/kompile-remote" "kompile-remote" true
-stage_binary "kompile-app/kompile-app-parent/kompile-app-main/target/kompile-app" "kompile-server" true
+stage_binary "kompile-app/kompile-app-parent/kompile-app-admin/target/kompile-app" "kompile-server" true
 
 # Local MCP runtime artifacts are native-only. Fail assembly early rather than
 # silently crossing into a JVM/server path.
@@ -95,12 +95,12 @@ stage_binary "kompile-app/kompile-app-parent/kompile-app-subprocess/kompile-app-
 stage_binary "kompile-app/kompile-data/kompile-pipelines/kompile-pipeline-serving/target/kompile-pipeline-serving" "kompile-pipeline-serving" true
 
 # Non-MCP product images remain optional.
-stage_binary "kompile-app/kompile-app-parent/kompile-app-main/target/kompile-training" "kompile-training" false
+stage_binary "kompile-app/kompile-app-parent/kompile-app-admin/target/kompile-training" "kompile-training" false
 stage_binary "kompile-app/kompile-app-parent/kompile-app-chat/target/kompile-chat" "kompile-chat" false
 stage_binary "kompile-app/kompile-app-parent/kompile-app-crawl-manager/target/kompile-crawl-manager" "kompile-crawl-manager" false
 stage_binary "kompile-app/kompile-app-parent/kompile-app-lite/target/kompile-app-lite" "kompile-app-lite" false
 
-stage_shims "kompile-app/kompile-app-parent/kompile-app-main/target"
+stage_shims "kompile-app/kompile-app-parent/kompile-app-admin/target"
 stage_shims "kompile-app/kompile-models/kompile-model-staging/target"
 stage_shims "kompile-app/kompile-app-parent/kompile-app-subprocess/kompile-app-subprocess-serving/target"
 stage_shims "kompile-app/kompile-data/kompile-pipelines/kompile-pipeline-serving/target"

@@ -140,7 +140,7 @@ fi
 if [ -z "${VARIANT}" ]; then
     echo "Usage: $0 <variant> [options]"
     echo ""
-    echo "Variants: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+    echo "Variants: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, coding-tools, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
     exit 1
 fi
 
@@ -176,7 +176,7 @@ esac
 # --jars-only) produces platform-specific GraalVM native images plus JVM JAR fallbacks.
 if [ -n "${PLATFORM_OVERRIDE}" ]; then
     PLATFORM="${PLATFORM_OVERRIDE}"
-elif [ "${VARIANT}" = "contextual-intelligence" ]; then
+elif [ "${VARIANT}" = "contextual-intelligence" ] || [ "${VARIANT}" = "coding-tools" ]; then
     PLATFORM="any"
 elif [ "${VARIANT}" = "cli-harness" ] && [ "${JARS_ONLY}" = true ]; then
     PLATFORM="any"
@@ -204,7 +204,7 @@ echo ""
 
 # What to build for each variant
 CLI_NATIVE=true            # Native CLI unless --jars-only selects the JVM tier
-APP_NATIVE=false           # kompile-app-main native
+APP_NATIVE=false           # kompile-app-admin native (optional admin console)
 STAGING_NATIVE=false       # kompile-model-staging native
 LOCAL_RUNTIME=false        # request-scoped model/pipeline serving artifacts
 SERVER_JARS_ONLY=false     # package service JARs instead of service images
@@ -217,6 +217,7 @@ CHAT_HARNESS_JAR=false     # lib/kompile-chat-harness.jar (slim Angular chat web
 CHAT_HARNESS_NATIVE=false  # bin/kompile-chat GraalVM native image from kompile-app-chat-harness
 LOCAL_RUNTIME_COMPANION=false # lib/kompile-local-runtime.jar companion overlay archive
 CONTEXTUAL_INTELLIGENCE_COMPANION=false # lib/kompile-contextual-intelligence.jar companion overlay archive
+CODING_TOOLS_COMPANION=false            # lib/kompile-coding-tools.jar companion overlay archive
 CRAWL_MANAGER_COMPANION=false # lib/kompile-crawl-manager.jar companion overlay archive
 MODEL_STAGING_COMPANION=false # lib/kompile-model-staging.jar companion overlay archive
 PIPELINE_SERVING_COMPANION=false # lib/kompile-pipeline-serving.jar companion overlay archive
@@ -296,6 +297,21 @@ case "${VARIANT}" in
         INCLUDE_PRODUCT_EXTRAS=false
         CHAT_JAR=false
         CONTEXTUAL_INTELLIGENCE_COMPANION=true
+        COMPANION_OVERLAY=true
+        ;;
+    coding-tools)
+        # Downloadable backend-agnostic Coding Tools companion overlay (:8084) alongside the slim
+        # web harness: supplies lib/kompile-coding-tools.jar + bin/kompile-coding-tools
+        # (GitHub-like PR/diff/draft browser & reviewer, conversation diffs, Git history, Code Index).
+        JARS_ONLY=true
+        CLI_NATIVE=false
+        APP_NATIVE=false
+        STAGING_NATIVE=false
+        BUNDLE_RUNTIME=false
+        INCLUDE_CLI_JAR=false
+        INCLUDE_PRODUCT_EXTRAS=false
+        CHAT_JAR=false
+        CODING_TOOLS_COMPANION=true
         COMPANION_OVERLAY=true
         ;;
     crawl-manager)
@@ -428,7 +444,7 @@ case "${VARIANT}" in
         ;;
     *)
         echo "Unknown variant: ${VARIANT}" >&2
-        echo "Valid: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
+        echo "Valid: cli-only, cli-harness, cli-remote, local-runtime, contextual-intelligence, coding-tools, crawl-manager, model-staging, pipeline-serving, local, full, hosted, cpu-intel, cpu-arm, cuda, amd-zluda" >&2
         exit 1
         ;;
 esac
@@ -659,6 +675,12 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
             JAVA_BUILD_ALSO_MAKE=true
             BUILD_CMD+=("-Dkompile.skip.nd4j.backend=true")
             ;;
+        coding-tools)
+            # Backend-agnostic Coding Tools companion webapp (:8084).
+            JAVA_BUILD_MODULES=":kompile-app-coding-tools"
+            JAVA_BUILD_ALSO_MAKE=true
+            BUILD_CMD+=("-Dkompile.skip.nd4j.backend=true")
+            ;;
         crawl-manager)
             # Standalone Crawl Manager webapp (:8082): crawls, ingest, indexing, note sync.
             JAVA_BUILD_MODULES=":kompile-app-crawl-manager"
@@ -686,7 +708,7 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
             # the combined staging REST/CLI application is intentionally excluded.
             # Upstream Kompile/DL4J artifacts must already be installed; do not widen
             # this focused build with Maven's also-make reactor expansion.
-            JAVA_BUILD_MODULES=":kompile-cli-main,:kompile-model-cli,:kompile-agent-cli,:kompile-app-subprocess-serving,:kompile-pipeline-serving,:kompile-app-main"
+            JAVA_BUILD_MODULES=":kompile-cli-main,:kompile-model-cli,:kompile-agent-cli,:kompile-app-subprocess-serving,:kompile-pipeline-serving,:kompile-app-admin"
             if [ "${JARS_ONLY}" = true ]; then
                 JAVA_BUILD_MODULES+=",:kompile-app-cli,:kompile-component-cli"
             fi
@@ -695,7 +717,7 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
             # Product distributions build only the leaf artifacts they package. Maven
             # supplies their dependency closure; unrelated root siblings such as
             # kompile-chat-local and kompile-e2e-tests must never enter this reactor.
-            JAVA_BUILD_MODULES=":kompile-cli-main,:kompile-agent-cli,:kompile-app-cli,:kompile-model-cli,:kompile-component-cli,:kompile-app-main,:kompile-app-chat,:kompile-app-crawl-manager,:kompile-model-staging,:kompile-app-subprocess-serving,:kompile-pipeline-serving,:kompile-compute-graph-scripting,:kompile-app-lite,:kompile-sdk-serving"
+            JAVA_BUILD_MODULES=":kompile-cli-main,:kompile-agent-cli,:kompile-app-cli,:kompile-model-cli,:kompile-component-cli,:kompile-app-admin,:kompile-app-chat,:kompile-app-crawl-manager,:kompile-model-staging,:kompile-app-subprocess-serving,:kompile-pipeline-serving,:kompile-compute-graph-scripting,:kompile-app-lite,:kompile-sdk-serving"
             JAVA_BUILD_ALSO_MAKE=true
             ;;
     esac
@@ -776,7 +798,7 @@ if [ "${SKIP_JAVA_BUILD}" = true ] \
         && { [ "${JARS_ONLY}" = true ] || [ "${SERVER_JARS_ONLY}" = true ]; } \
         && [ "${APP_NATIVE}" = true ]; then
     # Check if exec JARs already exist
-    APP_EXEC_JAR=$(ls kompile-app/kompile-app-parent/kompile-app-main/target/*-exec.jar 2>/dev/null | head -1)
+    APP_EXEC_JAR=$(ls kompile-app/kompile-app-parent/kompile-app-admin/target/*-exec.jar 2>/dev/null | head -1)
     CHAT_EXEC_JAR=$(ls kompile-app/kompile-app-parent/kompile-app-chat/target/*-exec.jar 2>/dev/null | head -1)
     CRAWL_MGR_EXEC_JAR=$(ls kompile-app/kompile-app-parent/kompile-app-crawl-manager/target/*-exec.jar 2>/dev/null | head -1)
 
@@ -794,7 +816,7 @@ if [ "${SKIP_JAVA_BUILD}" = true ] \
         fi
     }
 
-    invalidate_exec_jar_if_backend_mismatch APP_EXEC_JAR kompile-app-main
+    invalidate_exec_jar_if_backend_mismatch APP_EXEC_JAR kompile-app-admin
     invalidate_exec_jar_if_backend_mismatch CHAT_EXEC_JAR kompile-app-chat
     invalidate_exec_jar_if_backend_mismatch CRAWL_MGR_EXEC_JAR kompile-app-crawl-manager
 
@@ -806,13 +828,13 @@ if [ "${SKIP_JAVA_BUILD}" = true ] \
     fi
 
     if [ -z "${APP_EXEC_JAR}" ]; then
-        echo "  kompile-app-main: building exec JAR..."
+        echo "  kompile-app-admin: building exec JAR..."
         (
-            cd kompile-app/kompile-app-parent/kompile-app-main
+            cd kompile-app/kompile-app-parent/kompile-app-admin
             "${MVN}" package -DskipTests -Dkompile.uber "${MAVEN_BUILD_ARGS[@]}" \
-                2>&1 | tee /tmp/kompile-app-main-jar.log
+                2>&1 | tee /tmp/kompile-app-admin-jar.log
         )
-        echo "  ✓ kompile-app-main exec JAR built"
+        echo "  ✓ kompile-app-admin exec JAR built"
     fi
 
     # The persona apps emit their exec jar on every build (no -Dkompile.uber).
@@ -1000,12 +1022,12 @@ if [ "${SKIP_NATIVE}" = false ]; then
 
     # App main native
     if [ "${APP_NATIVE}" = true ] && [ "${SERVER_JARS_ONLY}" = false ]; then
-        echo "  kompile-app-main: building native image..."
+        echo "  kompile-app-admin: building native image..."
         (
-            cd kompile-app/kompile-app-parent/kompile-app-main
+            cd kompile-app/kompile-app-parent/kompile-app-admin
             # -Dkompile.uber also produces the exec jar alongside the native build
             "${MVN}" package "${NATIVE_BUILD_FLAG}" -Dkompile.uber -DskipTests "${MAVEN_BUILD_ARGS[@]}" \
-                2>&1 | tee /tmp/kompile-app-main-native.log
+                2>&1 | tee /tmp/kompile-app-admin-native.log
         ) &
         PIDS+=($!)
         throttle_native_build
@@ -1366,7 +1388,68 @@ fi
 exec "${JAVA_BIN}" "${LOADER_ARG[@]}" ${KOMPILE_CI_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
 CIEOF
     chmod +x "${DIST_DIR}/bin/kompile-contextual-intelligence"
-    echo "  bin/kompile-contextual-intelligence (PropertiesLauncher wrapper)"
+    cat > "${DIST_DIR}/bin/kompile-contextual-intelligence.cmd" << 'CICMDEOF'
+@echo off
+setlocal
+set "INSTALL_DIR=%~dp0.."
+set "APP_JAR=%INSTALL_DIR%\lib\kompile-contextual-intelligence.jar"
+if not exist "%APP_JAR%" (
+  echo ERROR: %APP_JAR% not found. Install with: kompile install contextual-intelligence 1>&2
+  exit /b 1
+)
+set "JAVA_BIN=java"
+if defined JAVA_HOME set "JAVA_BIN=%JAVA_HOME%\bin\java.exe"
+if not defined KOMPILE_DIST_HOME set "KOMPILE_DIST_HOME=%INSTALL_DIR%"
+set "LOADER_ARG="
+if exist "%INSTALL_DIR%\lib\kompile-local-runtime.jar" set "LOADER_ARG=-Dloader.path=%INSTALL_DIR%\lib\kompile-local-runtime.jar"
+"%JAVA_BIN%" %LOADER_ARG% %KOMPILE_CI_JVM_OPTS% -jar "%APP_JAR%" %*
+CICMDEOF
+    echo "  bin/kompile-contextual-intelligence + .cmd (PropertiesLauncher wrapper)"
+fi
+if [ "${CODING_TOOLS_COMPANION}" = true ]; then
+    CT_EXEC_JAR="kompile-app/kompile-app-parent/kompile-app-coding-tools/target/kompile-app-coding-tools-${VERSION}-exec.jar"
+    if [ ! -f "${CT_EXEC_JAR}" ]; then
+        CT_EXEC_JAR=$(find kompile-app/kompile-app-parent/kompile-app-coding-tools/target -maxdepth 1 \
+            -name '*-exec.jar' -print -quit 2>/dev/null || true)
+    fi
+    if [ -n "${CT_EXEC_JAR}" ] && [ -f "${CT_EXEC_JAR}" ]; then
+        cp "${CT_EXEC_JAR}" "${DIST_DIR}/lib/kompile-coding-tools.jar"
+        echo "  lib/kompile-coding-tools.jar ($(du -h "${CT_EXEC_JAR}" | cut -f1))"
+    else
+        echo "  ERROR: coding-tools companion requires kompile-app-coding-tools-*-exec.jar" >&2
+        exit 1
+    fi
+    cat > "${DIST_DIR}/bin/kompile-coding-tools" << 'CTEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-coding-tools.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install coding-tools" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+exec "${JAVA_BIN}" ${KOMPILE_CODING_TOOLS_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+CTEOF
+    chmod +x "${DIST_DIR}/bin/kompile-coding-tools"
+    cat > "${DIST_DIR}/bin/kompile-coding-tools.cmd" << 'CTCMDEOF'
+@echo off
+setlocal
+set "INSTALL_DIR=%~dp0.."
+set "APP_JAR=%INSTALL_DIR%\lib\kompile-coding-tools.jar"
+if not exist "%APP_JAR%" (
+  echo ERROR: %APP_JAR% not found. Install with: kompile install coding-tools 1>&2
+  exit /b 1
+)
+set "JAVA_BIN=java"
+if defined JAVA_HOME set "JAVA_BIN=%JAVA_HOME%\bin\java.exe"
+if not defined KOMPILE_DIST_HOME set "KOMPILE_DIST_HOME=%INSTALL_DIR%"
+"%JAVA_BIN%" %KOMPILE_CODING_TOOLS_JVM_OPTS% -jar "%APP_JAR%" %*
+CTCMDEOF
+    echo "  bin/kompile-coding-tools + .cmd"
 fi
 if [ "${CRAWL_MANAGER_COMPANION}" = true ]; then
     CM_EXEC_JAR="kompile-app/kompile-app-parent/kompile-app-crawl-manager/target/kompile-app-crawl-manager-${VERSION}-exec.jar"
@@ -1397,7 +1480,21 @@ export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
 exec "${JAVA_BIN}" ${KOMPILE_CRAWL_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
 CMEOF
     chmod +x "${DIST_DIR}/bin/kompile-crawl-manager"
-    echo "  bin/kompile-crawl-manager (JVM launcher)"
+    cat > "${DIST_DIR}/bin/kompile-crawl-manager.cmd" << 'CMCMDEOF'
+@echo off
+setlocal
+set "INSTALL_DIR=%~dp0.."
+set "APP_JAR=%INSTALL_DIR%\lib\kompile-crawl-manager.jar"
+if not exist "%APP_JAR%" (
+  echo ERROR: %APP_JAR% not found. Install with: kompile install crawl-manager 1>&2
+  exit /b 1
+)
+set "JAVA_BIN=java"
+if defined JAVA_HOME set "JAVA_BIN=%JAVA_HOME%\bin\java.exe"
+if not defined KOMPILE_DIST_HOME set "KOMPILE_DIST_HOME=%INSTALL_DIR%"
+"%JAVA_BIN%" %KOMPILE_CRAWL_JVM_OPTS% -jar "%APP_JAR%" %*
+CMCMDEOF
+    echo "  bin/kompile-crawl-manager + .cmd (JVM launcher)"
 fi
 if [ "${MODEL_STAGING_COMPANION}" = true ]; then
     MS_EXEC_JAR="kompile-app/kompile-models/kompile-model-staging/target/kompile-model-staging-${VERSION}-exec.jar"
@@ -1428,7 +1525,21 @@ export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
 exec "${JAVA_BIN}" ${KOMPILE_STAGING_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
 MSEOF
     chmod +x "${DIST_DIR}/bin/kompile-model-staging"
-    echo "  bin/kompile-model-staging (JVM launcher)"
+    cat > "${DIST_DIR}/bin/kompile-model-staging.cmd" << 'MSCMDEOF'
+@echo off
+setlocal
+set "INSTALL_DIR=%~dp0.."
+set "APP_JAR=%INSTALL_DIR%\lib\kompile-model-staging.jar"
+if not exist "%APP_JAR%" (
+  echo ERROR: %APP_JAR% not found. Install with: kompile install model-staging 1>&2
+  exit /b 1
+)
+set "JAVA_BIN=java"
+if defined JAVA_HOME set "JAVA_BIN=%JAVA_HOME%\bin\java.exe"
+if not defined KOMPILE_DIST_HOME set "KOMPILE_DIST_HOME=%INSTALL_DIR%"
+"%JAVA_BIN%" %KOMPILE_STAGING_JVM_OPTS% -jar "%APP_JAR%" %*
+MSCMDEOF
+    echo "  bin/kompile-model-staging + .cmd (JVM launcher)"
 fi
 if [ "${PIPELINE_SERVING_COMPANION}" = true ]; then
     PS_EXEC_JAR="kompile-app/kompile-data/kompile-pipelines/kompile-pipeline-serving/target/kompile-pipeline-serving-${VERSION}-exec.jar"
@@ -1459,7 +1570,21 @@ export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
 exec "${JAVA_BIN}" ${KOMPILE_PIPELINE_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
 PSEOF
     chmod +x "${DIST_DIR}/bin/kompile-pipeline-serving"
-    echo "  bin/kompile-pipeline-serving (JVM launcher)"
+    cat > "${DIST_DIR}/bin/kompile-pipeline-serving.cmd" << 'PSCMDEOF'
+@echo off
+setlocal
+set "INSTALL_DIR=%~dp0.."
+set "APP_JAR=%INSTALL_DIR%\lib\kompile-pipeline-serving.jar"
+if not exist "%APP_JAR%" (
+  echo ERROR: %APP_JAR% not found. Install with: kompile install pipeline-serving 1>&2
+  exit /b 1
+)
+set "JAVA_BIN=java"
+if defined JAVA_HOME set "JAVA_BIN=%JAVA_HOME%\bin\java.exe"
+if not defined KOMPILE_DIST_HOME set "KOMPILE_DIST_HOME=%INSTALL_DIR%"
+"%JAVA_BIN%" %KOMPILE_PIPELINE_JVM_OPTS% -jar "%APP_JAR%" %*
+PSCMDEOF
+    echo "  bin/kompile-pipeline-serving + .cmd (JVM launcher)"
 fi
 if [ "${CLI_NATIVE}" = false ] && [ "${VARIANT}" != "cli-remote" ] && [ "${COMPANION_OVERLAY}" != true ] && [ ! -f "${DIST_DIR}/lib/kompile-cli.jar" ]; then
     echo "  ERROR: JVM distribution requires lib/kompile-cli.jar" >&2
@@ -1519,21 +1644,22 @@ if [ "${JARS_ONLY}" = true ] && [ "${COMPANION_OVERLAY}" != true ]; then
     fi
 fi
 
-# Copy app-main (native binary: bin/kompile-server; back-compat symlink: bin/kompile-app-main)
+# Copy app-admin (native binary: bin/kompile-server; symlinks: bin/kompile-app-admin, bin/kompile-app-main)
 if [ "${APP_NATIVE}" = true ]; then
-    APP_BIN="kompile-app/kompile-app-parent/kompile-app-main/target/kompile-app"
-    APP_EXEC_JAR_PATH="kompile-app/kompile-app-parent/kompile-app-main/target/kompile-app-main-${VERSION}-exec.jar"
+    APP_BIN="kompile-app/kompile-app-parent/kompile-app-admin/target/kompile-app"
+    APP_EXEC_JAR_PATH="kompile-app/kompile-app-parent/kompile-app-admin/target/kompile-app-admin-${VERSION}-exec.jar"
     if [ "${JARS_ONLY}" = false ] && [ "${SERVER_JARS_ONLY}" = false ] && [ -f "${APP_BIN}" ]; then
         cp "${APP_BIN}" "${DIST_DIR}/bin/kompile-server"
         chmod +x "${DIST_DIR}/bin/kompile-server"
         normalize_elf_portability "${DIST_DIR}/bin/kompile-server"
-        # Back-compat symlink
+        # Back-compat symlinks
+        ln -sf kompile-server "${DIST_DIR}/bin/kompile-app-admin"
         ln -sf kompile-server "${DIST_DIR}/bin/kompile-app-main"
-        echo "  bin/kompile-server ($(du -h "${APP_BIN}" | cut -f1)) + bin/kompile-app-main symlink"
+        echo "  bin/kompile-server ($(du -h "${APP_BIN}" | cut -f1)) + bin/kompile-app-admin & bin/kompile-app-main symlinks"
         # GraalVM-emitted JDK shim libraries are side-loaded with every other native
         # dependency. The canonical $ORIGIN/../lib RPATH also works for direct MCP launches.
         SHIM_COUNT=0
-        for shim in kompile-app/kompile-app-parent/kompile-app-main/target/lib*.so; do
+        for shim in kompile-app/kompile-app-parent/kompile-app-admin/target/lib*.so; do
             [ -f "${shim}" ] || continue
             cp -an "${shim}" "${DIST_DIR}/lib/" 2>/dev/null || true
             SHIM_COUNT=$((SHIM_COUNT + 1))
@@ -1548,12 +1674,12 @@ if [ "${APP_NATIVE}" = true ]; then
         echo "  lib/kompile-server.jar ($(du -h "${APP_EXEC_JAR_PATH}" | cut -f1))"
     else
         # Fallback: try glob in case version differs
-        APP_EXEC_GLOB=$(ls kompile-app/kompile-app-parent/kompile-app-main/target/*-exec.jar 2>/dev/null | head -1)
+        APP_EXEC_GLOB=$(ls kompile-app/kompile-app-parent/kompile-app-admin/target/*-exec.jar 2>/dev/null | head -1)
         if [ -n "${APP_EXEC_GLOB}" ]; then
             cp "${APP_EXEC_GLOB}" "${DIST_DIR}/lib/kompile-server.jar"
             echo "  lib/kompile-server.jar ($(du -h "${APP_EXEC_GLOB}" | cut -f1)) [fallback: JAR]"
         else
-            echo "  WARN: kompile-app-main exec jar not found — lib/kompile-server.jar will be absent (build with -Dkompile.uber)"
+            echo "  WARN: kompile-app-admin exec jar not found — lib/kompile-server.jar will be absent (build with -Dkompile.uber)"
         fi
     fi
 
@@ -1944,7 +2070,7 @@ if [ "${WHEEL_FOUND}" = false ]; then
 fi
 
 # Default application configuration → conf/  (matches dist.xml conf/ fileSet)
-CONF_SRC="kompile-app/kompile-app-parent/kompile-app-main/src/main/resources"
+CONF_SRC="kompile-app/kompile-app-parent/kompile-app-admin/src/main/resources"
 if [ -d "${CONF_SRC}" ]; then
     mkdir -p "${DIST_DIR}/conf"
     CONF_COUNT=0
@@ -1963,7 +2089,7 @@ if [ -d "${CONF_SRC}" ]; then
         echo "  SKIP: no application.properties/log4j2 files found under ${CONF_SRC}"
     fi
 else
-    echo "  SKIP: ${CONF_SRC} not found (kompile-app-main not checked out)"
+    echo "  SKIP: ${CONF_SRC} not found (kompile-app-admin not checked out)"
 fi
 
 # Copy extra CLI binaries only for native distributions. The JVM tier uses the
@@ -2055,7 +2181,7 @@ fi
 # JavaCPP's platform directory convention.  The distribution boundary must be
 # strict, though: flattening every platform into lib/ lets foreign libraries and
 # stale CPU flavors overwrite the requested target by basename.
-APP_NATIVE_LIBS="kompile-app/kompile-app-parent/kompile-app-main/target/native-libs"
+APP_NATIVE_LIBS="kompile-app/kompile-app-parent/kompile-app-admin/target/native-libs"
 if [ "${HARNESS_CLI}" = true ]; then
     CLI_NATIVE_LIBS="kompile-cli/kompile-cli-harness/target/native-libs"
 else
@@ -2220,6 +2346,7 @@ cat > "${DIST_DIR}/.dist-info.json" << EOF
     "cli": $(component_forms kompile kompile-cli.jar),
     "local-runtime": $(component_forms kompile-local-runtime kompile-local-runtime.jar),
     "contextual-intelligence": $(component_forms kompile-contextual-intelligence kompile-contextual-intelligence.jar),
+    "coding-tools": $(component_forms kompile-coding-tools kompile-coding-tools.jar),
     "remote-cli": $(component_forms kompile-remote kompile-remote.jar),
     "agent-cli": $(component_forms kompile-agent kompile-agent.jar),
     "model-cli": $(component_forms kompile-model kompile-model.jar),

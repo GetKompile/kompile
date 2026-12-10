@@ -29,6 +29,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -136,6 +137,9 @@ public final class ScriptTool implements CliTool {
         } catch (IOException unreadable) {
             return ToolResult.error("Could not read script source '" + name + "': " + unreadable.getMessage());
         }
+        String desc = params.path("description").asText("").trim();
+        String title = desc.isEmpty() ? "script: " + name : desc;
+
         String contentHash = VerificationLedger.hashScriptContent(scriptContent);
         boolean noCache = params.path("no_cache").asBoolean(false);
         if (config.cachesResults() && !noCache) {
@@ -143,11 +147,18 @@ public final class ScriptTool implements CliTool {
             VerificationLedger.Cached cached = VerificationLedger.lookup(
                     workDir, name, contentHash, args, fileInputs, VerificationLedger.DEFAULT_TTL_SECONDS);
             if (cached.hit()) {
+                String runId = saveRunRecord(
+                        workDir, context.getSessionId(), ref, args, desc,
+                        "cached", 0, 0L, true, cached.priorRuns(), cached.ageSeconds(),
+                        cached.output(), false);
                 Map<String, Object> cachedMeta = new LinkedHashMap<>();
                 cachedMeta.put("cached", true);
                 cachedMeta.put("priorRuns", cached.priorRuns());
                 cachedMeta.put("ageSeconds", cached.ageSeconds());
                 cachedMeta.put("script", name);
+                if (runId != null) {
+                    cachedMeta.put("runId", runId);
+                }
                 return ToolResult.success("script: " + name + " [cached]",
                         VerificationLedger.marker(cached) + "\n\n" + cached.output(), cachedMeta);
             }
@@ -156,12 +167,26 @@ public final class ScriptTool implements CliTool {
         String command = buildCommand(config.interpreter(), ref.scriptFile().toString(), args);
         Consumer<String> liveOutput = context.getOutputConsumer();
 
-        String desc = params.path("description").asText("");
-        String title = desc.isEmpty() ? "script: " + name : desc;
-
         ProcessManager.ProcessResult result = ProcessManager.executeInterruptibly(
                 command, workDir, timeout * 1000, context::isAborted, liveOutput,
                 SessionTmpPaths.tmpEnvironment(context.getSessionId()));
+
+        String status;
+        if (result.isAborted()) {
+            status = "aborted";
+        } else if (result.isTimedOut()) {
+            status = "timed_out";
+        } else if (result.getExitCode() != 0) {
+            status = "failed";
+        } else {
+            status = "success";
+        }
+
+        String output = result.getOutput();
+        String runId = saveRunRecord(
+                workDir, context.getSessionId(), ref, args, desc,
+                status, result.getExitCode(), result.getDurationMs(), false, null, null,
+                output, result.isOutputTruncated());
 
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("exitCode", result.getExitCode());
@@ -169,8 +194,10 @@ public final class ScriptTool implements CliTool {
         meta.put("truncated", result.isOutputTruncated());
         meta.put("script", name);
         meta.put("interpreter", config.interpreter());
+        if (runId != null) {
+            meta.put("runId", runId);
+        }
 
-        String output = result.getOutput();
         if (config.cachesResults() && !noCache && !result.isAborted()
                 && !result.isTimedOut() && result.getExitCode() == 0) {
             VerificationLedger.record(workDir, name, contentHash, args,
@@ -228,6 +255,70 @@ public final class ScriptTool implements CliTool {
             }
         }
         return inputs;
+    }
+
+    private static String saveRunRecord(
+            Path workDir,
+            String sessionId,
+            ScriptRegistry.ScriptRef ref,
+            List<String> args,
+            String description,
+            String status,
+            int exitCode,
+            long durationMs,
+            boolean cached,
+            Integer priorRuns,
+            Long ageSeconds,
+            String output,
+            boolean truncated) {
+        try {
+            String runId = ScriptRunStore.newId();
+            Map<String, Object> revision = ScriptRunStore.revision(workDir);
+            Map<String, Object> record = new LinkedHashMap<>();
+            record.put("id", runId);
+            record.put("timestamp", Instant.now().toString());
+            record.put("scriptName", ref.config().name());
+            record.put("interpreter", ref.config().interpreter());
+            record.put("scope", ref.projectScope() ? "project" : "user");
+            record.put("scriptFile", ref.scriptFile().toString());
+            record.put("args", List.copyOf(args));
+            if (description != null && !description.isEmpty()) {
+                record.put("description", description);
+            } else if (ref.config().description() != null && !ref.config().description().isBlank()) {
+                record.put("description", ref.config().description());
+            }
+            if (sessionId != null && !sessionId.isBlank()) {
+                record.put("sessionId", sessionId);
+            }
+            record.put("source", cached ? "verification-ledger-hit" : "script-tool");
+            if (revision.get("commit") != null) {
+                record.put("commit", revision.get("commit"));
+                record.put("commitShort", revision.get("commitShort"));
+            }
+            if (revision.get("branch") != null) {
+                record.put("branch", revision.get("branch"));
+            }
+            record.put("exitCode", exitCode);
+            record.put("durationMs", durationMs);
+            record.put("status", status);
+            record.put("cached", cached);
+            if (priorRuns != null) {
+                record.put("priorRuns", priorRuns);
+            }
+            if (ageSeconds != null) {
+                record.put("ageSeconds", ageSeconds);
+            }
+            String safeOut = output == null ? "" : output;
+            record.put("outputChars", safeOut.length());
+            record.put("outputTruncated", truncated);
+            if (!safeOut.isEmpty()) {
+                record.put("outputPreview", ScriptRunStore.boundPreview(safeOut));
+            }
+            ScriptRunStore.save(workDir, record);
+            return runId;
+        } catch (IOException ignored) {
+            return null;
+        }
     }
 
     private static String shellQuote(String value) {

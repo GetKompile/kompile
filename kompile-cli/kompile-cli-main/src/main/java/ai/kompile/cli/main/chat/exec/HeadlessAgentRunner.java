@@ -852,6 +852,12 @@ public final class HeadlessAgentRunner {
                     : McpBundleToolLoader.loadProduct(productPolicy, toolRegistry, opts.sessionId());
             if (productPolicy != null) restoreProductConversation(loop, opts.sessionId());
             final String turnAgent = localAgent;
+            if (directClient != null) {
+                // Always bind the session's process manager so native CLIs (agy/claude) get this
+                // headless session's real sessionId / KOMPILE_TRANSCRIPT_ID instead of inheriting
+                // an unrelated parent process's transcript ID.
+                directClient.setClaudeTaskProcesses(processManager);
+            }
             if (webControls != null) {
                 // As in the CLI, processes owned by other sessions join the live activity panel.
                 sharedMirror = new SharedProcessMirror(processManager, coordinationManager, opts.sessionId());
@@ -860,9 +866,6 @@ public final class HeadlessAgentRunner {
                 sharedMirror.start();
                 webControls.setSharedProcesses(sharedMirror);
                 if (directClient != null) {
-                    // Claude Code's MCP server then registers as this session's child, so a monitored
-                    // process it launches wakes this run. Claude Code's own tasks show as panel rows.
-                    directClient.setClaudeTaskProcesses(processManager);
                     directClient.setClaudeInjectionListener(new DirectLlmClient.ClaudeInjectionListener() {
                         public void delivered(String id) { webControls.nativeInputDelivered(id); }
                         public void dropped(String id) { webControls.nativeInputDropped(id); }

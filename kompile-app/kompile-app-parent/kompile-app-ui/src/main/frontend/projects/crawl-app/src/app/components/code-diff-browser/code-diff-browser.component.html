@@ -238,15 +238,44 @@
         </app-diff-view>
       </div>
       <div class="compare-diff-col" *ngIf="selectedAgentChange">
-        <div class="diff-path agent-side"><mat-icon>smart_toy</mat-icon> {{ selectedAgentChange.agent }} · {{ selectedAgentChange.toolName }} · {{ getFileName(selectedAgentChange.filePath) }}</div>
-        <app-diff-view
-          [unifiedDiff]="selectedAgentChange.unifiedDiff"
-          [oldString]="selectedAgentChange.oldString"
-          [newString]="selectedAgentChange.newString"
-          [filePath]="selectedAgentChange.filePath"
-          [viewMode]="viewMode"
-          [showLineNumbers]="showLineNumbers">
-        </app-diff-view>
+        <div class="diff-path agent-side">
+          <mat-icon>smart_toy</mat-icon>
+          <span>{{ selectedAgentChange.agent }} · {{ selectedAgentChange.toolName }} · {{ getFileName(selectedAgentChange.filePath) }}</span>
+          <span class="diff-path-spacer"></span>
+          <button *ngIf="selectedAgentChange.sessionId"
+                  type="button"
+                  class="transcript-mini-btn"
+                  [class.active]="showTranscriptContext"
+                  (click)="showTranscriptContext = !showTranscriptContext"
+                  matTooltip="Toggle surrounding conversation transcript">
+            <mat-icon>forum</mat-icon>
+            {{ showTranscriptContext ? 'Hide Transcript' : 'Transcript' }}
+          </button>
+        </div>
+        <div class="session-diff-split" [class.with-transcript]="showTranscriptContext && selectedAgentChange.sessionId && !selectedGitChange">
+          <div class="session-diff-main">
+            <app-diff-view
+              [unifiedDiff]="selectedAgentChange.unifiedDiff"
+              [oldString]="selectedAgentChange.oldString"
+              [newString]="selectedAgentChange.newString"
+              [filePath]="selectedAgentChange.filePath"
+              [viewMode]="viewMode"
+              [showLineNumbers]="showLineNumbers">
+            </app-diff-view>
+          </div>
+          <aside *ngIf="showTranscriptContext && selectedAgentChange.sessionId" class="session-diff-transcript">
+            <app-transcript-context-pane
+              [entryId]="selectedAgentChange.id"
+              [sessionId]="selectedAgentChange.sessionId"
+              [timestamp]="selectedAgentChange.timestamp"
+              [filePath]="selectedAgentChange.filePath"
+              [source]="selectedAgentChange.source"
+              [conversationTitle]="selectedAgentChange.conversationTitle"
+              [highlightFilePath]="selectedAgentChange.filePath"
+              [compact]="true">
+            </app-transcript-context-pane>
+          </aside>
+        </div>
       </div>
     </div>
   </div>
@@ -342,15 +371,41 @@
             <div class="diff-path">
               <mat-icon>{{ getAgentIcon(selectedSessionDiff.agent) }}</mat-icon>
               <span>{{ selectedSessionDiff.filePath }}</span>
+              <span class="diff-path-spacer"></span>
+              <button *ngIf="selectedSessionDiff.sessionId"
+                      type="button"
+                      class="transcript-mini-btn"
+                      [class.active]="showTranscriptContext"
+                      (click)="showTranscriptContext = !showTranscriptContext"
+                      matTooltip="Toggle side-by-side surrounding conversation transcript">
+                <mat-icon>forum</mat-icon>
+                {{ showTranscriptContext ? 'Hide Transcript' : 'Transcript Context' }}
+              </button>
             </div>
-            <app-diff-view
-              [unifiedDiff]="selectedSessionDiff.unifiedDiff"
-              [oldString]="selectedSessionDiff.oldString"
-              [newString]="selectedSessionDiff.newString"
-              [filePath]="selectedSessionDiff.filePath"
-              [viewMode]="viewMode"
-              [showLineNumbers]="showLineNumbers">
-            </app-diff-view>
+            <div class="session-diff-split" [class.with-transcript]="showTranscriptContext && selectedSessionDiff.sessionId">
+              <div class="session-diff-main">
+                <app-diff-view
+                  [unifiedDiff]="selectedSessionDiff.unifiedDiff"
+                  [oldString]="selectedSessionDiff.oldString"
+                  [newString]="selectedSessionDiff.newString"
+                  [filePath]="selectedSessionDiff.filePath"
+                  [viewMode]="viewMode"
+                  [showLineNumbers]="showLineNumbers">
+                </app-diff-view>
+              </div>
+              <aside *ngIf="showTranscriptContext && selectedSessionDiff.sessionId" class="session-diff-transcript">
+                <app-transcript-context-pane
+                  [entryId]="selectedSessionDiff.id"
+                  [sessionId]="selectedSessionDiff.sessionId"
+                  [timestamp]="selectedSessionDiff.timestamp"
+                  [filePath]="selectedSessionDiff.filePath"
+                  [source]="selectedSessionDiff.source"
+                  [conversationTitle]="selectedSessionDiff.conversationTitle"
+                  [highlightFilePath]="selectedSessionDiff.filePath"
+                  [compact]="true">
+                </app-transcript-context-pane>
+              </aside>
+            </div>
           </div>
         </ng-container>
       </div>

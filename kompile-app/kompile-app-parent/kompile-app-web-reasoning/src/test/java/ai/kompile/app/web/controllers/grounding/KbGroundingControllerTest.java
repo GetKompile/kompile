@@ -790,6 +790,8 @@ class KbGroundingControllerTest {
             PredicatesResponse.PredicateEntry e = resp.getBody().predicates().get(0);
             assertNotNull(e.name());
             assertTrue(e.count() > 0);
+            assertEquals(2, e.arity());
+            assertEquals("trusts(A, B)", e.sampleAtom());
             // inferred is a boolean (no NPE)
             boolean ignored = e.inferred();
         }
@@ -914,6 +916,88 @@ class KbGroundingControllerTest {
                     new ClaimRequest("alice", "worksFor", "acme", 313L, null));
 
             assertEquals("works_for(alice, acme)", resp.getBody().claimAtom());
+        }
+    }
+
+    // ── GET /facts & GET /entities & filtered GET /predicates ────────────────────
+
+    @Nested
+    @DisplayName("GET /facts, GET /entities, and searchable GET /predicates")
+    class BrowseFactsAndEntities {
+
+        private void seedSheet(long sheetId) {
+            groundingService.assertFact(sheetId, Fact.observed("isEmployedBy(Alice, Acme)", "doc-1"));
+            groundingService.assertFact(sheetId, Fact.observed("isEmployedBy(Bob, Acme)", "doc-2"));
+            groundingService.assertFact(sheetId, Fact.observed("livesIn(Alice, \"New York\")", "doc-3"));
+            groundingService.seedInferredFacts(sheetId, List.of(
+                    InferredFact.of("collaboratesWith(Alice, Bob)", 0.85,
+                            List.of("isEmployedBy(Alice, Acme)", "isEmployedBy(Bob, Acme)"),
+                            List.of("rule-coworker"), "run-1", 1L)
+            ));
+        }
+
+        @Test
+        @DisplayName("listFacts merges observed and inferred facts, supports search, predicate, entity, kind, and paging")
+        void listFacts_filtersAndPaginates() {
+            seedSheet(401L);
+
+            ResponseEntity<FactsResponse> allResp = controller.listFacts(401L, null, null, null, "all", 2, 0);
+            assertEquals(HttpStatus.OK, allResp.getStatusCode());
+            FactsResponse all = allResp.getBody();
+            assertNotNull(all);
+            assertEquals(4, all.total());
+            assertEquals(3, all.observedCount());
+            assertEquals(1, all.inferredCount());
+            assertEquals(2, all.facts().size());
+            assertTrue(all.hasMore());
+
+            ResponseEntity<FactsResponse> inferredOnly = controller.listFacts(401L, null, null, null, "inferred", 50, 0);
+            assertEquals(1, inferredOnly.getBody().total());
+            assertEquals("collaboratesWith", inferredOnly.getBody().facts().get(0).predicate());
+            assertTrue(inferredOnly.getBody().facts().get(0).inferred());
+
+            ResponseEntity<FactsResponse> byEntity = controller.listFacts(401L, null, null, "Bob", "all", 50, 0);
+            assertEquals(2, byEntity.getBody().total());
+
+            ResponseEntity<FactsResponse> byPredAndSearch = controller.listFacts(401L, "New York", "livesIn", null, "all", 50, 0);
+            assertEquals(1, byPredAndSearch.getBody().total());
+            assertEquals(List.of("Alice", "New York"), byPredAndSearch.getBody().facts().get(0).args());
+        }
+
+        @Test
+        @DisplayName("listEntities aggregates distinct entities sorted by frequency and supports search and predicate filter")
+        void listEntities_aggregatesAndFilters() {
+            seedSheet(402L);
+
+            ResponseEntity<EntitiesResponse> allResp = controller.listEntities(402L, null, null, 50, 0);
+            assertEquals(HttpStatus.OK, allResp.getStatusCode());
+            EntitiesResponse all = allResp.getBody();
+            assertNotNull(all);
+            assertEquals(4, all.total());
+            assertEquals("Alice", all.entities().get(0).name());
+            assertEquals(3, all.entities().get(0).factCount());
+
+            ResponseEntity<EntitiesResponse> byQuery = controller.listEntities(402L, "new y", null, 50, 0);
+            assertEquals(1, byQuery.getBody().total());
+            assertEquals("New York", byQuery.getBody().entities().get(0).name());
+
+            ResponseEntity<EntitiesResponse> byPredicate = controller.listEntities(402L, null, "isEmployedBy", 50, 0);
+            assertEquals(3, byPredicate.getBody().total()); // Alice, Bob, Acme
+        }
+
+        @Test
+        @DisplayName("listPredicates filters by query and entity when supplied")
+        void listPredicates_filtersByQueryAndEntity() {
+            seedSheet(403L);
+
+            ResponseEntity<PredicatesResponse> forBob = controller.listPredicates(403L, null, "Bob");
+            List<String> bobPreds = forBob.getBody().predicates().stream()
+                    .map(PredicatesResponse.PredicateEntry::name).toList();
+            assertEquals(List.of("collaboratesWith", "isEmployedBy"), bobPreds.stream().sorted().toList());
+
+            ResponseEntity<PredicatesResponse> searchLives = controller.listPredicates(403L, "lives", null);
+            assertEquals(1, searchLives.getBody().predicates().size());
+            assertEquals("livesIn", searchLives.getBody().predicates().get(0).name());
         }
     }
 }

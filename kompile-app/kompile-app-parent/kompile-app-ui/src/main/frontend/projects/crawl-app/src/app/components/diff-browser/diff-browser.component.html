@@ -270,6 +270,15 @@
           <div class="dfh-right">
             <span class="dfh-added" *ngIf="selectedEntry.linesAdded">+{{ selectedEntry.linesAdded }}</span>
             <span class="dfh-removed" *ngIf="selectedEntry.linesRemoved">-{{ selectedEntry.linesRemoved }}</span>
+            <button *ngIf="selectedEntry.sessionId"
+                    type="button"
+                    class="dfh-transcript-btn"
+                    [class.active]="showTranscriptContext"
+                    (click)="showTranscriptContext = !showTranscriptContext"
+                    matTooltip="Toggle side-by-side surrounding conversation transcript">
+              <mat-icon>forum</mat-icon>
+              {{ showTranscriptContext ? 'Hide Transcript' : 'Transcript' }}
+            </button>
             <button mat-icon-button (click)="clearSelection()" matTooltip="Close">
               <mat-icon>close</mat-icon>
             </button>
@@ -296,6 +305,8 @@
           </span>
         </div>
 
+        <div class="diff-body-split" [class.with-transcript]="showTranscriptContext && selectedEntry.sessionId">
+          <div class="diff-body-main">
         <!-- Unified view -->
         <div class="diff-code" *ngIf="diffViewMode === 'unified' && parsedDiff.length > 0">
           <table class="diff-table">
@@ -361,6 +372,21 @@
             <span class="dfh-path">File content ({{ selectedEntry.diffType }})</span>
           </div>
           <pre class="raw-content">{{ selectedEntry.newString }}</pre>
+        </div>
+          </div>
+
+          <aside *ngIf="showTranscriptContext && selectedEntry.sessionId" class="diff-body-transcript">
+            <app-transcript-context-pane
+              [entryId]="selectedEntry.id"
+              [sessionId]="selectedEntry.sessionId"
+              [timestamp]="selectedEntry.timestamp"
+              [filePath]="selectedEntry.filePath"
+              [source]="selectedEntry.source"
+              [conversationTitle]="selectedEntry.conversationTitle"
+              [highlightFilePath]="selectedEntry.filePath"
+              [compact]="true">
+            </app-transcript-context-pane>
+          </aside>
         </div>
       </div>
     </div>

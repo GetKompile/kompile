@@ -2176,13 +2176,17 @@ public class GraphMatrixSubprocessMain {
 
     private static void initializeNd4j() {
         try {
-            DifferentialFunctionClassHolder.initInstance();
-            Nd4jBackend backend = Nd4jBackend.load();
-            Nd4j.backend = backend;
+            // Initialize ND4J BEFORE DifferentialFunctionClassHolder — calling
+            // DifferentialFunctionClassHolder.initInstance() first triggers EqualsWithEps.<init>()
+            // -> Nd4j.<clinit>() -> Nd4j.initWithBackend() -> DifferentialFunctionClassHolder.initInstance(),
+            // which fails with IllegalStateException: Reentrant ND4J operation registry initialization.
+            Nd4jBackend backend = Nd4j.getBackend();
             logger.info("[graph-matrix] loaded ND4J backend: {}", backend.getClass().getSimpleName());
 
             NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
             nativeOps.initializeDevicesAndFunctions();
+
+            DifferentialFunctionClassHolder.initInstance();
 
             applyNd4jEnvironmentConfig(Nd4jEnvironmentConfig.defaults());
 
@@ -2190,8 +2194,10 @@ public class GraphMatrixSubprocessMain {
                     Nd4j.getEnvironment().maxThreads(),
                     Nd4j.getBackend().getClass().getSimpleName());
         } catch (Throwable e) {
-            logger.warn("[graph-matrix] ND4J initialisation failed: {}. Embedding operations may be unavailable.",
-                    e.getMessage());
+            Throwable root = e.getCause() != null ? e.getCause() : e;
+            logger.warn("[graph-matrix] ND4J initialisation failed: {} (cause: {}). Embedding operations may be unavailable.",
+                    e.getClass().getSimpleName() + (e.getMessage() != null ? ": " + e.getMessage() : ""),
+                    root.toString(), e);
         }
     }
 

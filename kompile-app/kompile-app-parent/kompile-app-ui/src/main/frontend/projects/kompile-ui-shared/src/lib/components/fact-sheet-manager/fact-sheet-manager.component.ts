@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, OnInit, OnDestroy, ViewChild, ElementRef, ChangeDetectorRef, Output, EventEmitter, NgZone } from '@angular/core';
+import { Component, OnInit, OnDestroy, ViewChild, ElementRef, ChangeDetectorRef, Output, EventEmitter, NgZone, Optional } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Router } from '@angular/router';
 import { HttpClient } from '@angular/common/http';
@@ -56,6 +56,7 @@ import { UnifiedCrawlService, JobSummary as CrawlJobSummary } from '../../servic
 import { CrossIndexService } from '../../services/cross-index.service';
 import { ServiceEndpointRouter } from '../../services/service-endpoint-routing';
 import { NoteSyncService } from '../../services/note-sync.service';
+import { ConfigService, isIngestBackendAvailable } from '../../services/config.service';
 import { SourceViewerDialogComponent, SourceViewerDialogData } from '../source-viewer-dialog/source-viewer-dialog.component';
 import { ConfirmDialogComponent, ConfirmDialogData } from '../confirm-dialog/confirm-dialog.component';
 import {
@@ -398,6 +399,8 @@ export class FactSheetManagerComponent implements OnInit, OnDestroy {
   ];
 
   private destroy$ = new Subject<void>();
+  ingestAvailable = isIngestBackendAvailable();
+  private ingestProbesStarted = false;
 
   constructor(
     private factSheetService: FactSheetService,
@@ -419,7 +422,8 @@ export class FactSheetManagerComponent implements OnInit, OnDestroy {
     private dialog: MatDialog,
     private cdr: ChangeDetectorRef,
     private zone: NgZone,
-    private router: Router
+    private router: Router,
+    @Optional() private configService?: ConfigService
   ) {
     // Initialize backend URL
     if (typeof window !== 'undefined' && window.location) {
@@ -459,7 +463,9 @@ export class FactSheetManagerComponent implements OnInit, OnDestroy {
         this.activeSheet = sheet;
         if (sheet) {
           this.loadFacts();
-          this.loadCrossIndexStats();
+          if (this.ingestAvailable) {
+            this.loadCrossIndexStats();
+          }
           // Update index storage edit fields when active sheet changes
           this.editVectorStorePath = sheet.vectorStorePath || '';
           this.editKeywordIndexPath = sheet.keywordIndexPath || '';
@@ -472,15 +478,17 @@ export class FactSheetManagerComponent implements OnInit, OnDestroy {
           console.debug(`[FactSheetManager] Sheet changed from ${previousSheetId} to ${sheet?.id}, updating filtered uploads`);
           this.updateFilteredUploadsArray();
 
-          // Refresh index browser status when switching sheets
-          // This updates storage location and document counts for the new sheet
-          this.loadIndexerStatus();
+          if (this.ingestAvailable) {
+            // Refresh index browser status when switching sheets
+            // This updates storage location and document counts for the new sheet
+            this.loadIndexerStatus();
 
-          // Refresh archive status to ensure archive loading display is up to date
-          this.refreshArchiveStatus();
+            // Refresh archive status to ensure archive loading display is up to date
+            this.refreshArchiveStatus();
 
-          // Refresh system config to show correct encoder/reranker for this sheet
-          this.loadSystemConfig();
+            // Refresh system config to show correct encoder/reranker for this sheet
+            this.loadSystemConfig();
+          }
         }
       });
 
@@ -492,18 +500,40 @@ export class FactSheetManagerComponent implements OnInit, OnDestroy {
         this.cdr.detectChanges();
       });
 
-    // Now load data after subscriptions are ready
+    // Always load mounted fact sheets immediately
     this.loadData();
-    this.loadAvailableLoadersAndChunkers();
-    this.loadActiveIngestTasks();
-    this.initializeWebSocket();
-    this.subscribeToVectorProgress();
-    this.restoreActiveVectorPopulationState();
-    this.startTaskPolling();
-    this.loadIndexerStatus();
-    this.loadArchiveModels();
-    this.loadSystemConfig();
-    this.loadAvailableStorageTypes();
+
+    // Gate document-ingest, index-browser, model-archive, and system-config probes on
+    // backend capability so standalone personas without /api/documents/* (e.g. :8083)
+    // never fire 404 requests.
+    const startIngestProbesIfAvailable = (cfg?: { mode?: string; ingestAvailable?: boolean }) => {
+      const supported = cfg
+        ? cfg.ingestAvailable !== false
+          && cfg.mode !== 'contextual-intelligence'
+          && cfg.mode !== 'harness'
+          && cfg.mode !== 'coding-tools'
+        : isIngestBackendAvailable();
+      this.ingestAvailable = supported;
+      if (!supported || this.ingestProbesStarted) return;
+      this.ingestProbesStarted = true;
+      this.loadAvailableLoadersAndChunkers();
+      this.loadActiveIngestTasks();
+      this.initializeWebSocket();
+      this.subscribeToVectorProgress();
+      this.restoreActiveVectorPopulationState();
+      this.startTaskPolling();
+      this.loadIndexerStatus();
+      this.loadArchiveModels();
+      this.loadSystemConfig();
+      this.loadAvailableStorageTypes();
+    };
+    if (this.configService?.configLoaded$) {
+      this.configService.configLoaded$
+        .pipe(takeUntil(this.destroy$))
+        .subscribe(cfg => startIngestProbesIfAvailable(cfg));
+    } else {
+      startIngestProbesIfAvailable(undefined);
+    }
 
     // Subscribe to facts
     this.factSheetService.facts$
@@ -515,9 +545,11 @@ export class FactSheetManagerComponent implements OnInit, OnDestroy {
       .pipe(takeUntil(this.destroy$))
       .subscribe(event => {
         console.debug('[FactSheetManager] Model registry change:', event.type, event.modelId);
-        // Refresh embedding status and system config when models change
-        this.loadSystemConfig();
-        this.loadIndexerStatus();
+        if (this.ingestAvailable) {
+          // Refresh embedding status and system config when models change
+          this.loadSystemConfig();
+          this.loadIndexerStatus();
+        }
         this.cdr.markForCheck();
       });
 

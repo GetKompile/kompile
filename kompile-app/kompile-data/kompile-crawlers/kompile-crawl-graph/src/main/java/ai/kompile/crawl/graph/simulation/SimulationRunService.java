@@ -45,6 +45,7 @@ import ai.kompile.knowledgegraph.grounding.KbGroundingService;
 import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -63,13 +64,17 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 /**
  * Orchestrates graph-simulator runs: hydrates a sandbox fact sheet from a {@link GraphScenario}
@@ -94,6 +99,9 @@ public class SimulationRunService {
     private static final TypeReference<Map<String, Object>> STRING_OBJECT_MAP =
             new TypeReference<>() { };
 
+    /** Synthetic scenario id used when forking an existing fact sheet into a simulator sandbox. */
+    public static final String SCENARIO_FORK = "fork-fact-sheet";
+
     /** Cap on inferred-fact inspector entries kept per run (UI payload bound). */
     private static final int MAX_INSPECTOR_FACTS = 200;
     /** Cap on transcript lines kept per run. */
@@ -103,6 +111,10 @@ public class SimulationRunService {
 
     /** ALL = hydrate everything then reason once; STEP = manual ticks; PLAY = auto-tick loop. */
     public enum RunMode { ALL, STEP, PLAY }
+
+    /** Native per-run progress event emitted over {@code /api/graph-sim/runs/{runId}/events}. */
+    public record SimEvent(String runId, String eventType, String message, String status,
+                           int ticksApplied, int totalTicks, long atMs) {}
 
     /** Caller-facing run parameters (scenario + engine toggles). */
     public record StartSpec(
@@ -133,7 +145,8 @@ public class SimulationRunService {
                               int reasonEveryK, Set<String> enabledStages, boolean dryRun,
                               Map<String, Object> truthSummary, List<TickReport> timeline,
                               Map<String, Object> lastScore, List<Map<String, Object>> inferredFacts,
-                              List<String> transcript, String error, long createdAtMs) {}
+                              List<String> transcript, String error, long createdAtMs,
+                              Long forkFactSheetId) {}
 
     /** One ground-truth item resolved to store node ids for the visualizer overlay. */
     public record TruthEdgeView(String family, String sourceKey, String targetKey, String relationType,
@@ -172,9 +185,128 @@ public class SimulationRunService {
     private KbConfigManager kbConfigManager;
 
     private final Map<String, SimRun> runs = new ConcurrentHashMap<>();
+    private final Map<String, CopyOnWriteArrayList<Consumer<SimEvent>>> eventListeners = new ConcurrentHashMap<>();
+    private final Path journalRoot;
 
+    @Autowired
     public SimulationRunService(ApplicationEventPublisher eventPublisher) {
+        this(eventPublisher, Path.of(System.getProperty("user.home"), ".kompile", "simulations"));
+    }
+
+    /** Test seam for isolated simulation journals. */
+    SimulationRunService(ApplicationEventPublisher eventPublisher, Path journalRoot) {
         this.eventPublisher = eventPublisher;
+        this.journalRoot = journalRoot;
+    }
+
+    /** Test seams for direct wiring without Spring reflection. */
+    void setKnowledgeGraphService(KnowledgeGraphService knowledgeGraphService) {
+        this.knowledgeGraphService = knowledgeGraphService;
+    }
+
+    void setHydrationOrchestrator(GraphHydrationOrchestrator hydrationOrchestrator) {
+        this.hydrationOrchestrator = hydrationOrchestrator;
+    }
+
+    void setGroundingService(KbGroundingService groundingService) {
+        this.groundingService = groundingService;
+    }
+
+    void setKbConfigManager(KbConfigManager kbConfigManager) {
+        this.kbConfigManager = kbConfigManager;
+    }
+
+    /** Reload persisted simulation run snapshots from {@code ~/.kompile/simulations/} on startup. */
+    @PostConstruct
+    public void loadPersistedRuns() {
+        if (journalRoot == null || !Files.isDirectory(journalRoot)) {
+            return;
+        }
+        try (Stream<Path> dirs = Files.list(journalRoot)) {
+            dirs.filter(Files::isDirectory).forEach(this::loadPersistedRunDir);
+        } catch (Exception ex) {
+            log.debug("[GraphSim] Failed scanning simulation journal root {}: {}", journalRoot, ex.getMessage());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void loadPersistedRunDir(Path dir) {
+        Path snapshotFile = dir.resolve("snapshot.json");
+        if (!Files.isRegularFile(snapshotFile)) {
+            return;
+        }
+        try {
+            Map<String, Object> snap = objectMapper.readValue(
+                    Files.readString(snapshotFile, StandardCharsets.UTF_8), STRING_OBJECT_MAP);
+            String runId = asString(snap.get("runId"), dir.getFileName().toString());
+            if (runs.containsKey(runId)) {
+                return;
+            }
+            long factSheetId = asLong(snap.get("factSheetId"), -1L);
+            if (factSheetId < 0) {
+                return;
+            }
+            String scenarioId = asString(snap.get("scenarioId"), SCENARIO_FORK);
+            String scenarioName = asString(snap.get("scenarioName"), scenarioId);
+            long seed = asLong(snap.get("seed"), 42L);
+            RunMode mode = parseRunMode(asString(snap.get("mode"), "ALL"));
+            int reasonEveryK = (int) asLong(snap.get("reasonEveryK"), 1L);
+            boolean dryRun = Boolean.TRUE.equals(snap.get("dryRun"));
+            Set<String> stages = new HashSet<>();
+            if (snap.get("enabledStages") instanceof Collection<?> col) {
+                for (Object item : col) {
+                    if (item != null) stages.add(String.valueOf(item));
+                }
+            }
+            StartSpec spec = new StartSpec(scenarioId, seed, Map.of(), mode, reasonEveryK, stages, 0.4, dryRun);
+            ScenarioRun placeholder = new ScenarioRun(scenarioId, seed, List.of(), GroundTruthManifest.empty());
+            Long forkId = snap.get("forkFactSheetId") instanceof Number n ? n.longValue() : null;
+            SimRun restored = new SimRun(runId, factSheetId, scenarioName, spec, placeholder, forkId);
+            restored.createdAtMs = asLong(snap.get("createdAtMs"), System.currentTimeMillis());
+            restored.restoredTotalTicks = (int) asLong(snap.get("totalTicks"), 0L);
+            restored.nextTick = (int) asLong(snap.get("ticksApplied"), restored.restoredTotalTicks);
+            restored.nodesCreated = (int) asLong(snap.get("nodesCreated"), 0L);
+            restored.edgesCreated = (int) asLong(snap.get("edgesCreated"), 0L);
+            restored.error = snap.get("error") != null ? String.valueOf(snap.get("error")) : null;
+            String rawStatus = asString(snap.get("status"), "COMPLETED");
+            try {
+                RunStatus parsed = RunStatus.valueOf(rawStatus);
+                restored.status = (parsed == RunStatus.HYDRATING || parsed == RunStatus.REASONING
+                        || parsed == RunStatus.SCORING) ? RunStatus.PAUSED : parsed;
+            } catch (IllegalArgumentException ignored) {
+                restored.status = RunStatus.COMPLETED;
+            }
+            if (snap.get("lastScore") instanceof Map<?, ?> m) {
+                restored.lastScoreMap = new LinkedHashMap<>((Map<String, Object>) m);
+            }
+            if (snap.get("truthSummary") instanceof Map<?, ?> m) {
+                restored.restoredTruthSummary = new LinkedHashMap<>((Map<String, Object>) m);
+            }
+            if (snap.get("timeline") instanceof List<?> list) {
+                for (Object item : list) {
+                    try {
+                        restored.timeline.add(objectMapper.convertValue(item, TickReport.class));
+                    } catch (Exception ignored) { }
+                }
+            }
+            if (snap.get("inferredFacts") instanceof List<?> list) {
+                List<Map<String, Object>> facts = new ArrayList<>();
+                for (Object item : list) {
+                    if (item instanceof Map<?, ?> m) {
+                        facts.add(new LinkedHashMap<>((Map<String, Object>) m));
+                    }
+                }
+                restored.inferredFacts = facts;
+            }
+            if (snap.get("transcript") instanceof List<?> list) {
+                for (Object item : list) {
+                    if (item != null) restored.transcript.add(String.valueOf(item));
+                }
+            }
+            runs.put(runId, restored);
+        } catch (Exception ex) {
+            log.debug("[GraphSim] Skipping unreadable journal {}: {}", snapshotFile, ex.getMessage());
+        }
     }
 
     // ── public API ─────────────────────────────────────────────────────────────────────
@@ -214,7 +346,7 @@ public class SimulationRunService {
         }
 
         SimRun run = new SimRun("sim-" + UUID.randomUUID().toString().substring(0, 8),
-                factSheetId, scenario.describe().name(), spec, dataset);
+                factSheetId, scenario.describe().name(), spec, dataset, null);
         runs.put(run.runId, run);
         journal(run, "run.json", Map.of(
                 "runId", run.runId, "factSheetId", factSheetId,
@@ -228,11 +360,125 @@ public class SimulationRunService {
                         + " edges over " + dataset.ticks().size() + " ticks)");
 
         if (spec.mode() != RunMode.STEP) {
+            run.status = RunStatus.HYDRATING;
             submitPlay(run);
         } else {
             run.status = RunStatus.WAITING;
         }
+        persistSnapshot(run);
         return snapshot(run);
+    }
+
+    /**
+     * Fork an existing fact sheet's non-stale nodes and edges into a new sandbox fact sheet so
+     * users can run non-destructive reasoning/what-if experiments without mutating the source graph.
+     */
+    public RunSnapshot startForkRun(long sandboxFactSheetId, long sourceFactSheetId,
+                                    String sourceSheetName, StartSpec spec) {
+        if (knowledgeGraphService == null) {
+            throw new IllegalStateException("Knowledge graph store is not available");
+        }
+        List<GraphNode> sourceNodes = knowledgeGraphService.getNodesInFactSheet(sourceFactSheetId);
+        List<GraphEdge> sourceEdges = knowledgeGraphService.getEdgesInFactSheet(sourceFactSheetId);
+
+        List<ScenarioNode> clonedNodes = new ArrayList<>();
+        Set<String> validNodeIds = new HashSet<>();
+        for (GraphNode n : sourceNodes) {
+            if (n == null || n.getNodeId() == null || Boolean.TRUE.equals(n.getStale())) continue;
+            if (!validNodeIds.add(n.getNodeId())) continue;
+            Map<String, Object> meta = n.getMetadata() != null
+                    ? new LinkedHashMap<>(n.getMetadata()) : new LinkedHashMap<>();
+            String entityType = meta.get("entity_type") != null
+                    ? String.valueOf(meta.get("entity_type"))
+                    : (n.getNodeType() != null ? n.getNodeType().name() : "Entity");
+            String name = firstNonBlank(n.getTitle(), n.getExternalId(), n.getNodeId());
+            clonedNodes.add(new ScenarioNode(n.getNodeId(), name, entityType, meta, null));
+        }
+
+        List<ScenarioEdge> clonedEdges = new ArrayList<>();
+        for (GraphEdge e : sourceEdges) {
+            if (e == null || Boolean.TRUE.equals(e.getStale())) continue;
+            if (!validNodeIds.contains(e.getSourceNodeId()) || !validNodeIds.contains(e.getTargetNodeId())) {
+                continue;
+            }
+            String rel = firstNonBlank(e.getRelationType(), e.getLabel(), "RELATED_TO");
+            double conf = e.getConfidence() != null ? clamp01(e.getConfidence())
+                    : (e.getWeight() != null ? clamp01(e.getWeight()) : 0.8);
+            clonedEdges.add(ScenarioEdge.of(e.getSourceNodeId(), e.getTargetNodeId(), rel, conf));
+        }
+
+        KbConfig cfg = kbCfg();
+        if (clonedNodes.size() > cfg.getSimMaxNodesPerRun()) {
+            throw new IllegalArgumentException("Source fact sheet has " + clonedNodes.size()
+                    + " nodes, above kbSimMaxNodesPerRun=" + cfg.getSimMaxNodesPerRun());
+        }
+        if (clonedEdges.size() > cfg.getSimMaxEdgesPerRun()) {
+            throw new IllegalArgumentException("Source fact sheet has " + clonedEdges.size()
+                    + " edges, above kbSimMaxEdgesPerRun=" + cfg.getSimMaxEdgesPerRun());
+        }
+
+        int nTicks = 1;
+        Object rawTicks = spec.params().get("ticks");
+        if (rawTicks instanceof Number n && n.intValue() > 0) {
+            nTicks = Math.min(20, n.intValue());
+        }
+        List<TickBatch> ticks = partitionForkTicks(clonedNodes, clonedEdges, nTicks);
+        ScenarioRun dataset = new ScenarioRun(SCENARIO_FORK, spec.seed(), ticks, GroundTruthManifest.empty());
+        String displayName = "Fork: " + firstNonBlank(sourceSheetName, "Sheet #" + sourceFactSheetId, "Fact Sheet");
+
+        SimRun run = new SimRun("sim-" + UUID.randomUUID().toString().substring(0, 8),
+                sandboxFactSheetId, displayName, spec, dataset, sourceFactSheetId);
+        runs.put(run.runId, run);
+        journal(run, "run.json", Map.of(
+                "runId", run.runId, "factSheetId", sandboxFactSheetId,
+                "forkFactSheetId", sourceFactSheetId,
+                "scenarioId", SCENARIO_FORK, "seed", spec.seed(), "params", spec.params(),
+                "mode", spec.mode().name(), "totalNodes", dataset.totalNodes(),
+                "totalEdges", dataset.totalEdges()));
+        publish(run, CrawlProgressEvent.EventType.STARTED,
+                "Forked fact sheet #" + sourceFactSheetId + " (" + clonedNodes.size()
+                        + " nodes / " + clonedEdges.size() + " edges over " + ticks.size() + " tick(s))");
+
+        if (spec.mode() != RunMode.STEP) {
+            run.status = RunStatus.HYDRATING;
+            submitPlay(run);
+        } else {
+            run.status = RunStatus.WAITING;
+        }
+        persistSnapshot(run);
+        return snapshot(run);
+    }
+
+    /** Subscribe to live SSE events for a simulation run. */
+    public AutoCloseable subscribe(String runId, Consumer<SimEvent> listener) {
+        SimRun run = required(runId);
+        CopyOnWriteArrayList<Consumer<SimEvent>> list =
+                eventListeners.computeIfAbsent(runId, k -> new CopyOnWriteArrayList<>());
+        list.add(listener);
+        try {
+            listener.accept(new SimEvent(run.runId, "snapshot", "Connected to simulation stream",
+                    run.status.name(), run.nextTick, run.totalTicks(), System.currentTimeMillis()));
+        } catch (RuntimeException ignored) { }
+        return () -> {
+            list.remove(listener);
+            if (list.isEmpty()) {
+                eventListeners.remove(runId, list);
+            }
+        };
+    }
+
+    /** Latest scoring report for a run (or an unscored placeholder). */
+    public Map<String, Object> getScore(String runId) {
+        SimRun run = required(runId);
+        synchronized (run) {
+            if (run.lastScoreMap != null) {
+                Map<String, Object> out = new LinkedHashMap<>(run.lastScoreMap);
+                out.put("scored", true);
+                out.put("runId", run.runId);
+                return out;
+            }
+            return Map.of("scored", false, "runId", run.runId, "status", run.status.name());
+        }
     }
 
     /** All runs, newest first. */
@@ -250,6 +496,9 @@ public class SimulationRunService {
     /** Apply the next tick (STEP mode or while paused); reasons when the cadence hits. */
     public RunSnapshot step(String runId) {
         SimRun run = required(runId);
+        if (run.nextTick < run.dataset.ticks().size()) {
+            run.status = RunStatus.HYDRATING;
+        }
         run.executor.submit(() -> safely(run, () -> {
             if (run.nextTick < run.dataset.ticks().size()) {
                 applyTick(run);
@@ -262,8 +511,10 @@ public class SimulationRunService {
                         publish(run, CrawlProgressEvent.EventType.COMPLETED, "Run complete");
                     } else {
                         run.status = RunStatus.WAITING;
+                        publish(run, CrawlProgressEvent.EventType.PHASE_CHANGE, "Tick complete — waiting");
                     }
                 }
+                persistSnapshot(run);
             }
         }));
         return snapshot(run);
@@ -273,6 +524,9 @@ public class SimulationRunService {
     public RunSnapshot play(String runId) {
         SimRun run = required(runId);
         run.paused = false;
+        if (run.nextTick < run.dataset.ticks().size()) {
+            run.status = RunStatus.HYDRATING;
+        }
         submitPlay(run);
         return snapshot(run);
     }
@@ -285,15 +539,19 @@ public class SimulationRunService {
             run.status = RunStatus.PAUSED;
         }
         publish(run, CrawlProgressEvent.EventType.PHASE_CHANGE, "Paused");
+        persistSnapshot(run);
         return snapshot(run);
     }
 
     /** Re-run reasoning + scoring now (re-entrant; usable any number of times). */
     public RunSnapshot reasonNow(String runId) {
         SimRun run = required(runId);
+        run.status = RunStatus.REASONING;
         run.executor.submit(() -> safely(run, () -> {
             reasonAndScore(run);
-            run.status = run.nextTick >= run.dataset.ticks().size() ? RunStatus.COMPLETED : RunStatus.WAITING;
+            run.status = run.nextTick >= run.totalTicks() ? RunStatus.COMPLETED : RunStatus.WAITING;
+            publish(run, CrawlProgressEvent.EventType.PHASE_CHANGE, "Reasoning complete");
+            persistSnapshot(run);
         }));
         return snapshot(run);
     }
@@ -344,6 +602,8 @@ public class SimulationRunService {
         run.executor.shutdownNow();
         runs.remove(runId);
         publish(run, CrawlProgressEvent.EventType.CANCELLED, "Run disposed");
+        eventListeners.remove(runId);
+        deleteJournalDir(runId);
     }
 
     /** The fact sheet backing a run (for the caller's delete/activate operations). */
@@ -365,8 +625,10 @@ public class SimulationRunService {
                 run.status = RunStatus.COMPLETED;
                 publish(run, CrawlProgressEvent.EventType.COMPLETED, "Run complete: "
                         + run.nodesCreated + " nodes, " + run.edgesCreated + " edges hydrated");
+                persistSnapshot(run);
             } else if (run.paused && run.status != RunStatus.DISPOSED) {
                 run.status = RunStatus.PAUSED;
+                persistSnapshot(run);
             }
         }));
     }
@@ -648,22 +910,28 @@ public class SimulationRunService {
 
     private RunSnapshot snapshot(SimRun run) {
         synchronized (run) {
-            GroundTruthManifest truth = run.dataset.groundTruth();
-            Map<String, Object> truthSummary = new LinkedHashMap<>();
-            truthSummary.put("expectedInferredEdges", truth.expectedInferredEdges().size());
-            truthSummary.put("duplicateSets", truth.duplicateSets().size());
-            truthSummary.put("communities", truth.communities().size());
-            truthSummary.put("expectedCausalLinks", truth.expectedCausalLinks().size());
-            truthSummary.put("forbiddenCausalLinks", truth.forbiddenCausalLinks().size());
-            truthSummary.put("corruptedEdges", truth.corruptedEdgeKeys().size());
-            truthSummary.put("generatingRules",
-                    truth.generatingRules().stream().map(GroundTruthManifest.GeneratingRule::rule).toList());
+            Map<String, Object> truthSummary;
+            if (run.restoredTruthSummary != null) {
+                truthSummary = new LinkedHashMap<>(run.restoredTruthSummary);
+            } else {
+                GroundTruthManifest truth = run.dataset.groundTruth();
+                truthSummary = new LinkedHashMap<>();
+                truthSummary.put("expectedInferredEdges", truth.expectedInferredEdges().size());
+                truthSummary.put("duplicateSets", truth.duplicateSets().size());
+                truthSummary.put("communities", truth.communities().size());
+                truthSummary.put("expectedCausalLinks", truth.expectedCausalLinks().size());
+                truthSummary.put("forbiddenCausalLinks", truth.forbiddenCausalLinks().size());
+                truthSummary.put("corruptedEdges", truth.corruptedEdgeKeys().size());
+                truthSummary.put("generatingRules",
+                        truth.generatingRules().stream().map(GroundTruthManifest.GeneratingRule::rule).toList());
+            }
             return new RunSnapshot(run.runId, run.factSheetId, run.spec.scenarioId(), run.scenarioName,
                     run.spec.seed(), run.status.name(), run.spec.mode().name(), run.paused,
-                    run.nextTick, run.dataset.ticks().size(), run.nodesCreated, run.edgesCreated,
+                    run.nextTick, run.totalTicks(), run.nodesCreated, run.edgesCreated,
                     run.spec.reasonEveryK(), run.spec.enabledStages(), run.spec.dryRun(),
                     truthSummary, List.copyOf(run.timeline), run.lastScoreMap,
-                    run.inferredFacts, List.copyOf(run.transcript), run.error, run.createdAtMs);
+                    run.inferredFacts, List.copyOf(run.transcript), run.error, run.createdAtMs,
+                    run.forkFactSheetId);
         }
     }
 
@@ -683,15 +951,28 @@ public class SimulationRunService {
             run.error = ex.getMessage();
             run.status = RunStatus.ERROR;
             publish(run, CrawlProgressEvent.EventType.ERROR, "Run failed: " + ex.getMessage());
+            persistSnapshot(run);
         }
     }
 
     private void publish(SimRun run, CrawlProgressEvent.EventType type, String message) {
         transcript(run, message);
         try {
-            eventPublisher.publishEvent(new CrawlProgressEvent(this, run.runId, null, type, message));
+            if (eventPublisher != null) {
+                eventPublisher.publishEvent(new CrawlProgressEvent(this, run.runId, null, type, message));
+            }
         } catch (RuntimeException ex) {
             log.debug("[GraphSim {}] event publish failed: {}", run.runId, ex.getMessage());
+        }
+        CopyOnWriteArrayList<Consumer<SimEvent>> listeners = eventListeners.get(run.runId);
+        if (listeners != null && !listeners.isEmpty()) {
+            SimEvent event = new SimEvent(run.runId, type.name().toLowerCase(Locale.ROOT), message,
+                    run.status.name(), run.nextTick, run.totalTicks(), System.currentTimeMillis());
+            for (Consumer<SimEvent> listener : listeners) {
+                try {
+                    listener.accept(event);
+                } catch (RuntimeException ignored) { }
+            }
         }
     }
 
@@ -716,14 +997,81 @@ public class SimulationRunService {
         }
     }
 
+    private void persistSnapshot(SimRun run) {
+        journal(run, "snapshot.json", snapshot(run));
+    }
+
     private void journal(SimRun run, String file, Object payload) {
+        if (journalRoot == null) return;
         try {
-            Path dir = Path.of(System.getProperty("user.home"), ".kompile", "simulations", run.runId);
+            Path dir = journalRoot.resolve(run.runId);
             Files.createDirectories(dir);
             Files.writeString(dir.resolve(file), objectMapper.writerWithDefaultPrettyPrinter()
                     .writeValueAsString(payload), StandardCharsets.UTF_8);
         } catch (Exception ex) {
             log.debug("[GraphSim {}] journal write failed ({}): {}", run.runId, file, ex.getMessage());
+        }
+    }
+
+    private void deleteJournalDir(String runId) {
+        if (journalRoot == null) return;
+        Path dir = journalRoot.resolve(runId);
+        if (!Files.exists(dir)) return;
+        try (Stream<Path> walk = Files.walk(dir)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (Exception ignored) { }
+            });
+        } catch (Exception ex) {
+            log.debug("[GraphSim {}] journal delete failed: {}", runId, ex.getMessage());
+        }
+    }
+
+    private static List<TickBatch> partitionForkTicks(List<ScenarioNode> nodes, List<ScenarioEdge> edges, int nTicks) {
+        int ticks = Math.max(1, nTicks);
+        Map<String, Integer> tickOfNode = new HashMap<>(Math.max(16, nodes.size() * 2));
+        List<List<ScenarioNode>> nodesPerTick = new ArrayList<>(ticks);
+        List<List<ScenarioEdge>> edgesPerTick = new ArrayList<>(ticks);
+        for (int t = 0; t < ticks; t++) {
+            nodesPerTick.add(new ArrayList<>());
+            edgesPerTick.add(new ArrayList<>());
+        }
+        for (int i = 0; i < nodes.size(); i++) {
+            ScenarioNode n = nodes.get(i);
+            int t = nodes.size() <= 1 ? 0 : Math.min(ticks - 1, (int) ((long) i * ticks / nodes.size()));
+            tickOfNode.put(n.key(), t);
+            nodesPerTick.get(t).add(n);
+        }
+        for (ScenarioEdge e : edges) {
+            Integer srcT = tickOfNode.get(e.sourceKey());
+            Integer dstT = tickOfNode.get(e.targetKey());
+            if (srcT != null && dstT != null) {
+                edgesPerTick.get(Math.max(srcT, dstT)).add(e);
+            }
+        }
+        List<TickBatch> batches = new ArrayList<>(ticks);
+        for (int t = 0; t < ticks; t++) {
+            batches.add(new TickBatch(t, nodesPerTick.get(t), edgesPerTick.get(t)));
+        }
+        return batches;
+    }
+
+    private static String asString(Object v, String fallback) {
+        return v == null ? fallback : String.valueOf(v);
+    }
+
+    private static long asLong(Object v, long fallback) {
+        if (v instanceof Number n) return n.longValue();
+        if (v instanceof String s) {
+            try { return Long.parseLong(s.trim()); } catch (NumberFormatException ignored) { }
+        }
+        return fallback;
+    }
+
+    private static RunMode parseRunMode(String raw) {
+        try {
+            return RunMode.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (Exception ignored) {
+            return RunMode.ALL;
         }
     }
 
@@ -763,13 +1111,16 @@ public class SimulationRunService {
         final String scenarioName;
         final StartSpec spec;
         final ScenarioRun dataset;
-        final long createdAtMs = System.currentTimeMillis();
+        final Long forkFactSheetId;
+        long createdAtMs = System.currentTimeMillis();
         final ExecutorService executor;
         final Map<String, String> keyToNodeId = new ConcurrentHashMap<>();
         final Map<String, String> nodeIdToKey = new ConcurrentHashMap<>();
         final List<TickReport> timeline = new ArrayList<>();
         final List<String> transcript = new ArrayList<>();
 
+        volatile int restoredTotalTicks = -1;
+        volatile Map<String, Object> restoredTruthSummary;
         volatile RunStatus status = RunStatus.CONFIGURED;
         volatile boolean paused;
         volatile boolean reasonedAfterLastTick;
@@ -783,17 +1134,23 @@ public class SimulationRunService {
         volatile Set<String> recoveredEdgeKeys = Set.of();
         volatile List<Map<String, Object>> inferredFacts = List.of();
 
-        SimRun(String runId, long factSheetId, String scenarioName, StartSpec spec, ScenarioRun dataset) {
+        SimRun(String runId, long factSheetId, String scenarioName, StartSpec spec,
+               ScenarioRun dataset, Long forkFactSheetId) {
             this.runId = runId;
             this.factSheetId = factSheetId;
             this.scenarioName = scenarioName;
             this.spec = spec;
             this.dataset = dataset;
+            this.forkFactSheetId = forkFactSheetId;
             this.executor = Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "graph-sim-" + runId);
                 t.setDaemon(true);
                 return t;
             });
+        }
+
+        int totalTicks() {
+            return restoredTotalTicks >= 0 ? restoredTotalTicks : dataset.ticks().size();
         }
     }
 }

@@ -95,7 +95,7 @@
     </dependency>
     <dependency>
       <groupId>ai.kompile</groupId>
-      <artifactId>kompile-app-main</artifactId>
+      <artifactId>kompile-app-admin</artifactId>
       <version>${kompile.project.version}</version>
       <scope>compile</scope>
     </dependency>

@@ -39,7 +39,7 @@ export default defineConfig({
     'design/**',
     'mcp-token-metrics/**',
     'visualizations/**',
-    'architecture/!(README|app-persona-boundary|release-distribution-unification|distributed-crawl-cluster|distributed-crawl-hardening|kompile-local-sdk|kgraph-portability|cli-extensions|curated-spin-distributions).md',
+    'architecture/!(README|app-interop-framework|app-persona-boundary|release-distribution-unification|distributed-crawl-cluster|distributed-crawl-hardening|kompile-local-sdk|kgraph-portability|cli-extensions|curated-spin-distributions).md',
     'node_modules/**'
   ],
 
@@ -99,7 +99,9 @@ export default defineConfig({
         items: [
           { text: 'Quick Start', link: '/getting-started/' },
           { text: '24/7 Software Factories', link: '/getting-started/software-factories' },
-          { text: 'Data Wrangling & SKU Logistics', link: '/getting-started/data-wrangling-and-logistics' },
+          { text: 'Data Wrangling & Messy Catalogs', link: '/getting-started/data-wrangling-and-logistics' },
+          { text: 'SKUs, Logistics & Type Hierarchies', link: '/getting-started/sku-catalog-type-hierarchies' },
+          { text: 'Worked Examples & Test Cases', link: '/getting-started/worked-examples' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
           { text: 'Modular Companion Apps', link: '/getting-started/companion-modules' },
           { text: 'How a Session Works', link: '/getting-started/how-it-works' },
@@ -132,6 +134,8 @@ export default defineConfig({
           { text: 'Starting & Remote Sign-In', link: '/getting-started/agent-walkthroughs' },
           { text: 'Customizing the Harness With an Agent', link: '/getting-started/customize-harness-with-agent' },
           { text: 'Hands-On Guide to Subagents', link: '/getting-started/subagent-walkthrough' },
+          { text: 'Connecting Channels (Slack, Telegram, Discord, WhatsApp, Email)', link: '/getting-started/channel-walkthroughs' },
+          { text: 'Connecting Integrations (Google, Notion, Obsidian, ERP)', link: '/getting-started/integrations-walkthrough' },
           { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
           { text: 'Hermes Agent Memory Layer', link: '/getting-started/hermes-memory-layer' },
           { text: 'Crawling PDFs & Knowledge Graphs', link: '/getting-started/pdf-crawl-graph-walkthrough' },
@@ -163,6 +167,7 @@ export default defineConfig({
               { text: 'CLI Harness (TUI & Config)', link: '/concepts/cli-harness' },
               { text: 'How the Chat REPL Works', link: '/concepts/chat-repl' },
               { text: 'Web Harness', link: '/concepts/web-harness' },
+              { text: 'Channels (Messaging Surfaces)', link: '/concepts/channels' },
               { text: 'ACP v1 (Server & Client)', link: '/concepts/acp' },
               { text: 'Installable Client Harnesses', link: '/concepts/installable-harnesses' },
               { text: 'Embeddable Mobile Harness (C ABI)', link: '/concepts/mobile-embeddable-harness' }
@@ -188,6 +193,7 @@ export default defineConfig({
               { text: 'Edit Coordinator & Message Bus', link: '/concepts/edit-coordinator-message-bus' },
               { text: 'Monitors & Reactive Wake-Ups', link: '/concepts/monitors' },
               { text: 'Peers & Sources', link: '/concepts/peers-and-sources' },
+              { text: 'Integrations (Workspace, Obsidian & ERP)', link: '/concepts/integrations' },
               { text: 'Import, Resume & Vendor Switching', link: '/concepts/import-and-resume' }
             ]
           },
@@ -342,6 +348,7 @@ export default defineConfig({
             text: 'System Architecture',
             collapsed: false,
             items: [
+              { text: 'App Interop Framework', link: '/architecture/app-interop-framework' },
               { text: 'App Persona Boundary', link: '/architecture/app-persona-boundary' },
               { text: 'CLI Extension Composition', link: '/architecture/cli-extensions' },
               { text: 'Release Distributions', link: '/architecture/release-distribution-unification' },

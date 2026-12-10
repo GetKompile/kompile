@@ -639,6 +639,7 @@ public final class LocalExternalSourceLoaderRegistry {
             case "REDDIT" -> "postLimit";
             case "NOTION" -> "maxPages";
             case "CONFLUENCE" -> "maxDocuments";
+            case "GDRIVE" -> "maxFiles";
             case "SLACK" -> "limit";
             case "SLACK_HISTORY", "DISCORD", "DISCORD_HISTORY", "EMAIL", "IMAP", "POP3", "GMAIL" ->
                     "maxMessages";

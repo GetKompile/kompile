@@ -50,6 +50,16 @@ public class CliTranscriptRetentionService {
     @Scheduled(fixedRateString = "${kompile.chat.history.cleanup-interval-ms:3600000}",
             initialDelayString = "${kompile.chat.history.cleanup-interval-ms:3600000}")
     public void scheduledCleanup() {
+        if (!properties.isCleanupEnabled()) {
+            log.debug("Scheduled transcript cleanup skipped: disabled in config");
+            return;
+        }
+        if (properties.getCleanupMaxAgeDays() <= 0
+                && properties.getCleanupMaxTotalMb() <= 0
+                && properties.getCleanupMaxPerSource() <= 0) {
+            log.debug("Scheduled transcript cleanup skipped: all retention caps are disabled");
+            return;
+        }
         ChatTranscriptRetention.Result result = runCleanup(false);
         if (result.totalDeleted() > 0) {
             log.info("Scheduled transcript cleanup: deleted {} (age={}, count={}, size={})",

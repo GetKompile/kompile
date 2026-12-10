@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, Input, OnInit, OnDestroy, Inject } from '@angular/core';
+import { Component, Input, OnInit, OnDestroy, Inject, Optional } from '@angular/core';
 import { CommonModule, DOCUMENT } from '@angular/common';
 import { Router, RouterModule } from '@angular/router';
 import { Subscription } from 'rxjs';
@@ -26,6 +26,7 @@ import { MatDividerModule } from '@angular/material/divider';
 import { MatTabsModule } from '@angular/material/tabs';
 import { MatDialog } from '@angular/material/dialog';
 
+import { AppInteropService } from '../../services/app-interop.service';
 import { ConfigService } from '../../services/config.service';
 import { FactSheetService } from '../../services/fact-sheet.service';
 import { DocumentService } from '../../services/document.service';
@@ -33,6 +34,7 @@ import { WebSocketService } from '../../services/websocket.service';
 import { MainPanelNavigationService } from '../../services/main-panel-navigation.service';
 import { ThemeService } from '../../services/theme.service';
 import { FactSheet, CreateFactSheetRequest, IngestProgressUpdate, IngestStatus } from '../../models/api-models';
+import { AppInteropBarComponent } from '../app-interop-bar/app-interop-bar.component';
 import { BrandingComponent } from '../branding/branding.component';
 import { ModelStatusIndicatorComponent } from '../model-status-indicator/model-status-indicator.component';
 import { ProjectExplorerComponent } from '../project-explorer/project-explorer.component';
@@ -42,7 +44,7 @@ import {
 } from '../create-fact-sheet-dialog/create-fact-sheet-dialog.component';
 
 /** One entry in the shell's top-level tab bar. */
-export type ShellPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence';
+export type ShellPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence' | 'coding-tools';
 
 export interface ShellNavItem {
   /** Visible tab text. */
@@ -86,33 +88,78 @@ export interface ShellNavItem {
     MatMenuModule,
     MatDividerModule,
     MatTabsModule,
+    AppInteropBarComponent,
     BrandingComponent,
     ModelStatusIndicatorComponent,
     ProjectExplorerComponent
   ],
   templateUrl: './app-shell.component.html',
   styleUrls: ['./app-shell.component.css'],
-  host: { '[class.chat-shell]': "persona === 'chat'" }
+  host: {
+    '[class.chat-shell]': "persona === 'chat'",
+    '[class.ci-shell]': "persona === 'contextual-intelligence'"
+  }
 })
 export class AppShellComponent implements OnInit, OnDestroy {
   /** The persona owning this shell; shared chrome uses it to avoid probing unrelated services. */
   @Input() persona: ShellPersona = 'admin';
 
-  /** Tab bar contents, in display order. */
-  @Input({ required: true }) navItems: ShellNavItem[] = [];
+  /** Enable unified cross-app interop peer tabs & header launch pills (on by default). */
+  @Input() enableInterop = true;
 
-  get hasMobileBottomNav(): boolean {
-    return this.navItems.some(item => !!item.icon);
+  /** Tab bar contents, in display order. */
+  private _baseNavItems: ShellNavItem[] = [];
+  private _peerNavItems: ShellNavItem[] = [];
+  private _navItems: ShellNavItem[] = [];
+  hasMobileBottomNav = false;
+  primaryChatNavItem: ShellNavItem | undefined;
+  secondaryNavItems: ShellNavItem[] = [];
+  mobilePrimaryNavItems: ShellNavItem[] = [];
+  mobileOverflowNavItems: ShellNavItem[] = [];
+
+  @Input({ required: true })
+  get navItems(): ShellNavItem[] {
+    return this._navItems;
+  }
+  set navItems(items: ShellNavItem[]) {
+    this._baseNavItems = items || [];
+    this.recomputeNavItems();
+  }
+
+  private recomputeNavItems(): void {
+    const base = this._baseNavItems;
+    if (!this.enableInterop || this._peerNavItems.length === 0) {
+      this.applyMergedNavItems(base);
+      return;
+    }
+    const existingUrls = new Set(
+      base.filter(i => i.externalUrl).map(i => (i.externalUrl || '').replace(/\/+$/, ''))
+    );
+    const extras = this._peerNavItems.filter(p => !existingUrls.has((p.externalUrl || '').replace(/\/+$/, '')));
+    this.applyMergedNavItems(extras.length > 0 ? [...base, ...extras] : base);
+  }
+
+  private applyMergedNavItems(next: ShellNavItem[]): void {
+    this._navItems = next;
+    this.hasMobileBottomNav = next.some(item => !!item.icon);
+    this.primaryChatNavItem = next.find(item => item.route === '/chat');
+    this.secondaryNavItems = next.filter(item => item.route !== '/chat');
+    this.mobilePrimaryNavItems = next.filter(item => !item.externalUrl).slice(0, 3);
+    const primary = new Set(this.mobilePrimaryNavItems);
+    this.mobileOverflowNavItems = next.filter(item => !primary.has(item));
   }
 
   mobileChatsOpen = false;
 
-  get primaryChatNavItem(): ShellNavItem | undefined {
-    return this.navItems.find(item => item.route === '/chat');
+  trackByNavItem(_index: number, item: ShellNavItem): string {
+    return `${item.route}|${item.externalUrl || ''}|${item.label}`;
   }
 
-  get secondaryNavItems(): ShellNavItem[] {
-    return this.navItems.filter(item => item.route !== '/chat');
+  get isOverflowRouteActive(): boolean {
+    const url = (this.router.url || '').split('?')[0].split('#')[0];
+    return this.mobileOverflowNavItems.some(item =>
+      item.route && (url === item.route || url.startsWith(item.route + '/'))
+    );
   }
 
   get isOnChatRoute(): boolean {
@@ -190,17 +237,41 @@ export class AppShellComponent implements OnInit, OnDestroy {
     private mainPanelNavigationService: MainPanelNavigationService,
     private themeService: ThemeService,
     private dialog: MatDialog,
-    @Inject(DOCUMENT) private document: Document
+    @Inject(DOCUMENT) private document: Document,
+    @Optional() private appInterop?: AppInteropService
   ) { }
 
   /** Narrowed window handle for tab hand-off. */
   get window(): Window { return this.document.defaultView!; }
 
   ngOnInit(): void {
+    if (this.appInterop && this.enableInterop) {
+      this.subscriptions.push(
+        this.appInterop.topology$.subscribe(topo => {
+          if (!topo) {
+            this._peerNavItems = [];
+          } else {
+            this._peerNavItems = topo.peers
+              .filter(p => !p.self && p.running && p.url)
+              .map(p => ({
+                label: p.displayName,
+                shortLabel: p.shortLabel,
+                icon: p.icon,
+                route: '',
+                externalUrl: p.appId === 'chat-harness'
+                  ? (p.deepLinks?.['chat'] || `${p.url}/#/chat`)
+                  : (p.deepLinks?.['home'] || p.url)
+              }));
+          }
+          this.recomputeNavItems();
+        })
+      );
+    }
+
     // Subscribe to config updates from the backend
     const configSub = this.configService.config$.subscribe(config => {
       this.updateFavicon(config.faviconUrl);
-      this.harnessMode = config.mode === 'harness';
+      this.harnessMode = config.mode === 'harness' || config.mode === 'coding-tools' || this.persona === 'coding-tools';
     });
     this.subscriptions.push(configSub);
 
@@ -234,17 +305,23 @@ export class AppShellComponent implements OnInit, OnDestroy {
     }
 
     // Gate full-server probes (fact sheets, ingest jobs, WS) on backend mode so slim CLI
-    // harness deployments never fire default requests to unmounted RAG/ingest endpoints.
-    const initFullBackend = (mode?: string) => {
-      this.harnessMode = mode === 'harness';
+    // harness and standalone personas never fire requests to unmounted RAG/ingest endpoints.
+    const initFullBackend = (cfg?: { mode?: string; ingestAvailable?: boolean }) => {
+      const mode = cfg?.mode;
+      this.harnessMode = mode === 'harness' || mode === 'coding-tools' || this.persona === 'coding-tools';
       if (this.harnessMode || this.fullBackendInitialized) return;
       this.fullBackendInitialized = true;
       this.loadFactSheets();
-      this.loadActiveJobs();
-      this.subscribeToJobUpdates();
+      const ingestSupported = this.persona !== 'contextual-intelligence'
+        && mode !== 'contextual-intelligence'
+        && cfg?.ingestAvailable !== false;
+      if (ingestSupported) {
+        this.loadActiveJobs();
+        this.subscribeToJobUpdates();
+      }
     };
     if (this.configService.configLoaded$) {
-      this.subscriptions.push(this.configService.configLoaded$.subscribe(cfg => initFullBackend(cfg.mode)));
+      this.subscriptions.push(this.configService.configLoaded$.subscribe(cfg => initFullBackend(cfg)));
     } else {
       initFullBackend(undefined);
     }

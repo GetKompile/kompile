@@ -22,6 +22,12 @@ import ai.kompile.graph.reasoning.psl.PslProgram;
 import ai.kompile.graph.reasoning.psl.PslRule;
 import ai.kompile.knowledgegraph.grounding.FactSheetKbState;
 import ai.kompile.knowledgegraph.grounding.KbGroundingService;
+import ai.kompile.knowledgegraph.reasoning.CustomFolRuleService;
+import ai.kompile.knowledgegraph.reasoning.CustomFolRuleService.CustomFolRule;
+import ai.kompile.knowledgegraph.reasoning.CustomFolRuleService.EntailmentSummary;
+import ai.kompile.knowledgegraph.reasoning.CustomFolRuleService.RuleMode;
+import ai.kompile.knowledgegraph.reasoning.CustomFolRuleService.RulePreviewResult;
+import ai.kompile.knowledgegraph.reasoning.GraphToFactStoreProjector;
 import ai.kompile.knowledgegraph.reasoning.IncrementalReasoningOrchestrator;
 import ai.kompile.knowledgegraph.reasoning.OntologyToPslRuleCompiler;
 import ai.kompile.knowledgegraph.reasoning.TraceHumanizer;
@@ -30,8 +36,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.lang.Nullable;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -40,7 +49,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 
 /**
@@ -115,6 +126,21 @@ public class GraphRulesController {
     @Nullable
     @Autowired(required = false)
     private TraceHumanizer traceHumanizer;
+
+    /** Optional: persistent user-authored FOL rule store + deductive entailment engine. */
+    @Nullable
+    @Autowired(required = false)
+    CustomFolRuleService customFolRuleService;
+
+    /** Optional: graph projector used to hydrate FactStore on demand before entailment/preview. */
+    @Nullable
+    @Autowired(required = false)
+    GraphToFactStoreProjector graphProjector;
+
+    /** Optional: orchestrator used when caller requests a full probabilistic PSL re-ground. */
+    @Nullable
+    @Autowired(required = false)
+    IncrementalReasoningOrchestrator reasoningOrchestrator;
 
     @Autowired
     public GraphRulesController(KbGroundingService kbGroundingService) {
@@ -218,20 +244,204 @@ public class GraphRulesController {
             }
         }
 
+        // ── SOURCE 4: User-authored FOL & Probabilistic rules (Wizard) ───────────────
+        if (customFolRuleService != null) {
+            try {
+                for (CustomFolRule custom : customFolRuleService.listRules(factSheetId)) {
+                    try {
+                        PslRule parsed = customFolRuleService.parseAndNormalize(
+                                custom.ruleText(), custom.mode(), custom.weight());
+                        rules.add(RuleDto.fromCustomRule(custom, parsed, traceHumanizer));
+                    } catch (Exception parseEx) {
+                        log.warn("GraphRulesController: could not parse custom rule '{}' — {}",
+                                custom.name(), parseEx.getMessage());
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("GraphRulesController: could not load custom FOL rules for factSheet={} — {}",
+                        factSheetId, e.getMessage());
+            }
+        }
+
         return ResponseEntity.ok(rules);
     }
 
-    // ─── DTO ─────────────────────────────────────────────────────────────────────
+    /**
+     * Add a user-authored FOL rule (treated as strictly true via deductive entailment + hard PSL
+     * by default, or deductive-only / probabilistic soft rule) and optionally run entailment immediately.
+     */
+    @PostMapping
+    public ResponseEntity<?> createRule(@PathVariable Long factSheetId,
+                                        @RequestBody CreateRuleRequest request) {
+        if (customFolRuleService == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "Custom FOL rule service unavailable"));
+        }
+        if (request == null || request.ruleText() == null || request.ruleText().isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "ruleText is required"));
+        }
+
+        RuleMode mode = RuleMode.parseOrDefault(request.mode());
+        CustomFolRule saved;
+        PslRule parsed;
+        try {
+            saved = customFolRuleService.addRule(
+                    factSheetId,
+                    request.name(),
+                    request.description(),
+                    mode,
+                    request.ruleText(),
+                    request.weight());
+            parsed = customFolRuleService.parseAndNormalize(saved.ruleText(), saved.mode(), saved.weight());
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        }
+
+        boolean runNow = request.runEntailment() == null || request.runEntailment();
+        boolean runProb = Boolean.TRUE.equals(request.runProbabilistic());
+        EntailmentSummary entailment = EntailmentSummary.empty();
+        boolean pslTriggered = false;
+
+        if (runNow && mode.runsDeductiveEntailment()) {
+            FactSheetKbState state = ensureFactStoreProjected(factSheetId);
+            entailment = customFolRuleService.runDeductiveEntailment(
+                    factSheetId, state.factStore(), state.inferredFactStore(), true);
+        }
+        if (runProb && reasoningOrchestrator != null) {
+            try {
+                reasoningOrchestrator.runFullReground(factSheetId, "fol_rule_added");
+                pslTriggered = true;
+            } catch (Exception e) {
+                log.warn("GraphRulesController: probabilistic re-ground after rule add failed — {}", e.getMessage());
+            }
+        }
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("rule", RuleDto.fromCustomRule(saved, parsed, traceHumanizer));
+        body.put("entailment", entailment);
+        body.put("pslRegroundTriggered", pslTriggered);
+        return ResponseEntity.ok(body);
+    }
+
+    /** Delete a user-authored custom FOL rule by id. */
+    @DeleteMapping("/{ruleId}")
+    public ResponseEntity<?> deleteRule(@PathVariable Long factSheetId,
+                                        @PathVariable String ruleId) {
+        if (customFolRuleService == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "Custom FOL rule service unavailable"));
+        }
+        boolean removed = customFolRuleService.deleteRule(factSheetId, ruleId);
+        if (!removed) {
+            return ResponseEntity.notFound().build();
+        }
+        return ResponseEntity.ok(Map.of("deleted", true, "id", ruleId));
+    }
+
+    /**
+     * Dry-run preview a candidate FOL rule from the Wizard against the current graph facts
+     * without persisting the rule or modifying any store.
+     */
+    @PostMapping("/preview")
+    public ResponseEntity<?> previewRule(@PathVariable Long factSheetId,
+                                         @RequestBody PreviewRuleRequest request) {
+        if (customFolRuleService == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "Custom FOL rule service unavailable"));
+        }
+        if (request == null || request.ruleText() == null || request.ruleText().isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "ruleText is required"));
+        }
+        RuleMode mode = RuleMode.parseOrDefault(request.mode());
+        FactSheetKbState state = ensureFactStoreProjected(factSheetId);
+        RulePreviewResult preview = customFolRuleService.previewRule(
+                state.factStore(), mode, request.ruleText(), request.weight());
+        return ResponseEntity.ok(preview);
+    }
+
+    /**
+     * Run normal deductive FOL entailment for all enabled deductive rules on this fact sheet,
+     * optionally followed by a full probabilistic PSL cascade (in which true FOL rules are
+     * enforced as hard constraints in addition to soft PSL rules).
+     */
+    @PostMapping("/entail")
+    public ResponseEntity<?> runEntailment(@PathVariable Long factSheetId,
+                                           @RequestBody(required = false) RunEntailmentRequest request) {
+        if (customFolRuleService == null) {
+            return ResponseEntity.status(503).body(Map.of("error", "Custom FOL rule service unavailable"));
+        }
+        boolean includeProbabilistic = request != null && Boolean.TRUE.equals(request.includeProbabilistic());
+        FactSheetKbState state = ensureFactStoreProjected(factSheetId);
+        EntailmentSummary entailment = customFolRuleService.runDeductiveEntailment(
+                factSheetId, state.factStore(), state.inferredFactStore(), true);
+
+        boolean pslTriggered = false;
+        int pslVersionsWritten = 0;
+        if (includeProbabilistic && reasoningOrchestrator != null) {
+            try {
+                var reground = reasoningOrchestrator.runFullReground(factSheetId, "fol_entail_and_psl");
+                pslTriggered = true;
+                pslVersionsWritten = reground != null ? reground.versionsWritten() : 0;
+            } catch (Exception e) {
+                log.warn("GraphRulesController: probabilistic re-ground failed for factSheet={} — {}",
+                        factSheetId, e.getMessage());
+            }
+        }
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("entailment", entailment);
+        body.put("pslRegroundTriggered", pslTriggered);
+        body.put("pslVersionsWritten", pslVersionsWritten);
+        return ResponseEntity.ok(body);
+    }
+
+    private FactSheetKbState ensureFactStoreProjected(long factSheetId) {
+        FactSheetKbState state = kbGroundingService.getState(factSheetId);
+        if (state.factStore().isEmpty() && graphProjector != null) {
+            try {
+                graphProjector.project(factSheetId);
+            } catch (Exception e) {
+                log.debug("GraphRulesController: on-demand graph projection skipped for factSheet={} — {}",
+                        factSheetId, e.getMessage());
+            }
+        }
+        return state;
+    }
+
+    // ─── Request / Wire DTOs ─────────────────────────────────────────────────────
+
+    public record CreateRuleRequest(
+            String name,
+            String description,
+            String mode,
+            String ruleText,
+            Double weight,
+            Boolean runEntailment,
+            Boolean runProbabilistic
+    ) {}
+
+    public record PreviewRuleRequest(
+            String mode,
+            String ruleText,
+            Double weight
+    ) {}
+
+    public record RunEntailmentRequest(
+            Boolean includeProbabilistic
+    ) {}
 
     /**
      * Wire-format DTO for a single rule.
      *
-     * @param kind      "PSL", "ONTOLOGY", or "FILE_PSL"
-     * @param ruleText  the canonical PSL rule string (e.g. "0.8: pred(?X) -> derived_pred(?X) ^2")
+     * @param kind      "PSL", "ONTOLOGY", "FILE_PSL", "CUSTOM_FOL", or "CUSTOM_PSL"
+     * @param ruleText  the canonical PSL/FOL rule string
      * @param weight    the rule weight (Double.POSITIVE_INFINITY for hard constraints)
-     * @param hard      true if this is a hard constraint (infinite weight)
-     * @param head      the head atom string(s) as rendered by {@link PslRule#toString()}
-     * @param body      the body atom string(s) as rendered by {@link PslRule#toString()}
+     * @param hard      true if this is a hard constraint (infinite weight / always true)
+     * @param head      the head atom string(s)
+     * @param body      the body atom string(s)
+     * @param displayText humanized rule text
+     * @param id        unique id for user-authored custom rules (null for auto-generated rules)
+     * @param name      human-readable rule name (null for auto-generated rules)
+     * @param mode      ENTAILMENT_AND_PSL | ENTAILMENT_ONLY | PROBABILISTIC (null for auto-generated rules)
+     * @param enabled   whether the rule is active
+     * @param deletable true for user-authored rules managed via the Wizard
      */
     public record RuleDto(
             String kind,
@@ -240,16 +450,19 @@ public class GraphRulesController {
             boolean hard,
             String head,
             String body,
-            /** Humanized rule text (derived_/^N stripped, → arrows); falls back to ruleText. */
-            String displayText
+            String displayText,
+            @Nullable String id,
+            @Nullable String name,
+            @Nullable String mode,
+            boolean enabled,
+            boolean deletable
     ) {
-        /**
-         * Build a {@link RuleDto} from a {@link PslRule} and its source kind tag.
-         *
-         * <p>Head and body are rendered by joining the atom strings with " | " (head) and
-         * " & " (body), consistent with the canonical PSL text format. For 0-atom sides an
-         * empty string is returned.</p>
-         */
+        /** Backwards-compatible 7-arg constructor for non-custom rules. */
+        public RuleDto(String kind, String ruleText, double weight, boolean hard,
+                       String head, String body, String displayText) {
+            this(kind, ruleText, weight, hard, head, body, displayText, null, null, null, true, false);
+        }
+
         static RuleDto fromPslRule(PslRule rule, String kind, TraceHumanizer humanizer) {
             String headStr = rule.head().stream()
                     .map(Object::toString)
@@ -268,7 +481,40 @@ public class GraphRulesController {
                     rule.hard(),
                     headStr,
                     bodyStr,
-                    display
+                    display,
+                    null,
+                    null,
+                    null,
+                    true,
+                    false
+            );
+        }
+
+        static RuleDto fromCustomRule(CustomFolRule custom, PslRule rule, TraceHumanizer humanizer) {
+            String headStr = rule.head().stream()
+                    .map(Object::toString)
+                    .reduce((a, b) -> a + " | " + b)
+                    .orElse("");
+            String bodyStr = rule.body().stream()
+                    .map(Object::toString)
+                    .reduce((a, b) -> a + " & " + b)
+                    .orElse("");
+            String ruleText = rule.toString();
+            String display = humanizer != null ? humanizer.humanizeRule(ruleText) : ruleText;
+            String kind = custom.mode().isHardConstraint() ? "CUSTOM_FOL" : "CUSTOM_PSL";
+            return new RuleDto(
+                    kind,
+                    ruleText,
+                    rule.weight(),
+                    rule.hard(),
+                    headStr,
+                    bodyStr,
+                    display,
+                    custom.id(),
+                    custom.name(),
+                    custom.mode().name(),
+                    custom.enabled(),
+                    true
             );
         }
     }

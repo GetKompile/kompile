@@ -14,9 +14,11 @@
  * limitations under the License.
  */
 
-import { Component, Input, OnInit } from '@angular/core';
+import { Component, Input, OnChanges, OnDestroy, OnInit, Optional, SimpleChanges } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { Router } from '@angular/router';
+import { Subscription } from 'rxjs';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatCardModule } from '@angular/material/card';
@@ -28,6 +30,8 @@ import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { GraphProvenanceService, NodeProvenance, ProvenancePurgeResult } from '../../services/graph-provenance.service';
 import { GraphService } from '../../services/graph.service';
+import { GraphCatalogService, GraphCatalogSnapshot } from '../../services/graph-catalog.service';
+import { ServiceEndpointRouter } from '../../services/service-endpoint-routing';
 import { GraphNode } from '../../models/graph-models';
 import { UnifiedCrawlService, JobSummary } from '../../services/unified-crawl.service';
 import { Citation } from '../../models/api-models';
@@ -58,12 +62,17 @@ import { SourceCitationComponent } from '../../components/source-citation/source
   templateUrl: './graph-provenance-panel.component.html',
   styleUrls: ['./graph-provenance-panel.component.css']
 })
-export class GraphProvenancePanelComponent implements OnInit {
+export class GraphProvenancePanelComponent implements OnInit, OnChanges, OnDestroy {
   @Input() factSheetId: number | null = null;
 
   query = '';
   results: GraphNode[] = [];
   searching = false;
+
+  catalogNodes: GraphNode[] = [];
+  filteredCatalogNodes: GraphNode[] = [];
+  browseFilter = '';
+  selectedNodeTitle = '';
 
   selected: NodeProvenance | null = null;
   loadingProv = false;
@@ -76,17 +85,74 @@ export class GraphProvenancePanelComponent implements OnInit {
   /** Crawl runs for the purge picker — jobId is the crawlRunId stored in node provenance metadata. */
   crawlRuns: JobSummary[] = [];
   loadingRuns = false;
+  crawlServiceUnavailable = false;
+
+  private catalogSub?: Subscription;
 
   constructor(private provService: GraphProvenanceService,
               private graphService: GraphService,
               private unifiedCrawl: UnifiedCrawlService,
-              private snackBar: MatSnackBar) {}
+              private snackBar: MatSnackBar,
+              @Optional() private graphCatalog?: GraphCatalogService,
+              @Optional() private router?: Router,
+              @Optional() private serviceEndpointRouter?: ServiceEndpointRouter) {}
 
   ngOnInit(): void {
     this.loadCrawlRuns();
+    if (this.graphCatalog) {
+      this.catalogSub = this.graphCatalog.snapshot$.subscribe((snap: GraphCatalogSnapshot) => {
+        this.catalogNodes = snap.nodes || [];
+        this.rebuildFilteredCatalog();
+      });
+      this.graphCatalog.load(this.factSheetId);
+    }
+  }
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['factSheetId'] && !changes['factSheetId'].firstChange && this.graphCatalog) {
+      this.graphCatalog.load(this.factSheetId);
+    }
+  }
+
+  ngOnDestroy(): void {
+    this.catalogSub?.unsubscribe();
+  }
+
+  rebuildFilteredCatalog(): void {
+    const q = this.browseFilter.trim().toLowerCase();
+    if (!q) {
+      this.filteredCatalogNodes = this.catalogNodes;
+      return;
+    }
+    this.filteredCatalogNodes = this.catalogNodes.filter(n =>
+      this.nodeLabel(n).toLowerCase().includes(q)
+      || this.nodeType(n).toLowerCase().includes(q)
+      || (n.nodeId || '').toLowerCase().includes(q)
+    );
+  }
+
+  nodeLabel(n: GraphNode): string {
+    return this.graphCatalog ? this.graphCatalog.nodeLabel(n) : (n.title || n.externalId || n.nodeId);
+  }
+
+  nodeType(n: GraphNode): string {
+    return this.graphCatalog ? this.graphCatalog.nodeEntityType(n) : (n.nodeType || 'NODE');
+  }
+
+  askAboutSelected(): void {
+    if (!this.selected || !this.router) return;
+    const label = this.selectedNodeTitle || this.selected.sourceTitle || this.selected.nodeId;
+    this.router.navigate(['/ask'], { queryParams: { q: `Explain the provenance and facts about ${label}` } });
   }
 
   loadCrawlRuns(): void {
+    if (this.serviceEndpointRouter && !this.serviceEndpointRouter.isPathReachable('/api/unified-crawl/jobs')) {
+      this.crawlServiceUnavailable = true;
+      this.crawlRuns = [];
+      this.loadingRuns = false;
+      return;
+    }
+    this.crawlServiceUnavailable = false;
     this.loadingRuns = true;
     this.unifiedCrawl.listJobs().subscribe({
       next: (jobs) => { this.crawlRuns = jobs || []; this.loadingRuns = false; },
@@ -116,6 +182,7 @@ export class GraphProvenancePanelComponent implements OnInit {
   select(node: GraphNode): void {
     this.loadingProv = true;
     this.selected = null;
+    this.selectedNodeTitle = this.nodeLabel(node);
     this.provService.getProvenance(node.nodeId).subscribe({
       next: (p) => { this.selected = p; this.loadingProv = false; },
       error: (e) => { this.loadingProv = false; this.error('Failed to load provenance', e); }

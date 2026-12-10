@@ -105,6 +105,7 @@ export interface SimRunSnapshot {
   transcript: string[];
   error?: string;
   createdAtMs: number;
+  forkFactSheetId?: number | null;
 }
 
 export interface SimTruthEdge {
@@ -130,7 +131,8 @@ export interface SimTruthOverlay {
 }
 
 export interface StartSimRunRequest {
-  scenarioId: string;
+  scenarioId?: string;
+  forkFactSheetId?: number;
   seed?: number;
   params?: Record<string, number>;
   mode?: 'ALL' | 'STEP' | 'PLAY';
@@ -190,6 +192,11 @@ export class GraphSimulatorService extends BaseService {
     return this.http.get<SimTruthOverlay>(`${this.backendUrl}/graph-sim/runs/${runId}/ground-truth`);
   }
 
+  score(runId: string): Observable<Partial<SimScore> & { scored?: boolean }> {
+    return this.http.get<Partial<SimScore> & { scored?: boolean }>(
+      `${this.backendUrl}/graph-sim/runs/${runId}/score`);
+  }
+
   dispose(runId: string): Observable<void> {
     return this.http.delete<void>(`${this.backendUrl}/graph-sim/runs/${runId}`);
   }
@@ -199,8 +206,8 @@ export class GraphSimulatorService extends BaseService {
       `${this.backendUrl}/graph-sim/runs/${runId}/promote`, {});
   }
 
-  /** SSE stream for one run — the sim publishes on the crawl-events channel under its runId. */
+  /** Native per-run SSE stream served directly by GraphSimulatorController (/api/graph-sim). */
   streamUrl(runId: string): string {
-    return `${this.backendUrl}/crawl-events/stream/${runId}`;
+    return `${this.backendUrl}/graph-sim/runs/${encodeURIComponent(runId)}/events`;
   }
 }

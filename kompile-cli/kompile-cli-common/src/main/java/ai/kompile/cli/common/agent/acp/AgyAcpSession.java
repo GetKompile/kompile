@@ -753,8 +753,19 @@ public final class AgyAcpSession implements AutoCloseable {
     /** How long a new server's first prompt waits for Kompile's MCP server to hand agy its tools. */
     static final long KOMPILE_TOOLS_TIMEOUT_MS = 60_000L;
 
+    /**
+     * Post-marker settle grace after {@code kompile mcp-stdio} writes {@code tools/list} and
+     * signals {@link McpToolsReady}: agy still reads the ~100KB tool list, writes lazy schema
+     * files, and registers eager {@code mcp_kompile_*} declarations asynchronously. Without this
+     * brief grace, Turn 1's {@code session/prompt} can win the race and run without Kompile tools.
+     */
+    static final long KOMPILE_TOOLS_SETTLE_MS = 1_000L;
+
     /** {@link #KOMPILE_TOOLS_TIMEOUT_MS} for this session; shortened only by tests. */
     volatile long kompileToolsTimeoutMs = KOMPILE_TOOLS_TIMEOUT_MS;
+
+    /** {@link #KOMPILE_TOOLS_SETTLE_MS} for this session; adjustable by tests. */
+    volatile long kompileToolsSettleMs = KOMPILE_TOOLS_SETTLE_MS;
 
     /**
      * Hold a new server's first prompt until Kompile's MCP server has handed agy its tools, the
@@ -766,9 +777,25 @@ public final class AgyAcpSession implements AutoCloseable {
         Path marker = c.toolsReady;
         if (marker == null || c.toolsReadySeen) return;
         long timeoutMs = kompileToolsTimeoutMs;
-        McpToolsReady.Outcome outcome = McpToolsReady.await(marker, timeoutMs,
-                () -> c.closed || !c.process.isAlive() || stop.getAsBoolean());
+        BooleanSupplier aborted = () -> c.closed || !c.process.isAlive() || stop.getAsBoolean();
+        McpToolsReady.Outcome outcome = McpToolsReady.await(marker, timeoutMs, aborted);
         if (outcome == McpToolsReady.Outcome.STOPPED) return;
+        if (outcome == McpToolsReady.Outcome.READY) {
+            long settleMs = kompileToolsSettleMs;
+            if (settleMs > 0L) {
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(settleMs);
+                while (System.nanoTime() < deadline) {
+                    if (aborted.getAsBoolean()) return;
+                    long remainingMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+                    try {
+                        Thread.sleep(Math.min(50L, remainingMs));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
+        }
         c.toolsReadySeen = true;
         if (outcome == McpToolsReady.Outcome.TIMED_OUT) {
             System.err.println("[agy] Kompile's MCP server did not hand agy its tools within "

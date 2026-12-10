@@ -15,6 +15,7 @@
  */
 package ai.kompile.app.web.controllers;
 
+import ai.kompile.app.ontology.GraphOntologyBindingService;
 import ai.kompile.app.ontology.OntologySchemaEnrichmentService;
 import ai.kompile.app.ontology.OntologyTypeInductionResult;
 import ai.kompile.app.ontology.OntologyTypeInductionService;
@@ -22,6 +23,7 @@ import ai.kompile.app.ontology.OwlReasoningService;
 import ai.kompile.app.web.dto.ontology.OwlClassificationResponse;
 import ai.kompile.app.web.dto.ontology.OwlReasoningResponse;
 import ai.kompile.app.web.dto.ontology.TypedEntityMatchResponse;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -47,13 +49,23 @@ public class OwlReasoningController {
     private final OwlReasoningService owlReasoningService;
     private final OntologySchemaEnrichmentService schemaEnrichmentService;
     private final OntologyTypeInductionService typeInductionService;
+    private final GraphOntologyBindingService bindingService;
+
+    @Autowired
+    public OwlReasoningController(OwlReasoningService owlReasoningService,
+                                  OntologySchemaEnrichmentService schemaEnrichmentService,
+                                  OntologyTypeInductionService typeInductionService,
+                                  @Autowired(required = false) GraphOntologyBindingService bindingService) {
+        this.owlReasoningService = owlReasoningService;
+        this.schemaEnrichmentService = schemaEnrichmentService;
+        this.typeInductionService = typeInductionService;
+        this.bindingService = bindingService;
+    }
 
     public OwlReasoningController(OwlReasoningService owlReasoningService,
                                   OntologySchemaEnrichmentService schemaEnrichmentService,
                                   OntologyTypeInductionService typeInductionService) {
-        this.owlReasoningService = owlReasoningService;
-        this.schemaEnrichmentService = schemaEnrichmentService;
-        this.typeInductionService = typeInductionService;
+        this(owlReasoningService, schemaEnrichmentService, typeInductionService, null);
     }
 
     /**
@@ -86,8 +98,9 @@ public class OwlReasoningController {
      */
     @GetMapping("/owl")
     public ResponseEntity<OwlReasoningResponse> owlReasoning(
-            @RequestParam long factSheetId) {
-        OwlReasoningResponse response = owlReasoningService.reason(factSheetId);
+            @RequestParam long factSheetId,
+            @RequestParam(defaultValue = "false") boolean refresh) {
+        OwlReasoningResponse response = owlReasoningService.reason(factSheetId, refresh);
         return ResponseEntity.ok(response);
     }
 
@@ -101,7 +114,10 @@ public class OwlReasoningController {
      */
     @PostMapping("/classify")
     public ResponseEntity<OwlClassificationResponse> classify(@RequestParam long factSheetId) {
-        return ResponseEntity.ok(schemaEnrichmentService.generateSchemaAndTypes(factSheetId));
+        OwlClassificationResponse response = schemaEnrichmentService.generateSchemaAndTypes(factSheetId);
+        owlReasoningService.invalidateCache(factSheetId);
+        if (bindingService != null) bindingService.invalidateCache(factSheetId);
+        return ResponseEntity.ok(response);
     }
 
     /**
@@ -110,7 +126,9 @@ public class OwlReasoningController {
      */
     @PostMapping("/owl/classify")
     public ResponseEntity<OwlClassificationResponse> classifyOwlOnly(@RequestParam long factSheetId) {
-        return ResponseEntity.ok(owlReasoningService.classify(factSheetId));
+        OwlClassificationResponse response = owlReasoningService.classify(factSheetId);
+        if (bindingService != null) bindingService.invalidateCache(factSheetId);
+        return ResponseEntity.ok(response);
     }
 
     /**
@@ -119,7 +137,10 @@ public class OwlReasoningController {
      */
     @PostMapping("/types/induce")
     public ResponseEntity<OntologyTypeInductionResult> induceTypes(@RequestParam long factSheetId) {
-        return ResponseEntity.ok(typeInductionService.enrichAfterOwl(factSheetId));
+        OntologyTypeInductionResult result = typeInductionService.enrichAfterOwl(factSheetId);
+        owlReasoningService.invalidateCache(factSheetId);
+        if (bindingService != null) bindingService.invalidateCache(factSheetId);
+        return ResponseEntity.ok(result);
     }
 
     /**

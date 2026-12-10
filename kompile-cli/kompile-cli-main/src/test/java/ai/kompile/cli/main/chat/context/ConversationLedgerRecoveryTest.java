@@ -323,4 +323,24 @@ class ConversationLedgerRecoveryTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    void retentionWaitInterruptClassifiesAsInterruptedAndHolderPidSurfacesOnContention() {
+        Path path = root().resolve("s.context").resolve("journal.jsonl");
+
+        java.io.InterruptedIOException waitInterrupted = new java.io.InterruptedIOException(
+                "Interrupted while waiting for conversation retention lock (" + root().resolve(".retention.lock") + ")");
+        ConversationLedger.PersistenceException interrupted = ConversationLedger.classifyFailure(
+                "Could not save conversation context", waitInterrupted, path, "s");
+        assertEquals(ConversationLedger.FailureReason.INTERRUPTED, interrupted.reason());
+        assertFalse(interrupted.getMessage().contains("lock contention"), interrupted.getMessage());
+
+        IOException heldByPid = new IOException(
+                "Conversation retention is active (" + root().resolve(".retention.lock")
+                        + " is exclusively locked by PID 3142275 (java, started 2026-12-06T07:22:17Z))");
+        ConversationLedger.PersistenceException contention = ConversationLedger.classifyFailure(
+                "Could not save conversation context", heldByPid, path, "s");
+        assertEquals(ConversationLedger.FailureReason.LOCK_CONTENTION, contention.reason());
+        assertTrue(contention.getMessage().contains("PID 3142275"), contention.getMessage());
+    }
 }

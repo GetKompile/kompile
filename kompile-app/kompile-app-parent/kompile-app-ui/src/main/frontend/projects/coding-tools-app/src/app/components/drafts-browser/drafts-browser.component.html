@@ -1,0 +1,247 @@
+<div class="drafts-page">
+  <!-- LIST MODE -->
+  <ng-container *ngIf="!selectedDraftId">
+    <div class="page-header">
+      <div>
+        <h1>Drafts Reviewer</h1>
+        <p class="subtitle">
+          Inspect, review, rebase, apply, or revert version-controlled <code>.kompile/drafts.git</code> changes across projects.
+        </p>
+      </div>
+      <button type="button" class="hdr-btn" (click)="loadDrafts()">
+        <mat-icon>refresh</mat-icon> Refresh
+      </button>
+    </div>
+
+    <div class="filter-bar">
+      <div class="search-wrap">
+        <mat-icon>search</mat-icon>
+        <input type="text" [(ngModel)]="query" (keyup.enter)="loadDrafts()" placeholder="Search drafts by title, conversation title, UUID, file, agent, model…" />
+      </div>
+      <input class="session-input" type="text" [(ngModel)]="sessionFilter" (keyup.enter)="loadDrafts()" placeholder="Filter by conversation title or UUID…" />
+      <select [(ngModel)]="sortBy" (change)="loadDrafts()">
+        <option *ngFor="let opt of sortOptions" [value]="opt.value">Sort: {{ opt.label }}</option>
+      </select>
+      <button type="button" class="icon-btn" (click)="toggleSortDir()" [matTooltip]="sortDir === 'desc' ? 'Descending' : 'Ascending'">
+        <mat-icon>{{ sortDir === 'desc' ? 'arrow_downward' : 'arrow_upward' }}</mat-icon>
+      </button>
+    </div>
+
+    <div class="drafts-box">
+      <div class="box-tabs">
+        <button type="button" [class.active]="statusFilter === ''" (click)="setStatusFilter('')">All ({{ drafts.length }})</button>
+        <button type="button" [class.active]="statusFilter === 'open'" (click)="setStatusFilter('open')">Open</button>
+        <button type="button" [class.active]="statusFilter === 'applied'" (click)="setStatusFilter('applied')">Applied</button>
+        <button type="button" [class.active]="statusFilter === 'reverted'" (click)="setStatusFilter('reverted')">Reverted</button>
+        <button type="button" [class.active]="statusFilter === 'discarded'" (click)="setStatusFilter('discarded')">Discarded</button>
+      </div>
+
+      <div *ngIf="loadingList" class="state-box">
+        <mat-spinner diameter="28"></mat-spinner>
+        <span>Scanning <code>.kompile/drafts.git</code> stores…</span>
+      </div>
+
+      <div *ngIf="!loadingList && drafts.length === 0" class="state-box">
+        <mat-icon>edit_note</mat-icon>
+        <span>No drafts found matching these filters. Agents create drafts with the <code>draft</code> tool.</span>
+      </div>
+
+      <div *ngIf="!loadingList && drafts.length > 0" class="draft-rows">
+        <div class="draft-row" *ngFor="let d of drafts; trackBy: trackByDraft" (click)="openDraft(d)">
+          <div class="draft-row-main">
+            <div class="draft-title-line">
+              <span class="draft-status" [ngClass]="'ds-' + d.status">{{ d.status }}</span>
+              <strong class="draft-title">{{ d.title || d.draftId }}</strong>
+              <span class="chip">r{{ d.revision }}</span>
+              <span *ngIf="d.model" class="chip">{{ d.model }}</span>
+              <span class="review-chip" [ngClass]="'rs-' + d.reviewStatus.toLowerCase()">{{ d.reviewStatus }}</span>
+            </div>
+            <div class="draft-meta-line">
+              <span class="mono">{{ d.draftId }}</span>
+              <span>· {{ d.projectName }}</span>
+              <span *ngIf="d.agent">· by <strong>{{ d.agent }}</strong></span>
+              <a *ngIf="d.sessionId"
+                 class="conv-ref"
+                 [routerLink]="['/reviews', d.sessionId]"
+                 (click)="$event.stopPropagation()"
+                 [matTooltip]="'Open owning conversation PR (' + d.sessionId + ')'">
+                <mat-icon>forum</mat-icon>
+                <span>{{ d.conversationTitle || shortSession(d.sessionId) }}</span>
+                <span *ngIf="d.conversationTitle" class="mono" style="opacity:0.7">#{{ d.sessionId.slice(0, 8) }}</span>
+              </a>
+              <span *ngIf="d.updatedAt">· {{ formatTime(d.updatedAt) }}</span>
+            </div>
+          </div>
+          <div class="draft-row-stats">
+            <span>{{ d.fileCount }} files</span>
+            <span class="diffstat"><span class="add">+{{ d.linesAdded }}</span> <span class="del">-{{ d.linesRemoved }}</span></span>
+          </div>
+        </div>
+      </div>
+
+      <div *ngIf="!loadingList && hasMore" style="display:flex;align-items:center;justify-content:center;gap:12px;padding:12px;border-top:1px solid var(--border-color);">
+        <button type="button" class="hdr-btn" (click)="loadMoreDrafts()" [disabled]="loadingMore">
+          {{ loadingMore ? 'Loading more…' : 'Load more (+' + pageSize + ')' }}
+        </button>
+        <span style="font-size:12px;color:var(--text-tertiary);">Showing {{ drafts.length }} drafts</span>
+      </div>
+    </div>
+  </ng-container>
+
+  <!-- DETAIL / REVIEWER MODE -->
+  <ng-container *ngIf="selectedDraftId">
+    <div *ngIf="loadingDetail" class="state-box">
+      <mat-spinner diameter="32"></mat-spinner>
+      <span>Loading draft revisions…</span>
+    </div>
+
+    <div *ngIf="!loadingDetail && detail">
+      <div class="detail-header">
+        <div class="detail-top-bar">
+          <a routerLink="/drafts" class="back-btn"><mat-icon>arrow_back</mat-icon> All Drafts</a>
+          <span class="spacer"></span>
+
+          <a *ngIf="detail.sessionId" [routerLink]="['/reviews', detail.sessionId]" class="hdr-btn" [matTooltip]="'Conversation UUID: ' + detail.sessionId">
+            <mat-icon>forum</mat-icon> {{ detail.conversationTitle || ('Conversation #' + shortSession(detail.sessionId)) }}
+          </a>
+
+          <button type="button" class="hdr-btn" (click)="rebaseDraft()" [disabled]="actionBusy || detail.status !== 'open'">
+            <mat-icon>call_merge</mat-icon> Rebase
+          </button>
+          <button type="button" class="hdr-btn approve" (click)="applyDraft()" [disabled]="actionBusy || detail.status === 'discarded'">
+            <mat-icon>publish</mat-icon> Apply to Workspace
+          </button>
+          <button type="button" class="hdr-btn danger" (click)="discardDraft()" [disabled]="actionBusy || detail.status !== 'open'">
+            <mat-icon>delete_outline</mat-icon> Discard
+          </button>
+          <button type="button" class="hdr-btn primary" (click)="reviewMenuOpen = !reviewMenuOpen">
+            <mat-icon>rate_review</mat-icon> Review
+          </button>
+        </div>
+
+        <div class="detail-title-row">
+          <h1>{{ detail.title || detail.draftId }}</h1>
+          <span class="draft-status" [ngClass]="'ds-' + detail.status">{{ detail.status }}</span>
+          <span class="review-chip" [ngClass]="'rs-' + detail.review.status.toLowerCase()">{{ detail.review.status }}</span>
+        </div>
+
+        <div class="detail-meta-row">
+          <span class="mono">{{ detail.draftId }} · {{ detail.shortCommit }}</span>
+          <span>Project: <strong>{{ detail.projectName }}</strong></span>
+          <span *ngIf="detail.agent">Agent: <strong>{{ detail.agent }}</strong></span>
+          <span *ngIf="detail.model" class="chip">{{ detail.model }}</span>
+          <span class="diffstat"><span class="add">+{{ detail.linesAdded }}</span> <span class="del">-{{ detail.linesRemoved }}</span></span>
+          <span class="spacer"></span>
+          <div class="view-mode-toggle">
+            <button type="button" [class.active]="viewMode === 'unified'" (click)="viewMode = 'unified'">Unified</button>
+            <button type="button" [class.active]="viewMode === 'split'" (click)="viewMode = 'split'">Split</button>
+          </div>
+          <div class="view-mode-toggle" *ngIf="detail.sessionId">
+            <button type="button"
+                    [class.active]="showTranscriptContext"
+                    (click)="showTranscriptContext = !showTranscriptContext"
+                    matTooltip="Toggle side-by-side surrounding conversation transcript">
+              Transcript Context
+            </button>
+          </div>
+        </div>
+
+        <div *ngIf="actionNotice" class="banner notice">{{ actionNotice }}</div>
+        <div *ngIf="actionError" class="banner error">{{ actionError }}</div>
+
+        <div *ngIf="reviewMenuOpen" class="review-drawer">
+          <textarea [(ngModel)]="reviewSummaryDraft" rows="2" placeholder="Leave a review note for this draft…"></textarea>
+          <div class="review-drawer-actions">
+            <button type="button" class="hdr-btn" (click)="reviewMenuOpen = false">Cancel</button>
+            <button type="button" class="hdr-btn" (click)="submitReview('COMMENTED')">Comment</button>
+            <button type="button" class="hdr-btn danger" (click)="submitReview('CHANGES_REQUESTED')">Request Changes</button>
+            <button type="button" class="hdr-btn approve" (click)="submitReview('APPROVED')">Approve</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Revision Strip -->
+      <div class="revision-strip" *ngIf="detail.revisions.length > 0">
+        <span class="rev-label">Revisions:</span>
+        <button type="button"
+                class="rev-chip"
+                *ngFor="let r of detail.revisions"
+                [class.active]="r.commitId === selectedCommitId"
+                (click)="selectRevision(r.commitId)">
+          r{{ r.revision }} ({{ r.shortCommit }})
+          <span *ngIf="r.note" class="rev-note">— {{ r.note }}</span>
+        </button>
+      </div>
+
+      <!-- Applies / Revert History -->
+      <div class="applies-panel" *ngIf="detail.applies.length > 0">
+        <div class="applies-title">Apply History ({{ detail.applies.length }})</div>
+        <div class="apply-row" *ngFor="let a of detail.applies">
+          <span class="mono">{{ a.applyId }}</span>
+          <span>r{{ a.revision }} by <strong>{{ a.agent || 'unknown' }}</strong></span>
+          <span>{{ formatTime(a.timestamp) }}</span>
+          <span class="draft-status" [ngClass]="a.reverted ? 'ds-reverted' : 'ds-applied'">
+            {{ a.reverted ? 'reverted' : 'applied' }}
+          </span>
+          <span class="spacer"></span>
+          <button *ngIf="!a.reverted" type="button" class="hdr-btn danger small" (click)="revertApply(a.applyId)" [disabled]="actionBusy">
+            <mat-icon>undo</mat-icon> Revert Apply
+          </button>
+        </div>
+      </div>
+
+      <!-- Files + Diffs (+ Side-by-Side Transcript Context) -->
+      <div class="draft-files-layout" [class.with-transcript]="showTranscriptContext && detail.sessionId">
+        <aside class="file-sidebar">
+          <button type="button" class="tree-item" [class.selected]="!selectedFilePath" (click)="selectedFilePath = null">
+            All files ({{ detail.files.length }})
+          </button>
+          <button type="button"
+                  class="tree-item"
+                  *ngFor="let f of detail.files"
+                  [class.selected]="selectedFilePath === f.path"
+                  (click)="selectedFilePath = selectedFilePath === f.path ? null : f.path">
+            <span class="tree-name">{{ f.path }}</span>
+            <span class="diffstat small"><span class="add">+{{ f.linesAdded }}</span> <span class="del">-{{ f.linesRemoved }}</span></span>
+          </button>
+        </aside>
+
+        <section class="draft-diffs-col">
+          <app-pr-diff-viewer
+            *ngFor="let f of visibleFiles"
+            [filePath]="f.path"
+            [displayPath]="f.path"
+            [changeType]="f.changeType"
+            [unifiedDiff]="f.unifiedDiff"
+            [oldString]="f.baseContent ?? null"
+            [newString]="f.workContent ?? null"
+            [linesAdded]="f.linesAdded"
+            [linesRemoved]="f.linesRemoved"
+            [viewMode]="viewMode"
+            [viewed]="isFileViewed(f.path)"
+            [reviewEnabled]="true"
+            [comments]="commentsForFile(f.path)"
+            (viewedChange)="onFileViewed(f.path, $event)"
+            (addComment)="onAddInlineComment($event)"
+            (updateComment)="onUpdateComment($event)"
+            (deleteComment)="onDeleteComment($event)">
+          </app-pr-diff-viewer>
+        </section>
+
+        <aside *ngIf="showTranscriptContext && detail.sessionId" class="draft-transcript-col">
+          <app-transcript-context-pane
+            [entryId]="activeDraftTranscriptEntry?.id || null"
+            [sessionId]="detail.sessionId"
+            [timestamp]="activeDraftTranscriptEntry?.timestamp || detail.updatedAt || null"
+            [filePath]="activeDraftTranscriptFilePath"
+            [source]="activeDraftTranscriptEntry?.source || 'kompile'"
+            [conversationTitle]="detail.conversationTitle"
+            [highlightFilePath]="activeDraftTranscriptFilePath"
+            [openReviewRoute]="['/reviews', detail.sessionId]"
+            (selectFile)="onSelectFileFromTranscript($event)">
+          </app-transcript-context-pane>
+        </aside>
+      </div>
+    </div>
+  </ng-container>
+</div>

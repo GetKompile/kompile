@@ -48,6 +48,16 @@ public class HarnessSpaForwardController {
         return "redirect:/#/settings";
     }
 
+    @GetMapping({"/channels", "/channels/"})
+    public String redirectChannelsToSpa() {
+        return "redirect:/#/channels";
+    }
+
+    @GetMapping({"/integrations", "/integrations/"})
+    public String redirectIntegrationsToSpa() {
+        return "redirect:/#/integrations";
+    }
+
     @GetMapping({"/single-chat", "/single-chat/"})
     public String redirectSingleChatToSpa() {
         return "redirect:/#/single-chat";

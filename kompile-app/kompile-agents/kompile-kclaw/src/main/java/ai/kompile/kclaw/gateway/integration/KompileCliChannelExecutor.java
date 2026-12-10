@@ -12,12 +12,16 @@ import ai.kompile.gateway.core.service.SessionService;
 import ai.kompile.kclaw.task.KompileCliRunner;
 import ai.kompile.react.model.ReActMessage;
 
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Runs inbound channel turns through {@code kompile exec --json} with persisted history. */
+/** Runs inbound channel turns through {@code kompile exec --json} with persisted CLI sessions. */
 public final class KompileCliChannelExecutor implements AgentExecutor {
 
     private static final int MAX_HISTORY_MESSAGES = 20;
@@ -41,17 +45,30 @@ public final class KompileCliChannelExecutor implements AgentExecutor {
         String sessionKey = request.getSessionKey();
         Object lock = sessionLocks.computeIfAbsent(sessionKey, ignored -> new Object());
         synchronized (lock) {
-            List<ReActMessage> history = sessions.loadSession(sessionKey);
+            List<ReActMessage> history = sessions != null ? sessions.loadSession(sessionKey) : List.of();
             String prompt = renderPrompt(history, request.getMessage());
             String model = request.getMetadata() == null
                     ? null
                     : string(request.getMetadata().get("model"));
-            KompileCliRunner.Result result = runner.run(prompt, model);
+            String workDirRaw = request.getMetadata() == null
+                    ? null
+                    : string(request.getMetadata().get("workingDirectory"));
+            File workDir = workDirRaw != null ? new File(workDirRaw) : null;
+            String cliSessionId = toCliSessionId(sessionKey);
+            KompileCliRunner.RunOptions options = new KompileCliRunner.RunOptions(
+                    model,
+                    request.getAgentId(),
+                    cliSessionId,
+                    !history.isEmpty(),
+                    workDir);
+            KompileCliRunner.Result result = runner.runWithOptions(prompt, options);
             if (!result.success()) {
                 return AgentResponse.error(result.error());
             }
-            sessions.appendMessage(sessionKey, ReActMessage.user(request.getMessage()));
-            sessions.appendMessage(sessionKey, ReActMessage.assistant(result.output()));
+            if (sessions != null) {
+                sessions.appendMessage(sessionKey, ReActMessage.user(request.getMessage()));
+                sessions.appendMessage(sessionKey, ReActMessage.assistant(result.output()));
+            }
             return AgentResponse.builder()
                     .success(true)
                     .response(result.output())
@@ -59,6 +76,19 @@ public final class KompileCliChannelExecutor implements AgentExecutor {
                     .agentId(request.getAgentId())
                     .timestamp(Instant.now())
                     .build();
+        }
+    }
+
+    static String toCliSessionId(String sessionKey) {
+        if (sessionKey == null || sessionKey.isBlank()) {
+            return null;
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(sessionKey.getBytes(StandardCharsets.UTF_8));
+            return "channel-" + HexFormat.of().formatHex(digest, 0, 12);
+        } catch (Exception e) {
+            return "channel-" + Integer.toHexString(sessionKey.hashCode());
         }
     }
 

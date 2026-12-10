@@ -6,16 +6,51 @@
 <div class="ontology-panel">
   <div *ngIf="factSheetId == null" class="empty-state">
     <mat-icon>schema</mat-icon>
-    <p>Select a fact sheet to bind an ontology and view conformance.</p>
+    <p>Select a fact sheet above to set up types and check your graph.</p>
   </div>
 
   <ng-container *ngIf="factSheetId != null">
-    <!-- Bind / status -->
-    <mat-card class="bind-card">
+    <!-- Linear progress strip -->
+    <div class="linear-stepper">
+      <div class="step-pill" [class.done]="report?.ontologyBound" [class.current]="!report?.ontologyBound">
+        <span class="step-num">{{ report?.ontologyBound ? '✓' : '1' }}</span>
+        <span class="step-label">Choose or Auto-Detect Schema</span>
+      </div>
+      <mat-icon class="step-arrow">chevron_right</mat-icon>
+      <div class="step-pill" [class.done]="(availableTypeNames.length || 0) > 0 && report?.ontologyBound" [class.current]="report?.ontologyBound && !owlStatus?.reasonerActive">
+        <span class="step-num">2</span>
+        <span class="step-label">Add Types &amp; Links</span>
+      </div>
+      <mat-icon class="step-arrow">chevron_right</mat-icon>
+      <div class="step-pill" [class.done]="owlStatus?.reasonerActive && owlStatus?.consistent" [class.current]="report?.ontologyBound && owlStatus?.reasonerActive">
+        <span class="step-num">{{ owlStatus?.reasonerActive && owlStatus?.consistent ? '✓' : '3' }}</span>
+        <span class="step-label">Check Graph Types</span>
+      </div>
+      <mat-icon class="step-arrow">chevron_right</mat-icon>
+      <div class="step-pill" [class.done]="!!classLookupResult || testValidationChecked">
+        <span class="step-num">4</span>
+        <span class="step-label">Verify Entities &amp; Samples</span>
+      </div>
+    </div>
+
+    <!-- STEP 1: Choose or Auto-Detect a Type Schema -->
+    <mat-card class="bind-card step-card">
+      <div class="step-card-header">
+        <span class="step-badge">Step 1</span>
+        <div>
+          <h3 class="step-title">Choose or Auto-Detect a Type Schema</h3>
+          <p class="step-desc">A type schema defines the kinds of entities (e.g. Person, Organization) and relationships allowed in this graph.</p>
+        </div>
+        <button mat-stroked-button class="builder-jump-btn" (click)="openTypeBuilder()"
+                matTooltip="Open the visual Type Builder to create or edit schemas in full">
+          <mat-icon>edit_note</mat-icon> Open Type Builder
+        </button>
+      </div>
+
       <mat-card-content>
         <div class="bind-row">
           <mat-form-field appearance="outline" class="grow">
-            <mat-label>Ontology</mat-label>
+            <mat-label>Active Type Schema</mat-label>
             <mat-select [(ngModel)]="selectedOntologyId">
               <mat-option *ngFor="let o of ontologies" [value]="o.id">
                 {{ o.name || o.id }}<span class="muted" *ngIf="o.version"> (v{{ o.version }})</span>
@@ -24,46 +59,50 @@
           </mat-form-field>
           <button mat-raised-button color="primary" (click)="bind()"
                   [disabled]="binding || !selectedOntologyId">
-            <mat-icon>link</mat-icon> Bind
+            <mat-icon>link</mat-icon> Activate
           </button>
           <button mat-stroked-button (click)="unbind()"
                   [disabled]="binding || !report?.ontologyBound">
-            <mat-icon>link_off</mat-icon> Unbind
+            <mat-icon>link_off</mat-icon> Deactivate
           </button>
-          <button mat-icon-button (click)="loadConformance(); loadOwlStatus()" [disabled]="loading || owlLoading"
-                  matTooltip="Re-check conformance + re-run OWL reasoning">
+          <button mat-icon-button (click)="loadConformance(true); loadOwlStatus(true)" [disabled]="loading || owlLoading"
+                  matTooltip="Refresh type check status">
             <mat-icon>refresh</mat-icon>
           </button>
           <mat-spinner *ngIf="loading || binding" diameter="22"></mat-spinner>
         </div>
 
-        <!-- D4: Derive from graph CTA -->
+        <div *ngIf="conformanceError" class="derive-error">
+          <mat-icon>error_outline</mat-icon>
+          <span>{{ conformanceError }}</span>
+          <button mat-stroked-button type="button" (click)="loadConformance(true)">Retry</button>
+        </div>
+
+        <!-- Auto-detect from graph -->
         <mat-divider class="bind-divider"></mat-divider>
         <div class="derive-row">
           <div class="derive-hint">
             <mat-icon class="derive-hint-icon">auto_awesome</mat-icon>
             <span>
-              No ontology yet? <strong>Derive one from the current graph</strong> to bootstrap entity and
-              relationship types automatically, then bind it above to enable conformance checking.
+              Don't have a schema yet? <strong>Auto-detect types from this graph</strong> to inspect your existing entities and propose a ready-to-activate schema.
             </span>
           </div>
           <button mat-stroked-button color="accent" (click)="deriveFromGraph()"
                   [disabled]="deriving || factSheetId == null"
-                  matTooltip="POST /api/process/ontology/derive — generates a draft ontology from this graph's entity and relationship patterns">
-            <mat-icon>{{ deriving ? 'hourglass_empty' : 'schema' }}</mat-icon>
-            {{ deriving ? 'Deriving…' : 'Derive from graph' }}
+                  matTooltip="Inspect this graph's entities and relationships to draft a type schema">
+            <mat-icon>{{ deriving ? 'hourglass_empty' : 'auto_fix_high' }}</mat-icon>
+            {{ deriving ? 'Detecting…' : 'Auto-detect from graph' }}
           </button>
         </div>
 
-        <!-- D4: Derived draft preview -->
+        <!-- Derived draft preview with one-click Save & Activate -->
         <div *ngIf="derivedDraft" class="derived-draft-panel">
           <div class="derived-draft-header">
             <mat-icon class="draft-icon">draft</mat-icon>
-            <span class="draft-title">Derived draft: <strong>{{ derivedDraft.name || 'Unnamed' }}</strong></span>
+            <span class="draft-title">Draft schema: <strong>{{ derivedDraft.name || 'Unnamed' }}</strong></span>
             <span class="draft-subtitle muted">
               {{ derivedDraft.entityTypes?.length || 0 }} entity types,
-              {{ derivedDraft.relationshipTypes?.length || 0 }} relationship types
-              — unsaved. Bind an existing ontology above or go to Tools → Business Processes to save this draft.
+              {{ derivedDraft.relationshipTypes?.length || 0 }} relationship types ready to save.
             </span>
             <button mat-icon-button (click)="dismissDraft()" matTooltip="Dismiss draft" class="draft-dismiss">
               <mat-icon>close</mat-icon>
@@ -71,129 +110,222 @@
           </div>
           <div class="derived-type-list" *ngIf="derivedDraft.entityTypes?.length">
             <span *ngFor="let et of derivedDraft.entityTypes" class="derived-type-chip">
-              {{ et.name }}<span class="muted" *ngIf="et.classification"> ({{ et.classification }})</span>
+              {{ et.name }}<span class="muted" *ngIf="et.parentType"> (is a {{ et.parentType }})</span>
             </span>
           </div>
-          <p class="muted derive-bind-hint">
-            To activate conformance checking: save this draft under Tools → Business Processes,
-            then select it in the Ontology picker above and click Bind.
-          </p>
+          <div class="draft-actions">
+            <button mat-raised-button color="primary" (click)="saveDraft(true)" [disabled]="savingDraft">
+              <mat-icon>check_circle</mat-icon>
+              {{ savingDraft ? 'Saving…' : 'Save & Activate on Graph' }}
+            </button>
+            <button mat-stroked-button (click)="saveDraft(false)" [disabled]="savingDraft">
+              <mat-icon>save</mat-icon> Save Only
+            </button>
+          </div>
         </div>
 
-        <!-- D4: Derive error -->
         <div *ngIf="deriveError" class="derive-error">
           <mat-icon>error_outline</mat-icon>
           <span>{{ deriveError }}</span>
         </div>
 
         <p class="muted" *ngIf="ontologies.length === 0 && !derivedDraft">
-          No saved ontologies — use "Derive from graph" to bootstrap one, or create one under
-          Tools → Business Processes first.
+          No saved type schemas yet — click <strong>Auto-detect from graph</strong> above, or open the
+          <strong>Type Builder</strong> tab to create one visually.
         </p>
       </mat-card-content>
     </mat-card>
 
-    <!-- OWL Reasoning card -->
-    <mat-card class="owl-card">
-      <mat-card-header>
-        <mat-card-title class="owl-card-title">
-          <mat-icon class="owl-title-icon">psychology</mat-icon>
-          OWL Reasoning
-          <mat-spinner *ngIf="owlLoading" diameter="18" class="owl-spinner"></mat-spinner>
-        </mat-card-title>
-      </mat-card-header>
+    <!-- STEP 2: Add Types & Relationships Inline -->
+    <mat-card class="step-card quick-add-card" *ngIf="report?.ontologyBound">
+      <div class="step-card-header">
+        <span class="step-badge">Step 2</span>
+        <div>
+          <h3 class="step-title">Add Types or Relationships to "{{ report?.ontologyName }}"</h3>
+          <p class="step-desc">Quickly extend your active schema without leaving this page — changes automatically save a new version and re-check the graph.</p>
+        </div>
+        <div class="mode-toggle-pills">
+          <button type="button" class="trace-pill" [class.active]="quickAddMode === 'type'" (click)="quickAddMode = 'type'">
+            + Entity Type
+          </button>
+          <button type="button" class="trace-pill" [class.active]="quickAddMode === 'relation'" (click)="quickAddMode = 'relation'">
+            + Relationship
+          </button>
+        </div>
+      </div>
+
       <mat-card-content>
-        <!-- Generate crawl schema/type materialization on demand (auto-provisions a structural ontology if none is bound) -->
-        <div class="owl-actions">
-          <button mat-raised-button color="primary" (click)="classify()"
-                  [disabled]="classifying || owlClassifying || inducingTypes || owlLoading"
-                  matTooltip="Run the full schema pass: OWL, LLM schema update, then OWL inference again if the schema changed">
-            <mat-icon>{{ classifying ? 'hourglass_empty' : 'schema' }}</mat-icon>
-            {{ classifying ? 'Generating...' : 'Schema + LLM + OWL' }}
-          </button>
-          <button mat-stroked-button (click)="runOwlOnly()"
-                  [disabled]="classifying || owlClassifying || inducingTypes || owlLoading"
-                  matTooltip="Run only OWL classification and materialize inferred is-a and has-a relationships">
-            <mat-icon>{{ owlClassifying ? 'hourglass_empty' : 'account_tree' }}</mat-icon>
-            {{ owlClassifying ? 'Running...' : 'OWL only' }}
-          </button>
-          <button mat-stroked-button color="accent" (click)="induceTypes()"
-                  [disabled]="classifying || owlClassifying || inducingTypes || owlLoading"
-                  matTooltip="Run OWL, apply LLM schema/type induction, then re-run OWL if new types or aliases were added">
-            <mat-icon>{{ inducingTypes ? 'hourglass_empty' : 'auto_awesome' }}</mat-icon>
-            {{ inducingTypes ? 'Updating...' : 'LLM schema update' }}
+        <!-- Quick Add Entity Type -->
+        <div class="quick-add-row" *ngIf="quickAddMode === 'type'">
+          <mat-form-field appearance="outline" class="qa-field">
+            <mat-label>New type name</mat-label>
+            <input matInput [(ngModel)]="quickTypeName" placeholder="e.g. Vendor, SoftwareService"
+                   (keyup.enter)="addQuickEntityType()">
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="qa-field">
+            <mat-label>Parent type (optional — "is a")</mat-label>
+            <mat-select [(ngModel)]="quickTypeParent">
+              <mat-option value="">None (top-level type)</mat-option>
+              <mat-option *ngFor="let t of availableTypeNames" [value]="t">{{ t }}</mat-option>
+            </mat-select>
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="qa-field qa-grow">
+            <mat-label>Description (optional)</mat-label>
+            <input matInput [(ngModel)]="quickTypeDescription" placeholder="What does this type represent?">
+          </mat-form-field>
+          <button mat-raised-button color="primary" (click)="addQuickEntityType()"
+                  [disabled]="addingType || !quickTypeName.trim()">
+            <mat-icon>add</mat-icon> {{ addingType ? 'Adding…' : 'Add Type' }}
           </button>
         </div>
 
-        <!-- Not active / no ontology bound -->
-        <ng-container *ngIf="!owlStatus || !owlStatus.reasonerActive || !owlStatus.ontologyBound">
+        <!-- Quick Add Relationship -->
+        <div class="quick-add-row" *ngIf="quickAddMode === 'relation'">
+          <mat-form-field appearance="outline" class="qa-field">
+            <mat-label>Source type</mat-label>
+            <input matInput [(ngModel)]="quickRelSource" list="active-type-datalist" placeholder="e.g. Person">
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="qa-field">
+            <mat-label>Relationship name</mat-label>
+            <input matInput [(ngModel)]="quickRelName" placeholder="e.g. WORKS_FOR">
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="qa-field">
+            <mat-label>Target type</mat-label>
+            <input matInput [(ngModel)]="quickRelTarget" list="active-type-datalist" placeholder="e.g. Organization">
+          </mat-form-field>
+          <mat-checkbox [(ngModel)]="quickRelTransitive" class="qa-check"
+                        matTooltip="If A links to B and B links to C, automatically infer A links to C">
+            Chains across hops
+          </mat-checkbox>
+          <button mat-raised-button color="primary" (click)="addQuickRelationship()"
+                  [disabled]="addingType || !quickRelName.trim() || !quickRelSource.trim() || !quickRelTarget.trim()">
+            <mat-icon>add_link</mat-icon> {{ addingType ? 'Adding…' : 'Add Relationship' }}
+          </button>
+        </div>
+
+        <datalist id="active-type-datalist">
+          <option *ngFor="let t of availableTypeNames" [value]="t"></option>
+        </datalist>
+      </mat-card-content>
+    </mat-card>
+
+    <!-- STEP 3: Type Check & Inference (Plain English, no OWL jargon required) -->
+    <mat-card class="owl-card step-card">
+      <div class="step-card-header">
+        <span class="step-badge">Step 3</span>
+        <div>
+          <h3 class="step-title">
+            Type Check &amp; Inference
+            <mat-spinner *ngIf="owlLoading" diameter="16" class="owl-spinner"></mat-spinner>
+          </h3>
+          <p class="step-desc">Check whether graph entities match your schema, infer inherited types &amp; links, and catch conflicts.</p>
+        </div>
+        <div class="owl-actions">
+          <button mat-raised-button color="primary" (click)="classify()"
+                  [disabled]="classifying || owlClassifying || inducingTypes || owlLoading"
+                  matTooltip="Classify entities, fill missing types with AI if needed, and infer inherited types and relationships">
+            <mat-icon>{{ classifying ? 'hourglass_empty' : 'fact_check' }}</mat-icon>
+            {{ classifying ? 'Checking…' : 'Run Type Check & Auto-Classify' }}
+          </button>
+          <button mat-stroked-button [matMenuTriggerFor]="checkModeMenu"
+                  [disabled]="classifying || owlClassifying || inducingTypes || owlLoading">
+            More options <mat-icon>arrow_drop_down</mat-icon>
+          </button>
+          <mat-menu #checkModeMenu="matMenu">
+            <button mat-menu-item (click)="runOwlOnly()">
+              <mat-icon>rule</mat-icon>
+              <span>Re-check with current rules only (no AI)</span>
+            </button>
+            <button mat-menu-item (click)="induceTypes()">
+              <mat-icon>auto_awesome</mat-icon>
+              <span>Suggest missing types &amp; aliases with AI</span>
+            </button>
+            <mat-divider></mat-divider>
+            <button mat-menu-item (click)="showTechnicalDetails = !showTechnicalDetails">
+              <mat-icon>{{ showTechnicalDetails ? 'visibility_off' : 'code' }}</mat-icon>
+              <span>{{ showTechnicalDetails ? 'Hide technical OWL rule IDs' : 'Show technical OWL rule IDs' }}</span>
+            </button>
+          </mat-menu>
+        </div>
+      </div>
+
+      <mat-card-content>
+        <div *ngIf="owlError" class="derive-error">
+          <mat-icon>error_outline</mat-icon>
+          <span>{{ owlError }}</span>
+          <button mat-stroked-button type="button" (click)="loadOwlStatus(true)">Retry</button>
+        </div>
+
+        <!-- Not checked yet / no schema active -->
+        <ng-container *ngIf="!owlError && (!owlStatus || !owlStatus.reasonerActive || !owlStatus.ontologyBound)">
           <div class="owl-inactive">
             <mat-icon class="owl-inactive-icon">radar</mat-icon>
-            <span class="owl-inactive-label">OWL-RL not run / no ontology bound</span>
+            <span class="owl-inactive-label">
+              {{ report?.ontologyBound ? 'Not checked yet — click "Run Type Check & Auto-Classify" above.' : 'No type schema active yet — complete Step 1 or click "Run Type Check & Auto-Classify" to auto-generate one.' }}
+            </span>
           </div>
         </ng-container>
 
         <!-- Active -->
         <ng-container *ngIf="owlStatus && owlStatus.reasonerActive && owlStatus.ontologyBound">
-          <!-- Active badge + ontology name -->
           <div class="owl-active-badge">
             <mat-icon class="owl-active-icon">verified</mat-icon>
-            <span class="owl-active-label">OWL-RL active</span>
+            <span class="owl-active-label">Type check active</span>
             <span class="owl-ontology-name muted" *ngIf="owlStatus.ontologyName">— {{ owlStatus.ontologyName }}</span>
           </div>
 
-          <!-- Stat row -->
+          <!-- Plain-English stat row -->
           <div class="owl-stat-row">
-            <div class="owl-stat" matTooltip="Entity types (OWL classes) defined in the ontology">
+            <div class="owl-stat" matTooltip="Entity types defined in the active schema">
               <span class="owl-stat-value">{{ owlStatus.classCount }}</span>
-              <span class="owl-stat-label">Classes</span>
+              <span class="owl-stat-label">Entity Types</span>
             </div>
-            <div class="owl-stat" matTooltip="Relationship types, with their domain/range constraints">
+            <div class="owl-stat" matTooltip="Relationship types connecting entities">
               <span class="owl-stat-value">{{ owlStatus.objectPropertyCount }}</span>
-              <span class="owl-stat-label">Object props</span>
+              <span class="owl-stat-label">Relationships</span>
             </div>
-            <div class="owl-stat" matTooltip="Typed fields (data properties) on entity types">
+            <div class="owl-stat" matTooltip="Typed attributes/fields on entities">
               <span class="owl-stat-value">{{ owlStatus.dataPropertyCount }}</span>
-              <span class="owl-stat-label">Data props</span>
+              <span class="owl-stat-label">Fields</span>
             </div>
-            <div class="owl-stat" matTooltip="Total structural constraints — subclass, domain/range, disjointness, …">
+            <div class="owl-stat" matTooltip="Total type rules (inheritance, domain/range, conflicts)">
               <span class="owl-stat-value">{{ owlStatus.axiomCount }}</span>
-              <span class="owl-stat-label">Axioms</span>
+              <span class="owl-stat-label">Rules</span>
             </div>
-            <div class="owl-stat" matTooltip="New facts the OWL reasoner inferred from the axioms">
+            <div class="owl-stat" matTooltip="New facts automatically derived from your type rules">
               <span class="owl-stat-value">{{ owlStatus.entailmentsMaterialized }}</span>
-              <span class="owl-stat-label">Entailments</span>
+              <span class="owl-stat-label">Inferred Facts</span>
             </div>
             <div class="owl-stat" *ngIf="owlStatus.inferredTypeCount != null"
-                 matTooltip="Instance-level inferred is-a type memberships (subClassOf classification over the real graph)">
+                 matTooltip="Entities that inherited a broader parent type">
               <span class="owl-stat-value">{{ owlStatus.inferredTypeCount }}</span>
-              <span class="owl-stat-label">is-a types</span>
+              <span class="owl-stat-label">Inherited Types</span>
             </div>
             <div class="owl-stat" *ngIf="owlStatus.inferredFuzzyTypeCount != null && owlStatus.inferredFuzzyTypeCount > 0"
-                 matTooltip="Graded (fuzzy, degree &lt; 100%) inferred type memberships propagated via Gödel supremum">
+                 matTooltip="Uncertain (partial-confidence) type assignments">
               <span class="owl-stat-value">{{ owlStatus.inferredFuzzyTypeCount }}</span>
-              <span class="owl-stat-label">fuzzy types</span>
+              <span class="owl-stat-label">Likely Types</span>
             </div>
             <div class="owl-stat" *ngIf="owlStatus.inferredRelationCount != null"
-                 matTooltip="Inferred has-a transitive-closure relations (materialized as INFERRED edges in the graph)">
+                 matTooltip="Chained relationships inferred across multiple hops">
               <span class="owl-stat-value">{{ owlStatus.inferredRelationCount }}</span>
-              <span class="owl-stat-label">has-a closure</span>
+              <span class="owl-stat-label">Inferred Links</span>
             </div>
           </div>
 
           <!-- Consistency -->
           <div class="owl-consistency" [class.owl-consistent]="owlStatus.consistent" [class.owl-inconsistent]="!owlStatus.consistent">
             <mat-icon>{{ owlStatus.consistent ? 'check_circle' : 'cancel' }}</mat-icon>
-            <ng-container *ngIf="owlStatus.consistent">Consistent</ng-container>
+            <ng-container *ngIf="owlStatus.consistent">Consistent — no type conflicts detected</ng-container>
             <ng-container *ngIf="!owlStatus.consistent">
-              <ng-container *ngIf="(owlStatus.inconsistencies?.length || 0) === 1">1 inconsistency</ng-container>
-              <ng-container *ngIf="(owlStatus.inconsistencies?.length || 0) !== 1">{{ owlStatus.inconsistencies?.length || 0 }} inconsistencies</ng-container>
+              <ng-container *ngIf="(owlStatus.inconsistencies?.length || 0) === 1">1 type conflict found</ng-container>
+              <ng-container *ngIf="(owlStatus.inconsistencies?.length || 0) !== 1">{{ owlStatus.inconsistencies?.length || 0 }} type conflicts found</ng-container>
             </ng-container>
           </div>
           <ul class="owl-inconsistencies" *ngIf="!owlStatus.consistent && owlStatus.inconsistencies?.length">
             <li *ngFor="let inc of owlStatus.inconsistencies" class="owl-inconsistency-item">
               <div class="inc-head">
-                <span class="trace-rule-badge conflict" *ngIf="inc.ruleId">{{ inc.ruleId }}</span>
+                <span class="trace-rule-badge conflict" *ngIf="showTechnicalDetails && inc.ruleId">{{ inc.ruleId }}</span>
                 <button type="button" class="entity-jump-btn" *ngIf="inc.entityId"
                         (click)="onFocusEntity(inc.entityId)" matTooltip="Focus entity on graph">
                   {{ inc.entityLabel || inc.entityId }}
@@ -207,48 +339,48 @@
             </li>
           </ul>
 
-          <!-- Entailment Decisions & Reasoning Traces -->
+          <!-- Inferred Decisions & Explanations -->
           <div *ngIf="owlStatus.entailmentTraces?.length" class="entailment-traces-section">
             <div class="section-header-row">
-              <span class="owl-entailments-label">Entailment decisions &amp; reasoning traces ({{ owlStatus.entailmentTraces!.length }})</span>
+              <span class="owl-entailments-label">Inferred Decisions ({{ filteredEntailmentTraces.length }} / {{ owlStatus.entailmentTraces!.length }})</span>
               <div class="trace-filter-pills">
-                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'ALL'"
-                        (click)="entailmentFilter = 'ALL'">All</button>
-                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'INFERRED_TYPE'"
-                        *ngIf="countTracesByKind('INFERRED_TYPE') > 0"
-                        (click)="entailmentFilter = 'INFERRED_TYPE'">
-                  is-a ({{ countTracesByKind('INFERRED_TYPE') }})
+                <button type="button" class="trace-pill" [class.active]="entailmentFilter === 'ALL'"
+                        (click)="setEntailmentFilter('ALL')">All</button>
+                <button type="button" class="trace-pill" *ngIf="countTracesByKind('INFERRED_TYPE') > 0"
+                        [class.active]="entailmentFilter === 'INFERRED_TYPE'"
+                        (click)="setEntailmentFilter('INFERRED_TYPE')">
+                  Inherited types ({{ countTracesByKind('INFERRED_TYPE') }})
                 </button>
-                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'FUZZY_TYPE'"
-                        *ngIf="countTracesByKind('FUZZY_TYPE') > 0"
-                        (click)="entailmentFilter = 'FUZZY_TYPE'">
-                  Fuzzy ({{ countTracesByKind('FUZZY_TYPE') }})
+                <button type="button" class="trace-pill" *ngIf="countTracesByKind('FUZZY_TYPE') > 0"
+                        [class.active]="entailmentFilter === 'FUZZY_TYPE'"
+                        (click)="setEntailmentFilter('FUZZY_TYPE')">
+                  Likely types ({{ countTracesByKind('FUZZY_TYPE') }})
                 </button>
-                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'INFERRED_RELATION'"
-                        *ngIf="countTracesByKind('INFERRED_RELATION') > 0"
-                        (click)="entailmentFilter = 'INFERRED_RELATION'">
-                  has-a ({{ countTracesByKind('INFERRED_RELATION') }})
+                <button type="button" class="trace-pill" *ngIf="countTracesByKind('INFERRED_RELATION') > 0"
+                        [class.active]="entailmentFilter === 'INFERRED_RELATION'"
+                        (click)="setEntailmentFilter('INFERRED_RELATION')">
+                  Inferred links ({{ countTracesByKind('INFERRED_RELATION') }})
                 </button>
-                <button type="button" class="filter-pill" [class.active]="entailmentFilter === 'INCONSISTENCY'"
-                        *ngIf="countTracesByKind('INCONSISTENCY') > 0"
-                        (click)="entailmentFilter = 'INCONSISTENCY'">
+                <button type="button" class="trace-pill conflict" *ngIf="countTracesByKind('INCONSISTENCY') > 0"
+                        [class.active]="entailmentFilter === 'INCONSISTENCY'"
+                        (click)="setEntailmentFilter('INCONSISTENCY')">
                   Conflicts ({{ countTracesByKind('INCONSISTENCY') }})
                 </button>
               </div>
             </div>
 
-            <div class="trace-list">
-              <div *ngFor="let decision of filteredEntailmentTraces; let i = index" class="trace-card"
-                   [class]="'trace-kind-' + decision.kind.toLowerCase()">
+            <div class="trace-card-list">
+              <div *ngFor="let decision of filteredEntailmentTraces; let i = index; trackBy: trackByIndex"
+                   class="trace-card" [class]="'trace-' + decision.kind.toLowerCase()">
                 <div class="trace-card-head" (click)="toggleTraceExpanded(i)">
                   <span class="trace-kind-pill" [class]="decision.kind.toLowerCase()">
                     {{ entailmentKindLabel(decision.kind) }}
                   </span>
-                  <span class="trace-rule-badge" [matTooltip]="decision.ruleLabel || decision.ruleId">
+                  <span class="trace-rule-badge" *ngIf="showTechnicalDetails" [matTooltip]="decision.ruleLabel || decision.ruleId">
                     {{ decision.ruleId }}
                   </span>
                   <span class="trace-conclusion">{{ decision.conclusion }}</span>
-                  <span class="trace-degree" [matTooltip]="'Entailment confidence / membership degree'">
+                  <span class="trace-degree" matTooltip="Confidence score">
                     {{ (decision.degree * 100) | number:'1.0-0' }}%
                   </span>
                   <mat-icon class="trace-chevron">
@@ -258,7 +390,7 @@
 
                 <div class="trace-entities" *ngIf="decision.subjectId || decision.objectId">
                   <button type="button" class="entity-jump-btn" *ngIf="decision.subjectId"
-                          (click)="onFocusEntity(decision.subjectId)" matTooltip="Focus subject on graph">
+                          (click)="onFocusEntity(decision.subjectId)" matTooltip="Focus entity on graph">
                     <mat-icon class="jump-icon">my_location</mat-icon>
                     {{ decision.subjectLabel || decision.subjectId }}
                   </button>
@@ -275,7 +407,7 @@
 
                 <div class="trace-proof" *ngIf="expandedTraceKeys.has(i)">
                   <div class="trace-proof-title">
-                    How it worked — {{ decision.ruleLabel || decision.ruleId }}
+                    Why this was inferred{{ decision.ruleLabel ? ' — ' + decision.ruleLabel : '' }}
                   </div>
                   <ol class="trace-premises" *ngIf="decision.premises?.length">
                     <li *ngFor="let step of decision.premises">{{ step }}</li>
@@ -288,34 +420,33 @@
             </div>
           </div>
 
-          <!-- Fallback sample entailments when structured traces are absent -->
-          <div *ngIf="!owlStatus.entailmentTraces?.length && owlStatus.sampleEntailments?.length" class="owl-entailments">
-            <span class="owl-entailments-label muted">Inferred (sample):</span>
+          <!-- Fallback sample inferred facts -->
+          <div *ngIf="!owlStatus.entailmentTraces?.length && sampleEntailmentRows.length" class="owl-entailments">
+            <span class="owl-entailments-label muted">Inferred facts (sample):</span>
             <ul class="owl-entailments-list">
-              <li *ngFor="let e of owlStatus.sampleEntailments" [matTooltip]="e">{{ entailmentProse(e) }}</li>
+              <li *ngFor="let e of sampleEntailmentRows; trackBy: trackByIndex" [matTooltip]="showTechnicalDetails ? e.raw : ''">{{ e.prose }}</li>
             </ul>
           </div>
 
-          <!-- Schema Explorer (Classes, Object Properties, Data Properties) -->
+          <!-- Schema Summary (Plain English) -->
           <mat-expansion-panel *ngIf="owlStatus.schema && ((owlStatus.schema.classes?.length || 0) > 0 || (owlStatus.schema.objectProperties?.length || 0) > 0 || (owlStatus.schema.dataProperties?.length || 0) > 0)"
                                class="schema-explorer-panel">
             <mat-expansion-panel-header>
               <mat-panel-title>
                 <mat-icon class="schema-panel-icon">account_tree</mat-icon>
-                Schema Explorer
+                Active Schema Rules
               </mat-panel-title>
               <mat-panel-description>
-                {{ owlStatus.schema.classes?.length || 0 }} classes ·
-                {{ owlStatus.schema.objectProperties?.length || 0 }} relations ·
-                {{ owlStatus.schema.dataProperties?.length || 0 }} props
+                {{ owlStatus.schema.classes?.length || 0 }} types ·
+                {{ owlStatus.schema.objectProperties?.length || 0 }} relationships ·
+                {{ owlStatus.schema.dataProperties?.length || 0 }} fields
               </mat-panel-description>
             </mat-expansion-panel-header>
 
-            <!-- Classes -->
             <div class="schema-subsection" *ngIf="owlStatus.schema.classes?.length">
-              <h5>Classes (click to inspect matching entities)</h5>
+              <h5>Entity Types (click any type to check matching entities below)</h5>
               <div class="schema-class-list">
-                <div *ngFor="let cls of owlStatus.schema.classes" class="schema-class-row">
+                <div *ngFor="let cls of owlStatus.schema.classes; trackBy: trackByClassName" class="schema-class-row">
                   <button type="button" class="schema-class-btn"
                           [class.active]="inspectedClass === cls.name"
                           (click)="inspectSchemaClass(cls.name)">
@@ -323,66 +454,42 @@
                     <span class="class-count-pill" *ngIf="cls.entityCount != null">{{ cls.entityCount }}</span>
                   </button>
                   <div class="schema-axioms">
-                    <span class="axiom-chip sub" *ngFor="let sup of cls.superClasses">⊑ {{ sup }}</span>
-                    <span class="axiom-chip eq" *ngFor="let eq of cls.equivalentClasses">≡ {{ eq }}</span>
-                    <span class="axiom-chip disj" *ngFor="let disj of cls.disjointWith">⊥ {{ disj }}</span>
+                    <span class="axiom-chip sub" *ngFor="let sup of cls.superClasses">is a {{ sup }}</span>
+                    <span class="axiom-chip eq" *ngFor="let eq of cls.equivalentClasses">same as {{ eq }}</span>
+                    <span class="axiom-chip disj" *ngFor="let disj of cls.disjointWith">cannot also be {{ disj }}</span>
                     <span class="axiom-chip restr" *ngFor="let r of cls.restrictions">{{ r }}</span>
                   </div>
                 </div>
               </div>
-
-              <!-- Live class entity lookup results -->
-              <div class="class-lookup-box" *ngIf="inspectedClass">
-                <div class="class-lookup-header">
-                  <strong>Entities of type "{{ inspectedClass }}" (direct &amp; inherited)</strong>
-                  <mat-spinner *ngIf="classLookupLoading" diameter="16"></mat-spinner>
-                </div>
-                <div class="derive-error" *ngIf="classLookupError">{{ classLookupError }}</div>
-                <div *ngIf="classLookupResult as res">
-                  <div class="muted" *ngIf="res.matches.length === 0">No matching entities found in this graph.</div>
-                  <div class="lookup-match-list" *ngIf="res.matches.length > 0">
-                    <div *ngFor="let m of res.matches" class="lookup-match-row">
-                      <button type="button" class="entity-jump-btn" (click)="onFocusEntity(m.nodeId)">
-                        {{ m.title || m.nodeId }}
-                      </button>
-                      <span class="lookup-types" *ngIf="m.directTypes?.length">direct: {{ m.directTypes.join(', ') }}</span>
-                      <span class="lookup-types inherited" *ngIf="m.inheritedTypes?.length">via is-a: {{ m.inheritedTypes.join(', ') }}</span>
-                      <span class="trace-degree">{{ (m.confidence * 100) | number:'1.0-0' }}%</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
             </div>
 
-            <!-- Object properties -->
             <div class="schema-subsection" *ngIf="owlStatus.schema.objectProperties?.length">
-              <h5>Object Properties (Relations)</h5>
+              <h5>Allowed Relationships</h5>
               <div class="schema-prop-list">
                 <div *ngFor="let p of owlStatus.schema.objectProperties" class="schema-prop-row">
                   <span class="prop-sig">
-                    <span class="muted">{{ p.domain || 'Thing' }}</span>
+                    <span class="muted">{{ p.domain || 'Any entity' }}</span>
                     &mdash;[<strong>{{ p.name }}</strong>]&rarr;
-                    <span class="muted">{{ p.range || 'Thing' }}</span>
+                    <span class="muted">{{ p.range || 'Any entity' }}</span>
                   </span>
                   <div class="schema-axioms">
                     <span class="axiom-chip char" *ngFor="let c of p.characteristics">{{ c }}</span>
-                    <span class="axiom-chip eq" *ngIf="p.inverseOf">inv({{ p.inverseOf }})</span>
-                    <span class="axiom-chip sub" *ngFor="let sp of p.subProperties">⊑ {{ sp }}</span>
+                    <span class="axiom-chip eq" *ngIf="p.inverseOf">reverse of {{ p.inverseOf }}</span>
+                    <span class="axiom-chip sub" *ngFor="let sp of p.subProperties">sub-link of {{ sp }}</span>
                   </div>
                 </div>
               </div>
             </div>
 
-            <!-- Data properties -->
             <div class="schema-subsection" *ngIf="owlStatus.schema.dataProperties?.length">
-              <h5>Data Properties (Attributes)</h5>
+              <h5>Entity Fields</h5>
               <div class="schema-prop-list">
                 <div *ngFor="let dp of owlStatus.schema.dataProperties" class="schema-prop-row">
                   <span class="prop-sig">
                     <span class="muted" *ngIf="dp.domain">{{ dp.domain }}.</span><strong>{{ dp.name }}</strong>
                     <span class="muted" *ngIf="dp.datatype"> : {{ dp.datatype }}</span>
                   </span>
-                  <span class="axiom-chip char" *ngIf="dp.functional">functional</span>
+                  <span class="axiom-chip char" *ngIf="dp.functional">single value</span>
                 </div>
               </div>
             </div>
@@ -391,48 +498,161 @@
       </mat-card-content>
     </mat-card>
 
-    <!-- Conformance report -->
+    <!-- STEP 4: Interactive Verify Types & Test Sample Data -->
+    <mat-card class="step-card verify-card" *ngIf="report?.ontologyBound || availableTypeNames.length > 0">
+      <div class="step-card-header">
+        <span class="step-badge">Step 4</span>
+        <div>
+          <h3 class="step-title">Verify Types &amp; Test Sample Records</h3>
+          <p class="step-desc">Look up every entity matching a type (including inherited subtypes), or test whether a sample entity passes your schema rules.</p>
+        </div>
+      </div>
+
+      <mat-card-content>
+        <div class="verify-grid">
+          <!-- Left: Check graph entities by type -->
+          <div class="verify-box">
+            <h4 class="verify-box-title"><mat-icon>search</mat-icon> Check Graph Entities by Type</h4>
+            <div class="verify-input-row">
+              <mat-form-field appearance="outline" class="grow">
+                <mat-label>Entity type to check</mat-label>
+                <input matInput [(ngModel)]="verifyTypeQuery" list="active-type-datalist"
+                       placeholder="Pick or type a name (e.g. Person)"
+                       (keyup.enter)="runVerifyTypeLookup()">
+              </mat-form-field>
+              <button mat-raised-button color="primary" (click)="runVerifyTypeLookup()"
+                      [disabled]="classLookupLoading || !verifyTypeQuery.trim()">
+                <mat-icon>verified</mat-icon> Check Type
+              </button>
+            </div>
+
+            <div class="quick-type-chips" *ngIf="availableTypeNames.length > 0">
+              <button type="button" class="trace-pill" *ngFor="let t of (availableTypeNames | slice:0:10)"
+                      [class.active]="inspectedClass === t"
+                      (click)="inspectSchemaClass(t, true)">
+                {{ t }}
+              </button>
+            </div>
+
+            <div class="class-lookup-box" *ngIf="inspectedClass">
+              <div class="class-lookup-header">
+                <strong>Entities matching "{{ inspectedClass }}" (direct &amp; inherited)</strong>
+                <mat-spinner *ngIf="classLookupLoading" diameter="16"></mat-spinner>
+              </div>
+              <div class="derive-error" *ngIf="classLookupError">{{ classLookupError }}</div>
+              <div *ngIf="classLookupResult as res">
+                <div class="muted" *ngIf="res.matches.length === 0">No entities in this graph match "{{ inspectedClass }}".</div>
+                <div class="lookup-match-list" *ngIf="res.matches.length > 0">
+                  <div *ngFor="let m of res.matches" class="lookup-match-row">
+                    <button type="button" class="entity-jump-btn" (click)="onFocusEntity(m.nodeId)">
+                      {{ m.title || m.nodeId }}
+                    </button>
+                    <span class="lookup-types" *ngIf="m.directTypes?.length">direct: {{ m.directTypes.join(', ') }}</span>
+                    <span class="lookup-types inherited" *ngIf="m.inheritedTypes?.length">inherited: {{ m.inheritedTypes.join(', ') }}</span>
+                    <span class="trace-degree">{{ (m.confidence * 100) | number:'1.0-0' }}%</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Test sample entity payload against schema rules -->
+          <div class="verify-box" *ngIf="boundSchema?.entityTypes?.length">
+            <h4 class="verify-box-title"><mat-icon>rule</mat-icon> Test a Sample Entity Against Rules</h4>
+            <div class="verify-input-row">
+              <mat-form-field appearance="outline" class="grow">
+                <mat-label>Entity type</mat-label>
+                <mat-select [ngModel]="testEntityTypeName" (ngModelChange)="onSelectTestEntityType($event)">
+                  <mat-option *ngFor="let et of boundSchema!.entityTypes" [value]="et.name">{{ et.name }}</mat-option>
+                </mat-select>
+              </mat-form-field>
+              <button mat-raised-button color="accent" (click)="runSampleValidation()"
+                      [disabled]="testValidating || !testEntityTypeName">
+                <mat-icon>play_arrow</mat-icon> {{ testValidating ? 'Checking…' : 'Verify Sample' }}
+              </button>
+            </div>
+
+            <div class="test-fields-grid" *ngIf="testSelectedEntityType?.fields?.length; else rawTestJson">
+              <ng-container *ngFor="let f of testSelectedEntityType!.fields">
+                <mat-checkbox *ngIf="(f.type || '').toUpperCase() === 'BOOLEAN'" [(ngModel)]="testFieldValues[f.name]">
+                  {{ f.name }}<span *ngIf="f.required"> *</span>
+                </mat-checkbox>
+                <mat-form-field *ngIf="(f.type || '').toUpperCase() !== 'BOOLEAN'" appearance="outline" class="test-field">
+                  <mat-label>{{ f.name }} ({{ f.type }}){{ f.required ? ' *' : '' }}</mat-label>
+                  <mat-select *ngIf="f.enumValues?.length" [(ngModel)]="testFieldValues[f.name]">
+                    <mat-option *ngFor="let opt of f.enumValues" [value]="opt">{{ opt }}</mat-option>
+                  </mat-select>
+                  <input *ngIf="!f.enumValues?.length" matInput
+                         [type]="((f.type || '').toUpperCase() === 'NUMBER' || (f.type || '').toUpperCase() === 'INTEGER') ? 'number' : 'text'"
+                         [(ngModel)]="testFieldValues[f.name]">
+                </mat-form-field>
+              </ng-container>
+            </div>
+            <ng-template #rawTestJson>
+              <mat-form-field appearance="outline" class="full-width">
+                <mat-label>Sample attributes (JSON)</mat-label>
+                <textarea matInput rows="3" [(ngModel)]="testRawJson"></textarea>
+              </mat-form-field>
+            </ng-template>
+
+            <div class="derive-error" *ngIf="testValidationError">{{ testValidationError }}</div>
+            <div class="validation-pass" *ngIf="testValidationChecked && testValidationResults.length === 0">
+              <mat-icon>check_circle</mat-icon> Sample passes all field and validation rules for {{ testEntityTypeName }}.
+            </div>
+            <div class="validation-fail" *ngIf="testValidationChecked && testValidationResults.length > 0">
+              <strong>{{ testValidationResults.length }} rule violation(s):</strong>
+              <ul>
+                <li *ngFor="let r of testValidationResults">
+                  <strong>{{ r.name }}</strong><span *ngIf="r.description"> — {{ r.description }}</span>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </mat-card-content>
+    </mat-card>
+
+    <!-- Graph Compliance Report (Violations with 1-click fixes) -->
     <mat-card *ngIf="report as r" class="report-card">
       <mat-card-header>
         <mat-card-title>
-          <ng-container *ngIf="r.ontologyBound">Conformance — {{ r.ontologyName }} (v{{ r.ontologyVersion }})</ng-container>
-          <ng-container *ngIf="!r.ontologyBound">Not bound</ng-container>
+          <ng-container *ngIf="r.ontologyBound">Graph Compliance Report — {{ r.ontologyName }} (v{{ r.ontologyVersion }})</ng-container>
+          <ng-container *ngIf="!r.ontologyBound">No Schema Activated</ng-container>
         </mat-card-title>
       </mat-card-header>
       <mat-card-content>
         <p *ngIf="!r.ontologyBound" class="muted">{{ r.message }}</p>
 
         <div *ngIf="r.ontologyBound">
-          <!-- D4: empty-graph guard — 0 entities is not "all good", it means nothing to check -->
           <div *ngIf="r.entitiesChecked === 0 && r.edgesChecked === 0" class="empty-graph-notice">
             <mat-icon>info_outline</mat-icon>
-            <span>Graph is empty — nothing to check yet. Crawl some documents to populate the graph, then re-check conformance.</span>
+            <span>This graph has no entities yet. Add or crawl data first, then run a type check.</span>
           </div>
 
           <ng-container *ngIf="r.entitiesChecked > 0 || r.edgesChecked > 0">
             <p class="conformance-message muted" *ngIf="r.message">{{ r.message }}</p>
             <div class="metric-grid">
               <div class="metric" [class.good]="(r.conformanceScore || 0) >= 0.9" [class.warn]="(r.conformanceScore || 0) < 0.9">
-                <span class="label">Conformance</span><span class="value">{{ pct(r.conformanceScore) }}</span>
+                <span class="label">Compliance</span><span class="value">{{ pct(r.conformanceScore) }}</span>
               </div>
               <div class="metric"><span class="label">Entities checked</span><span class="value">{{ r.entitiesChecked }}</span></div>
               <div class="metric" [class.warn]="r.nonConformantCount > 0">
-                <span class="label">Non-conformant</span><span class="value">{{ r.nonConformantCount }}</span>
+                <span class="label">Entity issues</span><span class="value">{{ r.nonConformantCount }}</span>
               </div>
               <div class="metric" [class.warn]="r.unknownTypeCount > 0">
-                <span class="label">Unknown type</span><span class="value">{{ r.unknownTypeCount }}</span>
+                <span class="label">Unknown types</span><span class="value">{{ r.unknownTypeCount }}</span>
               </div>
-              <div class="metric"><span class="label">Edges checked</span><span class="value">{{ r.edgesChecked }}</span></div>
+              <div class="metric"><span class="label">Links checked</span><span class="value">{{ r.edgesChecked }}</span></div>
               <div class="metric" [class.warn]="r.nonConformantEdgeCount > 0">
-                <span class="label">Non-conformant edges</span><span class="value">{{ r.nonConformantEdgeCount }}</span>
+                <span class="label">Link issues</span><span class="value">{{ r.nonConformantEdgeCount }}</span>
               </div>
             </div>
 
-            <!-- Node violations -->
+            <!-- Node violations with 1-click "+ Add type to schema" -->
             <div *ngIf="r.violations?.length" class="violations">
-              <h4>Node violations ({{ r.violations.length }})</h4>
+              <h4>Entity Issues ({{ r.violations.length }})</h4>
               <table class="v-table">
-                <thead><tr><th>Entity</th><th>Type</th><th>Issues</th></tr></thead>
+                <thead><tr><th>Entity</th><th>Type</th><th>Issues</th><th>Quick Fix</th></tr></thead>
                 <tbody>
                   <tr *ngFor="let v of r.violations">
                     <td>
@@ -443,6 +663,14 @@
                     </td>
                     <td>{{ v.entityType }}<span class="badge" *ngIf="v.unknownType">unknown</span></td>
                     <td>{{ v.messages.join('; ') }}</td>
+                    <td>
+                      <button *ngIf="v.unknownType && v.entityType" mat-stroked-button color="primary" class="quick-fix-btn"
+                              (click)="quickAddTypeFromViolation(v.entityType)"
+                              [disabled]="addingType">
+                        <mat-icon>add</mat-icon>
+                        {{ addingViolationType === v.entityType ? 'Adding…' : 'Add "' + v.entityType + '" to Schema' }}
+                      </button>
+                    </td>
                   </tr>
                 </tbody>
               </table>
@@ -450,7 +678,7 @@
 
             <!-- Edge violations -->
             <div *ngIf="r.edgeViolations?.length" class="violations">
-              <h4>Relationship violations ({{ r.edgeViolations.length }})</h4>
+              <h4>Relationship Issues ({{ r.edgeViolations.length }})</h4>
               <table class="v-table">
                 <thead><tr><th>Relationship</th><th>Source → Target</th><th>Reason</th></tr></thead>
                 <tbody>
@@ -465,7 +693,7 @@
 
             <p *ngIf="r.nonConformantCount === 0 && r.nonConformantEdgeCount === 0 && r.unknownTypeCount === 0"
                class="all-good">
-              <mat-icon>check_circle</mat-icon> All checked entities and relationships conform.
+              <mat-icon>check_circle</mat-icon> All checked entities and relationships match the active schema.
             </p>
           </ng-container>
         </div>

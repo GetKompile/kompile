@@ -22,7 +22,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Shared base class for channel adapters in kompile-kclaw.
@@ -32,11 +36,17 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public abstract class BaseChannelAdapter implements ChannelAdapter {
 
+    private static final int MAX_DISPATCH_THREADS = 8;
+
     protected final AgentExecutor agentExecutor;
     protected final Map<String, AdapterConfig> channelConfigs = new ConcurrentHashMap<>();
     protected volatile boolean running = false;
     protected volatile boolean ready = false;
     protected volatile String lastError;
+    private volatile boolean asyncDispatch = false;
+    private volatile ExecutorService dispatchExecutor;
+    private final ConcurrentHashMap<String, CompletableFuture<Void>> sessionChains =
+            new ConcurrentHashMap<>();
 
     /**
      * Optional publisher for {@link ChannelMessageReceivedEvent}. Set by the wiring layer
@@ -53,6 +63,15 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
         this.eventPublisher = eventPublisher;
     }
 
+    /**
+     * When enabled, inbound agent turns run off the transport I/O thread while remaining
+     * strictly ordered per {@code sessionKey}. Live runtimes enable this so long agent turns
+     * cannot starve WebSocket heartbeats, Socket Mode ACKs, or polling loops.
+     */
+    public void setAsyncDispatch(boolean asyncDispatch) {
+        this.asyncDispatch = asyncDispatch;
+    }
+
     @Override
     public void start() {
         if (running) {
@@ -62,6 +81,9 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
         try {
             lastError = null;
             ready = false;
+            if (asyncDispatch) {
+                ensureDispatchExecutor();
+            }
             doStart();
             running = true;
             log.info("{} adapter started", getChannelName());
@@ -73,6 +95,7 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
             } catch (RuntimeException cleanupError) {
                 e.addSuppressed(cleanupError);
             }
+            shutdownDispatchExecutor();
             throw e;
         }
     }
@@ -80,11 +103,16 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
     @Override
     public void stop() {
         if (!running) {
+            shutdownDispatchExecutor();
             return;
         }
         running = false;
         ready = false;
-        doStop();
+        try {
+            doStop();
+        } finally {
+            shutdownDispatchExecutor();
+        }
         log.info("{} adapter stopped", getChannelName());
     }
 
@@ -145,35 +173,78 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
             }
 
             String sessionKey = buildSessionKey(config, message);
-            String agentId = config.agentId();
-
-            responder.typing();
-
-            try {
-                AgentRequest request = AgentRequest.builder()
-                        .agentId(agentId)
-                        .sessionKey(sessionKey)
-                        .message(truncateMessage(message.content(), config.maxMessageLength()))
-                        .metadata(Map.of(
-                                "channel", getChannelName(),
-                                "userId", message.userId(),
-                                "userName", message.userName()
-                        ))
-                        .build();
-
-                AgentResponse response = agentExecutor.execute(request);
-
-                if (response.isSuccess()) {
-                    responder.reply(OutgoingMessage.reply(response.getResponse(), message.messageId()));
-                } else {
-                    responder.replyError(response.getError() != null ? response.getError() : "An error occurred");
-                }
-
-            } catch (Exception e) {
-                log.error("Error processing message from {}: {}", getChannelName(), message.messageId(), e);
-                responder.replyError("Internal error processing your request");
+            if (!asyncDispatch) {
+                executeTurn(config, sessionKey, message, responder);
+                return;
             }
+            ExecutorService executor = ensureDispatchExecutor();
+            AdapterConfig selectedConfig = config;
+            sessionChains.compute(sessionKey, (key, previous) -> {
+                CompletableFuture<Void> base = previous == null
+                        ? CompletableFuture.completedFuture(null)
+                        : previous.exceptionally(ignored -> null);
+                CompletableFuture<Void> next = base.thenRunAsync(
+                        () -> executeTurn(selectedConfig, sessionKey, message, responder),
+                        executor);
+                next.whenComplete((ignored, err) -> sessionChains.remove(key, next));
+                return next;
+            });
         };
+    }
+
+    private void executeTurn(
+            AdapterConfig config,
+            String sessionKey,
+            IncomingMessage message,
+            MessageResponder responder) {
+        String agentId = config.agentId();
+        responder.typing();
+
+        try {
+            AgentRequest request = AgentRequest.builder()
+                    .agentId(agentId)
+                    .sessionKey(sessionKey)
+                    .message(truncateMessage(message.content(), config.maxMessageLength()))
+                    .metadata(Map.of(
+                            "channel", getChannelName(),
+                            "userId", message.userId(),
+                            "userName", message.userName()
+                    ))
+                    .build();
+
+            AgentResponse response = agentExecutor.execute(request);
+
+            if (response.isSuccess()) {
+                responder.reply(OutgoingMessage.reply(response.getResponse(), message.messageId()));
+            } else {
+                responder.replyError(response.getError() != null ? response.getError() : "An error occurred");
+            }
+
+        } catch (Exception e) {
+            log.error("Error processing message from {}: {}", getChannelName(), message.messageId(), e);
+            responder.replyError("Internal error processing your request");
+        }
+    }
+
+    private synchronized ExecutorService ensureDispatchExecutor() {
+        if (dispatchExecutor == null || dispatchExecutor.isShutdown()) {
+            AtomicInteger counter = new AtomicInteger(1);
+            String channel = getChannelName();
+            dispatchExecutor = Executors.newFixedThreadPool(MAX_DISPATCH_THREADS, r -> {
+                Thread t = new Thread(r, "channel-dispatch-" + channel + "-" + counter.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        return dispatchExecutor;
+    }
+
+    private synchronized void shutdownDispatchExecutor() {
+        sessionChains.clear();
+        if (dispatchExecutor != null) {
+            dispatchExecutor.shutdownNow();
+            dispatchExecutor = null;
+        }
     }
 
     /** Publish a {@link ChannelMessageReceivedEvent} so graph-update pipelines can react. */

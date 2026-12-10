@@ -86,6 +86,10 @@ public class GcOptions {
     @Builder.Default
     int libBackupsKeep = GcConfig.DEFAULT_LIB_BACKUPS_KEEP;
 
+    /** Number of newest extracted {@code classpath-*} native caches to retain per platform; 0 disables. */
+    @Builder.Default
+    int nativeLibsKeep = GcConfig.DEFAULT_NATIVE_LIBS_KEEP;
+
     /**
      * Session whose scratch is cleaned regardless of age (the {@code session_id} parameter,
      * including {@code "current"} resolved by the caller); null = age rule only.

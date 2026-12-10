@@ -183,6 +183,50 @@ code.hash { font-family: monospace; font-size: 11px; background: var(--surface-m
 @media (max-width: 1100px) {
   .git-body { grid-template-columns: 1fr; }
   .compare-timelines, .compare-diffs { grid-template-columns: 1fr; }
+  .session-diff-split.with-transcript { grid-template-columns: 1fr; }
+}
+
+.diff-path-spacer { flex: 1; }
+
+.transcript-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color, #d0d7de);
+  background: var(--bg-surface, #fff);
+  color: var(--text-secondary, #57606a);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.transcript-mini-btn.active {
+  border-color: var(--color-primary, #0969da);
+  color: var(--color-primary, #0969da);
+}
+
+.transcript-mini-btn mat-icon {
+  font-size: 13px;
+  width: 13px;
+  height: 13px;
+}
+
+.session-diff-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.session-diff-split.with-transcript {
+  grid-template-columns: minmax(0, 1.3fr) minmax(300px, 0.95fr);
+}
+
+.session-diff-main,
+.session-diff-transcript {
+  min-width: 0;
 }
 
 .agent-panel { padding: 0; }

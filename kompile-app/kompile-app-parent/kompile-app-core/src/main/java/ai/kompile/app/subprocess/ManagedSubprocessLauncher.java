@@ -357,6 +357,7 @@ public abstract class ManagedSubprocessLauncher implements RestartableSubprocess
                 }
             }
         }
+        SubprocessClasspathBuilder.appendLoaderPathEntries(entries);
         Set<String> expanded = new LinkedHashSet<>();
         for (String entry : entries) {
             if (entry.endsWith(".jar") && isSpringBootFatJar(entry)) {
