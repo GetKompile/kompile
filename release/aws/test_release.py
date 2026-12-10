@@ -1448,9 +1448,9 @@ class BuildPlatformParityTest(unittest.TestCase):
                 "kompile-cli/kompile-model-cli/target/kompile-model": b"native-model-cli",
                 "kompile-cli/kompile-cli-remote/target/kompile-remote": b"native-remote-cli",
                 "kompile-cli/kompile-component-cli/target/kompile-component": b"native-component-cli",
-                "kompile-app/kompile-app-parent/kompile-app-main/target/kompile-app": b"native-app",
-                "kompile-app/kompile-app-parent/kompile-app-main/target/app-exec.jar": b"app",
-                "kompile-app/kompile-app-parent/kompile-app-main/target/kompile-vlm-test": b"native-vlm",
+                "kompile-app/kompile-app-parent/kompile-app-admin/target/kompile-app": b"native-app",
+                "kompile-app/kompile-app-parent/kompile-app-admin/target/app-exec.jar": b"app",
+                "kompile-app/kompile-app-parent/kompile-app-admin/target/kompile-vlm-test": b"native-vlm",
                 "kompile-app/kompile-models/kompile-model-staging/target/kompile-model-staging": b"native-staging",
                 "kompile-app/kompile-models/kompile-model-staging/target/staging-exec.jar": b"staging",
                 "kompile-app/kompile-app-parent/kompile-app-subprocess/kompile-app-subprocess-serving/target/kompile-model-serving": b"native-model-serving",
@@ -1473,7 +1473,7 @@ class BuildPlatformParityTest(unittest.TestCase):
             ).mkdir()
             app_native_libraries = (
                 root / "kompile-app" / "kompile-app-parent" /
-                "kompile-app-main" / "target" / "native-libs"
+                "kompile-app-admin" / "target" / "native-libs"
             )
             backend_manifest = (
                 app_native_libraries / "org" / "nd4j" / "linalg" / "cpu" /
@@ -1853,7 +1853,7 @@ class BuildPlatformParityTest(unittest.TestCase):
 
     def test_cuda_dual_backend_keeps_cpu_fallback_on_base_classifier(self):
         poms = (
-            "kompile-app/kompile-app-parent/kompile-app-main/pom.xml",
+            "kompile-app/kompile-app-parent/kompile-app-admin/pom.xml",
             "kompile-app/kompile-app-parent/kompile-app-chat/pom.xml",
             "kompile-app/kompile-app-parent/kompile-app-crawl-manager/pom.xml",
             "kompile-app/kompile-models/kompile-model-staging/pom.xml",
@@ -2032,7 +2032,7 @@ class BuildPlatformParityTest(unittest.TestCase):
         self.assertIn("<include>.kpack/**</include>", assembly)
         app_main = (
             REPOSITORY / "kompile-app" / "kompile-app-parent" /
-            "kompile-app-main" / "pom.xml"
+            "kompile-app-admin" / "pom.xml"
         ).read_text(encoding="utf-8")
         self.assertEqual(2, app_main.count("**/*.kpack"))
 
@@ -3509,7 +3509,7 @@ esac
             ":kompile-app-cli",
             ":kompile-model-cli",
             ":kompile-component-cli",
-            ":kompile-app-main",
+            ":kompile-app-admin",
             ":kompile-app-chat",
             ":kompile-app-crawl-manager",
             ":kompile-model-staging",
@@ -3612,7 +3612,7 @@ esac
         native_poms = (
             "kompile-cli/kompile-cli-main/pom.xml",
             "kompile-cli/kompile-component-cli/pom.xml",
-            "kompile-app/kompile-app-parent/kompile-app-main/pom.xml",
+            "kompile-app/kompile-app-parent/kompile-app-admin/pom.xml",
             "kompile-app/kompile-app-parent/kompile-app-chat/pom.xml",
             "kompile-app/kompile-app-parent/kompile-app-crawl-manager/pom.xml",
             "kompile-app/kompile-app-parent/kompile-app-lite/pom.xml",
@@ -3633,7 +3633,7 @@ esac
 
     def test_windows_native_heap_caps_fit_64_gib_azure_host(self):
         native_poms = (
-            "kompile-app/kompile-app-parent/kompile-app-main/pom.xml",
+            "kompile-app/kompile-app-parent/kompile-app-admin/pom.xml",
             "kompile-app/kompile-app-parent/kompile-app-chat/pom.xml",
             "kompile-app/kompile-app-parent/kompile-app-crawl-manager/pom.xml",
         )
