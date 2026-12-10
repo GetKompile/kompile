@@ -331,13 +331,6 @@
     </dependency>
 
     <dependency>
-      <groupId>org.eclipse.deeplearning4j</groupId>
-      <artifactId>tokenizers-native</artifactId>
-      <version>${nd4j.version}</version>
-      <classifier>${tokenizers.platform.classifier}</classifier>
-    </dependency>
-
-    <dependency>
       <groupId>ai.kompile</groupId>
       <artifactId>kompile-model-manager</artifactId>
       <version>${project.version}</version>
@@ -590,6 +583,12 @@
         </property>
       </activation>
       <dependencies>
+        <dependency> <!-- platform-specific native tokenizer JNI shim; omitted for backend-agnostic (-any) builds -->
+          <groupId>org.eclipse.deeplearning4j</groupId>
+          <artifactId>tokenizers-native</artifactId>
+          <version>${nd4j.version}</version>
+          <classifier>${tokenizers.platform.classifier}</classifier>
+        </dependency>
         <dependency> <!-- configured ND4J backend required for unit tests using Nd4j -->
           <groupId>org.eclipse.deeplearning4j</groupId>
           <artifactId>${nd4j.backend}</artifactId>
