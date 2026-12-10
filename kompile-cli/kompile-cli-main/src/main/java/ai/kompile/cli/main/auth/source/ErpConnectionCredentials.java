@@ -10,15 +10,18 @@ import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /** Named service-bound ERP secret envelopes in the existing owner-private credential store.
  * The opaque API-key slot holds the entire envelope, never non-secret OAuth metadata.
  * Bearer tokens are provisioned externally; this service does not acquire or refresh them.
  */
 public final class ErpConnectionCredentials {
+    public static final Set<String> TYPES = Set.of("SAP_NETWEAVER", "ODATA", "DYNAMICS365", "NETSUITE", "ODOO",
+            "SALESFORCE", "ORACLE_FUSION", "ORACLE_EBS", "JD_EDWARDS", "INFOR_MONGOOSE", "ACUMATICA");
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private ErpConnectionCredentials() {}
-    public static boolean isErp(String type) { return ErpSourceConfiguration.isErp(type); }
+    public static boolean isErp(String type) { return type != null && TYPES.contains(type.toUpperCase(Locale.ROOT)); }
     public static String provider(String type) {
         if (!isErp(type)) throw new IllegalArgumentException("Unsupported ERP source type");
         return "erp-" + type.toLowerCase(Locale.ROOT).replace('_', '-');

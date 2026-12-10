@@ -10,6 +10,7 @@
 package ai.kompile.cli.harness;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.MainCommand;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
 import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
 import ai.kompile.cli.main.chat.config.ModelDiscovery;
@@ -36,9 +37,12 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import picocli.CommandLine;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -79,6 +83,16 @@ class SlimCliHarnessBootTest {
                 "Slim CLI harness must not bundle vendored pi-mcp-adapter/package.json");
         assertNull(cl.getResource("pi-mcp-adapter/index.ts"),
                 "Slim CLI harness must not bundle vendored pi-mcp-adapter/index.ts");
+    }
+
+    @Test
+    void mainCommandBuildsPicoCliTreeAndPrintsVersionOnSlimClasspath() {
+        CommandLine cmd = new CommandLine(new MainCommand());
+        StringWriter out = new StringWriter();
+        cmd.setOut(new PrintWriter(out));
+        assertEquals(0, cmd.execute("--version"), "kompile --version must succeed on slim classpath");
+        assertFalse(out.toString().isBlank(), "kompile --version must emit version text");
+        assertNotNull(cmd.getSubcommands().get("auth"), "auth subcommand must register cleanly");
     }
 
     @Test
