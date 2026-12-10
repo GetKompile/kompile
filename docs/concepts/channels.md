@@ -4,7 +4,7 @@ Kompile's **Channels** component connects your Kompile agents directly to five r
 
 Channels run identically across all three deployment modes:
 - **Standalone CLI (`kompile auth channel serve`)** — zero server needed; runs listeners directly in the CLI harness using encrypted local storage (`~/.kompile/kclaw/channel-connections.json`).
-- **Web Harness (`kompile chat --web` on `:8081` → `/#/channels`)** — manage providers, credentials, enable/disable toggles, and test deliveries right in your browser alongside Web Chat. Product hosts (`--single-chat --product-profile`) expose the same page through a **Chat Channels** button when their policy declares `channels` (see [Declarative vertical web chat](../cli/spins.md#declarative-vertical-web-chat-productchatpolicy)).
+- **Web Harness (`kompile chat --web` on `:8081` → `/#/channels`)** — manage providers, credentials, enable/disable toggles, and test deliveries right in your browser alongside Web Chat. Product hosts (`--single-chat --product-profile`) expose the same page through a **Chat Channels** button when their policy declares `channels` (see [Declarative vertical web chat](../cli/spins.md#declarative-vertical-web-chat-productchatpolicy)). While a product session is open, it is also a live attach target: a channel attached to the product session id (`sessionId` or `!attach`) runs its turns inside that same session worker process, sharing its conversation, tools and MCP servers. The worker admits them one at a time through the same idle gate as browser turns.
 - **Kompile Server (`kompile-server` on `:8080` → Agent Hub → Channels)** — shared multi-user team control plane with one-time browser login codes (`kompile auth channel web-login`).
 
 > [!TIP]
