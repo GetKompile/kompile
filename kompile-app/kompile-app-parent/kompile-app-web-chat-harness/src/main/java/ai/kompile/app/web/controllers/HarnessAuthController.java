@@ -64,8 +64,10 @@ public class HarnessAuthController {
             String credentialName,
             Boolean manual,
             String enterpriseDomain,
-            String gateway) { }
+            String gateway,
+            String scopes) { }
     public record LoginReplyRequest(String promptId, String value) { }
+    public record TestIntegrationRequest(String sourceType, String locator, Integer maxDocuments) { }
 
     private final HarnessAuthWebService service;
     @Autowired(required = false) private KompileCliHarnessClient harnessClient;
@@ -265,7 +267,19 @@ public class HarnessAuthController {
                 request.credentialName(),
                 request.manual(),
                 request.enterpriseDomain(),
-                request.gateway()));
+                request.gateway(),
+                request.scopes()));
+    }
+
+    @PostMapping("/test-integration")
+    public ObjectNode testIntegration(@RequestBody TestIntegrationRequest request) {
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body is required");
+        }
+        return invoke(() -> service.testIntegration(
+                request.sourceType(),
+                request.locator(),
+                request.maxDocuments()));
     }
 
     @GetMapping("/login/{flowId}")

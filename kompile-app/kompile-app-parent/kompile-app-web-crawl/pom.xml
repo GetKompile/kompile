@@ -72,11 +72,6 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-crawl</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>ai.kompile</groupId>
             <artifactId>kompile-app-crawl-svc</artifactId>
             <version>${project.version}</version>
         </dependency>
@@ -98,11 +93,6 @@
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-app-ontology</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-platform</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>

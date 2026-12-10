@@ -213,6 +213,16 @@ public class IncrementalReasoningOrchestrator {
     String dataDir;
 
     /**
+     * Optional: user-authored FOL rule store + deductive forward-chaining entailment engine.
+     * Deductive rules run normal forward-chaining entailment into InferredFactStore & FactStore
+     * and are injected as hard (true) constraints into PSL in addition to soft PSL rules;
+     * probabilistic custom rules are injected with their configured weights.
+     */
+    @Nullable
+    @Autowired(required = false)
+    CustomFolRuleService customFolRuleService;
+
+    /**
      * Kompile-managed KB config — the single source for all confidence/evidence/learning tunables
      * (learning-enabled flag, PSL default rule weight, the full learner config, the MAP prior, the
      * MEBN cadence). No Spring {@code @Value}; null in plain-Java contexts → {@link KbConfig#defaults()}.
@@ -674,6 +684,24 @@ public class IncrementalReasoningOrchestrator {
         log.info("Grounding cascade for factSheet={}: FactStore has {} atoms; building PSL program",
                 factSheetId, factStore.size());
 
+        // ── STEP 1b (FOL Deductive Entailment): Materialize normal deductive FOL rules ──
+        // Runs forward-chaining entailment for user-authored FOL rules (ENTAILMENT_AND_PSL and
+        // ENTAILMENT_ONLY) BEFORE building the PSL program, asserting derived crisp facts as true
+        // into both InferredFactStore and FactStore so PSL reasons over them too.
+        if (customFolRuleService != null) {
+            try {
+                var folSummary = customFolRuleService.runDeductiveEntailment(
+                        factSheetId, factStore, state.inferredFactStore(), true);
+                if (folSummary.factsDerived() > 0) {
+                    log.info("Grounding cascade factSheet={}: deductive FOL entailment derived {} true fact(s) from {} rule(s)",
+                            factSheetId, folSummary.factsDerived(), folSummary.rulesEvaluated());
+                }
+            } catch (Exception e) {
+                log.warn("Grounding cascade factSheet={}: deductive FOL entailment failed — {}",
+                        factSheetId, e.getMessage());
+            }
+        }
+
         // ── STEP 2+3: Build PSL program from the observed FactStore ──────────────────
         publishProgress(factSheetId, runId, trigger,
                 GroundingProgressEvent.STAGE_PROGRAM_BUILD, GroundingProgressEvent.STATUS_STARTED,
@@ -685,6 +713,13 @@ public class IncrementalReasoningOrchestrator {
         // propagation rules added by buildProgramFromFactStore. This is the pluggable
         // rule seam described in design spec §7 (P0 build plan item 4).
         loadProjectPslRules(program);
+
+        // ── STEP 3b-fol: Inject user-authored FOL rules IN ADDITION TO PSL rules ────
+        // ENTAILMENT_AND_PSL rules are injected as hard (true / infinite weight) constraints;
+        // PROBABILISTIC rules are injected with their user-configured weight.
+        if (customFolRuleService != null) {
+            customFolRuleService.injectIntoPslProgram(factSheetId, program);
+        }
 
         // Diagnose all-1.0 programs: when every observed atom is at value 1.0 the MAP
         // solve will also produce targets at 1.0, making loss=0 and versionsWritten=0

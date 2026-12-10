@@ -37,6 +37,7 @@ import {
   DiffIndexStats,
   DiffSearchParams
 } from '@shared/services/diff-index.service';
+import { TranscriptContextPaneComponent } from '@shared/components/transcript-context-pane/transcript-context-pane.component';
 
 @Component({
   selector: 'app-diff-index-browser',
@@ -55,16 +56,18 @@ import {
     MatTooltipModule,
     MatProgressBarModule,
     MatDividerModule,
-    MatBadgeModule
+    MatBadgeModule,
+    TranscriptContextPaneComponent
   ],
   templateUrl: './diff-index-browser.component.html',
   styleUrls: ['./diff-index-browser.component.css']
 })
 export class DiffIndexBrowserComponent implements OnInit {
   // Search state
-  searchParams: DiffSearchParams = { limit: 50 };
+  searchParams: DiffSearchParams = { limit: 50, includeContent: false };
   searchResults: DiffIndexEntry[] = [];
   selectedEntry: DiffIndexEntry | null = null;
+  showTranscriptContext = true;
 
   // Aggregation data
   projects: DiffProject[] = [];
@@ -107,7 +110,7 @@ export class DiffIndexBrowserComponent implements OnInit {
   }
 
   clearSearch(): void {
-    this.searchParams = { limit: 50 };
+    this.searchParams = { limit: 50, includeContent: false };
     this.doSearch();
   }
 

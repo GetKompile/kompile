@@ -1,0 +1,670 @@
+<div class="pr-detail-page">
+  <div *ngIf="loading" class="state-box">
+    <mat-spinner diameter="32"></mat-spinner>
+    <span>Loading conversation diffs…</span>
+  </div>
+
+  <div *ngIf="!loading && error" class="state-box error">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+    <a routerLink="/reviews" class="back-link">Back to Pull Requests</a>
+  </div>
+
+  <ng-container *ngIf="!loading && detail">
+    <!-- Top PR Header -->
+    <div class="pr-header">
+      <div class="pr-header-top">
+        <a routerLink="/reviews" class="back-btn">
+          <mat-icon>arrow_back</mat-icon> Pull Requests
+        </a>
+        <button *ngIf="hasPendingLiveUpdates" type="button" class="hdr-btn primary" (click)="loadDetail(true)">
+          <mat-icon>sync</mat-icon> New edits arrived — Refresh
+        </button>
+        <span class="spacer"></span>
+        <button type="button" class="hdr-btn" (click)="runImpact()" [disabled]="impactLoading">
+          <mat-icon>radar</mat-icon> {{ impactLoading ? 'Analyzing…' : 'Blast Radius' }}
+        </button>
+        <button *ngIf="detail.webChatUrl" type="button" class="hdr-btn" (click)="openInWebChat()">
+          <mat-icon>open_in_new</mat-icon> Open in Web Chat
+        </button>
+        <button type="button" class="hdr-btn primary" (click)="reviewMenuOpen = !reviewMenuOpen">
+          <mat-icon>rate_review</mat-icon> Review Changes
+        </button>
+      </div>
+
+      <div class="pr-title-row">
+        <h1>{{ detail.summary.title }}</h1>
+        <span class="status-badge" [ngClass]="'st-' + detail.review.status.toLowerCase()">
+          {{ statusLabel(detail.review.status) }}
+        </span>
+      </div>
+
+      <div class="pr-meta-row">
+        <button type="button" class="session-pill" (click)="copySessionId()" matTooltip="Click to copy conversation session ID">
+          <mat-icon>forum</mat-icon> {{ sessionId }}
+        </button>
+        <span *ngIf="detail.summary.agent" class="meta-item">Agent: <strong>{{ detail.summary.agent }}</strong></span>
+        <span *ngIf="detail.summary.source" class="meta-item">Source: <strong>{{ detail.summary.source }}</strong></span>
+        <span *ngFor="let m of detail.summary.models" class="chip">{{ m }}</span>
+        <span class="diffstat">
+          <span class="add">+{{ detail.summary.linesAdded }}</span>
+          <span class="del">-{{ detail.summary.linesRemoved }}</span>
+        </span>
+        <span class="viewed-progress">{{ viewedCount }} / {{ detail.files.length }} files viewed</span>
+      </div>
+
+      <!-- Review Decision Drawer -->
+      <div *ngIf="reviewMenuOpen" class="review-drawer">
+        <div class="review-drawer-title">Finish your review</div>
+        <textarea [(ngModel)]="reviewSummaryDraft" rows="3" placeholder="Leave an overall review summary or feedback…"></textarea>
+        <div class="review-drawer-actions">
+          <button type="button" class="btn-outline" (click)="reviewMenuOpen = false">Cancel</button>
+          <button type="button" class="btn-comment" (click)="submitReview('COMMENTED')" [disabled]="submittingReview">
+            <mat-icon>chat</mat-icon> Comment
+          </button>
+          <button type="button" class="btn-reject" (click)="submitReview('CHANGES_REQUESTED')" [disabled]="submittingReview">
+            <mat-icon>error_outline</mat-icon> Request Changes
+          </button>
+          <button type="button" class="btn-approve" (click)="submitReview('APPROVED')" [disabled]="submittingReview">
+            <mat-icon>check_circle</mat-icon> Approve
+          </button>
+        </div>
+      </div>
+
+      <!-- Impact Report Drawer -->
+      <div *ngIf="impactReport" class="impact-banner">
+        <div class="impact-header">
+          <strong><mat-icon>radar</mat-icon> Code Index Blast Radius ({{ impactReport.projectId }})</strong>
+          <span *ngIf="!impactReport.indexed" class="impact-muted">Code index not built for this project yet.</span>
+          <span *ngIf="impactReport.indexed">
+            <strong>{{ impactReport.totalUniqueImpact }}</strong> impacted files ·
+            <strong>{{ impactReport.allAffectedTests.length }}</strong> tests ·
+            <strong>{{ impactReport.allAffectedRoutes.length }}</strong> routes
+          </span>
+          <span class="spacer"></span>
+          <button type="button" class="btn-outline" (click)="impactReport = null">Dismiss</button>
+        </div>
+        <div *ngIf="impactReport.indexed && impactReport.allAffectedTests.length" class="impact-list">
+          <span class="impact-label">Affected Tests:</span>
+          <span *ngFor="let t of impactReport.allAffectedTests.slice(0, 12)" class="chip">{{ t }}</span>
+        </div>
+        <div *ngIf="impactReport.indexed && impactReport.allImpacted.length" class="impact-list">
+          <span class="impact-label">Dependents:</span>
+          <span *ngFor="let f of impactReport.allImpacted.slice(0, 15)" class="chip">{{ f }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- GitHub PR Tabs -->
+    <div class="pr-tabs">
+      <button type="button" class="pr-tab" [class.active]="activeTab === 'juxtapose'" (click)="setActiveTab('juxtapose')">
+        <mat-icon>view_column</mat-icon> Juxtapose (Files ↔ Chat)
+        <span class="tab-count">{{ detail.files.length }}</span>
+      </button>
+      <button type="button" class="pr-tab" [class.active]="activeTab === 'files'" (click)="setActiveTab('files')">
+        <mat-icon>difference</mat-icon> Files Changed <span class="tab-count">{{ detail.files.length }}</span>
+      </button>
+      <button type="button" class="pr-tab" [class.active]="activeTab === 'conversation'" (click)="setActiveTab('conversation')">
+        <mat-icon>forum</mat-icon> Conversation &amp; Timeline
+        <span class="tab-count">{{ detail.turns.length || detail.entries.length }}</span>
+      </button>
+      <button type="button" class="pr-tab" [class.active]="activeTab === 'drafts'" (click)="setActiveTab('drafts')">
+        <mat-icon>edit_note</mat-icon> Drafts <span class="tab-count">{{ detail.drafts.length }}</span>
+      </button>
+      <button type="button" class="pr-tab" [class.active]="activeTab === 'checks'" (click)="setActiveTab('checks')">
+        <mat-icon>build</mat-icon> Builds &amp; Scripts <span class="tab-count">{{ totalChecksCount }}</span>
+      </button>
+
+      <span class="spacer"></span>
+
+      <div *ngIf="activeTab === 'files' || activeTab === 'juxtapose'" class="view-mode-toggle">
+        <button type="button" [class.active]="viewMode === 'unified'" (click)="viewMode = 'unified'">Unified</button>
+        <button type="button" [class.active]="viewMode === 'split'" (click)="viewMode = 'split'">Split</button>
+      </div>
+    </div>
+
+    <!-- TAB 0: JUXTAPOSE CONVERSATION BY FILES CHANGED + FILE CONTEXT -->
+    <div *ngIf="activeTab === 'juxtapose'" class="juxtapose-layout">
+      <!-- Column 1: Changed Files -->
+      <aside class="file-tree">
+        <div class="file-tree-search">
+          <input type="text" [(ngModel)]="fileFilter" placeholder="Filter files…" />
+        </div>
+        <div class="file-tree-items">
+          <button type="button"
+                  class="tree-item"
+                  *ngFor="let f of filteredFiles; trackBy: trackByFilePath"
+                  [class.selected]="activeJuxtaposeFile?.filePath === f.filePath"
+                  [class.viewed]="isFileViewed(f.filePath)"
+                  (click)="selectJuxtaposeFile(f.filePath)">
+            <mat-icon class="tree-icon" [class.done]="isFileViewed(f.filePath)">
+              {{ isFileViewed(f.filePath) ? 'check_circle' : 'description' }}
+            </mat-icon>
+            <span class="tree-name" [title]="f.displayPath">{{ f.displayPath }}</span>
+            <span class="tree-turns" *ngIf="relatedTurnCountFor(f) > 0" [title]="relatedTurnCountFor(f) + ' related conversation turn(s)'">
+              {{ relatedTurnCountFor(f) }}t
+            </span>
+            <span class="tree-stat">
+              <span class="add">+{{ f.linesAdded }}</span>
+              <span class="del">-{{ f.linesRemoved }}</span>
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Column 2: Selected File Diff -->
+      <section class="juxtapose-diff-col">
+        <div *ngIf="!activeJuxtaposeFile" class="muted-card">
+          No files match the current filter.
+        </div>
+        <ng-container *ngIf="activeJuxtaposeFile as f">
+          <div *ngIf="f.entries.length > 1" class="step-bar">
+            <span class="step-label">Edits to this file:</span>
+            <button type="button" class="step-chip" [class.active]="stepIndexFor(f.filePath) === -1" (click)="setStepIndex(f.filePath, -1)">
+              Combined ({{ f.entries.length }})
+            </button>
+            <button type="button"
+                    class="step-chip"
+                    *ngFor="let e of f.entries; let idx = index"
+                    [class.active]="stepIndexFor(f.filePath) === idx"
+                    (click)="setStepIndex(f.filePath, idx)">
+              #{{ idx + 1 }} {{ e.diffType || e.toolName }} (+{{ e.linesAdded }}/-{{ e.linesRemoved }})
+            </button>
+          </div>
+
+          <div *ngIf="loadingFileDiff[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+            <mat-spinner diameter="20"></mat-spinner>
+            <span>Loading diff for {{ f.displayPath }}…</span>
+          </div>
+          <div *ngIf="!loadingFileDiff[f.filePath] && fileDiffError[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+            <mat-icon>error_outline</mat-icon>
+            <span>{{ fileDiffError[f.filePath] }}</span>
+            <button type="button" class="btn-outline" (click)="ensureFileHydrated(f.filePath, true)">Retry</button>
+          </div>
+          <div *ngIf="!loadingFileDiff[f.filePath] && !fileDiffError[f.filePath] && !isFileHydrated(f)" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+            <span>Diff content for {{ f.displayPath }} is loaded on demand.</span>
+            <button type="button" class="btn-outline" (click)="ensureFileHydrated(f.filePath)">Load diff</button>
+          </div>
+
+          <app-pr-diff-viewer
+            *ngIf="!loadingFileDiff[f.filePath] && !fileDiffError[f.filePath] && isFileHydrated(f)"
+            [filePath]="f.filePath"
+            [displayPath]="f.displayPath"
+            [changeType]="f.changeType"
+            [unifiedDiff]="diffTextFor(f)"
+            [oldString]="oldStringFor(f)"
+            [newString]="newStringFor(f)"
+            [linesAdded]="activeEntryFor(f)?.linesAdded ?? f.linesAdded"
+            [linesRemoved]="activeEntryFor(f)?.linesRemoved ?? f.linesRemoved"
+            [viewMode]="viewMode"
+            [viewed]="isFileViewed(f.filePath)"
+            [reviewEnabled]="true"
+            [showImpactButton]="true"
+            [showContextButton]="true"
+            [badges]="fileBadges(f)"
+            [comments]="commentsForFile(f.filePath)"
+            (viewedChange)="onFileViewed(f.filePath, $event)"
+            (addComment)="onAddInlineComment($event)"
+            (updateComment)="onUpdateComment($event)"
+            (deleteComment)="onDeleteComment($event)"
+            (inspectImpact)="runImpact([$event])"
+            (inspectContext)="openFileContextFor($event)">
+          </app-pr-diff-viewer>
+        </ng-container>
+      </section>
+
+      <!-- Column 3: Synced Conversation & File Context Pane -->
+      <aside class="juxtapose-side-pane">
+        <div class="side-pane-tabs">
+          <button type="button"
+                  class="side-tab"
+                  [class.active]="juxtaposeRightTab === 'conversation'"
+                  (click)="juxtaposeRightTab = 'conversation'">
+            <mat-icon>forum</mat-icon> Conversation
+            <span class="tab-count" *ngIf="activeJuxtaposeFile">
+              {{ relatedTurnCountFor(activeJuxtaposeFile) || detail.turns.length }}
+            </span>
+          </button>
+          <button type="button"
+                  class="side-tab"
+                  [class.active]="juxtaposeRightTab === 'context'"
+                  (click)="juxtaposeRightTab = 'context'">
+            <mat-icon>article</mat-icon> File Context
+          </button>
+          <span class="spacer"></span>
+          <button *ngIf="juxtaposeRightTab === 'context' && activeJuxtaposeFile"
+                  type="button"
+                  class="side-action-btn"
+                  (click)="openFullFileContext(activeJuxtaposeFile.filePath)"
+                  matTooltip="Open in full File Context view">
+            <mat-icon>open_in_new</mat-icon>
+          </button>
+        </div>
+
+        <!-- Side Pane A: Conversation Juxtaposed to Selected File -->
+        <div *ngIf="juxtaposeRightTab === 'conversation'" class="side-pane-body">
+          <div class="scope-bar">
+            <button type="button"
+                    class="scope-pill"
+                    [class.active]="juxtaposeTurnScope === 'around'"
+                    (click)="juxtaposeTurnScope = 'around'"
+                    matTooltip="Browse the surrounding conversation transcript anchored to where this edit occurred">
+              Surrounding edit
+            </button>
+            <button *ngIf="detail.turns.length > 0"
+                    type="button"
+                    class="scope-pill"
+                    [class.active]="juxtaposeTurnScope === 'related'"
+                    (click)="juxtaposeTurnScope = 'related'">
+              Related to file ({{ activeJuxtaposeFile ? relatedTurnCountFor(activeJuxtaposeFile) : 0 }})
+            </button>
+            <button *ngIf="detail.turns.length > 0"
+                    type="button"
+                    class="scope-pill"
+                    [class.active]="juxtaposeTurnScope === 'all'"
+                    (click)="juxtaposeTurnScope = 'all'">
+              All turns ({{ detail.turns.length }})
+            </button>
+          </div>
+
+          <ng-container *ngIf="juxtaposeTurnScope === 'around'">
+            <app-transcript-context-pane
+              [entryId]="anchorEntryFor(activeJuxtaposeFile)?.id || null"
+              [sessionId]="sessionId"
+              [timestamp]="anchorEntryFor(activeJuxtaposeFile)?.timestamp || null"
+              [filePath]="activeJuxtaposeFile?.filePath || null"
+              [source]="anchorEntryFor(activeJuxtaposeFile)?.source || detail.summary.sources[0] || null"
+              [conversationTitle]="detail.summary.title"
+              [highlightFilePath]="activeJuxtaposeFile?.filePath || null"
+              (selectFile)="onSelectFileFromTranscript($event)">
+            </app-transcript-context-pane>
+          </ng-container>
+
+          <ng-container *ngIf="juxtaposeTurnScope !== 'around'">
+          <div *ngIf="detail.turns.length === 0" class="muted-card compact">
+            Transcript turns were not found on local adapters for session <code>{{ sessionId }}</code>.
+            Edit metadata for this file is shown below.
+            <div class="inline-edit-list" *ngIf="activeJuxtaposeFile">
+              <div class="inline-edit-pill" *ngFor="let e of activeJuxtaposeFile.entries; let idx = index"
+                   (click)="setStepIndex(activeJuxtaposeFile.filePath, idx)">
+                <strong>#{{ idx + 1 }}</strong> {{ e.diffType || e.toolName }}
+                <span class="add">+{{ e.linesAdded }}</span><span class="del">-{{ e.linesRemoved }}</span>
+                <span class="time">{{ formatTime(e.timestamp) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div *ngIf="detail.turns.length > 0 && juxtaposeTurnScope === 'related' && activeJuxtaposeFile && relatedTurnCountFor(activeJuxtaposeFile) === 0" class="muted-card compact">
+            No turns matched this file directly by timestamp or filename mention — showing all {{ detail.turns.length }} conversation turns.
+          </div>
+
+          <div class="jux-turn-card"
+               *ngFor="let t of juxtaposedTurns"
+               [ngClass]="'role-' + t.role"
+               [class.highlighted]="juxtaposeTurnScope === 'all' && isTurnRelatedToActiveFile(t)">
+            <div class="turn-header">
+              <span class="role-badge">{{ t.role }}</span>
+              <span class="turn-idx">#{{ t.index + 1 }}</span>
+              <span class="spacer"></span>
+              <span class="time">{{ formatTime(t.timestamp) }}</span>
+            </div>
+            <pre class="turn-body compact">{{ t.content }}</pre>
+
+            <!-- Edits anchored to this turn for the active file -->
+            <div class="turn-edits" *ngIf="entriesForTurn(t, activeJuxtaposeFile?.filePath).length">
+              <span class="turn-edit-chip" *ngFor="let e of entriesForTurn(t, activeJuxtaposeFile?.filePath)">
+                <mat-icon>edit</mat-icon>
+                {{ e.diffType || e.toolName }}
+                <span class="add">+{{ e.linesAdded }}</span>
+                <span class="del">-{{ e.linesRemoved }}</span>
+              </span>
+            </div>
+
+            <!-- Other files touched in this turn -->
+            <div class="turn-files" *ngIf="t.touchedFiles?.length">
+              <button type="button"
+                      class="turn-file-chip"
+                      *ngFor="let fp of t.touchedFiles"
+                      [class.active]="activeJuxtaposeFile?.filePath === fp"
+                      (click)="selectedFilePath = fp"
+                      [title]="fp">
+                <mat-icon>description</mat-icon> {{ displayPathFor(fp) }}
+              </button>
+            </div>
+          </div>
+          </ng-container>
+        </div>
+
+        <!-- Side Pane B: File Context (file_context MCP tool view) -->
+        <div *ngIf="juxtaposeRightTab === 'context'" class="side-pane-body">
+          <app-file-context-panel
+            [filePath]="activeJuxtaposeFile?.filePath || null"
+            [projectDirectory]="detail.summary.projects[0] || null"
+            [sessionId]="sessionId"
+            [compact]="true"
+            (selectFile)="openFullFileContext($event)">
+          </app-file-context-panel>
+        </div>
+      </aside>
+    </div>
+
+    <!-- TAB 1: FILES CHANGED -->
+    <div *ngIf="activeTab === 'files'" class="files-layout">
+      <!-- Left File Tree -->
+      <aside class="file-tree">
+        <div class="file-tree-search">
+          <input type="text" [(ngModel)]="fileFilter" placeholder="Filter files…" />
+          <button *ngIf="selectedFilePath" type="button" class="show-all-btn" (click)="showAllFiles()">
+            Show all
+          </button>
+        </div>
+
+        <div class="file-tree-items">
+          <button type="button"
+                  class="tree-item"
+                  *ngFor="let f of filteredFiles; trackBy: trackByFilePath"
+                  [class.selected]="selectedFilePath === f.filePath"
+                  [class.viewed]="isFileViewed(f.filePath)"
+                  (click)="selectFile(f.filePath)">
+            <mat-icon class="tree-icon" [class.done]="isFileViewed(f.filePath)">
+              {{ isFileViewed(f.filePath) ? 'check_circle' : 'description' }}
+            </mat-icon>
+            <span class="tree-name" [title]="f.displayPath">{{ f.displayPath }}</span>
+            <span class="tree-comments" *ngIf="commentsForFile(f.filePath).length">
+              {{ commentsForFile(f.filePath).length }}
+            </span>
+            <span class="tree-stat">
+              <span class="add">+{{ f.linesAdded }}</span>
+              <span class="del">-{{ f.linesRemoved }}</span>
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Right Diff Stream -->
+      <section class="diff-stream">
+        <div *ngFor="let f of visibleFiles; trackBy: trackByFilePath" class="file-diff-block">
+          <!-- Step selector & surrounding transcript toggle -->
+          <div class="step-bar">
+            <ng-container *ngIf="f.entries.length > 1">
+              <span class="step-label">Edits in conversation:</span>
+              <button type="button" class="step-chip" [class.active]="stepIndexFor(f.filePath) === -1" (click)="setStepIndex(f.filePath, -1)">
+                Combined ({{ f.entries.length }})
+              </button>
+              <button type="button"
+                      class="step-chip"
+                      *ngFor="let e of f.entries; let idx = index"
+                      [class.active]="stepIndexFor(f.filePath) === idx"
+                      (click)="setStepIndex(f.filePath, idx)">
+                #{{ idx + 1 }} {{ e.diffType || e.toolName }} (+{{ e.linesAdded }}/-{{ e.linesRemoved }})
+              </button>
+            </ng-container>
+            <span class="spacer"></span>
+            <button type="button"
+                    class="step-chip transcript-chip"
+                    [class.active]="transcriptDrawerFilePath === f.filePath"
+                    (click)="toggleFileTranscriptDrawer(f.filePath)"
+                    matTooltip="Browse surrounding conversation transcript alongside this diff">
+              <mat-icon>forum</mat-icon>
+              {{ transcriptDrawerFilePath === f.filePath ? 'Hide Transcript' : 'Transcript Context' }}
+            </button>
+          </div>
+
+          <div class="file-diff-split" [class.with-transcript]="transcriptDrawerFilePath === f.filePath">
+            <div class="file-diff-main">
+              <div *ngIf="loadingFileDiff[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+                <mat-spinner diameter="20"></mat-spinner>
+                <span>Loading diff for {{ f.displayPath }}…</span>
+              </div>
+              <div *ngIf="!loadingFileDiff[f.filePath] && fileDiffError[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+                <mat-icon>error_outline</mat-icon>
+                <span>{{ fileDiffError[f.filePath] }}</span>
+                <button type="button" class="btn-outline" (click)="ensureFileHydrated(f.filePath, true)">Retry</button>
+              </div>
+              <div *ngIf="!loadingFileDiff[f.filePath] && !fileDiffError[f.filePath] && !isFileHydrated(f)" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+                <span>{{ f.displayPath }} (+{{ f.linesAdded }}/-{{ f.linesRemoved }}, {{ f.editCount }} edit{{ f.editCount === 1 ? '' : 's' }})</span>
+                <button type="button" class="btn-outline" (click)="ensureFileHydrated(f.filePath)">Load diff</button>
+              </div>
+              <app-pr-diff-viewer
+                *ngIf="!loadingFileDiff[f.filePath] && !fileDiffError[f.filePath] && isFileHydrated(f)"
+                [filePath]="f.filePath"
+                [displayPath]="f.displayPath"
+                [changeType]="f.changeType"
+                [unifiedDiff]="diffTextFor(f)"
+                [oldString]="oldStringFor(f)"
+                [newString]="newStringFor(f)"
+                [linesAdded]="activeEntryFor(f)?.linesAdded ?? f.linesAdded"
+                [linesRemoved]="activeEntryFor(f)?.linesRemoved ?? f.linesRemoved"
+                [viewMode]="viewMode"
+                [viewed]="isFileViewed(f.filePath)"
+                [reviewEnabled]="true"
+                [showImpactButton]="true"
+                [showContextButton]="true"
+                [badges]="fileBadges(f)"
+                [comments]="commentsForFile(f.filePath)"
+                (viewedChange)="onFileViewed(f.filePath, $event)"
+                (addComment)="onAddInlineComment($event)"
+                (updateComment)="onUpdateComment($event)"
+                (deleteComment)="onDeleteComment($event)"
+                (inspectImpact)="runImpact([$event])"
+                (inspectContext)="openFileContextFor($event)">
+              </app-pr-diff-viewer>
+            </div>
+
+            <aside *ngIf="transcriptDrawerFilePath === f.filePath" class="file-diff-transcript">
+              <app-transcript-context-pane
+                [entryId]="anchorEntryFor(f)?.id || null"
+                [sessionId]="sessionId"
+                [timestamp]="anchorEntryFor(f)?.timestamp || null"
+                [filePath]="f.filePath"
+                [source]="anchorEntryFor(f)?.source || detail.summary.sources[0] || null"
+                [conversationTitle]="detail.summary.title"
+                [highlightFilePath]="f.filePath"
+                [compact]="true"
+                (selectFile)="onSelectFileFromTranscript($event)">
+              </app-transcript-context-pane>
+            </aside>
+          </div>
+
+          <!-- Inline File Context Drawer for this file -->
+          <div *ngIf="contextDrawerFilePath === f.filePath" class="inline-context-drawer">
+            <div class="inline-context-bar">
+              <strong><mat-icon>article</mat-icon> File Context — {{ f.displayPath }}</strong>
+              <span class="spacer"></span>
+              <button type="button" class="btn-outline" (click)="openFullFileContext(f.filePath)">Open Full View</button>
+              <button type="button" class="btn-outline" (click)="contextDrawerFilePath = null">Close</button>
+            </div>
+            <app-file-context-panel
+              [filePath]="f.filePath"
+              [projectDirectory]="detail.summary.projects[0] || null"
+              [sessionId]="sessionId"
+              [compact]="true"
+              (selectFile)="openFullFileContext($event)">
+            </app-file-context-panel>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 2: CONVERSATION & TIMELINE -->
+    <div *ngIf="activeTab === 'conversation'" class="conversation-layout">
+      <div class="timeline-col">
+        <h3 class="section-heading">Review Events &amp; General Comments</h3>
+
+        <div *ngIf="detail.review.events.length === 0 && generalComments.length === 0" class="muted-card">
+          No review events or comments yet. Leave a general comment below or click <strong>+</strong> on any diff line.
+        </div>
+
+        <div class="event-card" *ngFor="let ev of detail.review.events">
+          <div class="event-header">
+            <mat-icon>{{ ev.type === 'DECISION' ? 'rate_review' : (ev.type === 'RESOLVED' ? 'check' : 'chat_bubble_outline') }}</mat-icon>
+            <strong>{{ ev.author }}</strong>
+            <span>{{ ev.type }}</span>
+            <span *ngIf="ev.status" class="status-badge small" [ngClass]="'st-' + ev.status.toLowerCase()">{{ ev.status }}</span>
+            <span *ngIf="ev.filePath" class="mono-ref">{{ ev.filePath }}<ng-container *ngIf="ev.lineNumber">:{{ ev.lineNumber }}</ng-container></span>
+            <span class="spacer"></span>
+            <span class="time">{{ formatTime(ev.timestamp) }}</span>
+          </div>
+          <div class="event-body" *ngIf="ev.body">{{ ev.body }}</div>
+        </div>
+
+        <div class="general-composer">
+          <textarea [(ngModel)]="generalCommentDraft" rows="3" placeholder="Add a general review comment on this conversation…"></textarea>
+          <div class="composer-footer">
+            <button type="button" class="hdr-btn primary" (click)="onAddGeneralComment()" [disabled]="!generalCommentDraft.trim()">
+              Comment
+            </button>
+          </div>
+        </div>
+
+        <h3 class="section-heading">Conversation Transcript ({{ detail.turns.length }} turns)</h3>
+        <div *ngIf="detail.turns.length === 0" class="muted-card">
+          Transcript turns were not found on local adapters for session <code>{{ sessionId }}</code>.
+          The {{ detail.entries.length }} indexed edits are shown below.
+        </div>
+
+        <div class="turn-card" *ngFor="let t of detail.turns" [ngClass]="'role-' + t.role">
+          <div class="turn-header">
+            <span class="role-badge">{{ t.role }}</span>
+            <span class="turn-src">{{ t.source }}</span>
+            <span class="spacer"></span>
+            <span class="time">{{ formatTime(t.timestamp) }}</span>
+          </div>
+          <pre class="turn-body">{{ t.content }}</pre>
+          <div class="turn-files" *ngIf="t.touchedFiles?.length">
+            <button type="button"
+                    class="turn-file-chip"
+                    *ngFor="let fp of t.touchedFiles"
+                    (click)="selectJuxtaposeFile(fp)"
+                    [title]="'Juxtapose ' + fp">
+              <mat-icon>difference</mat-icon> {{ displayPathFor(fp) }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <aside class="timeline-sidebar">
+        <h3 class="section-heading">Edit Timeline ({{ detail.entries.length }})</h3>
+        <div class="edit-timeline-item" *ngFor="let e of detail.entries">
+          <div class="et-top">
+            <span class="et-type">{{ e.diffType || e.toolName }}</span>
+            <span class="diffstat small">
+              <span class="add">+{{ e.linesAdded }}</span>
+              <span class="del">-{{ e.linesRemoved }}</span>
+            </span>
+          </div>
+          <button type="button" class="et-file" (click)="activeTab = 'files'; selectedFilePath = e.filePath">
+            {{ e.filePath }}
+          </button>
+          <div class="et-meta">
+            <span>{{ e.agent }}</span>
+            <span *ngIf="e.model">· {{ e.model }}</span>
+            <span>· {{ formatTime(e.timestamp) }}</span>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- TAB 3: DRAFTS IN CONVERSATION -->
+    <div *ngIf="activeTab === 'drafts'" class="drafts-tab-list">
+      <div *ngIf="detail.drafts.length === 0" class="muted-card">
+        No version-controlled <code>.kompile/drafts.git</code> drafts are linked to this conversation.
+      </div>
+      <a class="draft-link-card" *ngFor="let d of detail.drafts" [routerLink]="['/drafts', d.draftId]" [queryParams]="{ projectDirectory: d.projectDirectory }">
+        <div class="dlc-top">
+          <strong>{{ d.title || d.draftId }}</strong>
+          <span class="draft-status" [ngClass]="'ds-' + d.status">{{ d.status }}</span>
+          <span class="chip">r{{ d.revision }}</span>
+          <span *ngIf="d.model" class="chip">{{ d.model }}</span>
+          <span class="spacer"></span>
+          <span class="diffstat"><span class="add">+{{ d.linesAdded }}</span> <span class="del">-{{ d.linesRemoved }}</span></span>
+        </div>
+        <div class="dlc-meta">
+          <span>{{ d.fileCount }} files</span>
+          <span>· {{ d.projectName }}</span>
+          <span>· {{ d.shortCommit }}</span>
+          <span>· {{ formatTime(d.updatedAt) }}</span>
+        </div>
+      </a>
+    </div>
+
+    <!-- TAB 4: BUILDS & SCRIPT RUNS IN CONVERSATION -->
+    <div *ngIf="activeTab === 'checks'" class="drafts-tab-list">
+      <div class="dlc-top" style="margin-bottom: 8px; gap: 10px;">
+        <strong>Builds ({{ detail.builds?.length || 0 }})</strong>
+        <a class="open-pr-link" [routerLink]="['/builds']" [queryParams]="{ sessionId: sessionId }" style="font-size: 12px;">
+          Open in Build Browser →
+        </a>
+      </div>
+      <div *ngIf="!detail.builds || detail.builds.length === 0" class="muted-card" style="margin-bottom: 14px;">
+        No build provenance records are linked to this conversation.
+      </div>
+      <a class="draft-link-card" *ngFor="let b of detail.builds" [routerLink]="['/builds']" [queryParams]="{ sessionId: sessionId }">
+        <div class="dlc-top">
+          <strong>{{ b.description || b.command || b.id }}</strong>
+          <span class="draft-status" [ngClass]="b.status === 'success' ? 'ds-applied' : 'ds-discarded'">{{ b.status }}</span>
+          <span *ngIf="b.buildTool" class="chip">{{ b.buildTool }}</span>
+          <span *ngIf="b.commitShort" class="chip">{{ b.commitShort }}</span>
+          <span class="spacer"></span>
+          <span class="chip">{{ formatDuration(b.durationMs) }}</span>
+        </div>
+        <div class="dlc-meta">
+          <span *ngIf="b.command"><code>{{ b.command }}</code></span>
+          <span *ngIf="b.branch">· {{ b.branch }}</span>
+          <span>· {{ formatTime(b.timestamp) }}</span>
+        </div>
+      </a>
+
+      <div class="dlc-top" style="margin: 18px 0 8px; gap: 10px;">
+        <strong>Test Milestones ({{ detail.testMilestones?.length || 0 }})</strong>
+        <a class="open-pr-link" [routerLink]="['/milestones']" [queryParams]="{ sessionId: sessionId }" style="font-size: 12px;">
+          Open in Test Milestones →
+        </a>
+      </div>
+      <div *ngIf="!detail.testMilestones || detail.testMilestones.length === 0" class="muted-card" style="margin-bottom: 14px;">
+        No test milestones are linked to this conversation.
+      </div>
+      <a class="draft-link-card" *ngFor="let m of detail.testMilestones" [routerLink]="['/milestones']" [queryParams]="{ sessionId: sessionId }">
+        <div class="dlc-top">
+          <strong>{{ m.module || m.id }}</strong>
+          <span class="draft-status" [ngClass]="m.outcome === 'passed' ? 'ds-applied' : 'ds-discarded'">{{ m.outcome }}</span>
+          <span *ngIf="m.totalTests > 0" class="chip">{{ m.passed }}/{{ m.totalTests }} passed</span>
+          <span *ngIf="m.framework" class="chip">{{ m.framework }}</span>
+          <span *ngIf="m.commitShort" class="chip">{{ m.commitShort }}</span>
+          <span class="spacer"></span>
+          <span *ngIf="m.durationMs > 0" class="chip">{{ formatDuration(m.durationMs) }}</span>
+        </div>
+        <div class="dlc-meta">
+          <span *ngIf="m.notes">{{ m.notes }}</span>
+          <span *ngIf="m.branch">· {{ m.branch }}</span>
+          <span>· {{ formatTime(m.timestamp) }}</span>
+        </div>
+      </a>
+
+      <div class="dlc-top" style="margin: 18px 0 8px; gap: 10px;">
+        <strong>Script Runs ({{ detail.scriptRuns?.length || 0 }})</strong>
+        <a class="open-pr-link" [routerLink]="['/scripts']" [queryParams]="{ sessionId: sessionId }" style="font-size: 12px;">
+          Open in Script Run Browser →
+        </a>
+      </div>
+      <div *ngIf="!detail.scriptRuns || detail.scriptRuns.length === 0" class="muted-card">
+        No script runs are linked to this conversation.
+      </div>
+      <a class="draft-link-card" *ngFor="let r of detail.scriptRuns" [routerLink]="['/scripts']" [queryParams]="{ sessionId: sessionId }">
+        <div class="dlc-top">
+          <strong>{{ r.scriptName }}</strong>
+          <span class="draft-status" [ngClass]="(r.status === 'success' || r.status === 'cached') ? 'ds-applied' : 'ds-discarded'">{{ r.status }}</span>
+          <span *ngIf="r.interpreter" class="chip">{{ r.interpreter }}</span>
+          <span *ngIf="r.cached" class="chip">cached</span>
+          <span class="spacer"></span>
+          <span class="chip">{{ formatDuration(r.durationMs) }}</span>
+        </div>
+        <div class="dlc-meta">
+          <span *ngIf="r.args && r.args.length > 0"><code>{{ r.args.join(' ') }}</code></span>
+          <span *ngIf="r.description">· {{ r.description }}</span>
+          <span>· {{ formatTime(r.timestamp) }}</span>
+        </div>
+      </a>
+    </div>
+  </ng-container>
+</div>

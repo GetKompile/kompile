@@ -178,11 +178,14 @@ public class KompileAdapter implements ChatSourceAdapter {
         RichTurn liveAssistant = snap.assistantTurn();
         if (snap.inProgress()) {
             // Append live user prompt if not already flushed to the .txt transcript.
-            String prompt = snap.userPrompt();
+            String prompt = CliLiveEventLog.stripPromptWrappers(snap.userPrompt());
             if (prompt != null && !prompt.isBlank()) {
-                boolean alreadyLastUser = !turns.isEmpty()
+                String lastUserContent = !turns.isEmpty()
                         && "user".equalsIgnoreCase(turns.get(turns.size() - 1).role())
-                        && prompt.trim().equals(turns.get(turns.size() - 1).content().trim());
+                        ? CliLiveEventLog.stripPromptWrappers(turns.get(turns.size() - 1).content())
+                        : null;
+                boolean alreadyLastUser = lastUserContent != null
+                        && (prompt.equals(lastUserContent) || lastUserContent.endsWith(prompt));
                 if (!alreadyLastUser) {
                     turns.add(new RichTurn("user", prompt, null, List.of(), liveAssistant.timestamp(), false));
                 }
@@ -297,8 +300,29 @@ public class KompileAdapter implements ChatSourceAdapter {
         String safe = ChatAdapterSupport.safeSessionId(sessionId)
                 .orElseThrow(() -> new IOException("Invalid session id"));
         Path file = conversationsDir().resolve(safe + ".txt");
+        if (!Files.isRegularFile(file)) {
+            return null;
+        }
         String override = KompileTranscriptFormat.readTitleOverride(file);
         return override != null ? override : KompileTranscriptFormat.readHeader(file).title();
+    }
+
+    @Override
+    public String resolveTitle(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank()) {
+            return sessionId;
+        }
+        Optional<String> safe = ChatAdapterSupport.safeSessionId(sessionId);
+        if (safe.isEmpty()) {
+            return sessionId;
+        }
+        Path file = conversationsDir().resolve(safe.get() + ".txt");
+        if (!Files.isRegularFile(file)) {
+            return sessionId;
+        }
+        String title = readTitle(safe.get());
+        return (title != null && !title.isBlank() && !"(untitled)".equalsIgnoreCase(title.trim()))
+                ? title.trim() : sessionId;
     }
 
     public String rename(Path workingDirectory, String sessionId, String title) throws IOException {

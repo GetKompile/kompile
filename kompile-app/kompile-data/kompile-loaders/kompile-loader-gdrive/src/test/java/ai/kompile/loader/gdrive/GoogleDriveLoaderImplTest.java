@@ -167,4 +167,65 @@ class GoogleDriveLoaderImplTest {
         assertEquals("file-root", documents.get(0).getMetadata().get("gdrive_file_id"));
         assertEquals("file-nested", documents.get(1).getMetadata().get("gdrive_file_id"));
     }
+
+    @Test
+    void folderUrlStringMaxFilesAndMyDriveRootDefaultWorkEndToEnd() throws Exception {
+        assertEquals("1AbCdEf123", GoogleDriveLoaderImpl.extractDriveId(
+                "https://drive.google.com/drive/folders/1AbCdEf123?usp=sharing"));
+        assertEquals("1XyZ789", GoogleDriveLoaderImpl.extractDriveId(
+                "https://docs.google.com/document/d/1XyZ789/edit#heading=h.1"));
+        assertEquals("1OpenId", GoogleDriveLoaderImpl.extractDriveId(
+                "https://drive.google.com/open?id=1OpenId"));
+
+        AtomicReference<String> listQuery = new AtomicReference<>();
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/drive/v3/files", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String query = exchange.getRequestURI().getRawQuery();
+            if ("/drive/v3/files".equals(path)) {
+                listQuery.set(query);
+                byte[] bytes = ("{\"files\":["
+                        + "{\"id\":\"f1\",\"mimeType\":\"text/plain\"},"
+                        + "{\"id\":\"f2\",\"mimeType\":\"text/plain\"},"
+                        + "{\"id\":\"f3\",\"mimeType\":\"text/plain\"}]}")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+                return;
+            }
+            String id = path.substring("/drive/v3/files/".length());
+            boolean media = query != null && query.contains("alt=media");
+            String body = media
+                    ? "Body of " + id
+                    : "{\"id\":\"" + id + "\",\"name\":\"" + id + ".txt\",\"mimeType\":\"text/plain\"}";
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", media ? "text/plain" : "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+
+        // 1. Drive folder URL in pathOrUrl + String maxFiles="2" (as passed by CLI --set)
+        var folderDocs = loader().load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.GDRIVE)
+                .pathOrUrl("https://drive.google.com/drive/u/0/folders/folder-abc?usp=sharing")
+                .metadata(Map.of("accessToken", "tok", "maxFiles", "2"))
+                .build());
+        assertEquals(2, folderDocs.size(), "String maxFiles must cap folder listing");
+        assertTrue(listQuery.get().contains("folder-abc"), listQuery.get());
+        assertTrue(listQuery.get().contains("supportsAllDrives=true"), listQuery.get());
+        assertTrue(listQuery.get().contains("includeItemsFromAllDrives=true"), listQuery.get());
+
+        // 2. Blank pathOrUrl defaults to My Drive root
+        var rootDocs = loader().load(DocumentSourceDescriptor.builder()
+                .type(DocumentSourceDescriptor.SourceType.GDRIVE)
+                .pathOrUrl("")
+                .metadata(Map.of("accessToken", "tok", "maxFiles", "1"))
+                .build());
+        assertEquals(1, rootDocs.size());
+        assertTrue(listQuery.get().contains("root"), listQuery.get());
+    }
 }

@@ -300,6 +300,22 @@ public final class SubprocessBackendResolver {
         return new LinkedHashSet<>();
     }
 
+    /**
+     * Resolve a standalone ND4J backend JAR closure (backend jar + platform natives + POM deps)
+     * from configured search roots ({@code extraJarRoots} &rarr; dist {@code lib/backends} &rarr;
+     * {@code mavenRepoPath}). Tries {@code preferCuda} first and falls back to the opposite
+     * backend when absent. Intended for backend-agnostic Spring Boot {@code PropertiesLauncher}
+     * companions such as {@code kompile-contextual-intelligence} when {@code kompile-local-runtime.jar}
+     * is not installed.
+     */
+    public static List<Path> resolveStandaloneBackendJars(boolean preferCuda) {
+        LinkedHashSet<Path> jars = discoverBackendJars(preferCuda);
+        if (jars.isEmpty()) {
+            jars = discoverBackendJars(!preferCuda);
+        }
+        return List.copyOf(jars);
+    }
+
     /** Root order: extraJarRoots → dist bundle → maven repo. Never mixes jars across roots. */
     static List<Path> searchRoots() {
         List<Path> roots = new ArrayList<>();

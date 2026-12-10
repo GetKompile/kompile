@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -63,6 +64,9 @@ public class CodexAdapter implements ChatSourceAdapter {
     private static final Pattern ROLLOUT_NAME = Pattern.compile(
             "^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}(?:-\\d{2}){2}-(.+)\\.jsonl(?:\\.zst)?$");
     private static final Pattern STATE_DATABASE_NAME = Pattern.compile("^state_([0-9]+)\\.sqlite$");
+
+    private record CachedRolloutHeader(long mtimeMs, long sizeBytes, String sessionId) {}
+    private final Map<Path, CachedRolloutHeader> rolloutSessionIdCache = new ConcurrentHashMap<>();
 
     @Override
     public String id() {
@@ -637,9 +641,36 @@ public class CodexAdapter implements ChatSourceAdapter {
 
     @Override
     public String resolveTitle(String sessionId) throws IOException {
-        for (ChatSessionSummary summary : list()) {
-            if (sessionId.equals(summary.sessionId())) {
-                return summary.title();
+        if (sessionId == null || sessionId.isBlank()) {
+            return sessionId;
+        }
+        if (ChatAdapterSupport.sqliteAvailable()) {
+            for (Path database : stateDatabases()) {
+                try (Connection connection = openStateDatabase(database);
+                     PreparedStatement statement = connection.prepareStatement(
+                             "SELECT title, first_user_message, preview FROM threads WHERE id = ? LIMIT 1")) {
+                    statement.setString(1, sessionId);
+                    try (ResultSet rs = statement.executeQuery()) {
+                        if (rs.next()) {
+                            String candidate = firstNonBlank(
+                                    rs.getString(1),
+                                    rs.getString(2),
+                                    rs.getString(3));
+                            if (candidate != null && !candidate.isBlank() && !"(untitled)".equals(candidate)) {
+                                return candidate.trim();
+                            }
+                        }
+                    }
+                } catch (SQLException | RuntimeException ignored) {
+                    // Fall through to rollout lookup.
+                }
+            }
+        }
+        Optional<Path> rollout = findRollout(sessionId);
+        if (rollout.isPresent()) {
+            String title = readRolloutMeta(rollout.get()).title();
+            if (title != null && !title.isBlank() && !"(untitled)".equals(title)) {
+                return title.trim();
             }
         }
         return sessionId;
@@ -1036,29 +1067,41 @@ public class CodexAdapter implements ChatSourceAdapter {
             return Optional.empty();
         }
 
-        Path best = null;
-        long bestModified = Long.MIN_VALUE;
-        for (Path path : rolloutFilesNewestFirst()) {
+        List<Path> rollouts = rolloutFilesNewestFirst();
+        // Fast pass: check filenames first (list is already newest-first) without opening any rollout file.
+        for (Path path : rollouts) {
             String fileName = path.getFileName().toString();
-            boolean matches = fileName.equals(sessionId)
+            if (fileName.equals(sessionId)
                     || fileName.equals(sessionId + ".jsonl")
                     || fileName.equals(sessionId + ".jsonl.zst")
-                    || sessionId.equals(extractIdFromRollout(fileName));
-            if (!matches) {
-                try {
-                    matches = sessionId.equals(readRolloutMeta(path).sessionId());
-                } catch (IOException ignore) {
-                }
-            }
-            if (matches) {
-                long modified = ChatAdapterSupport.lastModified(path);
-                if (best == null || modified > bestModified) {
-                    best = path;
-                    bestModified = modified;
-                }
+                    || sessionId.equals(extractIdFromRollout(fileName))) {
+                return Optional.of(path);
             }
         }
-        return Optional.ofNullable(best);
+        // Fallback pass: cached rollout header sessionId check so repeated misses never re-parse every file.
+        for (Path path : rollouts) {
+            String headerSessionId = cachedRolloutSessionId(path);
+            if (sessionId.equals(headerSessionId)) {
+                return Optional.of(path);
+            }
+        }
+        return Optional.empty();
+    }
+
+    private String cachedRolloutSessionId(Path path) {
+        try {
+            long mtime = ChatAdapterSupport.lastModified(path);
+            long size = Files.size(path);
+            CachedRolloutHeader cached = rolloutSessionIdCache.get(path);
+            if (cached != null && cached.mtimeMs() == mtime && cached.sizeBytes() == size) {
+                return cached.sessionId();
+            }
+            String sid = readRolloutMeta(path).sessionId();
+            rolloutSessionIdCache.put(path, new CachedRolloutHeader(mtime, size, sid));
+            return sid;
+        } catch (IOException ignore) {
+            return null;
+        }
     }
 
     private Optional<Path> findIndexedRollout(String sessionId) {

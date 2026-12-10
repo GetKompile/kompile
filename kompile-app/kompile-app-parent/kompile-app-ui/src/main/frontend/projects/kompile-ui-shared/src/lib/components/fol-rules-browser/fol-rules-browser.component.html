@@ -8,53 +8,57 @@
   <!-- ── Empty state: no fact sheet selected ─────────────────────────────── -->
   <div *ngIf="factSheetId == null" class="empty-state">
     <mat-icon>rule</mat-icon>
-    <p>Select a fact sheet to browse its FOL / ontology rules.</p>
+    <p>Select a fact sheet to browse or author FOL &amp; probabilistic rules.</p>
   </div>
 
   <ng-container *ngIf="factSheetId != null">
 
-    <!-- ── Intro / concept explainer ─────────────────────────────────────── -->
+    <!-- ── Intro / dual-semantics explainer ─────────────────────────────── -->
     <div class="psl-intro">
       <div class="psl-intro-header">
         <mat-icon class="psl-intro-icon">psychology</mat-icon>
-        <strong>PSL Program</strong>
+        <strong>First-Order Logic (FOL) &amp; Probabilistic Rules</strong>
       </div>
       <p class="psl-intro-body">
-        This graph reasons with a <strong>Probabilistic Soft Logic (PSL)</strong> program — a set of
-        weighted if-then rules over soft-truth values in [0,&nbsp;1]. Each rule has the form
-        <code>weight: body &rarr; head</code>. The solver finds the assignment of truth values that
-        best satisfies all rules simultaneously (MAP inference).
-      </p>
-      <p class="psl-intro-body">
-        A rule's <strong>weight</strong> expresses how strongly it is trusted: a higher weight pulls
-        the solution harder toward satisfying that rule. Weights are <em>learned online</em> every
-        cascade — the bar beside each rule shows its current learned strength relative to the
-        strongest rule in the program.
+        Combine <strong>Normal Deductive FOL Entailment</strong> (strictly <em>true</em> if-then rules that derive
+        guaranteed facts via forward-chaining AND enforce as hard <code>∞</code> constraints in PSL) with
+        <strong>Probabilistic Soft Logic (PSL)</strong> (weighted soft rules over <code>[0, 1]</code> truth values).
+        Custom FOL rules run <em>in addition to</em> auto-generated PSL and ontology rules.
       </p>
 
       <!-- Per-kind legend -->
       <div class="kind-legend">
         <div class="kind-legend-item">
+          <span class="badge badge-fol-true kind-legend-badge">True FOL</span>
+          <span class="kind-legend-desc">
+            <strong>User-authored deductive FOL rules</strong> — treated as strictly <strong>true</strong>.
+            Runs normal deductive entailment (modus ponens / fixpoint chaining) and is added as a hard
+            constraint alongside PSL rules.
+          </span>
+        </div>
+        <div class="kind-legend-item">
+          <span class="badge badge-custom-psl kind-legend-badge">Custom Prob</span>
+          <span class="kind-legend-desc">
+            <strong>User-authored probabilistic rules</strong> — weighted soft rules (<code>weight: body &rarr; head</code>)
+            added alongside auto-generated PSL rules for continuous <code>[0, 1]</code> MAP inference.
+          </span>
+        </div>
+        <div class="kind-legend-item">
           <span class="badge badge-psl kind-legend-badge">PSL</span>
           <span class="kind-legend-desc">
-            <strong>Auto-generated</strong> each cascade from the FactStore. One soft propagation rule
-            per observed predicate (e.g. <code>pred(?x) &rarr; derived_pred(?x)</code>), starting at the
-            default weight and then weight-learned.
+            <strong>Auto-generated</strong> each cascade from the FactStore (one soft propagation rule per observed predicate, weight-learned online).
           </span>
         </div>
         <div class="kind-legend-item">
           <span class="badge badge-ontology kind-legend-badge">Ontology</span>
           <span class="kind-legend-desc">
-            <strong>Derived from the bound ontology</strong> DOMAIN/RANGE axioms. For example a
-            <code>works_at</code> domain&nbsp;Person axiom becomes a typing rule asserting the subject
-            is a Person. Generated at the ontology rule weight.
+            <strong>Derived from the bound ontology</strong> DOMAIN/RANGE axioms (e.g. asserting subject/object entity types).
           </span>
         </div>
         <div class="kind-legend-item">
           <span class="badge badge-file kind-legend-badge">File</span>
           <span class="kind-legend-desc">
-            <strong>Hand-authored rules</strong> loaded from the project's <code>.psl</code> files.
-            Use these to encode domain knowledge that the auto-generator cannot infer.
+            <strong>Project <code>.psl</code> files</strong> loaded from the workspace rules folder.
           </span>
         </div>
       </div>
@@ -62,6 +66,23 @@
 
     <!-- ── Toolbar ──────────────────────────────────────────────────────── -->
     <div class="toolbar">
+      <button mat-raised-button color="primary" (click)="wizardOpen ? closeWizard() : openWizard()">
+        <mat-icon>{{ wizardOpen ? 'close' : 'auto_fix_high' }}</mat-icon>
+        {{ wizardOpen ? 'Close Rule Wizard' : 'Add FOL Rule Wizard' }}
+      </button>
+
+      <button mat-stroked-button color="accent" (click)="runEntailmentNow(false)" [disabled]="entailing || loading"
+              matTooltip="Run normal deductive forward-chaining FOL entailment now and materialize true derived facts">
+        <mat-icon>play_arrow</mat-icon>
+        Run Normal Entailment
+      </button>
+
+      <button mat-stroked-button (click)="runEntailmentNow(true)" [disabled]="entailing || loading"
+              matTooltip="Run normal deductive FOL entailment followed by full probabilistic PSL MAP inference (with true FOL rules enforced as hard constraints)">
+        <mat-icon>layers</mat-icon>
+        Run Entailment + PSL
+      </button>
+
       <button mat-stroked-button (click)="refresh()" [disabled]="loading">
         <mat-icon>refresh</mat-icon> Refresh
       </button>
@@ -75,11 +96,365 @@
         </mat-select>
       </mat-form-field>
 
-      <mat-spinner *ngIf="loading" diameter="22"></mat-spinner>
+      <mat-spinner *ngIf="loading || entailing" diameter="22"></mat-spinner>
     </div>
+
+    <!-- ── Guided 4-Step FOL Rule Creation Wizard ────────────────────────── -->
+    <mat-card *ngIf="wizardOpen" class="wizard-card">
+      <div class="wizard-header">
+        <div class="wizard-title">
+          <mat-icon>auto_fix_high</mat-icon>
+          <div>
+            <h3>FOL Rule Builder Wizard</h3>
+            <p class="wizard-subtitle">Author a first-order logic rule using predicates from your graph — no syntax memorization needed.</p>
+          </div>
+        </div>
+        <button mat-icon-button type="button" (click)="closeWizard()" aria-label="Close wizard">
+          <mat-icon>close</mat-icon>
+        </button>
+      </div>
+
+      <!-- Step Indicator -->
+      <div class="wizard-steps-nav">
+        <button type="button" class="step-pill" [class.active]="wizardStep === 1" [class.done]="wizardStep > 1" (click)="goToWizardStep(1)">
+          <span class="step-num">1</span> Pattern &amp; Mode
+        </button>
+        <button type="button" class="step-pill" [class.active]="wizardStep === 2" [class.done]="wizardStep > 2" (click)="goToWizardStep(2)">
+          <span class="step-num">2</span> IF Conditions
+        </button>
+        <button type="button" class="step-pill" [class.active]="wizardStep === 3" [class.done]="wizardStep > 3" (click)="goToWizardStep(3)">
+          <span class="step-num">3</span> THEN Conclusion
+        </button>
+        <button type="button" class="step-pill" [class.active]="wizardStep === 4" (click)="goToWizardStep(4)">
+          <span class="step-num">4</span> Test &amp; Save
+        </button>
+      </div>
+
+      <!-- STEP 1: Choose Pattern & Reasoning Mode -->
+      <div *ngIf="wizardStep === 1" class="wizard-step-body">
+        <div class="wizard-section-label">1A. Choose how this rule is evaluated</div>
+        <div class="mode-cards">
+          <button type="button" class="mode-card" [class.selected]="wizardMode === 'ENTAILMENT_AND_PSL'"
+                  (click)="selectWizardMode('ENTAILMENT_AND_PSL')">
+            <div class="mode-card-head">
+              <mat-icon>verified</mat-icon>
+              <strong>True Rule: Normal Entailment + Hard PSL</strong>
+              <span class="rec-tag">Recommended</span>
+            </div>
+            <p>Treated as strictly <strong>true</strong>. Derives guaranteed entailed facts via deductive forward-chaining AND adds as a hard (<code>∞</code>) constraint alongside PSL rules.</p>
+          </button>
+
+          <button type="button" class="mode-card" [class.selected]="wizardMode === 'ENTAILMENT_ONLY'"
+                  (click)="selectWizardMode('ENTAILMENT_ONLY')">
+            <div class="mode-card-head">
+              <mat-icon>check_circle_outline</mat-icon>
+              <strong>Normal Deductive Entailment Only</strong>
+            </div>
+            <p>Pure first-order logic deduction (modus ponens / fixpoint closure). Derives true facts without modifying PSL constraints.</p>
+          </button>
+
+          <button type="button" class="mode-card" [class.selected]="wizardMode === 'PROBABILISTIC'"
+                  (click)="selectWizardMode('PROBABILISTIC')">
+            <div class="mode-card-head">
+              <mat-icon>blur_on</mat-icon>
+              <strong>Probabilistic / Soft Rule (Weighted PSL)</strong>
+            </div>
+            <p>Adds a weighted soft rule (<code>weight: body &rarr; head</code>) into PSL MAP inference for continuous <code>[0, 1]</code> belief propagation.</p>
+          </button>
+        </div>
+
+        <div class="wizard-section-label">1B. Pick a starting pattern (pre-filled with predicates from your graph)</div>
+        <div class="pattern-grid">
+          <button type="button"
+                  class="pattern-card"
+                  *ngFor="let p of wizardPatterns"
+                  [class.selected]="wizardPattern === p.id"
+                  (click)="selectWizardPattern(p.id)">
+            <div class="pattern-head">
+              <mat-icon>{{ p.icon }}</mat-icon>
+              <strong>{{ p.title }}</strong>
+            </div>
+            <p>{{ p.subtitle }}</p>
+          </button>
+        </div>
+
+        <div class="wizard-footer">
+          <span class="live-formula-pill">{{ plainEnglishPreview() }}</span>
+          <button mat-raised-button color="primary" type="button" (click)="goToWizardStep(2)">
+            Next: IF Conditions <mat-icon>arrow_forward</mat-icon>
+          </button>
+        </div>
+      </div>
+
+      <!-- STEP 2: IF Conditions -->
+      <div *ngIf="wizardStep === 2" class="wizard-step-body">
+        <div class="wizard-section-label">
+          When ALL of these graph facts hold (IF …):
+        </div>
+
+        <div class="condition-rows">
+          <div class="condition-row" *ngFor="let cond of wizardBody; let idx = index">
+            <span class="cond-join">{{ idx === 0 ? 'IF' : 'AND' }}</span>
+
+            <button type="button" class="neg-toggle" [class.active]="cond.negated"
+                    (click)="cond.negated = !cond.negated; onWizardDraftChanged()"
+                    matTooltip="Toggle negation (NOT)">
+              {{ cond.negated ? 'NOT' : 'IS' }}
+            </button>
+
+            <mat-form-field appearance="outline" class="pred-field">
+              <mat-label>Predicate / Relation</mat-label>
+              <input matInput [(ngModel)]="cond.predicate" (ngModelChange)="onWizardDraftChanged()"
+                     placeholder="e.g. works_at" list="discovered-predicates-list">
+            </mat-form-field>
+
+            <mat-form-field appearance="outline" class="arity-field">
+              <mat-label>Args</mat-label>
+              <mat-select [(ngModel)]="cond.arity" (selectionChange)="onWizardDraftChanged()">
+                <mat-option [value]="1">1 (Type/Prop)</mat-option>
+                <mat-option [value]="2">2 (Relation)</mat-option>
+              </mat-select>
+            </mat-form-field>
+
+            <mat-form-field appearance="outline" class="var-field">
+              <mat-label>Subject</mat-label>
+              <input matInput [(ngModel)]="cond.arg1" (ngModelChange)="onWizardDraftChanged()" placeholder="X">
+            </mat-form-field>
+
+            <mat-form-field appearance="outline" class="var-field" *ngIf="cond.arity === 2">
+              <mat-label>Object</mat-label>
+              <input matInput [(ngModel)]="cond.arg2" (ngModelChange)="onWizardDraftChanged()" placeholder="Y">
+            </mat-form-field>
+
+            <button mat-icon-button type="button" color="warn" *ngIf="wizardBody.length > 1"
+                    (click)="removeBodyCondition(idx)" matTooltip="Remove condition">
+              <mat-icon>delete_outline</mat-icon>
+            </button>
+          </div>
+        </div>
+
+        <datalist id="discovered-predicates-list">
+          <option *ngFor="let dp of discoveredPredicates" [value]="dp.name"></option>
+        </datalist>
+
+        <!-- Quick clickable predicates from the active graph -->
+        <div class="pred-chips-box" *ngIf="discoveredPredicates.length > 0">
+          <span class="pred-chips-label">Graph predicates (click to fill last condition):</span>
+          <div class="pred-chip-wrap">
+            <button type="button" class="pred-chip"
+                    *ngFor="let dp of discoveredPredicates.slice(0, 18)"
+                    (click)="onBodyPredicateSelected(wizardBody[wizardBody.length - 1], dp.name)">
+              {{ dp.name }}
+              <span class="pred-chip-meta">{{ dp.arity === 1 ? '(X)' : '(X,Y)' }}{{ dp.count ? ' · ' + dp.count : '' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="cond-actions-row">
+          <button mat-stroked-button type="button" (click)="addBodyCondition()">
+            <mat-icon>add</mat-icon> Add AND Condition
+          </button>
+          <label class="guard-check">
+            <input type="checkbox" [(ngModel)]="wizardDistinctGuard" (ngModelChange)="onWizardDraftChanged()">
+            Require distinct entities:
+            <input type="text" class="mini-var-in" [(ngModel)]="wizardDistinctA" (ngModelChange)="onWizardDraftChanged()" [disabled]="!wizardDistinctGuard">
+            ≠
+            <input type="text" class="mini-var-in" [(ngModel)]="wizardDistinctB" (ngModelChange)="onWizardDraftChanged()" [disabled]="!wizardDistinctGuard">
+          </label>
+        </div>
+
+        <div class="wizard-footer">
+          <button mat-button type="button" (click)="goToWizardStep(1)">
+            <mat-icon>arrow_back</mat-icon> Back
+          </button>
+          <span class="live-formula-pill">{{ plainEnglishPreview() }}</span>
+          <button mat-raised-button color="primary" type="button" (click)="goToWizardStep(3)">
+            Next: THEN Conclusion <mat-icon>arrow_forward</mat-icon>
+          </button>
+        </div>
+      </div>
+
+      <!-- STEP 3: THEN Conclusion & Naming -->
+      <div *ngIf="wizardStep === 3" class="wizard-step-body">
+        <div class="wizard-section-label">
+          Entail / Infer this fact (THEN …):
+        </div>
+
+        <div class="condition-row">
+          <span class="cond-join then-join">THEN</span>
+
+          <mat-form-field appearance="outline" class="pred-field">
+            <mat-label>Conclusion Predicate (existing or new)</mat-label>
+            <input matInput [(ngModel)]="wizardHead.predicate" (ngModelChange)="onWizardDraftChanged()"
+                   placeholder="e.g. based_in, affiliated_with" list="discovered-predicates-list">
+          </mat-form-field>
+
+          <mat-form-field appearance="outline" class="arity-field">
+            <mat-label>Args</mat-label>
+            <mat-select [(ngModel)]="wizardHead.arity" (selectionChange)="onWizardDraftChanged()">
+              <mat-option [value]="1">1 (Type/Prop)</mat-option>
+              <mat-option [value]="2">2 (Relation)</mat-option>
+            </mat-select>
+          </mat-form-field>
+
+          <mat-form-field appearance="outline" class="var-field">
+            <mat-label>Subject</mat-label>
+            <input matInput [(ngModel)]="wizardHead.arg1" (ngModelChange)="onWizardDraftChanged()" placeholder="X">
+          </mat-form-field>
+
+          <mat-form-field appearance="outline" class="var-field" *ngIf="wizardHead.arity === 2">
+            <mat-label>Object</mat-label>
+            <input matInput [(ngModel)]="wizardHead.arg2" (ngModelChange)="onWizardDraftChanged()" placeholder="Z">
+          </mat-form-field>
+        </div>
+
+        <div class="meta-fields-row">
+          <mat-form-field appearance="outline" class="meta-grow">
+            <mat-label>Rule Name</mat-label>
+            <input matInput [(ngModel)]="wizardName" placeholder="e.g. Employee city inference">
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="meta-grow">
+            <mat-label>Description (optional)</mat-label>
+            <input matInput [(ngModel)]="wizardDescription" placeholder="Plain-English note explaining this rule">
+          </mat-form-field>
+        </div>
+
+        <!-- Weight slider ONLY when Probabilistic mode is chosen -->
+        <div class="prob-weight-box" *ngIf="wizardMode === 'PROBABILISTIC'">
+          <span class="wizard-section-label">Probabilistic Rule Weight: <strong>{{ wizardWeight | number:'1.1-1' }}</strong></span>
+          <input type="range" min="0.1" max="10" step="0.1" [(ngModel)]="wizardWeight" (ngModelChange)="onWizardDraftChanged()">
+          <span class="weight-hint">Higher weight pulls PSL soft-truth MAP solutions more strongly toward satisfying this rule.</span>
+        </div>
+
+        <div class="wizard-footer">
+          <button mat-button type="button" (click)="goToWizardStep(2)">
+            <mat-icon>arrow_back</mat-icon> Back
+          </button>
+          <span class="live-formula-pill">{{ plainEnglishPreview() }}</span>
+          <button mat-raised-button color="primary" type="button" (click)="goToWizardStep(4)">
+            Next: Test &amp; Save <mat-icon>arrow_forward</mat-icon>
+          </button>
+        </div>
+      </div>
+
+      <!-- STEP 4: Live Dry-Run Preview & Save -->
+      <div *ngIf="wizardStep === 4" class="wizard-step-body">
+        <div class="preview-summary-box">
+          <div class="preview-english">{{ plainEnglishPreview() }}</div>
+          <div class="preview-canonical">
+            <span class="preview-code-label">Canonical Rule:</span>
+            <code>{{ buildRuleTextFromWizard() || '(incomplete rule)' }}</code>
+            <button type="button" class="link-btn" (click)="wizardUseRawOverride = !wizardUseRawOverride; syncRawRulePreview()">
+              {{ wizardUseRawOverride ? 'Use Wizard Builder' : 'Edit Raw Syntax' }}
+            </button>
+          </div>
+          <mat-form-field appearance="outline" class="raw-edit-field" *ngIf="wizardUseRawOverride">
+            <mat-label>Raw FOL / PSL Rule Syntax</mat-label>
+            <input matInput [(ngModel)]="wizardRawRuleText" (ngModelChange)="wizardPreview = null"
+                   placeholder="works_at(X, Y) & located_in(Y, Z) -> based_in(X, Z) .">
+          </mat-form-field>
+        </div>
+
+        <div class="preview-actions-bar">
+          <button mat-stroked-button type="button" (click)="previewWizardRule()" [disabled]="wizardPreviewLoading">
+            <mat-icon>science</mat-icon>
+            {{ wizardPreviewLoading ? 'Testing against graph…' : 'Test / Preview Entailment' }}
+          </button>
+          <label class="guard-check">
+            <input type="checkbox" [(ngModel)]="wizardRunProbabilisticOnSave">
+            Also run full probabilistic PSL cascade right after saving
+          </label>
+          <mat-spinner *ngIf="wizardPreviewLoading || wizardSaving" diameter="18"></mat-spinner>
+        </div>
+
+        <div *ngIf="wizardError" class="wizard-error" role="alert">
+          <mat-icon>error_outline</mat-icon>
+          <span>{{ wizardError }}</span>
+        </div>
+
+        <!-- Dry-Run Entailment Preview Output -->
+        <div *ngIf="wizardPreview && wizardPreview.valid" class="dry-run-box">
+          <div class="dry-run-head">
+            <mat-icon>check_circle</mat-icon>
+            <strong>Rule syntax valid</strong>
+            <span class="badge" [ngClass]="wizardPreview.hard ? 'badge-fol-true' : 'badge-custom-psl'">
+              {{ wizardPreview.hard ? 'Hard True Constraint (∞)' : ('Weighted Soft (' + wizardPreview.weight.toFixed(2) + ')') }}
+            </span>
+            <span class="badge badge-psl" *ngIf="wizardPreview.datalogEntailable">
+              Deductive Entailment Ready
+            </span>
+          </div>
+          <p class="dry-run-note" *ngIf="wizardPreview.datalogNote">
+            <mat-icon>info</mat-icon> {{ wizardPreview.datalogNote }}
+          </p>
+          <div class="dry-run-facts" *ngIf="wizardPreview.previewEntailment.factsDerived > 0">
+            <div class="dry-run-facts-title">
+              Would immediately entail <strong>{{ wizardPreview.previewEntailment.factsDerived }}</strong> new fact(s)
+              ({{ wizardPreview.previewEntailment.roundsCompleted }} round(s), {{ wizardPreview.previewEntailment.elapsedMs }} ms):
+            </div>
+            <div class="derived-fact-chips">
+              <span class="derived-chip" *ngFor="let df of wizardPreview.previewEntailment.derivedFacts.slice(0, 12)">
+                <code>{{ df.atomKey }}</code>
+                <span class="derived-val">{{ df.value | number:'1.2-2' }}</span>
+              </span>
+            </div>
+          </div>
+          <div class="dry-run-empty" *ngIf="wizardPreview.datalogEntailable && wizardPreview.previewEntailment.factsDerived === 0">
+            0 new facts entailed right now (either all matching conclusions already exist or the graph has no matching base facts yet — the rule will still apply automatically as new facts are added).
+          </div>
+        </div>
+
+        <div class="wizard-footer">
+          <button mat-button type="button" (click)="goToWizardStep(3)">
+            <mat-icon>arrow_back</mat-icon> Back
+          </button>
+          <button mat-raised-button color="primary" type="button"
+                  (click)="saveWizardRule()"
+                  [disabled]="wizardSaving || !canSubmitWizard()">
+            <mat-icon>save</mat-icon>
+            {{ wizardMode === 'PROBABILISTIC' ? 'Save Probabilistic Rule' : 'Save & Entail True Rule' }}
+          </button>
+        </div>
+      </div>
+    </mat-card>
+
+    <!-- ── Latest Deductive Entailment Results Banner ────────────────────── -->
+    <mat-card *ngIf="latestEntailment" class="entailment-result-card">
+      <div class="entailment-result-head">
+        <div class="entailment-result-title">
+          <mat-icon>verified</mat-icon>
+          <span>
+            <strong>Normal Deductive FOL Entailment</strong>: evaluated {{ latestEntailment.rulesEvaluated }} rule(s),
+            derived <strong>{{ latestEntailment.factsDerived }}</strong> true fact(s)
+            in {{ latestEntailment.elapsedMs }} ms
+            <span *ngIf="latestEntailmentIncludedPsl"> · + Probabilistic PSL cascade updated</span>
+          </span>
+        </div>
+        <button mat-icon-button type="button" (click)="latestEntailment = null" aria-label="Dismiss entailment results">
+          <mat-icon>close</mat-icon>
+        </button>
+      </div>
+      <div class="derived-fact-chips" *ngIf="latestEntailment.derivedFacts.length > 0">
+        <span class="derived-chip" *ngFor="let df of latestEntailment.derivedFacts">
+          <code>{{ df.atomKey }}</code>
+          <span class="derived-val">TRUE ({{ df.value | number:'1.2-2' }})</span>
+        </span>
+      </div>
+      <div class="dry-run-note" *ngFor="let w of latestEntailment.warnings">
+        <mat-icon>warning_amber</mat-icon> {{ w }}
+      </div>
+    </mat-card>
 
     <!-- ── Summary chips ─────────────────────────────────────────────────── -->
     <div *ngIf="allRules.length > 0" class="summary-chips">
+      <span class="chip badge-fol-true" *ngIf="countByKind('CUSTOM_FOL') > 0"
+            matTooltip="User-authored true FOL rules (normal deductive entailment + hard PSL).">
+        True FOL: {{ countByKind('CUSTOM_FOL') }}
+      </span>
+      <span class="chip badge-custom-psl" *ngIf="countByKind('CUSTOM_PSL') > 0"
+            matTooltip="User-authored weighted probabilistic soft rules.">
+        Custom Prob: {{ countByKind('CUSTOM_PSL') }}
+      </span>
       <span class="chip badge-psl" *ngIf="countByKind('PSL') > 0"
             matTooltip="Auto-generated soft propagation rules, one per observed predicate. Weight-learned each cascade.">
         PSL: {{ countByKind('PSL') }}
@@ -98,7 +473,7 @@
     <!-- ── Empty results after filtering ─────────────────────────────────── -->
     <div *ngIf="!loading && allRules.length === 0" class="no-rules-state">
       <mat-icon>info_outline</mat-icon>
-      <p>No rules found for this fact sheet. Run a grounding cascade to populate the FactStore first.</p>
+      <p>No rules found yet for this fact sheet. Click <strong>Add FOL Rule Wizard</strong> above to define your first true or probabilistic rule, or run a grounding cascade.</p>
     </div>
 
     <!-- ── Rule list ─────────────────────────────────────────────────────── -->
@@ -117,14 +492,15 @@
               {{ kindLabel(rule.kind) }}
             </span>
 
-            <!-- Rule text (truncated until expanded) -->
+            <!-- Rule name + text (truncated until expanded) -->
             <span class="rule-text" [class.truncated]="!isExpanded(i)" [matTooltip]="rule.ruleText">
+              <strong class="rule-custom-name" *ngIf="rule.name">{{ rule.name }}:</strong>
               {{ rule.displayText || rule.ruleText }}
             </span>
 
             <!-- Weight bar + value -->
             <div class="weight-section" (click)="$event.stopPropagation()"
-                 [matTooltip]="rule.hard ? 'Hard constraint (infinite weight)' : 'Weight: ' + rule.weight">
+                 [matTooltip]="rule.hard ? 'Hard true constraint (infinite weight)' : 'Weight: ' + rule.weight">
               <div class="weight-bar-track">
                 <div class="weight-bar-fill"
                      [style.width.%]="weightBarPct(rule) * 100"
@@ -132,9 +508,18 @@
                 </div>
               </div>
               <span class="weight-value">
-                {{ rule.hard ? '∞' : rule.weight.toFixed(2) }}
+                {{ rule.hard ? 'TRUE (∞)' : rule.weight.toFixed(2) }}
               </span>
             </div>
+
+            <!-- Delete button for user-authored rules -->
+            <button mat-icon-button type="button" class="delete-rule-btn"
+                    *ngIf="rule.deletable && rule.id"
+                    [disabled]="deletingId === rule.id"
+                    (click)="deleteCustomRule(rule, $event)"
+                    matTooltip="Delete custom rule">
+              <mat-icon>delete_outline</mat-icon>
+            </button>
 
             <!-- Expand/collapse toggle -->
             <mat-icon class="expand-icon">
@@ -142,14 +527,22 @@
             </mat-icon>
           </div>
 
-          <!-- Expanded detail: head / body -->
+          <!-- Expanded detail: head / body / mode -->
           <div *ngIf="isExpanded(i)" class="rule-detail" (click)="$event.stopPropagation()">
+            <div class="detail-row" *ngIf="rule.name">
+              <span class="detail-label">Name</span>
+              <span class="detail-value">{{ rule.name }}</span>
+            </div>
+            <div class="detail-row" *ngIf="rule.mode">
+              <span class="detail-label">Semantics</span>
+              <span class="detail-value">{{ modeLabel(rule.mode) }}</span>
+            </div>
             <div class="detail-row" *ngIf="rule.body">
-              <span class="detail-label">Body</span>
+              <span class="detail-label">Body (IF)</span>
               <code class="detail-value">{{ rule.body }}</code>
             </div>
             <div class="detail-row" *ngIf="rule.head">
-              <span class="detail-label">Head</span>
+              <span class="detail-label">Head (THEN)</span>
               <code class="detail-value">{{ rule.head }}</code>
             </div>
             <div class="detail-row">
@@ -159,7 +552,7 @@
             <div class="detail-row">
               <span class="detail-label">Weight</span>
               <span class="detail-value">
-                {{ rule.hard ? 'Hard constraint (∞)' : rule.weight }}
+                {{ rule.hard ? 'Hard true constraint (∞)' : rule.weight }}
                 {{ rule.hard ? '' : (rule.weight < 0.5 ? '(weak)' : rule.weight >= 0.8 ? '(strong)' : '') }}
               </span>
             </div>

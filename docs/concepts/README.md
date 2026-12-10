@@ -1,9 +1,9 @@
 # Platform & Knowledge Concepts
 
-This section explains how Kompile's **federated data ingestion, type sorting, knowledge graphs, multi-hop reasoning, and inspectable reasoning traces** work together — designed for wrangling tons of messy, heterogeneous data (such as **large-SKU logistics**, supplier catalogs, ERP exports, invoices, and compliance PDFs) where ambiguous types break naive search.
+This section explains how Kompile's **federated data ingestion, type sorting, knowledge graphs, multi-hop reasoning, and inspectable reasoning traces** work together — designed for wrangling tons of messy, high-volume data (such as **e-commerce catalogs, marketplaces, logistics, procurement, PIM/ERP exports, invoices, and compliance PDFs**) where ambiguous item types break naive search.
 
 > [!TIP]
-> - **Want the operational playbook for messy data & large-SKU logistics?** Start with **[Data Wrangling & SKU Logistics](../getting-started/data-wrangling-and-logistics.md)**.
+> - **Want the operational playbook for messy data & high-volume catalogs?** Start with **[Data Wrangling & Messy Catalogs](../getting-started/data-wrangling-and-logistics.md)**.
 > - **Looking for the 24/7 software factory & agent runtime internals** (Surfaces, Enforcer, Judge, Subagents, Monitors, Peers, Memory, Skills, and Cost Estimation)? Start at **[Harness Deep Dive Overview](./harness.md)**.
 
 ## In this section

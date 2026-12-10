@@ -1,6 +1,6 @@
 package ai.kompile.e2e;
 
-import ai.kompile.app.MainApplication;
+import ai.kompile.app.admin.AdminApplication;
 import ai.kompile.staging.ModelStagingApplication;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigurationExcludeFilter;
@@ -30,7 +30,7 @@ import org.springframework.context.annotation.FilterType;
         @ComponentScan.Filter(type = FilterType.CUSTOM, classes = AutoConfigurationExcludeFilter.class),
         @ComponentScan.Filter(type = FilterType.ASSIGNABLE_TYPE, classes = {
                 ModelStagingApplication.class,
-                MainApplication.class
+                AdminApplication.class
         }),
         @ComponentScan.Filter(type = FilterType.REGEX, pattern = {
                 "ai\\.kompile\\.staging\\.web\\..*",

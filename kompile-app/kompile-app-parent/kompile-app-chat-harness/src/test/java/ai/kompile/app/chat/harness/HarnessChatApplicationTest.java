@@ -13,9 +13,14 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -122,8 +127,31 @@ class HarnessChatApplicationTest {
         ResponseEntity<String> settings = restTemplate.getForEntity("/settings", String.class);
         assertEquals(HttpStatus.OK, settings.getStatusCode());
 
+        ResponseEntity<String> channels = restTemplate.getForEntity("/channels?guild_id=1580440760795406428", String.class);
+        assertEquals(HttpStatus.OK, channels.getStatusCode());
+        assertNotNull(channels.getBody());
+        assertTrue(channels.getBody().toLowerCase().contains("<html"));
+
         ResponseEntity<String> singleChat = restTemplate.getForEntity("/single-chat", String.class);
         assertEquals(HttpStatus.OK, singleChat.getStatusCode());
+
+        HttpHeaders htmlHeaders = new HttpHeaders();
+        htmlHeaders.setAccept(List.of(MediaType.TEXT_HTML));
+        ResponseEntity<String> missingHtml = restTemplate.exchange(
+                "/missing-browser-route?code=abc&guild_id=123",
+                HttpMethod.GET,
+                new HttpEntity<>(htmlHeaders),
+                String.class);
+        assertEquals(HttpStatus.NOT_FOUND, missingHtml.getStatusCode());
+        assertNotNull(missingHtml.getBody());
+        assertTrue(missingHtml.getBody().contains("Kompile Chat Harness"));
+        assertTrue(missingHtml.getBody().contains("/#/channels"));
+        assertFalse(missingHtml.getBody().contains("Whitelabel Error Page"));
+
+        ResponseEntity<Map> missingApi = restTemplate.getForEntity("/api/does-not-exist-endpoint", Map.class);
+        assertEquals(HttpStatus.NOT_FOUND, missingApi.getStatusCode());
+        assertNotNull(missingApi.getBody());
+        assertEquals(404, missingApi.getBody().get("status"));
 
         ResponseEntity<Map> product = restTemplate.getForEntity("/api/agents/chat/product", Map.class);
         assertEquals(HttpStatus.OK, product.getStatusCode());

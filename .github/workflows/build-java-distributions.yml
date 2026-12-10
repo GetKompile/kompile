@@ -24,11 +24,11 @@ on:
         type: string
         default: 0.1.0-SNAPSHOT
       distribution:
-        description: Java distribution shape to build (cli, cli-harness, local-runtime, contextual-intelligence, crawl-manager, model-staging, pipeline-serving, full, or both)
+        description: Java distribution shape to build (cli, cli-harness, local-runtime, contextual-intelligence, coding-tools, crawl-manager, model-staging, pipeline-serving, full, or both)
         type: string
         default: cli
       platforms:
-        description: Comma-separated platform ids to build (linux-x86_64, linux-arm64, windows-x86_64, macosx-arm64, or any for cli-harness/contextual-intelligence)
+        description: Comma-separated platform ids to build (linux-x86_64, linux-arm64, windows-x86_64, macosx-arm64, or any for cli-harness/contextual-intelligence/coding-tools)
         type: string
         default: linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64
       backend_profile:
@@ -68,6 +68,7 @@ on:
           - cli-harness
           - local-runtime
           - contextual-intelligence
+          - coding-tools
           - crawl-manager
           - model-staging
           - pipeline-serving
@@ -143,7 +144,7 @@ jobs:
             exit 2
           fi
           case "${REQUESTED_DISTRIBUTION}" in
-            cli|cli-harness|local-runtime|contextual-intelligence|crawl-manager|model-staging|pipeline-serving|full|both) ;;
+            cli|cli-harness|local-runtime|contextual-intelligence|coding-tools|crawl-manager|model-staging|pipeline-serving|full|both) ;;
             *) echo "Invalid distribution: ${REQUESTED_DISTRIBUTION}" >&2; exit 2 ;;
           esac
           allowed=",linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64,any,"
@@ -157,8 +158,8 @@ jobs:
               echo "Unsupported platform: ${platform}" >&2
               exit 2
             fi
-            if [ "${platform}" = "any" ] && [ "${REQUESTED_DISTRIBUTION}" != "cli-harness" ] && [ "${REQUESTED_DISTRIBUTION}" != "contextual-intelligence" ]; then
-              echo "Platform 'any' is supported only for distribution=cli-harness or contextual-intelligence" >&2
+            if [ "${platform}" = "any" ] && [ "${REQUESTED_DISTRIBUTION}" != "cli-harness" ] && [ "${REQUESTED_DISTRIBUTION}" != "contextual-intelligence" ] && [ "${REQUESTED_DISTRIBUTION}" != "coding-tools" ]; then
+              echo "Platform 'any' is supported only for distribution=cli-harness, contextual-intelligence, or coding-tools" >&2
               exit 2
             fi
             normalized+=("${platform}")
@@ -273,11 +274,11 @@ jobs:
       - name: Drop snapshots and Kompile artifacts from the restored Maven cache
         uses: ./.github/actions/prune-maven-cache
 
-      - name: Cache npm packages for Kompile App UI
+      - name: Cache npm packages for Kompile UIs
         uses: actions/cache@v4
         with:
           path: ~/.npm
-          key: ${{ runner.os }}-npm-${{ hashFiles('kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend/package-lock.json') }}
+          key: ${{ runner.os }}-npm-${{ hashFiles('kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend/package-lock.json', 'kompile-app/kompile-models/kompile-model-staging/src/main/frontend/package-lock.json') }}
           restore-keys: |
             ${{ runner.os }}-npm-
 
@@ -388,21 +389,38 @@ jobs:
             contextual-intelligence)
               test -f "${DIST_ROOT}/lib/kompile-contextual-intelligence.jar"
               test -f "${DIST_ROOT}/bin/kompile-contextual-intelligence"
+              test -f "${DIST_ROOT}/bin/kompile-contextual-intelligence.cmd"
+              test -f "${DIST_ROOT}/.dist-info.json"
+              ;;
+            coding-tools)
+              test -f "${DIST_ROOT}/lib/kompile-coding-tools.jar"
+              test -f "${DIST_ROOT}/bin/kompile-coding-tools"
+              test -f "${DIST_ROOT}/bin/kompile-coding-tools.cmd"
               test -f "${DIST_ROOT}/.dist-info.json"
               ;;
             crawl-manager)
               test -f "${DIST_ROOT}/lib/kompile-crawl-manager.jar"
               test -f "${DIST_ROOT}/bin/kompile-crawl-manager"
+              test -f "${DIST_ROOT}/bin/kompile-crawl-manager.cmd"
               test -f "${DIST_ROOT}/.dist-info.json"
               ;;
             model-staging)
               test -f "${DIST_ROOT}/lib/kompile-model-staging.jar"
               test -f "${DIST_ROOT}/bin/kompile-model-staging"
+              test -f "${DIST_ROOT}/bin/kompile-model-staging.cmd"
               test -f "${DIST_ROOT}/.dist-info.json"
+              python3 - "${DIST_ROOT}/lib/kompile-model-staging.jar" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = set(zf.namelist())
+              assert "BOOT-INF/classes/static/model-staging/index.html" in names, \
+                  "kompile-model-staging.jar missing packaged model-staging Angular UI"
+          PY
               ;;
             pipeline-serving)
               test -f "${DIST_ROOT}/lib/kompile-pipeline-serving.jar"
               test -f "${DIST_ROOT}/bin/kompile-pipeline-serving"
+              test -f "${DIST_ROOT}/bin/kompile-pipeline-serving.cmd"
               test -f "${DIST_ROOT}/.dist-info.json"
               ;;
             *)
@@ -525,11 +543,11 @@ jobs:
       - name: Drop snapshots and Kompile artifacts from the restored Maven cache
         uses: ./.github/actions/prune-maven-cache
 
-      - name: Cache npm packages for Kompile App UI
+      - name: Cache npm packages for Kompile UIs
         uses: actions/cache@v4
         with:
           path: ~/.npm
-          key: ${{ runner.os }}-npm-${{ hashFiles('kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend/package-lock.json') }}
+          key: ${{ runner.os }}-npm-${{ hashFiles('kompile-app/kompile-app-parent/kompile-app-ui/src/main/frontend/package-lock.json', 'kompile-app/kompile-models/kompile-model-staging/src/main/frontend/package-lock.json') }}
           restore-keys: |
             ${{ runner.os }}-npm-
 

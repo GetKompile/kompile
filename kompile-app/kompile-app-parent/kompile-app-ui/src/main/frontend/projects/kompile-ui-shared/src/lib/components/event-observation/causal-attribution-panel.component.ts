@@ -2,9 +2,11 @@
  * Copyright 2025 Kompile Inc.
  * Licensed under the Apache License, Version 2.0.
  */
-import { Component, Input, OnChanges, SimpleChanges, ViewChild } from '@angular/core';
+import { Component, Input, OnChanges, OnDestroy, OnInit, Optional, SimpleChanges, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { Router } from '@angular/router';
+import { Subscription } from 'rxjs';
 import { MatCardModule } from '@angular/material/card';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
@@ -12,11 +14,16 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatExpansionModule } from '@angular/material/expansion';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
+import { MatSelectModule } from '@angular/material/select';
+import { MatTooltipModule } from '@angular/material/tooltip';
 import { MatStepper, MatStepperModule } from '@angular/material/stepper';
 import { BayesianPanelComponent } from '../../components/graph-visualizer/bayesian-panel.component';
 import { MatAutocompleteModule } from '@angular/material/autocomplete';
 import { GraphService } from '../../services/graph.service';
 import { GraphNode } from '../../models/graph-models';
+import { GraphCatalogService, GraphCatalogSnapshot } from '../../services/graph-catalog.service';
+import { FactSheetService } from '../../services/fact-sheet.service';
+import { KgraphActivationService } from '../../services/kgraph-activation.service';
 
 /**
  * Causal Attribution panel (lives under Graphs → Causal Attribution). Gives the Bayesian / MEBN /
@@ -29,76 +36,74 @@ import { GraphNode } from '../../models/graph-models';
   standalone: true,
   imports: [
     CommonModule, FormsModule, MatCardModule, MatFormFieldModule, MatInputModule,
-    MatButtonModule, MatIconModule, MatExpansionModule, MatSlideToggleModule, MatStepperModule,
-    MatAutocompleteModule, BayesianPanelComponent
+    MatButtonModule, MatIconModule, MatExpansionModule, MatSlideToggleModule, MatSelectModule,
+    MatTooltipModule, MatStepperModule, MatAutocompleteModule, BayesianPanelComponent
   ],
   template: `
     <div class="ca-panel">
       <div class="ca-header">
         <mat-icon>account_tree</mat-icon>
         <div>
-          <h2>Causal Attribution &amp; Bayesian / MEBN</h2>
-          <p>Ask <em>"why is this likely?"</em> of any node in the knowledge graph. Kompile builds a Bayesian
-             network (optionally a multi-entity MEBN theory) around it and computes posterior probabilities,
-             a most-probable explanation, sensitivities and what-ifs. Priors come from observed-event frequencies.</p>
+          <h2>Causal Analysis — Why Is This Likely?</h2>
+          <p>Pick any entity or event in your graph to see what drives its likelihood, inspect updated beliefs vs. priors,
+             find the single most likely scenario, and test What-If hypotheses.</p>
         </div>
       </div>
 
-      <mat-expansion-panel class="how-it-works" [expanded]="true">
+      <mat-expansion-panel class="how-it-works" [expanded]="false">
         <mat-expansion-panel-header>
-          <mat-panel-title><mat-icon>school</mat-icon>&nbsp; How causal attribution works</mat-panel-title>
+          <mat-panel-title><mat-icon>school</mat-icon>&nbsp; How causal analysis works (Bayesian / MEBN)</mat-panel-title>
         </mat-expansion-panel-header>
         <div class="hiw-flow">
           <div class="hiw-step">
             <span class="n">1</span>
-            <div><strong>Seed</strong><p>You pick a target node — the event or entity you want to reason about.</p></div>
+            <div><strong>Pick Target</strong><p>Select any entity or event by name or type — no internal node IDs needed.</p></div>
           </div>
           <mat-icon class="hiw-arrow">arrow_forward</mat-icon>
           <div class="hiw-step">
             <span class="n">2</span>
-            <div><strong>Build</strong><p>Neighbours within the chosen reach become network variables; causal edges become dependencies.</p></div>
+            <div><strong>Choose Scope</strong><p>Pick a scope preset (Focused, Balanced, Broad) and typed vs. direct network mode.</p></div>
           </div>
           <mat-icon class="hiw-arrow">arrow_forward</mat-icon>
           <div class="hiw-step">
             <span class="n">3</span>
-            <div><strong>Infer</strong><p>Empirical priors are updated to <em>posteriors</em> by variable elimination over the network.</p></div>
+            <div><strong>Compute Beliefs</strong><p>Prior frequencies are updated to posterior probabilities along connected causal links.</p></div>
           </div>
           <mat-icon class="hiw-arrow">arrow_forward</mat-icon>
           <div class="hiw-step">
             <span class="n">4</span>
-            <div><strong>Explain</strong><p>Read posteriors vs priors, run a most-probable explanation, sensitivity, or hypothetical what-ifs.</p></div>
+            <div><strong>Explain &amp; What-If</strong><p>Inspect top drivers (sensitivity), most likely joint scenario, or pin What-If observations.</p></div>
           </div>
         </div>
-        <p class="hiw-foot"><strong>MEBN</strong> (Multi-Entity Bayesian Network) groups variables by entity type into reusable
-           fragments (MFrags) — better when the same relationship recurs across many entities. Plain Bayesian builds one
-           flat network around the seed. Both share the same priors learned in <strong>Event Observation</strong>.</p>
+        <p class="hiw-foot"><strong>Under the hood:</strong> Typed Causal Templates use MEBN (Multi-Entity Bayesian Networks / MFrags)
+           for recurring entity-type patterns; Direct Neighborhood uses a flat Bayesian network around the target. Both use priors
+           learned from Event Observation.</p>
       </mat-expansion-panel>
 
       <mat-stepper #wizard class="ca-wizard" [animationDuration]="'200ms'">
 
         <!-- Step 1: Target -->
         <mat-step [editable]="true">
-          <ng-template matStepLabel>Target event</ng-template>
+          <ng-template matStepLabel>1. Pick Target Entity</ng-template>
           <div class="step-body">
             <div class="wizard-intro">
               <mat-icon>my_location</mat-icon>
               <div>
-                <strong>Which node do you want to explain?</strong>
-                <p>Search the knowledge graph by name or title — you don't need to know the node id.
-                   Pick a result and Kompile attributes its probability.</p>
+                <strong>Which entity or event do you want to explain?</strong>
+                <p>Click any entity chip below (filtered automatically by type) or search by name — internal IDs are handled automatically.</p>
               </div>
             </div>
 
             <mat-form-field appearance="outline" class="node-field">
-              <mat-label>Search for a node</mat-label>
+              <mat-label>Search entities or events by name…</mat-label>
               <input matInput
                      [(ngModel)]="nodeSel"
                      (ngModelChange)="onNodeSearch($event)"
                      [matAutocomplete]="nodeAuto"
                      placeholder="e.g. revenue miss, Acme Corp, an event name…">
               <mat-icon matSuffix>search</mat-icon>
-              <mat-hint *ngIf="!selectedNode">Type at least 2 characters to search by name or type.</mat-hint>
-              <mat-hint *ngIf="selectedNode">Selected node id: {{ selectedNode.nodeId }}</mat-hint>
+              <mat-hint *ngIf="!selectedNode">Type at least 2 characters, or pick directly from the graph entities below.</mat-hint>
+              <mat-hint *ngIf="selectedNode">Selected: {{ nodeLabel(selectedNode) }} ({{ nodeEntityType(selectedNode) }})</mat-hint>
             </mat-form-field>
             <mat-autocomplete #nodeAuto="matAutocomplete" [displayWith]="displayNode"
                               (optionSelected)="onNodeSelected($event.option.value)">
@@ -107,56 +112,110 @@ import { GraphNode } from '../../models/graph-models';
                 <span class="opt-meta">{{ n.nodeType }}<ng-container *ngIf="n.externalId"> · {{ n.externalId }}</ng-container></span>
               </mat-option>
               <mat-option *ngIf="searching" disabled>Searching…</mat-option>
-              <mat-option *ngIf="!searching && searchLen >= 2 && nodeResults.length === 0" disabled>No matching nodes</mat-option>
+              <mat-option *ngIf="!searching && searchLen >= 2 && nodeResults.length === 0" disabled>No matching entities</mat-option>
             </mat-autocomplete>
 
-            <div class="selected-node" *ngIf="selectedNode">
+            <div class="selected-node" *ngIf="selectedNode" [matTooltip]="'Internal ID: ' + selectedNode.nodeId">
               <mat-icon>check_circle</mat-icon>
-              <span><strong>{{ selectedNode.title || selectedNode.nodeId }}</strong> — <span class="muted">{{ selectedNode.nodeType }}</span></span>
-              <button mat-icon-button (click)="clearNode()" aria-label="Clear selected node"><mat-icon>close</mat-icon></button>
+              <span><strong>{{ nodeLabel(selectedNode) }}</strong> — <span class="muted">{{ nodeEntityType(selectedNode) }}</span></span>
+              <button mat-icon-button (click)="clearNode()" aria-label="Clear selected entity"><mat-icon>close</mat-icon></button>
+            </div>
+
+            <div class="catalog-picker" *ngIf="catalogNodes.length > 0">
+              <div class="catalog-picker-head">
+                <span class="catalog-picker-title"><mat-icon>hub</mat-icon> Graph Entities ({{ filteredCatalogNodes.length }} of {{ catalogNodes.length }})</span>
+                <input type="text" class="catalog-filter" [(ngModel)]="catalogFilter" (ngModelChange)="rebuildFilteredCatalog()" placeholder="Filter entities…">
+              </div>
+              <!-- Automatic Entity-Type Filter Chips -->
+              <div class="type-filter-chips" *ngIf="catalogEntityTypes.length > 0">
+                <button type="button" class="type-chip" [class.active]="!selectedTypeFilter"
+                        (click)="selectTypeFilter('')">All types</button>
+                <button type="button" class="type-chip"
+                        *ngFor="let t of catalogEntityTypes.slice(0, 12)"
+                        [class.active]="selectedTypeFilter === t.type"
+                        (click)="selectTypeFilter(t.type)">
+                  {{ t.type }} ({{ t.count }})
+                </button>
+              </div>
+              <div class="catalog-chips">
+                <button type="button" class="catalog-chip" *ngFor="let n of filteredCatalogNodes.slice(0, 32)"
+                        [class.selected]="selectedNode?.nodeId === n.nodeId"
+                        (click)="pickCatalogNode(n)"
+                        [matTooltip]="'Select ' + nodeLabel(n) + ' (' + nodeEntityType(n) + ')'">
+                  <span>{{ nodeLabel(n) }}</span>
+                  <span class="chip-meta">{{ nodeEntityType(n) }}</span>
+                </button>
+              </div>
             </div>
 
             <div class="step-actions">
+              <button mat-stroked-button type="button" (click)="askAboutSelected()" [disabled]="!nodeIdInput.trim()">
+                <mat-icon>question_answer</mat-icon> Ask about entity
+              </button>
               <span class="spacer"></span>
-              <button mat-raised-button color="primary" matStepperNext [disabled]="!nodeIdInput.trim()">
-                Next <mat-icon>arrow_forward</mat-icon>
+              <button mat-stroked-button color="primary" matStepperNext [disabled]="!nodeIdInput.trim()">
+                Tune Mode &amp; Scope <mat-icon>tune</mat-icon>
+              </button>
+              <button mat-raised-button color="primary" (click)="runDirectToResults()" [disabled]="!nodeIdInput.trim()">
+                <mat-icon>play_arrow</mat-icon> Run Causal Analysis Now
               </button>
             </div>
           </div>
         </mat-step>
 
-        <!-- Step 2: Method & depth -->
+        <!-- Step 2: Mode & Scope (zero manual number typing) -->
         <mat-step [editable]="true">
-          <ng-template matStepLabel>Method &amp; reach</ng-template>
+          <ng-template matStepLabel>2. Mode &amp; Scope</ng-template>
           <div class="step-body">
             <div class="wizard-intro">
               <mat-icon>tune</mat-icon>
               <div>
-                <strong>How should the network be built?</strong>
-                <p>Reach controls how far from the seed node Kompile expands. Larger reach captures more context but
-                   costs more to compute and can dilute the signal.</p>
+                <strong>Choose analysis mode &amp; graph reach</strong>
+                <p>Pick a preset below — no manual numbers required. Wider reach captures more context around the target entity.</p>
               </div>
             </div>
 
-            <div class="setting">
-              <mat-slide-toggle [(ngModel)]="useMebn" color="primary">Use MEBN (multi-entity)</mat-slide-toggle>
-              <p class="setting-hint">
-                {{ useMebn
-                   ? 'On: groups variables by entity type into reusable MFrags — best when relationships recur across many entities.'
-                   : 'Off: builds one flat Bayesian network around the seed node.' }}
-              </p>
+            <div class="ca-mode-cards">
+              <button type="button" class="ca-choice-card" [class.selected]="useMebn" (click)="useMebn = true">
+                <strong>Typed Causal Templates (Recommended)</strong>
+                <span>Groups entities by type into reusable templates (MEBN) — ideal when relationships recur across entities.</span>
+              </button>
+              <button type="button" class="ca-choice-card" [class.selected]="!useMebn" (click)="useMebn = false">
+                <strong>Direct Neighborhood Network</strong>
+                <span>Builds one flat Bayesian network directly around the selected target entity.</span>
+              </button>
+            </div>
+
+            <div class="scope-preset-row">
+              <button type="button" class="scope-preset-btn" [class.active]="maxDepth === 2 && maxNodes === 40"
+                      (click)="applyScopePreset(2, 40)">Focused (2 hops · ≤40 entities)</button>
+              <button type="button" class="scope-preset-btn" [class.active]="maxDepth === 3 && maxNodes === 100"
+                      (click)="applyScopePreset(3, 100)">Balanced (3 hops · ≤100 entities)</button>
+              <button type="button" class="scope-preset-btn" [class.active]="maxDepth === 4 && maxNodes === 250"
+                      (click)="applyScopePreset(4, 250)">Broad Context (4 hops · ≤250 entities)</button>
             </div>
 
             <div class="form-grid">
               <mat-form-field appearance="outline">
-                <mat-label>Max depth (hops from seed)</mat-label>
-                <input matInput type="number" [(ngModel)]="maxDepth" min="1" max="8">
-                <mat-hint>How many edges out to expand. 2–4 is usually enough.</mat-hint>
+                <mat-label>Neighborhood Depth</mat-label>
+                <mat-select [(ngModel)]="maxDepth">
+                  <mat-option [value]="1">1 hop (direct links)</mat-option>
+                  <mat-option [value]="2">2 hops (local cluster)</mat-option>
+                  <mat-option [value]="3">3 hops (balanced)</mat-option>
+                  <mat-option [value]="4">4 hops (broad context)</mat-option>
+                  <mat-option [value]="5">5 hops (wide graph)</mat-option>
+                  <mat-option [value]="6">6 hops (deep traversal)</mat-option>
+                </mat-select>
               </mat-form-field>
               <mat-form-field appearance="outline">
-                <mat-label>Max nodes (network size cap)</mat-label>
-                <input matInput type="number" [(ngModel)]="maxNodes" min="5" max="500">
-                <mat-hint>Upper bound on variables, to keep inference fast.</mat-hint>
+                <mat-label>Max Entities in Network</mat-label>
+                <mat-select [(ngModel)]="maxNodes">
+                  <mat-option [value]="25">25 entities (fast)</mat-option>
+                  <mat-option [value]="40">40 entities (focused)</mat-option>
+                  <mat-option [value]="100">100 entities (balanced)</mat-option>
+                  <mat-option [value]="250">250 entities (broad)</mat-option>
+                  <mat-option [value]="500">500 entities (full cap)</mat-option>
+                </mat-select>
               </mat-form-field>
             </div>
 
@@ -164,7 +223,7 @@ import { GraphNode } from '../../models/graph-models';
               <button mat-stroked-button matStepperPrevious><mat-icon>arrow_back</mat-icon> Back</button>
               <span class="spacer"></span>
               <button mat-raised-button color="primary" (click)="runAndAdvance()" [disabled]="!nodeIdInput.trim()">
-                <mat-icon>psychology</mat-icon> Run inference
+                <mat-icon>psychology</mat-icon> Run Causal Analysis
               </button>
             </div>
           </div>
@@ -172,15 +231,19 @@ import { GraphNode } from '../../models/graph-models';
 
         <!-- Step 3: Results & interpretation -->
         <mat-step [editable]="true">
-          <ng-template matStepLabel>Results</ng-template>
+          <ng-template matStepLabel>3. Causal Results</ng-template>
           <div class="step-body">
             <div class="run-bar">
-              <div class="run-target" *ngIf="activeNodeId">
+              <div class="run-target" *ngIf="activeNodeId" [matTooltip]="'Internal ID: ' + activeNodeId">
                 <span class="run-label">Target</span>
-                <code>{{ activeNodeId }}</code>
-                <span class="run-method">{{ useMebn ? 'MEBN' : 'Bayesian' }} · depth {{ maxDepth }} · ≤{{ maxNodes }} nodes</span>
+                <strong class="run-target-name">{{ activeNodeLabel }}</strong>
+                <span class="run-method" *ngIf="activeNodeType">{{ activeNodeType }}</span>
+                <span class="run-method">· {{ useMebn ? 'Typed Templates (MEBN)' : 'Direct Bayesian' }} · {{ maxDepth }} hops · ≤{{ maxNodes }} entities</span>
               </div>
               <span class="spacer"></span>
+              <button mat-stroked-button type="button" (click)="askAboutSelected()" [disabled]="!nodeIdInput.trim()">
+                <mat-icon>question_answer</mat-icon> Ask about entity
+              </button>
               <button mat-stroked-button (click)="run()" [disabled]="!nodeIdInput.trim()">
                 <mat-icon>refresh</mat-icon> Re-run
               </button>
@@ -262,7 +325,30 @@ import { GraphNode } from '../../models/graph-models';
     .run-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: #999; }
     .run-target code { font-size: 12px; background: rgba(63,81,181,0.08); padding: 2px 8px; border-radius: 4px;
       max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .run-method { font-size: 11px; color: #888; }
+    .run-target-name { font-size: 13.5px; color: var(--text-primary, #1e293b); }
+    .run-method { font-size: 11.5px; color: #64748b; }
+    .type-filter-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .type-chip {
+      padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border-color, #cbd5e1);
+      background: var(--bg-card, #fff); color: var(--text-secondary, #475569);
+      cursor: pointer; font-size: 11.5px; font-weight: 600;
+    }
+    .type-chip.active { background: rgba(63,81,181,0.14); border-color: #3f51b5; color: #283593; }
+    .ca-mode-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; margin-bottom: 12px; }
+    .ca-choice-card {
+      text-align: left; padding: 10px 12px; border-radius: 8px; cursor: pointer;
+      border: 1.5px solid var(--border-color, #cbd5e1); background: var(--bg-body, #f8fafc);
+      color: inherit; display: flex; flex-direction: column; gap: 4px; font-size: 12px;
+    }
+    .ca-choice-card.selected { border-color: #3f51b5; background: rgba(63,81,181,0.08); }
+    .ca-choice-card span { color: var(--text-secondary, #64748b); line-height: 1.4; }
+    .scope-preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    .scope-preset-btn {
+      padding: 5px 12px; border-radius: 999px; border: 1px solid var(--border-color, #cbd5e1);
+      background: var(--bg-card, #fff); color: var(--text-secondary, #475569);
+      cursor: pointer; font-size: 12px; font-weight: 600;
+    }
+    .scope-preset-btn.active { background: rgba(63,81,181,0.14); border-color: #3f51b5; color: #283593; }
 
     .legend { margin-top: 12px; box-shadow: none; border: 1px solid #e0e0e0; border-radius: 8px; }
     .legend mat-panel-title { display: flex; align-items: center; font-size: 13px; font-weight: 600; }
@@ -270,11 +356,47 @@ import { GraphNode } from '../../models/graph-models';
     .legend-list { margin: 0; padding-left: 18px; }
     .legend-list li { font-size: 12.5px; color: #666; line-height: 1.6; }
 
-    .step-actions { display: flex; align-items: center; gap: 8px; padding-top: 12px; }
+    .step-actions { display: flex; align-items: center; gap: 8px; padding-top: 12px; flex-wrap: wrap; }
     .spacer { flex: 1; }
+
+    .catalog-picker {
+      margin: 8px 0 6px; padding: 10px 12px;
+      border: 1px solid rgba(63,81,181,0.18); border-radius: 8px;
+      background: rgba(63,81,181,0.03);
+    }
+    .catalog-picker-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; flex-wrap: wrap; margin-bottom: 8px;
+    }
+    .catalog-picker-title {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 12px; font-weight: 600; color: var(--text-secondary, #667085);
+    }
+    .catalog-picker-title mat-icon { font-size: 16px; width: 16px; height: 16px; color: #3f51b5; }
+    .catalog-filter {
+      padding: 4px 8px; border-radius: 6px;
+      border: 1px solid rgba(128,128,128,0.3);
+      background: var(--bg-surface, #fff); color: inherit;
+      font-size: 12px; min-width: 170px;
+    }
+    .catalog-chips {
+      display: flex; flex-wrap: wrap; gap: 6px;
+      max-height: 150px; overflow-y: auto;
+    }
+    .catalog-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px;
+      border: 1px solid rgba(63,81,181,0.25);
+      background: var(--bg-surface, #fff); color: inherit;
+      font-size: 12px; cursor: pointer;
+    }
+    .catalog-chip:hover, .catalog-chip.selected {
+      border-color: #3f51b5; background: rgba(63,81,181,0.12);
+    }
+    .chip-meta { font-size: 10.5px; opacity: 0.7; }
   `]
 })
-export class CausalAttributionPanelComponent implements OnChanges {
+export class CausalAttributionPanelComponent implements OnInit, OnChanges, OnDestroy {
 
   /** When set by the host (e.g. Event Observation's "Use in Causal Attribution"), prefill + run. */
   @Input() seedNodeId: string | null = null;
@@ -293,9 +415,129 @@ export class CausalAttributionPanelComponent implements OnChanges {
   searchLen = 0;
   private searchTimer: any;
 
+  // Auto-loaded browseable catalog nodes so users don't have to guess node names.
+  catalogNodes: GraphNode[] = [];
+  catalogEntityTypes: { type: string; count: number }[] = [];
+  selectedTypeFilter = '';
+  filteredCatalogNodes: GraphNode[] = [];
+  catalogFilter = '';
+  private catalogSub?: Subscription;
+  private sheetSub?: Subscription;
+  private kgraphSub?: Subscription;
+  private lastKgraphSig: string | null = null;
+
   @ViewChild('wizard') wizard?: MatStepper;
 
-  constructor(private graphService: GraphService) {}
+  constructor(
+    private graphService: GraphService,
+    @Optional() private graphCatalog?: GraphCatalogService,
+    @Optional() private router?: Router,
+    @Optional() private factSheetService?: FactSheetService,
+    @Optional() private kgraphActivation?: KgraphActivationService
+  ) {}
+
+  ngOnInit(): void {
+    if (this.graphCatalog) {
+      this.catalogSub = this.graphCatalog.snapshot$.subscribe((snap: GraphCatalogSnapshot) => {
+        this.catalogNodes = snap.nodes || [];
+        this.catalogEntityTypes = snap.entityTypes || [];
+        this.rebuildFilteredCatalog();
+      });
+      if (this.factSheetService) {
+        this.sheetSub = this.factSheetService.activeSheet$.subscribe(sheet => {
+          this.graphCatalog?.load(sheet?.id ?? null);
+        });
+      } else {
+        this.graphCatalog.load(this.graphCatalog.current.factSheetId);
+      }
+    }
+    if (this.kgraphActivation) {
+      this.kgraphSub = this.kgraphActivation.activeKgraph$.subscribe(active => {
+        if (active?.active) {
+          const sig = `${active.path}|${active.factSheetId ?? ''}|${active.lastModified ?? ''}`;
+          if (sig !== this.lastKgraphSig) {
+            this.lastKgraphSig = sig;
+            this.selectedTypeFilter = '';
+            this.graphCatalog?.load(active.factSheetId ?? null, true);
+          }
+        }
+      });
+    }
+  }
+
+  ngOnDestroy(): void {
+    this.catalogSub?.unsubscribe();
+    this.sheetSub?.unsubscribe();
+    this.kgraphSub?.unsubscribe();
+    clearTimeout(this.searchTimer);
+  }
+
+  selectTypeFilter(type: string): void {
+    this.selectedTypeFilter = type || '';
+    this.rebuildFilteredCatalog();
+  }
+
+  applyScopePreset(depth: number, nodes: number): void {
+    this.maxDepth = depth;
+    this.maxNodes = nodes;
+  }
+
+  get activeNodeLabel(): string {
+    if (this.selectedNode && this.selectedNode.nodeId === this.activeNodeId) {
+      return this.nodeLabel(this.selectedNode);
+    }
+    const found = this.catalogNodes.find(n => n.nodeId === this.activeNodeId);
+    return found ? this.nodeLabel(found) : this.activeNodeId;
+  }
+
+  get activeNodeType(): string {
+    if (this.selectedNode && this.selectedNode.nodeId === this.activeNodeId) {
+      return this.nodeEntityType(this.selectedNode);
+    }
+    const found = this.catalogNodes.find(n => n.nodeId === this.activeNodeId);
+    return found ? this.nodeEntityType(found) : '';
+  }
+
+  rebuildFilteredCatalog(): void {
+    const q = this.catalogFilter.trim().toLowerCase();
+    const typeLower = this.selectedTypeFilter.trim().toLowerCase();
+    this.filteredCatalogNodes = this.catalogNodes.filter(n => {
+      if (typeLower && this.nodeEntityType(n).toLowerCase() !== typeLower) {
+        return false;
+      }
+      if (!q) return true;
+      return this.nodeLabel(n).toLowerCase().includes(q)
+        || this.nodeEntityType(n).toLowerCase().includes(q)
+        || (n.nodeId || '').toLowerCase().includes(q);
+    });
+  }
+
+  nodeLabel(n: GraphNode): string {
+    return this.graphCatalog ? this.graphCatalog.nodeLabel(n) : (n.title || n.externalId || n.nodeId);
+  }
+
+  nodeEntityType(n: GraphNode): string {
+    return this.graphCatalog ? this.graphCatalog.nodeEntityType(n) : (n.nodeType || 'NODE');
+  }
+
+  pickCatalogNode(n: GraphNode): void {
+    this.selectedNode = n;
+    this.nodeIdInput = n.nodeId;
+    this.nodeSel = n;
+  }
+
+  runDirectToResults(): void {
+    if (!this.nodeIdInput.trim()) return;
+    this.run();
+    setTimeout(() => { if (this.wizard) { this.wizard.selectedIndex = 2; } }, 0);
+  }
+
+  askAboutSelected(): void {
+    if (!this.router) return;
+    const label = this.selectedNode ? this.nodeLabel(this.selectedNode) : this.nodeIdInput.trim();
+    if (!label) return;
+    this.router.navigate(['/ask'], { queryParams: { q: `What are the main causes and effects connected to ${label}?` } });
+  }
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['seedNodeId'] && this.seedNodeId) {

@@ -11,6 +11,7 @@ import ai.kompile.cli.main.auth.AuthCommand;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
 import ai.kompile.cli.main.auth.source.ErpConnectionCredentials;
+import ai.kompile.cli.main.auth.source.LocalChannelCredentialBridge;
 import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
 import ai.kompile.cli.main.auth.source.SourceControlPlaneClient;
 import ai.kompile.source.erp.ErpSourceConfiguration;
@@ -239,6 +240,8 @@ public final class IntegrationsTool implements CliTool {
 
     private ToolResult status() throws IOException {
         CredentialStore credStore = effectiveStore();
+        LocalChannelCredentialBridge localChannelBridge =
+                LocalChannelCredentialBridge.forDataDir(credStore.getAuthPath().getParent());
         OAuthClientSettings clients = effectiveClientSettings();
         ObsidianVaultRegistry vaults = effectiveObsidianVaults();
 
@@ -258,14 +261,21 @@ public final class IntegrationsTool implements CliTool {
                 node.put("redirectUri", redirectUri);
             }
             List<CredentialStore.CredentialInfo> creds = credStore.list(provider);
-            node.put("connected", !creds.isEmpty());
+            List<LocalChannelCredentialBridge.SharedChannelSummary> sharedChannels =
+                    localChannelBridge.listMetadataForProvider(provider);
+            node.put("connected", !creds.isEmpty() || !sharedChannels.isEmpty());
             String active = credStore.activeCredentialName(provider);
             if (active != null && !active.isBlank()) {
                 node.put("activeCredential", active);
+            } else if (!sharedChannels.isEmpty()) {
+                node.put("activeCredential", sharedChannels.get(0).credentialName());
             }
             ArrayNode names = node.putArray("credentials");
             for (CredentialStore.CredentialInfo info : creds) {
                 names.add(info.credentialName() + " (" + info.type() + ")");
+            }
+            for (LocalChannelCredentialBridge.SharedChannelSummary ch : sharedChannels) {
+                names.add(ch.credentialName() + " (shared channel)");
             }
         }
 
@@ -274,10 +284,20 @@ public final class IntegrationsTool implements CliTool {
             ObjectNode node = tokenArr.addObject();
             node.put("provider", provider);
             List<CredentialStore.CredentialInfo> creds = credStore.list(provider);
-            node.put("connected", !creds.isEmpty());
+            List<LocalChannelCredentialBridge.SharedChannelSummary> sharedChannels =
+                    localChannelBridge.listMetadataForProvider(provider);
+            node.put("connected", !creds.isEmpty() || !sharedChannels.isEmpty());
             String active = credStore.activeCredentialName(provider);
             if (active != null && !active.isBlank()) {
                 node.put("activeCredential", active);
+            } else if (!sharedChannels.isEmpty()) {
+                node.put("activeCredential", sharedChannels.get(0).credentialName());
+            }
+            if (!sharedChannels.isEmpty()) {
+                ArrayNode shared = node.putArray("sharedChannels");
+                for (LocalChannelCredentialBridge.SharedChannelSummary ch : sharedChannels) {
+                    shared.add(ch.connectionName());
+                }
             }
         }
 

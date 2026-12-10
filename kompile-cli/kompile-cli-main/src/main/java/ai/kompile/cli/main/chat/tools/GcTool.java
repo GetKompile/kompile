@@ -61,7 +61,7 @@ public class GcTool implements CliTool {
 
     public static final String COMMAND_HELP = """
             /gc                       sizes every store and reports what a run would reclaim (dry run)
-            /gc run [targets] [--yes]          clean default targets (chats, logs, temp, session-tmp, process-output, aux-state, compress)
+            /gc run [targets] [--yes]          clean default targets (chats, logs, temp, session-tmp, process-output, aux-state, compress, native-libs)
             /gc compress [--yes]               losslessly compress pre-existing archives & legacy stores in place
             /gc chats [--older-than N] [--yes] archive+pack old sessions only (reversible)
             /gc purge [targets] [--grace N] [--yes] compact journals/search-index (never deletes conversations unless 'trash --delete-conversations' is passed)

@@ -14,25 +14,32 @@
  * limitations under the License.
  */
 
-import { Component, EventEmitter, NgZone, OnDestroy, OnInit, Output } from '@angular/core';
+import { Component, EventEmitter, NgZone, OnDestroy, OnInit, Optional, Output } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { Router } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
+import { MatButtonToggleModule } from '@angular/material/button-toggle';
 import { MatCardModule } from '@angular/material/card';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
+import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MatSelectModule } from '@angular/material/select';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatTooltipModule } from '@angular/material/tooltip';
 
+import { FactSheet } from '../../models/api-models';
 import { GraphVisualizerComponent } from '../../components/graph-visualizer/graph-visualizer.component';
+import { ReasoningTrailComponent } from '../../components/reasoning-trail/reasoning-trail.component';
 import { FactSheetService } from '../../services/fact-sheet.service';
+import { ExplainResponse, KbGroundingService } from '../../services/kb-grounding.service';
 import {
   GraphSimulatorService,
+  SimInferredFact,
   SimRunSnapshot,
   SimScenario,
   SimTickReport,
@@ -53,17 +60,20 @@ import {
     CommonModule,
     FormsModule,
     MatButtonModule,
+    MatButtonToggleModule,
     MatCardModule,
     MatCheckboxModule,
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
     MatProgressBarModule,
+    MatProgressSpinnerModule,
     MatSelectModule,
     MatSlideToggleModule,
     MatSnackBarModule,
     MatTooltipModule,
-    GraphVisualizerComponent
+    GraphVisualizerComponent,
+    ReasoningTrailComponent
   ],
   templateUrl: './graph-simulator.component.html',
   styleUrls: ['./graph-simulator.component.css']
@@ -76,8 +86,12 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
   readonly stages = ['DERIVATION', 'PRUNE_COMPACT', 'GNN_SCORING', 'ONTOLOGY_CONFORMANCE', 'HEALTH'];
   readonly bandOrder = ['ESTABLISHED', 'HIGH', 'PROBABLE', 'SPECULATIVE', 'SUPPRESSED'];
 
+  sourceMode: 'synthetic' | 'fork' = 'synthetic';
   scenarios: SimScenario[] = [];
   selectedScenario: SimScenario | null = null;
+  availableFactSheets: FactSheet[] = [];
+  forkFactSheetId: number | null = null;
+  forkTicks = 1;
   paramValues: Record<string, number> = {};
   seed = 42;
   mode: 'ALL' | 'STEP' | 'PLAY' = 'PLAY';
@@ -94,14 +108,22 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
   revealTruth = false;
   showViz = true;
 
+  // Learned-fact inline explanation inspector
+  selectedFact: SimInferredFact | null = null;
+  factExplanation: ExplainResponse | null = null;
+  explainingFact = false;
+  explainFactError: string | null = null;
+
   private eventSource: EventSource | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private simulator: GraphSimulatorService,
               private factSheetService: FactSheetService,
+              private kbGrounding: KbGroundingService,
               private snackBar: MatSnackBar,
-              private zone: NgZone) {
+              private zone: NgZone,
+              @Optional() private router?: Router) {
     this.stages.forEach(s => this.stageEnabled[s] = true);
   }
 
@@ -115,13 +137,28 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
       },
       error: () => this.snackBar.open('Failed to load simulator scenarios', 'Dismiss', { duration: 4000 })
     });
+    this.loadForkableFactSheets();
     this.refreshRuns();
-    // Belt-and-braces refresh while a run is actively working (SSE is the primary signal).
+    // Fallback safety poll while a run is actively working (native SSE is primary).
     this.pollTimer = setInterval(() => {
       if (this.activeRun && ['HYDRATING', 'REASONING', 'SCORING'].includes(this.activeRun.status)) {
         this.refreshActiveRun();
       }
-    }, 10000);
+    }, 3000);
+  }
+
+  private loadForkableFactSheets(): void {
+    this.factSheetService.loadSheets().subscribe({
+      next: sheets => {
+        this.availableFactSheets = (sheets || []).filter(
+          s => !(s.description || '').includes('Graph Simulator sandbox')
+        );
+        if (this.forkFactSheetId === null && this.availableFactSheets.length > 0) {
+          this.forkFactSheetId = this.availableFactSheets[0].id;
+        }
+      },
+      error: () => { this.availableFactSheets = []; }
+    });
   }
 
   ngOnDestroy(): void {
@@ -144,17 +181,29 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
   }
 
   start(): void {
-    if (!this.selectedScenario || this.starting) return;
+    if (this.starting) return;
+    if (this.sourceMode === 'synthetic' && !this.selectedScenario) return;
+    if (this.sourceMode === 'fork' && this.forkFactSheetId === null) return;
     const enabled = this.stages.filter(s => this.stageEnabled[s]);
-    const request: StartSimRunRequest = {
-      scenarioId: this.selectedScenario.id,
-      seed: this.seed,
-      params: this.paramValues,
-      mode: this.mode,
-      reasonEveryK: this.mode === 'ALL' ? 0 : this.reasonEveryK,
-      enabledStages: enabled.length === this.stages.length ? [] : enabled,
-      dryRun: this.dryRun
-    };
+    const request: StartSimRunRequest = this.sourceMode === 'fork'
+      ? {
+          forkFactSheetId: this.forkFactSheetId!,
+          seed: this.seed,
+          params: { ticks: Math.max(1, Math.min(20, this.forkTicks || 1)) },
+          mode: this.mode,
+          reasonEveryK: this.mode === 'ALL' ? 0 : this.reasonEveryK,
+          enabledStages: enabled.length === this.stages.length ? [] : enabled,
+          dryRun: this.dryRun
+        }
+      : {
+          scenarioId: this.selectedScenario!.id,
+          seed: this.seed,
+          params: this.paramValues,
+          mode: this.mode,
+          reasonEveryK: this.mode === 'ALL' ? 0 : this.reasonEveryK,
+          enabledStages: enabled.length === this.stages.length ? [] : enabled,
+          dryRun: this.dryRun
+        };
     this.starting = true;
     this.simulator.start(request).subscribe({
       next: run => {
@@ -172,12 +221,21 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
     });
   }
 
+  canStart(): boolean {
+    if (this.starting) return false;
+    return this.sourceMode === 'fork' ? this.forkFactSheetId !== null : !!this.selectedScenario;
+  }
+
   // ── run attachment + live updates ─────────────────────────────────────────────
 
   attach(run: SimRunSnapshot): void {
     this.activeRun = run;
     this.truth = null;
+    this.truthNodeMap = null;
     this.revealTruth = false;
+    this.selectedFact = null;
+    this.factExplanation = null;
+    this.explainFactError = null;
     this.openStream(run.runId);
     this.bumpVisualizer();
   }
@@ -192,11 +250,21 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
     this.simulator.run(id).subscribe({
       next: run => {
         if (this.activeRun?.runId !== id) return;
-        const scoreChanged = JSON.stringify(run.lastScore) !== JSON.stringify(this.activeRun.lastScore);
+        const graphChanged =
+          run.ticksApplied !== this.activeRun.ticksApplied
+          || run.nodesCreated !== this.activeRun.nodesCreated
+          || run.edgesCreated !== this.activeRun.edgesCreated
+          || run.timeline.length !== this.activeRun.timeline.length
+          || JSON.stringify(run.lastScore) !== JSON.stringify(this.activeRun.lastScore);
+        const finishedNow = this.activeRun.status !== run.status
+          && ['COMPLETED', 'ERROR', 'PAUSED', 'WAITING'].includes(run.status);
         this.activeRun = run;
-        if (scoreChanged) {
+        if (graphChanged) {
           this.bumpVisualizer();
           if (this.revealTruth) this.loadTruth();
+        }
+        if (finishedNow) {
+          this.refreshRuns();
         }
       },
       error: () => { /* run may have been disposed elsewhere */ }
@@ -206,7 +274,7 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
   private openStream(runId: string): void {
     this.closeStream();
     const source = new EventSource(this.simulator.streamUrl(runId));
-    ['started', 'progress', 'phase_change', 'source_complete', 'decision']
+    ['snapshot', 'started', 'progress', 'phase_change', 'source_complete', 'decision']
       .forEach(name => source.addEventListener(name, () => this.zone.run(() => this.scheduleRefresh())));
     ['completed', 'error', 'cancelled']
       .forEach(name => source.addEventListener(name, () => this.zone.run(() => {
@@ -229,7 +297,7 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null;
       this.refreshActiveRun();
-    }, 1200);
+    }, 300);
   }
 
   /** Re-create the embedded visualizer so it reloads the sim graph after a reasoning pass. */
@@ -241,25 +309,42 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
   // ── run controls ──────────────────────────────────────────────────────────────
 
   step(): void {
-    if (this.activeRun) this.simulator.step(this.activeRun.runId).subscribe(r => this.activeRun = r);
+    if (!this.activeRun) return;
+    this.simulator.step(this.activeRun.runId).subscribe(r => {
+      this.activeRun = r;
+      this.scheduleRefresh();
+    });
   }
 
   play(): void {
-    if (this.activeRun) this.simulator.play(this.activeRun.runId).subscribe(r => this.activeRun = r);
+    if (!this.activeRun) return;
+    this.simulator.play(this.activeRun.runId).subscribe(r => {
+      this.activeRun = r;
+      this.scheduleRefresh();
+    });
   }
 
   pause(): void {
-    if (this.activeRun) this.simulator.pause(this.activeRun.runId).subscribe(r => this.activeRun = r);
+    if (!this.activeRun) return;
+    this.simulator.pause(this.activeRun.runId).subscribe(r => {
+      this.activeRun = r;
+      this.refreshRuns();
+    });
   }
 
   reasonNow(): void {
-    if (this.activeRun) this.simulator.reason(this.activeRun.runId).subscribe(r => this.activeRun = r);
+    if (!this.activeRun) return;
+    this.simulator.reason(this.activeRun.runId).subscribe(r => {
+      this.activeRun = r;
+      this.scheduleRefresh();
+    });
   }
 
   promote(): void {
     if (!this.activeRun) return;
     this.simulator.promote(this.activeRun.runId).subscribe(res => {
-      this.snackBar.open(`Sandbox kept as fact sheet #${res.factSheetId}`, 'OK', { duration: 4000 });
+      this.snackBar.open(`Sandbox kept as permanent fact sheet #${res.factSheetId}`, 'OK', { duration: 4000 });
+      this.loadForkableFactSheets();
       this.refreshRuns();
     });
   }
@@ -285,11 +370,111 @@ export class GraphSimulatorComponent implements OnInit, OnDestroy {
     if (!this.activeRun) return;
     this.factSheetService.activateSheet(this.activeRun.factSheetId).subscribe({
       next: () => {
-        this.navigateToTab.emit('visualizer');
+        if (this.navigateToTab.observed) {
+          this.navigateToTab.emit('visualizer');
+        } else if (this.router) {
+          this.router.navigate(['/explore']);
+        }
         this.snackBar.open('Sandbox sheet activated — opening in the graph visualizer', 'OK', { duration: 3000 });
       },
       error: () => this.snackBar.open('Could not activate the sandbox sheet', 'Dismiss', { duration: 4000 })
     });
+  }
+
+  // ── learned-fact explanation inspector ───────────────────────────────────────
+
+  inspectFact(fact: SimInferredFact): void {
+    if (!this.activeRun || !fact?.atomKey) return;
+    if (this.selectedFact?.atomKey === fact.atomKey) {
+      this.selectedFact = null;
+      this.factExplanation = null;
+      this.explainFactError = null;
+      return;
+    }
+    this.selectedFact = fact;
+    this.factExplanation = null;
+    this.explainFactError = null;
+    this.explainingFact = true;
+    this.kbGrounding.explain({ atom: fact.atomKey, factSheetId: this.activeRun.factSheetId }).subscribe({
+      next: res => {
+        this.explainingFact = false;
+        this.factExplanation = res;
+      },
+      error: err => {
+        this.explainingFact = false;
+        this.explainFactError = err?.error?.message || err?.message || 'Could not explain fact';
+      }
+    });
+  }
+
+  openFactInQa(fact: SimInferredFact): void {
+    if (!this.activeRun || !fact?.atomKey || !this.router) return;
+    this.factSheetService.activateSheet(this.activeRun.factSheetId).subscribe({
+      next: () => {
+        this.router!.navigate(['/ask'], { queryParams: { atom: fact.atomKey, mode: 'explain' } });
+      },
+      error: () => {
+        this.router!.navigate(['/ask'], { queryParams: { atom: fact.atomKey, mode: 'explain' } });
+      }
+    });
+  }
+
+  // ── timeline / learning curves & calibration ─────────────────────────────────
+
+  reasonedTimeline(): SimTickReport[] {
+    return (this.activeRun?.timeline || []).filter(t => t.reasoned);
+  }
+
+  /** SVG polyline points (240x56 viewBox) for Macro-F1 across reasoned ticks. */
+  f1SparklinePoints(): string {
+    const pts = this.reasonedTimeline();
+    if (pts.length === 0) return '';
+    const w = 240;
+    const h = 56;
+    const pad = 6;
+    return pts.map((t, idx) => {
+      const x = pts.length === 1 ? w / 2 : pad + (idx * (w - pad * 2)) / (pts.length - 1);
+      const f1 = Math.max(0, Math.min(1, Number(t.score?.macroF1 ?? 0)));
+      const y = h - pad - f1 * (h - pad * 2);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+  }
+
+  f1SparklineDots(): { x: number; y: number; tick: number; f1: number; derived: number }[] {
+    const pts = this.reasonedTimeline();
+    if (pts.length === 0) return [];
+    const w = 240;
+    const h = 56;
+    const pad = 6;
+    return pts.map((t, idx) => {
+      const x = pts.length === 1 ? w / 2 : pad + (idx * (w - pad * 2)) / (pts.length - 1);
+      const f1 = Math.max(0, Math.min(1, Number(t.score?.macroF1 ?? 0)));
+      const y = h - pad - f1 * (h - pad * 2);
+      const derived = Number(t.hydration?.['relationsDerived'] ?? 0);
+      return { x, y, tick: t.tick + 1, f1, derived };
+    });
+  }
+
+  calibrationBuckets(): { label: string; count: number; confPct: number; accPct: number }[] {
+    const buckets = this.activeRun?.lastScore?.calibration || [];
+    return buckets
+      .filter(b => b.count > 0)
+      .map(b => ({
+        label: `${Math.round(b.lo * 100)}–${Math.round(b.hi * 100)}%`,
+        count: b.count,
+        confPct: Math.round(Math.max(0, Math.min(1, b.meanConfidence)) * 100),
+        accPct: Math.round(Math.max(0, Math.min(1, b.accuracy)) * 100)
+      }));
+  }
+
+  totalDerivedLastPass(): number {
+    const last = this.lastReasonedReport();
+    return Number(last?.hydration?.['relationsDerived'] ?? 0);
+  }
+
+  totalMaterializedLastPass(): number {
+    const last = this.lastReasonedReport();
+    return Number(last?.hydration?.['factsMaterialized'] ?? 0);
   }
 
   // ── ground truth ──────────────────────────────────────────────────────────────

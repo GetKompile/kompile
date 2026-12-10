@@ -16,6 +16,7 @@
 package ai.kompile.app.ontology;
 
 import ai.kompile.app.web.dto.ontology.GraphConformanceReport;
+import ai.kompile.core.graphbuilder.GraphBuildCompletedEvent;
 import ai.kompile.core.graphrag.conformance.GraphConformanceChecker;
 import ai.kompile.core.graphrag.conformance.GraphConformanceSummary;
 import ai.kompile.core.graphrag.conformance.OntologyAutoProvisioner;
@@ -41,6 +42,7 @@ import ai.kompile.process.service.ProcessEngineService;
 import ai.kompile.process.workflow.ProcessDefinition;
 import ai.kompile.process.workflow.ProcessStatus;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -54,6 +56,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -82,13 +86,22 @@ public class GraphOntologyBindingService
 
     /** Cap on per-report violation detail so the response stays bounded on large graphs. */
     private static final int MAX_VIOLATIONS = 200;
+    /** Interactive scan caps so conformance checks stay fast & bounded on 100k-node graphs. */
+    private static final int MAX_CONFORMANCE_NODES = 5_000;
+    private static final int MAX_CONFORMANCE_EDGES = 10_000;
+    private static final long CONFORMANCE_CACHE_TTL_MS = 30_000L;
+    private static final int MAX_CACHE_ENTRIES = 32;
     private static final String BINDING_EXTERNAL_ID = "__graph_ontology_binding__";
     private static final String ONTOLOGY_SCHEMA_ID = "ontologySchemaId";
     private static final String ONTOLOGY_VERSION = "ontologyVersion";
 
+    private record CachedConformance(GraphConformanceReport report, long cachedAtMs) {}
+
     private final ProcessEngineService processEngineService;
     private final KnowledgeGraphService knowledgeGraphService;
     private final OntologyDerivationService ontologyDerivationService;
+    private final ConcurrentHashMap<Long, CachedConformance> conformanceCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, CompletableFuture<GraphConformanceReport>> conformanceInFlight = new ConcurrentHashMap<>();
     /**
      * Serialize schema merges by the durable ontology resource, not merely by fact sheet. Multiple
      * fact sheets may intentionally share one governing ontology and must not derive competing
@@ -189,12 +202,80 @@ public class GraphOntologyBindingService
         return axioms;
     }
 
+    /** Invalidate cached conformance results (called on bind/unbind/classify/graph import). */
+    public void invalidateCache(Long factSheetId) {
+        if (factSheetId == null) {
+            conformanceCache.clear();
+        } else {
+            conformanceCache.remove(factSheetId);
+        }
+    }
+
+    @EventListener
+    public void onGraphBuildCompleted(GraphBuildCompletedEvent event) {
+        invalidateCache(event != null ? event.getFactSheetId() : null);
+    }
+
     /**
-     * Validate every ENTITY node in the fact sheet against its bound ontology.
+     * Validate ENTITY nodes in the fact sheet against its bound ontology (uses short-TTL single-flight cache).
      *
      * @return a {@link GraphConformanceReport}; {@code ontologyBound=false} when nothing is bound
      */
     public GraphConformanceReport checkConformance(Long factSheetId) {
+        return checkConformance(factSheetId, false);
+    }
+
+    /**
+     * Validate ENTITY nodes in the fact sheet against its bound ontology.
+     *
+     * @param forceRefresh when true, bypasses the short-TTL cache
+     * @return a {@link GraphConformanceReport}; {@code ontologyBound=false} when nothing is bound
+     */
+    public GraphConformanceReport checkConformance(Long factSheetId, boolean forceRefresh) {
+        if (factSheetId == null) {
+            return GraphConformanceReport.notBound(null);
+        }
+        long now = System.currentTimeMillis();
+        if (!forceRefresh) {
+            CachedConformance cached = conformanceCache.get(factSheetId);
+            if (cached != null && (now - cached.cachedAtMs()) < CONFORMANCE_CACHE_TTL_MS) {
+                return cached.report();
+            }
+        }
+
+        CompletableFuture<GraphConformanceReport> ownFuture = new CompletableFuture<>();
+        CompletableFuture<GraphConformanceReport> existing = forceRefresh
+                ? null
+                : conformanceInFlight.putIfAbsent(factSheetId, ownFuture);
+        if (existing != null) {
+            try {
+                return existing.join();
+            } catch (CompletionException e) {
+                if (e.getCause() instanceof RuntimeException re) throw re;
+                throw e;
+            }
+        }
+        if (forceRefresh) {
+            conformanceInFlight.put(factSheetId, ownFuture);
+        }
+
+        try {
+            GraphConformanceReport report = computeConformance(factSheetId);
+            if (conformanceCache.size() >= MAX_CACHE_ENTRIES) {
+                conformanceCache.clear();
+            }
+            conformanceCache.put(factSheetId, new CachedConformance(report, System.currentTimeMillis()));
+            ownFuture.complete(report);
+            return report;
+        } catch (RuntimeException ex) {
+            ownFuture.completeExceptionally(ex);
+            throw ex;
+        } finally {
+            conformanceInFlight.remove(factSheetId, ownFuture);
+        }
+    }
+
+    private GraphConformanceReport computeConformance(Long factSheetId) {
         Optional<OntologySchema> bound = resolveActiveOntology(factSheetId);
         if (bound.isEmpty()) {
             return GraphConformanceReport.notBound(factSheetId);
@@ -203,16 +284,24 @@ public class GraphOntologyBindingService
 
         final int pageSize = 1_000;
         int entitiesChecked = 0;
+        int nodesScanned = 0;
+        boolean nodeScanCapped = false;
         int unknown = 0;
         int nonConformant = 0;
-        List<GraphConformanceReport.NodeViolation> violations = new java.util.ArrayList<>();
+        List<GraphConformanceReport.NodeViolation> violations = new ArrayList<>();
+        // Retain seen nodes so the edge pass resolves endpoint types in O(1) without redundant RPCs.
+        Map<String, GraphNode> seenNodesById = new HashMap<>();
 
         int nodeCursor = 0;
         KnowledgeGraphService.GraphPage<GraphNode> nodePage;
         do {
             nodePage = knowledgeGraphService.getNodesInFactSheetPage(factSheetId, nodeCursor, pageSize);
             for (GraphNode node : nodePage.items()) {
-                if (node.getNodeType() != NodeLevel.ENTITY) {
+                if (node != null && node.getNodeId() != null) {
+                    seenNodesById.put(node.getNodeId(), node);
+                }
+                nodesScanned++;
+                if (node == null || node.getNodeType() != NodeLevel.ENTITY) {
                     continue;
                 }
                 entitiesChecked++;
@@ -232,42 +321,54 @@ public class GraphOntologyBindingService
                 }
             }
             nodeCursor = nodePage.nextCursor();
+            if (nodePage.hasMore() && nodesScanned >= MAX_CONFORMANCE_NODES) {
+                nodeScanCapped = true;
+                break;
+            }
         } while (nodePage.hasMore());
 
         int edgesChecked = 0;
+        int edgesScanned = 0;
+        boolean edgeScanCapped = false;
         int nonConformantEdges = 0;
-        List<GraphConformanceReport.EdgeViolation> edgeViolations = new java.util.ArrayList<>();
-        java.util.Map<String, Long> outgoing = new java.util.HashMap<>();
-        java.util.Map<String, OntologyConformanceValidator.RelationshipConformance> cardinalities =
-                new java.util.HashMap<>();
-        java.util.Map<String, GraphConformanceReport.EdgeViolation> cardinalitySamples =
-                new java.util.HashMap<>();
+        List<GraphConformanceReport.EdgeViolation> edgeViolations = new ArrayList<>();
+        Map<String, Long> outgoing = new HashMap<>();
+        Map<String, OntologyConformanceValidator.RelationshipConformance> cardinalities = new HashMap<>();
+        Map<String, GraphConformanceReport.EdgeViolation> cardinalitySamples = new HashMap<>();
 
         int edgeCursor = 0;
         KnowledgeGraphService.GraphPage<GraphEdge> edgePage;
         do {
             edgePage = knowledgeGraphService.getEdgesInFactSheetPage(factSheetId, edgeCursor, pageSize);
-            java.util.Set<String> endpointIds = new java.util.HashSet<>();
+            Set<String> missingEndpointIds = new LinkedHashSet<>();
             for (GraphEdge edge : edgePage.items()) {
                 if (isSemanticEdge(edge)) {
-                    endpointIds.add(edge.getSourceNode().getNodeId());
-                    endpointIds.add(edge.getTargetNode().getNodeId());
+                    String srcId = edge.getSourceNode().getNodeId();
+                    String tgtId = edge.getTargetNode().getNodeId();
+                    if (srcId != null && !seenNodesById.containsKey(srcId)) {
+                        missingEndpointIds.add(srcId);
+                    }
+                    if (tgtId != null && !seenNodesById.containsKey(tgtId)) {
+                        missingEndpointIds.add(tgtId);
+                    }
                 }
             }
-            java.util.Map<String, GraphNode> nodeById = new java.util.HashMap<>();
-            for (GraphNode node : knowledgeGraphService.getNodesByIds(new java.util.ArrayList<>(endpointIds))) {
-                if (node != null && node.getNodeId() != null) {
-                    nodeById.put(node.getNodeId(), node);
+            if (!missingEndpointIds.isEmpty()) {
+                for (GraphNode node : knowledgeGraphService.getNodesByIds(new ArrayList<>(missingEndpointIds))) {
+                    if (node != null && node.getNodeId() != null) {
+                        seenNodesById.put(node.getNodeId(), node);
+                    }
                 }
             }
             for (GraphEdge edge : edgePage.items()) {
+                edgesScanned++;
                 if (!isSemanticEdge(edge)) {
                     continue;
                 }
                 edgesChecked++;
                 String relType = edge.getRelationType();
-                String sourceType = extractEntityType(edge.resolvedSourceNode(nodeById));
-                String targetType = extractEntityType(edge.resolvedTargetNode(nodeById));
+                String sourceType = extractEntityType(edge.resolvedSourceNode(seenNodesById));
+                String targetType = extractEntityType(edge.resolvedTargetNode(seenNodesById));
                 OntologyConformanceValidator.RelationshipConformance rc =
                         OntologyConformanceValidator.validateRelationship(schema, sourceType, relType, targetType);
                 if (!rc.allowed()) {
@@ -285,9 +386,13 @@ public class GraphOntologyBindingService
                 }
             }
             edgeCursor = edgePage.nextCursor();
+            if (edgePage.hasMore() && edgesScanned >= MAX_CONFORMANCE_EDGES) {
+                edgeScanCapped = true;
+                break;
+            }
         } while (edgePage.hasMore());
 
-        for (java.util.Map.Entry<String, Long> entry : outgoing.entrySet()) {
+        for (Map.Entry<String, Long> entry : outgoing.entrySet()) {
             OntologyConformanceValidator.RelationshipConformance rc = cardinalities.get(entry.getKey());
             if (!OntologyConformanceValidator.withinSourceCardinality(rc.cardinality(), entry.getValue())) {
                 nonConformantEdges++;
@@ -302,11 +407,12 @@ public class GraphOntologyBindingService
         }
 
         Double score = conformanceScore(entitiesChecked, nonConformant);
+        String capSuffix = (nodeScanCapped || edgeScanCapped) ? " (bounded sample)" : "";
         String message = String.format(
                 "Checked %d ENTITY node(s) against ontology '%s' v%d: %d non-conformant (%d unknown type); "
-                        + "conformance %.1f%%. Checked %d relationship(s): %d non-conformant.",
+                        + "conformance %.1f%%. Checked %d relationship(s): %d non-conformant.%s",
                 entitiesChecked, schema.getName(), schema.getVersion(), nonConformant, unknown,
-                (score == null ? 1.0 : score) * 100.0, edgesChecked, nonConformantEdges);
+                (score == null ? 1.0 : score) * 100.0, edgesChecked, nonConformantEdges, capSuffix);
         log.info("Graph conformance factSheet={}: {}", factSheetId, message);
         return new GraphConformanceReport(factSheetId, true, schema.getId(), schema.getVersion(),
                 schema.getName(), entitiesChecked, unknown, nonConformant, score, violations,
@@ -374,6 +480,7 @@ public class GraphOntologyBindingService
                         metadata, factSheetId));
         log.info("Bound ontology {} v{} to factSheet={} in Lucene graph descriptor {}",
                 ontologySchemaId, resolvedVersion, factSheetId, descriptor.getNodeId());
+        invalidateCache(factSheetId);
         return new OntologyBinding(factSheetId, descriptor.getNodeId(), ontologySchemaId, resolvedVersion);
     }
 
@@ -891,6 +998,7 @@ public class GraphOntologyBindingService
         knowledgeGraphService
                 .getNodeByExternalIdInFactSheet(BINDING_EXTERNAL_ID, NodeLevel.CUSTOM, factSheetId)
                 .ifPresent(node -> knowledgeGraphService.deleteNode(node.getNodeId()));
+        invalidateCache(factSheetId);
     }
 
     // ── binding resolution ─────────────────────────────────────────────────────

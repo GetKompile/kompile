@@ -1,0 +1,230 @@
+<div class="pr-file-card" [class.viewed]="viewed">
+  <!-- GitHub-style sticky file header -->
+  <div class="pr-file-header">
+    <div class="pr-file-header-left">
+      <button type="button" class="icon-btn" (click)="toggleCollapse()" [attr.aria-label]="collapsed ? 'Expand file' : 'Collapse file'">
+        <mat-icon>{{ collapsed ? 'chevron_right' : 'expand_more' }}</mat-icon>
+      </button>
+
+      <span class="change-badge" [ngClass]="'type-' + changeType.toLowerCase()">{{ changeType }}</span>
+
+      <span class="file-path" [title]="titlePath">{{ titlePath }}</span>
+
+      <button type="button" class="icon-btn subtle" (click)="copyPath()" matTooltip="Copy file path">
+        <mat-icon>content_copy</mat-icon>
+      </button>
+
+      <span class="diffstat-wrap">
+        <span class="stat-add" *ngIf="linesAdded > 0">+{{ linesAdded }}</span>
+        <span class="stat-del" *ngIf="linesRemoved > 0">-{{ linesRemoved }}</span>
+        <span class="stat-blocks" [title]="'+' + linesAdded + ' / -' + linesRemoved">
+          <span *ngFor="let b of statBlocks" class="stat-block" [ngClass]="'b-' + b"></span>
+        </span>
+      </span>
+
+      <span *ngFor="let badge of badges" class="meta-chip">{{ badge }}</span>
+      <span *ngIf="unresolvedCount > 0" class="comment-pill" matTooltip="Unresolved inline comments">
+        <mat-icon>chat_bubble_outline</mat-icon> {{ unresolvedCount }}
+      </span>
+    </div>
+
+    <div class="pr-file-header-right">
+      <button *ngIf="showContextButton" type="button" class="chip-btn" (click)="inspectContext.emit(filePath || displayPath)" matTooltip="Open file_context (notes, symbols, dependencies, incidents)">
+        <mat-icon>article</mat-icon> Context
+      </button>
+
+      <button *ngIf="showImpactButton" type="button" class="chip-btn" (click)="inspectImpact.emit(filePath || displayPath)" matTooltip="Check blast radius in Code Index">
+        <mat-icon>radar</mat-icon> Impact
+      </button>
+
+      <label *ngIf="reviewEnabled" class="viewed-toggle" [class.checked]="viewed">
+        <input type="checkbox" [checked]="viewed" (change)="onViewedToggle($any($event.target).checked)" />
+        <span>Viewed</span>
+      </label>
+    </div>
+  </div>
+
+  <!-- Diff Body -->
+  <div class="pr-diff-body" *ngIf="!collapsed">
+    <div *ngIf="deferredLargeDiff" class="large-diff-guard">
+      <mat-icon>warning_amber</mat-icon>
+      <span>Large diff ({{ formatSizeMB(rawDiffBytes) }}) — rendering is paused to keep the browser responsive.</span>
+      <button type="button" class="btn-secondary" (click)="renderLargeDiffNow()">Render diff preview</button>
+    </div>
+
+    <div *ngIf="!deferredLargeDiff && lines.length === 0" class="empty-diff">
+      No line diff available for this change.
+    </div>
+
+    <!-- UNIFIED MODE -->
+    <table *ngIf="!deferredLargeDiff && visibleLines.length > 0 && viewMode === 'unified'" class="diff-table unified">
+      <tbody>
+        <ng-container *ngFor="let line of visibleLines; trackBy: trackByIndex">
+          <tr [ngClass]="'line-' + line.type">
+            <td class="ln ln-old">{{ line.oldLine ?? '' }}</td>
+            <td class="ln ln-new">{{ line.newLine ?? '' }}</td>
+            <td class="ln-action">
+              <button *ngIf="reviewEnabled && line.type !== 'hunk'"
+                      type="button"
+                      class="add-comment-btn"
+                      matTooltip="Add inline review comment"
+                      (click)="openComposer(line.type === 'remove' ? 'old' : 'new', line.type === 'remove' ? line.oldLine : (line.newLine ?? line.oldLine), line.hunkHeader)">
+                +
+              </button>
+            </td>
+            <td class="marker">{{ line.type === 'add' ? '+' : (line.type === 'remove' ? '-' : (line.type === 'hunk' ? '' : ' ')) }}</td>
+            <td class="code-cell"><pre>{{ line.text }}</pre></td>
+          </tr>
+
+          <!-- Inline Comment Threads on this line -->
+          <tr *ngFor="let c of commentsForLine(line)" class="comment-row">
+            <td colspan="5">
+              <div class="inline-thread" [class.resolved]="c.resolved">
+                <div class="thread-header">
+                  <span class="thread-author">
+                    <mat-icon>person_outline</mat-icon> {{ c.author }}
+                  </span>
+                  <span class="thread-meta">line {{ c.lineNumber }} · {{ formatTime(c.createdAt) }}</span>
+                  <span *ngIf="c.resolved" class="resolved-badge">Resolved</span>
+                  <span class="spacer"></span>
+                  <button type="button" class="thread-btn" *ngIf="c.resolved" (click)="expandedResolved[c.id] = !expandedResolved[c.id]">
+                    {{ expandedResolved[c.id] ? 'Hide' : 'Show' }}
+                  </button>
+                  <button type="button" class="thread-btn" (click)="toggleResolve(c)">
+                    {{ c.resolved ? 'Unresolve' : 'Resolve' }}
+                  </button>
+                  <button type="button" class="thread-btn danger" (click)="onDeleteComment(c.id)" matTooltip="Delete comment">
+                    <mat-icon>delete_outline</mat-icon>
+                  </button>
+                </div>
+
+                <div class="thread-body" *ngIf="!c.resolved || expandedResolved[c.id]">
+                  <div class="comment-text">{{ c.body }}</div>
+                  <div class="reply-list" *ngIf="c.replies?.length">
+                    <div class="reply-item" *ngFor="let r of c.replies">
+                      <span class="reply-author">{{ r.author }}</span>
+                      <span class="reply-time">{{ formatTime(r.createdAt) }}</span>
+                      <div class="reply-text">{{ r.body }}</div>
+                    </div>
+                  </div>
+                  <div class="reply-actions">
+                    <button *ngIf="!replyOpen[c.id]" type="button" class="thread-btn" (click)="toggleReply(c.id)">Reply</button>
+                    <div *ngIf="replyOpen[c.id]" class="reply-composer">
+                      <textarea [(ngModel)]="replyDraft[c.id]" rows="2" placeholder="Write a reply..."></textarea>
+                      <div class="composer-btns">
+                        <button type="button" class="btn-secondary" (click)="toggleReply(c.id)">Cancel</button>
+                        <button type="button" class="btn-primary" (click)="submitReply(c.id)" [disabled]="!(replyDraft[c.id] || '').trim()">Reply</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </td>
+          </tr>
+
+          <!-- Active Composer Row -->
+          <tr *ngIf="isComposerOpenFor(line)" class="comment-row">
+            <td colspan="5">
+              <div class="inline-composer">
+                <div class="composer-label">Comment on line {{ composerLine }} ({{ composerSide }})</div>
+                <textarea [(ngModel)]="composerText" rows="3" placeholder="Leave a review comment on this line..."></textarea>
+                <div class="composer-btns">
+                  <button type="button" class="btn-secondary" (click)="cancelComposer()">Cancel</button>
+                  <button type="button" class="btn-primary" (click)="submitComposer()" [disabled]="!composerText.trim()">Add review comment</button>
+                </div>
+              </div>
+            </td>
+          </tr>
+        </ng-container>
+      </tbody>
+    </table>
+
+    <!-- SPLIT (SIDE-BY-SIDE) MODE -->
+    <table *ngIf="!deferredLargeDiff && visibleSplitRows.length > 0 && viewMode === 'split'" class="diff-table split">
+      <tbody>
+        <ng-container *ngFor="let row of visibleSplitRows; trackBy: trackByIndex">
+          <tr *ngIf="row.isHunk" class="line-hunk">
+            <td colspan="6" class="code-cell"><pre>{{ row.hunkText }}</pre></td>
+          </tr>
+          <tr *ngIf="!row.isHunk">
+            <!-- Left (Old) -->
+            <td class="ln" [ngClass]="row.left ? 'line-' + row.left.type : 'empty-side'">{{ row.left?.oldLine ?? '' }}</td>
+            <td class="ln-action" [ngClass]="row.left ? 'line-' + row.left.type : 'empty-side'">
+              <button *ngIf="reviewEnabled && row.left && row.left.oldLine != null"
+                      type="button" class="add-comment-btn"
+                      (click)="openComposer('old', row.left.oldLine, row.left.hunkHeader)">+</button>
+            </td>
+            <td class="code-cell split-half" [ngClass]="row.left ? 'line-' + row.left.type : 'empty-side'">
+              <pre>{{ row.left?.text ?? '' }}</pre>
+            </td>
+            <!-- Right (New) -->
+            <td class="ln" [ngClass]="row.right ? 'line-' + row.right.type : 'empty-side'">{{ row.right?.newLine ?? '' }}</td>
+            <td class="ln-action" [ngClass]="row.right ? 'line-' + row.right.type : 'empty-side'">
+              <button *ngIf="reviewEnabled && row.right && row.right.newLine != null"
+                      type="button" class="add-comment-btn"
+                      (click)="openComposer('new', row.right.newLine, row.right.hunkHeader)">+</button>
+            </td>
+            <td class="code-cell split-half" [ngClass]="row.right ? 'line-' + row.right.type : 'empty-side'">
+              <pre>{{ row.right?.text ?? '' }}</pre>
+            </td>
+          </tr>
+
+          <!-- Split Inline Comments -->
+          <tr *ngFor="let c of commentsForSplitRow(row)" class="comment-row">
+            <td colspan="6">
+              <div class="inline-thread" [class.resolved]="c.resolved">
+                <div class="thread-header">
+                  <span class="thread-author"><mat-icon>person_outline</mat-icon> {{ c.author }}</span>
+                  <span class="thread-meta">{{ c.side }} line {{ c.lineNumber }} · {{ formatTime(c.createdAt) }}</span>
+                  <span *ngIf="c.resolved" class="resolved-badge">Resolved</span>
+                  <span class="spacer"></span>
+                  <button type="button" class="thread-btn" (click)="toggleResolve(c)">{{ c.resolved ? 'Unresolve' : 'Resolve' }}</button>
+                  <button type="button" class="thread-btn danger" (click)="onDeleteComment(c.id)"><mat-icon>delete_outline</mat-icon></button>
+                </div>
+                <div class="thread-body" *ngIf="!c.resolved || expandedResolved[c.id]">
+                  <div class="comment-text">{{ c.body }}</div>
+                  <div class="reply-list" *ngIf="c.replies?.length">
+                    <div class="reply-item" *ngFor="let r of c.replies">
+                      <span class="reply-author">{{ r.author }}</span>
+                      <span class="reply-time">{{ formatTime(r.createdAt) }}</span>
+                      <div class="reply-text">{{ r.body }}</div>
+                    </div>
+                  </div>
+                  <div class="reply-actions">
+                    <button *ngIf="!replyOpen[c.id]" type="button" class="thread-btn" (click)="toggleReply(c.id)">Reply</button>
+                    <div *ngIf="replyOpen[c.id]" class="reply-composer">
+                      <textarea [(ngModel)]="replyDraft[c.id]" rows="2" placeholder="Write a reply..."></textarea>
+                      <div class="composer-btns">
+                        <button type="button" class="btn-secondary" (click)="toggleReply(c.id)">Cancel</button>
+                        <button type="button" class="btn-primary" (click)="submitReply(c.id)" [disabled]="!(replyDraft[c.id] || '').trim()">Reply</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </td>
+          </tr>
+
+          <tr *ngIf="isComposerOpenForSplitRow(row)" class="comment-row">
+            <td colspan="6">
+              <div class="inline-composer">
+                <div class="composer-label">Comment on line {{ composerLine }} ({{ composerSide }})</div>
+                <textarea [(ngModel)]="composerText" rows="3" placeholder="Leave a review comment on this line..."></textarea>
+                <div class="composer-btns">
+                  <button type="button" class="btn-secondary" (click)="cancelComposer()">Cancel</button>
+                  <button type="button" class="btn-primary" (click)="submitComposer()" [disabled]="!composerText.trim()">Add review comment</button>
+                </div>
+              </div>
+            </td>
+          </tr>
+        </ng-container>
+      </tbody>
+    </table>
+
+    <div *ngIf="!deferredLargeDiff && hiddenLineCount > 0" class="diff-truncation-bar">
+      <span>Showing first {{ totalRowCount - hiddenLineCount }} of {{ totalRowCount }} lines ({{ hiddenLineCount }} hidden for responsiveness)</span>
+      <button type="button" class="btn-secondary" (click)="showMoreLines()">Show +500 lines</button>
+      <button type="button" class="btn-secondary" (click)="showAllLines()">Show all {{ totalRowCount }} lines</button>
+    </div>
+  </div>
+</div>

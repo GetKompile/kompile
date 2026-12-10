@@ -66,6 +66,12 @@ public final class SourceCredentialResolver {
         String resolve(String provider) throws Exception;
     }
 
+    /** Resolves a locally stored encrypted channel connection by channel provider id (slack/discord/email). */
+    @FunctionalInterface
+    public interface LocalChannelProviderLookup {
+        ChannelCredentialView lookup(String providerId) throws Exception;
+    }
+
     private static final Set<String> GOOGLE_EMAIL_HOSTS = Set.of("imap.gmail.com", "pop.gmail.com");
     private static final Set<String> MICROSOFT_EMAIL_HOSTS = Set.of(
             "outlook.office365.com", "imap-mail.outlook.com", "pop-mail.outlook.com");
@@ -75,6 +81,7 @@ public final class SourceCredentialResolver {
     private final RemoteOAuthLookup remoteOAuthLookup;
     private final ChannelConnectionLookup channelLookup;
     private final LocalApiKeyLookup localApiKeyLookup;
+    private final LocalChannelProviderLookup localChannelProviderLookup;
     private final CredentialStore localCredentialStore;
 
     public SourceCredentialResolver() {
@@ -88,6 +95,8 @@ public final class SourceCredentialResolver {
 
     private SourceCredentialResolver(CredentialStore store, boolean allowRemoteControlPlane) {
         this.localCredentialStore = store;
+        LocalChannelCredentialBridge localChannelBridge =
+                LocalChannelCredentialBridge.forDataDir(store.getAuthPath().getParent());
         this.localOAuthLookup = provider -> {
             OAuthProviderFlow.RequestAuth auth = new OAuthCredentialManager(
                     store, new OAuthProviderRegistry()).resolve(provider);
@@ -101,10 +110,18 @@ public final class SourceCredentialResolver {
         this.remoteOAuthLookup = allowRemoteControlPlane
                 ? provider -> new SourceControlPlaneClient(KompileHttpClient.routed()).oauthCredential(provider)
                 : provider -> null;
-        this.channelLookup = allowRemoteControlPlane
-                ? name -> new ChannelControlPlaneClient("").credential(name)
-                : name -> { throw new IllegalStateException("Channel control plane not enabled"); };
+        this.channelLookup = name -> {
+            ChannelCredentialView local = localChannelBridge.resolveByConnectionName(name);
+            if (local != null) {
+                return local;
+            }
+            if (allowRemoteControlPlane) {
+                return new ChannelControlPlaneClient("").credential(name);
+            }
+            throw new IllegalStateException("Channel connection not found locally: " + name);
+        };
         this.localApiKeyLookup = provider -> store.resolveApiKey(provider, null, System::getenv);
+        this.localChannelProviderLookup = localChannelBridge::resolveForProvider;
     }
 
     /**
@@ -117,7 +134,7 @@ public final class SourceCredentialResolver {
             LocalOAuthMetadataLookup localOAuthMetadataLookup,
             RemoteOAuthLookup remoteOAuthLookup,
             ChannelConnectionLookup channelLookup) {
-        this(localOAuthLookup, localOAuthMetadataLookup, remoteOAuthLookup, channelLookup, provider -> null);
+        this(localOAuthLookup, localOAuthMetadataLookup, remoteOAuthLookup, channelLookup, provider -> null, provider -> null);
     }
 
     public SourceCredentialResolver(
@@ -126,11 +143,22 @@ public final class SourceCredentialResolver {
             RemoteOAuthLookup remoteOAuthLookup,
             ChannelConnectionLookup channelLookup,
             LocalApiKeyLookup localApiKeyLookup) {
+        this(localOAuthLookup, localOAuthMetadataLookup, remoteOAuthLookup, channelLookup, localApiKeyLookup, provider -> null);
+    }
+
+    public SourceCredentialResolver(
+            LocalOAuthLookup localOAuthLookup,
+            LocalOAuthMetadataLookup localOAuthMetadataLookup,
+            RemoteOAuthLookup remoteOAuthLookup,
+            ChannelConnectionLookup channelLookup,
+            LocalApiKeyLookup localApiKeyLookup,
+            LocalChannelProviderLookup localChannelProviderLookup) {
         this.localOAuthLookup = localOAuthLookup;
         this.localOAuthMetadataLookup = localOAuthMetadataLookup;
         this.remoteOAuthLookup = remoteOAuthLookup;
         this.channelLookup = channelLookup;
         this.localApiKeyLookup = localApiKeyLookup == null ? provider -> null : localApiKeyLookup;
+        this.localChannelProviderLookup = localChannelProviderLookup == null ? provider -> null : localChannelProviderLookup;
         this.localCredentialStore = null;
     }
 
@@ -346,7 +374,9 @@ public final class SourceCredentialResolver {
             String localBotToken = resolveLocalApiKey("discord");
             if (localBotToken != null) {
                 properties.put("botToken", localBotToken);
+                return;
             }
+            applyLocalChannelFallback("discord", type, properties);
             return;
         }
         String provider = oauthProviderFor(type);
@@ -360,8 +390,10 @@ public final class SourceCredentialResolver {
                 if (localPassword != null) {
                     properties.put("password", localPassword);
                     copyStoredMetadataIfPresent("email", List.of("host", "port", "username", "security"), properties);
+                    return;
                 }
-                return; // BASIC/APP_PASSWORD auth: stored local password or explicit request password.
+                applyLocalChannelFallback("email", type, properties);
+                return; // BASIC/APP_PASSWORD auth: stored local password, shared email channel, or explicit request password.
             }
             provider = emailOAuthProviderForHost(properties.get("host"), null);
             if (provider == null) {
@@ -374,6 +406,21 @@ public final class SourceCredentialResolver {
             if (apiToken != null) {
                 properties.put("apiToken", apiToken);
                 copyStoredMetadataIfPresent("atlassian", List.of("email", "username", "siteUrl"), properties);
+                return;
+            }
+        }
+        // For Slack, check local auth store first, then automatically reuse an active local Slack channel
+        // connection before falling back to a remote control-plane server.
+        if ("SLACK".equals(type) || "SLACK_HISTORY".equals(type)) {
+            OAuthFill localFill = attemptLocalOAuthFill(provider, type);
+            if (localFill != null) {
+                properties.put(oauthTokenFieldFor(type), localFill.accessToken());
+                for (Map.Entry<String, Object> entry : localFill.metadata().entrySet()) {
+                    properties.putIfAbsent(entry.getKey(), entry.getValue());
+                }
+                return;
+            }
+            if (applyLocalChannelFallback("slack", type, properties)) {
                 return;
             }
         }
@@ -462,7 +509,23 @@ public final class SourceCredentialResolver {
         return false;
     }
 
-    private OAuthFill attemptOAuthFill(String provider, String type) {
+    private boolean applyLocalChannelFallback(String channelProvider, String sourceType, Map<String, Object> properties) {
+        try {
+            ChannelCredentialView view = localChannelProviderLookup.lookup(channelProvider);
+            if (view == null) {
+                return false;
+            }
+            Map<String, Object> mapped = mappedChannelCredentials(view, sourceType);
+            for (Map.Entry<String, Object> entry : mapped.entrySet()) {
+                properties.putIfAbsent(entry.getKey(), entry.getValue());
+            }
+            return hasSecret(sourceType, properties);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private OAuthFill attemptLocalOAuthFill(String provider, String type) {
         try {
             String token = localOAuthLookup.resolve(provider);
             if (token != null) {
@@ -476,7 +539,15 @@ public final class SourceCredentialResolver {
                 return OAuthFill.found(token, metadata);
             }
         } catch (Exception ignoredLocal) {
-            // No locally stored credential (or refresh failed); fall through to the control plane.
+            // No locally stored credential (or refresh failed).
+        }
+        return null;
+    }
+
+    private OAuthFill attemptOAuthFill(String provider, String type) {
+        OAuthFill local = attemptLocalOAuthFill(provider, type);
+        if (local != null) {
+            return local;
         }
         try {
             JsonNode credential = remoteOAuthLookup.lookup(provider);

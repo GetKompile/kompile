@@ -192,6 +192,18 @@ header {
   align-items: center;
 }
 
+.header-actions-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  margin-right: 6px;
+}
+
+.header-actions-slot:empty {
+  display: none;
+}
+
 /* Light/Dark theme toggle button */
 .theme-toggle-btn {
   color: var(--text-secondary);
@@ -319,13 +331,20 @@ header {
   background: #d32f2f;
 }
 
-/* Chat scrolls inside its panes, not below the viewport. Other personas keep their page layout. */
-:host(.chat-shell) { display:flex; flex-direction:column; height:100dvh; min-height:0; }
-:host(.chat-shell) .app-container { flex:1; min-height:0; }
-:host(.chat-shell) header { padding:2px 12px; min-height:36px; }
-:host(.chat-shell) header, :host(.chat-shell) nav { flex-shrink:0; }
-:host(.chat-shell) ::ng-deep nav .mat-mdc-tab-link { height:32px; min-height:32px; }
-:host(.chat-shell) main { box-sizing:border-box; max-width:none; width:100%; }
+/* Chat and Contextual Intelligence scroll cleanly inside full-width workspace panes. */
+:host(.chat-shell),
+:host(.ci-shell) { display:flex; flex-direction:column; height:100dvh; min-height:0; }
+:host(.chat-shell) .app-container,
+:host(.ci-shell) .app-container { flex:1; min-height:0; }
+:host(.chat-shell) header,
+:host(.ci-shell) header { padding:2px 12px; min-height:38px; }
+:host(.chat-shell) header, :host(.chat-shell) nav,
+:host(.ci-shell) header, :host(.ci-shell) nav { flex-shrink:0; }
+:host(.chat-shell) ::ng-deep nav .mat-mdc-tab-link,
+:host(.ci-shell) ::ng-deep nav .mat-mdc-tab-link { height:34px; min-height:34px; }
+:host(.chat-shell) main,
+:host(.ci-shell) main { box-sizing:border-box; max-width:none; width:100%; margin:0; }
+:host(.ci-shell) main { padding:0; }
 :host(.chat-shell) main:has(> app-chat-workspace),
 :host(.chat-shell) main:has(> app-unified-chat) {
   display:flex;
@@ -335,11 +354,12 @@ header {
   overflow:hidden;
 }
 
-/* Narrow or short viewports: keep the chat shell edge-to-edge with minimal top chrome so the
-   conversation and composer dominate the viewport while still allowing page scroll below. */
+/* Narrow or short viewports: keep workspace shells edge-to-edge with minimal chrome. */
 @media (max-width: 768px), (max-height: 560px) {
-  :host(.chat-shell) { height:auto; min-height:100vh; min-height:100dvh; }
-  :host(.chat-shell) header { position:static; padding:4px 10px; }
+  :host(.chat-shell),
+  :host(.ci-shell) { height:auto; min-height:100vh; min-height:100dvh; }
+  :host(.chat-shell) header,
+  :host(.ci-shell) header { position:static; padding:4px 10px; }
   :host(.chat-shell) main:has(> app-chat-workspace),
   :host(.chat-shell) main:has(> app-unified-chat) {
     overflow:visible;

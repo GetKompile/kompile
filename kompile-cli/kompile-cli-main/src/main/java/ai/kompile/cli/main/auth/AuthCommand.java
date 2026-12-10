@@ -264,7 +264,7 @@ public class AuthCommand implements Callable<Integer> {
             if (interaction != null) {
                 try {
                     interaction.info("Provider '" + providerId + "' needs its OAuth application registration once. "
-                            + requirement.setupHint());
+                            + requirement.setupHintFor(providerId));
                     String clientId = requirement.clientId()
                             ? trimToNull(interaction.prompt("OAuth Client ID for " + providerId + ": "))
                             : null;
@@ -294,7 +294,7 @@ public class AuthCommand implements Callable<Integer> {
             }
             try {
                 System.out.println("Provider '" + providerId + "' needs its OAuth application "
-                        + "registration once. " + requirement.setupHint());
+                        + "registration once. " + requirement.setupHintFor(providerId));
                 String clientId = requirement.clientId()
                         ? readLine(console, "Client id: ") : null;
                 String clientSecret = requirement.clientSecret()
@@ -334,7 +334,7 @@ public class AuthCommand implements Callable<Integer> {
 
             public static ClientRequirement forProvider(String providerId) {
                 return switch (providerId) {
-                    case "google" -> CLIENT_ID;
+                    case "google" -> CLIENT_ID_SECRET;
                     case "microsoft" -> CLIENT_ID_SECRET_TENANT;
                     case "notion", "reddit", "atlassian", "slack", "gemini" -> CLIENT_ID_SECRET;
                     case "github-copilot", "xai", "radius" -> PUBLIC_CLIENT_ID;
@@ -411,6 +411,15 @@ public class AuthCommand implements Callable<Integer> {
                     case "google", "microsoft" -> "http://127.0.0.1 (loopback)";
                     default -> null;
                 };
+            }
+
+            public String setupHintFor(String providerId) {
+                if ("google".equalsIgnoreCase(providerId)) {
+                    return "Create a Google Cloud 'Desktop app' OAuth client (Client ID + Client Secret)."
+                            + " Loopback redirect http://127.0.0.1 is allowed automatically."
+                            + " Docs: https://developers.google.com/identity/protocols/oauth2";
+                }
+                return setupHint();
             }
 
             public String setupHint() {

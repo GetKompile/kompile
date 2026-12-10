@@ -32,7 +32,12 @@
     <dependencies>
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-web-shared</artifactId>
+            <artifactId>kompile-app-web-kernel</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-web-graph-runtime</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>

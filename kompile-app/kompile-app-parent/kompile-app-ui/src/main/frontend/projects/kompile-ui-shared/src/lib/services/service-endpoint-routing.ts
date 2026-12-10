@@ -30,12 +30,25 @@ export interface ManagedServiceEndpoints {
   chatUrl: string;
   crawlUrl: string;
   contextualIntelligenceUrl?: string;
+  codingToolsUrl?: string;
   stagingUrl: string;
   servingUrl: string;
   routes: Record<string, string>;
 }
 
-export type RoutedPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence';
+export type RoutedPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence' | 'coding-tools';
+
+const CODING_TOOLS_LOCAL_PREFIXES = [
+  '/api/diff-index',
+  '/api/drafts',
+  '/api/code-reviews',
+  '/api/coding/builds',
+  '/api/coding/milestones',
+  '/api/coding/conversations',
+  '/api/coding/code-index',
+  '/api/coding/scripts',
+  '/api/git'
+];
 
 const CONTEXTUAL_INTELLIGENCE_LOCAL_PREFIXES = [
   '/api/graph',
@@ -154,6 +167,31 @@ export class ServiceEndpointRouter {
     return this.dependencies[persona]?.reachable !== false;
   }
 
+  /**
+   * True when the persona owning {@code path} is local to this UI, unknown (dev/test), or
+   * explicitly probed reachable. False when a cross-persona owner was probed offline so
+   * standalone apps (e.g. :8083 without :8080/:8082) can skip doomed cross-origin calls.
+   */
+  isPathReachable(path: string): boolean {
+    if (!this.endpoints || !path) {
+      return true;
+    }
+    const clean = path.split('?')[0].split('#')[0];
+    if (this.currentPersona === 'contextual-intelligence'
+        && CONTEXTUAL_INTELLIGENCE_LOCAL_PREFIXES.some(p => clean === p || clean.startsWith(`${p}/`))) {
+      return true;
+    }
+    if (this.currentPersona === 'coding-tools'
+        && CODING_TOOLS_LOCAL_PREFIXES.some(p => clean === p || clean.startsWith(`${p}/`))) {
+      return true;
+    }
+    const target = this.ownerForPath(clean);
+    if (!target || target === this.currentPersona) {
+      return true;
+    }
+    return this.isReachable(target);
+  }
+
   dependencyStatus(persona: RoutedPersona): ManagedDependencyStatus | null {
     return this.dependencies[persona] ?? null;
   }
@@ -162,6 +200,9 @@ export class ServiceEndpointRouter {
     const personas: RoutedPersona[] = ['admin', 'chat', 'crawl'];
     if (this.endpoints?.contextualIntelligenceUrl) {
       personas.push('contextual-intelligence');
+    }
+    if (this.endpoints?.codingToolsUrl) {
+      personas.push('coding-tools');
     }
     await Promise.all(personas.map(async persona => {
       try {
@@ -202,6 +243,11 @@ export class ServiceEndpointRouter {
 
     if (this.currentPersona === 'contextual-intelligence'
         && CONTEXTUAL_INTELLIGENCE_LOCAL_PREFIXES.some(p => url.pathname === p || url.pathname.startsWith(`${p}/`))) {
+      return requestUrl;
+    }
+
+    if (this.currentPersona === 'coding-tools'
+        && CODING_TOOLS_LOCAL_PREFIXES.some(p => url.pathname === p || url.pathname.startsWith(`${p}/`))) {
       return requestUrl;
     }
 
@@ -246,7 +292,9 @@ export class ServiceEndpointRouter {
         ? this.endpoints?.chatUrl
         : persona === 'contextual-intelligence'
           ? this.endpoints?.contextualIntelligenceUrl
-          : this.endpoints?.crawlUrl;
+          : persona === 'coding-tools'
+            ? this.endpoints?.codingToolsUrl
+            : this.endpoints?.crawlUrl;
     if (!raw || typeof raw !== 'string') {
       return null;
     }
@@ -263,7 +311,8 @@ export class ServiceEndpointRouter {
   }
 
   private asPersona(value: string): RoutedPersona | null {
-    return value === 'admin' || value === 'chat' || value === 'crawl' || value === 'contextual-intelligence'
+    return value === 'admin' || value === 'chat' || value === 'crawl'
+      || value === 'contextual-intelligence' || value === 'coding-tools'
       ? value
       : null;
   }

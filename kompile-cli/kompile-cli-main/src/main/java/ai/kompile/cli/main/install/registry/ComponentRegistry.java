@@ -47,6 +47,7 @@ public class ComponentRegistry {
     public static final String KOMPILE_APP_CHAT_HARNESS = "kompile-app-chat-harness";
     public static final String KOMPILE_APP_CRAWL_MANAGER = "kompile-app-crawl-manager";
     public static final String KOMPILE_APP_CONTEXTUAL_INTELLIGENCE = "kompile-app-contextual-intelligence";
+    public static final String KOMPILE_APP_CODING_TOOLS = "kompile-app-coding-tools";
     public static final String KOMPILE_MODEL_STAGING = "kompile-model-staging";
     public static final String KOMPILE_MODEL_SERVING = "kompile-model-serving";
     public static final String KOMPILE_PIPELINE_SERVING = "kompile-pipeline-serving";
@@ -73,6 +74,8 @@ public class ComponentRegistry {
             Map.entry(KOMPILE_APP_CRAWL_MANAGER, List.of("kompile-app-crawl-manager", "kompile-crawl-manager")),
             Map.entry(KOMPILE_APP_CONTEXTUAL_INTELLIGENCE, List.of(
                     "kompile-app-contextual-intelligence", "kompile-contextual-intelligence", "contextual-intelligence")),
+            Map.entry(KOMPILE_APP_CODING_TOOLS, List.of(
+                    "kompile-app-coding-tools", "kompile-coding-tools", "coding-tools", "code-review")),
             Map.entry(KOMPILE_MODEL_STAGING, List.of("kompile-model-staging")),
             Map.entry(KOMPILE_MODEL_SERVING, List.of("kompile-model-serving", "kompile-serving", "kompile-app-subprocess-serving")),
             Map.entry(KOMPILE_PIPELINE_SERVING, List.of("kompile-pipeline-serving")),
@@ -158,6 +161,18 @@ public class ComponentRegistry {
                 .defaultPort(8083)
                 .mainClass("ai.kompile.app.contextualintelligence.ContextualIntelligenceApplication")
                 .artifactId("kompile-app-contextual-intelligence")
+                .artifactClassifier("exec")
+                .groupId("ai.kompile")
+                .build());
+
+        COMPONENTS.put(KOMPILE_APP_CODING_TOOLS, ComponentDescriptor.builder()
+                .id(KOMPILE_APP_CODING_TOOLS)
+                .name("Kompile Coding Tools")
+                .description("Standalone GitHub-like pull-request/diff/draft reviewer and structural code explorer")
+                .type("app")
+                .defaultPort(8084)
+                .mainClass("ai.kompile.app.codingtools.CodingToolsApplication")
+                .artifactId("kompile-app-coding-tools")
                 .artifactClassifier("exec")
                 .groupId("ai.kompile")
                 .build());

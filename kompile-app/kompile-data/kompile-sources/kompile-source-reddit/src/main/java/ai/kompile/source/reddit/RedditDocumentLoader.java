@@ -45,6 +45,8 @@ public class RedditDocumentLoader implements DocumentLoader {
             Set.of("hot", "new", "top", "rising", "controversial");
     private static final Set<String> TIME_PERIODS =
             Set.of("hour", "day", "week", "month", "year", "all");
+    private static final Set<String> REDDIT_HOSTS =
+            Set.of("reddit.com", "www.reddit.com", "old.reddit.com", "m.reddit.com", "np.reddit.com");
     private static final Pattern POST_URL_PATTERN =
             Pattern.compile("(?i)^(?:/r/[A-Za-z0-9_]{2,21})?/comments/([A-Za-z0-9]{4,16})(?:/.*)?$");
 
@@ -226,8 +228,7 @@ public class RedditDocumentLoader implements DocumentLoader {
                 || candidate.regionMatches(true, 0, "https://", 0, 8)) {
             URI uri = URI.create(candidate);
             String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
-            if (!("reddit.com".equals(host) || "www.reddit.com".equals(host)
-                    || "old.reddit.com".equals(host))) {
+            if (!REDDIT_HOSTS.contains(host)) {
                 return Optional.empty();
             }
             path = uri.getPath();
@@ -379,6 +380,11 @@ public class RedditDocumentLoader implements DocumentLoader {
                 tokenAccess.forceRefresh();
                 continue;
             }
+            if (response.statusCode() == 403 && tokenAccess.anonymous()) {
+                throw new IOException("Reddit blocked unauthenticated public access (HTTP 403). "
+                        + "Connect Reddit OAuth via 'kompile auth login reddit' (or Web Harness -> "
+                        + "Connections -> Provider Accounts -> Reddit) to read via oauth.reddit.com.");
+            }
             boolean retryable = response.statusCode() == 429 || response.statusCode() >= 500;
             lastFailure = new IOException("Reddit API request failed with HTTP " + response.statusCode()
                     + ": " + abbreviate(response.body()));
@@ -437,7 +443,7 @@ public class RedditDocumentLoader implements DocumentLoader {
                 || candidate.regionMatches(true, 0, "https://", 0, 8)) {
             URI uri = URI.create(candidate);
             String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
-            if (!("reddit.com".equals(host) || "www.reddit.com".equals(host))) {
+            if (!REDDIT_HOSTS.contains(host)) {
                 throw new IllegalArgumentException("Subreddit URL must use reddit.com");
             }
             String path = uri.getPath();

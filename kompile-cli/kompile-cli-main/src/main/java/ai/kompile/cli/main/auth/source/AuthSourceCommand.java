@@ -474,8 +474,8 @@ public final class AuthSourceCommand implements Callable<Integer> {
                         + "knowledge base).");
                 return 2;
             }
-            Map<String, Object> bridged = bridgeChannelCredentials(type);
-            if (!bridged.containsKey("accessToken")) {
+            Map<String, Object> bridged = new LinkedHashMap<>(bridgeChannelCredentials(type));
+            if (!bridged.containsKey("accessToken") && !bridged.containsKey("slackToken")) {
                 fillOAuthAccessToken(type, bridged);
             }
             if (!serverMode) {

@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.stream.Stream;
 
 /**
  * Shared utility for building a comprehensive classpath string for subprocess launching.
@@ -160,16 +161,73 @@ public final class SubprocessClasspathBuilder {
             }
         }
         if (!fatJarExpanded.isEmpty()) {
-            // Replace the fat JAR entry with the expanded entries
-            classpathEntries.addAll(fatJarExpanded);
-            logger.info("Added {} BOOT-INF entries from fat JAR to classpath", fatJarExpanded.size());
+            // Prepend expanded BOOT-INF/classes and BOOT-INF/lib BEFORE loader.path and
+            // companion JARs (such as kompile-local-runtime.jar) so freshly deployed app and
+            // kompile-utils classes take precedence over older shaded copies in companion JARs.
+            Set<String> reordered = new LinkedHashSet<>(fatJarExpanded);
+            reordered.addAll(classpathEntries);
+            classpathEntries = reordered;
+            logger.info("Added {} BOOT-INF entries from fat JAR to classpath (app-first)", fatJarExpanded.size());
         }
+
+        // 4b. Append Spring Boot PropertiesLauncher -Dloader.path entries AFTER BOOT-INF entries
+        //     (e.g. lib/kompile-local-runtime.jar and lib/backends/* for backend-agnostic overlays)
+        appendLoaderPathEntries(classpathEntries);
 
         // 5. Apply pinned spin target backend closure when running inside a curated spin
         SpinTargetBackendResolver.applyPinnedTargetClosure(classpathEntries, System.getenv());
 
         logger.info("Built subprocess classpath with {} entries from classloader hierarchy", classpathEntries.size());
         return String.join(pathSeparator, classpathEntries);
+    }
+
+    /**
+     * Append Spring Boot {@code PropertiesLauncher} {@code -Dloader.path} (or {@code LOADER_PATH})
+     * entries to a subprocess classpath. Files are added directly and directories expand their
+     * top-level {@code *.jar} files (matching {@code PropertiesLauncher} semantics) so backend-agnostic
+     * overlays such as {@code kompile-contextual-intelligence} propagate {@code lib/kompile-local-runtime.jar}
+     * and {@code lib/backends/*} into child JVMs.
+     */
+    public static void appendLoaderPathEntries(Set<String> entries) {
+        String loaderPath = System.getProperty("loader.path");
+        if (loaderPath == null || loaderPath.isBlank()) {
+            loaderPath = System.getenv("LOADER_PATH");
+        }
+        appendLoaderPathEntries(loaderPath, entries);
+    }
+
+    static void appendLoaderPathEntries(String loaderPath, Set<String> entries) {
+        if (loaderPath == null || loaderPath.isBlank() || entries == null) {
+            return;
+        }
+        for (String raw : loaderPath.split(",")) {
+            String trimmed = raw.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (trimmed.startsWith("file:")) {
+                trimmed = trimmed.substring("file:".length());
+            }
+            if (trimmed.endsWith("!/")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 2);
+            }
+            try {
+                Path path = Path.of(trimmed).toAbsolutePath().normalize();
+                if (Files.isRegularFile(path)) {
+                    entries.add(path.toString());
+                } else if (Files.isDirectory(path)) {
+                    entries.add(path.toString());
+                    try (Stream<Path> list = Files.list(path)) {
+                        list.filter(Files::isRegularFile)
+                                .filter(p -> p.getFileName().toString().endsWith(".jar"))
+                                .sorted()
+                                .forEach(p -> entries.add(p.toAbsolutePath().normalize().toString()));
+                    }
+                }
+            } catch (Exception e) {
+                logger.debug("Skipping invalid loader.path entry '{}': {}", raw, e.getMessage());
+            }
+        }
     }
 
     /**

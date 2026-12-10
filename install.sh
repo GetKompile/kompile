@@ -144,10 +144,11 @@ while [ $# -gt 0 ]; do
             echo "  --stable                Install stable non-prerelease releases only"
             echo "  --variant VARIANT       Distribution variant (default: auto)"
             echo "                          Auto installs 'cli-harness' first, falling back to 'full' then 'cli-only'."
-            echo "                          Options: cli-harness, full, local, cli-only, local-runtime, contextual-intelligence, crawl-manager, model-staging, pipeline-serving, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
+            echo "                          Options: cli-harness, full, local, cli-only, local-runtime, contextual-intelligence, coding-tools, crawl-manager, model-staging, pipeline-serving, hosted, cpu-intel, cpu-arm, cuda, amd-zluda"
             echo "                          'cli-harness' is the slim backend-agnostic CLI + chat webapp (no ND4J/GPU payload)."
             echo "                          'local-runtime' overlays local ML/embeddings/graph support onto a slim cli-harness install."
             echo "                          'contextual-intelligence' overlays the standalone Graphs, Ontologies, Reasoning & QA app (:8083)."
+            echo "                          'coding-tools' overlays the standalone GitHub-like PR/Diff/Draft Reviewer & Code Explorer app (:8084)."
             echo "                          'crawl-manager' overlays the standalone Crawl Manager app (:8082)."
             echo "                          'model-staging' overlays the standalone Model Staging service (:8090)."
             echo "                          'pipeline-serving' overlays the standalone Pipeline Serving worker."
@@ -567,7 +568,7 @@ resolve_download_url() {
 select_download_url() {
     local variant="$1" extension lane candidate
     local lanes=("${RELEASE_PLATFORM}")
-    if [ "${variant}" = "contextual-intelligence" ]; then
+    if [ "${variant}" = "contextual-intelligence" ] || [ "${variant}" = "coding-tools" ]; then
         lanes=("any" "${RELEASE_PLATFORM}")
     elif [ "${variant}" = "local-runtime" ]; then
         # Prefer the -compile (Triton/optimized) lane by default where published,
@@ -829,7 +830,7 @@ validate_staged_distribution() {
     [ "${actual_variant}" = "${VARIANT}" ] \
         || { error "Archive variant mismatch: expected ${VARIANT}, got ${actual_variant}"; return 1; }
     if [ "${actual_platform}" != "${PLATFORM}" ]; then
-        if ! { { [ "${VARIANT}" = "cli-harness" ] || [ "${VARIANT}" = "contextual-intelligence" ]; } && { [ "${actual_platform}" = "any" ] || [ "${actual_platform}" = "noarch" ]; }; }; then
+        if ! { { [ "${VARIANT}" = "cli-harness" ] || [ "${VARIANT}" = "contextual-intelligence" ] || [ "${VARIANT}" = "coding-tools" ]; } && { [ "${actual_platform}" = "any" ] || [ "${actual_platform}" = "noarch" ]; }; }; then
             error "Archive platform mismatch: expected ${PLATFORM}, got ${actual_platform}"
             return 1
         fi
@@ -1160,7 +1161,7 @@ else
     PRESERVED_VERSION=""
     PRESERVED_VARIANT=""
     case "${VARIANT}" in
-        local-runtime|contextual-intelligence|crawl-manager|model-staging|pipeline-serving)
+        local-runtime|contextual-intelligence|coding-tools|crawl-manager|model-staging|pipeline-serving)
             IS_COMPANION_OVERLAY=true ;;
         *)
             IS_COMPANION_OVERLAY=false ;;
@@ -1474,6 +1475,10 @@ elif [ "${VARIANT}" = "contextual-intelligence" ]; then
     echo "Note: installed the Contextual Intelligence app (lib/kompile-contextual-intelligence.jar)."
     echo "Launch with: kompile web --app contextual-intelligence  (or bin/kompile-contextual-intelligence)"
     echo "For local ND4J graph/reasoning compute, ensure local-runtime is installed: kompile install local-runtime"
+    echo ""
+elif [ "${VARIANT}" = "coding-tools" ]; then
+    echo "Note: installed the Coding Tools app (lib/kompile-coding-tools.jar)."
+    echo "Launch with: kompile web --app coding-tools  (or bin/kompile-coding-tools, default port 8084)"
     echo ""
 elif [ "${VARIANT}" = "crawl-manager" ]; then
     echo "Note: installed the Crawl Manager app (lib/kompile-crawl-manager.jar)."

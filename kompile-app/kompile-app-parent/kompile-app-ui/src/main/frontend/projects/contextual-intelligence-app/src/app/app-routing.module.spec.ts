@@ -13,8 +13,8 @@ import { routes } from './app-routing.module';
 describe('contextual-intelligence-app routes', () => {
   const paths = routes.map(r => r.path);
 
-  it('mounts ask, build, graphs, ontology, reasoning, audit, fact-sheets, grounding, and simulator routes', () => {
-    for (const required of ['ask', 'build', 'explore', 'ontology', 'reasoning', 'audit', 'fact-sheets', 'graph', 'grounding', 'graph-simulator']) {
+  it('mounts ask, build, graphs, kgraph, ontology, reasoning, audit, fact-sheets, grounding, and simulator routes', () => {
+    for (const required of ['ask', 'build', 'explore', 'kgraph', 'ontology', 'reasoning', 'audit', 'fact-sheets', 'graph', 'grounding', 'graph-simulator']) {
       expect(paths).toContain(required);
     }
   });

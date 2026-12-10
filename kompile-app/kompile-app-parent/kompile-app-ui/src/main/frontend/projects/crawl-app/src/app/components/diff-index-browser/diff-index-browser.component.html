@@ -77,6 +77,12 @@
           </mat-form-field>
 
           <mat-form-field appearance="outline" class="filter-field">
+            <mat-label>Conversation (Title or UUID)</mat-label>
+            <input matInput [(ngModel)]="searchParams.conversation"
+                   (keyup.enter)="doSearch()" placeholder="Title or session UUID...">
+          </mat-form-field>
+
+          <mat-form-field appearance="outline" class="filter-field">
             <mat-label>Project</mat-label>
             <input matInput [(ngModel)]="searchParams.projectDirectory"
                    (keyup.enter)="doSearch()" placeholder="Project name or path">
@@ -125,6 +131,12 @@
                         [matTooltip]="entry.projectDirectory">
                     <mat-icon class="small-icon">folder</mat-icon>
                     {{ getProjectName(entry.projectDirectory) }}
+                  </span>
+                  <span class="meta-tool" *ngIf="entry.sessionId"
+                        [matTooltip]="'Conversation UUID: ' + entry.sessionId">
+                    <mat-icon class="small-icon">forum</mat-icon>
+                    {{ entry.conversationTitle || (entry.sessionId | slice:0:12) }}
+                    <ng-container *ngIf="entry.conversationTitle"> (#{{ entry.sessionId | slice:0:8 }})</ng-container>
                   </span>
                   <span class="meta-tool">{{ entry.toolName }}</span>
                   <span class="meta-time">{{ formatDate(entry.timestamp) }}</span>
@@ -249,7 +261,9 @@
 
   <!-- Detail Panel -->
   <div class="detail-overlay" *ngIf="selectedEntry" (click)="closeDetail()">
-    <div class="detail-panel" (click)="$event.stopPropagation()">
+    <div class="detail-panel"
+         [class.with-transcript]="showTranscriptContext && selectedEntry.sessionId"
+         (click)="$event.stopPropagation()">
       <div class="detail-header">
         <div class="detail-title">
           <mat-icon [style.color]="getDiffTypeColor(selectedEntry.diffType)">
@@ -257,85 +271,118 @@
           </mat-icon>
           <h3>{{ selectedEntry.filePath }}</h3>
         </div>
-        <button mat-icon-button (click)="closeDetail()">
-          <mat-icon>close</mat-icon>
-        </button>
-      </div>
-
-      <mat-divider></mat-divider>
-
-      <div class="detail-meta">
-        <div class="meta-row">
-          <span class="meta-label">Agent:</span>
-          <span>
-            <mat-icon class="small-icon">{{ getAgentIcon(selectedEntry.agent) }}</mat-icon>
-            {{ selectedEntry.agent }}
-          </span>
-        </div>
-        <div class="meta-row" *ngIf="selectedEntry.model">
-          <span class="meta-label">Model:</span>
-          <span>{{ selectedEntry.model }}</span>
-        </div>
-        <div class="meta-row">
-          <span class="meta-label">Source:</span>
-          <span>{{ selectedEntry.source }}</span>
-        </div>
-        <div class="meta-row" *ngIf="selectedEntry.draftId">
-          <span class="meta-label">Draft:</span>
-          <span>{{ selectedEntry.draftId }}<ng-container *ngIf="selectedEntry.commitId"> (commit {{ selectedEntry.commitId.substring(0, 10) }})</ng-container></span>
-        </div>
-        <div class="meta-row" *ngIf="selectedEntry.projectDirectory">
-          <span class="meta-label">Project:</span>
-          <span>{{ selectedEntry.projectDirectory }}</span>
-        </div>
-        <div class="meta-row">
-          <span class="meta-label">Tool:</span>
-          <span>{{ selectedEntry.toolName }}</span>
-        </div>
-        <div class="meta-row">
-          <span class="meta-label">Type:</span>
-          <span>{{ selectedEntry.diffType }}</span>
-        </div>
-        <div class="meta-row">
-          <span class="meta-label">Time:</span>
-          <span>{{ formatDate(selectedEntry.timestamp) }}</span>
-        </div>
-        <div class="meta-row">
-          <span class="meta-label">Changes:</span>
-          <span>
-            <span class="lines-added" *ngIf="selectedEntry.linesAdded > 0">+{{ selectedEntry.linesAdded }}</span>
-            <span class="lines-removed" *ngIf="selectedEntry.linesRemoved > 0">-{{ selectedEntry.linesRemoved }}</span>
-          </span>
+        <div class="detail-header-actions">
+          <button *ngIf="selectedEntry.sessionId"
+                  mat-stroked-button
+                  class="transcript-toggle-btn"
+                  [class.active]="showTranscriptContext"
+                  (click)="showTranscriptContext = !showTranscriptContext"
+                  matTooltip="Toggle side-by-side surrounding conversation transcript">
+            <mat-icon>forum</mat-icon>
+            {{ showTranscriptContext ? 'Hide Transcript' : 'Show Transcript' }}
+          </button>
+          <button mat-icon-button (click)="closeDetail()">
+            <mat-icon>close</mat-icon>
+          </button>
         </div>
       </div>
 
       <mat-divider></mat-divider>
 
-      <!-- Unified Diff View -->
-      <div class="diff-view" *ngIf="selectedEntry.unifiedDiff">
-        <h4>Unified Diff</h4>
-        <pre class="diff-content"><ng-container *ngFor="let line of selectedEntry.unifiedDiff.split('\n')"><span
-          [class.diff-add]="line.startsWith('+') && !line.startsWith('+++')"
-          [class.diff-remove]="line.startsWith('-') && !line.startsWith('---')"
-          [class.diff-header]="line.startsWith('@@') || line.startsWith('---') || line.startsWith('+++')"
-          >{{ line }}
+      <div class="detail-split" [class.has-transcript]="showTranscriptContext && selectedEntry.sessionId">
+        <div class="detail-diff-col">
+          <div class="detail-meta">
+            <div class="meta-row">
+              <span class="meta-label">Agent:</span>
+              <span>
+                <mat-icon class="small-icon">{{ getAgentIcon(selectedEntry.agent) }}</mat-icon>
+                {{ selectedEntry.agent }}
+              </span>
+            </div>
+            <div class="meta-row" *ngIf="selectedEntry.model">
+              <span class="meta-label">Model:</span>
+              <span>{{ selectedEntry.model }}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">Source:</span>
+              <span>{{ selectedEntry.source }}</span>
+            </div>
+            <div class="meta-row" *ngIf="selectedEntry.conversationTitle || selectedEntry.sessionId">
+              <span class="meta-label">Session:</span>
+              <span [matTooltip]="selectedEntry.sessionId">
+                {{ selectedEntry.conversationTitle || selectedEntry.sessionId }}
+              </span>
+            </div>
+            <div class="meta-row" *ngIf="selectedEntry.draftId">
+              <span class="meta-label">Draft:</span>
+              <span>{{ selectedEntry.draftId }}<ng-container *ngIf="selectedEntry.commitId"> (commit {{ selectedEntry.commitId.substring(0, 10) }})</ng-container></span>
+            </div>
+            <div class="meta-row" *ngIf="selectedEntry.projectDirectory">
+              <span class="meta-label">Project:</span>
+              <span>{{ selectedEntry.projectDirectory }}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">Tool:</span>
+              <span>{{ selectedEntry.toolName }}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">Type:</span>
+              <span>{{ selectedEntry.diffType }}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">Time:</span>
+              <span>{{ formatDate(selectedEntry.timestamp) }}</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">Changes:</span>
+              <span>
+                <span class="lines-added" *ngIf="selectedEntry.linesAdded > 0">+{{ selectedEntry.linesAdded }}</span>
+                <span class="lines-removed" *ngIf="selectedEntry.linesRemoved > 0">-{{ selectedEntry.linesRemoved }}</span>
+              </span>
+            </div>
+          </div>
+
+          <mat-divider></mat-divider>
+
+          <!-- Unified Diff View -->
+          <div class="diff-view" *ngIf="selectedEntry.unifiedDiff">
+            <h4>Unified Diff</h4>
+            <pre class="diff-content"><ng-container *ngFor="let line of selectedEntry.unifiedDiff.split('\n')"><span
+              [class.diff-add]="line.startsWith('+') && !line.startsWith('+++')"
+              [class.diff-remove]="line.startsWith('-') && !line.startsWith('---')"
+              [class.diff-header]="line.startsWith('@@') || line.startsWith('---') || line.startsWith('+++')"
+              >{{ line }}
 </span></ng-container></pre>
-      </div>
+          </div>
 
-      <!-- Old/New String View (for edits without unified diff) -->
-      <div class="content-view" *ngIf="!selectedEntry.unifiedDiff && selectedEntry.oldString">
-        <h4>Old Content</h4>
-        <pre class="content-block removed-block">{{ selectedEntry.oldString }}</pre>
-      </div>
-      <div class="content-view" *ngIf="!selectedEntry.unifiedDiff && selectedEntry.newString">
-        <h4>New Content</h4>
-        <pre class="content-block added-block">{{ selectedEntry.newString }}</pre>
-      </div>
+          <!-- Old/New String View (for edits without unified diff) -->
+          <div class="content-view" *ngIf="!selectedEntry.unifiedDiff && selectedEntry.oldString">
+            <h4>Old Content</h4>
+            <pre class="content-block removed-block">{{ selectedEntry.oldString }}</pre>
+          </div>
+          <div class="content-view" *ngIf="!selectedEntry.unifiedDiff && selectedEntry.newString">
+            <h4>New Content</h4>
+            <pre class="content-block added-block">{{ selectedEntry.newString }}</pre>
+          </div>
 
-      <!-- Write-only view -->
-      <div class="content-view" *ngIf="!selectedEntry.unifiedDiff && !selectedEntry.oldString && selectedEntry.newString">
-        <h4>File Content</h4>
-        <pre class="content-block">{{ selectedEntry.newString }}</pre>
+          <!-- Write-only view -->
+          <div class="content-view" *ngIf="!selectedEntry.unifiedDiff && !selectedEntry.oldString && selectedEntry.newString">
+            <h4>File Content</h4>
+            <pre class="content-block">{{ selectedEntry.newString }}</pre>
+          </div>
+        </div>
+
+        <aside class="detail-transcript-col" *ngIf="showTranscriptContext && selectedEntry.sessionId">
+          <app-transcript-context-pane
+            [entryId]="selectedEntry.id"
+            [sessionId]="selectedEntry.sessionId"
+            [timestamp]="selectedEntry.timestamp"
+            [filePath]="selectedEntry.filePath"
+            [source]="selectedEntry.source"
+            [conversationTitle]="selectedEntry.conversationTitle"
+            [highlightFilePath]="selectedEntry.filePath">
+          </app-transcript-context-pane>
+        </aside>
       </div>
     </div>
   </div>

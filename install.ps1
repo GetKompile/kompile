@@ -159,9 +159,21 @@ function Get-ArchiveUrl([string]$Ver, [string]$Var, [string]$Lane) {
     return "https://github.com/$GitHubRepo/releases/download/v$Ver/$name"
 }
 
+$OverlayVariants = @(
+    "local-runtime",
+    "contextual-intelligence",
+    "coding-tools",
+    "crawl-manager",
+    "model-staging",
+    "pipeline-serving"
+)
+
 function Select-Download([string]$Ver, [string]$Var, [string]$RelPlatform, [string]$Tier) {
     $lanes = @($RelPlatform)
-    if ($Var -eq "cli-harness" -and [string]::IsNullOrWhiteSpace($BackendProfile)) {
+    if (($Var -eq "contextual-intelligence" -or $Var -eq "coding-tools") -and [string]::IsNullOrWhiteSpace($BackendProfile)) {
+        $lanes = @("any", $RelPlatform)
+    }
+    elseif ($Var -eq "cli-harness" -and [string]::IsNullOrWhiteSpace($BackendProfile)) {
         switch ($Tier) {
             "native" { $lanes = @($RelPlatform) }
             "jvm"    { $lanes = @("any") }
@@ -326,8 +338,10 @@ try {
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
     # Clean previously managed non-state files when reinstalling over an existing managed install.
+    # Never wipe the base CLI installation when applying a companion overlay.
+    $isOverlay = $OverlayVariants -contains $resolvedVariant
     $oldManifest = Join-Path $installDir "manifest.sha256"
-    if ($resolvedVariant -ne "local-runtime" -and (Test-Path -LiteralPath $oldManifest -PathType Leaf)) {
+    if (-not $isOverlay -and (Test-Path -LiteralPath $oldManifest -PathType Leaf)) {
         foreach ($line in (Get-Content -LiteralPath $oldManifest)) {
             $idx = $line.IndexOf("  ")
             if ($idx -lt 0) { continue }
@@ -363,7 +377,7 @@ try {
         New-Item -ItemType Directory -Force -Path (Join-Path $installDir $sub) | Out-Null
     }
 
-    if ($resolvedVariant -ne "local-runtime") {
+    if (-not $isOverlay) {
         Set-Content -LiteralPath (Join-Path $installDir ".version") -Value $resolvedVersion -NoNewline -Encoding UTF8
         if ($ChannelExplicit) {
             $updateConfigDir = Join-Path (Join-Path $env:USERPROFILE ".kompile") "config"
@@ -410,12 +424,40 @@ try {
     Write-Info "Installed to: $installDir"
     Write-Info "Binaries:     $binDir"
     Write-Host ""
-    Write-Host "Get started:"
-    Write-Host "  kompile chat                  # start an AI chat"
-    Write-Host "  kompile web                   # launch the web UI"
-    Write-Host "  kompile update --check        # check for updates"
-    Write-Host "  kompile doctor                # run environment diagnostics"
-    Write-Host "  kompile --help                # see all commands"
+    switch ($resolvedVariant) {
+        "contextual-intelligence" {
+            Write-Host "Installed Contextual Intelligence companion overlay (lib\kompile-contextual-intelligence.jar)."
+            Write-Host "  kompile-contextual-intelligence   # launch Contextual Intelligence (:8083)"
+        }
+        "coding-tools" {
+            Write-Host "Installed Coding Tools companion overlay (lib\kompile-coding-tools.jar)."
+            Write-Host "  kompile-coding-tools              # launch Coding Tools (:8084)"
+        }
+        "crawl-manager" {
+            Write-Host "Installed Crawl Manager companion overlay (lib\kompile-crawl-manager.jar)."
+            Write-Host "  kompile-crawl-manager             # launch Crawl Manager (:8082)"
+        }
+        "model-staging" {
+            Write-Host "Installed Model Staging companion overlay (lib\kompile-model-staging.jar)."
+            Write-Host "  kompile-model-staging             # launch Model Staging (:8090)"
+        }
+        "pipeline-serving" {
+            Write-Host "Installed Pipeline Serving companion overlay (lib\kompile-pipeline-serving.jar)."
+            Write-Host "  kompile-pipeline-serving          # launch Pipeline Serving worker"
+        }
+        "local-runtime" {
+            Write-Host "Installed Local Runtime companion overlay (lib\kompile-local-runtime.jar)."
+            Write-Host "  kompile doctor                    # verify local ML/graph runtime"
+        }
+        default {
+            Write-Host "Get started:"
+            Write-Host "  kompile chat                  # start an AI chat"
+            Write-Host "  kompile web                   # launch the web UI"
+            Write-Host "  kompile update --check        # check for updates"
+            Write-Host "  kompile doctor                # run environment diagnostics"
+            Write-Host "  kompile --help                # see all commands"
+        }
+    }
     Write-Host ""
     Write-Host "Open a new terminal if 'kompile' is not immediately recognized."
     Write-Host ""

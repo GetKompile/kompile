@@ -262,20 +262,29 @@ public class BayesianNetworkController {
 
         // Filter posteriors to only variables whose KG node matches the entity type
         if (request.entityType() != null && !request.entityType().isBlank()) {
+            String targetTypeUpper = request.entityType().trim().toUpperCase();
             Map<String, Double> filtered = new LinkedHashMap<>();
             Map<String, String> filteredNodeIds = new LinkedHashMap<>();
             Map<String, String> filteredTitles = new LinkedHashMap<>();
+            Map<String, Map<String, String>> allMeta = fullResult.getVariableToMebnMeta();
+            Map<String, Map<String, String>> filteredMeta = new LinkedHashMap<>();
 
             for (Map.Entry<String, Double> entry : fullResult.getPosteriors().entrySet()) {
                 String varName = entry.getKey();
                 String nodeId = fullResult.getVariableToNodeId().get(varName);
                 String title = fullResult.getVariableToTitle().get(varName);
-                // Check if the variable name contains the entity type pattern
-                if (varName.toUpperCase().contains(request.entityType().toUpperCase())
-                        || (title != null && title.toUpperCase().contains(request.entityType().toUpperCase()))) {
+                Map<String, String> meta = allMeta != null ? allMeta.get(varName) : null;
+                String rawMetaType = meta != null ? meta.get("entityType") : null;
+                String metaType = rawMetaType != null ? rawMetaType.toUpperCase() : null;
+                boolean matchesMeta = metaType != null
+                        && (metaType.equals(targetTypeUpper) || metaType.contains(targetTypeUpper));
+                if (matchesMeta
+                        || varName.toUpperCase().contains(targetTypeUpper)
+                        || (title != null && title.toUpperCase().contains(targetTypeUpper))) {
                     filtered.put(varName, entry.getValue());
                     if (nodeId != null) filteredNodeIds.put(varName, nodeId);
                     if (title != null) filteredTitles.put(varName, title);
+                    if (meta != null) filteredMeta.put(varName, meta);
                 }
             }
 
@@ -294,6 +303,9 @@ public class BayesianNetworkController {
             fullResult.setPosteriors(filtered);
             fullResult.setVariableToNodeId(filteredNodeIds);
             fullResult.setVariableToTitle(filteredTitles);
+            if (allMeta != null) {
+                fullResult.setVariableToMebnMeta(filteredMeta);
+            }
         }
 
         return ResponseEntity.ok(fullResult);

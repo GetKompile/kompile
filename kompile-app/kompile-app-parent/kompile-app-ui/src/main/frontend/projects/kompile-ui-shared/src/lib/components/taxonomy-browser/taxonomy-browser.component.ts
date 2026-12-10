@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, Input, OnChanges, OnDestroy, SimpleChanges, OnInit } from '@angular/core';
+import { Component, Input, OnChanges, OnDestroy, SimpleChanges, OnInit, Optional } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { MatTreeModule, MatTreeNestedDataSource } from '@angular/material/tree';
@@ -37,6 +37,8 @@ import { Subject } from 'rxjs';
 import { takeUntil } from 'rxjs/operators';
 import { EnrichmentService } from '../../services/enrichment.service';
 import { WebSocketService } from '../../services/websocket.service';
+import { GraphOntologyService, OwlSchemaClassSummary } from '../../services/graph-ontology.service';
+import { ServiceEndpointRouter } from '../../services/service-endpoint-routing';
 import { TaxonomyNode, EnrichmentJob, EnrichmentStatus, EnrichmentProgressUpdate } from '../../models/api-models';
 import { GraphNode } from '../../models/graph-models';
 
@@ -46,15 +48,9 @@ interface TreeNode {
   description: string;
   level: string;
   entityTypes: string[];
+  entityCount?: number;
+  fromSchema?: boolean;
   children: TreeNode[];
-}
-
-interface EnrichmentStep {
-  key: string;
-  label: string;
-  icon: string;
-  phase: string;
-  run: (factSheetId: number) => void;
 }
 
 @Component({
@@ -68,56 +64,65 @@ interface EnrichmentStep {
     MatSnackBarModule, MatBadgeModule, MatMenuModule, MatDividerModule
   ],
   template: `
-    <!-- Enrichment Status Banner -->
-    <div class="enrichment-banner" *ngIf="status">
-      <mat-icon [class.enriched]="status.enriched">{{ status.enriched ? 'check_circle' : 'info' }}</mat-icon>
-      <span *ngIf="status.enriched">
-        Enriched | Version {{ status.taxonomyVersion }} | {{ status.categoryCount }} categories
-        <span *ngIf="status.lastEnrichmentAt"> | Last: {{ status.lastEnrichmentAt | date:'short' }}</span>
+    <div class="explorer-header">
+      <div>
+        <h3>Type Hierarchy &amp; Explorer</h3>
+        <p class="subtitle">
+          Browse how entity types group into broader parents or domains, and click any branch to inspect its entities.
+        </p>
+      </div>
+      <div class="header-actions" *ngIf="enrichmentAvailable">
+        <button mat-raised-button color="primary" (click)="runStep('discover-taxonomy')" [disabled]="isRunning"
+                matTooltip="Automatically discover domains, categories, and type groups from this graph">
+          <mat-icon>auto_awesome</mat-icon> {{ isRunning ? 'Working…' : 'Discover Groups' }}
+        </button>
+        <button mat-stroked-button [matMenuTriggerFor]="stepMenu" [disabled]="isRunning">
+          <mat-icon>tune</mat-icon> More pipeline steps
+          <mat-icon>arrow_drop_down</mat-icon>
+        </button>
+        <mat-menu #stepMenu="matMenu">
+          <button mat-menu-item (click)="runEnrichment()" [disabled]="isRunning">
+            <mat-icon>play_arrow</mat-icon> Run Full Enrichment Pipeline
+          </button>
+          <mat-divider></mat-divider>
+          <div class="step-group-label">Clean</div>
+          <button mat-menu-item (click)="runStep('dedup')" [disabled]="isRunning">
+            <mat-icon>content_copy</mat-icon> Deduplicate Chunks
+          </button>
+          <button mat-menu-item (click)="runStep('prune')" [disabled]="isRunning">
+            <mat-icon>content_cut</mat-icon> Prune Graph
+          </button>
+          <button mat-menu-item (click)="runStep('validate')" [disabled]="isRunning">
+            <mat-icon>verified</mat-icon> Validate Graph
+          </button>
+          <button mat-menu-item (click)="runStep('normalize')" [disabled]="isRunning">
+            <mat-icon>text_format</mat-icon> Normalize Entities
+          </button>
+          <mat-divider></mat-divider>
+          <div class="step-group-label">Organize</div>
+          <button mat-menu-item (click)="runStep('categorize')" [disabled]="isRunning">
+            <mat-icon>label</mat-icon> Categorize Entities
+          </button>
+        </mat-menu>
+      </div>
+    </div>
+
+    <!-- Source indicator banner -->
+    <div class="enrichment-banner" *ngIf="usingSchemaFallback || status">
+      <mat-icon [class.enriched]="usingSchemaFallback || status?.enriched">
+        {{ usingSchemaFallback ? 'account_tree' : (status?.enriched ? 'check_circle' : 'info') }}
+      </mat-icon>
+      <span *ngIf="usingSchemaFallback">
+        Showing type hierarchy from active schema <strong>{{ schemaFallbackName || 'bound schema' }}</strong>
+        <span class="muted" *ngIf="!enrichmentAvailable"> (standalone mode — auto-discovery service offline)</span>
       </span>
-      <span *ngIf="!status.enriched">Not yet enriched</span>
-      <span class="spacer"></span>
-
-      <!-- Full pipeline button -->
-      <button mat-stroked-button (click)="runEnrichment()" [disabled]="isRunning" class="run-btn"
-              matTooltip="Run the full enrichment pipeline (all enabled phases)">
-        <mat-icon>play_arrow</mat-icon> {{ isRunning ? 'Running...' : 'Run All' }}
-      </button>
-
-      <!-- Individual step dropdown -->
-      <button mat-stroked-button [matMenuTriggerFor]="stepMenu" [disabled]="isRunning"
-              matTooltip="Run individual enrichment steps">
-        <mat-icon>tune</mat-icon> Run Step
-        <mat-icon>arrow_drop_down</mat-icon>
-      </button>
-      <mat-menu #stepMenu="matMenu">
-        <div class="step-group-label">Clean</div>
-        <button mat-menu-item (click)="runStep('dedup')" [disabled]="isRunning">
-          <mat-icon>content_copy</mat-icon> Deduplicate Chunks
-        </button>
-        <button mat-menu-item (click)="runStep('prune')" [disabled]="isRunning">
-          <mat-icon>content_cut</mat-icon> Prune Graph
-        </button>
-        <button mat-menu-item (click)="runStep('validate')" [disabled]="isRunning">
-          <mat-icon>verified</mat-icon> Validate Graph
-        </button>
-        <button mat-menu-item (click)="runStep('normalize')" [disabled]="isRunning">
-          <mat-icon>text_format</mat-icon> Normalize Entities
-        </button>
-        <mat-divider></mat-divider>
-        <div class="step-group-label">Organize</div>
-        <button mat-menu-item (click)="runStep('discover-taxonomy')" [disabled]="isRunning">
-          <mat-icon>account_tree</mat-icon> Discover Taxonomy
-        </button>
-        <button mat-menu-item (click)="runStep('categorize')" [disabled]="isRunning">
-          <mat-icon>label</mat-icon> Categorize Entities
-        </button>
-        <mat-divider></mat-divider>
-        <div class="step-group-label">Generate</div>
-        <button mat-menu-item (click)="runStep('generate-processes')" [disabled]="isRunning">
-          <mat-icon>schema</mat-icon> Generate Processes
-        </button>
-      </mat-menu>
+      <span *ngIf="!usingSchemaFallback && status?.enriched">
+        Discovered taxonomy v{{ status?.taxonomyVersion }} · {{ status?.categoryCount }} categories
+        <span *ngIf="status?.lastEnrichmentAt"> · Updated {{ status?.lastEnrichmentAt | date:'short' }}</span>
+      </span>
+      <span *ngIf="!usingSchemaFallback && status && !status.enriched">
+        No auto-discovered groups yet — click <strong>Discover Groups</strong> above or activate a type schema in Step 1.
+      </span>
     </div>
 
     <mat-progress-bar *ngIf="isRunning && currentJob" mode="determinate" [value]="currentJob.progressPercent"></mat-progress-bar>
@@ -126,9 +131,9 @@ interface EnrichmentStep {
     </div>
 
     <div class="browser-layout">
-      <!-- Left: Taxonomy Tree -->
+      <!-- Left: Type Tree -->
       <div class="tree-panel">
-        <h3>Taxonomy</h3>
+        <h4>{{ usingSchemaFallback ? 'Schema Types' : 'Discovered Hierarchy' }}</h4>
         <mat-tree [dataSource]="dataSource" [treeControl]="treeControl" class="taxonomy-tree">
           <mat-nested-tree-node *matTreeNodeDef="let node">
             <li>
@@ -136,10 +141,11 @@ interface EnrichmentStep {
                 <button mat-icon-button *ngIf="node.children?.length" (click)="treeControl.toggle(node); $event.stopPropagation()">
                   <mat-icon>{{ treeControl.isExpanded(node) ? 'expand_more' : 'chevron_right' }}</mat-icon>
                 </button>
-                <span *ngIf="!node.children?.length" class="spacer"></span>
+                <span *ngIf="!node.children?.length" class="node-spacer"></span>
                 <mat-icon class="level-icon">{{ getLevelIcon(node.level) }}</mat-icon>
                 <span class="node-label">{{ node.label }}</span>
-                <span class="entity-count" *ngIf="node.entityTypes?.length">({{ node.entityTypes.length }})</span>
+                <span class="entity-count" *ngIf="node.entityCount != null">({{ node.entityCount }})</span>
+                <span class="entity-count" *ngIf="node.entityCount == null && node.entityTypes?.length">({{ node.entityTypes.length }})</span>
               </div>
               <ul *ngIf="treeControl.isExpanded(node)">
                 <ng-container matTreeNodeOutlet></ng-container>
@@ -148,11 +154,14 @@ interface EnrichmentStep {
           </mat-nested-tree-node>
         </mat-tree>
 
-        <div class="tree-stats" *ngIf="taxonomyNodes.length > 0">
-          {{ domainCount }} domains, {{ categoryCount }} categories, {{ entityTypeCount }} types
+        <div class="tree-stats" *ngIf="taxonomyNodes.length > 0 && !usingSchemaFallback">
+          {{ domainCount }} domains · {{ categoryCount }} categories · {{ entityTypeCount }} types
         </div>
-        <div class="empty-state" *ngIf="taxonomyNodes.length === 0 && !loading">
-          No taxonomy discovered yet. Run enrichment to auto-discover.
+        <div class="tree-stats" *ngIf="usingSchemaFallback && schemaClassCount > 0">
+          {{ schemaClassCount }} entity types in active schema
+        </div>
+        <div class="empty-state" *ngIf="dataSource.data.length === 0 && !loading">
+          No type hierarchy available yet. Activate a type schema in <strong>1. Setup &amp; Verify</strong> or run group discovery.
         </div>
       </div>
 
@@ -161,11 +170,11 @@ interface EnrichmentStep {
         <div *ngIf="selectedNode" class="selected-info">
           <h3>{{ selectedNode.label }}</h3>
           <p *ngIf="selectedNode.description">{{ selectedNode.description }}</p>
-          <span class="level-badge">{{ selectedNode.level }}</span>
+          <span class="level-badge">{{ formatLevel(selectedNode.level) }}</span>
         </div>
 
-        <mat-form-field class="search-field" *ngIf="selectedNode">
-          <mat-label>Search entities in {{ selectedNode.label }}</mat-label>
+        <mat-form-field class="search-field" appearance="outline" *ngIf="selectedNode">
+          <mat-label>Filter entities in {{ selectedNode.label }}</mat-label>
           <input matInput [(ngModel)]="entitySearchQuery" (ngModelChange)="searchEntities()">
           <mat-icon matSuffix>search</mat-icon>
         </mat-form-field>
@@ -176,7 +185,7 @@ interface EnrichmentStep {
 
         <table mat-table [dataSource]="filteredEntities" *ngIf="filteredEntities.length > 0 && !loadingEntities" class="entity-table">
           <ng-container matColumnDef="title">
-            <th mat-header-cell *matHeaderCellDef>Title</th>
+            <th mat-header-cell *matHeaderCellDef>Entity</th>
             <td mat-cell *matCellDef="let entity">{{ entity.title }}</td>
           </ng-container>
           <ng-container matColumnDef="type">
@@ -190,7 +199,7 @@ interface EnrichmentStep {
             <td mat-cell *matCellDef="let entity">{{ (entity.confidence || 0) | number:'1.0-2' }}</td>
           </ng-container>
           <ng-container matColumnDef="edges">
-            <th mat-header-cell *matHeaderCellDef>Edges</th>
+            <th mat-header-cell *matHeaderCellDef>Links</th>
             <td mat-cell *matCellDef="let entity">{{ entity.edgeCount || 0 }}</td>
           </ng-container>
           <tr mat-header-row *matHeaderRowDef="entityColumns"></tr>
@@ -198,50 +207,56 @@ interface EnrichmentStep {
         </table>
 
         <div class="empty-state" *ngIf="selectedNode && filteredEntities.length === 0 && !loadingEntities">
-          No entities found in this category.
+          No matching entities found under "{{ selectedNode.label }}".
         </div>
         <div class="empty-state" *ngIf="!selectedNode && !loading">
-          Select a taxonomy node to view entities.
+          Select a type or group on the left to inspect its matching entities.
         </div>
       </div>
     </div>
   `,
   styles: [`
-    :host { display: block; height: 100%; }
+    :host { display: block; height: 100%; padding: 12px 4px; }
+    .explorer-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+    .explorer-header h3 { margin: 0 0 4px; font-size: 16px; }
+    .subtitle { margin: 0; font-size: 12px; color: var(--text-secondary, #64748b); }
+    .header-actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .enrichment-banner {
-      display: flex; align-items: center; gap: 8px; padding: 8px 16px;
-      background: var(--mat-sys-surface-container); border-radius: 8px; margin-bottom: 12px;
+      display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+      background: var(--mat-sys-surface-container, #f8fafc); border: 1px solid var(--border-color, #e2e8f0);
+      border-radius: 8px; margin-bottom: 12px; font-size: 13px;
     }
-    .enrichment-banner .enriched { color: #4caf50; }
-    .spacer { flex: 1; }
-    .run-btn { }
-    .browser-layout { display: flex; gap: 16px; height: calc(100% - 80px); }
-    .tree-panel { width: 320px; min-width: 280px; overflow-y: auto; }
-    .entity-panel { flex: 1; overflow-y: auto; }
+    .enrichment-banner .enriched { color: #10b981; }
+    .muted { color: var(--text-secondary, #64748b); }
+    .browser-layout { display: flex; gap: 16px; height: calc(100% - 110px); min-height: 320px; }
+    .tree-panel { width: 320px; min-width: 260px; overflow-y: auto; border: 1px solid var(--border-color, #e2e8f0); border-radius: 8px; padding: 10px; }
+    .tree-panel h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+    .entity-panel { flex: 1; overflow-y: auto; border: 1px solid var(--border-color, #e2e8f0); border-radius: 8px; padding: 12px; }
     .tree-node {
       display: flex; align-items: center; gap: 4px; padding: 4px 8px;
       cursor: pointer; border-radius: 4px;
     }
-    .tree-node:hover { background: var(--mat-sys-surface-container-high); }
-    .tree-node.selected { background: var(--mat-sys-primary-container); }
-    .spacer { width: 40px; }
+    .tree-node:hover { background: var(--mat-sys-surface-container-high, rgba(99,102,241,0.08)); }
+    .tree-node.selected { background: var(--mat-sys-primary-container, rgba(99,102,241,0.16)); font-weight: 600; }
+    .node-spacer { width: 32px; display: inline-block; }
     .level-icon { font-size: 18px; width: 18px; height: 18px; }
-    .node-label { flex: 1; }
-    .entity-count { color: var(--mat-sys-on-surface-variant); font-size: 12px; }
-    .tree-stats { padding: 8px; font-size: 12px; color: var(--mat-sys-on-surface-variant); }
+    .node-label { flex: 1; font-size: 13px; }
+    .entity-count { color: var(--mat-sys-on-surface-variant, #64748b); font-size: 12px; }
+    .tree-stats { padding: 8px; font-size: 12px; color: var(--mat-sys-on-surface-variant, #64748b); }
     .selected-info { margin-bottom: 12px; }
+    .selected-info h3 { margin: 0 0 4px; font-size: 15px; }
     .level-badge {
       display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px;
-      background: var(--mat-sys-secondary-container); color: var(--mat-sys-on-secondary-container);
+      background: var(--mat-sys-secondary-container, rgba(99,102,241,0.12)); color: var(--mat-sys-on-secondary-container, #4338ca);
     }
     .search-field { width: 100%; }
     .loading-entities { display: flex; justify-content: center; padding: 24px; }
     .entity-table { width: 100%; }
     .type-chip {
       display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px;
-      background: var(--mat-sys-tertiary-container); color: var(--mat-sys-on-tertiary-container);
+      background: var(--mat-sys-tertiary-container, rgba(99,102,241,0.12)); color: var(--mat-sys-on-tertiary-container, #4338ca);
     }
-    .empty-state { text-align: center; padding: 24px; color: var(--mat-sys-on-surface-variant); }
+    .empty-state { text-align: center; padding: 24px; color: var(--mat-sys-on-surface-variant, #64748b); font-size: 13px; }
     ul { list-style: none; padding-left: 16px; margin: 0; }
     li { list-style: none; }
     .taxonomy-tree { background: transparent; }
@@ -255,6 +270,7 @@ interface EnrichmentStep {
 export class TaxonomyBrowserComponent implements OnInit, OnChanges, OnDestroy {
   private destroy$ = new Subject<void>();
   @Input() factSheetId: number | null = null;
+  @Input() refreshToken = 0;
 
   treeControl = new NestedTreeControl<TreeNode>(node => node.children);
   dataSource = new MatTreeNestedDataSource<TreeNode>();
@@ -265,6 +281,11 @@ export class TaxonomyBrowserComponent implements OnInit, OnChanges, OnDestroy {
   filteredEntities: GraphNode[] = [];
   entitySearchQuery = '';
   entityColumns = ['title', 'type', 'confidence', 'edges'];
+
+  enrichmentAvailable = true;
+  usingSchemaFallback = false;
+  schemaFallbackName: string | null = null;
+  schemaClassCount = 0;
 
   status: EnrichmentStatus | null = null;
   currentJob: EnrichmentJob | null = null;
@@ -284,7 +305,7 @@ export class TaxonomyBrowserComponent implements OnInit, OnChanges, OnDestroy {
     'prune': 'Pruning graph...',
     'validate': 'Validating graph...',
     'normalize': 'Normalizing entities...',
-    'discover-taxonomy': 'Discovering taxonomy...',
+    'discover-taxonomy': 'Discovering type groups...',
     'categorize': 'Categorizing entities...',
     'generate-processes': 'Generating processes...'
   };
@@ -292,68 +313,150 @@ export class TaxonomyBrowserComponent implements OnInit, OnChanges, OnDestroy {
   constructor(
     private enrichmentService: EnrichmentService,
     private webSocketService: WebSocketService,
-    private snackBar: MatSnackBar
+    private snackBar: MatSnackBar,
+    @Optional() private serviceEndpointRouter?: ServiceEndpointRouter,
+    @Optional() private graphOntologyService?: GraphOntologyService
   ) {}
 
   ngOnInit(): void {
-    this.webSocketService.subscribeToEnrichmentProgress().pipe(
-      takeUntil(this.destroy$)
-    ).subscribe((event: EnrichmentProgressUpdate) => {
-      if (!this.factSheetId || event.factSheetId !== this.factSheetId) return;
+    this.enrichmentAvailable = !this.serviceEndpointRouter
+      || this.serviceEndpointRouter.isPathReachable('/api/enrichment');
 
-      // Update progress in real-time
-      if (this.currentJob) {
-        this.currentJob.progressPercent = event.progressPercent;
-        this.currentJob.currentPhase = event.phase || this.currentJob.currentPhase;
-      }
+    if (this.enrichmentAvailable) {
+      this.webSocketService.subscribeToEnrichmentProgress().pipe(
+        takeUntil(this.destroy$)
+      ).subscribe((event: EnrichmentProgressUpdate) => {
+        if (!this.factSheetId || event.factSheetId !== this.factSheetId) return;
 
-      if (event.eventType === 'COMPLETED') {
-        this.isRunning = false;
-        this.runningStepLabel = '';
-        this.stopPolling();
-        this.loadTaxonomy();
-        this.loadStatus();
-        this.snackBar.open('Enrichment completed', 'OK', { duration: 3000 });
-      } else if (event.eventType === 'FAILED') {
-        this.isRunning = false;
-        this.runningStepLabel = '';
-        this.stopPolling();
-        this.snackBar.open('Enrichment failed: ' + (event.message || ''), 'OK', { duration: 5000 });
-      } else if (event.eventType === 'PHASE_COMPLETED') {
-        this.loadTaxonomy();
-        this.loadStatus();
-      }
-    });
+        if (this.currentJob) {
+          this.currentJob.progressPercent = event.progressPercent;
+          this.currentJob.currentPhase = event.phase || this.currentJob.currentPhase;
+        }
+
+        if (event.eventType === 'COMPLETED') {
+          this.isRunning = false;
+          this.runningStepLabel = '';
+          this.stopPolling();
+          this.loadTaxonomy();
+          this.loadStatus();
+          this.snackBar.open('Group discovery completed', 'OK', { duration: 3000 });
+        } else if (event.eventType === 'FAILED') {
+          this.isRunning = false;
+          this.runningStepLabel = '';
+          this.stopPolling();
+          this.snackBar.open('Discovery failed: ' + (event.message || ''), 'OK', { duration: 5000 });
+        } else if (event.eventType === 'PHASE_COMPLETED') {
+          this.loadTaxonomy();
+          this.loadStatus();
+        }
+      });
+    }
   }
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['factSheetId'] && this.factSheetId) {
+    this.enrichmentAvailable = !this.serviceEndpointRouter
+      || this.serviceEndpointRouter.isPathReachable('/api/enrichment');
+
+    if ((changes['factSheetId'] || changes['refreshToken']) && this.factSheetId) {
+      this.selectedNode = null;
+      this.entities = [];
+      this.filteredEntities = [];
       this.loadTaxonomy();
-      this.loadStatus();
+      if (this.enrichmentAvailable) {
+        this.loadStatus();
+      }
     }
   }
 
   loadTaxonomy(): void {
     if (!this.factSheetId) return;
     this.loading = true;
+    this.usingSchemaFallback = false;
+
+    if (!this.enrichmentAvailable) {
+      this.loadSchemaHierarchyFallback();
+      return;
+    }
+
     this.enrichmentService.getTaxonomy(this.factSheetId).subscribe({
       next: nodes => {
-        this.taxonomyNodes = nodes;
-        this.dataSource.data = this.buildTree(nodes);
-        this.domainCount = nodes.filter(n => n.level === 'DOMAIN').length;
-        this.categoryCount = nodes.filter(n => n.level === 'CATEGORY').length;
-        this.entityTypeCount = nodes.filter(n => n.level === 'ENTITY_TYPE').length;
-        this.loading = false;
+        if (nodes && nodes.length > 0) {
+          this.taxonomyNodes = nodes;
+          this.dataSource.data = this.buildTree(nodes);
+          this.domainCount = nodes.filter(n => n.level === 'DOMAIN').length;
+          this.categoryCount = nodes.filter(n => n.level === 'CATEGORY').length;
+          this.entityTypeCount = nodes.filter(n => n.level === 'ENTITY_TYPE').length;
+          this.loading = false;
+        } else {
+          this.loadSchemaHierarchyFallback();
+        }
       },
-      error: () => { this.loading = false; }
+      error: () => {
+        this.loadSchemaHierarchyFallback();
+      }
     });
   }
 
+  /** Build a browsable hierarchy directly from the active schema when enrichment taxonomy is absent/offline. */
+  private loadSchemaHierarchyFallback(): void {
+    if (!this.factSheetId || !this.graphOntologyService) {
+      this.dataSource.data = [];
+      this.loading = false;
+      return;
+    }
+    this.graphOntologyService.owl(this.factSheetId).subscribe({
+      next: owl => {
+        const classes = owl?.schema?.classes || [];
+        if (classes.length > 0) {
+          this.usingSchemaFallback = true;
+          this.schemaFallbackName = owl.ontologyName || null;
+          this.schemaClassCount = classes.length;
+          this.dataSource.data = this.buildSchemaTree(classes);
+        } else {
+          this.dataSource.data = [];
+          this.schemaClassCount = 0;
+        }
+        this.loading = false;
+      },
+      error: () => {
+        this.dataSource.data = [];
+        this.loading = false;
+      }
+    });
+  }
+
+  private buildSchemaTree(classes: OwlSchemaClassSummary[]): TreeNode[] {
+    const map = new Map<string, TreeNode>();
+    for (const c of classes) {
+      map.set(c.name, {
+        id: `schema:${c.name}`,
+        label: c.name,
+        description: c.superClasses?.length ? `Subtype of ${c.superClasses.join(', ')}` : 'Top-level entity type',
+        level: 'ENTITY_TYPE',
+        entityTypes: [c.name],
+        entityCount: c.entityCount,
+        fromSchema: true,
+        children: []
+      });
+    }
+    const roots: TreeNode[] = [];
+    for (const c of classes) {
+      const node = map.get(c.name)!;
+      const parentName = (c.superClasses || []).find(sup => sup !== c.name && map.has(sup));
+      if (parentName) {
+        map.get(parentName)!.children.push(node);
+      } else {
+        roots.push(node);
+      }
+    }
+    return roots.sort((a, b) => a.label.localeCompare(b.label));
+  }
+
   loadStatus(): void {
-    if (!this.factSheetId) return;
+    if (!this.factSheetId || !this.enrichmentAvailable) return;
     this.enrichmentService.getEnrichmentStatus(this.factSheetId).subscribe({
       next: status => this.status = status,
-      error: () => {}
+      error: () => { this.status = null; }
     });
   }
 
@@ -382,6 +485,31 @@ export class TaxonomyBrowserComponent implements OnInit, OnChanges, OnDestroy {
   loadEntitiesForNode(node: TreeNode): void {
     if (!this.factSheetId) return;
     this.loadingEntities = true;
+
+    if (node.fromSchema && this.graphOntologyService) {
+      this.graphOntologyService.entitiesByType(this.factSheetId, node.label, true, 0).subscribe({
+        next: res => {
+          const mapped: GraphNode[] = (res?.matches || []).map(m => ({
+            id: m.nodeId,
+            title: m.title || m.nodeId,
+            nodeType: 'ENTITY',
+            confidence: m.confidence,
+            edgeCount: 0,
+            metadata: { entity_type: m.directTypes?.join(', ') || node.label }
+          } as unknown as GraphNode));
+          this.entities = mapped;
+          this.filteredEntities = mapped;
+          this.loadingEntities = false;
+        },
+        error: () => {
+          this.entities = [];
+          this.filteredEntities = [];
+          this.loadingEntities = false;
+        }
+      });
+      return;
+    }
+
     this.enrichmentService.searchByCategory(this.factSheetId, undefined, node.label, 200).subscribe({
       next: entities => {
         this.entities = entities;
@@ -404,9 +532,8 @@ export class TaxonomyBrowserComponent implements OnInit, OnChanges, OnDestroy {
     );
   }
 
-  /** Run the full enrichment pipeline */
   runEnrichment(): void {
-    if (!this.factSheetId || this.isRunning) return;
+    if (!this.factSheetId || this.isRunning || !this.enrichmentAvailable) return;
     this.isRunning = true;
     this.runningStepLabel = 'Running full enrichment pipeline...';
     this.enrichmentService.startEnrichment(this.factSheetId).subscribe({
@@ -423,9 +550,8 @@ export class TaxonomyBrowserComponent implements OnInit, OnChanges, OnDestroy {
     });
   }
 
-  /** Run an individual enrichment step */
   runStep(stepKey: string): void {
-    if (!this.factSheetId || this.isRunning) return;
+    if (!this.factSheetId || this.isRunning || !this.enrichmentAvailable) return;
     this.isRunning = true;
     this.runningStepLabel = this.stepLabels[stepKey] || 'Running step...';
 
@@ -481,6 +607,15 @@ export class TaxonomyBrowserComponent implements OnInit, OnChanges, OnDestroy {
 
   private stopPolling(): void {
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
+  }
+
+  formatLevel(level: string): string {
+    switch (level) {
+      case 'DOMAIN': return 'Domain';
+      case 'CATEGORY': return 'Category';
+      case 'ENTITY_TYPE': return 'Entity Type';
+      default: return level || 'Group';
+    }
   }
 
   getLevelIcon(level: string): string {

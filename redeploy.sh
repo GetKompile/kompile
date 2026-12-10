@@ -8,6 +8,8 @@
 #   ./redeploy.sh --harness --chat-harness # slim CLI harness + slim chat webapp (no ND4J)
 #   ./redeploy.sh --local-runtime          # backend-coupled local runtime companion jar
 #   ./redeploy.sh --contextual-intelligence # standalone Graphs, Ontologies & Reasoning app (:8083)
+#   ./redeploy.sh --coding-tools            # standalone Coding Tools PR/Diff Reviewer app (:8084)
+#   ./redeploy.sh --model-staging           # standalone Model Staging service & UI (:8090)
 #   ./redeploy.sh --chat --serving         # installed lane, add chat/serving
 #   ./redeploy.sh --all                    # cli + chat + serving
 #   ./redeploy.sh --check                  # dry-run: show plan, build nothing
@@ -67,6 +69,8 @@ DO_HARNESS=false
 DO_CHAT_HARNESS=false
 DO_LOCAL_RUNTIME=false
 DO_CONTEXTUAL_INTELLIGENCE=false
+DO_CODING_TOOLS=false
+DO_MODEL_STAGING=false
 DO_CHAT=false
 DO_SERVING=false
 SKIP_BUILD=false
@@ -89,6 +93,8 @@ while [ $# -gt 0 ]; do
         --chat-harness)  DO_CHAT_HARNESS=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --local-runtime) DO_LOCAL_RUNTIME=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --contextual-intelligence) DO_CONTEXTUAL_INTELLIGENCE=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
+        --coding-tools)  DO_CODING_TOOLS=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
+        --model-staging) DO_MODEL_STAGING=true; if [ "${EXPLICIT_SCOPE}" = false ]; then DO_CLI=false; fi; EXPLICIT_SCOPE=true; shift ;;
         --chat)          DO_CHAT=true; EXPLICIT_SCOPE=true; shift ;;
         --serving)       DO_SERVING=true; EXPLICIT_SCOPE=true; shift ;;
         --all)           DO_CLI=true; DO_CHAT=true; DO_SERVING=true; EXPLICIT_SCOPE=true; shift ;;
@@ -126,7 +132,7 @@ esac
 # ── Lane selection ───────────────────────────────────────────────────────────
 
 NEEDS_BACKEND=false
-if [ "${DO_CLI}" = true ] || [ "${DO_LOCAL_RUNTIME}" = true ] || [ "${DO_CHAT}" = true ] || [ "${DO_SERVING}" = true ]; then
+if [ "${DO_CLI}" = true ] || [ "${DO_LOCAL_RUNTIME}" = true ] || [ "${DO_CHAT}" = true ] || [ "${DO_SERVING}" = true ] || [ "${DO_MODEL_STAGING}" = true ]; then
     NEEDS_BACKEND=true
 fi
 
@@ -212,7 +218,7 @@ if [ "${DO_HARNESS}" = true ]; then
 fi
 if [ "${DO_CHAT_HARNESS}" = true ]; then
     JAR_SPECS+=(
-        "kompile-app/kompile-app-parent/kompile-app-chat-harness/target|*-exec.jar|kompile-chat-harness.jar|server"
+        "kompile-app/kompile-app-parent/kompile-app-chat-harness/target|*-exec.jar|kompile-chat-harness.jar|server-agnostic"
     )
 fi
 if [ "${DO_LOCAL_RUNTIME}" = true ]; then
@@ -222,7 +228,17 @@ if [ "${DO_LOCAL_RUNTIME}" = true ]; then
 fi
 if [ "${DO_CONTEXTUAL_INTELLIGENCE}" = true ]; then
     JAR_SPECS+=(
-        "kompile-app/kompile-app-parent/kompile-app-contextual-intelligence/target|*-exec.jar|kompile-contextual-intelligence.jar|remote"
+        "kompile-app/kompile-app-parent/kompile-app-contextual-intelligence/target|*-exec.jar|kompile-contextual-intelligence.jar|server-agnostic"
+    )
+fi
+if [ "${DO_CODING_TOOLS}" = true ]; then
+    JAR_SPECS+=(
+        "kompile-app/kompile-app-parent/kompile-app-coding-tools/target|*-exec.jar|kompile-coding-tools.jar|server-agnostic"
+    )
+fi
+if [ "${DO_MODEL_STAGING}" = true ]; then
+    JAR_SPECS+=(
+        "kompile-app/kompile-models/kompile-model-staging/target|*-exec.jar|kompile-model-staging.jar|server"
     )
 fi
 if [ "${DO_CHAT}" = true ]; then
@@ -247,7 +263,7 @@ echo "  Repo:        ${REPO}"
 echo "  Install:     ${INSTALL_DIR}"
 echo "  Backend:     ${BACKEND_PROFILE:-cpu (none)}  →  ${ND4J_BACKEND:-<no nd4j>}"
 [ "${LANE_SWITCH}" = true ] && echo "  ⚠ lane switch: installed lane is ${INSTALLED_PROFILE}; pass --allow-lane-switch if intended" && exit 1
-echo "  Scope:       cli=$DO_CLI harness=$DO_HARNESS chat-harness=$DO_CHAT_HARNESS local-runtime=$DO_LOCAL_RUNTIME contextual-intelligence=$DO_CONTEXTUAL_INTELLIGENCE chat=$DO_CHAT serving=$DO_SERVING"
+echo "  Scope:       cli=$DO_CLI harness=$DO_HARNESS chat-harness=$DO_CHAT_HARNESS local-runtime=$DO_LOCAL_RUNTIME contextual-intelligence=$DO_CONTEXTUAL_INTELLIGENCE coding-tools=$DO_CODING_TOOLS model-staging=$DO_MODEL_STAGING chat=$DO_CHAT serving=$DO_SERVING"
 echo ""
 
 # ── Module derivation ────────────────────────────────────────────────────────
@@ -272,6 +288,9 @@ if [ -n "${ND4J_BACKEND}" ]; then
         "-Dkompile.backend=${BACKEND_PROFILE}"
         "-Djavacpp.platform=${PLATFORM}"
     )
+    case "${ND4J_BACKEND}" in
+        nd4j-cuda-*) MAVEN_LANE_ARGS+=("-Dkompile.cuda=true") ;;
+    esac
 fi
 
 # ── One redeploy per checkout at a time ──────────────────────────────────────
@@ -411,6 +430,13 @@ jar_is_executable_uber() {
     [ "${main_class:-0}" -ge 1 ] && [ "${third_party:-0}" -ge 1 ]
 }
 
+jar_is_spring_boot_exec() {
+    local jar="$1" main_class boot_libs
+    main_class=$(unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null | grep -c '^Main-Class:' || true)
+    boot_libs=$(unzip -l "$jar" 2>/dev/null | grep -c 'BOOT-INF/lib/.*\.jar$' || true)
+    [ "${main_class:-0}" -ge 1 ] && [ "${boot_libs:-0}" -ge 1 ]
+}
+
 echo "── Resolving + validating artifacts ──────────────────────────────"
 declare -a PLAN=()
 for spec in "${JAR_SPECS[@]}"; do
@@ -437,8 +463,14 @@ for spec in "${JAR_SPECS[@]}"; do
             echo "         refusing to deploy — the launcher needs the SHADED uber-jar" >&2
             exit 1
         fi
+    elif [ "${kind}" = "server" ] || [ "${kind}" = "server-agnostic" ] || [ "${kind}" = "serving" ]; then
+        if ! jar_is_spring_boot_exec "${jar}"; then
+            echo "  ERROR: ${jar} looks like a THIN jar (no Main-Class / BOOT-INF/lib jars)" >&2
+            echo "         refusing to deploy — the server launcher needs the Spring Boot -exec.jar" >&2
+            exit 1
+        fi
     fi
-    if ! jar_matches_backend "${jar}"; then
+    if [ "${kind}" != "server-agnostic" ] && ! jar_matches_backend "${jar}"; then
         echo "  ERROR: ${jar} does not contain ${ND4J_BACKEND} (built on another lane?)" >&2
         echo "         rerun without --skip-build so the lane flags reach Maven" >&2
         exit 1
@@ -533,6 +565,113 @@ if { [ "${DO_CLI}" = true ] || [ "${DO_HARNESS}" = true ]; } && [ -f "${LAUNCHER
         mv -f "${INSTALL_DIR}/bin/.kompile.tmp.$$" "${LAUNCHER_DEST}"
         echo "  deployed: ${LAUNCHER_DEST} (launcher script)"
     fi
+fi
+
+if [ "${DO_CONTEXTUAL_INTELLIGENCE}" = true ]; then
+    CI_LAUNCHER="${INSTALL_DIR}/bin/kompile-contextual-intelligence"
+    CI_LAUNCHER_TMP="${INSTALL_DIR}/bin/.kompile-contextual-intelligence.tmp.$$"
+    cat > "${CI_LAUNCHER_TMP}" << 'CIEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-contextual-intelligence.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install contextual-intelligence" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+LOADER_PATHS=()
+if [ -f "${INSTALL_DIR}/lib/kompile-local-runtime.jar" ]; then
+    LOADER_PATHS+=("${INSTALL_DIR}/lib/kompile-local-runtime.jar")
+fi
+if [ -d "${INSTALL_DIR}/lib/backends" ]; then
+    LOADER_PATHS+=("${INSTALL_DIR}/lib/backends")
+fi
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+LOADER_ARG=()
+if [ "${#LOADER_PATHS[@]}" -gt 0 ]; then
+    IFS=,
+    LOADER_ARG=("-Dloader.path=${LOADER_PATHS[*]}")
+    unset IFS
+fi
+exec "${JAVA_BIN}" "${LOADER_ARG[@]}" ${KOMPILE_CI_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+CIEOF
+    chmod 755 "${CI_LAUNCHER_TMP}"
+    mv -f "${CI_LAUNCHER_TMP}" "${CI_LAUNCHER}"
+    echo "  deployed: ${CI_LAUNCHER} (launcher script)"
+fi
+
+if [ "${DO_CHAT_HARNESS}" = true ]; then
+    CH_LAUNCHER="${INSTALL_DIR}/bin/kompile-chat-harness"
+    CH_LAUNCHER_TMP="${INSTALL_DIR}/bin/.kompile-chat-harness.tmp.$$"
+    cat > "${CH_LAUNCHER_TMP}" << 'CHEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-chat-harness.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Run ./redeploy.sh --chat-harness to install." >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+exec "${JAVA_BIN}" ${KOMPILE_CHAT_HARNESS_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+CHEOF
+    chmod 755 "${CH_LAUNCHER_TMP}"
+    mv -f "${CH_LAUNCHER_TMP}" "${CH_LAUNCHER}"
+    echo "  deployed: ${CH_LAUNCHER} (launcher script)"
+fi
+
+if [ "${DO_CODING_TOOLS}" = true ]; then
+    CT_LAUNCHER="${INSTALL_DIR}/bin/kompile-coding-tools"
+    CT_LAUNCHER_TMP="${INSTALL_DIR}/bin/.kompile-coding-tools.tmp.$$"
+    cat > "${CT_LAUNCHER_TMP}" << 'CTEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-coding-tools.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install coding-tools" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+exec "${JAVA_BIN}" ${KOMPILE_CODING_TOOLS_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+CTEOF
+    chmod 755 "${CT_LAUNCHER_TMP}"
+    mv -f "${CT_LAUNCHER_TMP}" "${CT_LAUNCHER}"
+    echo "  deployed: ${CT_LAUNCHER} (launcher script)"
+fi
+
+if [ "${DO_MODEL_STAGING}" = true ]; then
+    MS_LAUNCHER="${INSTALL_DIR}/bin/kompile-model-staging"
+    MS_LAUNCHER_TMP="${INSTALL_DIR}/bin/.kompile-model-staging.tmp.$$"
+    cat > "${MS_LAUNCHER_TMP}" << 'MSEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+APP_JAR="${INSTALL_DIR}/lib/kompile-model-staging.jar"
+if [ ! -f "${APP_JAR}" ]; then
+    echo "ERROR: ${APP_JAR} not found. Install with: kompile install model-staging" >&2
+    exit 1
+fi
+JAVA_BIN="${JAVA_HOME:+${JAVA_HOME}/bin/java}"
+JAVA_BIN="${JAVA_BIN:-java}"
+export KOMPILE_DIST_HOME="${KOMPILE_DIST_HOME:-${INSTALL_DIR}}"
+export KOMPILE_NATIVE_LIB_DIR="${INSTALL_DIR}/lib"
+export LD_LIBRARY_PATH="${INSTALL_DIR}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+exec "${JAVA_BIN}" ${KOMPILE_STAGING_JVM_OPTS:-} -jar "${APP_JAR}" "$@"
+MSEOF
+    chmod 755 "${MS_LAUNCHER_TMP}"
+    mv -f "${MS_LAUNCHER_TMP}" "${MS_LAUNCHER}"
+    echo "  deployed: ${MS_LAUNCHER} (launcher script)"
 fi
 
 # Swapped exec jars invalidate any previously extracted subprocess classpath

@@ -120,6 +120,9 @@ public class TranscriptSearchTool implements CliTool {
         prop(props, "agent", "string",
                 "For 'list', 'search', and 'fulltext', filter to conversations whose recorded agent name contains this value " +
                         "(case-insensitive substring). Example: 'claude', 'gpt'.");
+        prop(props, "title", "string",
+                "For 'list' and 'search', filter to conversations whose title contains this value " +
+                        "(case-insensitive substring). Omit 'pattern' with 'title' on 'search' to find conversations by title.");
         prop(props, "max_results", "integer",
                 "Maximum content matches for 'search' (default: 50), or sessions for 'list' / " +
                         "ID-only 'search' (default: all).");
@@ -190,10 +193,13 @@ public class TranscriptSearchTool implements CliTool {
     private List<ChatHistory.ConversationSummary> filteredConversations(JsonNode params) {
         String sessionPrefix = params.path("session_id").asText("").trim();
         String agentFilter = params.path("agent").asText("").trim().toLowerCase(Locale.ROOT);
+        String titleFilter = params.path("title").asText("").trim().toLowerCase(Locale.ROOT);
         return ChatHistory.listConversations().stream()
                 .filter(c -> c.sessionId().startsWith(sessionPrefix))
                 .filter(c -> agentFilter.isEmpty()
                         || (c.agent() != null && c.agent().toLowerCase(Locale.ROOT).contains(agentFilter)))
+                .filter(c -> titleFilter.isEmpty()
+                        || (c.title() != null && c.title().toLowerCase(Locale.ROOT).contains(titleFilter)))
                 .toList();
     }
 
@@ -331,10 +337,11 @@ public class TranscriptSearchTool implements CliTool {
             pattern = params.path("query").asText("");
         }
         if (pattern.isEmpty()) {
-            if (!params.path("session_id").asText("").trim().isEmpty()) {
+            if (!params.path("session_id").asText("").trim().isEmpty()
+                    || !params.path("title").asText("").trim().isEmpty()) {
                 return listConversations(params);
             }
-            return ToolResult.error("'pattern' (or 'query') or a 'session_id' prefix is required for 'search' action");
+            return ToolResult.error("'pattern' (or 'query'), 'title', or a 'session_id' prefix is required for 'search' action");
         }
 
         boolean literal = params.path("literal").asBoolean(false);

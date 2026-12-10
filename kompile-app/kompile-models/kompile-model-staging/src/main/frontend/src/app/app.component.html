@@ -32,6 +32,19 @@
         <mat-icon matListItemIcon>{{ item.icon }}</mat-icon>
         <span matListItemTitle>{{ item.label }}</span>
       </a>
+      <ng-container *ngIf="runningPeers.length > 0">
+        <mat-divider class="peer-divider"></mat-divider>
+        <div class="peer-section-label">Connected Apps</div>
+        <a mat-list-item *ngFor="let peer of runningPeers"
+           [href]="peerHref(peer)"
+           target="_blank"
+           rel="noopener"
+           (click)="isMobile && sidenav.close()">
+          <mat-icon matListItemIcon>{{ peer.icon }}</mat-icon>
+          <span matListItemTitle>{{ peer.displayName }}</span>
+          <mat-icon matListItemMeta class="peer-ext-icon">open_in_new</mat-icon>
+        </a>
+      </ng-container>
     </mat-nav-list>
     <div class="sidenav-footer">
       <mat-divider></mat-divider>
@@ -48,6 +61,7 @@
       </button>
       <span class="toolbar-title">{{ title }}</span>
       <span class="spacer"></span>
+      <app-interop-bar></app-interop-bar>
       <button mat-stroked-button
               class="pairing-button"
               type="button"

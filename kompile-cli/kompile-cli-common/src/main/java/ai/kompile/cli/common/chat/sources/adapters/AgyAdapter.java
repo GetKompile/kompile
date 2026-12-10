@@ -1005,6 +1005,64 @@ public class AgyAdapter implements ChatSourceAdapter {
         return out;
     }
 
+    @Override
+    public String resolveTitle(String sessionId) throws IOException {
+        if (sessionId == null || sessionId.isBlank()) {
+            return sessionId;
+        }
+        String trimmed = sessionId.trim();
+        for (Path root : allStateRoots()) {
+            String fromDb = resolveTitleFromDb(root, trimmed);
+            if (fromDb != null) {
+                return fromDb;
+            }
+            Path brainDir = root.resolve("brain").resolve(trimmed);
+            if (Files.isDirectory(brainDir)) {
+                Path transcript = transcriptFile(brainDir);
+                if (Files.isRegularFile(transcript)) {
+                    String fromTranscript = extractTitleFromTranscript(transcript);
+                    if (fromTranscript != null) {
+                        return fromTranscript;
+                    }
+                }
+                String fromArtifact = extractTitleFromBrainArtifacts(brainDir);
+                if (fromArtifact != null) {
+                    return fromArtifact;
+                }
+            }
+        }
+        return sessionId;
+    }
+
+    private String resolveTitleFromDb(Path root, String sessionId) {
+        Path db = root.resolve("conversation_summaries.db");
+        if (!Files.isRegularFile(db)) {
+            return null;
+        }
+        try (Connection conn = openReadOnlySqlite(db);
+             PreparedStatement ps = conn.prepareStatement(
+                     "SELECT title, preview FROM conversation_summaries "
+                             + "WHERE conversation_id = ? OR conversation_id LIKE ? "
+                             + "ORDER BY CASE WHEN conversation_id = ? THEN 0 ELSE 1 END, last_modified_time DESC "
+                             + "LIMIT 1")) {
+            ps.setString(1, sessionId);
+            ps.setString(2, sessionId + "%");
+            ps.setString(3, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    String title = cleanTitle(rs.getString("title"));
+                    if (title != null) {
+                        return title;
+                    }
+                    return cleanTitle(rs.getString("preview"));
+                }
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+        return null;
+    }
+
     private Optional<Path> resolveWorkingDirectoryFromDb(Path root, String sessionId) {
         Path db = root.resolve("conversation_summaries.db");
         if (!Files.isRegularFile(db)) {

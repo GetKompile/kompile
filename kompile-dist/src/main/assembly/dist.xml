@@ -108,7 +108,7 @@
              jbang-catalog.json points every server/subprocess alias at this jar; the
              unified subprocess flag works identically on jar and native binary. -->
         <file>
-            <source>${project.parent.basedir}/kompile-app/kompile-app-parent/kompile-app-main/target/kompile-app-main-${project.version}-exec.jar</source>
+            <source>${project.parent.basedir}/kompile-app/kompile-app-parent/kompile-app-admin/target/kompile-app-admin-${project.version}-exec.jar</source>
             <outputDirectory>lib</outputDirectory>
             <destName>kompile-server.jar</destName>
         </file>
@@ -317,7 +317,7 @@
 
         <!-- ============ Default application configuration ============ -->
         <fileSet>
-            <directory>${project.parent.basedir}/kompile-app/kompile-app-parent/kompile-app-main/src/main/resources</directory>
+            <directory>${project.parent.basedir}/kompile-app/kompile-app-parent/kompile-app-admin/src/main/resources</directory>
             <outputDirectory>conf</outputDirectory>
             <includes>
                 <include>application.properties</include>

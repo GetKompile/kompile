@@ -98,6 +98,7 @@ on:
           - mobile-harness-android
           - local-runtime
           - contextual-intelligence
+          - coding-tools
           - crawl-manager
           - model-staging
           - pipeline-serving
@@ -218,7 +219,7 @@ jobs:
                 fi
               fi
               case "${INPUT_DISTRIBUTION}" in
-                local-runtime|contextual-intelligence|crawl-manager|model-staging|pipeline-serving)
+                local-runtime|contextual-intelligence|coding-tools|crawl-manager|model-staging|pipeline-serving)
                   if [ "${INPUT_EXECUTION}" != "java" ]; then
                     echo "ERROR: distribution=${INPUT_DISTRIBUTION} is a JVM companion overlay; dispatch it with execution=java." >&2
                     exit 2
@@ -239,7 +240,7 @@ jobs:
                 fi
               elif [ "${INPUT_EXECUTION}" = "java" ] || [ "${INPUT_EXECUTION}" = "both" ]; then
                 JAVA_DISTRIBUTION="${INPUT_DISTRIBUTION}"
-                if [ "${INPUT_DISTRIBUTION}" = "contextual-intelligence" ]; then
+                if [ "${INPUT_DISTRIBUTION}" = "contextual-intelligence" ] || [ "${INPUT_DISTRIBUTION}" = "coding-tools" ]; then
                   # Backend-agnostic pure-JVM overlay: single platform-neutral 'any' archive
                   JAVA_PLATFORMS="any"
                 elif [ "${INPUT_DISTRIBUTION}" = "cli-harness" ] && [ "${INPUT_EXECUTION}" = "both" ]; then

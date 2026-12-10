@@ -500,8 +500,11 @@ public class NotionDocumentLoader implements DocumentLoader {
         return value == null ? List.of() : identifiers(value.toString());
     }
 
-    private static String cleanId(String value) {
-        String id = value.trim().replaceAll("^.*notion\\.so/", "").replaceAll("[?#].*$", "");
+    static String cleanId(String value) {
+        String id = value.trim()
+                .replaceAll("^.*notion\\.(?:so|site)/", "")
+                .replaceAll("[?#].*$", "")
+                .replaceAll("/+$", "");
         String compact = id.replace("-", "");
         if (compact.length() >= 32) compact = compact.substring(compact.length() - 32);
         if (!compact.matches("[A-Fa-f0-9]{32}")) throw new IllegalArgumentException("Invalid Notion page/database ID");

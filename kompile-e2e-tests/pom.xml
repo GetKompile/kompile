@@ -55,7 +55,7 @@
     </dependency>
     <dependency>
       <groupId>ai.kompile</groupId>
-      <artifactId>kompile-app-main</artifactId>
+      <artifactId>kompile-app-admin</artifactId>
       <scope>test</scope>
       <exclusions>
         <!-- tabula (via kompile-loader-pdf-tables) drags in the slf4j-simple provider;

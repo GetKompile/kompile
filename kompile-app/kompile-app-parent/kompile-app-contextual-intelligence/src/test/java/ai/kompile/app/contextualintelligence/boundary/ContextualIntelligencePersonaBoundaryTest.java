@@ -74,12 +74,31 @@ class ContextualIntelligencePersonaBoundaryTest {
     }
 
     @Test
-    @DisplayName("mounts the shared surface (fact sheets, projects, setup status)")
-    void mountsSharedSurface() {
-        SortedSet<String> missing = new TreeSet<>(PersonaSurfaces.SHARED);
-        missing.removeAll(PersonaApiSurface.matching(mounted, PersonaSurfaces.SHARED));
+    @DisplayName("mounts the kernel & graph-runtime surfaces (fact sheets, notes, setup status, endpoints)")
+    void mountsKernelAndGraphRuntimeSurfaces() {
+        SortedSet<String> expected = new TreeSet<>(PersonaSurfaces.KERNEL);
+        expected.addAll(PersonaSurfaces.GRAPH_RUNTIME);
+        SortedSet<String> missing = new TreeSet<>(expected);
+        missing.removeAll(PersonaApiSurface.matching(mounted, expected));
         assertTrue(missing.isEmpty(),
-                "kompile-app-web-shared is not contributing these families: " + missing);
+                "kompile-app-web-kernel / web-graph-runtime are not contributing these families: " + missing);
+    }
+
+    @Test
+    @DisplayName("does not mount legacy web-shared env/docs/project/channel bloat")
+    void doesNotMountLegacyWebSharedBloat() {
+        Set<String> legacyBloat = Set.of(
+                "/api/channel-integrations/browser-sessions",
+                "/api/documents",
+                "/api/index-browser",
+                "/api/project-store",
+                "/api/projects",
+                "/api/sdk",
+                "/api/system",
+                "/api/tables");
+        SortedSet<String> leaked = PersonaApiSurface.matching(mounted, legacyBloat);
+        assertTrue(leaked.isEmpty(),
+                "Contextual Intelligence must stay decoupled from legacy web-shared bloat on :8083: " + leaked);
     }
 
     @Test
@@ -90,7 +109,8 @@ class ContextualIntelligencePersonaBoundaryTest {
         classified.addAll(PersonaSurfaces.REASONING);
         classified.addAll(PersonaSurfaces.GRAPH);
         classified.addAll(PersonaSurfaces.GRAPH_EXTRACTION);
-        classified.addAll(PersonaSurfaces.SHARED);
+        classified.addAll(PersonaSurfaces.KERNEL);
+        classified.addAll(PersonaSurfaces.GRAPH_RUNTIME);
         classified.addAll(PersonaSurfaces.LIBRARY_UNSCOPED);
         classified.addAll(PersonaSurfaces.LIBRARY_OVERLAPS);
 

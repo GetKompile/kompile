@@ -21,13 +21,13 @@ make_source "kompile-cli/kompile-agent-cli/target/kompile-agent" agent
 make_source "kompile-cli/kompile-app-cli/target/kompile-app-cli" app-cli
 make_source "kompile-cli/kompile-model-cli/target/kompile-model" model
 make_source "kompile-cli/kompile-component-cli/target/kompile-component" component
-make_source "kompile-app/kompile-app-parent/kompile-app-main/target/kompile-app" server
+make_source "kompile-app/kompile-app-parent/kompile-app-admin/target/kompile-app" server
 make_source "kompile-app/kompile-models/kompile-model-staging/target/kompile-model-staging" staging
 make_source "kompile-app/kompile-app-parent/kompile-app-subprocess/kompile-app-subprocess-serving/target/kompile-model-serving" model-serving
 make_source "kompile-app/kompile-data/kompile-pipelines/kompile-pipeline-serving/target/kompile-pipeline-serving" pipeline-serving
 make_source "kompile-app/kompile-app-parent/kompile-app-chat/target/kompile-chat" chat
 make_source "kompile-app/kompile-app-parent/kompile-app-crawl-manager/target/kompile-crawl-manager" crawl-manager
-make_source "kompile-app/kompile-app-parent/kompile-app-main/target/libjava.so" identical-shim
+make_source "kompile-app/kompile-app-parent/kompile-app-admin/target/libjava.so" identical-shim
 make_source "kompile-app/kompile-app-parent/kompile-app-chat/target/libjava.so" identical-shim
 make_source "kompile-app/kompile-app-parent/kompile-app-crawl-manager/target/libjava.so" identical-shim
 
@@ -41,7 +41,7 @@ for staged in kompile kompile-agent kompile-app-cli kompile-model kompile-compon
     }
 done
 [ -f "${DEST}/libjava.so" ]
-[ "$(sed -n '1p' "${REPO}/kompile-app/kompile-app-parent/kompile-app-main/target/kompile-app")" = server ]
+[ "$(sed -n '1p' "${REPO}/kompile-app/kompile-app-parent/kompile-app-admin/target/kompile-app")" = server ]
 [ "$(sed -n '1p' "${DEST}/kompile-server")" = server ]
 
 printf '%s\n' conflicting-shim > "${REPO}/kompile-app/kompile-app-parent/kompile-app-chat/target/libjava.so"

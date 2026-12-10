@@ -1,12 +1,17 @@
 package ai.kompile.cli.common.metrics;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 
 /** Stable OS lock inodes shared by all catalog writers and maintenance operations. */
@@ -31,10 +36,21 @@ public final class ToolJournalFiles {
         SharedLease(FileChannel channel, FileLock lock) { this.channel = channel; this.lock = lock; }
     }
 
-    private static final long[] CROSS_PROCESS_LOCK_BACKOFF_MS = {15, 30, 60, 120, 200, 300, 400, 500, 500, 500, 500, 500, 500, 500};
+    private static final long[] CROSS_PROCESS_LOCK_BACKOFF_MS = buildCrossProcessBackoff();
     private static final long[] SAME_JVM_LOCK_BACKOFF_MS = {15, 30, 60};
     private static final long[] EXCLUSIVE_LOCK_BACKOFF_MS = {15, 30, 60, 120, 200};
     private static final long SAME_JVM_COOPERATIVE_WAIT_MS = 4500L;
+
+    private static long[] buildCrossProcessBackoff() {
+        // Fast ramp-up (555ms) followed by 250ms polls up to ~15s total so active chat
+        // writes wait out transient cross-process retention/archive bursts without starving.
+        long[] ramp = {15, 30, 60, 100, 150, 200};
+        int steadySteps = 58;
+        long[] schedule = new long[ramp.length + steadySteps];
+        System.arraycopy(ramp, 0, schedule, 0, ramp.length);
+        java.util.Arrays.fill(schedule, ramp.length, schedule.length, 250L);
+        return schedule;
+    }
 
     /**
      * Serializes maintenance operations (retention, archive packing, trash purge, restore,
@@ -186,18 +202,23 @@ public final class ToolJournalFiles {
             java.nio.channels.OverlappingFileLockException overlap = null;
             synchronized (SHARED) {
                 while (EXCLUSIVE_OWNER.containsKey(file)) {
-                    if (!retryOnContention || EXCLUSIVE_OWNER.get(file) == Thread.currentThread()) {
-                        throw new IOException("Conversation retention is active (" + file + " is exclusively locked)");
+                    Thread owner = EXCLUSIVE_OWNER.get(file);
+                    if (!retryOnContention || owner == Thread.currentThread()) {
+                        throw new IOException("Conversation retention is active (" + file
+                                + " is exclusively locked in this JVM"
+                                + (owner == null ? "" : " by thread " + owner.getName()) + ")");
                     }
                     long remainingMs = remainingMillis(cooperativeDeadlineNanos);
                     if (remainingMs <= 0L) {
-                        throw new IOException("Conversation retention is active (" + file + " is exclusively locked)");
+                        throw new IOException("Conversation retention is active (" + file
+                                + " is exclusively locked in this JVM"
+                                + (owner == null ? "" : " by thread " + owner.getName()) + ")");
                     }
                     try {
                         SHARED.wait(remainingMs);
                     } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
-                        throw new IOException("Conversation retention is active (" + file + " is exclusively locked)", interrupted);
+                        throw interruptedRetentionWait(file, interrupted);
                     }
                 }
                 SharedLease existing = SHARED.get(file);
@@ -229,15 +250,111 @@ public final class ToolJournalFiles {
             }
             long[] schedule = sameJvmContention ? SAME_JVM_LOCK_BACKOFF_MS : CROSS_PROCESS_LOCK_BACKOFF_MS;
             if (!retryOnContention || attempt >= schedule.length) {
-                throw new IOException("Conversation retention is active (" + file + " is exclusively locked)", overlap);
+                String holderDetail = sameJvmContention
+                        ? " in this JVM"
+                        : describeExclusiveHolder(file);
+                throw new IOException("Conversation retention is active (" + file
+                        + " is exclusively locked" + holderDetail + ")", overlap);
             }
             try {
                 Thread.sleep(schedule[attempt++]);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                throw new IOException("Conversation retention is active (" + file + " is exclusively locked)", overlap);
+                throw interruptedRetentionWait(file, interrupted);
             }
         }
+    }
+
+    private static InterruptedIOException interruptedRetentionWait(Path file, InterruptedException interrupted) {
+        InterruptedIOException io = new InterruptedIOException(
+                "Interrupted while waiting for conversation retention lock (" + file + ")");
+        io.initCause(interrupted);
+        return io;
+    }
+
+    /**
+     * Best-effort diagnostic identifying which external OS process holds an exclusive lock on
+     * {@code file}. Only invoked on the timeout failure path; returns {@code ""} on non-Linux
+     * hosts or whenever lock ownership cannot be determined.
+     */
+    static String describeExclusiveHolder(Path file) {
+        Path procLocks = Path.of("/proc/locks");
+        if (!Files.isReadable(procLocks)) return "";
+        try {
+            Object devAttr = Files.getAttribute(file, "unix:dev", LinkOption.NOFOLLOW_LINKS);
+            Object inoAttr = Files.getAttribute(file, "unix:ino", LinkOption.NOFOLLOW_LINKS);
+            if (!(devAttr instanceof Number devNum) || !(inoAttr instanceof Number inoNum)) return "";
+            String content = Files.readString(procLocks);
+            Set<Long> pids = parseProcLocksExclusiveHolders(content, devNum.longValue(), inoNum.longValue());
+            if (pids.isEmpty()) return "";
+            List<String> described = new ArrayList<>(pids.size());
+            for (long pid : pids) {
+                described.add(formatHolderPid(pid));
+            }
+            return " by " + String.join(", ", described);
+        } catch (IOException | RuntimeException ignored) {
+            return "";
+        }
+    }
+
+    static Set<Long> parseProcLocksExclusiveHolders(String procLocksContent, long device, long inode) {
+        Set<Long> pids = new LinkedHashSet<>();
+        if (procLocksContent == null || procLocksContent.isEmpty() || inode < 0) return pids;
+        long expectedMajor = linuxMajor(device);
+        long expectedMinor = linuxMinor(device);
+        String inodeStr = Long.toString(inode);
+        for (String line : procLocksContent.split("\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) continue;
+            String[] tokens = trimmed.split("\\s+");
+            // Format: "<id>: <type> <mode> <access> <pid> <maj:min:ino> <start> <end>"
+            // Blocked waiters have "->" as token[1] and are not current holders.
+            if (tokens.length < 6 || "->".equals(tokens[1])) continue;
+            if (!"WRITE".equals(tokens[3])) continue;
+            String[] devIno = tokens[5].split(":");
+            if (devIno.length != 3 || !inodeStr.equals(devIno[2])) continue;
+            try {
+                if (device >= 0) {
+                    long maj = Long.parseLong(devIno[0], 16);
+                    long min = Long.parseLong(devIno[1], 16);
+                    if (maj != expectedMajor || min != expectedMinor) continue;
+                }
+                long pid = Long.parseLong(tokens[4]);
+                if (pid > 0) pids.add(pid);
+            } catch (NumberFormatException ignored) {
+                // Skip malformed entry.
+            }
+        }
+        return pids;
+    }
+
+    private static long linuxMajor(long dev) {
+        return ((dev >>> 8) & 0xfffL) | ((dev >>> 32) & ~0xfffL);
+    }
+
+    private static long linuxMinor(long dev) {
+        return (dev & 0xffL) | ((dev >>> 12) & ~0xffL);
+    }
+
+    private static String formatHolderPid(long pid) {
+        return ProcessHandle.of(pid).map(handle -> {
+            ProcessHandle.Info info = handle.info();
+            String cmd = info.command().map(c -> {
+                int slash = Math.max(c.lastIndexOf('/'), c.lastIndexOf('\\'));
+                return slash >= 0 ? c.substring(slash + 1) : c;
+            }).orElse("");
+            String started = info.startInstant().map(Object::toString).orElse("");
+            if (!cmd.isEmpty() && !started.isEmpty()) {
+                return "PID " + pid + " (" + cmd + ", started " + started + ")";
+            }
+            if (!cmd.isEmpty()) {
+                return "PID " + pid + " (" + cmd + ")";
+            }
+            if (!started.isEmpty()) {
+                return "PID " + pid + " (started " + started + ")";
+            }
+            return "PID " + pid;
+        }).orElse("PID " + pid);
     }
 
     private static long remainingMillis(long deadlineNanos) {

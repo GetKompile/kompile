@@ -33,10 +33,20 @@
     </properties>
 
     <dependencies>
-        <!-- Contextual-intelligence persona surface: shared + graph + reasoning + ontology/sim -->
+        <!-- Decoupled Contextual Intelligence surface: interop + kernel + graph-runtime + graph + reasoning + ontology/sim -->
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-web-shared</artifactId>
+            <artifactId>kompile-app-web-interop</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-web-kernel</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ai.kompile</groupId>
+            <artifactId>kompile-app-web-graph-runtime</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>
@@ -121,7 +131,7 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-web-shared</artifactId>
+            <artifactId>kompile-app-web-kernel</artifactId>
             <version>${project.version}</version>
             <type>test-jar</type>
             <scope>test</scope>

@@ -1,0 +1,214 @@
+<div class="fc-panel" [class.compact]="compact">
+  <div *ngIf="!filePath" class="fc-empty">
+    <mat-icon>article</mat-icon>
+    <p>Select a file to inspect its <code>file_context</code> — durable notes, declarations, dependencies, incidents, and edit history.</p>
+  </div>
+
+  <div *ngIf="filePath && loading" class="fc-loading">
+    <mat-spinner diameter="24"></mat-spinner>
+    <span>Loading <code>file_context</code>…</span>
+  </div>
+
+  <div *ngIf="filePath && !loading && error" class="fc-error">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+  </div>
+
+  <ng-container *ngIf="filePath && !loading && context">
+    <!-- Identity Header -->
+    <div class="fc-header">
+      <div class="fc-identity">
+        <div class="fc-path" [title]="context.absolutePath">
+          <mat-icon>description</mat-icon>
+          <span>{{ context.filePath }}</span>
+        </div>
+        <div class="fc-badges">
+          <span class="fc-badge" [class.ok]="context.indexStatus === 'AVAILABLE'" [class.warn]="context.indexStatus !== 'AVAILABLE'">
+            Index: {{ context.indexStatus }}
+          </span>
+          <span class="fc-badge" *ngIf="context.codeProjectId">
+            {{ context.codeProjectId }}
+          </span>
+          <span class="fc-badge" *ngIf="context.fileExists">
+            {{ formatBytes(context.fileSizeBytes) }}
+          </span>
+          <span class="fc-badge warn" *ngIf="!context.fileExists">
+            Not on disk
+          </span>
+        </div>
+      </div>
+
+      <div class="fc-actions">
+        <button type="button" class="fc-btn" [class.active]="showRawMcp" (click)="showRawMcp = !showRawMcp" matTooltip="Toggle raw file_context MCP tool output">
+          <mat-icon>terminal</mat-icon> MCP Text
+        </button>
+        <button type="button" class="fc-btn" (click)="copyRendered()" matTooltip="Copy MCP file_context text">
+          <mat-icon>content_copy</mat-icon>
+        </button>
+        <button type="button" class="fc-btn" (click)="load()" matTooltip="Refresh file context">
+          <mat-icon>refresh</mat-icon>
+        </button>
+      </div>
+    </div>
+
+    <!-- Raw MCP Output View -->
+    <div *ngIf="showRawMcp" class="fc-raw-box">
+      <div class="fc-section-title">
+        <mat-icon>terminal</mat-icon> Exact <code>file_context</code> MCP Payload
+      </div>
+      <pre class="fc-raw-pre">{{ context.rendered }}</pre>
+    </div>
+
+    <!-- Warnings -->
+    <div *ngFor="let w of context.warnings" class="fc-warning">
+      <mat-icon>warning_amber</mat-icon>
+      <span>{{ w }}</span>
+    </div>
+
+    <!-- Matching Incidents -->
+    <section class="fc-section" *ngIf="context.incidents.length">
+      <div class="fc-section-title warn">
+        <mat-icon>report_problem</mat-icon> Relevant Incidents ({{ context.incidents.length }})
+      </div>
+      <div class="fc-incident-card" *ngFor="let inc of context.incidents">
+        <div class="inc-top">
+          <span class="inc-id">{{ inc.id }}</span>
+          <span class="inc-status" *ngIf="inc.verification">{{ inc.verification }}</span>
+          <strong class="inc-title">{{ inc.title }}</strong>
+        </div>
+        <div class="inc-body" *ngIf="inc.invariant">
+          <strong>Invariant:</strong> {{ inc.invariant }}
+        </div>
+        <div class="inc-body muted" *ngIf="inc.guidance">
+          <strong>Guidance:</strong> {{ inc.guidance }}
+        </div>
+      </div>
+    </section>
+
+    <!-- Durable File Notes (file_note MCP store) -->
+    <section class="fc-section">
+      <div class="fc-section-title">
+        <mat-icon>sticky_note_2</mat-icon> Durable File Notes ({{ context.notes.length }})
+        <span class="fc-hint">Shared with <code>file_context</code> / <code>file_note</code> MCP tools</span>
+      </div>
+
+      <div *ngIf="context.notes.length === 0" class="fc-muted">
+        No durable notes recorded for this file yet.
+      </div>
+
+      <div class="fc-note-card" *ngFor="let n of context.notes">
+        <div class="note-header">
+          <span class="note-author">{{ n.author || 'agent' }}</span>
+          <span class="note-time">{{ formatTime(n.createdAt) }}</span>
+          <span class="spacer"></span>
+          <button type="button" class="note-del-btn" (click)="deleteNote(n.id)" matTooltip="Delete note">
+            <mat-icon>delete_outline</mat-icon>
+          </button>
+        </div>
+        <div class="note-content">{{ n.content }}</div>
+        <div class="note-footer" *ngIf="n.sessionId">
+          <a [routerLink]="['/reviews', n.sessionId]" class="fc-link" [title]="n.sessionId">
+            {{ n.conversationTitle || ('session ' + (n.sessionId | slice:0:12)) }}
+            <span *ngIf="n.conversationTitle" style="opacity:0.7"> #{{ n.sessionId | slice:0:8 }}</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="fc-note-composer">
+        <textarea [(ngModel)]="noteDraft" rows="2" placeholder="Add a durable note for future agents &amp; reviewers (persists across reindexing)…"></textarea>
+        <div class="note-composer-row">
+          <input type="text" [(ngModel)]="noteAuthor" class="author-input" placeholder="Author" />
+          <span class="spacer"></span>
+          <span class="note-err" *ngIf="noteError">{{ noteError }}</span>
+          <button type="button" class="fc-btn primary" (click)="addNote()" [disabled]="savingNote || !noteDraft.trim()">
+            <mat-icon>add</mat-icon> {{ savingNote ? 'Saving…' : 'Add Note' }}
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Indexed Declarations / Symbols -->
+    <section class="fc-section">
+      <div class="fc-section-title">
+        <mat-icon>code</mat-icon> Declarations &amp; Symbols ({{ context.symbols.length }}<ng-container *ngIf="context.indexedEntityCount > context.symbols.length"> / {{ context.indexedEntityCount }}</ng-container>)
+      </div>
+      <div *ngIf="context.symbols.length === 0" class="fc-muted">
+        No indexed symbols for this file.
+      </div>
+      <div class="fc-symbol-list" *ngIf="context.symbols.length">
+        <div class="fc-symbol-row" *ngFor="let s of context.symbols">
+          <span class="sym-type">{{ s.type }}</span>
+          <span class="sym-name" [title]="s.fullyQualifiedName">{{ s.name || s.fullyQualifiedName }}</span>
+          <span class="sym-line" *ngIf="s.line">L{{ s.line }}</span>
+          <div class="sym-sig" *ngIf="s.signature">{{ s.signature }}</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Structural Dependencies & Dependents -->
+    <section class="fc-section" *ngIf="context.incomingRelations.length || context.outgoingRelations.length || context.impactedFiles.length">
+      <div class="fc-section-title">
+        <mat-icon>account_tree</mat-icon> Dependencies &amp; Dependents
+      </div>
+
+      <div class="fc-subblock" *ngIf="context.impactedFiles.length">
+        <div class="fc-subtitle">Blast-Radius Dependents ({{ context.impactedFiles.length }})</div>
+        <div class="fc-chip-list">
+          <button type="button" class="fc-chip clickable" *ngFor="let dep of context.impactedFiles.slice(0, 20)" (click)="selectFile.emit(dep)" [title]="dep">
+            {{ dep }}
+          </button>
+        </div>
+      </div>
+
+      <div class="fc-subblock" *ngIf="context.affectedTests.length">
+        <div class="fc-subtitle">Affected Tests ({{ context.affectedTests.length }})</div>
+        <div class="fc-chip-list">
+          <button type="button" class="fc-chip test clickable" *ngFor="let t of context.affectedTests.slice(0, 16)" (click)="selectFile.emit(t)" [title]="t">
+            {{ t }}
+          </button>
+        </div>
+      </div>
+
+      <div class="fc-subblock" *ngIf="context.incomingRelations.length">
+        <div class="fc-subtitle">Incoming Edges — What Depends on This File ({{ context.incomingRelations.length }})</div>
+        <div class="fc-rel-row" *ngFor="let r of context.incomingRelations.slice(0, 20)">
+          <span class="rel-dir in">IN</span>
+          <span class="rel-node" [title]="r.sourceFile">{{ r.source }}</span>
+          <span class="rel-type">{{ r.type }}</span>
+          <span class="rel-node">{{ r.target }}</span>
+        </div>
+      </div>
+
+      <div class="fc-subblock" *ngIf="context.outgoingRelations.length">
+        <div class="fc-subtitle">Outgoing Edges — What This File Depends On ({{ context.outgoingRelations.length }})</div>
+        <div class="fc-rel-row" *ngFor="let r of context.outgoingRelations.slice(0, 20)">
+          <span class="rel-dir out">OUT</span>
+          <span class="rel-node">{{ r.source }}</span>
+          <span class="rel-type">{{ r.type }}</span>
+          <span class="rel-node" [title]="r.targetFile">{{ r.target }}</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Recent Conversations / Edits to this File -->
+    <section class="fc-section" *ngIf="context.recentEdits.length">
+      <div class="fc-section-title">
+        <mat-icon>history</mat-icon> Recent Edits Across Conversations ({{ context.recentEdits.length }})
+      </div>
+      <div class="fc-edit-row" *ngFor="let e of context.recentEdits.slice(0, 15)">
+        <span class="edit-type">{{ e.diffType || 'edit' }}</span>
+        <span class="edit-stat">
+          <span class="add">+{{ e.linesAdded }}</span>
+          <span class="del">-{{ e.linesRemoved }}</span>
+        </span>
+        <a *ngIf="e.sessionId" [routerLink]="['/reviews', e.sessionId]" class="fc-link" [title]="e.sessionId">
+          {{ e.conversationTitle || (e.sessionId | slice:0:12) }}
+          <span *ngIf="e.conversationTitle" style="opacity:0.7"> #{{ e.sessionId | slice:0:8 }}</span>
+        </a>
+        <span class="edit-meta">{{ e.agent || e.source }}<ng-container *ngIf="e.model"> · {{ e.model }}</ng-container></span>
+        <span class="spacer"></span>
+        <span class="edit-time">{{ formatTime(e.timestamp) }}</span>
+      </div>
+    </section>
+  </ng-container>
+</div>

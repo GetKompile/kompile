@@ -1,6 +1,8 @@
 # App persona boundary
 
-The contract for splitting `kompile-app-main` into four classpath-isolated processes (`kompile-app-main :8080`, `kompile-app-chat :8081`, `kompile-app-crawl-manager :8082`, and `kompile-app-contextual-intelligence :8083`, alongside the zero-ML slim `kompile-app-chat-harness :8081`). Every `@RestController` / `@Controller` is assigned to exactly one web-layer module. The persona apps depend on a subset of those modules, so an endpoint a persona does not own is **not on its classpath** and returns 404 — process separation, not UI hiding.
+The contract for splitting `kompile-app-main` into classpath-isolated processes (`kompile-app-main :8080`, `kompile-app-chat :8081`, `kompile-app-crawl-manager :8082`, `kompile-app-contextual-intelligence :8083`, and the zero-ML/zero-JPA companions `kompile-app-chat-harness :8081` and `kompile-app-coding-tools :8084`). Every `@RestController` / `@Controller` is assigned to exactly one web-layer module. The persona apps depend on a subset of those modules, so an endpoint a persona does not own is **not on its classpath** and returns 404 — process separation, not UI hiding.
+
+> **Cross-app discovery, launching & MCP interop:** All isolated personas and standalone apps (including `kompile-model-staging :8090`) participate in one shared `/api/interop` topology and launch contract via `kompile-app-web-interop` (or `StagingInteropController`) backed by `AppInteropRegistry` in `kompile-cli-common`. See **[Kompile App Interop Framework](./app-interop-framework.md)** for the full developer guide.
 
 There is no Spring Security in `kompile-app-parent`, so this is the only isolation mechanism
 available. Anything mis-filed as end-user is genuinely reachable by end users.

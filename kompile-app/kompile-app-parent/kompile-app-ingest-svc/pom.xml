@@ -84,16 +84,6 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-mcp</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-crawl</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>ai.kompile</groupId>
             <artifactId>kompile-app-subprocess-common</artifactId>
             <version>${project.version}</version>
         </dependency>

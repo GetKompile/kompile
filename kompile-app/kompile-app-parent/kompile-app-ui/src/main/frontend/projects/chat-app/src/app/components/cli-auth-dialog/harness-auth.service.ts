@@ -224,6 +224,17 @@ export interface AuthActionResponse {
   error?: string;
 }
 
+export interface IntegrationTestResponse {
+  ok: boolean;
+  sourceType: string;
+  locator?: string;
+  exitCode: number;
+  summary?: string;
+  output?: string;
+  stderr?: string;
+  error?: string;
+}
+
 @Injectable({ providedIn: 'root' })
 export class HarnessAuthService extends BaseService {
   private readonly url = `${this.backendUrl}/agents/chat/auth`;
@@ -280,8 +291,17 @@ export class HarnessAuthService extends BaseService {
     manual?: boolean;
     enterpriseDomain?: string;
     gateway?: string;
+    scopes?: string;
   }): Observable<AuthLoginFlowSnapshot> {
     return this.http.post<AuthLoginFlowSnapshot>(`${this.url}/login/start`, options);
+  }
+
+  testIntegration(options: {
+    sourceType: string;
+    locator?: string;
+    maxDocuments?: number;
+  }): Observable<IntegrationTestResponse> {
+    return this.http.post<IntegrationTestResponse>(`${this.url}/test-integration`, options);
   }
 
   pollLogin(flowId: string): Observable<AuthLoginFlowSnapshot> {

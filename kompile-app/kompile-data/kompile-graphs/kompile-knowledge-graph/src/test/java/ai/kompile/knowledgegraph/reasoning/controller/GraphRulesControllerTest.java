@@ -18,8 +18,16 @@ package ai.kompile.knowledgegraph.reasoning.controller;
 import ai.kompile.core.graphrag.conformance.OntologyAxiom;
 import ai.kompile.core.graphrag.conformance.OntologyProjectionProvider;
 import ai.kompile.graph.reasoning.fol.Fact;
+import ai.kompile.graph.reasoning.psl.PslProgram;
 import ai.kompile.knowledgegraph.grounding.KbGroundingService;
+import ai.kompile.knowledgegraph.reasoning.CustomFolRuleService;
+import ai.kompile.knowledgegraph.reasoning.CustomFolRuleService.EntailmentSummary;
+import ai.kompile.knowledgegraph.reasoning.CustomFolRuleService.RulePreviewResult;
+import ai.kompile.knowledgegraph.reasoning.controller.GraphRulesController.CreateRuleRequest;
+import ai.kompile.knowledgegraph.reasoning.controller.GraphRulesController.PreviewRuleRequest;
 import ai.kompile.knowledgegraph.reasoning.controller.GraphRulesController.RuleDto;
+import ai.kompile.knowledgegraph.reasoning.controller.GraphRulesController.RunEntailmentRequest;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -288,5 +296,102 @@ class GraphRulesControllerTest {
         assertThat(binaryRule.head()).contains("derived_works_at");
         assertThat(binaryRule.weight()).isGreaterThan(0.0);
         assertThat(binaryRule.hard()).isFalse();
+    }
+
+    // ─── Custom FOL Rule Wizard: True Deductive Entailment + Probabilistic PSL ─
+
+    @Test
+    @DisplayName("createRule (ENTAILMENT_AND_PSL) stores hard true rule alongside PSL and runs normal deductive entailment")
+    void createRule_entailmentAndPsl_derivesTrueFactsAndInjectsHardPslRule(@TempDir Path tempDir) {
+        groundingService.assertFact(FACT_SHEET_ID, Fact.observed("works_at(alice, acme)", "test"));
+        groundingService.assertFact(FACT_SHEET_ID, Fact.observed("located_in(acme, tokyo)", "test"));
+
+        CustomFolRuleService customService = new CustomFolRuleService(tempDir);
+        GraphRulesController ctrl = new GraphRulesController(groundingService);
+        ctrl.customFolRuleService = customService;
+
+        // Preview first (must not mutate InferredFactStore)
+        ResponseEntity<?> previewResp = ctrl.previewRule(FACT_SHEET_ID,
+                new PreviewRuleRequest("ENTAILMENT_AND_PSL",
+                        "works_at(?X, ?Y) & located_in(?Y, ?Z) -> based_in(?X, ?Z)", null));
+        assertThat(previewResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        RulePreviewResult preview = (RulePreviewResult) previewResp.getBody();
+        assertThat(preview).isNotNull();
+        assertThat(preview.valid()).isTrue();
+        assertThat(preview.hard()).isTrue();
+        assertThat(preview.datalogEntailable()).isTrue();
+        assertThat(preview.previewEntailment().factsDerived()).isEqualTo(1);
+        assertThat(preview.previewEntailment().derivedFacts().get(0).atomKey())
+                .isEqualTo("based_in(alice, tokyo)");
+        assertThat(groundingService.getState(FACT_SHEET_ID).inferredFactStore().allLatest()).isEmpty();
+
+        // Save rule — runs deductive entailment immediately
+        ResponseEntity<?> createResp = ctrl.createRule(FACT_SHEET_ID,
+                new CreateRuleRequest("Employee city inference", "Derive city from employer",
+                        "ENTAILMENT_AND_PSL",
+                        "works_at(?X, ?Y) & located_in(?Y, ?Z) -> based_in(?X, ?Z)",
+                        null, true, false));
+        assertThat(createResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) createResp.getBody();
+        RuleDto created = (RuleDto) body.get("rule");
+        EntailmentSummary summary = (EntailmentSummary) body.get("entailment");
+
+        assertThat(created.kind()).isEqualTo("CUSTOM_FOL");
+        assertThat(created.hard()).isTrue();
+        assertThat(created.deletable()).isTrue();
+        assertThat(summary.factsDerived()).isEqualTo(1);
+
+        // Derived deductive fact is materialized as TRUE (1.0) in InferredFactStore & FactStore
+        var derivedFact = groundingService.getState(FACT_SHEET_ID)
+                .inferredFactStore().latest("based_in(alice, tokyo)");
+        assertThat(derivedFact).isPresent();
+        assertThat(derivedFact.get().value()).isEqualTo(1.0);
+        assertThat(groundingService.getState(FACT_SHEET_ID).factStore().factFor("based_in(alice, tokyo)")).isPresent();
+
+        // GET /rules returns BOTH PSL rules AND the new CUSTOM_FOL rule
+        List<RuleDto> allRules = ctrl.getRules(FACT_SHEET_ID).getBody();
+        assertThat(allRules).anyMatch(r -> "PSL".equals(r.kind()));
+        assertThat(allRules).anyMatch(r -> "CUSTOM_FOL".equals(r.kind()) && r.hard());
+
+        // Injecting into a PSL program adds it as a HARD rule in addition to existing rules
+        PslProgram program = new PslProgram();
+        int injected = customService.injectIntoPslProgram(FACT_SHEET_ID, program);
+        assertThat(injected).isEqualTo(1);
+        assertThat(program.rules().get(0).hard()).isTrue();
+
+        // Delete removes the custom rule cleanly
+        ResponseEntity<?> delResp = ctrl.deleteRule(FACT_SHEET_ID, created.id());
+        assertThat(delResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(customService.listRules(FACT_SHEET_ID)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("createRule (PROBABILISTIC) stores weighted soft rule (CUSTOM_PSL) alongside deductive rules")
+    void createRule_probabilistic_storesWeightedSoftRule(@TempDir Path tempDir) {
+        groundingService.assertFact(FACT_SHEET_ID, Fact.observed("knows(alice, bob)", "test"));
+
+        CustomFolRuleService customService = new CustomFolRuleService(tempDir);
+        GraphRulesController ctrl = new GraphRulesController(groundingService);
+        ctrl.customFolRuleService = customService;
+
+        ResponseEntity<?> createResp = ctrl.createRule(FACT_SHEET_ID,
+                new CreateRuleRequest("Soft trust propagation", "Probabilistic trust",
+                        "PROBABILISTIC",
+                        "knows(X, Y) -> trusts(X, Y)",
+                        2.5, true, false));
+        assertThat(createResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> body = (Map<String, Object>) createResp.getBody();
+        RuleDto created = (RuleDto) body.get("rule");
+
+        assertThat(created.kind()).isEqualTo("CUSTOM_PSL");
+        assertThat(created.hard()).isFalse();
+        assertThat(created.weight()).isEqualTo(2.5);
+        assertThat(created.mode()).isEqualTo("PROBABILISTIC");
+
+        // Running entailment endpoint succeeds cleanly with 0 deductive rules
+        ResponseEntity<?> entailResp = ctrl.runEntailment(FACT_SHEET_ID, new RunEntailmentRequest(false));
+        assertThat(entailResp.getStatusCode()).isEqualTo(HttpStatus.OK);
     }
 }

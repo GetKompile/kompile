@@ -23,12 +23,14 @@ import ai.kompile.channel.api.TelegramPairingView;
 import ai.kompile.channel.api.TelegramWebhookInfoView;
 import ai.kompile.cli.common.auth.IntegrationAdminCredential;
 import ai.kompile.cli.common.http.KompileHttpClient;
+import ai.kompile.cli.common.routing.WebHarnessLauncher;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.net.ConnectException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -37,30 +39,46 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 
-/** Typed authenticated client for the admin-owned channel integration control plane. */
+/**
+ * Typed authenticated client for the channel integration control plane.
+ * Targets the admin server (:8080) by default and automatically falls back to a running
+ * slim Web Chat Harness (:8081) when no explicit URL is pinned and admin is not running.
+ */
 public final class ChannelControlPlaneClient {
 
     static final String ROOT = "/api/channel-integrations";
 
     private final KompileHttpClient routes;
+    private final boolean pinned;
     private final HttpClient transport;
     private final ObjectMapper mapper;
     private final String adminToken;
+    private volatile String activeFallbackBaseUrl;
 
     ChannelControlPlaneClient(KompileHttpClient routes) throws IOException {
-        this(routes, IntegrationAdminCredential.loadFor(URI.create(routes.urlFor(ROOT))));
+        this(routes, IntegrationAdminCredential.loadFor(URI.create(routes.urlFor(ROOT))), false);
     }
 
-    /** Routed by default; an explicit URL pins the admin control plane. */
+    /** Routed by default; an explicit URL pins the channel control plane. */
     public ChannelControlPlaneClient(String baseUrl) throws IOException {
         this(baseUrl == null || baseUrl.isBlank()
-                ? KompileHttpClient.routed()
-                : new KompileHttpClient(baseUrl));
+                        ? KompileHttpClient.routed()
+                        : new KompileHttpClient(baseUrl),
+                IntegrationAdminCredential.loadFor(URI.create(
+                        (baseUrl == null || baseUrl.isBlank()
+                                ? KompileHttpClient.routed()
+                                : new KompileHttpClient(baseUrl)).urlFor(ROOT))),
+                baseUrl != null && !baseUrl.isBlank());
     }
 
     ChannelControlPlaneClient(KompileHttpClient routes, String adminToken) {
+        this(routes, adminToken, true);
+    }
+
+    private ChannelControlPlaneClient(KompileHttpClient routes, String adminToken, boolean pinned) {
         this.routes = routes;
         this.adminToken = adminToken;
+        this.pinned = pinned;
         this.mapper = JsonUtils.standardMapper();
         this.transport = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
@@ -191,11 +209,39 @@ public final class ChannelControlPlaneClient {
 
     private String exchange(String method, String path, Object body)
             throws IOException, InterruptedException {
-        URI uri = URI.create(routes.urlFor(path));
+        URI primaryUri = activeFallbackBaseUrl != null
+                ? URI.create(activeFallbackBaseUrl + path)
+                : URI.create(routes.urlFor(path));
+        try {
+            return sendExchange(primaryUri, method, body);
+        } catch (ConnectException connectError) {
+            if (pinned || activeFallbackBaseUrl != null) {
+                throw connectError;
+            }
+            String harnessUrl = WebHarnessLauncher.discoverLiveUrl();
+            if (harnessUrl == null || harnessUrl.isBlank()) {
+                throw connectError;
+            }
+            String normalized = harnessUrl.endsWith("/")
+                    ? harnessUrl.substring(0, harnessUrl.length() - 1)
+                    : harnessUrl;
+            URI fallbackUri = URI.create(normalized + path);
+            if (fallbackUri.equals(primaryUri)) {
+                throw connectError;
+            }
+            String result = sendExchange(fallbackUri, method, body);
+            this.activeFallbackBaseUrl = normalized;
+            return result;
+        }
+    }
+
+    private String sendExchange(URI uri, String method, Object body)
+            throws IOException, InterruptedException {
         requireSecure(uri);
         if (adminToken == null || adminToken.isBlank()) {
             throw new IllegalStateException(
-                    "Channel administration token is unavailable. Start the admin process locally or set "
+                    "Channel administration token is unavailable. Start the admin console or Web Chat Harness "
+                            + "(`kompile chat --web`) locally, or set "
                             + ChannelControlHeaders.TOKEN_ENVIRONMENT + ".");
         }
 

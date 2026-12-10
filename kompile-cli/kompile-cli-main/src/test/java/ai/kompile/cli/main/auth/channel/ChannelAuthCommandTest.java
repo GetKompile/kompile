@@ -8,6 +8,10 @@ package ai.kompile.cli.main.auth.channel;
 import org.junit.jupiter.api.Test;
 import picocli.CommandLine;
 
+import java.util.List;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -25,7 +29,7 @@ class ChannelAuthCommandTest {
         assertTrue(command.getSubcommands().containsKey("auth-status"));
         assertTrue(command.getSubcommands().containsKey("telegram"));
         CommandLine telegram = command.getSubcommands().get("telegram");
-        assertTrue(telegram.getSubcommands().keySet().containsAll(java.util.Set.of(
+        assertTrue(telegram.getSubcommands().keySet().containsAll(Set.of(
                 "pair", "status", "approve", "cancel", "diagnostics", "webhook",
                 "delete-webhook")));
 
@@ -39,5 +43,14 @@ class ChannelAuthCommandTest {
         ChannelAuthCommand.Login login =
                 (ChannelAuthCommand.Login) interactiveLogin.subcommand().commandSpec().userObject();
         assertNull(login.providerId);
+
+        assertTrue(command.getSubcommands().containsKey("serve"));
+        CommandLine.ParseResult serveParsed = command.parseArgs(
+                "serve", "--webhook-port", "8089", "--webhook-host", "0.0.0.0", "whatsapp");
+        ChannelAuthCommand.Serve serve =
+                (ChannelAuthCommand.Serve) serveParsed.subcommand().commandSpec().userObject();
+        assertEquals(8089, serve.webhookPort);
+        assertEquals("0.0.0.0", serve.webhookHost);
+        assertEquals(List.of("whatsapp"), serve.names);
     }
 }

@@ -18,6 +18,7 @@ package ai.kompile.loader.gdrive;
 
 import ai.kompile.core.loaders.DocumentLoader;
 import ai.kompile.core.loaders.DocumentSourceDescriptor;
+import ai.kompile.core.loaders.FileDownloadingLoader;
 import ai.kompile.oauth.service.OAuthConnectionService;
 import com.fasterxml.jackson.databind.JsonNode;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -44,9 +45,12 @@ import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Document loader for ingesting files from Google Drive.
@@ -68,7 +72,7 @@ import java.util.function.Consumer;
  * </ul>
  */
 @Component
-public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.loaders.FileDownloadingLoader {
+public class GoogleDriveLoaderImpl implements DocumentLoader, FileDownloadingLoader {
 
     private static final Logger logger = LoggerFactory.getLogger(GoogleDriveLoaderImpl.class);
 
@@ -81,6 +85,12 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
     private static final String FOLDER_MIME = "application/vnd.google-apps.folder";
     private static final String LIST_FIELDS = "nextPageToken,files(id,mimeType)";
     private static final int DEFAULT_MAX_FOLDER_FILES = 500;
+    private static final Pattern FOLDER_URL_PATTERN =
+            Pattern.compile("(?i)drive\\.google\\.com/(?:drive/(?:u/[0-9]+/)?)?folders/([A-Za-z0-9_-]+)");
+    private static final Pattern FILE_URL_PATTERN =
+            Pattern.compile("(?i)(?:drive|docs)\\.google\\.com/(?:(?:file|document|spreadsheets|presentation|drawings)/d/|open\\?id=)([A-Za-z0-9_-]+)");
+    private static final Pattern QUERY_ID_PATTERN =
+            Pattern.compile("(?i)[?&]id=([A-Za-z0-9_-]+)");
 
     /** Drive API base; overridable for tests. */
     protected String apiBase() {
@@ -141,17 +151,9 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
                     "No Google OAuth access token available. Connect the 'google' provider via the OAuth connections UI "
                             + "or pass metadata.accessToken.");
         }
-        List<String> fileIds = resolveFileIds(sourceDescriptor);
+        List<String> fileIds = resolveTargetFileIds(sourceDescriptor, accessToken);
         if (fileIds.isEmpty()) {
-            String folderId = metadataString(sourceDescriptor, "folderId");
-            if (folderId != null) {
-                fileIds = listFolderFileIds(folderId, accessToken, sourceDescriptor);
-            }
-        }
-        if (fileIds.isEmpty()) {
-            throw new IllegalArgumentException(
-                    "No Google Drive file ids provided. Set pathOrUrl or metadata.fileIds to a "
-                            + "comma-separated list, or metadata.folderId to load a folder's files.");
+            return List.of();
         }
         Files.createDirectories(destination);
         List<Path> written = new ArrayList<>();
@@ -159,7 +161,7 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
         String firstFailureId = null;
         for (String fileId : fileIds) {
             try {
-                Path file = downloadOriginal(fileId, accessToken, destination);
+                Path file = downloadOriginal(fileId, accessToken, destination, warnings);
                 if (file != null) {
                     written.add(file);
                 }
@@ -182,11 +184,12 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
     }
 
     /** Downloads one file as original bytes; Workspace docs export to PDF. */
-    private Path downloadOriginal(String fileId, String accessToken, Path destination)
+    private Path downloadOriginal(
+            String fileId, String accessToken, Path destination, Consumer<String> warnings)
             throws Exception {
         JsonNode meta = fetchFileMetadata(fileId, accessToken);
         if (meta == null) {
-            return null;
+            throw new IOException("Google Drive file metadata lookup failed for " + fileId);
         }
         String name = meta.path("name").asText(fileId);
         String mimeType = meta.path("mimeType").asText("application/octet-stream");
@@ -194,14 +197,24 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
         URI uri;
         String extension;
         if (mimeType.startsWith(GOOGLE_DOC_MIME_PREFIX)) {
+            if (chooseExportMimeType(mimeType) == null) {
+                String message = "Skipping non-exportable Google Workspace item '" + name
+                        + "' (" + mimeType + ")";
+                logger.info(message);
+                if (warnings != null) warnings.accept(message);
+                return null;
+            }
+            String exportMime = "application/vnd.google-apps.drawing".equals(mimeType)
+                    ? "image/png" : "application/pdf";
             uri = URI.create(apiBase() + "/files/"
                     + URLEncoder.encode(fileId, StandardCharsets.UTF_8)
                     + "/export?mimeType="
-                    + URLEncoder.encode("application/pdf", StandardCharsets.UTF_8));
-            extension = ".pdf";
+                    + URLEncoder.encode(exportMime, StandardCharsets.UTF_8));
+            extension = "image/png".equals(exportMime) ? ".png" : ".pdf";
         } else {
             uri = URI.create(apiBase() + "/files/"
-                    + URLEncoder.encode(fileId, StandardCharsets.UTF_8) + "?alt=media");
+                    + URLEncoder.encode(fileId, StandardCharsets.UTF_8)
+                    + "?alt=media&supportsAllDrives=true");
             extension = extensionForName(name);
         }
         HttpRequest request = HttpRequest.newBuilder(uri)
@@ -211,8 +224,8 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
                 .build();
         HttpResponse<byte[]> response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
         if (response.statusCode() / 100 != 2) {
-            logger.warn("Google Drive download failed for {}: HTTP {}", fileId, response.statusCode());
-            return null;
+            throw new IOException("Google Drive download failed for " + name + " (" + fileId
+                    + "): HTTP " + response.statusCode());
         }
         Path target = uniqueDestination(destination, name, extension);
         Files.write(target, response.body() == null ? new byte[0] : response.body());
@@ -249,17 +262,9 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
                             + "or pass metadata.accessToken.");
         }
 
-        List<String> fileIds = resolveFileIds(sourceDescriptor);
+        List<String> fileIds = resolveTargetFileIds(sourceDescriptor, accessToken);
         if (fileIds.isEmpty()) {
-            String folderId = metadataString(sourceDescriptor, "folderId");
-            if (folderId != null) {
-                fileIds = listFolderFileIds(folderId, accessToken, sourceDescriptor);
-            }
-        }
-        if (fileIds.isEmpty()) {
-            throw new IllegalArgumentException(
-                    "No Google Drive file ids provided. Set pathOrUrl or metadata.fileIds to a "
-                            + "comma-separated list, or metadata.folderId to load a folder's files.");
+            return List.of();
         }
 
         List<Document> documents = new ArrayList<>();
@@ -325,7 +330,8 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
 
     private JsonNode fetchFileMetadata(String fileId, String accessToken) throws Exception {
         String url = apiBase() + "/files/" + URLEncoder.encode(fileId, StandardCharsets.UTF_8)
-                + "?fields=" + URLEncoder.encode(FILE_FIELDS, StandardCharsets.UTF_8);
+                + "?fields=" + URLEncoder.encode(FILE_FIELDS, StandardCharsets.UTF_8)
+                + "&supportsAllDrives=true";
         HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofSeconds(30))
                 .header("Authorization", "Bearer " + accessToken)
@@ -357,7 +363,7 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
 
     private String downloadBinaryAsText(String fileId, String accessToken) throws Exception {
         String url = apiBase() + "/files/" + URLEncoder.encode(fileId, StandardCharsets.UTF_8)
-                + "?alt=media";
+                + "?alt=media&supportsAllDrives=true";
         HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofMinutes(2))
                 .header("Authorization", "Bearer " + accessToken)
@@ -407,6 +413,39 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
         return null;
     }
 
+    private List<String> resolveTargetFileIds(
+            DocumentSourceDescriptor sourceDescriptor, String accessToken) throws Exception {
+        List<String> explicit = resolveFileIds(sourceDescriptor);
+        if (!explicit.isEmpty()) {
+            return explicit;
+        }
+        String folderId = resolveFolderId(sourceDescriptor);
+        if (folderId != null) {
+            return listFolderFileIds(folderId, accessToken, sourceDescriptor);
+        }
+        return listFolderFileIds("root", accessToken, sourceDescriptor);
+    }
+
+    private String resolveFolderId(DocumentSourceDescriptor sourceDescriptor) {
+        String rawFolder = metadataString(sourceDescriptor, "folderId");
+        if (rawFolder != null) {
+            return normalizeFolderId(rawFolder);
+        }
+        String path = sourceDescriptor.getPathOrUrl();
+        if (path == null || path.isBlank()) {
+            return null;
+        }
+        String trimmed = path.trim();
+        if (isRootAlias(trimmed)) {
+            return "root";
+        }
+        Matcher folderMatcher = FOLDER_URL_PATTERN.matcher(trimmed);
+        if (folderMatcher.find()) {
+            return folderMatcher.group(1);
+        }
+        return null;
+    }
+
     private List<String> resolveFileIds(DocumentSourceDescriptor sourceDescriptor) {
         Map<String, Object> metadata = sourceDescriptor.getMetadata();
         if (metadata != null) {
@@ -415,9 +454,9 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
                 List<String> ids = new ArrayList<>(list.size());
                 for (Object item : list) {
                     if (item != null) {
-                        String s = item.toString().trim();
-                        if (!s.isEmpty()) {
-                            ids.add(s);
+                        String id = extractDriveId(item.toString());
+                        if (!id.isEmpty()) {
+                            ids.add(id);
                         }
                     }
                 }
@@ -429,10 +468,38 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
             }
         }
         String path = sourceDescriptor.getPathOrUrl();
-        if (path != null && !path.isEmpty()) {
-            return splitIds(path);
+        if (path != null && !path.isBlank()) {
+            String trimmed = path.trim();
+            if (isRootAlias(trimmed) || FOLDER_URL_PATTERN.matcher(trimmed).find()) {
+                return List.of();
+            }
+            return splitIds(trimmed);
         }
         return List.of();
+    }
+
+    static String extractDriveId(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "";
+        Matcher folder = FOLDER_URL_PATTERN.matcher(trimmed);
+        if (folder.find()) return folder.group(1);
+        Matcher file = FILE_URL_PATTERN.matcher(trimmed);
+        if (file.find()) return file.group(1);
+        Matcher query = QUERY_ID_PATTERN.matcher(trimmed);
+        if (query.find()) return query.group(1);
+        return trimmed;
+    }
+
+    private static String normalizeFolderId(String raw) {
+        String id = extractDriveId(raw);
+        return isRootAlias(id) ? "root" : id;
+    }
+
+    private static boolean isRootAlias(String value) {
+        if (value == null) return false;
+        String lower = value.trim().toLowerCase(Locale.ROOT);
+        return "root".equals(lower) || "my-drive".equals(lower) || "mydrive".equals(lower);
     }
 
     private String metadataString(DocumentSourceDescriptor sourceDescriptor, String key) {
@@ -459,8 +526,18 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
         boolean recursive = false;
         Map<String, Object> metadata = sourceDescriptor.getMetadata();
         if (metadata != null) {
-            if (metadata.get("maxFiles") instanceof Number number && number.intValue() > 0) {
+            Object rawMaxFiles = metadata.get("maxFiles");
+            if (rawMaxFiles instanceof Number number && number.intValue() > 0) {
                 maxFiles = number.intValue();
+            } else if (rawMaxFiles != null) {
+                try {
+                    int parsed = Integer.parseInt(rawMaxFiles.toString().trim());
+                    if (parsed > 0) {
+                        maxFiles = parsed;
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Retain default cap on non-numeric value.
+                }
             }
             Object rawRecursive = metadata.get("recursive");
             if (rawRecursive instanceof Boolean flag) {
@@ -485,6 +562,7 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
                                 "'" + currentFolder.replace("'", "\\'") + "' in parents and trashed=false",
                                 StandardCharsets.UTF_8))
                         .append("&fields=").append(URLEncoder.encode(LIST_FIELDS, StandardCharsets.UTF_8))
+                        .append("&supportsAllDrives=true&includeItemsFromAllDrives=true")
                         .append("&pageSize=200");
                 if (pageToken != null) {
                     url.append("&pageToken=")
@@ -528,9 +606,9 @@ public class GoogleDriveLoaderImpl implements DocumentLoader, ai.kompile.core.lo
     private List<String> splitIds(String commaSeparated) {
         List<String> ids = new ArrayList<>();
         for (String piece : Arrays.asList(commaSeparated.split(","))) {
-            String trimmed = piece.trim();
-            if (!trimmed.isEmpty()) {
-                ids.add(trimmed);
+            String id = extractDriveId(piece);
+            if (!id.isEmpty()) {
+                ids.add(id);
             }
         }
         return ids;

@@ -10,7 +10,9 @@
 package ai.kompile.app.web.controllers;
 
 import ai.kompile.cli.common.routing.CompanionModuleDetector;
+import ai.kompile.cli.common.routing.WebHarnessLauncher;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
 
 import java.util.Map;
 
@@ -74,5 +76,35 @@ class HarnessModuleDetectionControllersTest {
         assertEquals(Boolean.TRUE, depRunning.get("reachable"));
         assertEquals(200, depRunning.get("statusCode"));
         assertEquals("http://localhost:8083", depRunning.get("endpointUrl"));
+    }
+
+    @Test
+    void launchCompanionEndpointStartsSupportedModulesAndRejectsUnknown() {
+        var installedStopped = new CompanionModuleDetector.Status(
+                true, false, null, CompanionModuleDetector.Source.NONE, true);
+        var controller = new HarnessFrontendConfigController(
+                () -> installedStopped,
+                (module, timeout) -> CompanionModuleDetector.CONTEXTUAL_INTELLIGENCE_MODULE.equals(module)
+                        ? WebHarnessLauncher.CompanionLaunchResult.running(module, "http://localhost:8083", true)
+                        : WebHarnessLauncher.CompanionLaunchResult.failure(module, "not installed"));
+
+        var ciResp = controller.launchCompanion("contextual-intelligence");
+        assertEquals(HttpStatus.OK, ciResp.getStatusCode());
+        assertNotNull(ciResp.getBody());
+        assertEquals(Boolean.TRUE, ciResp.getBody().get("ok"));
+        assertEquals(Boolean.TRUE, ciResp.getBody().get("started"));
+        assertEquals("http://localhost:8083", ciResp.getBody().get("url"));
+        assertEquals("http://localhost:8083", ciResp.getBody().get("contextualIntelligenceUrl"));
+
+        var ctResp = controller.launchCompanion("coding-tools");
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, ctResp.getStatusCode());
+        assertNotNull(ctResp.getBody());
+        assertEquals(Boolean.FALSE, ctResp.getBody().get("ok"));
+        assertEquals("not installed", ctResp.getBody().get("error"));
+
+        var badResp = controller.launchCompanion("unknown-module");
+        assertEquals(HttpStatus.BAD_REQUEST, badResp.getStatusCode());
+        assertNotNull(badResp.getBody());
+        assertEquals(Boolean.FALSE, badResp.getBody().get("ok"));
     }
 }

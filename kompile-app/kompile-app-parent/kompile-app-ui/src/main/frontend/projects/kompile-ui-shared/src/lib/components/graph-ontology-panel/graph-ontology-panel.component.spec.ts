@@ -81,11 +81,14 @@ describe('GraphOntologyPanelComponent', () => {
     ontologyServiceSpy = jasmine.createSpyObj('GraphOntologyService', [
       'conformance', 'bind', 'unbind', 'owl', 'classify', 'classifyOwlOnly', 'induceTypes', 'entitiesByType'
     ]);
-    processEngineSpy   = jasmine.createSpyObj('ProcessEngineService', ['listOntologies', 'deriveOntology']);
+    processEngineSpy   = jasmine.createSpyObj('ProcessEngineService', [
+      'listOntologies', 'deriveOntology', 'createOntology', 'getOntology', 'updateOntology', 'validateData'
+    ]);
     snackBarSpy        = jasmine.createSpyObj('MatSnackBar', ['open']);
 
     // Default happy-path returns
     ontologyServiceSpy.conformance.and.returnValue(of(makeReport()));
+    ontologyServiceSpy.bind.and.returnValue(of({ factSheetId: 1, descriptorNodeId: 'd1', ontologySchemaId: 'ont-1', ontologyVersion: 1 }));
     ontologyServiceSpy.owl.and.returnValue(of(makeOwlStatus()));
     ontologyServiceSpy.entitiesByType.and.returnValue(of({
       factSheetId: 1,
@@ -131,6 +134,10 @@ describe('GraphOntologyPanelComponent', () => {
       version: 1,
     }));
     processEngineSpy.listOntologies.and.returnValue(of([]));
+    processEngineSpy.createOntology.and.returnValue(of({ id: 'ont-new', name: 'Saved Schema', version: 1, entityTypes: [] }));
+    processEngineSpy.getOntology.and.returnValue(of({ id: 'ont-1', name: 'Test Ontology', version: 1, entityTypes: [{ name: 'Person', fields: [{ name: 'name', type: 'STRING', required: true }] }], relationshipTypes: [] }));
+    processEngineSpy.updateOntology.and.returnValue(of({ id: 'ont-1', name: 'Test Ontology', version: 2, entityTypes: [{ name: 'Person', fields: [] }, { name: 'Vendor', fields: [] }], relationshipTypes: [] }));
+    processEngineSpy.validateData.and.returnValue(of([]));
 
     await TestBed.configureTestingModule({
       imports: [GraphOntologyPanelComponent, NoopAnimationsModule],
@@ -170,7 +177,7 @@ describe('GraphOntologyPanelComponent', () => {
     fixture.detectChanges();
     component.factSheetId = 5;
     component.ngOnChanges({ factSheetId: { currentValue: 5, previousValue: null, isFirstChange: () => false, firstChange: false } });
-    expect(ontologyServiceSpy.conformance).toHaveBeenCalledWith(5);
+      expect(ontologyServiceSpy.conformance).toHaveBeenCalledWith(5, false);
   });
 
   // ── pct helper ────────────────────────────────────────────────────────────
@@ -305,8 +312,8 @@ describe('GraphOntologyPanelComponent', () => {
       tick();
 
       expect(ontologyServiceSpy.classify).toHaveBeenCalledWith(3);
-      expect(ontologyServiceSpy.conformance).toHaveBeenCalledWith(3);
-      expect(ontologyServiceSpy.owl).toHaveBeenCalledWith(3);
+      expect(ontologyServiceSpy.conformance).toHaveBeenCalledWith(3, true);
+      expect(ontologyServiceSpy.owl).toHaveBeenCalledWith(3, true);
       expect(component.classifying).toBeFalse();
     }));
 
@@ -320,8 +327,8 @@ describe('GraphOntologyPanelComponent', () => {
 
       expect(ontologyServiceSpy.classifyOwlOnly).toHaveBeenCalledWith(3);
       expect(ontologyServiceSpy.induceTypes).not.toHaveBeenCalled();
-      expect(ontologyServiceSpy.conformance).toHaveBeenCalledWith(3);
-      expect(ontologyServiceSpy.owl).toHaveBeenCalledWith(3);
+      expect(ontologyServiceSpy.conformance).toHaveBeenCalledWith(3, true);
+      expect(ontologyServiceSpy.owl).toHaveBeenCalledWith(3, true);
       expect(component.owlClassifying).toBeFalse();
     }));
 
@@ -505,6 +512,60 @@ describe('GraphOntologyPanelComponent', () => {
       // Clicking the same class collapses the lookup drawer
       component.inspectSchemaClass('Person');
       expect(component.inspectedClass).toBeNull();
+    }));
+  });
+
+  describe('linear workflow: save draft, quick-add types, and sample validation', () => {
+    it('saves a derived draft and activates it on the current graph in one click', fakeAsync(() => {
+      component.factSheetId = 7;
+      component.derivedDraft = { name: 'Derived Schema', entityTypes: [{ name: 'Vendor', fields: [] }] };
+
+      component.saveDraft(true);
+      tick();
+
+      expect(processEngineSpy.createOntology).toHaveBeenCalled();
+      expect(ontologyServiceSpy.bind).toHaveBeenCalledWith(7, 'ont-new', 1);
+      expect(component.derivedDraft).toBeNull();
+      expect(component.selectedOntologyId).toBe('ont-new');
+    }));
+
+    it('adds a new entity type inline to the active schema and rebinds the new version', fakeAsync(() => {
+      component.factSheetId = 7;
+      component.report = makeReport({ ontologyBound: true, ontologyId: 'ont-1', ontologyVersion: 1 });
+      component.quickTypeName = 'Vendor';
+      component.quickTypeParent = 'Organization';
+
+      component.addQuickEntityType();
+      tick();
+
+      expect(processEngineSpy.updateOntology).toHaveBeenCalledWith(
+        'ont-1',
+        jasmine.objectContaining({
+          entityTypes: jasmine.arrayContaining([
+            jasmine.objectContaining({ name: 'Vendor', parentType: 'Organization' })
+          ])
+        })
+      );
+      expect(ontologyServiceSpy.bind).toHaveBeenCalledWith(7, 'ont-1', 2);
+      expect(component.quickTypeName).toBe('');
+    }));
+
+    it('validates a sample entity payload against the bound schema rules', fakeAsync(() => {
+      component.boundSchema = {
+        id: 'ont-1',
+        name: 'Test Ontology',
+        version: 1,
+        entityTypes: [{ name: 'Person', fields: [{ name: 'name', type: 'STRING', required: true }] }]
+      };
+      component.onSelectTestEntityType('Person');
+      component.testFieldValues['name'] = 'Ada';
+
+      component.runSampleValidation();
+      tick();
+
+      expect(processEngineSpy.validateData).toHaveBeenCalledWith('ont-1', 'Person', 1, { name: 'Ada' });
+      expect(component.testValidationChecked).toBeTrue();
+      expect(component.testValidationResults.length).toBe(0);
     }));
   });
 });

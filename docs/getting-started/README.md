@@ -3,7 +3,7 @@
 Kompile is a **federated agent runtime** you can start in a single folder and scale across machines, AI providers, and messy data sources. Teams use it for two core jobs:
 
 - **[24/7 Software Factories](./software-factories.md)** — coordinate a wide variety of agents across developer machines and build boxes to serve an engineering team continuously, using built-in tools to control execution, review code, and ship faster.
-- **[Large-Scale Data Wrangling & Large-SKU Logistics](./data-wrangling-and-logistics.md)** — connect agents across messy spreadsheets, supplier PDFs, ERP exports, and enterprise docs, sort through ambiguous or overlapping types, run multi-hop reasoning, and leave inspectable reasoning traces so every agent shows its references.
+- **[Large-Scale Data Wrangling & High-Volume Catalogs](./data-wrangling-and-logistics.md)** — connect agents across messy product catalogs, merchant feeds, supplier spreadsheets, PIM/ERP exports, and PDFs (e-commerce, marketplaces, logistics, procurement, and similar item-heavy datasets), sort through ambiguous or overlapping types, run multi-hop reasoning, and leave inspectable reasoning traces so every agent shows its references.
 
 This guide follows the natural progression: from your first session in a folder, to tailoring guardrails and wrangling messy data into a reasoned knowledge graph, to running 24/7 across long sessions and multiple federated machines.
 
@@ -90,7 +90,7 @@ kompile install local-runtime
 Everything stays under `my-project/data/crawls/` and works in both `kompile chat` / `kompile chat --web` and `kompile mcp-stdio`:
 
 - **Local hybrid search (RAG)**: `crawl_documents` and `crawl_source` parse and index 18+ formats (PDF, Office, Markdown, HTML, etc.) using local keyword (BM25) + dense vector search (`rag_search` / `knowledge_search`).
-- **Portable `.kgraph` knowledge graphs, type sorting & reasoning traces**: Plain vector search finds passages that *sound* similar to a question, but breaks down on messy operational datasets — such as **large-SKU logistics**, supplier spreadsheets, and compliance PDFs — where product types are ambiguous or overlapping and answers require multi-hop reasoning. Crawling with `local-runtime` extracts named **entities** (SKUs, suppliers, warehouses, services, people) and typed **relationships** into a **`.kgraph` file** — a self-contained, portable archive storing entities, relationships, source excerpts, type schemas/fuzzy memberships, embeddings, and reasoning models right in your folder. Agents use [Ontologies, Type Schemas & Fuzzy Types](../concepts/ontologies-and-type-schemas.md) to reconcile ambiguous types, `ask_graph_query` / `ask_graph_verify` / `graph_reason` to run multi-hop reasoning, and [Reasoning Traces](../concepts/reasoning-traces.md) (`ask_graph_explain`) to examine the proof chain and show exact source references. *(See **[Data Wrangling & SKU Logistics](./data-wrangling-and-logistics.md)**, **[Knowledge Graphs & Grounded Reasoning](../concepts/graphs-and-reasoning.md)**, and **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs](./pdf-crawl-graph-walkthrough.md)**.)*
+- **Portable `.kgraph` knowledge graphs, type sorting & reasoning traces**: Plain vector search finds passages that *sound* similar to a question, but breaks down on high-volume messy datasets — such as **e-commerce catalogs, marketplaces, logistics, procurement, and large-SKU feeds** — where item types are ambiguous or overlapping and answers require multi-hop reasoning. Crawling with `local-runtime` extracts named **entities** (products, SKUs, bundles, merchants, suppliers, warehouses, services, people) and typed **relationships** into a **`.kgraph` file** — a self-contained, portable archive storing entities, relationships, source excerpts, type schemas/fuzzy memberships, embeddings, and reasoning models right in your folder. Agents use [Ontologies, Type Schemas & Fuzzy Types](../concepts/ontologies-and-type-schemas.md) to reconcile ambiguous types, `ask_graph_query` / `ask_graph_verify` / `graph_reason` to run multi-hop reasoning, and [Reasoning Traces](../concepts/reasoning-traces.md) (`ask_graph_explain`) to examine the proof chain and show exact source references. *(See **[Data Wrangling & Messy Catalogs](./data-wrangling-and-logistics.md)**, **[Knowledge Graphs & Grounded Reasoning](../concepts/graphs-and-reasoning.md)**, and **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs](./pdf-crawl-graph-walkthrough.md)**.)*
 - **Local LLMs**: Download GGUF models from HuggingFace and serve them locally with `kompile local-models` (`--provider kompile-local`). See **[Local Models & `local-runtime`](/local-models/)**.
 
 ---
@@ -114,7 +114,7 @@ You do **not** need a heavy central server just to coordinate agents across lapt
 - **Direct encrypted machine pairing (`kompile peer`)**: Pair laptops, CI/build hosts, and GPU workstations over pinned TLS (`kompile peer`) with no central cloud server. From one machine, agents can search and read **memories, transcripts, skills, and files** on a paired peer without copying everything locally — and call local models hosted on a team workstation.
 - **Unified sources (`/sources`)**: Register paired peers, S3/R2 `/blob-store` archives, shared folders (NFS/SMB), GitHub Releases, external agent CLIs, and enterprise connectors (ERP, Drive, Slack, Jira, Confluence, Email) in one place so every federated agent shares the same team skills, memories, and portable `.kgraph` knowledge bases.
 
-Follow **[24/7 Software Factories](./software-factories.md)** for team engineering setup, **[Data Wrangling & SKU Logistics](./data-wrangling-and-logistics.md)** for multi-system data pipelines, or **[Walkthrough: Connecting Peers & Remote Storage](./peer-walkthroughs.md)** for step-by-step machine pairing (and see **[Peers & Sources](../concepts/peers-and-sources.md)**).
+Follow **[24/7 Software Factories](./software-factories.md)** for team engineering setup, **[Data Wrangling & Messy Catalogs](./data-wrangling-and-logistics.md)** for multi-system data pipelines, or **[Walkthrough: Connecting Peers & Remote Storage](./peer-walkthroughs.md)** for step-by-step machine pairing (and see **[Peers & Sources](../concepts/peers-and-sources.md)**).
 
 ---
 
@@ -123,13 +123,15 @@ Follow **[24/7 Software Factories](./software-factories.md)** for team engineeri
 | Order | Page | What you'll learn |
 |---|---|---|
 | **1** | **[24/7 Software Factories](./software-factories.md)** | Run a wide variety of agents across machines to serve a team 24/7, control execution, review code, and ship faster |
-| **2** | **[Data Wrangling & SKU Logistics](./data-wrangling-and-logistics.md)** | Wrangle messy data across systems, sort ambiguous types, run multi-hop reasoning, and examine reasoning traces with references |
-| **3** | **[Installation & Updates](./installation.md)** | `cli-harness`, standalone companion overlays, `local-runtime`, `full`, release channels (`prerelease`/`stable`), and self-updates |
-| **4** | **[Modular Companion Apps](./companion-modules.md)** | Add Contextual Intelligence (`:8083`), Crawl Manager (`:8082`), Model Staging (`:8090`), Pipeline Serving, or `local-runtime` on demand |
-| **5** | **[Projects](./projects.md)** | How `<project>/.kompile/`, `.mcp.json`, and optional `kompile.project.json` organize folder-based projects |
-| **6** | **[How a Session Works](./how-it-works.md)** | What a real session looks like: sign-in & model selection → chat or resume → how an agent turn runs |
-| **7** | **[CLI vs. Web Harness](./cli-vs-web.md)** | Side-by-side comparison of terminal `kompile chat` and multi-project browser `kompile chat --web` |
-| **8** | **[Standard Daily Workflow](./daily-workflow.md)** | Quota/cost visibility, reusable skills, staging edits with `draft`, and controlling subagents |
+| **2** | **[Data Wrangling & Messy Catalogs](./data-wrangling-and-logistics.md)** | Wrangle high-volume messy data across e-commerce, logistics, and other item-heavy systems, sort ambiguous types, run multi-hop reasoning, and examine reasoning traces with references |
+| **3** | **[SKUs, Logistics & Type Hierarchies](./sku-catalog-type-hierarchies.md)** | Vertical guide to modeling item category hierarchies, subclass inheritance, and fuzzy types in graphs so agents know what type an item is when answering questions |
+| **4** | **[Worked Examples & Test Cases](./worked-examples.md)** | End-to-end platform walkthroughs with concrete prompts, MCP calls, a 1,870-SKU catalog test case, a 2,400-row invoice & transaction reconciliation test case, and a 24/7 software factory run |
+| **5** | **[Installation & Updates](./installation.md)** | `cli-harness`, standalone companion overlays, `local-runtime`, `full`, release channels (`prerelease`/`stable`), and self-updates |
+| **6** | **[Modular Companion Apps](./companion-modules.md)** | Add Contextual Intelligence (`:8083`), Crawl Manager (`:8082`), Model Staging (`:8090`), Pipeline Serving, or `local-runtime` on demand |
+| **7** | **[Projects](./projects.md)** | How `<project>/.kompile/`, `.mcp.json`, and optional `kompile.project.json` organize folder-based projects |
+| **8** | **[How a Session Works](./how-it-works.md)** | What a real session looks like: sign-in & model selection → chat or resume → how an agent turn runs |
+| **9** | **[CLI vs. Web Harness](./cli-vs-web.md)** | Side-by-side comparison of terminal `kompile chat` and multi-project browser `kompile chat --web` |
+| **10** | **[Standard Daily Workflow](./daily-workflow.md)** | Quota/cost visibility, reusable skills, staging edits with `draft`, and controlling subagents |
 
 Browse **[Hands-On Walkthroughs](./walkthroughs.md)** for full step-by-step guides (subagents, customizing guardrails, peers, PDFs & `.kgraph`, Spins, and Extensions).
 

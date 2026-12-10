@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-import { Component, OnInit, OnDestroy, OnChanges, SimpleChanges, Input } from '@angular/core';
+import { Component, OnInit, OnDestroy, OnChanges, SimpleChanges, Input, Optional } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
 import { MatIconModule } from '@angular/material/icon';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatTabsModule } from '@angular/material/tabs';
@@ -25,6 +26,12 @@ import { Router, ActivatedRoute } from '@angular/router';
 import { Subject, takeUntil } from 'rxjs';
 
 import { FactSheetService } from '../../services/fact-sheet.service';
+import { GraphCatalogService, GraphCatalogSnapshot } from '../../services/graph-catalog.service';
+import {
+  ActiveKgraphState,
+  KgraphActivationService,
+  KgraphArchiveItem
+} from '../../services/kgraph-activation.service';
 import { FactSheet } from '../../models/api-models';
 import { GraphNode } from '../../models/graph-models';
 import { GraphOverviewComponent } from '../../components/graph-overview/graph-overview.component';
@@ -104,6 +111,7 @@ function sectionOf(tab: GraphsTab): GraphsSection {
   standalone: true,
   imports: [
     CommonModule,
+    FormsModule,
     MatIconModule,
     MatSnackBarModule,
     MatTabsModule,
@@ -150,14 +158,30 @@ export class GraphsHubComponent implements OnInit, OnDestroy, OnChanges {
   @Input() focusNodeId: string | null = null;
   /** Optional initial section when mounted from a dedicated section route (e.g. /ontology, /reasoning). */
   @Input() initialSection: GraphsSection | null = null;
+  /** When true, hide the duplicate outer "Graphs" heading and section tabs (shell nav already owns them). */
+  @Input() hideOuterChrome = false;
 
   activeSection: GraphsSection = 'explore';
   activeTab: GraphsTab = 'visualizer';
   activeFactSheet: FactSheet | null = null;
   activeFactSheetId: number | null = null;
+  factSheets: FactSheet[] = [];
+  catalog: GraphCatalogSnapshot;
+  showMcpGuide = false;
+
+  /** Discovered portable .kgraph archives & currently active mounted .kgraph state. */
+  kgraphArchives: KgraphArchiveItem[] = [];
+  activeKgraph: ActiveKgraphState | null = null;
+  activatingKgraph = false;
+  selectedScopeKey = '';
 
   /** Node id handed to the Causal Attribution panel when "Use in Causal Attribution" is clicked. */
   attributionSeedNodeId: string | null = null;
+
+  /** Ontology linear workflow tab state & cross-tab sync. */
+  ontologyTabIndex = 0;
+  ontologyRefreshToken = 0;
+  builderFocusSchemaId: string | null = null;
 
   /**
    * D1 cold-start banner: true when a fact sheet is active but has no facts (nothing crawled yet).
@@ -173,12 +197,54 @@ export class GraphsHubComponent implements OnInit, OnDestroy, OnChanges {
 
   constructor(
     private factSheetService: FactSheetService,
+    private graphCatalog: GraphCatalogService,
     private snackBar: MatSnackBar,
     private router: Router,
-    private route: ActivatedRoute
-  ) {}
+    private route: ActivatedRoute,
+    @Optional() private kgraphActivation?: KgraphActivationService
+  ) {
+    this.catalog = this.graphCatalog.current;
+  }
 
   ngOnInit(): void {
+    this.factSheetService.sheets$
+      .pipe(takeUntil(this.destroy$))
+      .subscribe(sheets => {
+        this.factSheets = sheets || [];
+      });
+    this.factSheetService.loadSheets().subscribe({ error: () => {} });
+
+    if (this.kgraphActivation) {
+      this.kgraphActivation.archives$
+        .pipe(takeUntil(this.destroy$))
+        .subscribe(list => {
+          this.kgraphArchives = list || [];
+        });
+      this.kgraphActivation.activeKgraph$
+        .pipe(takeUntil(this.destroy$))
+        .subscribe(active => {
+          this.activeKgraph = active;
+          this.syncSelectedScopeKey();
+        });
+      this.kgraphActivation.activating$
+        .pipe(takeUntil(this.destroy$))
+        .subscribe(flag => {
+          this.activatingKgraph = flag;
+        });
+      this.kgraphActivation.ensureLoaded();
+    }
+
+    this.graphCatalog.snapshot$
+      .pipe(takeUntil(this.destroy$))
+      .subscribe(snap => {
+        this.catalog = snap;
+        if (!this.coldStartBannerDismissed && this.activeFactSheet != null) {
+          const emptySheet = (this.activeFactSheet.factCount ?? 0) === 0;
+          const emptyGraph = snap.loaded && snap.totalNodes === 0 && snap.predicates.length === 0;
+          this.showColdStartBanner = emptySheet && (!snap.loaded || emptyGraph);
+        }
+      });
+
     this.factSheetService.activeSheet$
       .pipe(takeUntil(this.destroy$))
       .subscribe(sheet => {
@@ -186,6 +252,8 @@ export class GraphsHubComponent implements OnInit, OnDestroy, OnChanges {
         this.activeFactSheetId = sheet ? sheet.id : null;
         this.coldStartBannerDismissed = false;
         this.showColdStartBanner = sheet != null && (sheet.factCount ?? 0) === 0;
+        this.syncSelectedScopeKey();
+        this.graphCatalog.load(this.activeFactSheetId);
       });
 
     // Read query params for deep-linking (?section=build&tab=extract&focusNode=<id>)
@@ -276,9 +344,9 @@ export class GraphsHubComponent implements OnInit, OnDestroy, OnChanges {
       visualizer: 'Visualizer', hierarchy: 'Hierarchy', overview: 'Overview', communities: 'Communities',
       builder: 'Builder', extract: 'Extraction', extractionControls: 'Extraction Controls', patch: 'Data Patch', io: 'Import / Export',
       pipelines: 'Channel Pipelines', maintenance: 'Maintenance',
-      grounding: 'Grounding', liveReasoning: 'Live Reasoning', mebnPsl: 'MEBN & PSL', simulator: 'Simulator',
-      rules: 'Rules', folRules: 'FOL Rules', weights: 'Weights', opinions: 'Opinions',
-      factsByTier: 'Facts by Tier', causalAttribution: 'Causal Attribution', eventObservation: 'Event Observation',
+      grounding: 'Grounding', liveReasoning: 'Live Reasoning', mebnPsl: 'Causal & Fuzzy Logic', simulator: 'Simulator',
+      rules: 'Rules', folRules: 'FOL Rules', weights: 'Rule & Link Weights', opinions: 'Belief & Uncertainty',
+      factsByTier: 'Confidence Tiers', causalAttribution: 'Causal Analysis', eventObservation: 'Event Observation',
       provenance: 'Provenance', diff: 'Diff', audit: 'Audit Timeline', health: 'Health', eval: 'Eval Debugger',
       ontology: 'Ontology'
     };
@@ -326,9 +394,102 @@ export class GraphsHubComponent implements OnInit, OnDestroy, OnChanges {
     this.activeTab = 'visualizer';
   }
 
-  /** Navigate to the chat route to ask about this graph. */
+  /** Navigate to Ask & QA (in Contextual Intelligence) or Chat (in full server). */
   openChat(): void {
-    this.router.navigate(['/chat']);
+    this.router.navigate([this.hideOuterChrome ? '/ask' : '/chat']);
+  }
+
+  openAsk(question?: string): void {
+    this.router.navigate(['/ask'], question ? { queryParams: { q: question } } : undefined);
+  }
+
+  openKgraphWorkspace(): void {
+    this.router.navigate(['/kgraph']);
+  }
+
+  openSimulator(): void {
+    this.activeSection = 'reason';
+    this.activeTab = 'simulator';
+  }
+
+  onOpenTypeBuilder(schemaId: string | null): void {
+    this.builderFocusSchemaId = schemaId;
+    this.ontologyTabIndex = 1;
+  }
+
+  onOntologySchemaChanged(): void {
+    this.ontologyRefreshToken++;
+  }
+
+  private syncSelectedScopeKey(): void {
+    if (this.activeKgraph?.active && this.activeKgraph.path
+        && (this.activeFactSheetId == null || this.activeKgraph.factSheetId === this.activeFactSheetId)) {
+      this.selectedScopeKey = `kgraph:${this.activeKgraph.path}`;
+      return;
+    }
+    this.selectedScopeKey = this.activeFactSheetId != null ? `sheet:${this.activeFactSheetId}` : '';
+  }
+
+  onSwitchScope(scopeKey: string): void {
+    if (!scopeKey || scopeKey === this.selectedScopeKey) return;
+    if (scopeKey.startsWith('kgraph:')) {
+      const path = scopeKey.slice('kgraph:'.length);
+      this.activateKgraphArchive(path, false);
+      return;
+    }
+    if (scopeKey.startsWith('sheet:')) {
+      const id = Number(scopeKey.slice('sheet:'.length));
+      if (!isNaN(id)) {
+        this.onSwitchFactSheet(id);
+      }
+    }
+  }
+
+  activateKgraphArchive(path: string, reload = false): void {
+    if (!this.kgraphActivation || !path) return;
+    this.kgraphActivation.activate(path, { reload }).subscribe({
+      next: res => {
+        this.snackBar.open(
+          `${res.imported ? 'Loaded' : 'Activated'} ${res.name} (${res.nodes} nodes, ${res.edges} edges) across all pages`,
+          'OK',
+          { duration: 3500 }
+        );
+      },
+      error: err => {
+        this.syncSelectedScopeKey();
+        this.snackBar.open(
+          `Could not activate .kgraph: ${err?.error?.error || err?.message || 'error'}`,
+          'Dismiss',
+          { duration: 5000 }
+        );
+      }
+    });
+  }
+
+  reloadActiveKgraph(): void {
+    if (this.activeKgraph?.path) {
+      this.activateKgraphArchive(this.activeKgraph.path, true);
+    }
+  }
+
+  onSwitchFactSheet(sheetId: number): void {
+    const match = this.factSheets.find(s => s.id === sheetId);
+    if (!match || match.id === this.activeFactSheetId) return;
+    this.factSheetService.activateSheet(match.id).subscribe({
+      next: () => {
+        this.kgraphActivation?.syncWithFactSheet(match.id);
+        this.graphCatalog.load(match.id, true);
+      },
+      error: () => {
+        this.syncSelectedScopeKey();
+        this.snackBar.open('Could not switch fact sheet.', 'Dismiss', { duration: 2500 });
+      }
+    });
+  }
+
+  refreshCatalog(): void {
+    this.factSheetService.loadSheets().subscribe({ error: () => {} });
+    this.graphCatalog.load(this.activeFactSheetId, true);
   }
 
   /** Send an unconfigured user to the fact-sheet workspace. */

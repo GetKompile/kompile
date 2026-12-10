@@ -1,8 +1,8 @@
 # Ontologies, Type Schemas & Fuzzy Types in `.kgraph`
 
-When agents wrangle **tons of messy operational data** — especially **large-SKU logistics** across supplier spreadsheets, regional catalogs, warehouse manifests, invoices, and compliance PDFs — the hardest obstacle to answering complex questions is **ambiguous, overlapping, or inconsistent typing**. A single SKU may show up under three supplier names, fit multiple overlapping handling categories (perishable, cold-chain, hazmat-candidate, regional-restricted), or carry missing attributes in half the source files.
+When agents wrangle **tons of messy operational data** — across **e-commerce catalogs, marketplaces, logistics, procurement, invoices & payment transaction ledgers, or any system with thousands of items and records** spread across merchant feeds, vendor spreadsheets, PIM/ERP exports, bank feeds, PDF invoices, and compliance docs — the hardest obstacle to answering complex questions is **ambiguous, overlapping, or inconsistent typing**. A single product, SKU, or transaction may show up under three vendor aliases, fit multiple overlapping categories (giftable bundle, cold-chain, hazmat-candidate, `CapEx` vs. `OpEx`, duplicate-invoice risk), or carry missing attributes in half the source files.
 
-Kompile treats typing as a **first-class, portable layer** inside every `.kgraph` container — connecting corpus extraction schemas, OWL-RL ontologies, multi-type hierarchies, entity deduplication, and graded (**fuzzy**) memberships across search, verification, FOL, Datalog, PSL, and MEBN so agents can sort through messy types before running multi-hop reasoning. *(See **[Data Wrangling & SKU Logistics](../getting-started/data-wrangling-and-logistics.md)** for the end-to-end operational workflow.)*
+Kompile treats typing as a **first-class, portable layer** inside every `.kgraph` container — connecting corpus extraction schemas, OWL-RL ontologies, multi-type hierarchies, entity deduplication, and graded (**fuzzy**) memberships across search, verification, FOL, Datalog, PSL, and MEBN so agents can sort through messy types before running multi-hop reasoning. *(See **[Data Wrangling & Messy Catalogs](../getting-started/data-wrangling-and-logistics.md)** for the end-to-end operational workflow.)*
 
 ---
 
@@ -108,9 +108,9 @@ Presets live at `~/.kompile/config/schema-presets/` and can be inspected or appl
 
 ## 3. Multi-typing & first-class fuzzy types
 
-Real-world entities — especially across large-SKU catalogs and logistics feeds — rarely belong to a single crisp bucket. A product might be asserted cleanly as a `SKU` (inheriting from `PRODUCT`), while extraction from supplier PDFs and warehouse sheets assigns soft candidate memberships like `ColdChainEligible: 0.88`, `HazmatCandidate: 0.62`, or `DiscontinuedRisk: 0.74` (just as a corporate entity can be asserted as `Subsidiary` while carrying soft `FinTech: 0.82` and `RegulatedEntity: 0.65` candidates).
+Real-world entities — especially across e-commerce catalogs, marketplaces, logistics feeds, and large parts or SKU inventories — rarely belong to a single crisp bucket. A product might be asserted cleanly as a `SKU` (inheriting from `PRODUCT`), while extraction from merchant feeds, supplier PDFs, and warehouse sheets assigns soft candidate memberships like `ColdChainEligible: 0.88`, `FinalSalePromoEligible: 0.72`, `RegionalImportRestricted: 0.64`, or `DiscontinuedRisk: 0.74` (just as a corporate entity can be asserted as `Subsidiary` while carrying soft `FinTech: 0.82` and `RegulatedEntity: 0.65` candidates).
 
-Keeping crisp and fuzzy memberships distinct lets agents **sort ambiguous records explicitly** — filtering by confidence thresholds, rolling up counts across hierarchies, and calling out unclassified or borderline SKUs instead of forcing brittle hard-coded buckets.
+Keeping crisp and fuzzy memberships distinct lets agents **sort ambiguous records explicitly** — filtering by confidence thresholds, rolling up counts across hierarchies, and calling out unclassified or borderline items instead of forcing brittle hard-coded buckets.
 
 ### Crisp vs. fuzzy memberships (`FuzzyTypeMembership`)
 

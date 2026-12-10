@@ -315,19 +315,77 @@
 
 .detail-panel {
   width: 700px;
-  max-width: 90vw;
+  max-width: 94vw;
   height: 100vh;
   background: var(--bg-surface);
   overflow-y: auto;
   padding: 20px;
   box-shadow: -4px 0 20px rgba(0, 0, 0, 0.15);
+  transition: width 0.2s ease;
+}
+
+.detail-panel.with-transcript {
+  width: min(1240px, 95vw);
 }
 
 .detail-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
   margin-bottom: 16px;
+}
+
+.detail-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.transcript-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.transcript-toggle-btn.active {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+}
+
+.detail-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.detail-split.has-transcript {
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 440px);
+}
+
+.detail-diff-col {
+  min-width: 0;
+}
+
+.detail-transcript-col {
+  position: sticky;
+  top: 0;
+  padding-top: 16px;
+  min-width: 0;
+}
+
+@media (max-width: 980px) {
+  .detail-split.has-transcript {
+    grid-template-columns: 1fr;
+  }
+
+  .detail-transcript-col {
+    position: static;
+    padding-top: 0;
+  }
 }
 
 .detail-title {

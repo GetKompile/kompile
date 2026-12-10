@@ -8,7 +8,7 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-import { BehaviorSubject, ReplaySubject } from 'rxjs';
+import { BehaviorSubject, of, ReplaySubject } from 'rxjs';
 import { AppComponent } from './app.component';
 import { AppConfig } from '@shared/services/config.service';
 
@@ -52,6 +52,52 @@ describe('Chat AppComponent harness companion module nav', () => {
     expect(itemsWithCi.map(item => item.route)).not.toContain('/fact-sheets');
     const ciLink = itemsWithCi.find(item => item.label === 'Contextual Intelligence');
     expect(ciLink?.externalUrl).toBe('http://localhost:8083');
+
+    app.ngOnDestroy();
+  });
+
+  it('shows Start Graphs and Start Code pills only when installed and stopped, and launches via ConfigService', async () => {
+    const configSubject = new BehaviorSubject<AppConfig>({
+      appTitle: 'Kompile Chat',
+      applicationName: 'kompile-chat-harness',
+      mode: 'harness',
+      contextualIntelligenceInstalled: true,
+      contextualIntelligenceRunning: false,
+      codingToolsInstalled: true,
+      codingToolsRunning: false
+    });
+    const configLoadedSubject = new ReplaySubject<AppConfig>(1);
+    configLoadedSubject.next(configSubject.getValue());
+
+    const productStub: any = { load: () => Promise.resolve(null) };
+    const routerStub: any = { navigateByUrl: () => Promise.resolve(true) };
+    const launchCalls: string[] = [];
+    const configStub: any = {
+      config$: configSubject.asObservable(),
+      configLoaded$: configLoadedSubject.asObservable(),
+      launchCompanion: (mod: 'contextual-intelligence' | 'coding-tools') => {
+        launchCalls.push(mod);
+        configSubject.next({
+          ...configSubject.getValue(),
+          contextualIntelligenceRunning: true,
+          contextualIntelligenceUrl: 'http://localhost:8083'
+        });
+        return of({ ok: true, started: true, module: mod, url: 'http://localhost:8083' });
+      }
+    };
+
+    const openSpy = spyOn(window, 'open').and.returnValue(null);
+    const app = new AppComponent(productStub, routerStub, configStub);
+    await app.ngOnInit();
+
+    expect(app.showStartCiPill).toBeTrue();
+    expect(app.showStartCodingToolsPill).toBeTrue();
+
+    app.startCompanion('contextual-intelligence');
+    expect(launchCalls).toEqual(['contextual-intelligence']);
+    expect(openSpy).toHaveBeenCalledWith('http://localhost:8083', '_blank', 'noopener');
+    expect(app.showStartCiPill).toBeFalse();
+    expect(app.showStartCodingToolsPill).toBeTrue();
 
     app.ngOnDestroy();
   });

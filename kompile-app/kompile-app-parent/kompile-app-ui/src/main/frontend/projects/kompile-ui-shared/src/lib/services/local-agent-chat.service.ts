@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Injectable, NgZone } from '@angular/core';
+import { Injectable, NgZone, Optional } from '@angular/core';
 import { HttpClient, HttpContext } from '@angular/common/http';
 import { Observable, Subject, BehaviorSubject } from 'rxjs';
 import { throttleTime } from 'rxjs/operators';
@@ -23,6 +23,7 @@ import { ChatStorageService } from './chat-storage.service';
 import { SKIP_ERROR_SNACKBAR } from './http-error.interceptor';
 import { ReasoningTrailDto } from './kb-grounding.service';
 import { ToolPresentationContext, validateToolPresentation } from './markdown-renderer.service';
+import { ServiceEndpointRouter } from './service-endpoint-routing';
 import {
   AgentProvider,
   LocalAgentSession,
@@ -647,7 +648,7 @@ export class LocalAgentChatService extends BaseService {
   async discoverRun(browserSessionId: string, workingDirectory?: string): Promise<HarnessReconnectBookmark | null> {
     const params = new URLSearchParams({ sessionId: browserSessionId });
     if (workingDirectory) params.set('workingDirectory', workingDirectory);
-    const response = await fetch(`${this.backendUrl}/agents/chat/active-run?${params}`, { signal: AbortSignal.timeout(10_000) });
+    const response = await fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/active-run?${params}`), { signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error(`Could not check ongoing chat activity (HTTP ${response.status})`);
     const run = await response.json();
     if (!run?.runId) return null;
@@ -673,7 +674,7 @@ export class LocalAgentChatService extends BaseService {
   async stopReconnectRun(browserSessionId: string): Promise<void> {
     const saved = this.getReconnectBookmark(browserSessionId);
     if (!saved) return;
-    const response = await fetch(`${this.backendUrl}/agents/chat/cancel/${encodeURIComponent(saved.runId)}`, { method: 'POST' });
+    const response = await fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/cancel/${encodeURIComponent(saved.runId)}`), { method: 'POST' });
     if (!response.ok) throw new Error('Could not stop the saved run');
     this.forgetReconnectBookmark(browserSessionId);
   }
@@ -735,7 +736,7 @@ export class LocalAgentChatService extends BaseService {
   }
 
   private async fetchReplay(runId: string): Promise<Response> {
-    const response = await this.fetchStream(`${this.backendUrl}/agents/chat/events/${encodeURIComponent(runId)}?after=${this.lastEventId}`, {
+    const response = await this.fetchStream(this.resolveEndpoint(`${this.backendUrl}/agents/chat/events/${encodeURIComponent(runId)}?after=${this.lastEventId}`), {
       headers: { Accept: 'text/event-stream' }
     });
     // 410: replay expired or the server restarted. 400/404: this bookmark names nothing replayable.
@@ -903,7 +904,7 @@ export class LocalAgentChatService extends BaseService {
       this.pendingControls.set(requestId, { resolve, reject, timer });
     });
     // Attach the rejection handler immediately, including while fetch is pending.
-    const delivery = fetch(`${this.backendUrl}/agents/chat/control/${encodeURIComponent(runId)}`, {
+    const delivery = fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/control/${encodeURIComponent(runId)}`), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ version: 1, requestId, action, ...(targetId ? { targetId } : {}), ...(text !== undefined ? { text } : {}) })
     }).then(async response => {
@@ -942,7 +943,7 @@ export class LocalAgentChatService extends BaseService {
       outcome = { ok: reply.ok, message: reply.message };
       approved = reply.approved;
     } else {
-      const response = await fetch(`${this.backendUrl}/agents/chat/workflow/approve`, {
+      const response = await fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/workflow/approve`), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: browserSessionId, ...(workingDirectory ? { workingDirectory } : {}), ...(name ? { gate: name } : {}) })
       });
@@ -981,10 +982,19 @@ export class LocalAgentChatService extends BaseService {
   constructor(
     private http: HttpClient,
     private ngZone: NgZone,
-    private storageService: ChatStorageService
+    private storageService: ChatStorageService,
+    @Optional() private endpointRouter?: ServiceEndpointRouter
   ) {
     super();
     this.setupThrottledStreaming();
+  }
+
+  /**
+   * Resolve a raw backend URL through ServiceEndpointRouter so fetch()/EventSource calls
+   * reach the configured chat harness even when hosted from another persona (e.g. :8083).
+   */
+  private resolveEndpoint(url: string): string {
+    return this.endpointRouter ? this.endpointRouter.resolve(url) : url;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════════
@@ -1077,6 +1087,7 @@ export class LocalAgentChatService extends BaseService {
       graphRagMaxResults?: number;
       graphRagSearchType?: string;
       graphRagConversationId?: string;
+      factSheetId?: number;
       // Folder context injection
       folderId?: string;
       // Exact visible transcript boundary before this run (used for checkpoint-free recovery).
@@ -1162,6 +1173,7 @@ export class LocalAgentChatService extends BaseService {
       graphRagMaxResults: options.graphRagMaxResults ?? 5,
       graphRagSearchType: options.graphRagSearchType ?? 'LOCAL',
       graphRagConversationId: options.graphRagConversationId,
+      ...(options.factSheetId !== undefined ? { factSheetId: options.factSheetId } : {}),
       // Folder context injection
       folderId: options.folderId,
       // Timeout configuration (0 = server-owned unlimited/inactivity default)
@@ -1230,7 +1242,7 @@ export class LocalAgentChatService extends BaseService {
       this.saveReconnectBookmark(session); // Publish identity before a navigation or Stop can race the acknowledgement.
 
       let response: Response;
-      try { response = await this.fetchStream(`${this.backendUrl}/agents/chat/stream`, {
+      try { response = await this.fetchStream(this.resolveEndpoint(`${this.backendUrl}/agents/chat/stream`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1845,7 +1857,7 @@ export class LocalAgentChatService extends BaseService {
    * Send cancel request to backend to kill the agent process.
    */
   private cancelBackendProcess(processId: string): void {
-    fetch(`${this.backendUrl}/agents/chat/cancel/${processId}`, {
+    fetch(this.resolveEndpoint(`${this.backendUrl}/agents/chat/cancel/${processId}`), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
@@ -2326,7 +2338,7 @@ export class LocalAgentChatService extends BaseService {
     return new Observable<TimelineFollowEvent>(subscriber => {
       const params = new URLSearchParams({ sessionId });
       if (workingDirectory) params.set('workingDirectory', workingDirectory);
-      const source = new EventSource(`${this.backendUrl}/agents/chat/timeline/stream?${params.toString()}`);
+      const source = new EventSource(this.resolveEndpoint(`${this.backendUrl}/agents/chat/timeline/stream?${params.toString()}`));
       const relay = (type: TimelineFollowEvent['type']) => (event: MessageEvent) => {
         let data: Record<string, unknown>;
         try { data = JSON.parse(event.data); } catch { return; }

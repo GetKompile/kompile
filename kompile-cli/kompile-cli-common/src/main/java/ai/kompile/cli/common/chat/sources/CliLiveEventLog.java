@@ -58,21 +58,63 @@ public final class CliLiveEventLog {
             Path dir = file.getParent();
             Files.createDirectories(dir);
             Path ownerPid = dir.resolve("owner.pid");
-            if (!Files.exists(ownerPid)) {
+            if (!isOwnerPidAlive(ownerPid)) {
                 Files.writeString(ownerPid, Long.toString(ProcessHandle.current().pid()) + "\n",
                         StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             }
             ObjectNode ev = ChatAdapterSupport.MAPPER.createObjectNode();
             ev.put("type", "turn_start");
             ev.put("ts", System.currentTimeMillis());
-            if (userPrompt != null && !userPrompt.isBlank()) {
-                ev.put("prompt", truncate(userPrompt, 4000));
+            String cleanedPrompt = stripPromptWrappers(userPrompt);
+            if (cleanedPrompt != null && !cleanedPrompt.isBlank()) {
+                ev.put("prompt", truncate(cleanedPrompt, 4000));
             }
             String line = ChatAdapterSupport.MAPPER.writeValueAsString(ev) + "\n";
             Files.writeString(file, line, StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         } catch (IOException | RuntimeException ignored) {
             // Best-effort live telemetry; never disturb the active CLI turn.
+        }
+    }
+
+    private static boolean isOwnerPidAlive(Path ownerPid) {
+        if (!Files.isRegularFile(ownerPid)) {
+            return false;
+        }
+        try {
+            long pid = Long.parseLong(Files.readString(ownerPid, StandardCharsets.UTF_8).strip());
+            return pid > 0 && ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+        } catch (IOException | NumberFormatException ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Strips injected prompt wrappers ({@code <memory_context>} and {@code <kompile_reminders>})
+     * so live transcript previews and duplicate-turn checks see the user's actual message.
+     */
+    public static String stripPromptWrappers(String text) {
+        if (text == null || text.isBlank()) {
+            return text;
+        }
+        String cleaned = stripXmlBlock(text, "<memory_context>", "</memory_context>");
+        cleaned = stripXmlBlock(cleaned, "<kompile_reminders>", "</kompile_reminders>");
+        String trimmed = cleaned.trim();
+        return trimmed.isEmpty() ? text.trim() : trimmed;
+    }
+
+    private static String stripXmlBlock(String text, String openTag, String closeTag) {
+        String current = text;
+        while (true) {
+            int start = current.indexOf(openTag);
+            if (start < 0) {
+                return current;
+            }
+            int end = current.indexOf(closeTag, start + openTag.length());
+            if (end < 0) {
+                return current;
+            }
+            current = current.substring(0, start) + current.substring(end + closeTag.length());
         }
     }
 

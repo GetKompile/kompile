@@ -53,7 +53,7 @@ export interface StagingServiceConfig {
   lastError?: string;
 }
 
-export type ModelStatusPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence';
+export type ModelStatusPersona = 'admin' | 'chat' | 'crawl' | 'contextual-intelligence' | 'coding-tools';
 
 export interface StagingDependencyStatus {
   configured: boolean;

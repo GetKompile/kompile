@@ -218,7 +218,7 @@ jobs:
             -Dskip.ui=true
             -Dui.only=contextual-intelligence
             -Dnd4j.version="${ND4J_VERSION}"
-            -Dtest=ContextualIntelligencePersonaBoundaryTest
+            -Dtest=KgraphWorkspaceServiceTest,ContextualIntelligencePersonaBoundaryTest
             -Dsurefire.failIfNoSpecifiedTests=false
           )
           if [ -n "${DL4J_MAVEN_REPOSITORY_URL}" ]; then

@@ -22,6 +22,7 @@
         <module>kompile-app-subprocess</module>
         <module>kompile-app-rag</module>
         <module>kompile-app-source</module>
+        <module>kompile-app-facts-core</module>
         <module>kompile-app-facts</module>
         <module>kompile-app-ingest</module>
         <module>kompile-app-platform</module>
@@ -36,11 +37,15 @@
         <module>kompile-app-diff</module>
         <!-- Web-layer modules. Each app mounts a subset; an endpoint a persona does not
              own is not on its classpath. See docs/architecture/app-persona-boundary.md. -->
+        <module>kompile-app-web-interop</module>
+        <module>kompile-app-web-kernel</module>
+        <module>kompile-app-web-graph-runtime</module>
         <module>kompile-app-web-shared</module>
         <module>kompile-app-web-graph</module>
         <module>kompile-app-web-graph-extraction</module>
         <module>kompile-app-web-reasoning</module>
         <module>kompile-app-web-contextual-intelligence</module>
+        <module>kompile-app-web-coding-tools</module>
         <module>kompile-app-web-chat-harness</module>
         <module>kompile-app-web-chat</module>
         <module>kompile-app-web-crawl</module>
@@ -48,13 +53,15 @@
         <!-- Angular workspace: one shared library plus one SPA per persona, attached as the
              classified jars -chat / -crawl / -admin / -contextual-intelligence. -->
         <module>kompile-app-ui</module>
-        <!-- Runnable processes. kompile-app-main is the admin console (:8080) and stays
-             a LIBRARY — its exec jar is opt-in behind -Dkompile.uber. End-user apps follow
-             kompile-model-staging and build their -exec.jar on every build. -->
+        <!-- Runnable processes. Each domain persona builds its -exec.jar on every build;
+             kompile-app-admin (:8080) is the optional admin console (cluster/GPU/enforcer/agent
+             provisioning UI + unified native-image host) and stays thin with -exec.jar behind
+             -Dkompile.uber (replacing the retired kompile-app-main monolith). -->
         <module>kompile-app-chat-harness</module>
         <module>kompile-app-chat</module>
         <module>kompile-app-crawl-manager</module>
         <module>kompile-app-contextual-intelligence</module>
-        <module>kompile-app-main</module>
+        <module>kompile-app-coding-tools</module>
+        <module>kompile-app-admin</module>
     </modules>
 </project>

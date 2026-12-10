@@ -1,0 +1,326 @@
+<div class="explorer-page">
+  <div class="page-header">
+    <div>
+      <h1>Test Milestones</h1>
+      <p class="subtitle">
+        Track test pass/fail milestones across projects, modules, commits, and agent conversations.
+      </p>
+    </div>
+
+    <div class="header-controls">
+      <div class="kpi-strip" *ngIf="summary">
+        <span class="kpi"><strong>{{ summary.total }}</strong> milestones</span>
+        <span class="kpi pass"><strong>{{ summary.passed }}</strong> passed</span>
+        <span class="kpi fail" *ngIf="summary.failed > 0"><strong>{{ summary.failed }}</strong> failed</span>
+        <span class="kpi warn" *ngIf="summary.inconclusive > 0"><strong>{{ summary.inconclusive }}</strong> inconclusive</span>
+        <span class="kpi" *ngIf="summary.passed + summary.failed > 0">
+          <strong>{{ summary.passRatePct }}%</strong> pass rate
+        </span>
+        <span class="kpi" *ngIf="summary.totalTestsExecuted > 0">
+          <strong>{{ summary.totalTestsExecuted | number }}</strong> tests
+        </span>
+        <span class="kpi" *ngIf="summary.avgDurationMs > 0">
+          avg <strong>{{ formatDuration(summary.avgDurationMs) }}</strong>
+        </span>
+      </div>
+
+      <div class="segmented">
+        <button type="button" [class.active]="groupBy === 'none'" (click)="groupBy = 'none'; rebuildGroups()">Flat</button>
+        <button type="button" [class.active]="groupBy === 'module'" (click)="groupBy = 'module'; rebuildGroups()">By Module</button>
+        <button type="button" [class.active]="groupBy === 'conversation'" (click)="groupBy = 'conversation'; rebuildGroups()">By Conversation</button>
+        <button type="button" [class.active]="groupBy === 'outcome'" (click)="groupBy = 'outcome'; rebuildGroups()">By Outcome</button>
+        <button type="button" [class.active]="groupBy === 'project'" (click)="groupBy = 'project'; rebuildGroups()">By Project</button>
+      </div>
+
+      <div class="segmented">
+        <button type="button"
+                [class.active]="showTranscriptContext"
+                (click)="showTranscriptContext = !showTranscriptContext"
+                matTooltip="Show surrounding conversation transcript beside expanded milestones">
+          Transcript Context
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Filters -->
+  <div class="filter-grid">
+    <input type="text" [(ngModel)]="query" (keyup.enter)="search()" placeholder="Search module, notes, failing tests, commit, id…" />
+    <input type="text" [(ngModel)]="sessionId" (keyup.enter)="search()" placeholder="Conversation title or UUID…" />
+
+    <select [(ngModel)]="projectDirectory" (change)="search()" aria-label="Project">
+      <option value="">All projects</option>
+      <option *ngFor="let p of facets.projects" [value]="p.projectDirectory">{{ p.projectName }} ({{ p.count }})</option>
+    </select>
+
+    <select [(ngModel)]="outcome" (change)="search()" aria-label="Outcome">
+      <option value="">All outcomes</option>
+      <option value="passed">Passed</option>
+      <option value="failed">Failed</option>
+      <option value="inconclusive">Inconclusive / Interrupted</option>
+      <option *ngFor="let o of facets.outcomes" [value]="o.value">{{ outcomeLabel(o.value) }} ({{ o.count }})</option>
+    </select>
+
+    <select [(ngModel)]="module" (change)="search()" aria-label="Module">
+      <option value="">All modules</option>
+      <option *ngFor="let mod of facets.modules" [value]="mod.value">{{ mod.value }} ({{ mod.count }})</option>
+    </select>
+
+    <select [(ngModel)]="source" (change)="search()" aria-label="Source">
+      <option value="">All sources</option>
+      <option *ngFor="let s of facets.sources" [value]="s.value">{{ s.value }} ({{ s.count }})</option>
+    </select>
+
+    <select [(ngModel)]="framework" (change)="search()" aria-label="Framework" *ngIf="facets.frameworks.length > 0">
+      <option value="">All frameworks</option>
+      <option *ngFor="let fw of facets.frameworks" [value]="fw.value">{{ fw.value }} ({{ fw.count }})</option>
+    </select>
+
+    <select [(ngModel)]="branch" (change)="search()" aria-label="Branch" *ngIf="facets.branches.length > 0">
+      <option value="">All branches</option>
+      <option *ngFor="let b of facets.branches" [value]="b.value">{{ b.value }} ({{ b.count }})</option>
+    </select>
+
+    <select [(ngModel)]="kind" (change)="search()" aria-label="Kind" *ngIf="facets.kinds.length > 1">
+      <option value="">All record kinds</option>
+      <option value="run">Run milestones</option>
+      <option value="class">Class sweeps</option>
+    </select>
+
+    <div class="sort-wrap">
+      <select [(ngModel)]="sortBy" (change)="search()" aria-label="Sort by">
+        <option *ngFor="let opt of sortOptions" [value]="opt.value">Sort: {{ opt.label }}</option>
+      </select>
+      <button type="button" class="icon-btn" (click)="toggleSortDir()" [matTooltip]="sortDir === 'desc' ? 'Descending' : 'Ascending'">
+        <mat-icon>{{ sortDir === 'desc' ? 'arrow_downward' : 'arrow_upward' }}</mat-icon>
+      </button>
+    </div>
+
+    <div class="filter-actions">
+      <button type="button" class="btn-primary" (click)="search()">Search</button>
+      <button type="button" class="btn-secondary" (click)="resetFilters()">Reset</button>
+    </div>
+  </div>
+
+  <div class="active-tag-bar" *ngIf="tag">
+    <span>Filtering by tag:</span>
+    <button type="button" class="tag-chip active" (click)="filterByTag(tag)">
+      #{{ tag }} <mat-icon>close</mat-icon>
+    </button>
+  </div>
+
+  <div *ngIf="loading" class="state-box">
+    <mat-spinner diameter="28"></mat-spinner>
+    <span>Loading test milestones…</span>
+  </div>
+
+  <div *ngIf="!loading && error" class="state-box error">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+  </div>
+
+  <div *ngIf="!loading && !error && milestones.length === 0" class="state-box">
+    <mat-icon>flag</mat-icon>
+    <span>No test milestones match your filters. Record milestones with the <code>test_milestone</code> tool or run tests through the harness to populate <code>.kompile/test-milestones/milestones/</code>.</span>
+  </div>
+
+  <!-- Grouped Results -->
+  <div *ngIf="!loading && !error && milestones.length > 0" class="groups-wrap">
+    <div class="group-card" *ngFor="let g of groups">
+      <div class="group-header">
+        <strong class="group-title">{{ g.label }}</strong>
+        <span class="chip" *ngIf="g.subLabel">{{ g.subLabel }}</span>
+        <span class="chip">{{ g.milestones.length }} {{ g.milestones.length === 1 ? 'milestone' : 'milestones' }}</span>
+        <span class="status-count pass" *ngIf="g.passedCount > 0">{{ g.passedCount }} passed</span>
+        <span class="status-count fail" *ngIf="g.failedCount > 0">{{ g.failedCount }} failed</span>
+        <span class="status-count warn" *ngIf="g.inconclusiveCount > 0">{{ g.inconclusiveCount }} inconclusive</span>
+        <span class="chip" *ngIf="g.totalTests > 0">{{ g.totalTests | number }} tests</span>
+        <span class="spacer"></span>
+        <a *ngIf="g.route" class="open-pr-link" [routerLink]="g.route">
+          <mat-icon>rate_review</mat-icon> Open PR Review
+        </a>
+      </div>
+
+      <div class="entry-list">
+        <div class="entry-item" *ngFor="let m of g.milestones">
+          <div class="entry-summary" (click)="toggleMilestone(m)">
+            <mat-icon class="chev">{{ expanded[m.id] ? 'expand_more' : 'chevron_right' }}</mat-icon>
+            <span class="status-pill" [ngClass]="outcomeClass(m.outcome)">
+              <mat-icon>{{ outcomeIcon(m.outcome) }}</mat-icon>
+              {{ outcomeLabel(m.outcome) }}
+            </span>
+
+            <span class="tool-pill" *ngIf="m.module" [title]="m.module">{{ m.module }}</span>
+            <span class="source-pill" [class.src-harness]="m.source === 'harness'" [class.src-agent]="m.source !== 'harness'">
+              {{ m.source }}
+            </span>
+
+            <div class="counts-pill" *ngIf="m.totalTests > 0"
+                 [matTooltip]="m.passed + ' passed · ' + (m.failed + m.errors) + ' failed · ' + m.skipped + ' skipped of ' + m.totalTests + ' ' + m.countUnit">
+              <span class="cnt-pass">{{ m.passed }}</span>/<span class="cnt-total">{{ m.totalTests }}</span>
+              <span class="cnt-fail" *ngIf="m.failed + m.errors > 0"> ({{ m.failed + m.errors }} fail)</span>
+              <span class="cnt-skip" *ngIf="m.skipped > 0"> ({{ m.skipped }} skip)</span>
+              <span class="mini-bar">
+                <span class="bar-pass" [style.width.%]="passPct(m)"></span>
+                <span class="bar-fail" [style.width.%]="failPct(m)"></span>
+              </span>
+            </div>
+
+            <span class="cmd-title" [title]="m.notes || m.command || m.id">
+              {{ m.notes || m.command || m.id }}
+            </span>
+            <span class="spacer"></span>
+
+            <a *ngIf="m.sessionId"
+               class="ref-chip"
+               [routerLink]="['/reviews', m.sessionId]"
+               (click)="$event.stopPropagation()"
+               [matTooltip]="(m.conversationTitle ? m.conversationTitle + ' · ' : '') + m.sessionId">
+              <mat-icon>forum</mat-icon>
+              <span>{{ m.conversationTitle || shortSession(m.sessionId) }}</span>
+              <span *ngIf="m.conversationTitle" style="opacity:0.7">#{{ m.sessionId.slice(0, 8) }}</span>
+            </a>
+
+            <span class="chip" *ngIf="m.framework">{{ m.framework }}</span>
+            <span class="chip mono" *ngIf="m.branch" [matTooltip]="'Branch: ' + m.branch">{{ m.branch }}</span>
+            <span class="chip mono" *ngIf="m.commitShort" [matTooltip]="'Commit: ' + (m.commit || m.commitShort)">{{ m.commitShort }}</span>
+            <span class="chip" *ngIf="m.exitCode !== null && m.exitCode !== undefined" [class.exit-err]="m.exitCode !== 0">exit {{ m.exitCode }}</span>
+            <span class="chip" *ngIf="m.durationMs > 0">{{ formatDuration(m.durationMs) }}</span>
+            <span class="ts">{{ formatTime(m.timestamp) }}</span>
+          </div>
+
+          <div *ngIf="expanded[m.id]"
+               class="entry-detail-wrap"
+               [class.with-transcript]="showTranscriptContext && m.sessionId">
+            <div class="entry-detail-col">
+              <div class="detail-card">
+                <div class="detail-meta-grid">
+                  <div><span class="meta-k">Milestone ID</span><code class="meta-v">{{ m.id }}</code></div>
+                  <div><span class="meta-k">Project</span><span class="meta-v" [title]="m.projectDirectory">{{ m.projectName }}</span></div>
+                  <div><span class="meta-k">Outcome</span><span class="meta-v">{{ outcomeLabel(m.outcome) }} ({{ m.conclusive ? 'conclusive' : 'non-conclusive' }})</span></div>
+                  <div><span class="meta-k">Source / Kind</span><span class="meta-v">{{ m.source }} · {{ m.kind }}</span></div>
+                  <div *ngIf="m.module"><span class="meta-k">Module</span><code class="meta-v">{{ m.module }}</code></div>
+                  <div *ngIf="m.framework"><span class="meta-k">Framework</span><span class="meta-v">{{ m.framework }}</span></div>
+                  <div *ngIf="m.totalTests > 0">
+                    <span class="meta-k">Test Breakdown</span>
+                    <span class="meta-v">
+                      {{ m.passed }} passed · {{ m.failed }} failed<span *ngIf="m.errors > 0"> · {{ m.errors }} errors</span> · {{ m.skipped }} skipped ({{ m.totalTests }} {{ m.countUnit }})
+                    </span>
+                  </div>
+                  <div *ngIf="m.durationMs > 0"><span class="meta-k">Duration</span><span class="meta-v">{{ formatDuration(m.durationMs) }}</span></div>
+                  <div *ngIf="m.branch"><span class="meta-k">Branch</span><code class="meta-v">{{ m.branch }}</code></div>
+                  <div *ngIf="m.commit"><span class="meta-k">Commit</span><code class="meta-v">{{ m.commit }}</code></div>
+                  <div *ngIf="m.commitAuthor"><span class="meta-k">Author</span><span class="meta-v">{{ m.commitAuthor }}</span></div>
+                  <div *ngIf="m.executionId"><span class="meta-k">Execution ID</span><code class="meta-v">{{ m.executionId }}</code></div>
+                  <div *ngIf="m.basis"><span class="meta-k">Basis</span><span class="meta-v">{{ m.basis }}</span></div>
+                  <div *ngIf="m.revisionBasis"><span class="meta-k">Revision Basis</span><span class="meta-v">{{ m.revisionBasis }}</span></div>
+                </div>
+
+                <div class="detail-section" *ngIf="m.commitMessage">
+                  <div class="section-head"><strong>Commit Message</strong></div>
+                  <div class="notes-block">{{ m.commitMessage }}</div>
+                </div>
+
+                <div class="detail-section" *ngIf="m.notes">
+                  <div class="section-head">
+                    <strong>Notes / Summary</strong>
+                    <button type="button" class="mini-btn" (click)="copyText(m.notes, 'notes-' + m.id, $event)">
+                      <mat-icon>{{ copiedId === 'notes-' + m.id ? 'check' : 'content_copy' }}</mat-icon>
+                      {{ copiedId === 'notes-' + m.id ? 'Copied' : 'Copy' }}
+                    </button>
+                  </div>
+                  <div class="notes-block">{{ m.notes }}</div>
+                </div>
+
+                <div class="detail-section" *ngIf="m.tags && m.tags.length > 0">
+                  <div class="section-head"><strong>Tags</strong></div>
+                  <div class="tags-wrap">
+                    <button type="button"
+                            class="tag-chip"
+                            [class.active]="tag === t"
+                            *ngFor="let t of m.tags"
+                            (click)="filterByTag(t, $event)">
+                      #{{ t }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="detail-section" *ngIf="m.failingTests && m.failingTests.length > 0">
+                  <div class="section-head">
+                    <strong>Failing Tests ({{ m.failingTests.length }})</strong>
+                  </div>
+                  <ul class="failing-list">
+                    <li *ngFor="let ft of m.failingTests"><code>{{ ft }}</code></li>
+                  </ul>
+                </div>
+
+                <div class="detail-section" *ngIf="m.command">
+                  <div class="section-head">
+                    <strong>Command</strong>
+                    <button type="button" class="mini-btn" (click)="copyText(m.command, 'cmd-' + m.id, $event)">
+                      <mat-icon>{{ copiedId === 'cmd-' + m.id ? 'check' : 'content_copy' }}</mat-icon>
+                      {{ copiedId === 'cmd-' + m.id ? 'Copied' : 'Copy' }}
+                    </button>
+                  </div>
+                  <pre class="cmd-block">{{ m.command }}</pre>
+                </div>
+
+                <div class="detail-section" *ngIf="m.logReference || detailsById[m.id]?.logPreview">
+                  <div class="section-head">
+                    <strong>Execution Log</strong>
+                    <span class="muted-note" *ngIf="detailsById[m.id]?.logTruncated">(tail 64 KB)</span>
+                    <span class="muted-note mono" *ngIf="m.logReference" [title]="m.logReference">{{ m.logReference }}</span>
+                    <span class="spacer"></span>
+                    <input *ngIf="detailsById[m.id]?.logPreview"
+                           type="text"
+                           class="output-filter"
+                           [(ngModel)]="logFilter[m.id]"
+                           placeholder="Filter log lines…" />
+                    <button *ngIf="detailsById[m.id]?.logPreview"
+                            type="button"
+                            class="mini-btn"
+                            (click)="copyText(detailsById[m.id].logPreview, 'log-' + m.id, $event)">
+                      <mat-icon>{{ copiedId === 'log-' + m.id ? 'check' : 'content_copy' }}</mat-icon>
+                      {{ copiedId === 'log-' + m.id ? 'Copied' : 'Copy' }}
+                    </button>
+                  </div>
+
+                  <div *ngIf="loadingDetail[m.id]" class="inline-loading">
+                    <mat-spinner diameter="18"></mat-spinner>
+                    <span>Loading execution log…</span>
+                  </div>
+
+                  <pre *ngIf="!loadingDetail[m.id] && detailsById[m.id]?.logPreview" class="output-block">{{ filteredLog(m.id) }}</pre>
+
+                  <div *ngIf="!loadingDetail[m.id] && !detailsById[m.id]?.logPreview" class="muted-empty">
+                    Referenced log file is not readable on disk ({{ detailsById[m.id] ? detailsById[m.id].logSource : 'unavailable' }}).
+                  </div>
+                </div>
+
+                <div class="detail-section" *ngIf="detailsById[m.id]?.rawFields">
+                  <div class="section-head">
+                    <button type="button" class="mini-btn" (click)="showRawJson[m.id] = !showRawJson[m.id]">
+                      <mat-icon>{{ showRawJson[m.id] ? 'expand_less' : 'code' }}</mat-icon>
+                      {{ showRawJson[m.id] ? 'Hide Raw JSON' : 'Show Raw JSON' }}
+                    </button>
+                  </div>
+                  <pre *ngIf="showRawJson[m.id]" class="output-block">{{ rawJsonText(m.id) }}</pre>
+                </div>
+              </div>
+            </div>
+
+            <aside *ngIf="showTranscriptContext && m.sessionId" class="entry-transcript-col">
+              <app-transcript-context-pane
+                [sessionId]="m.sessionId"
+                [timestamp]="m.timestamp"
+                [conversationTitle]="m.conversationTitle"
+                [openReviewRoute]="['/reviews', m.sessionId]"
+                [compact]="true">
+              </app-transcript-context-pane>
+            </aside>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>

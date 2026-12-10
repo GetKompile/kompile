@@ -202,6 +202,9 @@ public final class BuildTool implements CliTool {
         // the ledger records the real output size so a failure is never "unexplained" again.
         record.put("outputChars", fullOutput.length());
         record.put("outputTruncated", fullOutput.length() > result.getOutput().length());
+        if (!fullOutput.isEmpty()) {
+            record.put("outputPreview", ScriptRunStore.boundPreview(fullOutput));
+        }
 
         boolean provenanceSaved;
         String provenanceWarning = null;

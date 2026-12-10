@@ -3,9 +3,9 @@
   ~ Licensed under the Apache License, Version 2.0 (the "License").
   -->
 
-<div class="graphs-hub">
-  <!-- Hub header with CTA -->
-  <div class="hub-header">
+<div class="graphs-hub" [class.compact-chrome]="hideOuterChrome">
+  <!-- Hub header with CTA (hidden when shell nav already owns the top-level section tabs) -->
+  <div class="hub-header" *ngIf="!hideOuterChrome">
     <div class="hub-header-left">
       <h2>Graphs</h2>
       <p class="subtitle">Manage knowledge graphs as assets — explore, build, reason, and audit.</p>
@@ -19,17 +19,111 @@
     </div>
   </div>
 
-  <!-- D1 Cold-start banner: shown when a fact sheet is active but has no facts yet -->
+  <!-- Compact contextual bar shown when outer shell owns the top nav (Contextual Intelligence :8083) -->
+  <div class="context-bar" *ngIf="hideOuterChrome">
+    <div class="context-bar-left">
+      <label class="context-scope-label" for="hub-factsheet-select">
+        <mat-icon>{{ activeKgraph ? 'scatter_plot' : 'folder' }}</mat-icon>
+        <span>Active Graph:</span>
+      </label>
+      <select id="hub-factsheet-select"
+              class="context-sheet-select"
+              [ngModel]="selectedScopeKey"
+              (ngModelChange)="onSwitchScope($event)"
+              [disabled]="activatingKgraph || (factSheets.length === 0 && kgraphArchives.length === 0)">
+        <optgroup label="Fact Sheets" *ngIf="factSheets.length > 0">
+          <option *ngFor="let fs of factSheets" [ngValue]="'sheet:' + fs.id">
+            {{ fs.name }} (#{{ fs.id }} · {{ fs.factCount | number }} facts)
+          </option>
+        </optgroup>
+        <optgroup label="Portable .kgraph Archives (load across all pages)" *ngIf="kgraphArchives.length > 0">
+          <option *ngFor="let kg of kgraphArchives" [ngValue]="'kgraph:' + kg.path">
+            .kgraph · {{ kg.name }} ({{ kg.entityCount | number }} nodes · {{ kg.linkCount | number }} edges)
+          </option>
+        </optgroup>
+      </select>
+      <span class="context-pill kgraph-active-pill"
+            *ngIf="activeKgraph"
+            [matTooltip]="'Mounted from ' + activeKgraph.path">
+        <mat-icon>hub</mat-icon> .kgraph active
+      </span>
+      <button type="button"
+              class="context-icon-btn"
+              *ngIf="activeKgraph"
+              (click)="reloadActiveKgraph()"
+              [disabled]="activatingKgraph"
+              matTooltip="Reload active .kgraph archive from disk">
+        <mat-icon>sync</mat-icon>
+      </button>
+      <span class="context-pill" *ngIf="activatingKgraph">
+        Loading .kgraph…
+      </span>
+      <span class="context-pill" matTooltip="Indexed graph nodes in this scope">
+        <strong>{{ catalog.totalNodes | number }}</strong> nodes
+      </span>
+      <span class="context-pill" matTooltip="Indexed graph edges in this scope">
+        <strong>{{ catalog.totalEdges | number }}</strong> edges
+      </span>
+      <span class="context-pill" matTooltip="Queryable KB predicates discovered in this scope">
+        <strong>{{ catalog.predicates.length }}</strong> predicates
+      </span>
+      <button type="button"
+              class="context-icon-btn"
+              (click)="refreshCatalog()"
+              [disabled]="catalog.loading"
+              matTooltip="Refresh live graph inventory">
+        <mat-icon>refresh</mat-icon>
+      </button>
+    </div>
+
+    <div class="context-bar-actions">
+      <button mat-stroked-button type="button" (click)="openKgraphWorkspace()"
+              matTooltip="Inspect and mount local .kgraph archives">
+        <mat-icon>scatter_plot</mat-icon>
+        .kgraph Archives
+      </button>
+      <button mat-raised-button color="primary" type="button" (click)="openAsk()"
+              matTooltip="Ask natural-language questions or verify/explain logical claims against this graph">
+        <mat-icon>question_answer</mat-icon>
+        Ask &amp; Verify
+      </button>
+    </div>
+  </div>
+
+  <!-- D1 Cold-start banner: actionable guide when active graph is empty -->
   <div *ngIf="showColdStartBanner" class="cold-start-banner" role="alert">
-    <mat-icon class="banner-icon">info</mat-icon>
+    <mat-icon class="banner-icon">auto_awesome</mat-icon>
     <div class="banner-body">
-      <span class="banner-title">This graph is empty — here's how to populate it:</span>
-      <ol class="banner-steps">
-        <li><strong>Build graph (crawl)</strong> — add sources and run a crawl to extract nodes &amp; edges</li>
-        <li><strong>Bind / derive an ontology</strong> — go to the Ontology section to give the graph a schema</li>
-        <li><strong>Run grounding cascade</strong> — use Reason → Grounding to propagate facts through the KB</li>
-        <li><strong>Learn weights</strong> — use Reason → Weights to train confidence scores from evidence</li>
-      </ol>
+      <span class="banner-title">This graph is currently empty — mount a local <code>.kgraph</code> archive, run a live demo, or populate via MCP tools:</span>
+      <div class="banner-quick-actions">
+        <button mat-raised-button color="primary" type="button"
+                *ngIf="kgraphArchives.length > 0"
+                [disabled]="activatingKgraph"
+                (click)="activateKgraphArchive(kgraphArchives[0].path)">
+          <mat-icon>hub</mat-icon>
+          Load {{ kgraphArchives[0].name }} ({{ kgraphArchives[0].entityCount | number }} nodes)
+        </button>
+        <button mat-raised-button [color]="kgraphArchives.length === 0 ? 'primary' : undefined" type="button" (click)="openSimulator()">
+          <mat-icon>science</mat-icon> Launch Graph Simulator (Demo)
+        </button>
+        <button mat-stroked-button type="button" (click)="openKgraphWorkspace()">
+          <mat-icon>folder_open</mat-icon> Browse .kgraph Archives
+        </button>
+        <button mat-stroked-button type="button" (click)="openAsk()">
+          <mat-icon>question_answer</mat-icon> Open Ask &amp; Logic QA
+        </button>
+        <button mat-stroked-button type="button" (click)="showMcpGuide = !showMcpGuide">
+          <mat-icon>terminal</mat-icon> {{ showMcpGuide ? 'Hide MCP Write Guide' : 'How Agents Populate via MCP' }}
+        </button>
+      </div>
+      <div *ngIf="showMcpGuide" class="mcp-guide-box">
+        <div><strong>Agents typically build &amp; update graphs via Kompile MCP tools, then you browse &amp; interrogate them here:</strong></div>
+        <ul>
+          <li><code>crawl_source(path="...")</code> or <code>crawl_source(text="...")</code> — extracts entities, relations, and KB facts automatically</li>
+          <li><code>graph_import(path="/path/to/archive.kgraph")</code> — loads a portable <code>.kgraph</code> archive into the active fact sheet</li>
+          <li><code>knowledge_graph(action="list_predicates")</code> / <code>ask_graph_verify(atom="...")</code> — inspect and verify claims from any agent session</li>
+        </ul>
+      </div>
     </div>
     <button class="banner-dismiss" (click)="dismissColdStartBanner()" aria-label="Dismiss">
       <mat-icon>close</mat-icon>
@@ -37,7 +131,7 @@
   </div>
 
   <!-- ── Outer section tabs ───────────────────────────────────────────────── -->
-  <div class="section-tabs">
+  <div class="section-tabs" *ngIf="!hideOuterChrome">
     <button *ngFor="let sec of sections"
             class="section-tab"
             [class.active]="activeSection === sec"
@@ -80,8 +174,8 @@
     <ng-container *ngIf="activeSection === 'explore'">
       <div *ngIf="activeTab === 'visualizer'" class="graph-explore-panel">
         <app-graph-visualizer
-          [factSheetId]="activeFactSheet?.id || null"
-          [factSheetName]="activeFactSheet?.name || ''"
+          [factSheetId]="activeFactSheet.id || null"
+          [factSheetName]="activeFactSheet.name || ''"
           [focusNodeId]="focusNodeId">
         </app-graph-visualizer>
       </div>
@@ -128,7 +222,7 @@
     <!-- REASON section -->
     <ng-container *ngIf="activeSection === 'reason'">
       <div *ngIf="activeTab === 'grounding'">
-        <app-grounding-console-panel></app-grounding-console-panel>
+        <app-grounding-console-panel [hideScopePicker]="hideOuterChrome"></app-grounding-console-panel>
       </div>
       <div *ngIf="activeTab === 'liveReasoning'">
         <app-grounding-monitor [factSheetId]="activeFactSheetId"></app-grounding-monitor>
@@ -184,30 +278,42 @@
       </div>
     </ng-container>
 
-    <!-- ONTOLOGY section — uses its own mat-tab-group for the inner sub-tabs -->
+    <!-- ONTOLOGY section — linear 5-step workflow synced across tabs -->
     <ng-container *ngIf="activeSection === 'ontology'">
-      <mat-tab-group class="ontology-subtabs" animationDuration="150ms">
-        <mat-tab label="Binding &amp; Conformance">
+      <mat-tab-group class="ontology-subtabs" animationDuration="150ms" [(selectedIndex)]="ontologyTabIndex">
+        <mat-tab label="1. Setup &amp; Verify">
           <ng-template matTabContent>
-            <app-graph-ontology-panel [factSheetId]="activeFactSheetId"></app-graph-ontology-panel>
+            <app-graph-ontology-panel
+              [factSheetId]="activeFactSheetId"
+              [refreshToken]="ontologyRefreshToken"
+              (openBuilder)="onOpenTypeBuilder($event)"
+              (schemaChanged)="onOntologySchemaChanged()">
+            </app-graph-ontology-panel>
           </ng-template>
         </mat-tab>
-        <mat-tab label="Schemas">
+        <mat-tab label="2. Type Builder">
           <ng-template matTabContent>
-            <app-process-ontology></app-process-ontology>
+            <app-process-ontology
+              [factSheetId]="activeFactSheetId"
+              [focusSchemaId]="builderFocusSchemaId"
+              (schemaChanged)="onOntologySchemaChanged()">
+            </app-process-ontology>
           </ng-template>
         </mat-tab>
-        <mat-tab label="Taxonomy">
+        <mat-tab label="3. Type Explorer">
           <ng-template matTabContent>
-            <app-taxonomy-browser [factSheetId]="activeFactSheetId"></app-taxonomy-browser>
+            <app-taxonomy-browser
+              [factSheetId]="activeFactSheetId"
+              [refreshToken]="ontologyRefreshToken">
+            </app-taxonomy-browser>
           </ng-template>
         </mat-tab>
-        <mat-tab label="Categories">
+        <mat-tab label="4. Categories">
           <ng-template matTabContent>
             <app-category-manager [factSheetId]="activeFactSheetId"></app-category-manager>
           </ng-template>
         </mat-tab>
-        <mat-tab label="Type &amp; Entity Resolution">
+        <mat-tab label="5. Merge &amp; Deduplicate">
           <ng-template matTabContent>
             <app-type-resolution-panel [factSheetId]="activeFactSheetId"></app-type-resolution-panel>
           </ng-template>

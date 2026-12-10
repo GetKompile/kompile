@@ -15,6 +15,7 @@
  */
 
 import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
+import { MatSnackBar } from '@angular/material/snack-bar';
 import { Router } from '@angular/router';
 import { firstValueFrom, Subscription } from 'rxjs';
 import { ShellNavItem } from '@shared/components/app-shell/app-shell.component';
@@ -35,8 +36,10 @@ import { ProductChatContextService } from './components/product-chat/product-cha
   template: `
     <p *ngIf="checkingProduct" role="status">Checking chat host…</p>
     <p *ngIf="productError" role="alert">{{ productError }}</p>
-    <router-outlet *ngIf="!checkingProduct && productMode && !productError"></router-outlet>
-    <app-shell *ngIf="!checkingProduct && !productMode && !productError"
+    <div *ngIf="!checkingProduct && (productMode || embedMode) && !productError" class="embed-chat-root">
+      <router-outlet></router-outlet>
+    </div>
+    <app-shell *ngIf="!checkingProduct && !productMode && !embedMode && !productError"
       persona="chat"
       [navItems]="visibleNavItems"
       [legacyKeyMap]="legacyKeyMap"
@@ -44,36 +47,82 @@ import { ProductChatContextService } from './components/product-chat/product-cha
       [settingsClick]="onSettingsClick"
       [showProjectExplorer]="!harnessMode">
     </app-shell>
-  `
+  `,
+  styles: [`
+    .embed-chat-root {
+      height: 100vh;
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+  `]
 })
 export class AppComponent implements OnInit, OnDestroy {
   checkingProduct = true;
   productMode = false;
+  embedMode = AppComponent.detectEmbedMode();
   productError = '';
   harnessMode = false;
+  contextualIntelligenceInstalled = false;
   contextualIntelligenceUrl: string | null = null;
+  codingToolsInstalled = false;
+  codingToolsUrl: string | null = null;
+  launchingCi = false;
+  launchingCodingTools = false;
   private configSub?: Subscription;
   constructor(
     private readonly product: ProductChatContextService,
     private readonly router: Router,
-    @Optional() private readonly configService?: ConfigService
+    @Optional() private readonly configService?: ConfigService,
+    @Optional() private readonly snackBar?: MatSnackBar
   ) {}
+
+  get showStartCiPill(): boolean {
+    return this.harnessMode && this.contextualIntelligenceInstalled && !this.contextualIntelligenceUrl;
+  }
+
+  get showStartCodingToolsPill(): boolean {
+    return this.harnessMode && this.codingToolsInstalled && !this.codingToolsUrl;
+  }
+
   async ngOnInit(): Promise<void> {
+    this.embedMode = AppComponent.detectEmbedMode();
+    AppComponent.applyInitialEmbedTheme();
+    const applyConfig = (cfg: {
+      mode?: string;
+      contextualIntelligenceInstalled?: boolean;
+      contextualIntelligenceRunning?: boolean;
+      contextualIntelligenceUrl?: string;
+      codingToolsInstalled?: boolean;
+      codingToolsRunning?: boolean;
+      codingToolsUrl?: string;
+    }) => {
+      const nextHarness = cfg.mode === 'harness';
+      const nextCiInstalled = Boolean(cfg.contextualIntelligenceInstalled);
+      const nextCi = cfg.contextualIntelligenceRunning && cfg.contextualIntelligenceUrl
+        ? cfg.contextualIntelligenceUrl
+        : null;
+      const nextCtInstalled = Boolean(cfg.codingToolsInstalled);
+      const nextCt = cfg.codingToolsRunning && cfg.codingToolsUrl
+        ? cfg.codingToolsUrl
+        : null;
+      this.contextualIntelligenceInstalled = nextCiInstalled;
+      this.codingToolsInstalled = nextCtInstalled;
+      if (nextHarness !== this.harnessMode
+          || nextCi !== this.contextualIntelligenceUrl
+          || nextCt !== this.codingToolsUrl) {
+        this.harnessMode = nextHarness;
+        this.contextualIntelligenceUrl = nextCi;
+        this.codingToolsUrl = nextCt;
+        this.rebuildNavItems();
+      }
+    };
     if (this.configService) {
-      this.configSub = this.configService.config$.subscribe(cfg => {
-        this.harnessMode = cfg.mode === 'harness';
-        this.contextualIntelligenceUrl = cfg.contextualIntelligenceRunning && cfg.contextualIntelligenceUrl
-          ? cfg.contextualIntelligenceUrl
-          : null;
-      });
+      this.configSub = this.configService.config$.subscribe(cfg => applyConfig(cfg));
     }
     const configReady = this.configService?.configLoaded$
-      ? firstValueFrom(this.configService.configLoaded$).then(cfg => {
-          this.harnessMode = cfg.mode === 'harness';
-          this.contextualIntelligenceUrl = cfg.contextualIntelligenceRunning && cfg.contextualIntelligenceUrl
-            ? cfg.contextualIntelligenceUrl
-            : null;
-        }).catch(() => undefined)
+      ? firstValueFrom(this.configService.configLoaded$).then(cfg => applyConfig(cfg)).catch(() => undefined)
       : Promise.resolve();
     try {
       const [descriptor] = await Promise.all([this.product.load(), configReady]);
@@ -92,29 +141,78 @@ export class AppComponent implements OnInit, OnDestroy {
     { label: 'Project',               shortLabel: 'Project',   icon: 'folder',              route: '/project' },
     { label: 'Dashboard & Cost',      shortLabel: 'Cost',      icon: 'insights',            route: '/insights' },
     { label: 'Processes & Subagents', shortLabel: 'Processes', icon: 'memory',              route: '/processes' },
-    { label: 'Sources & Peers',       shortLabel: 'Sources',   icon: 'devices',             route: '/sources' },
-    { label: 'Storage & Disk',        shortLabel: 'Storage',   icon: 'storage',             route: '/storage' }
+    { label: 'Sources & Peers',       shortLabel: 'Sources',      icon: 'devices',             route: '/sources' },
+    { label: 'Integrations',          shortLabel: 'Integrations', icon: 'extension',           route: '/integrations' },
+    { label: 'Channels',              shortLabel: 'Channels',     icon: 'forum',               route: '/channels' },
+    { label: 'Storage & Disk',        shortLabel: 'Storage',      icon: 'storage',             route: '/storage' }
   ];
 
-  private readonly harnessNavRoutes = new Set(['/chat', '/insights', '/processes', '/sources', '/storage']);
+  private readonly harnessNavRoutes = new Set(['/chat', '/insights', '/processes', '/sources', '/integrations', '/channels', '/storage']);
+  visibleNavItems: ShellNavItem[] = this.navItems;
 
-  get visibleNavItems(): ShellNavItem[] {
+  private rebuildNavItems(): void {
     const base = this.harnessMode
       ? this.navItems.filter(item => this.harnessNavRoutes.has(item.route))
       : this.navItems;
-    if (!this.contextualIntelligenceUrl) {
-      return base;
+    const extras: ShellNavItem[] = [];
+    if (this.codingToolsUrl) {
+      extras.push({
+        label: 'Coding Tools',
+        shortLabel: 'Code',
+        icon: 'difference',
+        route: '',
+        externalUrl: this.codingToolsUrl
+      });
     }
-    return [
-      ...base,
-      {
+    if (this.contextualIntelligenceUrl) {
+      extras.push({
         label: 'Contextual Intelligence',
         shortLabel: 'Graphs',
         icon: 'hub',
         route: '',
         externalUrl: this.contextualIntelligenceUrl
+      });
+    }
+    this.visibleNavItems = extras.length ? [...base, ...extras] : base;
+  }
+
+  startCompanion(module: 'contextual-intelligence' | 'coding-tools'): void {
+    if (!this.configService) {
+      return;
+    }
+    const isCi = module === 'contextual-intelligence';
+    const label = isCi ? 'Contextual Intelligence' : 'Coding Tools';
+    if (isCi) {
+      if (this.launchingCi) return;
+      this.launchingCi = true;
+    } else {
+      if (this.launchingCodingTools) return;
+      this.launchingCodingTools = true;
+    }
+    this.configService.launchCompanion(module).subscribe({
+      next: res => {
+        if (isCi) this.launchingCi = false;
+        else this.launchingCodingTools = false;
+        if (res?.ok && res.url) {
+          this.snackBar?.open(
+            res.started ? `${label} started at ${res.url}` : `${label} is running at ${res.url}`,
+            'Open',
+            { duration: 4000 }
+          );
+          if (typeof window !== 'undefined' && typeof window.open === 'function') {
+            window.open(res.url, '_blank', 'noopener');
+          }
+        } else {
+          this.snackBar?.open(res?.error || `Could not start ${label}`, 'Dismiss', { duration: 6000 });
+        }
+      },
+      error: err => {
+        if (isCi) this.launchingCi = false;
+        else this.launchingCodingTools = false;
+        const msg = err?.error?.error || err?.message || `Could not start ${label}`;
+        this.snackBar?.open(msg, 'Dismiss', { duration: 6000 });
       }
-    ];
+    });
   }
 
   /**
@@ -142,4 +240,30 @@ export class AppComponent implements OnInit, OnDestroy {
     const base = window.location.origin + window.location.pathname;
     window.open(`${base}#/settings`, '_blank', 'noopener');
   };
+
+  private static readEmbedQueryParams(): URLSearchParams {
+    if (typeof window === 'undefined' || !window.location) {
+      return new URLSearchParams();
+    }
+    const merged = new URLSearchParams(window.location.search || '');
+    const hash = window.location.hash || '';
+    const qIdx = hash.indexOf('?');
+    if (qIdx >= 0) {
+      const hashParams = new URLSearchParams(hash.slice(qIdx + 1));
+      hashParams.forEach((v, k) => merged.set(k, v));
+    }
+    return merged;
+  }
+
+  private static detectEmbedMode(): boolean {
+    const raw = AppComponent.readEmbedQueryParams().get('embed');
+    return raw === '1' || raw === 'true';
+  }
+
+  private static applyInitialEmbedTheme(): void {
+    const theme = AppComponent.readEmbedQueryParams().get('theme');
+    if (typeof document !== 'undefined' && document.body && (theme === 'dark' || theme === 'light')) {
+      document.body.classList.toggle('dark-theme', theme === 'dark');
+    }
+  }
 }

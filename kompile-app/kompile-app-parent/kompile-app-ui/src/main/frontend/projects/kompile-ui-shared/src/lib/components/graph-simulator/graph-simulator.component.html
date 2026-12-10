@@ -12,31 +12,57 @@
         <mat-card-title><mat-icon>science</mat-icon> Scenario</mat-card-title>
       </mat-card-header>
       <mat-card-content>
-        <mat-form-field appearance="outline" class="full-width">
-          <mat-label>Dataset scenario</mat-label>
-          <mat-select [ngModel]="selectedScenario?.id"
-                      (ngModelChange)="onScenarioSelected($event)">
-            <mat-option *ngFor="let s of scenarios" [value]="s.id">{{ s.name }}</mat-option>
-          </mat-select>
-        </mat-form-field>
+        <mat-button-toggle-group [(ngModel)]="sourceMode" class="source-mode-toggle" aria-label="Simulation source">
+          <mat-button-toggle value="synthetic">Synthetic</mat-button-toggle>
+          <mat-button-toggle value="fork">Fork Sheet</mat-button-toggle>
+        </mat-button-toggle-group>
 
-        <p class="scenario-description" *ngIf="selectedScenario">{{ selectedScenario.description }}</p>
-        <div class="plants" *ngIf="selectedScenario">
-          <span class="plant-chip" *ngFor="let p of selectedScenario.plants">{{ p }}</span>
-        </div>
+        <ng-container *ngIf="sourceMode === 'synthetic'">
+          <mat-form-field appearance="outline" class="full-width">
+            <mat-label>Dataset scenario</mat-label>
+            <mat-select [ngModel]="selectedScenario?.id"
+                        (ngModelChange)="onScenarioSelected($event)">
+              <mat-option *ngFor="let s of scenarios" [value]="s.id">{{ s.name }}</mat-option>
+            </mat-select>
+          </mat-form-field>
 
-        <div class="param-grid" *ngIf="selectedScenario">
-          <mat-form-field appearance="outline" *ngFor="let p of selectedScenario.params">
-            <mat-label>{{ p.label }}</mat-label>
-            <input matInput type="number" [min]="p.min" [max]="p.max"
-                   [step]="p.type === 'double' ? 0.05 : 1"
-                   [(ngModel)]="paramValues[p.key]">
+          <p class="scenario-description" *ngIf="selectedScenario">{{ selectedScenario.description }}</p>
+          <div class="plants" *ngIf="selectedScenario">
+            <span class="plant-chip" *ngFor="let p of selectedScenario.plants">{{ p }}</span>
+          </div>
+
+          <div class="param-grid" *ngIf="selectedScenario">
+            <mat-form-field appearance="outline" *ngFor="let p of selectedScenario.params">
+              <mat-label>{{ p.label }}</mat-label>
+              <input matInput type="number" [min]="p.min" [max]="p.max"
+                     [step]="p.type === 'double' ? 0.05 : 1"
+                     [(ngModel)]="paramValues[p.key]">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Seed</mat-label>
+              <input matInput type="number" [(ngModel)]="seed">
+            </mat-form-field>
+          </div>
+        </ng-container>
+
+        <ng-container *ngIf="sourceMode === 'fork'">
+          <mat-form-field appearance="outline" class="full-width">
+            <mat-label>Source fact sheet to fork</mat-label>
+            <mat-select [(ngModel)]="forkFactSheetId">
+              <mat-option *ngFor="let fs of availableFactSheets" [value]="fs.id">
+                {{ fs.name }} (#{{ fs.id }})
+              </mat-option>
+            </mat-select>
           </mat-form-field>
-          <mat-form-field appearance="outline">
-            <mat-label>Seed</mat-label>
-            <input matInput type="number" [(ngModel)]="seed">
+          <p class="scenario-description">
+            Clones non-stale nodes and edges into an isolated sandbox sheet so you can test reasoning
+            stages and dry-run pruning without mutating the source graph.
+          </p>
+          <mat-form-field appearance="outline" class="full-width">
+            <mat-label>Replay ticks</mat-label>
+            <input matInput type="number" min="1" max="20" [(ngModel)]="forkTicks">
           </mat-form-field>
-        </div>
+        </ng-container>
 
         <div class="run-config">
           <mat-form-field appearance="outline">
@@ -64,8 +90,8 @@
       </mat-card-content>
       <mat-card-actions>
         <button mat-raised-button color="primary" (click)="start()"
-                [disabled]="!selectedScenario || starting">
-          <mat-icon>play_circle</mat-icon> Start run
+                [disabled]="!canStart()">
+          <mat-icon>play_circle</mat-icon> {{ sourceMode === 'fork' ? 'Fork & start' : 'Start run' }}
         </button>
       </mat-card-actions>
     </mat-card>
@@ -81,7 +107,9 @@
         <div class="run-row" *ngFor="let r of runs"
              [class.active]="activeRun?.runId === r.runId" (click)="attach(r)">
           <span class="status-dot" [ngClass]="statusClass(r.status)"></span>
-          <span class="run-name">{{ r.scenarioId }} · seed {{ r.seed }}</span>
+          <span class="run-name">
+            {{ r.forkFactSheetId ? ('fork #' + r.forkFactSheetId) : (r.scenarioId + ' · seed ' + r.seed) }}
+          </span>
           <span class="run-sub">{{ r.ticksApplied }}/{{ r.totalTicks }} ticks</span>
           <button mat-icon-button (click)="dispose(r); $event.stopPropagation()"
                   matTooltip="Dispose run + delete sandbox sheet">
@@ -136,6 +164,46 @@
                             [factSheetName]="activeRun.scenarioName + ' (simulation)'"
                             [simTruthNodeMap]="revealTruth ? truthNodeMap : null">
       </app-graph-visualizer>
+    </div>
+
+    <!-- Bottom timeline & learning curve strip (Design §7) -->
+    <div class="sim-timeline-strip" *ngIf="activeRun && activeRun.timeline.length > 0">
+      <div class="timeline-metrics-col">
+        <div class="timeline-title">Timeline</div>
+        <div class="timeline-kpis">
+          <span><strong>{{ activeRun.ticksApplied }}/{{ activeRun.totalTicks }}</strong> ticks</span>
+          <span><strong>{{ activeRun.nodesCreated }}</strong> nodes</span>
+          <span><strong>{{ activeRun.edgesCreated }}</strong> edges</span>
+          <span><strong>{{ totalDerivedLastPass() }}</strong> derived</span>
+          <span *ngIf="totalMaterializedLastPass() > 0"><strong>{{ totalMaterializedLastPass() }}</strong> materialized</span>
+        </div>
+      </div>
+
+      <div class="timeline-chart-col" *ngIf="reasonedTimeline().length > 0">
+        <div class="timeline-title">Macro-F1 learning curve ({{ reasonedTimeline().length }} pass{{ reasonedTimeline().length === 1 ? '' : 'es' }})</div>
+        <svg class="f1-sparkline" viewBox="0 0 240 56" preserveAspectRatio="none" aria-label="Macro-F1 learning curve">
+          <line x1="6" y1="50" x2="234" y2="50" class="spark-axis"></line>
+          <line x1="6" y1="28" x2="234" y2="28" class="spark-grid"></line>
+          <polyline *ngIf="reasonedTimeline().length > 1" [attr.points]="f1SparklinePoints()" class="spark-line"></polyline>
+          <circle *ngFor="let pt of f1SparklineDots()" [attr.cx]="pt.x" [attr.cy]="pt.y" r="3.5" class="spark-dot">
+            <title>Tick {{ pt.tick }}: Macro-F1 {{ pt.f1 | number:'1.2-2' }} · {{ pt.derived }} derived</title>
+          </circle>
+        </svg>
+      </div>
+
+      <div class="timeline-cal-col" *ngIf="calibrationBuckets().length > 0">
+        <div class="timeline-title">Calibration (conf vs acc · ECE {{ activeRun.lastScore?.ece | number:'1.3-3' }})</div>
+        <div class="cal-bars">
+          <div class="cal-bucket" *ngFor="let b of calibrationBuckets()"
+               [matTooltip]="b.label + ': ' + b.count + ' claims · mean conf ' + b.confPct + '% · accuracy ' + b.accPct + '%'">
+            <div class="cal-bar-pair">
+              <div class="cal-bar conf" [style.height.%]="b.confPct"></div>
+              <div class="cal-bar acc" [style.height.%]="b.accPct"></div>
+            </div>
+            <span class="cal-label">{{ b.label }}</span>
+          </div>
+        </div>
+      </div>
     </div>
     <ng-template #noRun>
       <div class="sim-empty">
@@ -227,13 +295,40 @@
 
     <mat-card class="sim-card" *ngIf="activeRun.inferredFacts.length > 0">
       <mat-card-header>
-        <mat-card-title><mat-icon>psychology</mat-icon> Learned facts (last pass)</mat-card-title>
+        <mat-card-title><mat-icon>psychology</mat-icon> Learned facts ({{ activeRun.inferredFacts.length }})</mat-card-title>
       </mat-card-header>
       <mat-card-content>
-        <div class="fact-row" *ngFor="let f of activeRun.inferredFacts.slice(0, 30)"
-             [matTooltip]="(f.rules || []).join('\n') || 'no rule provenance'">
-          <span class="fact-atom">{{ f.atomKey }}</span>
-          <span class="fact-value">{{ f.value | number:'1.2-2' }}</span>
+        <div class="fact-hint">Click any fact to inspect its derivation trail or open in Ask &amp; Logic QA.</div>
+        <div class="fact-list">
+          <button type="button"
+                  class="fact-row fact-row-btn"
+                  *ngFor="let f of activeRun.inferredFacts.slice(0, 30)"
+                  [class.selected]="selectedFact?.atomKey === f.atomKey"
+                  (click)="inspectFact(f)"
+                  [matTooltip]="(f.rules || []).join('\n') || 'Click to explain derivation'">
+            <span class="fact-atom">{{ f.atomKey }}</span>
+            <span class="fact-value">{{ f.value | number:'1.2-2' }}</span>
+          </button>
+        </div>
+
+        <div class="fact-explain-drawer" *ngIf="selectedFact">
+          <div class="fact-explain-head">
+            <code>{{ selectedFact.atomKey }}</code>
+            <button mat-stroked-button type="button" class="mini-qa-btn" (click)="openFactInQa(selectedFact)">
+              <mat-icon>question_answer</mat-icon> Ask &amp; QA
+            </button>
+          </div>
+          <div class="fact-explain-loading" *ngIf="explainingFact">
+            <mat-spinner diameter="16"></mat-spinner>
+            <span>Explaining derivation…</span>
+          </div>
+          <div class="error-note" *ngIf="explainFactError">{{ explainFactError }}</div>
+          <div *ngIf="factExplanation && !explainingFact" class="fact-explain-body">
+            <p class="fact-explain-summary">
+              {{ factExplanation.naturalLanguageSummary || factExplanation.summary || factExplanation.derivation }}
+            </p>
+            <app-reasoning-trail *ngIf="factExplanation.trail" [trail]="factExplanation.trail"></app-reasoning-trail>
+          </div>
         </div>
       </mat-card-content>
     </mat-card>

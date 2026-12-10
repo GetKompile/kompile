@@ -1,0 +1,312 @@
+<div class="explorer-page">
+  <div class="page-header">
+    <div>
+      <h1>Script Run Browser</h1>
+      <p class="subtitle">
+        Inspect registered script executions aligned with conversations, cached verification runs, and script definitions.
+      </p>
+    </div>
+
+    <div class="header-controls">
+      <div class="kpi-strip" *ngIf="summary">
+        <span class="kpi"><strong>{{ summary.total }}</strong> runs</span>
+        <span class="kpi pass"><strong>{{ summary.passed }}</strong> passed</span>
+        <span class="kpi cached" *ngIf="summary.cached > 0"><strong>{{ summary.cached }}</strong> cached</span>
+        <span class="kpi fail" *ngIf="summary.failed + summary.timedOut + summary.aborted > 0">
+          <strong>{{ summary.failed + summary.timedOut + summary.aborted }}</strong> failed
+        </span>
+        <span class="kpi"><strong>{{ registeredScripts.length }}</strong> registered</span>
+      </div>
+
+      <div class="segmented">
+        <button type="button" [class.active]="activeMode === 'runs'" (click)="activeMode = 'runs'">
+          Script Runs ({{ totalMatching }})
+        </button>
+        <button type="button" [class.active]="activeMode === 'registry'" (click)="activeMode = 'registry'">
+          Registered Scripts ({{ registeredScripts.length }})
+        </button>
+      </div>
+
+      <ng-container *ngIf="activeMode === 'runs'">
+        <div class="segmented">
+          <button type="button" [class.active]="groupBy === 'conversation'" (click)="groupBy = 'conversation'; rebuildGroups()">By Conversation</button>
+          <button type="button" [class.active]="groupBy === 'script'" (click)="groupBy = 'script'; rebuildGroups()">By Script</button>
+          <button type="button" [class.active]="groupBy === 'project'" (click)="groupBy = 'project'; rebuildGroups()">By Project</button>
+          <button type="button" [class.active]="groupBy === 'status'" (click)="groupBy = 'status'; rebuildGroups()">By Status</button>
+          <button type="button" [class.active]="groupBy === 'none'" (click)="groupBy = 'none'; rebuildGroups()">Flat</button>
+        </div>
+
+        <div class="segmented">
+          <button type="button"
+                  [class.active]="showTranscriptContext"
+                  (click)="showTranscriptContext = !showTranscriptContext"
+                  matTooltip="Show surrounding conversation transcript beside expanded script runs">
+            Transcript Context
+          </button>
+        </div>
+      </ng-container>
+    </div>
+  </div>
+
+  <!-- MODE 1: SCRIPT RUNS -->
+  <ng-container *ngIf="activeMode === 'runs'">
+    <div class="filter-grid">
+      <input type="text" [(ngModel)]="query" (keyup.enter)="search()" placeholder="Search script, args, description, commit…" />
+      <input type="text" [(ngModel)]="sessionId" (keyup.enter)="search()" placeholder="Conversation title or UUID…" />
+
+      <select [(ngModel)]="projectDirectory" (change)="search()" aria-label="Project">
+        <option value="">All projects</option>
+        <option *ngFor="let p of facets.projects" [value]="p.projectDirectory">{{ p.projectName }} ({{ p.count }})</option>
+      </select>
+
+      <select [(ngModel)]="scriptName" (change)="search()" aria-label="Script">
+        <option value="">All scripts</option>
+        <option *ngFor="let s of facets.scripts" [value]="s.value">{{ s.value }} ({{ s.count }})</option>
+      </select>
+
+      <select [(ngModel)]="interpreter" (change)="search()" aria-label="Interpreter">
+        <option value="">All interpreters</option>
+        <option *ngFor="let i of facets.interpreters" [value]="i.value">{{ i.value }} ({{ i.count }})</option>
+      </select>
+
+      <select [(ngModel)]="status" (change)="search()" aria-label="Status">
+        <option value="">All statuses</option>
+        <option *ngFor="let st of facets.statuses" [value]="st.value">{{ statusLabel(st.value) }} ({{ st.count }})</option>
+      </select>
+
+      <div class="sort-wrap">
+        <select [(ngModel)]="sortBy" (change)="search()" aria-label="Sort by">
+          <option *ngFor="let opt of sortOptions" [value]="opt.value">Sort: {{ opt.label }}</option>
+        </select>
+        <button type="button" class="icon-btn" (click)="toggleSortDir()" [matTooltip]="sortDir === 'desc' ? 'Descending' : 'Ascending'">
+          <mat-icon>{{ sortDir === 'desc' ? 'arrow_downward' : 'arrow_upward' }}</mat-icon>
+        </button>
+      </div>
+
+      <div class="filter-actions">
+        <button type="button" class="btn-primary" (click)="search()">Search</button>
+        <button type="button" class="btn-secondary" (click)="resetFilters()">Reset</button>
+      </div>
+    </div>
+
+    <div *ngIf="loading" class="state-box">
+      <mat-spinner diameter="28"></mat-spinner>
+      <span>Loading script runs…</span>
+    </div>
+
+    <div *ngIf="!loading && error" class="state-box error">
+      <mat-icon>error_outline</mat-icon>
+      <span>{{ error }}</span>
+    </div>
+
+    <div *ngIf="!loading && !error && runs.length === 0" class="state-box">
+      <mat-icon>terminal</mat-icon>
+      <span>No script runs match your filters. Runs executed through the sanctioned <code>script</code> tool are tracked under <code>.kompile/script-runs/</code> and tool journals.</span>
+    </div>
+
+    <div *ngIf="!loading && !error && runs.length > 0" class="groups-wrap">
+      <div class="group-card" *ngFor="let g of groups">
+        <div class="group-header">
+          <strong class="group-title">{{ g.label }}</strong>
+          <span class="chip" *ngIf="g.subLabel">{{ g.subLabel }}</span>
+          <span class="chip">{{ g.runs.length }} {{ g.runs.length === 1 ? 'run' : 'runs' }}</span>
+          <span class="status-count pass" *ngIf="g.passedCount > 0">{{ g.passedCount }} passed</span>
+          <span class="status-count cached" *ngIf="g.cachedCount > 0">{{ g.cachedCount }} cached</span>
+          <span class="status-count fail" *ngIf="g.failedCount > 0">{{ g.failedCount }} failed</span>
+          <span class="chip">{{ formatDuration(g.totalDurationMs) }}</span>
+          <span class="spacer"></span>
+          <a *ngIf="g.route" class="open-pr-link" [routerLink]="g.route">
+            <mat-icon>rate_review</mat-icon> Open PR Review
+          </a>
+        </div>
+
+        <div class="entry-list">
+          <div class="entry-item" *ngFor="let r of g.runs">
+            <div class="entry-summary" (click)="toggleRun(r)">
+              <mat-icon class="chev">{{ expanded[r.id] ? 'expand_more' : 'chevron_right' }}</mat-icon>
+              <span class="status-pill" [ngClass]="statusClass(r.status)">
+                <mat-icon>{{ statusIcon(r.status) }}</mat-icon>
+                {{ statusLabel(r.status) }}
+              </span>
+              <span class="script-name">{{ r.scriptName }}</span>
+              <span class="interp-pill" *ngIf="r.interpreter">{{ r.interpreter }}</span>
+              <span class="args-preview" *ngIf="r.args && r.args.length > 0" [title]="r.args.join(' ')">
+                {{ r.args.join(' ') }}
+              </span>
+              <span class="desc-preview" *ngIf="(!r.args || r.args.length === 0) && r.description" [title]="r.description">
+                {{ r.description }}
+              </span>
+              <span class="spacer"></span>
+
+              <a *ngIf="r.sessionId"
+                 class="ref-chip"
+                 [routerLink]="['/reviews', r.sessionId]"
+                 (click)="$event.stopPropagation()"
+                 [matTooltip]="(r.conversationTitle ? r.conversationTitle + ' · ' : '') + r.sessionId">
+                <mat-icon>forum</mat-icon>
+                <span>{{ r.conversationTitle || shortSession(r.sessionId) }}</span>
+                <span *ngIf="r.conversationTitle" style="opacity:0.7">#{{ r.sessionId.slice(0, 8) }}</span>
+              </a>
+
+              <span class="chip" *ngIf="r.scope">{{ r.scope }}</span>
+              <span class="chip" *ngIf="r.exitCode !== null && r.exitCode !== undefined" [class.exit-err]="r.exitCode !== 0">
+                exit {{ r.exitCode }}
+              </span>
+              <span class="chip">{{ formatDuration(r.durationMs) }}</span>
+              <span class="ts">{{ formatTime(r.timestamp) }}</span>
+            </div>
+
+            <div *ngIf="expanded[r.id]"
+                 class="entry-detail-wrap"
+                 [class.with-transcript]="showTranscriptContext && r.sessionId">
+              <div class="entry-detail-col">
+                <div class="detail-card">
+                  <div class="detail-meta-grid">
+                    <div><span class="meta-k">Run ID</span><code class="meta-v">{{ r.id }}</code></div>
+                    <div><span class="meta-k">Script</span><code class="meta-v">{{ r.scriptName }}</code></div>
+                    <div *ngIf="r.interpreter"><span class="meta-k">Interpreter</span><code class="meta-v">{{ r.interpreter }}</code></div>
+                    <div *ngIf="r.projectName"><span class="meta-k">Project</span><span class="meta-v" [title]="r.projectDirectory || ''">{{ r.projectName }}</span></div>
+                    <div><span class="meta-k">Duration</span><span class="meta-v">{{ formatDuration(r.durationMs) }}</span></div>
+                    <div *ngIf="r.source"><span class="meta-k">Source</span><span class="meta-v">{{ r.source }}</span></div>
+                    <div *ngIf="r.branch"><span class="meta-k">Branch</span><code class="meta-v">{{ r.branch }}</code></div>
+                    <div *ngIf="r.commitShort"><span class="meta-k">Commit</span><code class="meta-v">{{ r.commitShort }}</code></div>
+                    <div *ngIf="r.priorRuns"><span class="meta-k">Prior Cached Runs</span><span class="meta-v">{{ r.priorRuns }}</span></div>
+                  </div>
+
+                  <div class="detail-section" *ngIf="r.description">
+                    <div class="section-head"><strong>Description</strong></div>
+                    <div class="desc-text">{{ r.description }}</div>
+                  </div>
+
+                  <div class="detail-section" *ngIf="r.args && r.args.length > 0">
+                    <div class="section-head">
+                      <strong>Arguments</strong>
+                      <button type="button" class="mini-btn" (click)="copyText(r.args.join(' '), 'args-' + r.id, $event)">
+                        <mat-icon>{{ copiedId === 'args-' + r.id ? 'check' : 'content_copy' }}</mat-icon>
+                        {{ copiedId === 'args-' + r.id ? 'Copied' : 'Copy' }}
+                      </button>
+                    </div>
+                    <div class="args-chips">
+                      <code class="arg-pill" *ngFor="let a of r.args">{{ a }}</code>
+                    </div>
+                  </div>
+
+                  <div class="detail-section">
+                    <div class="section-head">
+                      <strong>Run Output</strong>
+                      <span class="muted-note" *ngIf="detailsById[r.id]?.outputSource && detailsById[r.id].outputSource !== 'none'">
+                        via {{ detailsById[r.id].outputSource }}
+                      </span>
+                      <span class="spacer"></span>
+                      <input *ngIf="detailsById[r.id]?.output"
+                             type="text"
+                             class="output-filter"
+                             [(ngModel)]="outputFilter[r.id]"
+                             placeholder="Filter output lines…" />
+                      <button *ngIf="detailsById[r.id]?.output"
+                              type="button"
+                              class="mini-btn"
+                              (click)="copyText(detailsById[r.id].output, 'out-' + r.id, $event)">
+                        <mat-icon>{{ copiedId === 'out-' + r.id ? 'check' : 'content_copy' }}</mat-icon>
+                        {{ copiedId === 'out-' + r.id ? 'Copied' : 'Copy' }}
+                      </button>
+                    </div>
+
+                    <div *ngIf="loadingDetail[r.id]" class="inline-loading">
+                      <mat-spinner diameter="18"></mat-spinner>
+                      <span>Loading script run output…</span>
+                    </div>
+
+                    <pre *ngIf="!loadingDetail[r.id] && detailsById[r.id]?.output" class="output-block">{{ filteredOutput(r.id) }}</pre>
+
+                    <div *ngIf="!loadingDetail[r.id] && !detailsById[r.id]?.output" class="muted-empty">
+                      No captured output log is available for this script run.
+                    </div>
+                  </div>
+
+                  <div class="detail-section" *ngIf="detailsById[r.id]?.registeredScript?.sourceCode">
+                    <div class="section-head">
+                      <strong>Script Source</strong>
+                      <code class="muted-note">{{ detailsById[r.id].registeredScript?.scriptFile }}</code>
+                      <span class="spacer"></span>
+                      <button type="button" class="mini-btn" (click)="showSourceInRun[r.id] = !showSourceInRun[r.id]">
+                        <mat-icon>code</mat-icon>
+                        {{ showSourceInRun[r.id] ? 'Hide Source' : 'View Source' }}
+                      </button>
+                    </div>
+                    <pre *ngIf="showSourceInRun[r.id]" class="output-block">{{ detailsById[r.id].registeredScript?.sourceCode }}</pre>
+                  </div>
+                </div>
+              </div>
+
+              <aside *ngIf="showTranscriptContext && r.sessionId" class="entry-transcript-col">
+                <app-transcript-context-pane
+                  [sessionId]="r.sessionId"
+                  [timestamp]="r.timestamp"
+                  [conversationTitle]="r.conversationTitle"
+                  [openReviewRoute]="['/reviews', r.sessionId]"
+                  [compact]="true">
+                </app-transcript-context-pane>
+              </aside>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </ng-container>
+
+  <!-- MODE 2: REGISTERED SCRIPTS -->
+  <ng-container *ngIf="activeMode === 'registry'">
+    <div class="registry-toolbar">
+      <input type="text" [(ngModel)]="registryQuery" placeholder="Filter registered scripts by name, description, interpreter, project…" />
+      <button type="button" class="btn-secondary" (click)="loadRegistry()">Refresh</button>
+    </div>
+
+    <div *ngIf="registryLoading" class="state-box">
+      <mat-spinner diameter="28"></mat-spinner>
+      <span>Loading registered scripts…</span>
+    </div>
+
+    <div *ngIf="!registryLoading && filteredRegisteredScripts.length === 0" class="state-box">
+      <mat-icon>code</mat-icon>
+      <span>No registered scripts found under <code>.kompile/scripts/</code> or <code>~/.kompile/scripts/</code>.</span>
+    </div>
+
+    <div *ngIf="!registryLoading && filteredRegisteredScripts.length > 0" class="registry-list">
+      <div class="script-card" *ngFor="let s of filteredRegisteredScripts">
+        <div class="script-card-header" (click)="expandedScripts[scriptKey(s)] = !expandedScripts[scriptKey(s)]">
+          <mat-icon class="chev">{{ expandedScripts[scriptKey(s)] ? 'expand_more' : 'chevron_right' }}</mat-icon>
+          <strong class="script-name">{{ s.name }}</strong>
+          <span class="interp-pill" *ngIf="s.interpreter">{{ s.interpreter }}</span>
+          <span class="scope-pill" [class.user]="s.scope === 'user'">{{ s.scope }}</span>
+          <span class="chip" *ngIf="s.projectName">{{ s.projectName }}</span>
+          <span class="chip" *ngIf="s.cacheResults">cache_results</span>
+          <span class="chip">timeout {{ s.timeoutSeconds }}s</span>
+          <span class="spacer"></span>
+          <span class="chip">{{ s.runCount }} {{ s.runCount === 1 ? 'run' : 'runs' }}</span>
+          <span class="status-count pass" *ngIf="s.passedCount > 0">{{ s.passedCount }} passed</span>
+          <span class="status-count cached" *ngIf="s.cachedCount > 0">{{ s.cachedCount }} cached</span>
+          <span class="status-count fail" *ngIf="s.failedCount > 0">{{ s.failedCount }} failed</span>
+          <button type="button" class="mini-btn" (click)="filterByScript(s.name); $event.stopPropagation()">
+            <mat-icon>filter_alt</mat-icon> View Runs
+          </button>
+        </div>
+
+        <div class="script-card-desc" *ngIf="s.description">{{ s.description }}</div>
+
+        <div class="script-card-source" *ngIf="expandedScripts[scriptKey(s)]">
+          <div class="section-head">
+            <code class="muted-note">{{ s.scriptFile }}</code>
+            <span class="spacer"></span>
+            <button *ngIf="s.sourceCode" type="button" class="mini-btn" (click)="copyText(s.sourceCode, 'src-' + scriptKey(s), $event)">
+              <mat-icon>{{ copiedId === 'src-' + scriptKey(s) ? 'check' : 'content_copy' }}</mat-icon>
+              {{ copiedId === 'src-' + scriptKey(s) ? 'Copied' : 'Copy Source' }}
+            </button>
+          </div>
+          <pre *ngIf="s.sourceCode" class="output-block">{{ s.sourceCode }}</pre>
+          <div *ngIf="!s.sourceCode" class="muted-empty">Script source file could not be read.</div>
+        </div>
+      </div>
+    </div>
+  </ng-container>
+</div>

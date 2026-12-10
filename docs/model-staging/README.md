@@ -13,6 +13,14 @@ bin/kompile-model-staging          # starts REST API + Angular UI on http://loca
 
 See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md#model-staging-8090)** for options (`--port`, `--version`, `--url`, `--local`) and how it pairs with other companions.
 
+### Cross-app interop (`/api/interop`)
+
+Model Staging (`:8090`) participates in the exact same **[Kompile App Interop Framework](../architecture/app-interop-framework.md)** as the Web Harness (`:8081`), Contextual Intelligence (`:8083`), Coding Tools (`:8084`), and Crawl Manager (`:8082`):
+
+- Registers in `InstanceRegistry` (`StagingInstanceRegistration`) and shares `service-endpoints.json` (`ServiceEndpointsConfigController`).
+- Exposes `GET /api/interop/topology`, `GET /api/interop/apps/{appId}/health`, and `POST /api/interop/apps/{appId}/launch` through **`StagingInteropController`** delegating directly to `AppInteropRegistry` (`KompileAppId.MODEL_STAGING`), while keeping `StagingRequestSecurityFilter` (`X-Kompile-Staging-Request` / LAN token) as the single security boundary.
+- Renders the shared peer-switcher bar (`app-interop-bar`) in the `:8090` Angular UI so users can jump to or 1-click launch Web Chat, Contextual Intelligence, or Coding Tools directly from Model Staging.
+
 ## The staging pipeline
 
 Models pass through managed states:

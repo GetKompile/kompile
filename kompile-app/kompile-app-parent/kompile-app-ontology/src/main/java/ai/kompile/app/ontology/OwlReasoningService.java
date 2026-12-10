@@ -17,6 +17,7 @@ package ai.kompile.app.ontology;
 
 import ai.kompile.app.web.dto.ontology.OwlClassificationResponse;
 import ai.kompile.app.web.dto.ontology.OwlReasoningResponse;
+import ai.kompile.core.graphbuilder.GraphBuildCompletedEvent;
 import ai.kompile.core.graphrag.conformance.OwlDerivedRuleProvider;
 import ai.kompile.core.graphrag.typing.GraphNodeTypes;
 import ai.kompile.graph.reasoning.mebn.type.owl.OwlClass;
@@ -43,6 +44,7 @@ import ai.kompile.process.ontology.EntityTypeDefinition;
 import ai.kompile.process.ontology.OntologySchema;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayDeque;
@@ -57,6 +59,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 /**
@@ -92,10 +97,21 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
     /** Maximum number of structured entailment decision traces returned in the REST response. */
     private static final int MAX_ENTAILMENT_TRACES = 60;
 
+    /** Bounded ABox caps for interactive status reads so large graphs stay responsive. */
+    private static final int MAX_STATUS_ENTITIES = 2_000;
+    private static final int MAX_STATUS_EDGES = 6_000;
+    private static final int ABOX_PAGE_SIZE = 1_000;
+    private static final long OWL_CACHE_TTL_MS = 30_000L;
+    private static final int MAX_OWL_CACHE_ENTRIES = 32;
+
+    private record CachedOwlResponse(OwlReasoningResponse response, long cachedAtMs) {}
+
     private final GraphOntologyBindingService bindingService;
     private final OwlOntologyBridge bridge;
     private final OwlRlReasoner reasoner;
     private final KnowledgeGraphService knowledgeGraphService;
+    private final ConcurrentHashMap<Long, CachedOwlResponse> reasonCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, CompletableFuture<OwlReasoningResponse>> reasonInFlight = new ConcurrentHashMap<>();
 
     public OwlReasoningService(GraphOntologyBindingService bindingService,
                                 OwlOntologyBridge bridge,
@@ -110,14 +126,79 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
     // Public API
     // ─────────────────────────────────────────────────────────────────────────────
 
+    public void invalidateCache(Long factSheetId) {
+        if (factSheetId == null) {
+            reasonCache.clear();
+        } else {
+            reasonCache.remove(factSheetId);
+        }
+    }
+
+    @EventListener
+    public void onGraphBuildCompleted(GraphBuildCompletedEvent event) {
+        invalidateCache(event != null ? event.getFactSheetId() : null);
+    }
+
     /**
      * Run OWL 2 RL reasoning over the ontology bound to {@code factSheetId} and return a
-     * structured response.
+     * structured response (served from a short-TTL single-flight cache for interactive page loads).
      *
      * @param factSheetId the fact sheet whose bound ontology to reason over
      * @return a populated {@link OwlReasoningResponse}; never {@code null}
      */
     public OwlReasoningResponse reason(long factSheetId) {
+        return reason(factSheetId, false);
+    }
+
+    /**
+     * Run OWL 2 RL reasoning over the ontology bound to {@code factSheetId}.
+     *
+     * @param factSheetId  the fact sheet whose bound ontology to reason over
+     * @param forceRefresh when true, bypass the short-TTL cache
+     * @return a populated {@link OwlReasoningResponse}; never {@code null}
+     */
+    public OwlReasoningResponse reason(long factSheetId, boolean forceRefresh) {
+        long now = System.currentTimeMillis();
+        if (!forceRefresh) {
+            CachedOwlResponse cached = reasonCache.get(factSheetId);
+            if (cached != null && (now - cached.cachedAtMs()) < OWL_CACHE_TTL_MS) {
+                return cached.response();
+            }
+        }
+
+        CompletableFuture<OwlReasoningResponse> ownFuture = new CompletableFuture<>();
+        CompletableFuture<OwlReasoningResponse> existing = forceRefresh
+                ? null
+                : reasonInFlight.putIfAbsent(factSheetId, ownFuture);
+        if (existing != null) {
+            try {
+                return existing.join();
+            } catch (CompletionException e) {
+                if (e.getCause() instanceof RuntimeException re) throw re;
+                throw e;
+            }
+        }
+        if (forceRefresh) {
+            reasonInFlight.put(factSheetId, ownFuture);
+        }
+
+        try {
+            OwlReasoningResponse response = computeReason(factSheetId);
+            if (reasonCache.size() >= MAX_OWL_CACHE_ENTRIES) {
+                reasonCache.clear();
+            }
+            reasonCache.put(factSheetId, new CachedOwlResponse(response, System.currentTimeMillis()));
+            ownFuture.complete(response);
+            return response;
+        } catch (RuntimeException ex) {
+            ownFuture.completeExceptionally(ex);
+            throw ex;
+        } finally {
+            reasonInFlight.remove(factSheetId, ownFuture);
+        }
+    }
+
+    private OwlReasoningResponse computeReason(long factSheetId) {
         Optional<OntologySchema> schemaOpt = bindingService.resolveActiveOntology(factSheetId);
 
         if (schemaOpt.isEmpty()) {
@@ -131,9 +212,8 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
 
         OwlOntology tbox = bridge.toOwlOntology(schema);
 
-        // Reason over the REAL crawled ABox so the response reflects actual instance-level entailments
-        // (transitive closure + inferred types), not just TBox structure.
-        ReasoningGraph abox = buildAbox(factSheetId);
+        // Reason over a bounded snapshot of the real ABox so interactive page loads stay fast even on huge graphs.
+        ReasoningGraph abox = buildBoundedAbox(factSheetId, MAX_STATUS_ENTITIES, MAX_STATUS_EDGES);
         // Typed table members crawled from workbook master tables (SKU, CHANNEL, ...) join the
         // TBox as classes so schema axioms about them participate in this same pass.
         tbox = TableMemberOntologyBridge.ontologyFromTableMembers(abox, tbox);
@@ -152,6 +232,7 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
      * @return a summary of what was classified + materialized
      */
     public OwlClassificationResponse classify(long factSheetId) {
+        invalidateCache(factSheetId);
         Optional<OntologySchema> schemaOpt = bindingService.autoProvisionStructuralOntology(factSheetId);
         if (schemaOpt.isEmpty()) {
             return OwlClassificationResponse.unbound(factSheetId);
@@ -922,50 +1003,117 @@ public class OwlReasoningService implements OwlDerivedRuleProvider {
      * Returns an empty graph when no {@link KnowledgeGraphService} is wired.
      */
     ReasoningGraph buildAbox(long factSheetId) {
+        return buildBoundedAbox(factSheetId, Integer.MAX_VALUE, Integer.MAX_VALUE);
+    }
+
+    ReasoningGraph buildBoundedAbox(long factSheetId, int maxEntities, int maxEdges) {
         MutableReasoningGraph abox = new MutableReasoningGraph();
         if (knowledgeGraphService == null) {
             return abox;
         }
-        for (GraphNode node : knowledgeGraphService.getNodesByTypeInFactSheet(factSheetId, NodeLevel.ENTITY)) {
-            if (node.getNodeId() == null) continue;
-            Map<String, Object> metadata = nonNullMetadata(node);
-            String type = primaryReasoningType(metadata);
-            String label = node.getTitle() != null ? node.getTitle() : node.getNodeId();
-            List<String> typeMemberships = GraphNodeTypes.resolveTypeMemberships(metadata);
-            if (!typeMemberships.isEmpty()) {
-                metadata = new LinkedHashMap<>(metadata);
-                metadata.putIfAbsent("entity_types", typeMemberships);
+
+        int entityCount = 0;
+        KnowledgeGraphService.GraphPage<GraphNode> firstNodePage =
+                knowledgeGraphService.getNodesInFactSheetPage(factSheetId, 0, ABOX_PAGE_SIZE);
+        if (firstNodePage != null) {
+            int cursor = 0;
+            KnowledgeGraphService.GraphPage<GraphNode> page = firstNodePage;
+            while (page != null) {
+                for (GraphNode node : page.items()) {
+                    if (entityCount >= maxEntities) break;
+                    if (node == null || node.getNodeType() != NodeLevel.ENTITY) continue;
+                    if (addEntityToAbox(abox, node)) {
+                        entityCount++;
+                    }
+                }
+                if (!page.hasMore() || entityCount >= maxEntities) break;
+                cursor = page.nextCursor();
+                page = knowledgeGraphService.getNodesInFactSheetPage(factSheetId, cursor, ABOX_PAGE_SIZE);
             }
-            GraphEntity entity = GraphEntity.builder(node.getNodeId())
-                    .type(type)
+        } else {
+            List<GraphNode> nodes = knowledgeGraphService.getNodesByTypeInFactSheet(factSheetId, NodeLevel.ENTITY);
+            if (nodes != null) {
+                for (GraphNode node : nodes) {
+                    if (entityCount >= maxEntities) break;
+                    if (addEntityToAbox(abox, node)) {
+                        entityCount++;
+                    }
+                }
+            }
+        }
+
+        int edgeCount = 0;
+        KnowledgeGraphService.GraphPage<GraphEdge> firstEdgePage =
+                knowledgeGraphService.getEdgesInFactSheetPage(factSheetId, 0, ABOX_PAGE_SIZE);
+        if (firstEdgePage != null) {
+            int cursor = 0;
+            KnowledgeGraphService.GraphPage<GraphEdge> page = firstEdgePage;
+            while (page != null) {
+                for (GraphEdge edge : page.items()) {
+                    if (edgeCount >= maxEdges) break;
+                    if (addEdgeToAbox(abox, edge)) {
+                        edgeCount++;
+                    }
+                }
+                if (!page.hasMore() || edgeCount >= maxEdges) break;
+                cursor = page.nextCursor();
+                page = knowledgeGraphService.getEdgesInFactSheetPage(factSheetId, cursor, ABOX_PAGE_SIZE);
+            }
+        } else {
+            List<GraphEdge> edges = knowledgeGraphService.getEdgesInFactSheet(factSheetId);
+            if (edges != null) {
+                for (GraphEdge edge : edges) {
+                    if (edgeCount >= maxEdges) break;
+                    if (addEdgeToAbox(abox, edge)) {
+                        edgeCount++;
+                    }
+                }
+            }
+        }
+        return abox;
+    }
+
+    private boolean addEntityToAbox(MutableReasoningGraph abox, GraphNode node) {
+        if (node == null || node.getNodeId() == null) return false;
+        Map<String, Object> metadata = nonNullMetadata(node);
+        String type = primaryReasoningType(metadata);
+        String label = node.getTitle() != null ? node.getTitle() : node.getNodeId();
+        List<String> typeMemberships = GraphNodeTypes.resolveTypeMemberships(metadata);
+        if (!typeMemberships.isEmpty()) {
+            metadata = new LinkedHashMap<>(metadata);
+            metadata.putIfAbsent("entity_types", typeMemberships);
+        }
+        GraphEntity entity = GraphEntity.builder(node.getNodeId())
+                .type(type)
+                .label(label)
+                .attributes(metadata)
+                .build();
+        if (entity.typeMemberships().isEmpty()) return false;
+        if (entity.type() == null || entity.type().isBlank()) {
+            entity = GraphEntity.builder(node.getNodeId())
+                    .type(entity.typeMemberships().iterator().next())
                     .label(label)
                     .attributes(metadata)
                     .build();
-            if (entity.typeMemberships().isEmpty()) continue;
-            if (entity.type() == null || entity.type().isBlank()) {
-                entity = GraphEntity.builder(node.getNodeId())
-                        .type(entity.typeMemberships().iterator().next())
-                        .label(label)
-                        .attributes(metadata)
-                        .build();
-            }
-            abox.addEntity(entity);
         }
-        for (GraphEdge edge : knowledgeGraphService.getEdgesInFactSheet(factSheetId)) {
-            if (Boolean.TRUE.equals(edge.getStale())) continue;
-            String src = edge.getSourceNode() != null ? edge.getSourceNode().getNodeId() : null;
-            String tgt = edge.getTargetNode() != null ? edge.getTargetNode().getNodeId() : null;
-            if (src == null || tgt == null) continue;
-            if (abox.entity(src).isEmpty() || abox.entity(tgt).isEmpty()) continue; // entity pairs only
-            // Prefer the semantic relationType (matches ontology relationship types, e.g. "CONTAINS")
-            // over the structural EdgeType enum, so transitive/closure properties resolve.
-            String type = edge.getRelationType() != null && !edge.getRelationType().isBlank()
-                    ? edge.getRelationType()
-                    : (edge.getEdgeType() != null ? edge.getEdgeType().name() : "");
-            double weight = edge.getConfidence() != null ? edge.getConfidence() : 1.0;
-            abox.addRelation(edge.getEdgeId(), src, tgt, type, weight);
-        }
-        return abox;
+        abox.addEntity(entity);
+        return true;
+    }
+
+    private boolean addEdgeToAbox(MutableReasoningGraph abox, GraphEdge edge) {
+        if (edge == null || Boolean.TRUE.equals(edge.getStale())) return false;
+        String src = edge.getSourceNode() != null ? edge.getSourceNode().getNodeId() : null;
+        String tgt = edge.getTargetNode() != null ? edge.getTargetNode().getNodeId() : null;
+        if (src == null || tgt == null) return false;
+        if (abox.entity(src).isEmpty() || abox.entity(tgt).isEmpty()) return false; // entity pairs only
+        // Prefer the semantic relationType (matches ontology relationship types, e.g. "CONTAINS")
+        // over the structural EdgeType enum, so transitive/closure properties resolve.
+        String type = edge.getRelationType() != null && !edge.getRelationType().isBlank()
+                ? edge.getRelationType()
+                : (edge.getEdgeType() != null ? edge.getEdgeType().name() : "");
+        double weight = edge.getConfidence() != null ? edge.getConfidence() : 1.0;
+        abox.addRelation(edge.getEdgeId(), src, tgt, type, weight);
+        return true;
     }
 
     /** Primary reasoning type from the full crawl type chain, preferring the most specific type. */

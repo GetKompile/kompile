@@ -12,9 +12,15 @@ import ai.kompile.channel.api.ChannelChatEngine;
 import ai.kompile.channel.api.ChannelEngineDescriptor;
 import ai.kompile.channel.api.ChannelProviderDescriptor;
 import ai.kompile.channel.api.ChannelTestRequest;
+import ai.kompile.channel.runtime.HarnessChannelExecutor;
+import ai.kompile.channel.runtime.HarnessChannelService;
+import ai.kompile.channel.runtime.HarnessWebhookServer;
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.http.KompileHttpClient;
+import ai.kompile.cli.common.routing.WebHarnessLauncher;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.app.AppClientMixin;
+import ai.kompile.kclaw.task.KompileCliRunner;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
@@ -22,6 +28,7 @@ import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 
 import java.io.Console;
+import java.io.File;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -49,6 +56,7 @@ import java.util.concurrent.Callable;
                 ChannelAuthCommand.Disable.class,
                 ChannelAuthCommand.Test.class,
                 ChannelAuthCommand.Run.class,
+                ChannelAuthCommand.Serve.class,
                 ChannelAuthCommand.Telegram.class,
                 ChannelAuthCommand.Disconnect.class
         })
@@ -67,18 +75,22 @@ public final class ChannelAuthCommand implements Callable<Integer> {
     static final class Engines extends Base {
         @Override
         public Integer call() {
-            return withClient(client -> {
-                List<ChannelEngineDescriptor> engines = client.engines();
-                if (app.isJsonOutput()) {
-                    json(engines);
-                } else {
-                    System.out.printf("%-16s %-12s %s%n", "ENGINE", "STATUS", "DESCRIPTION");
-                    engines.forEach(engine -> System.out.printf("%-16s %-12s %s%n",
-                            engine.engine(), engine.available() ? "ready" : engine.status(),
-                            engine.description()));
-                }
-                return engines.stream().anyMatch(ChannelEngineDescriptor::available) ? 0 : 1;
-            });
+            if (local) {
+                return withLocalService(service -> renderEngines(service.engines()));
+            }
+            return withClient(client -> renderEngines(client.engines()));
+        }
+
+        private Integer renderEngines(List<ChannelEngineDescriptor> engines) throws Exception {
+            if (app.isJsonOutput()) {
+                json(engines);
+            } else {
+                System.out.printf("%-16s %-12s %s%n", "ENGINE", "STATUS", "DESCRIPTION");
+                engines.forEach(engine -> System.out.printf("%-16s %-12s %s%n",
+                        engine.engine(), engine.available() ? "ready" : engine.status(),
+                        engine.description()));
+            }
+            return engines.stream().anyMatch(ChannelEngineDescriptor::available) ? 0 : 1;
         }
     }
 
@@ -106,13 +118,52 @@ public final class ChannelAuthCommand implements Callable<Integer> {
         @CommandLine.Mixin
         AppClientMixin app = new AppClientMixin();
 
+        @Option(names = "--local",
+                description = "Operate directly on local ~/.kompile channel storage (no running server required).")
+        boolean local;
+
         final Integer withClient(Action action) {
-            KompileHttpClient http = app.requireClient();
+            KompileHttpClient http = resolveChannelHttpClient();
             if (http == null) {
                 return 1;
             }
             try {
                 return action.run(new ChannelControlPlaneClient(http));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                System.err.println("Channel command was interrupted.");
+                return 130;
+            } catch (Exception e) {
+                System.err.println("Channel command failed: " + safeMessage(e));
+                return 1;
+            }
+        }
+
+        private KompileHttpClient resolveChannelHttpClient() {
+            if (!app.hasPinnedTarget()) {
+                KompileHttpClient routed = KompileHttpClient.routed();
+                if (routed.isHealthy()) {
+                    return routed;
+                }
+                String harnessUrl = WebHarnessLauncher.discoverLiveUrl();
+                if (harnessUrl != null && !harnessUrl.isBlank()) {
+                    KompileHttpClient harness = new KompileHttpClient(harnessUrl);
+                    if (harness.isHealthy()) {
+                        return harness;
+                    }
+                }
+            }
+            return app.requireClient();
+        }
+
+        final Integer withLocalService(LocalAction action) {
+            File workDir = new File(System.getProperty("user.dir", "."));
+            Path homeDir = KompileHome.homeDirectory().toPath();
+            Path sessionState = homeDir.resolve("kclaw").resolve("harness-channel-sessions.json");
+            KompileCliRunner runner = new KompileCliRunner(MAPPER, null, 600_000L, workDir);
+            try (HarnessChannelExecutor executor = new HarnessChannelExecutor(runner, workDir, sessionState);
+                 HarnessChannelService localService = new HarnessChannelService(homeDir, executor)) {
+                return action.run(localService);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 System.err.println("Channel command was interrupted.");
@@ -131,6 +182,11 @@ public final class ChannelAuthCommand implements Callable<Integer> {
         interface Action {
             Integer run(ChannelControlPlaneClient client) throws Exception;
         }
+
+        @FunctionalInterface
+        interface LocalAction {
+            Integer run(HarnessChannelService service) throws Exception;
+        }
     }
 
     @Command(name = "providers", description = "List channel providers installed on the server.",
@@ -138,23 +194,27 @@ public final class ChannelAuthCommand implements Callable<Integer> {
     static final class Providers extends Base {
         @Override
         public Integer call() {
-            return withClient(client -> {
-                List<ChannelProviderDescriptor> providers = client.providers();
-                if (app.isJsonOutput()) {
-                    json(providers);
-                } else {
-                    for (ChannelProviderDescriptor provider : providers) {
-                        System.out.printf("%-12s %-16s %s%n",
-                                provider.id(),
-                                provider.capabilities().stream()
-                                        .map(capability -> capability.name().toLowerCase(Locale.ROOT))
-                                        .sorted()
-                                        .collect(java.util.stream.Collectors.joining(",")),
-                                provider.description());
-                    }
+            if (local) {
+                return withLocalService(service -> renderProviders(service.providers()));
+            }
+            return withClient(client -> renderProviders(client.providers()));
+        }
+
+        private Integer renderProviders(List<ChannelProviderDescriptor> providers) throws Exception {
+            if (app.isJsonOutput()) {
+                json(providers);
+            } else {
+                for (ChannelProviderDescriptor provider : providers) {
+                    System.out.printf("%-12s %-16s %s%n",
+                            provider.id(),
+                            provider.capabilities().stream()
+                                    .map(capability -> capability.name().toLowerCase(Locale.ROOT))
+                                    .sorted()
+                                    .collect(java.util.stream.Collectors.joining(",")),
+                            provider.description());
                 }
-                return 0;
-            });
+            }
+            return 0;
         }
     }
 
@@ -233,11 +293,12 @@ public final class ChannelAuthCommand implements Callable<Integer> {
         @Option(names = "--name", description = "Stable connection name (defaults to the provider id).")
         String name;
 
-        @Option(names = "--agent", description = "Agent handling inbound messages (default: jarvis).")
+        @Option(names = "--agent",
+                description = "Agent handling inbound messages (defaults to 'coder' for KOMPILE_CLI, 'jarvis' for KClaw).")
         String agentId;
 
-        @Option(names = "--engine", defaultValue = "REACT",
-                description = "Inbound engine: ${COMPLETION-CANDIDATES} (default: ${DEFAULT-VALUE}).")
+        @Option(names = "--engine",
+                description = "Inbound engine: ${COMPLETION-CANDIDATES} (defaults to the first available engine on the target).")
         ChannelChatEngine engine;
 
         @Option(names = "--model", description = "Optional model override for compatible engines.")
@@ -267,6 +328,32 @@ public final class ChannelAuthCommand implements Callable<Integer> {
 
         @Override
         public Integer call() {
+            if (local) {
+                return withLocalService(localService -> {
+                    ChannelProviderDescriptor provider = chooseProvider(
+                            localService.providers(), providerId, nonInteractive);
+                    String connectionName = name == null || name.isBlank() ? provider.id() : name;
+                    Map<String, Object> parsedSettings = new LinkedHashMap<>(
+                            parseSettings(provider, settings, !nonInteractive));
+                    Map<String, String> secrets = SecretInputResolver.system().resolve(
+                            provider, secretEnvironment, secretFiles, secretStdin, !nonInteractive);
+                    ChannelChatEngine effectiveEngine = engine == null ? ChannelChatEngine.KOMPILE_CLI : engine;
+                    String effectiveAgent = agentId == null || agentId.isBlank() ? "coder" : agentId;
+                    ChannelConnectionView created = localService.create(new ChannelConnectionRequest(
+                            connectionName, provider.id(), effectiveEngine, effectiveAgent, model,
+                            parsedSettings, secrets, false));
+                    if (enable) {
+                        created = localService.update(connectionName, new ChannelConnectionUpdate(
+                                null, null, null, null, null, Boolean.TRUE));
+                    }
+                    printConnection(created, app.isJsonOutput());
+                    if (!app.isJsonOutput()) {
+                        System.out.println("Saved locally. Start it with `kompile auth channel serve "
+                                + connectionName + "` or `kompile chat --web`.");
+                    }
+                    return 0;
+                });
+            }
             return withClient(client -> {
                 List<ChannelProviderDescriptor> providers = client.providers();
                 ChannelProviderDescriptor provider = chooseProvider(providers, providerId, nonInteractive);
@@ -280,8 +367,20 @@ public final class ChannelAuthCommand implements Callable<Integer> {
                 if (oauth) parsedSettings.put("useOAuth", true);
                 Map<String, String> secrets = SecretInputResolver.system().resolve(
                         provider, secretEnvironment, secretFiles, secretStdin, !nonInteractive);
+                ChannelChatEngine selectedEngine = engine;
+                if (selectedEngine == null) {
+                    List<ChannelEngineDescriptor> engines = client.engines();
+                    selectedEngine = engines.stream()
+                            .filter(ChannelEngineDescriptor::available)
+                            .map(ChannelEngineDescriptor::engine)
+                            .findFirst()
+                            .orElse(engines.isEmpty() ? ChannelChatEngine.KOMPILE_CLI : engines.get(0).engine());
+                }
+                String effectiveAgent = (agentId != null && !agentId.isBlank())
+                        ? agentId
+                        : (selectedEngine == ChannelChatEngine.KOMPILE_CLI ? "coder" : null);
                 ChannelConnectionView created = client.create(new ChannelConnectionRequest(
-                        connectionName, provider.id(), engine, agentId, model,
+                        connectionName, provider.id(), selectedEngine, effectiveAgent, model,
                         parsedSettings, secrets, enable));
                 printConnection(created, app.isJsonOutput());
                 return created.runtimeState() == ChannelConnectionView.RuntimeState.ERROR ? 1 : 0;
@@ -294,22 +393,26 @@ public final class ChannelAuthCommand implements Callable<Integer> {
     static final class ListConnections extends Base {
         @Override
         public Integer call() {
-            return withClient(client -> {
-                List<ChannelConnectionView> connections = client.connections();
-                if (app.isJsonOutput()) {
-                    json(connections);
-                } else if (connections.isEmpty()) {
-                    System.out.println("No channel connections configured.");
-                } else {
-                    System.out.printf("%-20s %-12s %-14s %-10s %-16s %s%n",
-                            "NAME", "PROVIDER", "ENGINE", "ENABLED", "STATE", "AGENT");
-                    connections.forEach(connection -> System.out.printf(
-                            "%-20s %-12s %-14s %-10s %-16s %s%n",
-                            connection.name(), connection.providerId(), connection.engine(),
-                            connection.enabled(), connection.runtimeState(), connection.agentId()));
-                }
-                return 0;
-            });
+            if (local) {
+                return withLocalService(service -> renderList(service.list()));
+            }
+            return withClient(client -> renderList(client.connections()));
+        }
+
+        private Integer renderList(List<ChannelConnectionView> connections) throws Exception {
+            if (app.isJsonOutput()) {
+                json(connections);
+            } else if (connections.isEmpty()) {
+                System.out.println("No channel connections configured.");
+            } else {
+                System.out.printf("%-20s %-12s %-14s %-10s %-16s %s%n",
+                        "NAME", "PROVIDER", "ENGINE", "ENABLED", "STATE", "AGENT");
+                connections.forEach(connection -> System.out.printf(
+                        "%-20s %-12s %-14s %-10s %-16s %s%n",
+                        connection.name(), connection.providerId(), connection.engine(),
+                        connection.enabled(), connection.runtimeState(), connection.agentId()));
+            }
+            return 0;
         }
     }
 
@@ -321,6 +424,12 @@ public final class ChannelAuthCommand implements Callable<Integer> {
 
         @Override
         public Integer call() {
+            if (local) {
+                return withLocalService(service -> {
+                    printConnection(service.get(name), app.isJsonOutput());
+                    return 0;
+                });
+            }
             return withClient(client -> {
                 printConnection(client.connection(name), app.isJsonOutput());
                 return 0;
@@ -419,6 +528,13 @@ public final class ChannelAuthCommand implements Callable<Integer> {
     static final class Enable extends NamedAction {
         @Override
         public Integer call() {
+            if (local) {
+                return withLocalService(service -> {
+                    ChannelConnectionView view = service.enable(name);
+                    printConnection(view, app.isJsonOutput());
+                    return view.runtimeState() == ChannelConnectionView.RuntimeState.ERROR ? 1 : 0;
+                });
+            }
             return withClient(client -> {
                 ChannelConnectionView view = client.enable(name);
                 printConnection(view, app.isJsonOutput());
@@ -431,6 +547,12 @@ public final class ChannelAuthCommand implements Callable<Integer> {
     static final class Disable extends NamedAction {
         @Override
         public Integer call() {
+            if (local) {
+                return withLocalService(service -> {
+                    printConnection(service.disable(name), app.isJsonOutput());
+                    return 0;
+                });
+            }
             return withClient(client -> {
                 printConnection(client.disable(name), app.isJsonOutput());
                 return 0;
@@ -505,6 +627,117 @@ public final class ChannelAuthCommand implements Callable<Integer> {
                 }
                 return 1;
             });
+        }
+    }
+
+    @Command(name = "serve",
+            description = "Run configured channel listeners directly inside the CLI harness (no server required).",
+            mixinStandardHelpOptions = true)
+    static final class Serve implements Callable<Integer> {
+        @Parameters(arity = "0..*", paramLabel = "NAME",
+                description = "Optional connection names to enable and run (defaults to all enabled local connections).")
+        List<String> names = new ArrayList<>();
+
+        @Option(names = {"-C", "--cwd"}, paramLabel = "DIR",
+                description = "Working directory for harness agent turns (default: current directory).")
+        String cwd;
+
+        @Option(names = "--data-dir", paramLabel = "DIR",
+                description = "Kompile data directory containing kclaw/channel-connections.json (default: ~/.kompile).")
+        String dataDir;
+
+        @Option(names = "--wait-seconds", defaultValue = "15",
+                description = "Seconds to wait for initial readiness before reporting status (default: ${DEFAULT-VALUE}).")
+        int waitSeconds;
+
+        @Option(names = "--webhook-port", defaultValue = "0", paramLabel = "PORT",
+                description = "Optional local HTTP port to expose /api/kclaw/channels/webhook/whatsapp for headless WhatsApp ingress (0 = disabled).")
+        int webhookPort;
+
+        @Option(names = "--webhook-host", defaultValue = "127.0.0.1", paramLabel = "HOST",
+                description = "Bind host for --webhook-port (default: ${DEFAULT-VALUE}).")
+        String webhookHost;
+
+        @Override
+        public Integer call() {
+            File workDir = (cwd != null && !cwd.isBlank())
+                    ? new File(cwd)
+                    : new File(System.getProperty("user.dir", "."));
+            Path resolvedDataDir = (dataDir != null && !dataDir.isBlank())
+                    ? Path.of(dataDir)
+                    : KompileHome.homeDirectory().toPath();
+            Path sessionState = resolvedDataDir.resolve("kclaw").resolve("harness-channel-sessions.json");
+            KompileCliRunner runner = new KompileCliRunner(MAPPER, null, 600_000L, workDir);
+            if (!runner.isAvailable()) {
+                System.err.println("kompile CLI executable/jar not found for harness channel execution.");
+                return 1;
+            }
+            try (HarnessChannelExecutor executor = new HarnessChannelExecutor(runner, workDir, sessionState);
+                 HarnessChannelService service = new HarnessChannelService(resolvedDataDir, executor);
+                 HarnessWebhookServer webhookServer = webhookPort > 0
+                         ? new HarnessWebhookServer(service, webhookHost, webhookPort)
+                         : null) {
+                if (webhookServer != null) {
+                    webhookServer.start();
+                    System.out.println("WhatsApp webhook listener active at "
+                            + webhookServer.whatsAppWebhookUrl() + " (health: " + webhookServer.baseUrl() + "/health)");
+                }
+                if (!names.isEmpty()) {
+                    for (String connectionName : names) {
+                        service.enable(connectionName);
+                    }
+                }
+                service.startSupervisor();
+
+                long deadline = System.nanoTime()
+                        + java.util.concurrent.TimeUnit.SECONDS.toNanos(Math.max(1, waitSeconds));
+                List<ChannelConnectionView> snapshot = service.list().stream()
+                        .filter(ChannelConnectionView::enabled)
+                        .toList();
+                if (snapshot.isEmpty()) {
+                    System.err.println("No enabled channel connections found in "
+                            + resolvedDataDir.resolve("kclaw/channel-connections.json")
+                            + ". Create one with `kompile auth channel connect <provider> --local --enable`.");
+                    return 1;
+                }
+                while (System.nanoTime() < deadline && snapshot.stream().anyMatch(
+                        c -> c.runtimeState() == ChannelConnectionView.RuntimeState.STARTING)) {
+                    Thread.sleep(250L);
+                    snapshot = service.list().stream().filter(ChannelConnectionView::enabled).toList();
+                }
+
+                boolean hasWhatsApp = false;
+                for (ChannelConnectionView conn : snapshot) {
+                    if ("whatsapp".equals(conn.providerId())) {
+                        hasWhatsApp = true;
+                    }
+                    System.out.printf("Channel %-18s [%-9s] state=%-8s agent=%s%s%n",
+                            conn.name(), conn.providerId(), conn.runtimeState(), conn.agentId(),
+                            conn.lastError() != null ? " error=" + conn.lastError() : "");
+                }
+                if (hasWhatsApp && webhookServer == null) {
+                    System.out.println("Note: WhatsApp inbound messages require a public HTTPS webhook. "
+                            + "Re-run with `--webhook-port 8089` behind an HTTPS tunnel, or use `kompile chat --web`.");
+                }
+
+                java.util.concurrent.CountDownLatch shutdown = new java.util.concurrent.CountDownLatch(1);
+                Thread hook = new Thread(shutdown::countDown, "kompile-channel-serve-shutdown");
+                Runtime.getRuntime().addShutdownHook(hook);
+                System.out.println("Kompile harness channel runner active. Press Ctrl-C to stop.");
+                try {
+                    shutdown.await();
+                } finally {
+                    try { Runtime.getRuntime().removeShutdownHook(hook); } catch (IllegalStateException ignored) {}
+                }
+                return 0;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return 130;
+            } catch (Exception e) {
+                System.err.println("Channel serve failed: "
+                        + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                return 1;
+            }
         }
     }
 
@@ -701,6 +934,17 @@ public final class ChannelAuthCommand implements Callable<Integer> {
             if (!confirmed && !confirm("Disconnect '" + name + "' and delete its stored secrets? [y/N] ")) {
                 System.out.println("Disconnect cancelled.");
                 return 0;
+            }
+            if (local) {
+                return withLocalService(service -> {
+                    service.disconnect(name);
+                    if (app.isJsonOutput()) {
+                        json(Map.of("disconnected", name));
+                    } else {
+                        System.out.println("Disconnected channel connection '" + name + "'.");
+                    }
+                    return 0;
+                });
             }
             return withClient(client -> {
                 client.disconnect(name);

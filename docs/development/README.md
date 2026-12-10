@@ -1,6 +1,9 @@
 # Development Guide
 
-This section covers building Kompile from source and contributing to its major libraries.
+This section covers building Kompile from source, extending the harness with companion web applications, and contributing to its major libraries.
+
+> [!TIP]
+> **Building or extending a Kompile companion app?** Read **[Kompile App Interop Framework](/architecture/app-interop-framework)** first. It explains how the CLI harness hosts Web Chat (`kompile-app-chat-harness :8081`), how **Contextual Intelligence (`:8083`)**, **Coding Tools (`:8084`)**, and **Model Staging (`:8090`)** plug into the shared `/api/interop` discovery/launch mesh (`AppInteropRegistry`, `kompile-app-web-interop`, `AppInteropService`), and how companion backends call harness tools via `HarnessMcpClient`.
 
 ## Prerequisites
 
@@ -54,9 +57,13 @@ kompile/
   kompile-project-store/             Project manifest read/write
   kompile-app/                       Spring Boot RAG framework (40+ modules)
     kompile-app-core/                  Core interfaces
-    kompile-app-main/                  Main application + Angular web UI
+    kompile-app-web-interop/           Slim zero-ML/zero-JPA /api/interop controller shared across apps
+    kompile-app-chat-harness/          Slim zero-ML Web Harness (:8081) driven by the CLI harness
+    kompile-app-contextual-intelligence/ Standalone Graph Explorer, Fact Sheets & Reasoning app (:8083)
+    kompile-app-coding-tools/          Slim zero-ML/zero-JPA Diff Index, Drafts & Code Review app (:8084)
+    kompile-app-main/                  Main admin application + Angular web UI (:8080)
     kompile-model-manager/             Model download and cache
-    kompile-model-staging/             Model lifecycle service
+    kompile-model-staging/             Standalone model lifecycle service (:8090, /api/interop via StagingInteropController)
     kompile-embedding-*/               Embedding implementations
     kompile-vectorstore-*/             Vector store implementations
     kompile-loader-*/                  Document loaders

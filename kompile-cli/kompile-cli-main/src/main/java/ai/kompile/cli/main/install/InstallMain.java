@@ -39,6 +39,7 @@ import java.util.concurrent.Callable;
         InstallPythonWrappers.class,
         InstallLocalRuntime.class,
         InstallContextualIntelligence.class,
+        InstallCodingTools.class,
         InstallCrawlManager.class,
         InstallDistribution.class,
         InstallKompileApp.class,

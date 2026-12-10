@@ -37,6 +37,7 @@ export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
 
 // Services
 import { isHarnessBackendMode } from '@shared/services/config.service';
+import { ServiceEndpointRouter } from '@shared/services/service-endpoint-routing';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
 import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessRunClosedError, WorkflowTeam } from '@shared/services/local-agent-chat.service';
 import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
@@ -810,6 +811,15 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   copiedIndex: number | null = null;
   isProcessing: boolean = false;
 
+  // Ephemeral one-off chat mode (?oneOff=1 on /single-chat, e.g. embedded from Contextual Intelligence :8083)
+  oneOffMode = false;
+  oneOffFactSheetId?: number;
+  oneOffGraphItems: Array<{ kind: 'entity' | 'relation'; name: string; detail?: string; count?: number }> = [];
+  graphMentionOpen = false;
+  graphMentionSelectedIndex = 0;
+  @ViewChild('chatTextarea') private chatTextarea?: ElementRef<HTMLTextAreaElement>;
+  private oneOffMessageListener?: (event: MessageEvent) => void;
+
   constructor(
     private ragService: ConversationalRagService,
     private agentChatService: LocalAgentChatService,
@@ -830,7 +840,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     private snackBar: MatSnackBar,
     private router: Router,
     /** Present under the real router; spec constructions pass null. */
-    @Optional() @Inject(ActivatedRoute) private route: ActivatedRoute | null
+    @Optional() @Inject(ActivatedRoute) private route: ActivatedRoute | null,
+    @Optional() private endpointRouter?: ServiceEndpointRouter
   ) {}
 
   /**
@@ -875,6 +886,217 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
 
+  private initOneOffModeFromQuery(): void {
+    const query = this.readCurrentQueryParams();
+    const rawOneOff = query.get('oneOff');
+    if (rawOneOff !== '1' && rawOneOff !== 'true') {
+      return;
+    }
+    this.oneOffMode = true;
+    this.showHistorySidebar = false;
+    this.showFolderSidebar = false;
+    this.showSettings = false;
+
+    const sessionId = query.get('sessionId')?.trim() || `oneoff-${Date.now()}`;
+    const title = query.get('title')?.trim() || 'One-Off Harness Chat';
+    const rawFs = query.get('factSheetId');
+    if (rawFs !== null && rawFs.trim() !== '') {
+      const parsed = Number(rawFs);
+      if (Number.isFinite(parsed)) {
+        this.oneOffFactSheetId = parsed;
+      }
+    }
+    const sysPrompt = query.get('systemPrompt');
+    if (sysPrompt && sysPrompt.trim()) {
+      this.systemPrompt = sysPrompt.trim();
+    }
+    const prompt = query.get('prompt');
+    if (prompt && prompt.trim()) {
+      this.composerText = prompt.trim();
+    }
+
+    const session: ChatSession = {
+      id: sessionId,
+      name: title,
+      messages: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      source: 'kompile',
+      synced: false,
+      titleManuallySet: true
+    };
+    this.currentSession = session;
+    this.sessions = [session];
+    this.messages = [];
+    this.agentSession = null;
+
+    if (typeof window !== 'undefined' && !this.oneOffMessageListener) {
+      this.oneOffMessageListener = (event: MessageEvent) => {
+        if (!this.isSameHostOrigin(event.origin)) return;
+        const data = event.data;
+        if (!data || typeof data !== 'object' || typeof data.type !== 'string') return;
+        if (!data.type.startsWith('kompile-one-off-chat:')) return;
+        this.ngZone.run(() => this.handleOneOffHostMessage(data as Record<string, unknown>));
+      };
+      window.addEventListener('message', this.oneOffMessageListener);
+    }
+  }
+
+  private handleOneOffHostMessage(data: Record<string, unknown>): void {
+    const type = String(data['type'] || '');
+    const applyContext = () => {
+      if (typeof data['systemPrompt'] === 'string') {
+        this.systemPrompt = data['systemPrompt'].trim();
+      }
+      if (data['factSheetId'] === null || data['factSheetId'] === undefined) {
+        if ('factSheetId' in data) this.oneOffFactSheetId = undefined;
+      } else if (typeof data['factSheetId'] === 'number' && Number.isFinite(data['factSheetId'])) {
+        this.oneOffFactSheetId = data['factSheetId'];
+      }
+      if (typeof data['title'] === 'string' && data['title'].trim() && this.currentSession) {
+        this.currentSession.name = data['title'].trim();
+      }
+      const theme = data['theme'];
+      if (typeof document !== 'undefined' && document.body && (theme === 'dark' || theme === 'light')) {
+        document.body.classList.toggle('dark-theme', theme === 'dark');
+      }
+      if (Array.isArray(data['entities']) || Array.isArray(data['relations'])) {
+        const items: Array<{ kind: 'entity' | 'relation'; name: string; detail?: string; count?: number }> = [];
+        for (const raw of (Array.isArray(data['entities']) ? data['entities'] : [])) {
+          if (raw && typeof raw === 'object' && typeof (raw as any).name === 'string' && (raw as any).name.trim()) {
+            items.push({
+              kind: 'entity',
+              name: String((raw as any).name).trim(),
+              detail: typeof (raw as any).detail === 'string' ? (raw as any).detail : undefined,
+              count: typeof (raw as any).count === 'number' ? (raw as any).count : undefined
+            });
+          }
+        }
+        for (const raw of (Array.isArray(data['relations']) ? data['relations'] : [])) {
+          if (raw && typeof raw === 'object' && typeof (raw as any).name === 'string' && (raw as any).name.trim()) {
+            items.push({
+              kind: 'relation',
+              name: String((raw as any).name).trim(),
+              detail: typeof (raw as any).detail === 'string' ? (raw as any).detail : undefined,
+              count: typeof (raw as any).count === 'number' ? (raw as any).count : undefined
+            });
+          }
+        }
+        this.oneOffGraphItems = items;
+      }
+    };
+
+    if (type === 'kompile-one-off-chat:context') {
+      applyContext();
+      this.cdr.markForCheck();
+      return;
+    }
+
+    if (type === 'kompile-one-off-chat:insert') {
+      const snippet = typeof data['text'] === 'string' ? data['text'].trim() : '';
+      if (snippet) {
+        const el = this.chatTextarea?.nativeElement;
+        const current = this.composerText || '';
+        const pos = el && typeof el.selectionStart === 'number' ? el.selectionStart : current.length;
+        const before = current.slice(0, pos);
+        const after = current.slice(pos);
+        const leadSpace = before && !/\s$/.test(before) ? ' ' : '';
+        const trailSpace = after && !/^\s/.test(after) ? ' ' : ' ';
+        this.composerText = `${before}${leadSpace}${snippet}${trailSpace}${after}`;
+        const nextPos = before.length + leadSpace.length + snippet.length + trailSpace.length;
+        this.cdr.markForCheck();
+        setTimeout(() => {
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextPos, nextPos);
+          }
+        }, 0);
+      }
+      return;
+    }
+
+    if (type === 'kompile-one-off-chat:prefill') {
+      if (typeof data['prompt'] === 'string') {
+        this.composerText = data['prompt'];
+        this.cdr.markForCheck();
+        if (data['autoSend'] === true && !this.isStreaming && !this.isLoading && this.composerText.trim()) {
+          void this.sendMessage();
+        }
+      }
+      return;
+    }
+
+    if (type === 'kompile-one-off-chat:reset') {
+      if (this.lifecycleBusy) return;
+      this.invalidateLifecycle();
+      this.resetHarnessDisplay();
+      this.resetWorkspaceTranscriptPagination();
+      this.queuedMessages = [];
+      const nextId = typeof data['sessionId'] === 'string' && data['sessionId'].trim()
+        ? data['sessionId'].trim()
+        : `oneoff-${Date.now()}`;
+      const nextTitle = typeof data['title'] === 'string' && data['title'].trim()
+        ? data['title'].trim()
+        : (this.currentSession?.name || 'One-Off Harness Chat');
+      const session: ChatSession = {
+        id: nextId,
+        name: nextTitle,
+        messages: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        source: 'kompile',
+        synced: false,
+        titleManuallySet: true
+      };
+      this.currentSession = session;
+      this.sessions = [session];
+      this.messages = [];
+      this.agentSession = null;
+      this.pendingAttachments = [];
+      this.renderedMarkdownCache.clear();
+      this.segmentCache.clear();
+      applyContext();
+      this.cdr.markForCheck();
+    }
+  }
+
+  private readCurrentQueryParams(): URLSearchParams {
+    const params = new URLSearchParams();
+    if (this.route?.snapshot?.queryParamMap) {
+      for (const key of this.route.snapshot.queryParamMap.keys) {
+        const val = this.route.snapshot.queryParamMap.get(key);
+        if (val !== null) params.set(key, val);
+      }
+    }
+    if (typeof window !== 'undefined' && window.location) {
+      new URLSearchParams(window.location.search || '').forEach((v, k) => {
+        if (!params.has(k)) params.set(k, v);
+      });
+      const hash = window.location.hash || '';
+      const qIdx = hash.indexOf('?');
+      if (qIdx >= 0) {
+        new URLSearchParams(hash.slice(qIdx + 1)).forEach((v, k) => {
+          if (!params.has(k)) params.set(k, v);
+        });
+      }
+    }
+    return params;
+  }
+
+  private isSameHostOrigin(origin: string): boolean {
+    if (!origin || typeof window === 'undefined' || !window.location) return false;
+    try {
+      const incoming = new URL(origin);
+      const localHost = window.location.hostname.toLowerCase();
+      const remoteHost = incoming.hostname.toLowerCase();
+      if (localHost === remoteHost) return true;
+      const isLoopback = (h: string) => h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+      return isLoopback(localHost) && isLoopback(remoteHost);
+    } catch {
+      return false;
+    }
+  }
+
   get harnessBackendMode(): boolean {
     return isHarnessBackendMode();
   }
@@ -891,6 +1113,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (reloads) this.subscriptions.push(reloads.subscribe(sessionId => this.reloadAfterRun(sessionId)));
       return;
     }
+    this.initOneOffModeFromQuery();
     this.registerSessionConfigOpener();
     this.loadSessions();
     this.loadAgents();
@@ -961,6 +1184,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   ngOnDestroy(): void {
     this.harnessViewDestroyed = true;
+    if (this.oneOffMessageListener && typeof window !== 'undefined') {
+      window.removeEventListener('message', this.oneOffMessageListener);
+      this.oneOffMessageListener = undefined;
+    }
     this.unregisterSessionConfigOpener();
     this.detachRunView();
     this.subscriptions.forEach(sub => sub.unsubscribe());
@@ -1305,7 +1532,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       sessionId,
       limit: String(loadedWindow)
     });
-    const url = `${this.agentChatService.backendUrl}/agents/chat/workspace/transcript/live?${params.toString()}`;
+    const rawUrl = `${this.agentChatService.backendUrl}/agents/chat/workspace/transcript/live?${params.toString()}`;
+    const url = this.endpointRouter ? this.endpointRouter.resolve(rawUrl) : rawUrl;
     this.ngZone.runOutsideAngular(() => {
       let es: EventSource;
       try {
@@ -1586,6 +1814,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   // ═══════════════════════════════════════════════════════════════════════════════
 
   private loadSessions(): void {
+    if (this.oneOffMode) {
+      this.showHistorySidebar = false;
+      this.showFolderSidebar = false;
+      this.showSettings = false;
+      return;
+    }
     if (this.managedEmbedding) {
       this.sessions = [];
       this.syncedSessions = [];
@@ -2064,7 +2298,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   private saveSessions(): void {
-    if (this.managedEmbedding) return; // The host and CLI own identity/history; never share the generic browser list.
+    if (this.managedEmbedding || this.oneOffMode) return; // The host and CLI own identity/history; never share the generic browser list.
     // Attachment payloads stay in this page's memory: base64 images soon exhaust the
     // storage quota, and a failed write must never stop a message from sending.
     try {
@@ -3039,6 +3273,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
             graphRagMaxResults: this.graphRagMaxResults,
             graphRagSearchType: this.graphRagSearchType,
             graphRagConversationId: this.currentSession?.conversationId || this.currentSession?.id,
+            ...(this.oneOffFactSheetId !== undefined ? { factSheetId: this.oneOffFactSheetId } : {}),
             folderId: this.selectedFolder?.folderId,
             timeoutSeconds: this.timeoutSeconds,
             messageStartIndex: runStartIndex,
@@ -5154,6 +5389,64 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   dismissSlashMenu(): void {
     this.slashMenuOpen = false;
+    this.graphMentionOpen = false;
+    this.cdr.markForCheck();
+  }
+
+  private activeGraphMentionToken(): { sigil: '@' | '#'; query: string; start: number; end: number } | null {
+    if (!this.oneOffMode || !this.graphMentionOpen || this.oneOffGraphItems.length === 0) return null;
+    const text = this.userInput || '';
+    const el = this.chatTextarea?.nativeElement;
+    const cursor = el && typeof el.selectionStart === 'number' ? el.selectionStart : text.length;
+    const before = text.slice(0, cursor);
+    const match = /(^|[\s,(])([@#])([A-Za-z0-9_.:-]*)$/.exec(before);
+    if (!match) return null;
+    const sigil = match[2] as '@' | '#';
+    const query = match[3] || '';
+    const start = before.length - 1 - query.length;
+    return { sigil, query, start, end: cursor };
+  }
+
+  get graphMentionSuggestions(): Array<{ kind: 'entity' | 'relation'; name: string; detail?: string; count?: number }> {
+    if (this.slashSuggestions.length) return [];
+    const token = this.activeGraphMentionToken();
+    if (!token) return [];
+    const wantKind = token.sigil === '@' ? 'entity' : 'relation';
+    const q = token.query.toLowerCase();
+    const pool = this.oneOffGraphItems.filter(item => item.kind === wantKind);
+    if (!q) return pool.slice(0, 10);
+    const starts: typeof pool = [];
+    const contains: typeof pool = [];
+    for (const item of pool) {
+      const lower = item.name.toLowerCase();
+      if (lower.startsWith(q)) starts.push(item);
+      else if (lower.includes(q)) contains.push(item);
+      if (starts.length >= 10) break;
+    }
+    return [...starts, ...contains].slice(0, 10);
+  }
+
+  selectGraphMention(item: { kind: 'entity' | 'relation'; name: string }): void {
+    const token = this.activeGraphMentionToken();
+    const text = this.userInput || '';
+    if (token) {
+      const before = text.slice(0, token.start);
+      const after = text.slice(token.end);
+      const spacer = after.startsWith(' ') ? '' : ' ';
+      this.userInput = `${before}${item.name}${spacer}${after}`;
+      const nextPos = before.length + item.name.length + spacer.length;
+      setTimeout(() => {
+        const el = this.chatTextarea?.nativeElement;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextPos, nextPos);
+        }
+      }, 0);
+    } else {
+      this.userInput = `${text}${item.name} `;
+    }
+    this.graphMentionOpen = false;
+    this.graphMentionSelectedIndex = 0;
     this.cdr.markForCheck();
   }
 
@@ -5203,6 +5496,29 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         return;
       }
     }
+    const graphSuggestions = this.graphMentionSuggestions;
+    if (graphSuggestions.length && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        this.graphMentionOpen = false;
+        this.cdr.markForCheck();
+        return;
+      }
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        this.graphMentionSelectedIndex = (this.graphMentionSelectedIndex
+          + (event.key === 'ArrowDown' ? 1 : -1) + graphSuggestions.length) % graphSuggestions.length;
+        this.cdr.detectChanges();
+        return;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        const picked = graphSuggestions[this.graphMentionSelectedIndex];
+        if (picked) this.selectGraphMention(picked);
+        return;
+      }
+    }
     if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
       this.sendMessage();
@@ -5216,6 +5532,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.userInput = value;
     this.slashMenuOpen = true;
     this.slashSelectedIndex = 0;
+    if (this.oneOffMode && this.oneOffGraphItems.length > 0) {
+      this.graphMentionOpen = true;
+      this.graphMentionSelectedIndex = 0;
+    }
     this.cdr.markForCheck();
   }
 

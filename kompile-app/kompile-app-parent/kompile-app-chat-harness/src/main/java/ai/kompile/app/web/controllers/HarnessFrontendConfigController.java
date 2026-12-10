@@ -10,21 +10,28 @@
 package ai.kompile.app.web.controllers;
 
 import ai.kompile.cli.common.routing.CompanionModuleDetector;
+import ai.kompile.cli.common.routing.WebHarnessLauncher;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 /**
- * Lightweight {@code /api/config} endpoint serving branding, runtime mode, and live
- * companion-module detection metadata for the Angular chat SPA in slim harness mode.
+ * Lightweight {@code /api/config} endpoint serving branding, runtime mode, live
+ * companion-module detection metadata, and 1-click companion launch for the Angular chat SPA
+ * in slim harness mode.
  */
 @RestController
 @RequestMapping("/api/config")
@@ -32,6 +39,7 @@ import java.util.function.Supplier;
 public class HarnessFrontendConfigController {
 
     private final Supplier<CompanionModuleDetector.Status> moduleDetector;
+    private final BiFunction<String, Duration, WebHarnessLauncher.CompanionLaunchResult> companionLauncher;
 
     @Value("${kompile.app.fallback-title:Kompile Chat}")
     private String appTitle = "Kompile Chat";
@@ -41,11 +49,20 @@ public class HarnessFrontendConfigController {
 
     @Autowired
     public HarnessFrontendConfigController() {
-        this(CompanionModuleDetector::detect);
+        this(CompanionModuleDetector::detect, WebHarnessLauncher::launchCompanionIfNeeded);
     }
 
     HarnessFrontendConfigController(Supplier<CompanionModuleDetector.Status> moduleDetector) {
+        this(moduleDetector, WebHarnessLauncher::launchCompanionIfNeeded);
+    }
+
+    HarnessFrontendConfigController(
+            Supplier<CompanionModuleDetector.Status> moduleDetector,
+            BiFunction<String, Duration, WebHarnessLauncher.CompanionLaunchResult> companionLauncher) {
         this.moduleDetector = moduleDetector != null ? moduleDetector : CompanionModuleDetector::detect;
+        this.companionLauncher = companionLauncher != null
+                ? companionLauncher
+                : WebHarnessLauncher::launchCompanionIfNeeded;
     }
 
     @GetMapping
@@ -57,6 +74,9 @@ public class HarnessFrontendConfigController {
         boolean crawlInstalled = status.crawlManagerInstalled();
         boolean crawlRunning = status.crawlManagerRunning();
         String crawlUrl = status.activeCrawlManagerUrl();
+        boolean codingInstalled = status.codingToolsInstalled();
+        boolean codingRunning = status.codingToolsRunning();
+        String codingUrl = status.activeCodingToolsUrl();
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("appTitle", appTitle);
@@ -65,12 +85,16 @@ public class HarnessFrontendConfigController {
         body.put("showLogo", true);
         body.put("ragAvailable", false);
         body.put("graphAvailable", ciRunning);
+        body.put("channelsAvailable", true);
         body.put("contextualIntelligenceInstalled", ciInstalled);
         body.put("contextualIntelligenceRunning", ciRunning);
         body.put("contextualIntelligenceUrl", ciUrl != null ? ciUrl : "");
         body.put("crawlManagerInstalled", crawlInstalled);
         body.put("crawlManagerRunning", crawlRunning);
         body.put("crawlUrl", crawlUrl != null ? crawlUrl : "");
+        body.put("codingToolsInstalled", codingInstalled);
+        body.put("codingToolsRunning", codingRunning);
+        body.put("codingToolsUrl", codingUrl != null ? codingUrl : "");
         body.put("localRuntimeInstalled", status.localRuntimeInstalled());
         body.put("installedModules", status.installedModules());
         body.put("installHint", ciRunning
@@ -79,5 +103,45 @@ public class HarnessFrontendConfigController {
                         ? "kompile web --app contextual-intelligence"
                         : "kompile install contextual-intelligence"));
         return ResponseEntity.ok(body);
+    }
+
+    /**
+     * Ensures an installed companion module ({@code contextual-intelligence} or {@code coding-tools})
+     * is running on demand so the Web Harness header can launch companions in one click.
+     */
+    @PostMapping("/launch-companion/{module}")
+    public ResponseEntity<Map<String, Object>> launchCompanion(@PathVariable("module") String module) {
+        String normalized = WebHarnessLauncher.normalizeCompanionModule(module);
+        if (normalized == null) {
+            Map<String, Object> bad = new LinkedHashMap<>();
+            bad.put("ok", false);
+            bad.put("started", false);
+            bad.put("module", module != null ? module : "");
+            bad.put("url", "");
+            bad.put("error", "Unsupported companion module '" + module
+                    + "'. Expected 'contextual-intelligence' or 'coding-tools'.");
+            return ResponseEntity.badRequest().body(bad);
+        }
+
+        WebHarnessLauncher.CompanionLaunchResult result = companionLauncher.apply(
+                normalized, WebHarnessLauncher.DEFAULT_COMPANION_LAUNCH_TIMEOUT);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("ok", result.ok());
+        body.put("started", result.started());
+        body.put("module", normalized);
+        body.put("url", result.url() != null ? result.url() : "");
+        if (CompanionModuleDetector.CONTEXTUAL_INTELLIGENCE_MODULE.equals(normalized)) {
+            body.put("contextualIntelligenceRunning", result.ok());
+            body.put("contextualIntelligenceUrl", result.url() != null ? result.url() : "");
+        } else if (CompanionModuleDetector.CODING_TOOLS_MODULE.equals(normalized)) {
+            body.put("codingToolsRunning", result.ok());
+            body.put("codingToolsUrl", result.url() != null ? result.url() : "");
+        }
+        if (result.error() != null && !result.error().isBlank()) {
+            body.put("error", result.error());
+        }
+        return result.ok()
+                ? ResponseEntity.ok(body)
+                : ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(body);
     }
 }

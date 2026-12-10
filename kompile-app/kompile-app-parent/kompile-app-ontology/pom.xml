@@ -55,17 +55,12 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-facts</artifactId>
+            <artifactId>kompile-app-facts-core</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
             <artifactId>kompile-app-ingest</artifactId>
-            <version>${project.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-ingest-svc</artifactId>
             <version>${project.version}</version>
         </dependency>
         <dependency>

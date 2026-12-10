@@ -15,6 +15,7 @@
  */
 package ai.kompile.app.services.agent;
 
+import ai.kompile.app.services.GraphExtractionConfigService;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -64,23 +65,8 @@ public class CliAgentModelService {
      * requests, `opencode-go/<id>` models bill the OpenCode Go subscription, and plain
      * `opencode/<id>` paid models bill the Console credit balance — so they follow Go.
      */
-    public static final List<String> DEFAULT_EXTRACTION_MODEL_PRIORITY = List.of(
-            "opencode/deepseek-v4.1-flash-free",
-            "opencode/mimo-v2.6-flash-free",
-            "opencode/glm-5.3-flash-free",
-            "opencode/longcat-2.5-free",
-            "opencode-go/deepseek-v4.1-flash",
-            "opencode-go/deepseek-v4-pro",
-            "opencode-go/mimo-v2.6-flash",
-            "opencode-go/longcat-2.0",
-            "opencode-go/kimi-k2.7-code",
-            "opencode-go/minimax-m3.1-flash",
-            "opencode-go/glm-5.3-flash",
-            "opencode-go/glm-5.2",
-            "opencode/kimi-k2.5",
-            "opencode/kimi-k2.6",
-            "opencode/minimax-m2.7",
-            "opencode/glm-5.2");
+    public static final List<String> DEFAULT_EXTRACTION_MODEL_PRIORITY =
+            GraphExtractionConfigService.DEFAULT_EXTRACTION_MODEL_PRIORITY;
 
     private final AgentRegistryService agentRegistry;
     private final AgentSubprocessExecutor subprocessExecutor;

@@ -22,18 +22,23 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.zip.CRC32;
 
 /**
  * Resolves JavaCPP/ND4J native libraries dynamically for both JVM and
@@ -67,8 +72,39 @@ public class NativeLibraryResolver {
 
     /** Kompile cache subdirectory under ~/.kompile/ */
     private static final String KOMPILE_NATIVE_LIBS = "native-libs";
-    private static final int MAX_CLASSPATH_NATIVE_CACHES = 8;
-    private static final long CLASSPATH_CACHE_GRACE_MILLIS = 24L * 60L * 60L * 1_000L;
+
+    /** Directory name prefix for content-addressed extracted classpath native caches. */
+    public static final String CLASSPATH_CACHE_PREFIX = "classpath-";
+
+    /** Shared advisory lock file held while a live JVM uses an extracted classpath cache. */
+    public static final String IN_USE_LOCK_FILE = ".in-use.lock";
+
+    static final String EXTRACT_LOCK_FILE = ".extract.lock";
+
+    private static final int MAX_CLASSPATH_NATIVE_CACHES = 2;
+    private static final long CLASSPATH_CACHE_GRACE_MILLIS = 10L * 60L * 1_000L;
+    private static final Object CLASSPATH_EXTRACT_LOCK = new Object();
+    private static final ConcurrentHashMap<Path, HeldCacheLock> HELD_CACHE_LOCKS = new ConcurrentHashMap<>();
+
+    private record HeldCacheLock(FileChannel channel, FileLock lock) implements AutoCloseable {
+        @Override
+        public void close() {
+            try {
+                lock.release();
+            } catch (IOException ignored) {
+                // Best-effort release on explicit cleanup.
+            }
+            try {
+                channel.close();
+            } catch (IOException ignored) {
+                // Best-effort close on explicit cleanup.
+            }
+        }
+    }
+
+    static String currentPlatform() {
+        return PLATFORM;
+    }
 
     /** Runtime path propagated through Kompile's backend-isolated child launchers. */
     static final String ND4J_SHARED_RUNTIME_PATH =
@@ -906,15 +942,10 @@ public class NativeLibraryResolver {
         Path cacheRoot = getKompileNativeLibDir();
         Set<Path> resultDirs = new LinkedHashSet<>();
         String[] entries = classpath.split(File.pathSeparator);
-        List<Path> classpathEntries = Arrays.stream(entries)
-                .filter(entry -> entry != null && !entry.isBlank())
-                .map(Path::of)
-                .filter(Files::exists)
-                .toList();
-        Path cacheDir = versionedClasspathCache(cacheRoot, classpathEntries);
-        int extractedCount = 0;
+        List<Path> jarEntries = new ArrayList<>();
 
         for (String entry : entries) {
+            if (entry == null || entry.isBlank()) continue;
             Path entryPath = Path.of(entry);
             if (!Files.exists(entryPath)) continue;
 
@@ -924,48 +955,245 @@ public class NativeLibraryResolver {
                 List<Path> nativeDirs = findPlatformNativeLibDirs(entryPath);
                 resultDirs.addAll(nativeDirs);
             } else if (entry.endsWith(".jar")) {
-                // JAR entry — scan for native libs matching our platform
-                int count = extractNativeLibsFromJar(entryPath, cacheDir);
-                if (count > 0) {
-                    extractedCount += count;
-                }
+                jarEntries.add(entryPath);
             }
         }
 
-        if (extractedCount > 0 && cacheDir != null) {
-            resultDirs.add(cacheDir);
-            logger.info("Extracted " + extractedCount + " native libs from "
-                    + entries.length + " classpath entries to " + cacheDir);
+        // Fingerprint and extract ONLY JARs that actually contain native libraries for this
+        // platform. Hashing all ~200+ pure-Java application/Spring JARs invalidated the multi-GB
+        // native cache on every app JAR rebuild and forced concurrent subprocesses (graph-matrix,
+        // embedding) to re-extract 1+ GB simultaneously.
+        List<Path> nativeJars = filterNativeClasspathJars(jarEntries);
+        if (!nativeJars.isEmpty()) {
+            Path cacheDir = versionedClasspathCache(cacheRoot, nativeJars);
+            acquireCacheInUseLock(cacheDir);
+            int extractedCount = extractNativeJarsWithLock(nativeJars, cacheDir);
+            if (extractedCount > 0 && cacheDir != null) {
+                resultDirs.add(cacheDir);
+                logger.info("Resolved " + extractedCount + " native libs from "
+                        + nativeJars.size() + " native JAR(s) (" + entries.length
+                        + " classpath entries) in " + cacheDir);
+            }
         }
 
         return new ArrayList<>(resultDirs);
     }
 
     /**
-     * Isolate extracted JNI/native payloads by the exact classpath artifact set. Reusing one flat
-     * directory allowed an old libnd4jcuda.so to survive a Java binding upgrade and crash child
-     * JVMs with UnsatisfiedLinkError. Path, size, and modification time make Maven/dist artifact
-     * replacement invalidate the extraction cache without recopying gigabytes on every launch.
+     * Filters classpath JARs down to those containing at least one native library for the
+     * current platform. Pure-Java JARs are excluded so rebuilding app JARs does not
+     * invalidate the extracted native library cache of unchanged runtime/backend JARs.
+     */
+    static List<Path> filterNativeClasspathJars(Collection<Path> jarEntries) {
+        if (jarEntries == null || jarEntries.isEmpty()) {
+            return List.of();
+        }
+        List<Path> nativeJars = new ArrayList<>();
+        for (Path jarPath : jarEntries) {
+            if (jarPath != null && Files.isRegularFile(jarPath) && hasPlatformNativeLibs(jarPath)) {
+                nativeJars.add(jarPath);
+            }
+        }
+        return nativeJars;
+    }
+
+    private static boolean hasPlatformNativeLibs(Path jarPath) {
+        try (JarFile jar = new JarFile(jarPath.toFile())) {
+            Enumeration<JarEntry> entries = jar.entries();
+            while (entries.hasMoreElements()) {
+                JarEntry entry = entries.nextElement();
+                if (entry.isDirectory()) continue;
+                String name = entry.getName();
+                if (!name.contains(PLATFORM)) continue;
+                String fileName = name.substring(name.lastIndexOf('/') + 1);
+                if (isNativeLib(fileName)) {
+                    return true;
+                }
+            }
+        } catch (IOException e) {
+            logger.log(Level.FINE, "Skipping unreadable JAR while checking native libs: " + jarPath, e);
+        }
+        return false;
+    }
+
+    /**
+     * Extracts native libraries from {@code nativeJars} into {@code cacheDir} while holding both
+     * an in-JVM mutex and an OS-level advisory {@link FileLock} on {@code .extract.lock}. This
+     * prevents simultaneously spawned subprocesses (e.g. graph-matrix and embedding) from racing
+     * to decompress the same gigabyte of native libraries concurrently.
+     */
+    static int extractNativeJarsWithLock(List<Path> nativeJars, Path cacheDir) {
+        if (cacheDir == null || nativeJars == null || nativeJars.isEmpty()) {
+            return 0;
+        }
+        synchronized (CLASSPATH_EXTRACT_LOCK) {
+            try {
+                Files.createDirectories(cacheDir);
+            } catch (IOException e) {
+                logger.log(Level.WARNING, "Cannot create native cache dir: " + cacheDir, e);
+                return 0;
+            }
+            Path lockFile = cacheDir.resolve(EXTRACT_LOCK_FILE);
+            try (FileChannel channel = FileChannel.open(
+                    lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                 FileLock ignored = channel.lock()) {
+                int count = 0;
+                for (Path jarPath : nativeJars) {
+                    count += extractNativeLibsFromJar(jarPath, cacheDir);
+                }
+                return count;
+            } catch (IOException e) {
+                logger.log(Level.WARNING,
+                        "Unable to lock native extraction cache " + cacheDir + "; extracting without file lock", e);
+                int count = 0;
+                for (Path jarPath : nativeJars) {
+                    count += extractNativeLibsFromJar(jarPath, cacheDir);
+                }
+                return count;
+            }
+        }
+    }
+
+    /**
+     * Acquires and retains a process-lifetime shared advisory {@link FileLock} on
+     * {@code cacheDir/.in-use.lock} so concurrent startups and garbage collection skip this cache
+     * while the JVM is alive. The OS kernel automatically releases the lock when the JVM exits.
+     */
+    static boolean acquireCacheInUseLock(Path cacheDir) {
+        if (cacheDir == null) {
+            return false;
+        }
+        Path normalized = cacheDir.toAbsolutePath().normalize();
+        if (HELD_CACHE_LOCKS.containsKey(normalized)) {
+            return true;
+        }
+        try {
+            Files.createDirectories(normalized);
+            Path lockFile = normalized.resolve(IN_USE_LOCK_FILE);
+            FileChannel channel = FileChannel.open(
+                    lockFile, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+            try {
+                FileLock lock = channel.tryLock(0L, Long.MAX_VALUE, true);
+                if (lock != null) {
+                    HeldCacheLock previous = HELD_CACHE_LOCKS.putIfAbsent(normalized, new HeldCacheLock(channel, lock));
+                    if (previous != null) {
+                        new HeldCacheLock(channel, lock).close();
+                    }
+                    return true;
+                }
+                channel.close();
+                return false;
+            } catch (IOException | OverlappingFileLockException e) {
+                try {
+                    channel.close();
+                } catch (IOException ignored) {
+                    // Best-effort close.
+                }
+                return HELD_CACHE_LOCKS.containsKey(normalized);
+            }
+        } catch (IOException e) {
+            logger.log(Level.FINE, "Unable to acquire in-use lock for native cache " + normalized, e);
+            return false;
+        }
+    }
+
+    /** Releases a previously acquired in-use lock (intended for unit tests). */
+    static void releaseCacheInUseLock(Path cacheDir) {
+        if (cacheDir == null) {
+            return;
+        }
+        HeldCacheLock held = HELD_CACHE_LOCKS.remove(cacheDir.toAbsolutePath().normalize());
+        if (held != null) {
+            held.close();
+        }
+    }
+
+    /**
+     * Returns {@code true} if any live JVM currently holds an advisory in-use or extraction lock on
+     * {@code cacheDir}. Never creates or modifies files on disk, so dry-run GC checks are side-effect free.
+     */
+    public static boolean isClasspathCacheInUse(Path cacheDir) {
+        if (cacheDir == null || !Files.isDirectory(cacheDir)) {
+            return false;
+        }
+        Path normalized = cacheDir.toAbsolutePath().normalize();
+        if (HELD_CACHE_LOCKS.containsKey(normalized)) {
+            return true;
+        }
+        return isLockFileHeldByAnotherProcess(normalized.resolve(IN_USE_LOCK_FILE))
+                || isLockFileHeldByAnotherProcess(normalized.resolve(EXTRACT_LOCK_FILE));
+    }
+
+    private static boolean isLockFileHeldByAnotherProcess(Path lockFile) {
+        if (!Files.isRegularFile(lockFile)) {
+            return false;
+        }
+        try (FileChannel channel = FileChannel.open(
+                lockFile, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            FileLock exclusive = channel.tryLock(0L, Long.MAX_VALUE, false);
+            if (exclusive == null) {
+                return true;
+            }
+            exclusive.release();
+            return false;
+        } catch (OverlappingFileLockException e) {
+            return true;
+        } catch (NoSuchFileException e) {
+            return false;
+        } catch (IOException e) {
+            logger.log(Level.FINE, "Unable to probe native cache lock " + lockFile, e);
+            return false;
+        }
+    }
+
+    /**
+     * Isolate extracted JNI/native payloads by the exact platform native-library content set.
+     * Reusing one flat directory allowed an old libnd4jcuda.so to survive a Java binding upgrade
+     * and crash child JVMs with UnsatisfiedLinkError. For valid JARs containing platform native
+     * libraries, fingerprinting ONLY the extracted native entries' {@code (fileName, size, crc)}
+     * ensures that pure-Java/UI rebuilds, JAR redeployments, or {@code .boot-inf-extracted}
+     * re-extractions with unchanged {@code .so/.dylib/.dll} payloads reuse the exact same cache
+     * directory without copying gigabytes to disk again.
      */
     static Path versionedClasspathCache(Path cacheRoot, Collection<Path> entries) {
         if (cacheRoot == null) return null;
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            Map<String, String> nativePayloads = new LinkedHashMap<>();
+            List<Path> fallbackEntries = new ArrayList<>();
             for (Path entry : entries) {
                 Path normalized = entry.toAbsolutePath().normalize();
+                if (Files.isRegularFile(normalized)
+                        && normalized.getFileName().toString().endsWith(".jar")
+                        && collectPlatformNativeEntries(normalized, nativePayloads)) {
+                    continue;
+                }
+                fallbackEntries.add(normalized);
+            }
+            if (!nativePayloads.isEmpty()) {
+                digest.update("native-v2\0".getBytes(StandardCharsets.UTF_8));
+                TreeMap<String, String> sorted = new TreeMap<>(nativePayloads);
+                for (Map.Entry<String, String> nativeEntry : sorted.entrySet()) {
+                    digest.update(nativeEntry.getKey().getBytes(StandardCharsets.UTF_8));
+                    digest.update((byte) '=');
+                    digest.update(nativeEntry.getValue().getBytes(StandardCharsets.UTF_8));
+                    digest.update((byte) 0);
+                }
+            }
+            for (Path normalized : fallbackEntries) {
                 digest.update(normalized.toString().getBytes(StandardCharsets.UTF_8));
                 if (Files.exists(normalized)) {
                     digest.update(Long.toString(Files.size(normalized)).getBytes(StandardCharsets.UTF_8));
                     digest.update(Long.toString(Files.getLastModifiedTime(normalized).toMillis())
                             .getBytes(StandardCharsets.UTF_8));
                     if (Files.isRegularFile(normalized)) {
-                        updateArtifactSamples(digest, normalized);
+                        updateByteSamples(digest, normalized);
                     }
                 }
                 digest.update((byte) 0);
             }
             String fingerprint = HexFormat.of().formatHex(digest.digest()).substring(0, 20);
-            Path selected = cacheRoot.resolve("classpath-" + fingerprint);
+            Path selected = cacheRoot.resolve(CLASSPATH_CACHE_PREFIX + fingerprint);
             Files.createDirectories(selected);
             Files.setLastModifiedTime(selected,
                     java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()));
@@ -982,21 +1210,33 @@ public class NativeLibraryResolver {
         if (!Files.isDirectory(cacheRoot)) {
             return;
         }
+        Path normalizedSelected = selected != null ? selected.toAbsolutePath().normalize() : null;
         try (Stream<Path> children = Files.list(cacheRoot)) {
             List<Path> caches = children
                     .filter(Files::isDirectory)
-                    .filter(path -> path.getFileName().toString().startsWith("classpath-"))
+                    .filter(path -> !Files.isSymbolicLink(path))
+                    .filter(path -> path.getFileName().toString().startsWith(CLASSPATH_CACHE_PREFIX))
                     .sorted(Comparator.comparingLong(NativeLibraryResolver::lastModifiedMillis)
                             .reversed())
                     .collect(Collectors.toList());
             int retained = 1; // Reserve one slot for the selected fingerprint.
             long staleBefore = System.currentTimeMillis() - CLASSPATH_CACHE_GRACE_MILLIS;
             for (Path cache : caches) {
-                if (cache.equals(selected) || retained++ < MAX_CLASSPATH_NATIVE_CACHES) {
+                Path normalized = cache.toAbsolutePath().normalize();
+                if (normalized.equals(normalizedSelected)) {
                     continue;
                 }
-                if (lastModifiedMillis(cache) < staleBefore) {
-                    deleteTreeBestEffort(cache);
+                if (isClasspathCacheInUse(normalized)) {
+                    retained++;
+                    continue;
+                }
+                if (retained < MAX_CLASSPATH_NATIVE_CACHES) {
+                    retained++;
+                    continue;
+                }
+                boolean hasLockProtocol = Files.isRegularFile(normalized.resolve(IN_USE_LOCK_FILE));
+                if (hasLockProtocol || lastModifiedMillis(normalized) < staleBefore) {
+                    deleteTreeBestEffort(normalized);
                 }
             }
         } catch (IOException e) {
@@ -1026,30 +1266,56 @@ public class NativeLibraryResolver {
         }
     }
 
-    private static void updateArtifactSamples(MessageDigest digest, Path artifact) throws IOException {
-        if (artifact.getFileName().toString().endsWith(".jar")) {
-            boolean nativeEntriesFound = false;
-            try (JarFile jar = new JarFile(artifact.toFile())) {
-                Enumeration<JarEntry> entries = jar.entries();
-                while (entries.hasMoreElements()) {
-                    JarEntry entry = entries.nextElement();
-                    String name = entry.getName();
-                    String fileName = name.substring(name.lastIndexOf('/') + 1);
-                    if (!entry.isDirectory() && name.contains(PLATFORM) && isNativeLib(fileName)) {
-                        nativeEntriesFound = true;
-                        digest.update(name.getBytes(StandardCharsets.UTF_8));
-                        digest.update(Long.toString(entry.getSize()).getBytes(StandardCharsets.UTF_8));
-                        digest.update(Long.toString(entry.getCrc()).getBytes(StandardCharsets.UTF_8));
-                    }
+    private static boolean collectPlatformNativeEntries(Path artifact, Map<String, String> nativePayloads)
+            throws IOException {
+        List<JarEntry> matched = new ArrayList<>();
+        try (JarFile jar = new JarFile(artifact.toFile())) {
+            Enumeration<JarEntry> entries = jar.entries();
+            while (entries.hasMoreElements()) {
+                JarEntry entry = entries.nextElement();
+                String name = entry.getName();
+                String fileName = name.substring(name.lastIndexOf('/') + 1);
+                if (!entry.isDirectory() && name.contains(PLATFORM) && isNativeLib(fileName)) {
+                    matched.add(entry);
                 }
-            } catch (java.util.zip.ZipException notAJar) {
-                // A file with a .jar suffix can still be an incomplete download or test fixture.
-                // Fall through to byte sampling so cache invalidation remains deterministic.
             }
-            if (nativeEntriesFound) {
-                return;
+            if (matched.isEmpty()) {
+                return false;
             }
+            matched.sort(Comparator.comparing(JarEntry::getName));
+            for (JarEntry entry : matched) {
+                String name = entry.getName();
+                String fileName = name.substring(name.lastIndexOf('/') + 1);
+                if (nativePayloads.containsKey(fileName)) {
+                    continue;
+                }
+                long crc = entry.getCrc();
+                long size = entry.getSize();
+                if (crc < 0 || size < 0) {
+                    CRC32 crc32 = new CRC32();
+                    long computedSize = 0L;
+                    byte[] buffer = new byte[8192];
+                    try (InputStream is = jar.getInputStream(entry)) {
+                        int read;
+                        while ((read = is.read(buffer)) >= 0) {
+                            crc32.update(buffer, 0, read);
+                            computedSize += read;
+                        }
+                    }
+                    crc = crc32.getValue();
+                    size = computedSize;
+                }
+                nativePayloads.put(fileName, size + ":" + crc);
+            }
+            return true;
+        } catch (java.util.zip.ZipException notAJar) {
+            // A file with a .jar suffix can still be an incomplete download or test fixture.
+            // Fall through to byte sampling so cache invalidation remains deterministic.
+            return false;
         }
+    }
+
+    private static void updateByteSamples(MessageDigest digest, Path artifact) throws IOException {
         final int sampleSize = 64 * 1024;
         long size = Files.size(artifact);
         try (SeekableByteChannel channel = Files.newByteChannel(artifact, StandardOpenOption.READ)) {

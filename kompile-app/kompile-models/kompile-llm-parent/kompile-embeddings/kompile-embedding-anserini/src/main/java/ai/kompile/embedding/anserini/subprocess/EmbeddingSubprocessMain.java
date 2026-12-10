@@ -139,7 +139,6 @@ public class EmbeddingSubprocessMain {
     private record PendingRequest(int priority, long sequence, EmbeddingSubprocessMessage message) {}
 
     public static void main(String[] args) {
-        NativeLibraryResolver.bootstrapOrThrow();
         // Protocol messages go to the channel the launcher set up, which native output written to
         // fd 1 can't reach, or to the original stdout when there is none
         originalStdout = SubprocessProtocolChannel.open(System.out);
@@ -148,6 +147,11 @@ public class EmbeddingSubprocessMain {
         System.setOut(System.err);
 
         startTime = System.currentTimeMillis();
+
+        // Start heartbeat BEFORE cold native library extraction and ND4J/CUDA initialization so the
+        // parent launcher's heartbeat monitor knows the child is alive during first-run extraction.
+        startHeartbeat();
+        NativeLibraryResolver.bootstrapOrThrow();
 
         try {
             // Send initial phase transition
@@ -192,9 +196,8 @@ public class EmbeddingSubprocessMain {
             // Log feature set
             logSubprocessFeatures();
 
-            // Start heartbeat thread
-            sendProgress("INITIALIZING", 80, "Starting heartbeat", "Initializing health monitoring...");
-            startHeartbeat();
+            // Heartbeat already started before native bootstrap; confirm active for progress UI
+            sendProgress("INITIALIZING", 80, "Heartbeat active", "Health monitoring active...");
 
             // Ready for commands
             sendPhaseTransition("INITIALIZING", "IDLE", System.currentTimeMillis() - startTime);
@@ -619,7 +622,8 @@ public class EmbeddingSubprocessMain {
                 uptimeMs, modelLoaded, currentModelId, total, avgEmbedTime);
         sendMessage(new EmbeddingSubprocessMessage.Heartbeat(heartbeat.uptimeMs(), heartbeat.modelLoaded(),
                 heartbeat.modelId(), heartbeat.memoryUsagePercent(), heartbeat.heapUsedBytes(), heartbeat.heapMaxBytes(),
-                heartbeat.totalEmbeddings(), heartbeat.avgEmbedTimeMs(), SubprocessMemoryWatchdog.deviceMemoryStatus()));
+                heartbeat.totalEmbeddings(), heartbeat.avgEmbedTimeMs(),
+                nd4jInitialized ? SubprocessMemoryWatchdog.deviceMemoryStatus() : null));
     }
 
     /**

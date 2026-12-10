@@ -50,12 +50,14 @@ public class HarnessServiceEndpointsController {
         CompanionModuleDetector.Status status = moduleDetector.get();
         String ciUrl = status.activeContextualIntelligenceUrl();
         String crawlUrl = status.activeCrawlManagerUrl();
+        String codingToolsUrl = status.activeCodingToolsUrl();
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("mode", "harness");
         body.put("adminUrl", "");
         body.put("chatUrl", "");
         body.put("crawlUrl", crawlUrl != null ? crawlUrl : "");
         body.put("contextualIntelligenceUrl", ciUrl != null ? ciUrl : "");
+        body.put("codingToolsUrl", codingToolsUrl != null ? codingToolsUrl : "");
         body.put("stagingUrl", "");
         body.put("servingUrl", "");
         body.put("routes", status.companionRoutes());
@@ -64,6 +66,24 @@ public class HarnessServiceEndpointsController {
 
     @GetMapping("/dependencies/{persona}")
     public ResponseEntity<Map<String, Object>> dependency(@PathVariable String persona) {
+        if ("coding-tools".equalsIgnoreCase(persona) || "code".equalsIgnoreCase(persona)) {
+            CompanionModuleDetector.Status status = moduleDetector.get();
+            boolean running = status.codingToolsRunning();
+            boolean configured = running || status.codingToolsInstalled();
+            String url = status.activeCodingToolsUrl();
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("dependency", "coding-tools");
+            body.put("configured", configured);
+            body.put("endpointUrl", url != null ? url : "");
+            body.put("reachable", running);
+            body.put("statusCode", running ? 200 : 0);
+            if (!running) {
+                body.put("error", status.codingToolsInstalled()
+                        ? "Coding Tools is installed but not running. Launch with 'kompile web --app coding-tools'."
+                        : "Coding Tools is not installed. Install with 'kompile install coding-tools'.");
+            }
+            return ResponseEntity.ok(body);
+        }
         if ("crawl".equalsIgnoreCase(persona) || "crawl-manager".equalsIgnoreCase(persona)) {
             CompanionModuleDetector.Status status = moduleDetector.get();
             boolean running = status.crawlManagerRunning();

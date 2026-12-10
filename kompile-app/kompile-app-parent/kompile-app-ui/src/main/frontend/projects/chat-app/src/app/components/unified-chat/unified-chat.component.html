@@ -17,7 +17,7 @@
 <div class="unified-chat-wrapper" [class.managed-embedding]="managedEmbedding" data-testid="chat-wrapper">
 
   <!-- Chat History Sidebar (Left) -->
-  <aside *ngIf="!managedEmbedding && !workspaceChat" class="history-sidebar" [class.collapsed]="!showHistorySidebar" data-testid="history-sidebar">
+  <aside *ngIf="!managedEmbedding && !workspaceChat && !oneOffMode" class="history-sidebar" [class.collapsed]="!showHistorySidebar" data-testid="history-sidebar">
     <div class="history-sidebar-header">
       <h3>Conversations</h3>
       <button mat-flat-button color="primary" type="button" class="new-chat-btn" (click)="newChat()"
@@ -901,7 +901,7 @@
   </aside>
 
   <!-- Folder Sidebar (Right, before settings) -->
-  <aside *ngIf="!managedEmbedding && !harnessBackendMode" class="folder-sidebar-container" [class.visible]="showFolderSidebar">
+  <aside *ngIf="!managedEmbedding && !harnessBackendMode && !oneOffMode" class="folder-sidebar-container" [class.visible]="showFolderSidebar">
     <app-folder-sidebar (folderSelected)="onFolderSelected($event)">
     </app-folder-sidebar>
   </aside>
@@ -1798,6 +1798,22 @@
             </button>
           </div>
         </div>
+        <div *ngIf="graphMentionSuggestions.length" id="graph-mention-menu" class="slash-command-menu"
+          role="listbox" aria-label="Graph entities and relations" data-testid="graph-mention-menu">
+          <div class="slash-command-menu-header">
+            <span>Graph {{ graphMentionSuggestions[0].kind === 'entity' ? 'Entities (@)' : 'Relations (#)' }}</span>
+            <span class="slash-command-menu-hint">Enter/Tab or click to insert</span>
+          </div>
+          <div *ngFor="let item of graphMentionSuggestions; let i = index" class="slash-command-row">
+            <button type="button" role="option" class="slash-command-option"
+              [id]="'graph-mention-' + i" [attr.aria-selected]="i === graphMentionSelectedIndex"
+              [class.selected]="i === graphMentionSelectedIndex" tabindex="-1"
+              (mousedown)="$event.preventDefault()" (click)="selectGraphMention(item)">
+              <strong>{{ item.name }}</strong>
+              <span>{{ item.detail || (item.kind === 'entity' ? 'Entity' : 'Relation') }}<ng-container *ngIf="item.count"> · {{ item.count }} facts</ng-container></span>
+            </button>
+          </div>
+        </div>
         <input #fileInput type="file" class="attachment-input"
           accept=".png,.jpg,.jpeg,.gif,.webp,.svg,.pdf,.txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.xml,.yaml,.yml,.log,.properties,.ini,.java,.kt,.py,.ts,.tsx,.js,.jsx,.html,.css,.scss,.sql,.sh,.c,.cc,.cpp,.cu,.cuh,.h,.hpp,.rs,.go,.toml,.gradle"
           multiple (change)="onFileSelected($event)" data-testid="attachment-input">
@@ -1805,8 +1821,8 @@
           [disabled]="isLoading || isStreaming || !selectedAgent"
           title="Attach PNG, JPEG, GIF or WebP images, PDFs, or text files (8 files, 5 MiB each, 20 MiB total)"
           aria-label="Attach files" data-testid="attach-btn"><mat-icon>attach_file</mat-icon></button>
-        <textarea [ngModel]="userInput" (ngModelChange)="onUserInputChange($event)" [ngModelOptions]="{standalone: true}"
-          placeholder="{{ managedEmbedding ? (isStreaming ? 'Queue a follow-up message' : 'Type your message...') : (!selectedAgent ? 'Select an agent to start chatting' : (isStreaming ? (liveControlsReady ? 'Queue a follow-up, or type / for live commands' : 'Queue a message — it sends when the run finishes') : 'Type your message...')) }}"
+        <textarea #chatTextarea [ngModel]="userInput" (ngModelChange)="onUserInputChange($event)" [ngModelOptions]="{standalone: true}"
+          placeholder="{{ managedEmbedding ? (isStreaming ? 'Queue a follow-up message' : 'Type your message...') : (!selectedAgent ? 'Select an agent to start chatting' : (isStreaming ? (liveControlsReady ? 'Queue a follow-up, or type / for live commands' : 'Queue a message — it sends when the run finishes') : (oneOffMode ? 'Type your message… (@ for entities, # for relations)' : 'Type your message...'))) }}"
           (keydown)="handleKeydown($event)" (blur)="dismissSlashMenu()"
           role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-label="Chat message"
           [attr.aria-expanded]="slashSuggestions.length > 0"

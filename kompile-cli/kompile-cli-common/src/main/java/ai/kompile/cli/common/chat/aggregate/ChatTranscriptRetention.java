@@ -256,6 +256,7 @@ public class ChatTranscriptRetention {
                     retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
                     counts.merge(source(session.id), -1, Integer::sum);
                     if (aged) byAge++; else if (counted) byCount++; else bySize++;
+                    yieldBetweenExclusiveLocks();
                 } else {
                     retirableBytes = Math.max(0L, retirableBytes - session.budgetBytes);
                     counts.merge(source(session.id), -1, Integer::sum);
@@ -424,6 +425,19 @@ public class ChatTranscriptRetention {
                         } catch (OverlappingFileLockException busy) { /* active local writer */ }
                         return null;
                     });
+            yieldBetweenExclusiveLocks();
+        }
+    }
+
+    /**
+     * Give concurrent cross-process chat writers polling {@code .retention.lock} a clean window
+     * to acquire their shared lease between consecutive per-session exclusive archive steps.
+     */
+    private static void yieldBetweenExclusiveLocks() {
+        try {
+            Thread.sleep(5L);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 

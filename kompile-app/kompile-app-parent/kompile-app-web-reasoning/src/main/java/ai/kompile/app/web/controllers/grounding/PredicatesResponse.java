@@ -24,10 +24,16 @@ public record PredicatesResponse(List<PredicateEntry> predicates) {
     /**
      * A single predicate entry.
      *
-     * @param name     predicate name as it appears in atom keys (e.g. {@code "isEmployedBy"})
-     * @param count    number of atoms in the fact sheet carrying this predicate
-     * @param inferred true when the predicate appears only in the inferred store
-     *                 (no directly-observed base fact exists with this predicate name)
+     * @param name       predicate name as it appears in atom keys (e.g. {@code "isEmployedBy"})
+     * @param count      number of atoms in the fact sheet carrying this predicate
+     * @param inferred   true when the predicate appears only in the inferred store
+     *                   (no directly-observed base fact exists with this predicate name)
+     * @param arity      observed argument count (e.g. 2 for {@code isEmployedBy(Alice, Acme)}), 0 if unknown
+     * @param sampleAtom representative ground atom key for syntax assistance / templates, nullable
      */
-    public record PredicateEntry(String name, int count, boolean inferred) {}
+    public record PredicateEntry(String name, int count, boolean inferred, int arity, String sampleAtom) {
+        public PredicateEntry(String name, int count, boolean inferred) {
+            this(name, count, inferred, 0, null);
+        }
+    }
 }

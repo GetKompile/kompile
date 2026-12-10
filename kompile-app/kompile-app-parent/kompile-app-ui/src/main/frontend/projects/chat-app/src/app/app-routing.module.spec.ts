@@ -19,7 +19,7 @@ import { routes } from './app-routing.module';
 import { productChatRouteGuard } from './components/product-chat/product-chat-context.service';
 
 describeRouteTable('chat-app', routes, {
-  declared: ['/chat', '/single-chat', '/play', '/project', '/insights', '/processes', '/sources', '/storage', '/settings'],
+  declared: ['/chat', '/single-chat', '/play', '/project', '/insights', '/processes', '/sources', '/integrations', '/channels', '/storage', '/settings'],
   redirects: { '/workspace': '/chat' },
   fallback: '/chat',
   // Crawl-manager, Contextual Intelligence, and admin surfaces. Chat stays strictly agnostic chat.

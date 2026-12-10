@@ -27,6 +27,8 @@ import { MatNativeDateModule } from '@angular/material/core';
 import { HttpErrorInterceptor } from '@shared/services/http-error.interceptor';
 import { CURRENT_SERVICE_PERSONA, ServiceEndpointRoutingModule } from '@shared/services/service-endpoint-routing';
 import { AppShellComponent } from '@shared/components/app-shell/app-shell.component';
+import { CiCommunityCtaComponent } from './components/community-cta/community-cta.component';
+import { CiLiveRefreshBarComponent } from './components/live-refresh-bar/live-refresh-bar.component';
 import { AppRoutingModule } from './app-routing.module';
 import { AppComponent } from './app.component';
 
@@ -51,6 +53,8 @@ import { AppComponent } from './app.component';
     MatNativeDateModule,
     ServiceEndpointRoutingModule,
     AppShellComponent,
+    CiCommunityCtaComponent,
+    CiLiveRefreshBarComponent,
     AppRoutingModule
   ],
   providers: [

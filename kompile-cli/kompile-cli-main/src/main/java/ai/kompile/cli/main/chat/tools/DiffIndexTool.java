@@ -153,7 +153,9 @@ public class DiffIndexTool implements CliTool {
         prop(props, "id", "string",
                 "get: diff entry id");
         prop(props, "session_id", "string",
-                "session: required transcript session id; search: optional parent session or worker transcript id");
+                "session: required transcript session id (exact or unique UUID prefix); search: optional parent session or worker transcript id (exact or UUID substring)");
+        prop(props, "conversation", "string",
+                "search/sessions: filter by conversation title or UUID substring (case-insensitive)");
 
         schema.putArray("required").add("action");
         return schema;
@@ -184,7 +186,7 @@ public class DiffIndexTool implements CliTool {
             case "get" -> getEntry(params, scope);
             case "projects" -> getJson(API_ROOT + "/projects", "diff_index: projects", "projects", scope);
             case "agents" -> getJson(API_ROOT + "/agents", "diff_index: agents", "agents", scope);
-            case "sessions" -> getJson(API_ROOT + "/sessions", "diff_index: sessions", "sessions", scope);
+            case "sessions" -> listSessions(params, scope);
             case "session" -> getSession(params, scope);
             case "stats" -> getJson(API_ROOT + "/stats", "diff_index: stats", "stats", scope);
             case "refresh" -> backend.isLocal()
@@ -234,6 +236,16 @@ public class DiffIndexTool implements CliTool {
             return ToolResult.error("id is required for get");
         }
         return getJson(API_ROOT + "/entries/" + encode(id), "diff_index: " + id, "get", scope);
+    }
+
+    private ToolResult listSessions(JsonNode params, RequestScope scope) {
+        String filter = text(params, "conversation");
+        if (filter == null) filter = text(params, "session_id");
+        if (filter == null) filter = text(params, "query");
+        StringBuilder path = new StringBuilder(API_ROOT).append("/sessions");
+        boolean[] first = {true};
+        appendQuery(path, first, "query", filter);
+        return getJson(path.toString(), "diff_index: sessions", "sessions", scope);
     }
 
     private ToolResult getSession(JsonNode params, RequestScope scope) {
@@ -301,6 +313,7 @@ public class DiffIndexTool implements CliTool {
         appendQuery(path, first, "limit", Integer.toString(limit));
         appendQuery(path, first, "offset", params.path("offset").asText("0"));
         appendQuery(path, first, "sessionId", text(params, "session_id"));
+        appendQuery(path, first, "conversation", text(params, "conversation"));
         return path.toString();
     }
 
@@ -341,6 +354,7 @@ public class DiffIndexTool implements CliTool {
                 appendDetail(out, "project", entry.path("projectDirectory").asText(null));
                 appendDetail(out, "agent", entry.path("agent").asText(null));
                 appendDetail(out, "source", entry.path("source").asText(null));
+                appendDetail(out, "conversation title", entry.path("conversationTitle").asText(null));
                 appendDetail(out, "session", entry.path("sessionId").asText(null));
                 appendDetail(out, "worker transcript", entry.path("transcriptId").asText(null));
                 appendDetail(out, "timestamp", entry.path("timestamp").asText(null));
@@ -581,18 +595,23 @@ public class DiffIndexTool implements CliTool {
                 Object value;
                 int status = 200;
                 if ((API_ROOT + "/search").equals(route)) {
+                    String convQuery = query.get("conversation");
+                    if (convQuery == null || convQuery.isBlank()) {
+                        convQuery = query.get("conversationTitle");
+                    }
                     value = Map.of("entries", service.search(
                             query.get("agent"), query.get("projectDirectory"), query.get("filePath"),
                             query.get("contentQuery"), query.get("source"), query.get("since"),
                             query.get("until"), integer(query.get("limit")), query.get("sortBy"),
-                            query.get("sortDir"), integer(query.get("offset")), query.get("sessionId")),
+                            query.get("sortDir"), integer(query.get("offset")), query.get("sessionId"),
+                            query.get("model"), query.get("draftId"), query.get("diffType"), convQuery),
                             "indexing", state.refreshing || service.isIndexing());
                 } else if ((API_ROOT + "/projects").equals(route)) {
                     value = service.listProjects();
                 } else if ((API_ROOT + "/agents").equals(route)) {
                     value = service.listAgents();
                 } else if ((API_ROOT + "/sessions").equals(route)) {
-                    value = service.listSessions();
+                    value = service.listSessions(query.get("query"));
                 } else if ((API_ROOT + "/stats").equals(route) || (API_ROOT + "/refresh").equals(route)) {
                     Map<String, Object> stats = service.getStats();
                     stats.put("indexing", state.refreshing || service.isIndexing());

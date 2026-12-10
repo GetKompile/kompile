@@ -57,10 +57,14 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -780,41 +784,305 @@ public class KbGroundingController {
      *
      * @param factSheetId scope to a specific fact sheet (null/absent = global sheet 0)
      */
-    @org.springframework.web.bind.annotation.GetMapping("/predicates")
+    @GetMapping("/predicates")
     public ResponseEntity<PredicatesResponse> listPredicates(
-            @RequestParam(required = false) Long factSheetId) {
+            @RequestParam(required = false) Long factSheetId,
+            @RequestParam(required = false) String query,
+            @RequestParam(required = false) String entity) {
         long fsId = resolveFactSheetId(factSheetId);
         FactSheetKbState state = groundingService.getState(fsId);
 
-        List<PredicatesResponse.PredicateEntry> entries = new ArrayList<>();
-        // Use inferred store for full enumeration with counts
-        java.util.Map<String, Integer> inferredCounts = new java.util.LinkedHashMap<>();
+        String entityNeedle = normalizeFilter(entity);
+        String queryNeedle = normalizeFilter(query);
+
+        Map<String, Integer> inferredCounts = new LinkedHashMap<>();
+        Map<String, Integer> observedCounts = new LinkedHashMap<>();
+        Map<String, String> sampleAtoms = new LinkedHashMap<>();
+        Map<String, Integer> arities = new LinkedHashMap<>();
+
+        for (Fact f : state.factStore().allFacts()) {
+            String key = f.atomKey();
+            String pred = extractPredicate(key);
+            if (pred == null) continue;
+            List<String> args = extractArguments(key);
+            if (entityNeedle != null && !argsContainEntity(args, entityNeedle)) continue;
+            observedCounts.merge(pred, 1, Integer::sum);
+            sampleAtoms.putIfAbsent(pred, key);
+            arities.putIfAbsent(pred, args.size());
+        }
         for (InferredFact inf : state.inferredFactStore().allLatest()) {
-            String pred = extractPredicate(inf.atomKey());
-            if (pred != null) inferredCounts.merge(pred, 1, Integer::sum);
+            String key = inf.atomKey();
+            String pred = extractPredicate(key);
+            if (pred == null) continue;
+            List<String> args = extractArguments(key);
+            if (entityNeedle != null && !argsContainEntity(args, entityNeedle)) continue;
+            inferredCounts.merge(pred, 1, Integer::sum);
+            sampleAtoms.putIfAbsent(pred, key);
+            arities.putIfAbsent(pred, args.size());
         }
-        java.util.Map<String, Integer> observedCounts = new java.util.LinkedHashMap<>();
-        for (ai.kompile.graph.reasoning.fol.Fact f : state.factStore().allFacts()) {
-            String pred = extractPredicate(f.atomKey());
-            if (pred != null) observedCounts.merge(pred, 1, Integer::sum);
-        }
-        // Union of all predicates
-        java.util.Set<String> allPreds = new java.util.LinkedHashSet<>();
+
+        Set<String> allPreds = new LinkedHashSet<>();
         allPreds.addAll(observedCounts.keySet());
         allPreds.addAll(inferredCounts.keySet());
+
+        List<PredicatesResponse.PredicateEntry> entries = new ArrayList<>();
         for (String pred : allPreds) {
+            String sample = sampleAtoms.get(pred);
+            if (queryNeedle != null
+                    && !pred.toLowerCase(Locale.ROOT).contains(queryNeedle)
+                    && (sample == null || !sample.toLowerCase(Locale.ROOT).contains(queryNeedle))) {
+                continue;
+            }
             int obsCnt = observedCounts.getOrDefault(pred, 0);
             int infCnt = inferredCounts.getOrDefault(pred, 0);
-            int total  = Math.max(obsCnt, infCnt);  // don't double-count (inferred often overlaps observed)
+            int total = Math.max(obsCnt, infCnt);
             boolean inferred = obsCnt == 0 && infCnt > 0;
-            entries.add(new PredicatesResponse.PredicateEntry(pred, total, inferred));
+            entries.add(new PredicatesResponse.PredicateEntry(
+                    pred,
+                    total,
+                    inferred,
+                    arities.getOrDefault(pred, 0),
+                    sample));
         }
-        // Sort by count descending, then by name ascending
-        entries.sort(java.util.Comparator
+        entries.sort(Comparator
                 .comparingInt(PredicatesResponse.PredicateEntry::count).reversed()
                 .thenComparing(PredicatesResponse.PredicateEntry::name));
 
         return ResponseEntity.ok(new PredicatesResponse(entries));
+    }
+
+    /** Convenience overload for internal/test callers passing only {@code factSheetId}. */
+    public ResponseEntity<PredicatesResponse> listPredicates(Long factSheetId) {
+        return listPredicates(factSheetId, null, null);
+    }
+
+    /**
+     * Paginated, filterable KB fact browser merging observed and inferred facts so the UI can
+     * inspect, filter, verify, explain, or retract ground facts without manual typing.
+     */
+    @GetMapping("/facts")
+    public ResponseEntity<FactsResponse> listFacts(
+            @RequestParam(required = false) Long factSheetId,
+            @RequestParam(required = false) String query,
+            @RequestParam(required = false) String predicate,
+            @RequestParam(required = false) String entity,
+            @RequestParam(required = false, defaultValue = "all") String kind,
+            @RequestParam(required = false, defaultValue = "50") int limit,
+            @RequestParam(required = false, defaultValue = "0") int offset) {
+        long fsId = resolveFactSheetId(factSheetId);
+        FactSheetKbState state = groundingService.getState(fsId);
+
+        int clampedLimit = Math.max(1, Math.min(limit, 200));
+        int clampedOffset = Math.max(0, offset);
+        String queryNeedle = normalizeFilter(query);
+        String predNeedle = normalizeFilter(predicate);
+        String entityNeedle = normalizeFilter(entity);
+        String kindNorm = kind == null ? "all" : kind.trim().toLowerCase(Locale.ROOT);
+
+        // Merge observed + inferred by canonical atomKey (observed takes primary slot when present).
+        Map<String, FactsResponse.FactEntry> merged = new LinkedHashMap<>();
+        int observedCount = 0;
+        int inferredOnlyCount = 0;
+        Map<String, String> titleCache = new LinkedHashMap<>();
+
+        for (Fact f : state.factStore().allFacts()) {
+            String key = f.atomKey();
+            String pred = extractPredicate(key);
+            if (pred == null) continue;
+            List<String> args = extractArguments(key);
+            observedCount++;
+            merged.put(key, new FactsResponse.FactEntry(
+                    key,
+                    pred,
+                    args,
+                    resolveDisplayArgs(args, titleCache),
+                    f.value(),
+                    f.value(),
+                    false,
+                    f.hard(),
+                    f.sourceId()));
+        }
+        for (InferredFact inf : state.inferredFactStore().allLatest()) {
+            String key = inf.atomKey();
+            if (merged.containsKey(key)) continue;
+            String pred = extractPredicate(key);
+            if (pred == null) continue;
+            List<String> args = extractArguments(key);
+            inferredOnlyCount++;
+            merged.put(key, new FactsResponse.FactEntry(
+                    key,
+                    pred,
+                    args,
+                    resolveDisplayArgs(args, titleCache),
+                    inf.value(),
+                    inf.confidence(),
+                    true,
+                    false,
+                    inf.runId()));
+        }
+
+        List<FactsResponse.FactEntry> filtered = new ArrayList<>();
+        for (FactsResponse.FactEntry entry : merged.values()) {
+            if ("observed".equals(kindNorm) && entry.inferred()) continue;
+            if ("inferred".equals(kindNorm) && !entry.inferred()) continue;
+            if (predNeedle != null && !entry.predicate().equalsIgnoreCase(predNeedle)) continue;
+            if (entityNeedle != null && !matchesEntity(entry.args(), entry.displayArgs(), entityNeedle)) continue;
+            if (queryNeedle != null && !matchesFactQuery(entry, queryNeedle)) continue;
+            filtered.add(entry);
+        }
+
+        filtered.sort(Comparator
+                .comparingDouble(FactsResponse.FactEntry::confidence).reversed()
+                .thenComparing(FactsResponse.FactEntry::atom));
+
+        int total = filtered.size();
+        int from = Math.min(clampedOffset, total);
+        int to = Math.min(from + clampedLimit, total);
+        List<FactsResponse.FactEntry> page = from < to ? filtered.subList(from, to) : List.of();
+        boolean hasMore = to < total;
+
+        return ResponseEntity.ok(new FactsResponse(
+                page, total, observedCount, inferredOnlyCount, clampedOffset, clampedLimit, hasMore));
+    }
+
+    /**
+     * Paginated, searchable list of distinct entities/constants participating in KB facts.
+     * Optionally scoped by {@code predicate} so selecting a relation surfaces relevant entities first.
+     */
+    @GetMapping("/entities")
+    public ResponseEntity<EntitiesResponse> listEntities(
+            @RequestParam(required = false) Long factSheetId,
+            @RequestParam(required = false) String query,
+            @RequestParam(required = false) String predicate,
+            @RequestParam(required = false, defaultValue = "100") int limit,
+            @RequestParam(required = false, defaultValue = "0") int offset) {
+        long fsId = resolveFactSheetId(factSheetId);
+        FactSheetKbState state = groundingService.getState(fsId);
+
+        int clampedLimit = Math.max(1, Math.min(limit, 300));
+        int clampedOffset = Math.max(0, offset);
+        String queryNeedle = normalizeFilter(query);
+        String predNeedle = normalizeFilter(predicate);
+
+        Map<String, Integer> factCounts = new LinkedHashMap<>();
+        Map<String, Set<String>> entityPreds = new LinkedHashMap<>();
+        Set<String> seenAtoms = new LinkedHashSet<>();
+
+        for (Fact f : state.factStore().allFacts()) {
+            if (seenAtoms.add(f.atomKey())) {
+                accumulateEntityMentions(f.atomKey(), predNeedle, factCounts, entityPreds);
+            }
+        }
+        for (InferredFact inf : state.inferredFactStore().allLatest()) {
+            if (seenAtoms.add(inf.atomKey())) {
+                accumulateEntityMentions(inf.atomKey(), predNeedle, factCounts, entityPreds);
+            }
+        }
+
+        Map<String, String> titleCache = new LinkedHashMap<>();
+        List<EntitiesResponse.EntityEntry> all = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : factCounts.entrySet()) {
+            String rawName = e.getKey();
+            String displayName = cachedResolveEntityTitle(rawName, titleCache);
+            Set<String> preds = entityPreds.getOrDefault(rawName, Set.of());
+            if (queryNeedle != null
+                    && !rawName.toLowerCase(Locale.ROOT).contains(queryNeedle)
+                    && !displayName.toLowerCase(Locale.ROOT).contains(queryNeedle)) {
+                continue;
+            }
+            List<String> topPreds = preds.stream().limit(8).collect(Collectors.toList());
+            all.add(new EntitiesResponse.EntityEntry(rawName, displayName, e.getValue(), topPreds));
+        }
+
+        all.sort(Comparator
+                .comparingInt(EntitiesResponse.EntityEntry::factCount).reversed()
+                .thenComparing(EntitiesResponse.EntityEntry::displayName, String.CASE_INSENSITIVE_ORDER));
+
+        int total = all.size();
+        int from = Math.min(clampedOffset, total);
+        int to = Math.min(from + clampedLimit, total);
+        List<EntitiesResponse.EntityEntry> page = from < to ? all.subList(from, to) : List.of();
+        boolean hasMore = to < total;
+
+        return ResponseEntity.ok(new EntitiesResponse(page, total, clampedOffset, clampedLimit, hasMore));
+    }
+
+    private static void accumulateEntityMentions(
+            String atomKey,
+            String predNeedle,
+            Map<String, Integer> factCounts,
+            Map<String, Set<String>> entityPreds) {
+        String pred = extractPredicate(atomKey);
+        if (pred == null) return;
+        if (predNeedle != null && !pred.equalsIgnoreCase(predNeedle)) return;
+        List<String> args = extractArguments(atomKey);
+        Set<String> uniqueArgs = new LinkedHashSet<>(args);
+        for (String arg : uniqueArgs) {
+            if (arg.isBlank() || arg.startsWith("?")) continue;
+            factCounts.merge(arg, 1, Integer::sum);
+            entityPreds.computeIfAbsent(arg, k -> new LinkedHashSet<>()).add(pred);
+        }
+    }
+
+    private List<String> resolveDisplayArgs(List<String> args, Map<String, String> cache) {
+        if (args.isEmpty()) return List.of();
+        List<String> out = new ArrayList<>(args.size());
+        for (String arg : args) {
+            out.add(cachedResolveEntityTitle(arg, cache));
+        }
+        return out;
+    }
+
+    private String cachedResolveEntityTitle(String raw, Map<String, String> cache) {
+        if (raw == null || raw.isBlank()) return "";
+        String unquoted = stripOuterQuotes(raw);
+        return cache.computeIfAbsent(unquoted, this::resolveEntityTitle);
+    }
+
+    private static String normalizeFilter(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed.toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean argsContainEntity(List<String> args, String entityNeedle) {
+        for (String arg : args) {
+            String clean = stripOuterQuotes(arg).toLowerCase(Locale.ROOT);
+            if (clean.equals(entityNeedle) || clean.contains(entityNeedle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesEntity(List<String> args, List<String> displayArgs, String entityNeedle) {
+        if (argsContainEntity(args, entityNeedle)) return true;
+        for (String disp : displayArgs) {
+            if (disp != null && disp.toLowerCase(Locale.ROOT).contains(entityNeedle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesFactQuery(FactsResponse.FactEntry entry, String queryNeedle) {
+        if (entry.atom().toLowerCase(Locale.ROOT).contains(queryNeedle)) return true;
+        if (entry.predicate().toLowerCase(Locale.ROOT).contains(queryNeedle)) return true;
+        if (entry.source() != null && entry.source().toLowerCase(Locale.ROOT).contains(queryNeedle)) return true;
+        for (String d : entry.displayArgs()) {
+            if (d != null && d.toLowerCase(Locale.ROOT).contains(queryNeedle)) return true;
+        }
+        return false;
+    }
+
+    private static String stripOuterQuotes(String token) {
+        if (token == null) return "";
+        String s = token.trim();
+        if (s.length() >= 2 && ((s.startsWith("\"") && s.endsWith("\""))
+                || (s.startsWith("'") && s.endsWith("'")))) {
+            return s.substring(1, s.length() - 1);
+        }
+        return s;
     }
 
     /** Extract predicate name from an atom key like {@code pred(args...)}. Returns null for malformed keys. */
@@ -823,6 +1091,52 @@ public class KbGroundingController {
         int lp = atomKey.indexOf('(');
         if (lp <= 0) return null;
         return atomKey.substring(0, lp).trim();
+    }
+
+    /** Parse top-level comma-separated arguments inside {@code pred(a, b, ...)}, respecting quotes and nested parens. */
+    private static List<String> extractArguments(String atomKey) {
+        if (atomKey == null) return List.of();
+        int lp = atomKey.indexOf('(');
+        int rp = atomKey.lastIndexOf(')');
+        if (lp <= 0 || rp <= lp) return List.of();
+        String inner = atomKey.substring(lp + 1, rp).trim();
+        if (inner.isEmpty()) return List.of();
+
+        List<String> args = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inQuotes = false;
+        char quoteChar = 0;
+        int parenDepth = 0;
+        for (int i = 0; i < inner.length(); i++) {
+            char ch = inner.charAt(i);
+            if (inQuotes) {
+                current.append(ch);
+                if (ch == '\\' && i + 1 < inner.length()) {
+                    current.append(inner.charAt(++i));
+                } else if (ch == quoteChar) {
+                    inQuotes = false;
+                }
+            } else if (ch == '"' || ch == '\'') {
+                inQuotes = true;
+                quoteChar = ch;
+                current.append(ch);
+            } else if (ch == '(') {
+                parenDepth++;
+                current.append(ch);
+            } else if (ch == ')' && parenDepth > 0) {
+                parenDepth--;
+                current.append(ch);
+            } else if (ch == ',' && parenDepth == 0) {
+                String token = stripOuterQuotes(current.toString());
+                if (!token.isEmpty()) args.add(token);
+                current.setLength(0);
+            } else {
+                current.append(ch);
+            }
+        }
+        String last = stripOuterQuotes(current.toString());
+        if (!last.isEmpty()) args.add(last);
+        return args;
     }
 
     // ── Subscribe ─────────────────────────────────────────────────────────────

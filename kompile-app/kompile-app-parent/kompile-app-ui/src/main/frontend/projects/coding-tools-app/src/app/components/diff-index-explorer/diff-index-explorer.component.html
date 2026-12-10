@@ -1,0 +1,188 @@
+<div class="explorer-page">
+  <div class="page-header">
+    <div>
+      <h1>Diff Index Explorer</h1>
+      <p class="subtitle">
+        Search, filter, sort, and group every edit mined across conversations and drafts — with inline diff review.
+      </p>
+    </div>
+    <div class="header-controls">
+      <div class="segmented">
+        <button type="button" [class.active]="groupBy === 'conversation'" (click)="groupBy = 'conversation'; rebuildGroups()">By Conversation</button>
+        <button type="button" [class.active]="groupBy === 'file'" (click)="groupBy = 'file'; rebuildGroups()">By File</button>
+        <button type="button" [class.active]="groupBy === 'draft'" (click)="groupBy = 'draft'; rebuildGroups()">By Draft</button>
+        <button type="button" [class.active]="groupBy === 'none'" (click)="groupBy = 'none'; rebuildGroups()">Flat</button>
+      </div>
+      <div class="segmented">
+        <button type="button" [class.active]="viewMode === 'unified'" (click)="viewMode = 'unified'">Unified</button>
+        <button type="button" [class.active]="viewMode === 'split'" (click)="viewMode = 'split'">Split</button>
+      </div>
+      <div class="segmented">
+        <button type="button"
+                [class.active]="showTranscriptContext"
+                (click)="showTranscriptContext = !showTranscriptContext"
+                matTooltip="Show surrounding conversation transcript beside expanded diffs">
+          Transcript Context
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Filters -->
+  <div class="filter-grid">
+    <input type="text" [(ngModel)]="contentQuery" (keyup.enter)="search()" placeholder="Search inside diffs (code text)…" />
+    <input type="text" [(ngModel)]="filePath" (keyup.enter)="search()" placeholder="File path or glob (e.g. **/*.java)…" />
+    <input type="text" [(ngModel)]="sessionId" (keyup.enter)="search()" placeholder="Conversation title or UUID…" />
+
+    <select [(ngModel)]="projectDirectory" (change)="search()">
+      <option value="">All projects</option>
+      <option *ngFor="let p of projects" [value]="p.projectDirectory">{{ p.projectName }} ({{ p.entryCount }})</option>
+    </select>
+
+    <select [(ngModel)]="agent" (change)="search()">
+      <option value="">All agents</option>
+      <option *ngFor="let a of agents" [value]="a.agent">{{ a.agent }} ({{ a.entryCount }})</option>
+    </select>
+
+    <select [(ngModel)]="model" (change)="search()">
+      <option value="">All models</option>
+      <option *ngFor="let m of models" [value]="m.model">{{ m.model }}</option>
+    </select>
+
+    <select [(ngModel)]="diffType" (change)="search()">
+      <option value="">All types</option>
+      <option value="edit">edit</option>
+      <option value="write">write</option>
+      <option value="draft">draft</option>
+      <option value="draft-apply">draft-apply</option>
+      <option value="draft-revert">draft-revert</option>
+    </select>
+
+    <div class="sort-wrap">
+      <select [(ngModel)]="sortBy" (change)="search()">
+        <option *ngFor="let opt of sortOptions" [value]="opt.value">Sort: {{ opt.label }}</option>
+      </select>
+      <button type="button" class="icon-btn" (click)="toggleSortDir()">
+        <mat-icon>{{ sortDir === 'desc' ? 'arrow_downward' : 'arrow_upward' }}</mat-icon>
+      </button>
+    </div>
+
+    <div class="filter-actions">
+      <select [(ngModel)]="limit" (change)="search()" aria-label="Page size" style="width: auto;">
+        <option [ngValue]="50">50 / page</option>
+        <option [ngValue]="100">100 / page</option>
+        <option [ngValue]="200">200 / page</option>
+      </select>
+      <button type="button" class="btn-primary" (click)="search()">Search</button>
+      <button type="button" class="btn-secondary" (click)="resetFilters()">Reset</button>
+    </div>
+  </div>
+
+  <div *ngIf="loading" class="state-box">
+    <mat-spinner diameter="28"></mat-spinner>
+    <span>Querying Diff Index…</span>
+  </div>
+
+  <div *ngIf="!loading && error" class="state-box error">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+  </div>
+
+  <div *ngIf="!loading && !error && entries.length === 0" class="state-box">
+    <mat-icon>search_off</mat-icon>
+    <span>No diff entries match these filters.</span>
+  </div>
+
+  <!-- Grouped Results -->
+  <div *ngIf="!loading && entries.length > 0" class="groups-stack">
+    <div class="group-card" *ngFor="let g of groups; trackBy: trackByGroup">
+      <div class="group-header">
+        <strong class="group-title">{{ g.label }}</strong>
+        <span class="chip" *ngIf="g.subLabel" [matTooltip]="g.subLabel">#{{ shortSession(g.subLabel) }}</span>
+        <span class="chip">{{ g.entries.length }} {{ g.entries.length === 1 ? 'edit' : 'edits' }}</span>
+        <span class="diffstat"><span class="add">+{{ g.linesAdded }}</span> <span class="del">-{{ g.linesRemoved }}</span></span>
+        <span class="spacer"></span>
+        <a *ngIf="g.route" [routerLink]="g.route" class="open-pr-link">
+          Open PR Reviewer <mat-icon>open_in_new</mat-icon>
+        </a>
+      </div>
+
+      <div class="entry-list">
+        <div class="entry-item" *ngFor="let e of g.entries; trackBy: trackByEntry">
+          <div class="entry-summary" (click)="toggleEntry(e)">
+            <mat-icon class="chev">{{ expanded[e.id] ? 'expand_more' : 'chevron_right' }}</mat-icon>
+            <span class="type-pill">{{ e.diffType || e.toolName }}</span>
+            <span class="file-name">{{ e.filePath }}</span>
+            <span class="spacer"></span>
+            <a *ngIf="e.sessionId" class="ref-chip" [routerLink]="['/reviews', e.sessionId]" (click)="$event.stopPropagation()" [matTooltip]="(e.conversationTitle ? e.conversationTitle + ' · ' : '') + e.sessionId">
+              <mat-icon>forum</mat-icon>
+              <span>{{ e.conversationTitle || shortSession(e.sessionId) }}</span>
+              <span *ngIf="e.conversationTitle" style="opacity:0.7">#{{ e.sessionId.slice(0, 8) }}</span>
+            </a>
+            <a *ngIf="e.draftId" class="ref-chip draft" [routerLink]="['/drafts', e.draftId]" [queryParams]="{ projectDirectory: e.projectDirectory }" (click)="$event.stopPropagation()" matTooltip="Open draft reviewer">
+              <mat-icon>edit_note</mat-icon> {{ e.draftId.slice(0, 10) }}
+            </a>
+            <span class="chip" *ngIf="e.agent">{{ e.agent }}</span>
+            <span class="chip" *ngIf="e.model">{{ e.model }}</span>
+            <span class="diffstat small"><span class="add">+{{ e.linesAdded }}</span> <span class="del">-{{ e.linesRemoved }}</span></span>
+            <span class="ts">{{ formatTime(e.timestamp) }}</span>
+          </div>
+
+          <div *ngIf="expanded[e.id]"
+               class="entry-diff-wrap"
+               [class.with-transcript]="showTranscriptContext && e.sessionId">
+            <div class="entry-diff-col">
+              <div *ngIf="loadingEntry[e.id]" class="diff-loading-box">
+                <mat-spinner diameter="20"></mat-spinner>
+                <span>Loading diff content…</span>
+              </div>
+              <div *ngIf="!loadingEntry[e.id] && entryError[e.id]" class="diff-loading-box error">
+                <mat-icon>error_outline</mat-icon>
+                <span>{{ entryError[e.id] }}</span>
+                <button type="button" class="btn-secondary" (click)="ensureEntryHydrated(e, true)">Retry</button>
+              </div>
+              <app-pr-diff-viewer
+                *ngIf="!loadingEntry[e.id] && !entryError[e.id]"
+                [filePath]="entryForDiff(e).filePath"
+                [displayPath]="entryForDiff(e).filePath"
+                [changeType]="(entryForDiff(e).diffType || 'MODIFIED').toUpperCase()"
+                [unifiedDiff]="entryForDiff(e).unifiedDiff"
+                [oldString]="entryForDiff(e).oldString"
+                [newString]="entryForDiff(e).newString"
+                [linesAdded]="entryForDiff(e).linesAdded"
+                [linesRemoved]="entryForDiff(e).linesRemoved"
+                [viewMode]="viewMode"
+                [reviewEnabled]="true"
+                [badges]="entryBadges(e)"
+                [comments]="commentsForEntry(e.id)"
+                (addComment)="onAddInlineComment(e, $event)"
+                (updateComment)="onUpdateComment(e.id, $event)"
+                (deleteComment)="onDeleteComment(e.id, $event)">
+              </app-pr-diff-viewer>
+            </div>
+            <aside *ngIf="showTranscriptContext && e.sessionId" class="entry-transcript-col">
+              <app-transcript-context-pane
+                [entryId]="e.id"
+                [sessionId]="e.sessionId"
+                [timestamp]="e.timestamp"
+                [filePath]="e.filePath"
+                [source]="e.source"
+                [conversationTitle]="e.conversationTitle"
+                [highlightFilePath]="e.filePath"
+                [openReviewRoute]="['/reviews', e.sessionId]"
+                [compact]="true">
+              </app-transcript-context-pane>
+            </aside>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="load-more-bar" *ngIf="hasMore">
+      <button type="button" class="btn-secondary" (click)="loadMore()" [disabled]="loadingMore">
+        {{ loadingMore ? 'Loading more…' : 'Load more (+' + limit + ')' }}
+      </button>
+      <span class="load-more-meta">Showing {{ entries.length }} entries</span>
+    </div>
+  </div>
+</div>

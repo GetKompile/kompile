@@ -91,7 +91,7 @@
         </dependency>
         <dependency>
             <groupId>ai.kompile</groupId>
-            <artifactId>kompile-app-main</artifactId>
+            <artifactId>kompile-app-admin</artifactId>
             <version>${project.version}</version>
             <type>pom</type>
             <optional>true</optional>
@@ -346,7 +346,7 @@
                                 <mkdir dir="${project.build.directory}/native-libs"/>
                                 <exec executable="bash" failonerror="true">
                                     <arg value="${project.basedir}/src/main/build/stage-native-libs.sh"/>
-                                    <arg value="${project.basedir}/../kompile-app/kompile-app-parent/kompile-app-main/target/native-libs"/>
+                                    <arg value="${project.basedir}/../kompile-app/kompile-app-parent/kompile-app-admin/target/native-libs"/>
                                     <arg value="${project.build.directory}/native-libs"/>
                                     <arg value="${javacpp.platform}"/>
                                     <arg value="${javacpp.platform.extension}"/>

@@ -72,6 +72,7 @@ public class ChannelRuntimeFactory {
                     "Unsupported channel provider: " + connection.providerId());
         };
         adapter.setEventPublisher(eventPublisher);
+        adapter.setAsyncDispatch(true);
         adapter.updateConfig(new ChannelAdapter.AdapterConfig(
                 "*",
                 connection.agentId(),
@@ -114,6 +115,16 @@ public class ChannelRuntimeFactory {
         metadata.put("engine", connection.engine().name());
         if (connection.model() != null && !connection.model().isBlank()) {
             metadata.put("model", connection.model());
+        }
+        if (connection.settings() != null) {
+            String workDir = string(connection.settings(), "workingDirectory");
+            if (workDir != null && !workDir.isBlank()) {
+                metadata.put("workingDirectory", workDir.trim());
+            }
+            String instance = string(connection.settings(), "harnessInstance");
+            if (instance != null && !instance.isBlank()) {
+                metadata.put("harnessInstance", instance.trim());
+            }
         }
         return AgentRequest.builder()
                 .agentId(request.getAgentId())
@@ -178,6 +189,7 @@ public class ChannelRuntimeFactory {
         strings(settings, "allowedChannelIds").forEach(adapter::addAllowedChannel);
         strings(settings, "allowedGuildIds").forEach(adapter::addAllowedGuild);
         adapter.setAllowAllInbound(bool(settings, "allowAllInbound"));
+        adapter.setRequireMentionInGuilds(bool(settings, "requireMentionInGuilds"));
         return adapter;
     }
 
@@ -209,29 +221,41 @@ public class ChannelRuntimeFactory {
         adapter.setEmailClient(new DefaultEmailClient());
         adapter.setEmailConfig(new EmailClient.EmailConfig(
                 string(settings, "imapHost"),
-                integer(settings, "imapPort"),
+                integer(settings, "imapPort", 993),
                 string(settings, "username"),
                 secrets.get("password"),
                 "imaps",
                 true,
                 true,
                 string(settings, "smtpHost"),
-                integer(settings, "smtpPort"),
+                integer(settings, "smtpPort", 587),
                 string(settings, "fromAddress"),
-                string(settings, "fromName"),
-                integer(settings, "pollIntervalSeconds"),
-                string(settings, "trustedAuthenticationServer")));
+                stringOrDefault(settings, "fromName", "Kompile"),
+                integer(settings, "pollIntervalSeconds", 60),
+                string(settings, "trustedAuthenticationServer"),
+                stringOrDefault(settings, "imapFolder", "INBOX")));
         strings(settings, "allowedSenders").forEach(adapter::addAllowedSender);
         adapter.setAllowAllInbound(bool(settings, "allowAllInbound"));
         return adapter;
     }
 
     private static String string(Map<String, Object> settings, String name) {
-        return String.valueOf(settings.get(name));
+        Object value = settings.get(name);
+        return value == null ? null : String.valueOf(value);
     }
 
-    private static int integer(Map<String, Object> settings, String name) {
-        return ((Number) settings.get(name)).intValue();
+    private static String stringOrDefault(Map<String, Object> settings, String name, String fallback) {
+        Object value = settings.get(name);
+        if (value == null) return fallback;
+        String text = String.valueOf(value).trim();
+        return text.isEmpty() ? fallback : text;
+    }
+
+    private static int integer(Map<String, Object> settings, String name, int fallback) {
+        Object value = settings.get(name);
+        if (value == null) return fallback;
+        if (value instanceof Number number) return number.intValue();
+        return Integer.parseInt(String.valueOf(value).trim());
     }
 
     private static boolean bool(Map<String, Object> settings, String name) {

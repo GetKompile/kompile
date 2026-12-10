@@ -305,6 +305,43 @@ class OAuthProviderFlowsTest {
     }
 
     @Test
+    void googleBrowserPkceAndRefreshSendClientSecretWhenConfigured() throws Exception {
+        QueueTransport transport = new QueueTransport(
+                json(200, """
+                        {"access_token":"ya29.google-access","refresh_token":"1//google-refresh",
+                         "expires_in":3600,"scope":"https://www.googleapis.com/auth/drive.readonly"}
+                        """),
+                json(200, """
+                        {"access_token":"ya29.google-refreshed","expires_in":3600}
+                        """));
+        GoogleOAuthFlow flow = new GoogleOAuthFlow(transport, "test-client", "synthetic-google-client-secret");
+
+        ManagedCredential credential = flow.login(MANUAL_BROWSER, new TestInteraction("google-code"));
+        String exchangeBody = transport.requests.get(0).body();
+        assertTrue(exchangeBody.contains("client_id=test-client"));
+        assertTrue(exchangeBody.contains("client_secret=synthetic-google-client-secret"));
+
+        ManagedCredential refreshed = flow.refresh(credential);
+        String refreshBody = transport.requests.get(1).body();
+        assertTrue(refreshBody.contains("grant_type=refresh_token"));
+        assertTrue(refreshBody.contains("client_secret=synthetic-google-client-secret"));
+        assertEquals("ya29.google-refreshed", refreshed.getAccess());
+    }
+
+    @Test
+    void googleMissingClientSecretErrorExplainsHowToSaveSecret() {
+        QueueTransport transport = new QueueTransport(json(400, """
+                {"error":"invalid_request","error_description":"client_secret is missing."}
+                """));
+        GoogleOAuthFlow flow = new GoogleOAuthFlow(transport, "test-client");
+
+        IOException error = assertThrows(IOException.class,
+                () -> flow.login(MANUAL_BROWSER, new TestInteraction("google-code")));
+        assertTrue(error.getMessage().contains("Client Secret"));
+        assertTrue(error.getMessage().contains("Kompile Integrations"));
+    }
+
+    @Test
     void googleLoginRequiresConfiguredClientId() throws Throwable {
         withoutConfiguredClients("KOMPILE_GOOGLE_CLIENT_ID", () -> {
             GoogleOAuthFlow flow = new GoogleOAuthFlow(request -> {

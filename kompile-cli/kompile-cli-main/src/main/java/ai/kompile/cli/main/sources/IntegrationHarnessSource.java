@@ -19,6 +19,7 @@ import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.source.ErpConnectionCredentials;
+import ai.kompile.cli.main.auth.source.LocalChannelCredentialBridge;
 import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
 import ai.kompile.cli.main.auth.source.SourceCredentialResolver;
 import ai.kompile.cli.main.project.LocalExternalSourceLoaderRegistry;
@@ -913,6 +914,13 @@ public final class IntegrationHarnessSource implements HarnessSource {
                 ManagedCredential cred = credentialStore.read(c);
                 if (cred != null) return true;
             } catch (IOException ignored) { }
+        }
+        LocalChannelCredentialBridge channelBridge =
+                LocalChannelCredentialBridge.forDataDir(credentialStore.getAuthPath().getParent());
+        for (String c : candidates) {
+            if (channelBridge.hasCredentialForProvider(c)) {
+                return true;
+            }
         }
         return false;
     }

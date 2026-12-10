@@ -15,6 +15,8 @@ import org.mockito.ArgumentCaptor;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -26,13 +28,13 @@ import static org.mockito.Mockito.when;
 class KompileCliChannelExecutorTest {
 
     @Test
-    void rendersPersistedHistoryAndPassesModelOverride() {
+    void rendersPersistedHistoryAndPassesModelAgentAndSessionOptions() {
         KompileCliRunner runner = mock(KompileCliRunner.class);
         SessionService sessions = mock(SessionService.class);
         when(sessions.loadSession("slack:U1")).thenReturn(List.of(
                 ReActMessage.user("first question"),
                 ReActMessage.assistant("first answer")));
-        when(runner.run(any(), eq("claude-sonnet")))
+        when(runner.runWithOptions(any(), any(KompileCliRunner.RunOptions.class)))
                 .thenReturn(new KompileCliRunner.Result(true, "second answer", null));
         KompileCliChannelExecutor executor = new KompileCliChannelExecutor(runner, sessions);
 
@@ -44,10 +46,17 @@ class KompileCliChannelExecutorTest {
                 .build());
 
         ArgumentCaptor<String> prompt = ArgumentCaptor.forClass(String.class);
-        verify(runner).run(prompt.capture(), eq("claude-sonnet"));
+        ArgumentCaptor<KompileCliRunner.RunOptions> options =
+                ArgumentCaptor.forClass(KompileCliRunner.RunOptions.class);
+        verify(runner).runWithOptions(prompt.capture(), options.capture());
         assertTrue(prompt.getValue().contains("User: first question"));
         assertTrue(prompt.getValue().contains("Assistant: first answer"));
         assertTrue(prompt.getValue().endsWith("User: second question"));
+        assertEquals("claude-sonnet", options.getValue().model());
+        assertEquals("jarvis", options.getValue().agentName());
+        assertNotNull(options.getValue().sessionId());
+        assertTrue(options.getValue().sessionId().matches("channel-[0-9a-f]{24}"));
+        assertTrue(options.getValue().resume());
         assertTrue(response.isSuccess());
         verify(sessions, times(2)).appendMessage(eq("slack:U1"), any(ReActMessage.class));
     }

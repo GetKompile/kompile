@@ -430,13 +430,9 @@ export class ProcessEngineService extends BaseService {
     version: number,
     data: Record<string, any>
   ): Observable<ValidationRule[]> {
-    const params = new HttpParams()
-      .set('entityType', entityType)
-      .set('version', version.toString());
     return this.http.post<ValidationRule[]>(
       `${this.baseUrl}/ontology/${ontologyId}/validate`,
-      data,
-      { params }
+      { entityType, version, data }
     );
   }
 
