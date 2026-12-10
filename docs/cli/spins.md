@@ -286,6 +286,11 @@ Angular edits required):
   `defaultAgent` (for example a vertical's channel agent from `.kompile/agents/`) pre-fills the Harness
   Agent for new connections. Without `channels`, those routes stay closed in product mode. Browser login-code
   minting and provider webhooks always stay closed, because the product host is loopback-only.
+  With `channels` declared, an open product session also registers as a live channel listener for its
+  server-owned session id. A channel attached to that id (Target chat session, or `!attach <id>`) has its
+  messages admitted as ordinary turns of the same session worker, one at a time behind browser turns, and
+  each final reply goes back to the channel. When the session is closed or idle-expired, the channel falls
+  back to resumed headless turns.
 - Nested SPA assets under the product's `web` directory are served recursively via `/api/agents/chat/product/assets/**`
   with strict non-symlink containment checks.
 

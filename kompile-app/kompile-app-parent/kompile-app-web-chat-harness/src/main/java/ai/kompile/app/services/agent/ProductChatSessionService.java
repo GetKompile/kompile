@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
@@ -30,15 +31,23 @@ public class ProductChatSessionService implements AutoCloseable {
     private final String sessionId;
     private KompileCliSessionWorker worker;
     private final KompileCliSessionWorker.ReceiptLedger receipts = new KompileCliSessionWorker.ReceiptLedger();
+    /** Harness channel inbox root (the same data dir the channel runtime uses); null disables live attach. */
+    private final Path channelConversations;
 
     @Autowired
-    public ProductChatSessionService(ObjectMapper mapper) throws IOException {
-        this(mapper, configured());
+    public ProductChatSessionService(ObjectMapper mapper,
+                                     @Value("${kompile.data.dir:${user.home}/.kompile}") String dataDir) throws IOException {
+        this(mapper, configured(), dataDir == null || dataDir.isBlank() ? null : Path.of(dataDir).resolve("conversations"));
     }
 
     ProductChatSessionService(ObjectMapper mapper, ProductChatPolicy policy) throws IOException {
+        this(mapper, policy, null);
+    }
+
+    ProductChatSessionService(ObjectMapper mapper, ProductChatPolicy policy, Path channelConversations) throws IOException {
         this.mapper = mapper; this.policy = policy;
         this.sessionId = policy == null ? null : persistentSessionId(policy.workspace());
+        this.channelConversations = channelConversations;
     }
 
     private static ProductChatPolicy configured() throws IOException {
@@ -99,6 +108,8 @@ public class ProductChatSessionService implements AutoCloseable {
         if (worker != null && !worker.status().equals("closed"))
             throw conflict("Close the failed product generation before opening another");
         worker = new KompileCliSessionWorker(mapper, policy, sessionId, receipts);
+        // Channels attached to this session id then run inside this same worker process.
+        if (policy.channels() != null && channelConversations != null) worker.acceptChannelMessages(channelConversations);
         try { worker.open(); return metadata(); }
         catch (IOException | IllegalStateException unavailable) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Product worker unavailable; no legacy fallback");

@@ -2,6 +2,7 @@ package ai.kompile.app.services.agent;
 
 import ai.kompile.cli.common.ProductChatPolicy;
 import ai.kompile.cli.common.WebSessionProtocol;
+import ai.kompile.cli.common.chat.SessionChannelInbox;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -81,6 +82,17 @@ public final class KompileCliSessionWorker implements AutoCloseable {
     private OwnedProcessTree ownedProcesses;
     private ExternalOperation externalOperation;
     private boolean quarantined;
+    /*
+     * Live channel attach (policy-declared only). A harness channel attached to this product
+     * session id delivers through SessionChannelInbox; this worker, the single owner of the
+     * CLI child's input, admits each message as an ordinary turn of that same child, under the
+     * same idle gate as browser turns. No second process, model loop or MCP server is created.
+     */
+    static final int MAX_CHANNEL_QUEUE = 32;
+    static final long CHANNEL_IDLE_GRACE_MS = 250;
+    private Path channelConversations;
+    private AutoCloseable channelWatch;
+    private final ArrayDeque<SessionChannelInbox.Request> channelQueue = new ArrayDeque<>();
 
     static final class Turn {
         final String requestId;
@@ -89,6 +101,8 @@ public final class KompileCliSessionWorker implements AutoCloseable {
         HarnessReplayBuffer replay;
         String turnId;
         boolean cancelRequested;
+        /** Inbox request this turn answers; null for browser turns. */
+        String channelRequestId;
         ScheduledFuture<?> timeout;
         Turn(String requestId, String runId, String text, HarnessReplayBuffer replay) {
             this.requestId = requestId; this.turnId = requestId;
@@ -278,6 +292,121 @@ public final class KompileCliSessionWorker implements AutoCloseable {
         return turn.runId;
     }
 
+    /**
+     * Opts this generation into live channel attach. Call it before {@link #open()}; only a
+     * policy that declares {@code channels} may accept channel messages. Once the worker is
+     * ready, it registers as the live listener for its session id, so a harness channel
+     * attached to that id runs its turns inside this worker's CLI process.
+     */
+    public synchronized void acceptChannelMessages(Path conversationsDir) {
+        if (!status.equals("closed") || released.get())
+            throw new IllegalStateException("Channel attach must be chosen before the product worker opens");
+        if (policy.channels() == null) throw new IllegalStateException("Product policy does not declare channels");
+        if (conversationsDir == null || !SessionChannelInbox.isSafeSessionId(sessionId))
+            throw new IllegalArgumentException("Invalid channel inbox location");
+        channelConversations = conversationsDir.toAbsolutePath().normalize();
+    }
+
+    /** True while channels attached to this session id are delivered into this live worker. */
+    public synchronized boolean acceptingChannelMessages() { return channelWatch != null; }
+
+    // session_ready (monitor held). A registration failure only disables live attach.
+    private void startChannelInbox() {
+        if (channelConversations == null || channelWatch != null) return;
+        try {
+            SessionChannelInbox.registerListener(channelConversations, sessionId);
+            channelWatch = SessionChannelInbox.watchRequests(channelConversations, sessionId, this::claimChannelRequests);
+        } catch (IOException | RuntimeException unavailable) {
+            SessionChannelInbox.unregisterListener(channelConversations, sessionId);
+            channelWatch = null;
+        }
+    }
+
+    // Inbox watcher thread: claim FIFO into a bounded local queue, then try to admit.
+    private synchronized void claimChannelRequests() {
+        if (channelWatch == null) return;
+        for (SessionChannelInbox.Request request : SessionChannelInbox.claimPendingRequests(channelConversations, sessionId)) {
+            if (channelQueue.size() >= MAX_CHANNEL_QUEUE)
+                answerChannel(request.requestId(), false, "", "Product session is busy and its channel queue is full; retry later");
+            else channelQueue.add(request);
+        }
+        scheduleChannelDispatch();
+    }
+
+    // A short grace after the latest activity: a caller completing a read -> domain admission
+    // pair (ProductChatSessionService.withDomainConnection) is never pre-empted at its own idle barrier.
+    private void scheduleChannelDispatch() {
+        if (channelWatch == null || channelQueue.isEmpty()) return;
+        long sinceActivity = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastActivity);
+        try { timer.schedule(this::dispatchChannel, Math.max(0, CHANNEL_IDLE_GRACE_MS - sinceActivity), TimeUnit.MILLISECONDS); }
+        catch (RejectedExecutionException stopped) { /* transport stopped; stopChannelInbox answers the queue */ }
+    }
+
+    private synchronized void dispatchChannel() {
+        if (channelWatch == null || channelQueue.isEmpty()) return;
+        if (quarantined) {
+            SessionChannelInbox.Request refused;
+            while ((refused = channelQueue.poll()) != null)
+                answerChannel(refused.requestId(), false, "", "Product mutation outcome is unknown; the play session must be closed before further work");
+            return;
+        }
+        // Busy: the next session_idle (or domain release) re-arms dispatch. Browser and channel
+        // turns share one gate; neither is written to the child while another operation runs.
+        if (!status.equals("idle") || active != null || pendingRead != null || pendingControl != null || externalOperation != null) return;
+        if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastActivity) < CHANNEL_IDLE_GRACE_MS) { scheduleChannelDispatch(); return; }
+        SessionChannelInbox.Request request = channelQueue.poll();
+        try { submitChannel(request); }
+        catch (IllegalArgumentException | IllegalStateException refused) {
+            answerChannel(request.requestId(), false, "", refused.getMessage());
+            scheduleChannelDispatch();
+        } catch (IOException broken) {
+            // fail() already answered the admitted turn and stopped the inbox.
+        }
+    }
+
+    // Monitor held, worker idle. Mirrors submit(): validated frame, permanent receipt, replay
+    // (so a browser viewing the play session can follow the channel turn via activeRun).
+    private void submitChannel(SessionChannelInbox.Request request) throws IOException {
+        String prompt = request.prompt() == null ? "" : request.prompt().strip();
+        String source = request.source() == null || request.source().isBlank() ? "channel" : request.source().strip();
+        String text = "[" + source + "] " + prompt;
+        if (prompt.isEmpty() || text.length() > 32_768) throw new IllegalArgumentException("Channel message must contain bounded text");
+        String requestId = UUID.randomUUID().toString().replace("-", "");
+        ObjectNode submit = frame("turn_submit", requestId); submit.put("text", text);
+        try { WebSessionProtocol.parse(mapper.writeValueAsString(submit)); }
+        catch (IOException | IllegalArgumentException invalid) { throw new IllegalArgumentException("Channel message is not a valid product turn"); }
+        receipts.admit(requestId, text);
+        Turn turn = new Turn(requestId, RUN_PREFIX + requestId, text, new HarnessReplayBuffer(mapper, 262_144, 512));
+        turn.channelRequestId = request.requestId();
+        turns.put(requestId, turn); active = turn; status = "busy"; touch();
+        turn.replay.send("queued", Map.of("processId", turn.runId, "sessionId", sessionId, "reconnectable", true));
+        turn.replay.send("start", Map.of("processId", turn.runId, "sessionId", sessionId,
+                "generation", generation, "engine", "kompile-cli-main"));
+        turn.replay.send("harness_session", Map.of("session_id", sessionId, "cwd", policy.workspace().toString()));
+        try {
+            write(submit);
+            turn.timeout = timer.schedule(() -> cancel(turn.runId), policy.turnTimeoutSeconds(), TimeUnit.SECONDS);
+        } catch (IOException broken) { fail(); throw new IOException("Product worker input unavailable; turn outcome is unknown"); }
+        trimReplays();
+    }
+
+    private void answerChannel(String inboxRequestId, boolean ok, String output, String error) {
+        if (channelConversations == null || inboxRequestId == null) return;
+        try { SessionChannelInbox.writeResponse(channelConversations, sessionId, inboxRequestId, ok, output, error); }
+        catch (IOException | RuntimeException unavailable) { /* the channel side times out and reports it */ }
+    }
+
+    // Monitor held. Idempotent: only the generation that registered unregisters, exactly once.
+    private void stopChannelInbox(String reason) {
+        AutoCloseable watch = channelWatch;
+        if (watch == null) return;
+        channelWatch = null;
+        try { watch.close(); } catch (Exception ignored) { }
+        SessionChannelInbox.unregisterListener(channelConversations, sessionId);
+        SessionChannelInbox.Request queued;
+        while ((queued = channelQueue.poll()) != null) answerChannel(queued.requestId(), false, "", reason);
+    }
+
     public synchronized Map<String, Object> activeRun() {
         if (views.isShutdown()) return Map.of();
         Turn recoverable = active;
@@ -425,6 +554,7 @@ public final class KompileCliSessionWorker implements AutoCloseable {
                 closed = true;
                 if (externalOperation == this) externalOperation = null;
                 touch(); KompileCliSessionWorker.this.notifyAll();
+                scheduleChannelDispatch();
             }
         }
     }
@@ -484,10 +614,12 @@ public final class KompileCliSessionWorker implements AutoCloseable {
                         || !policy.digest().equals(data.path("policyDigest").asText()))
                     throw new IOException("Product policy handshake mismatch");
                 status = "idle"; touch(); ready.complete(null);
+                startChannelInbox();
             }
             case "session_idle" -> {
                 if (active == null && !quarantined && !Set.of("closing", "failed").contains(status)) { status = "idle"; touch(); }
                 notifyAll();
+                scheduleChannelDispatch();
             }
             case "session_closed" -> {
                 if (active == null && data.path("status").asText().equals("idle_expired")) {
@@ -629,6 +761,13 @@ public final class KompileCliSessionWorker implements AutoCloseable {
                     "sessionId", sessionId, "message", "Turn cancelled; completed operations are not rolled back"));
             default -> turn.replay.send("error", "Product turn failed; completed operations are not rolled back");
         }
+        if (turn.channelRequestId != null) {
+            boolean ok = Set.of("completed", "complete", "success", "ok").contains(outcome);
+            boolean cancelled = Set.of("cancelled", "canceled").contains(outcome);
+            answerChannel(turn.channelRequestId, ok, ok ? content : "", ok ? null : cancelled
+                    ? "Turn cancelled; completed operations are not rolled back"
+                    : "Product turn failed; completed operations are not rolled back");
+        }
         turn.replay.complete(); active = null;
         if (!status.equals("closing")) status = "settling"; // session_idle is the genuine quiescence barrier.
         touch(); trimReplays();
@@ -670,8 +809,10 @@ public final class KompileCliSessionWorker implements AutoCloseable {
             if (active.timeout != null) active.timeout.cancel(false);
             try { active.replay.send("error", "Product worker disconnected; turn outcome is unknown. Do not resubmit mutations."); }
             catch (IOException ignored) { }
+            answerChannel(active.channelRequestId, false, "", "Product worker disconnected; turn outcome is unknown. Do not resend mutations.");
             active.replay.complete(); active = null;
         }
+        stopChannelInbox("Product play session closed before handling the message");
     }
 
     @Override public void close() {
@@ -688,6 +829,7 @@ public final class KompileCliSessionWorker implements AutoCloseable {
         // Capture BEFORE sending even the graceful frame: the CLI may exit/reparent immediately.
         if (ownedProcesses != null) ownedProcesses.prepareShutdown();
         status = "closing"; notifyAll();
+        stopChannelInbox("Product play session is closing");
         if (pendingControl != null) { pendingControl.result().completeExceptionally(new IOException("Product worker closing")); pendingControl = null; }
         try { write(frame("session_close", UUID.randomUUID().toString())); } catch (IOException ignored) { }
     }

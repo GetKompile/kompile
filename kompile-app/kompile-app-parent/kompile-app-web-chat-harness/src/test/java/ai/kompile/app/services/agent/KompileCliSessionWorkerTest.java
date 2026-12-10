@@ -2,6 +2,7 @@ package ai.kompile.app.services.agent;
 
 import ai.kompile.cli.common.ProductChatPolicy;
 import ai.kompile.cli.common.WebSessionProtocol;
+import ai.kompile.cli.common.chat.SessionChannelInbox;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -15,6 +16,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -637,6 +639,73 @@ class KompileCliSessionWorkerTest {
 
     private static String id(String name) {
         return UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8)).toString().replace("-", "");
+    }
+
+    @Test void attachedChannelMessagesRunAsTurnsOfTheSameLiveWorkerUnderTheBrowserIdleGate() throws Exception {
+        FakeProcess child = new FakeProcess();
+        Path conversations = directory.resolve("conversations");
+        ExecutorService channel = Executors.newSingleThreadExecutor();
+        try (KompileCliSessionWorker worker = worker(channelPolicy(), child, new ArrayList<>())) {
+            worker.acceptChannelMessages(conversations);
+            assertFalse(SessionChannelInbox.isLiveListener(conversations, "product-session"));
+            worker.open();
+            await(worker::acceptingChannelMessages);
+            assertTrue(SessionChannelInbox.isLiveListener(conversations, "product-session"));
+            assertEquals(List.of("product-session"), SessionChannelInbox.listLiveSessions(conversations));
+
+            // A browser turn owns the child: the channel message waits instead of racing it.
+            worker.submit(id("browser-turn"), "inspect the board", new SseEmitter());
+            await(() -> child.count("turn_submit") == 1);
+            Future<SessionChannelInbox.Response> reply = channel.submit(() -> SessionChannelInbox.submitAndAwait(
+                    conversations, "product-session", "discord:ana", "I search the chest", Duration.ofSeconds(10)));
+            Thread.sleep(2 * KompileCliSessionWorker.CHANNEL_IDLE_GRACE_MS);
+            assertEquals(1, child.count("turn_submit"));
+            child.finish(id("browser-turn"), "completed");
+
+            // Then it runs inside the SAME child, as an ordinary turn, and holds the idle gate.
+            await(() -> child.count("turn_submit") == 2);
+            WebSessionProtocol.Frame relayed = child.last("turn_submit");
+            assertEquals("[discord:ana] I search the chest", relayed.text());
+            assertEquals(1, child.count("session_open"));
+            assertEquals("busy", worker.status());
+            assertThrows(IllegalStateException.class, () -> worker.submit(id("browser-2"), "look", new SseEmitter()));
+            assertEquals("harness-product-" + relayed.requestId(), worker.activeRun().get("runId"));
+            child.finish(relayed.requestId(), "completed");
+            SessionChannelInbox.Response response = reply.get(5, TimeUnit.SECONDS);
+            assertTrue(response.success()); assertEquals("done", response.output());
+            await(() -> worker.status().equals("idle"));
+            worker.submit(id("browser-3"), "what happened?", new SseEmitter());
+            await(() -> child.count("turn_submit") == 3);
+        } finally { channel.shutdownNow(); }
+        assertFalse(SessionChannelInbox.isLiveListener(conversations, "product-session"));
+    }
+
+    @Test void channelAttachIsPolicyOptInAndClosingAnswersTheChannelInsteadOfHangingIt() throws Exception {
+        Path conversations = directory.resolve("conversations");
+        KompileCliSessionWorker plain = new KompileCliSessionWorker(mapper, policy(), "product-session",
+                () -> List.of("installed-kompile"), (args, root) -> { throw new IOException("never started"); });
+        assertThrows(IllegalStateException.class, () -> plain.acceptChannelMessages(conversations));
+        FakeProcess child = new FakeProcess();
+        ExecutorService channel = Executors.newSingleThreadExecutor();
+        try (KompileCliSessionWorker worker = worker(channelPolicy(), child, new ArrayList<>())) {
+            worker.acceptChannelMessages(conversations); worker.open();
+            await(worker::acceptingChannelMessages);
+            assertThrows(IllegalStateException.class, () -> worker.acceptChannelMessages(conversations));
+            Future<SessionChannelInbox.Response> reply = channel.submit(() -> SessionChannelInbox.submitAndAwait(
+                    conversations, "product-session", "discord:ana", "open the door", Duration.ofSeconds(10)));
+            await(() -> child.count("turn_submit") == 1);
+            worker.close();
+            SessionChannelInbox.Response response = reply.get(8, TimeUnit.SECONDS);
+            assertFalse(response.success());
+            assertFalse(SessionChannelInbox.isLiveListener(conversations, "product-session"));
+        } finally { channel.shutdownNow(); }
+    }
+
+    private ProductChatPolicy channelPolicy() throws Exception {
+        ObjectNode manifest = (ObjectNode) mapper.readTree(Files.readString(policy().manifestPath()));
+        manifest.putObject("channels").put("defaultAgent", "elthoria-discord-gm");
+        Path file = directory.resolve("product.json"); Files.writeString(file, mapper.writeValueAsString(manifest));
+        return ProductChatPolicy.load(file, directory);
     }
 
     private ProductChatPolicy policy() throws Exception {
