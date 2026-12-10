@@ -158,4 +158,25 @@ class ProductChatPolicyTest {
             assertThrows(Exception.class, () -> ProductChatPolicy.load(file, root), bad);
         }
     }
+
+    @Test void channelManagementIsOptInStrictAndPartOfDigest() throws Exception {
+        Path file = manifest();
+        String valid = Files.readString(file);
+        ProductChatPolicy closed = ProductChatPolicy.load(file, root);
+        assertNull(closed.channels());
+
+        Files.writeString(file, valid.replace("\"id\":", "\"channels\":{\"defaultAgent\":\"elthoria-discord-gm\"},\"id\":"));
+        ProductChatPolicy open = ProductChatPolicy.load(file, root);
+        assertEquals("elthoria-discord-gm", open.channels().defaultAgent());
+        assertNotEquals(closed.digest(), open.digest());
+
+        Files.writeString(file, valid.replace("\"id\":", "\"channels\":{},\"id\":"));
+        assertNull(ProductChatPolicy.load(file, root).channels().defaultAgent());
+
+        for (String value : new String[] {"true", "[]", "{\"defaultAgent\":\"\"}", "{\"defaultAgent\":\"../coder\"}",
+                "{\"defaultAgent\":7}", "{\"allowAllInbound\":true}"}) {
+            Files.writeString(file, valid.replace("\"id\":", "\"channels\":" + value + ",\"id\":"));
+            assertThrows(Exception.class, () -> ProductChatPolicy.load(file, root), value);
+        }
+    }
 }

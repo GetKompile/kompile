@@ -29,7 +29,7 @@ public final class ProductChatPolicy {
     private static final Set<String> FIELDS = Set.of("schemaVersion", "id", "title", "role",
             "roleFile", "mcpConfigFile", "assetsDirectory", "nativeTools", "mcpServers",
             "readCapabilities", "idleTimeoutSeconds", "turnTimeoutSeconds");
-    private static final Set<String> OPTIONAL_FIELDS = Set.of("nativeActionPolicy", "domainProxy", "ui");
+    private static final Set<String> OPTIONAL_FIELDS = Set.of("nativeActionPolicy", "domainProxy", "ui", "channels");
     private final Path manifestPath, workspace, roleFile, mcpConfigFile, assetsDirectory;
     public static final String KOMPILE_CONTENT = "kompile.content.v1";
     public static final String ELTHORIA_CONTENT = "elthoria.content.v1";
@@ -44,6 +44,7 @@ public final class ProductChatPolicy {
     private final Map<String, String> readCapabilities;
     private final DomainProxy domainProxy;
     private final UiConfig ui;
+    private final ChannelsConfig channels;
     private final int idleTimeoutSeconds, turnTimeoutSeconds;
 
     public record DomainRoute(String path, Set<String> methods, Set<String> queryParams) { }
@@ -51,6 +52,13 @@ public final class ProductChatPolicy {
     public record ScopeField(String key, String label, String type) { }
     public record UiConfig(String subtitle, String panelProtocol, String panelTitle,
                            String sessionLabel, String approvalsLabel, java.util.List<ScopeField> scopeFields) { }
+    /**
+     * Opt-in exposure of the harness's central chat-channel management (the same connections
+     * and control plane as the Web Harness Channels page) inside the product host.
+     * {@code defaultAgent} prefills the Harness Agent for new connections; null keeps the
+     * harness default.
+     */
+    public record ChannelsConfig(String defaultAgent) { }
 
     private ProductChatPolicy(Path manifest, Path workspace, JsonNode root, byte[] bytes) throws IOException {
         this.manifestPath = manifest;
@@ -66,6 +74,7 @@ public final class ProductChatPolicy {
             throw invalid("nativeActionPolicy");
         domainProxy = root.has("domainProxy") ? parseDomainProxy(root.get("domainProxy")) : null;
         ui = root.has("ui") ? parseUi(root.get("ui")) : null;
+        channels = root.has("channels") ? parseChannels(root.get("channels")) : null;
         id = identifier(text(root, "id"));
         title = text(root, "title");
         role = identifier(text(root, "role"));
@@ -238,6 +247,15 @@ public final class ProductChatPolicy {
     public String mcpConfigSnapshot() { return mcpConfigSnapshot; }
     public DomainProxy domainProxy() { return domainProxy; }
     public UiConfig ui() { return ui; }
+    /** Optional harness channel management exposure; null keeps channels closed in the product. */
+    public ChannelsConfig channels() { return channels; }
+
+    private static ChannelsConfig parseChannels(JsonNode node) {
+        if (node == null || !node.isObject()) throw invalid("channels");
+        node.fieldNames().forEachRemaining(name -> { if (!"defaultAgent".equals(name)) throw invalid("channels." + name); });
+        String defaultAgent = node.has("defaultAgent") ? identifier(text(node, "defaultAgent")) : null;
+        return new ChannelsConfig(defaultAgent);
+    }
 
     private static DomainProxy parseDomainProxy(JsonNode node) {
         if (node == null || !node.isObject()) throw invalid("domainProxy");

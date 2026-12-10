@@ -32,6 +32,8 @@ const ENDPOINT = `${backendUrl}/agents/chat/product`;
         <button (click)="openSession()" [disabled]="busy || sessionOpen">Open / reattach {{ sessionLabel }}</button>
         <button (click)="closeSession()" [disabled]="busy">Close {{ sessionLabel }}</button>
         <button (click)="refreshPanels()" [disabled]="busy || !sessionOpen">Refresh confirmed state</button>
+        <a *ngIf="product.channels" class="channels-link" href="#/channels" target="_blank" rel="noopener"
+          title="Connect Discord, Slack, Telegram, WhatsApp or Email through the harness channels">Chat Channels</a>
         <p role="status">{{ status }}</p><p role="alert" *ngIf="error">{{ error }}</p>
       </header>
       <section class="play-layout">

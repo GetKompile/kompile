@@ -5,7 +5,7 @@
  */
 import { CommonModule } from '@angular/common';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
@@ -18,6 +18,7 @@ import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MatSelectModule } from '@angular/material/select';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { firstValueFrom } from 'rxjs';
+import { ProductChatContextService } from '../product-chat/product-chat-context.service';
 
 interface ChannelField {
   name: string;
@@ -90,8 +91,13 @@ interface ChatSessionOption {
       <div class="channels-header">
         <div>
           <h2>Chat Channels</h2>
-          <p class="subtitle">
+          <p class="subtitle" *ngIf="!productTitle">
             Connect Discord, WhatsApp, Slack, Telegram, or Email directly to your Kompile CLI Harness agent.
+          </p>
+          <p class="subtitle" *ngIf="productTitle">
+            Let players reach {{ productTitle }} from Discord, WhatsApp, Slack, Telegram, or Email.
+            Channels are served by this running host; new connections use the
+            <code>{{ defaultAgentId }}</code> agent.
           </p>
         </div>
         <button mat-stroked-button (click)="refresh()" [disabled]="loading">
@@ -197,7 +203,7 @@ interface ChatSessionOption {
               </mat-form-field>
               <mat-form-field appearance="outline">
                 <mat-label>Harness Agent</mat-label>
-                <input matInput [(ngModel)]="formAgentId" placeholder="coder" />
+                <input matInput [(ngModel)]="formAgentId" [placeholder]="defaultAgentId" />
               </mat-form-field>
             </div>
 
@@ -330,8 +336,11 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
   selectedProviderId = 'discord';
   editingName: string | null = null;
   formName = 'discord';
+  /** Harness default, or the installed product policy's channel agent in product mode. */
+  defaultAgentId = 'coder';
   formAgentId = 'coder';
   formModel = '';
+  productTitle: string | null = null;
   formEnable = true;
   formSettings: Record<string, any> = {};
   formSecrets: Record<string, string> = {};
@@ -339,7 +348,8 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
   testTargets: Record<string, string> = {};
   testMessages: Record<string, string> = {};
 
-  constructor(private readonly http: HttpClient, private readonly snackBar: MatSnackBar) {}
+  constructor(private readonly http: HttpClient, private readonly snackBar: MatSnackBar,
+              @Optional() private readonly product?: ProductChatContextService) {}
 
   get selectedProvider(): ChannelProvider | undefined {
     return this.providers.find(p => p.id === this.selectedProviderId);
@@ -366,6 +376,18 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
   }
 
   async ngOnInit(): Promise<void> {
+    try {
+      const descriptor = await this.product?.load();
+      if (descriptor?.channels) {
+        this.productTitle = descriptor.title;
+        if (descriptor.channels.defaultAgent) {
+          this.defaultAgentId = descriptor.channels.defaultAgent;
+          this.formAgentId = this.defaultAgentId;
+        }
+      }
+    } catch {
+      // Not a product host (or descriptor unavailable): keep the harness defaults.
+    }
     await this.refresh();
   }
 
@@ -506,7 +528,7 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
     this.providerAuthSources = {};
     void this.loadProviderAuth(provider.id);
     this.formName = this.suggestUniqueName(provider.id);
-    this.formAgentId = 'coder';
+    this.formAgentId = this.defaultAgentId;
     this.formModel = '';
     this.formEnable = true;
     this.formSettings = {};
@@ -528,7 +550,7 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
     this.providerAuthSources = {};
     void this.loadProviderAuth(conn.providerId);
     this.formName = conn.name;
-    this.formAgentId = conn.agentId || 'coder';
+    this.formAgentId = conn.agentId || this.defaultAgentId;
     this.formModel = conn.model || '';
     this.formEnable = conn.enabled;
     this.formSecrets = {};
@@ -582,7 +604,7 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
         const targetName = this.editingName;
         const updatePayload = {
           engine: 'KOMPILE_CLI',
-          agentId: (this.formAgentId || 'coder').trim(),
+          agentId: (this.formAgentId || this.defaultAgentId).trim(),
           model: this.formModel.trim() || null,
           settings,
           secrets: Object.keys(secrets).length ? secrets : null,
@@ -600,7 +622,7 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
           name: (this.formName || this.suggestUniqueName(provider.id)).trim(),
           providerId: provider.id,
           engine: 'KOMPILE_CLI',
-          agentId: (this.formAgentId || 'coder').trim(),
+          agentId: (this.formAgentId || this.defaultAgentId).trim(),
           model: this.formModel.trim() || null,
           settings,
           secrets,

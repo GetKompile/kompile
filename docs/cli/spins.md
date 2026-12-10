@@ -280,6 +280,12 @@ Angular edits required):
 - `domainProxy`: optional `{ runtimeHeader, connectionSchema, routes: [{ path, methods, queryParams }] }`
   routing `/api/agents/chat/product/domain/**` to a loopback domain service specified in `runtimeHeader`.
 - `ui`: optional `{ subtitle, panelProtocol, panelTitle, sessionLabel, approvalsLabel, scopeFields: [{ key, label, type }] }`.
+- `channels`: optional `{ defaultAgent }`. It opens the harness's central chat-channel management
+  (the same `/#/channels` page and `/api/channel-integrations/**` control plane as the Web Harness) inside
+  the product host. The play view shows a **Chat Channels** button that opens it in its own tab, and
+  `defaultAgent` (for example a vertical's channel agent from `.kompile/agents/`) pre-fills the Harness
+  Agent for new connections. Without `channels`, those routes stay closed in product mode. Browser login-code
+  minting and provider webhooks always stay closed, because the product host is loopback-only.
 - Nested SPA assets under the product's `web` directory are served recursively via `/api/agents/chat/product/assets/**`
   with strict non-symlink containment checks.
 

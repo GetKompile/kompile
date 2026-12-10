@@ -80,6 +80,11 @@ public class ProductChatSessionService implements AutoCloseable {
             }
             result.put("ui", uiMap);
         }
+        if (policy.channels() != null) {
+            Map<String, Object> channelsMap = new LinkedHashMap<>();
+            if (policy.channels().defaultAgent() != null) channelsMap.put("defaultAgent", policy.channels().defaultAgent());
+            result.put("channels", channelsMap);
+        }
         if (worker != null) result.put("generation", worker.generation());
         return result;
     }
