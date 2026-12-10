@@ -122,7 +122,34 @@ public final class ChannelAuthCommand implements Callable<Integer> {
                 description = "Operate directly on local ~/.kompile channel storage (no running server required).")
         boolean local;
 
+        String dataDir;
+
+        /**
+         * Local channel data directory (the parent of {@code kclaw/channel-connections.json}).
+         * Mirrors {@code serve --data-dir} so an embedding product can keep its connections,
+         * encryption key and channel session state isolated from the user's shared
+         * {@code ~/.kompile} store (which every {@code kompile chat --web} auto-starts).
+         */
+        @Option(names = "--data-dir", paramLabel = "DIR",
+                description = "Local channel data directory containing kclaw/channel-connections.json "
+                        + "(default: ~/.kompile). Implies --local; pair with `serve --data-dir`.")
+        void setDataDir(String value) {
+            this.dataDir = value == null || value.isBlank() ? null : value;
+            if (this.dataDir != null) {
+                this.local = true;
+            }
+        }
+
+        final Path localDataDirectory() {
+            return dataDir != null ? Path.of(dataDir) : KompileHome.homeDirectory().toPath();
+        }
+
         final Integer withClient(Action action) {
+            if (dataDir != null) {
+                System.err.println("--data-dir applies only to local channel storage; "
+                        + "this command talks to a running Web Harness or Kompile Server.");
+                return 2;
+            }
             KompileHttpClient http = resolveChannelHttpClient();
             if (http == null) {
                 return 1;
@@ -158,7 +185,7 @@ public final class ChannelAuthCommand implements Callable<Integer> {
 
         final Integer withLocalService(LocalAction action) {
             File workDir = new File(System.getProperty("user.dir", "."));
-            Path homeDir = KompileHome.homeDirectory().toPath();
+            Path homeDir = localDataDirectory();
             Path sessionState = homeDir.resolve("kclaw").resolve("harness-channel-sessions.json");
             KompileCliRunner runner = new KompileCliRunner(MAPPER, null, 600_000L, workDir);
             try (HarnessChannelExecutor executor = new HarnessChannelExecutor(runner, workDir, sessionState);
@@ -348,8 +375,11 @@ public final class ChannelAuthCommand implements Callable<Integer> {
                     }
                     printConnection(created, app.isJsonOutput());
                     if (!app.isJsonOutput()) {
-                        System.out.println("Saved locally. Start it with `kompile auth channel serve "
-                                + connectionName + "` or `kompile chat --web`.");
+                        System.out.println(dataDir != null
+                                ? "Saved to " + localDataDirectory() + ". Start it with `kompile auth channel serve "
+                                        + "--data-dir " + localDataDirectory() + " " + connectionName + "`."
+                                : "Saved locally. Start it with `kompile auth channel serve "
+                                        + connectionName + "` or `kompile chat --web`.");
                     }
                     return 0;
                 });

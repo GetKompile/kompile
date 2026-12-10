@@ -53,4 +53,36 @@ class ChannelAuthCommandTest {
         assertEquals("0.0.0.0", serve.webhookHost);
         assertEquals(List.of("whatsapp"), serve.names);
     }
+
+    @Test
+    void dataDirSelectsIsolatedLocalStorageForManagementCommands() {
+        CommandLine command = new CommandLine(new ChannelAuthCommand());
+
+        ChannelAuthCommand.Connect connect = (ChannelAuthCommand.Connect) command.parseArgs(
+                "connect", "discord", "--data-dir", "/srv/product/channels", "--non-interactive")
+                .subcommand().commandSpec().userObject();
+        assertTrue(connect.local, "--data-dir implies --local");
+        assertEquals(java.nio.file.Path.of("/srv/product/channels"), connect.localDataDirectory());
+
+        ChannelAuthCommand.ListConnections list = (ChannelAuthCommand.ListConnections) command.parseArgs(
+                "list", "--local").subcommand().commandSpec().userObject();
+        assertNull(list.dataDir);
+        assertEquals(ai.kompile.cli.common.KompileHome.homeDirectory().toPath(), list.localDataDirectory());
+
+        for (String verb : List.of("status", "enable", "disable", "disconnect")) {
+            ChannelAuthCommand.Base named = (ChannelAuthCommand.Base) new CommandLine(new ChannelAuthCommand())
+                    .parseArgs(verb, "product-discord", "--data-dir=/srv/product/channels")
+                    .subcommand().commandSpec().userObject();
+            assertTrue(named.local, verb);
+            assertEquals("/srv/product/channels", named.dataDir, verb);
+        }
+    }
+
+    @Test
+    void dataDirIsRejectedForServerRoutedCommands() {
+        CommandLine command = new CommandLine(new ChannelAuthCommand());
+        int exit = command.execute("configure", "product-discord", "--data-dir", "/srv/product/channels",
+                "--set", "requireMentionInGuilds=true");
+        assertEquals(2, exit);
+    }
 }

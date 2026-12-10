@@ -98,12 +98,14 @@ Once a channel is running, authorized users can send plain messages to chat with
 
 Add `--local` to manage local `~/.kompile` channel storage directly without a running server, or omit `--local` to target a running Web Harness (`:8081`) or Kompile Server (`:8080`).
 
+Add `--data-dir <dir>` (implies `--local`) to keep a set of connections in an **isolated channel store** instead of `~/.kompile`. The directory holds its own `kclaw/channel-connections.json`, encryption key (`config/oauth-encryption.key`) and channel session state, and is served only by `kompile auth channel serve --data-dir <dir>`. Use this when a product embeds Kompile and must own its bot: connections in the shared `~/.kompile` store are auto-started by **every** `kompile chat --web`, which would put two listeners on one bot token. Isolated stores do not reuse `/#/integrations` credentials, and server-only commands (`configure`, `rotate`, `login`, `auth-status`, Telegram pairing) reject `--data-dir`. See [Elthoria's Discord bot](https://github.com/elthoria-ai/elthoria-harness) for an embedding example.
+
 | Command | Purpose |
 |---|---|
 | `kompile auth channel providers` | List all supported channel providers and their settings/secrets schemas. |
 | `kompile auth channel engines` | List available inbound chat engines and readiness status. |
 | `kompile auth channel login [provider]` | Launch the interactive setup wizard (or start Slack OAuth when `provider=slack`). |
-| `kompile auth channel connect <provider>` | Create a named connection (`--name`, `--agent`, `--engine`, `--model`, `--set k=v`, `--oauth`, `--secret-from-env`, `--secret-file`, `--secret-stdin`, `--enable`, `--local`). |
+| `kompile auth channel connect <provider>` | Create a named connection (`--name`, `--agent`, `--engine`, `--model`, `--set k=v`, `--oauth`, `--secret-from-env`, `--secret-file`, `--secret-stdin`, `--enable`, `--local`, `--data-dir`). |
 | `kompile auth channel list` *(alias `ls`)* | List configured connections, engines, enabled flags, and runtime states. |
 | `kompile auth channel status <name>` | Inspect one connection's settings and runtime health (zero secrets shown). |
 | `kompile auth channel configure <name>` | Update non-secret settings, `--agent`, `--engine`, `--model`, `--enable`, or `--disable`. |
