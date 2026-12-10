@@ -21,11 +21,23 @@ export interface ProductUiConfig {
   readonly scopeFields?: readonly ProductScopeField[];
 }
 
+/** Installed-policy opt-in to the harness's central channel management (the Channels page). */
+export interface ProductChannelsConfig {
+  readonly defaultAgent?: string;
+}
+
 export interface ProductChatDescriptor extends ChatHostContext {
   readonly panelsUrl: string;
   readonly domainBaseUrl: string;
   readonly status: string;
   readonly ui?: ProductUiConfig;
+  readonly channels?: ProductChannelsConfig;
+}
+
+/** Generic routes a product may open beside /play, each gated by its installed policy. */
+export function productAllowsRoute(product: ProductChatDescriptor, path: string | undefined): boolean {
+  if (path === 'play') return true;
+  return path === 'channels' && !!product.channels;
 }
 const PRODUCT_PATH = '/api/agents/chat/product';
 function object(value: unknown): Record<string, unknown> {
@@ -79,11 +91,21 @@ export function readProductChatDescriptor(value: unknown, origin: string): Produ
       scopeFields: fields.length ? Object.freeze(fields) : undefined,
     });
   }
+  let channels: ProductChannelsConfig | undefined;
+  if (source['channels'] !== undefined && source['channels'] !== null) {
+    const rawChannels = object(source['channels']);
+    const defaultAgent = rawChannels['defaultAgent'] !== undefined ? text(rawChannels['defaultAgent'], 128) : undefined;
+    if (defaultAgent !== undefined && !/^[A-Za-z][A-Za-z0-9_-]{0,127}$/.test(defaultAgent)) {
+      throw new TypeError('Invalid channel default agent');
+    }
+    channels = Object.freeze(defaultAgent ? { defaultAgent } : {});
+  }
   return Object.freeze({ ...identity,
     panelsUrl: productPath(source['panelsUrl'], PRODUCT_PATH + '/assets/index.html', origin),
     domainBaseUrl: productPath(source['domainBaseUrl'], PRODUCT_PATH + '/domain', origin),
     status: text(source['status'] ?? 'STOPPED', 64),
-    ...(ui ? { ui } : {}) });
+    ...(ui ? { ui } : {}),
+    ...(channels ? { channels } : {}) });
 }
 
 /** Resolve before creating generic chat chrome or any product view. No eager constructor I/O. */
@@ -111,7 +133,7 @@ export const productChatRouteGuard: CanActivateFn = async route => {
   const router = inject(Router);
   try {
     const product = await context.load();
-    if (product && route.routeConfig?.path !== 'play') return router.createUrlTree(['/play']);
+    if (product && !productAllowsRoute(product, route.routeConfig?.path)) return router.createUrlTree(['/play']);
     if (!product && route.routeConfig?.path === 'play') return router.createUrlTree(['/chat']);
     return true;
   } catch { return false; }

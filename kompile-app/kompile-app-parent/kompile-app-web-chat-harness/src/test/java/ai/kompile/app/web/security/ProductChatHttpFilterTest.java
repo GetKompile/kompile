@@ -403,6 +403,87 @@ class ProductChatHttpFilterTest {
         assertFalse(unReached.get());
     }
 
+    @Test void harnessChannelManagementOpensOnlyWhenThePolicyDeclaresChannels() throws Exception {
+        String conn = "/api/channel-integrations/connections/elthoria-table";
+        ProductChatHttpFilter closed = enabled();
+        MockHttpServletRequest closedList = local("GET", "/api/channel-integrations/connections");
+        MockHttpServletResponse closedResp = new MockHttpServletResponse();
+        closed.doFilter(closedList, closedResp, (r, s) -> fail("Channels must stay closed without the policy capability"));
+        assertEquals(404, closedResp.getStatus());
+
+        ProductChatPolicy policy = mock(ProductChatPolicy.class);
+        when(policy.channels()).thenReturn(new ProductChatPolicy.ChannelsConfig("elthoria-discord-gm"));
+        ProductChatSessionService products = mock(ProductChatSessionService.class);
+        when(products.enabled()).thenReturn(true);
+        when(products.policy()).thenReturn(policy);
+        ProductChatHttpFilter filter = new ProductChatHttpFilter(products,
+                new MockEnvironment().withProperty("server.address", "127.0.0.1"), new ObjectMapper());
+
+        for (String[] route : new String[][] {
+                {"GET", "/api/channel-integrations/providers"}, {"GET", "/api/channel-integrations/providers/discord/auth"},
+                {"GET", "/api/channel-integrations/engines"}, {"GET", "/api/channel-integrations/sessions"},
+                {"GET", "/api/channel-integrations/connections"}, {"GET", conn}, {"GET", "/api/kclaw/channels"},
+                {"POST", conn + "/enable"}, {"POST", conn + "/disable"}, {"DELETE", conn}}) {
+            MockHttpServletRequest req = local(route[0], route[1]);
+            AtomicBoolean reached = new AtomicBoolean();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            filter.doFilter(req, resp, (r, s) -> reached.set(true));
+            assertEquals(200, resp.getStatus(), route[0] + " " + route[1]);
+            assertTrue(reached.get(), route[0] + " " + route[1]);
+        }
+
+        for (String[] route : new String[][] {{"POST", "/api/channel-integrations/connections"}, {"PUT", conn},
+                {"POST", conn + "/test"}}) {
+            MockHttpServletRequest req = local(route[0], route[1]);
+            req.setContentType("application/json");
+            req.setContent("{\"name\":\"elthoria-table\",\"providerId\":\"discord\"}".getBytes(StandardCharsets.UTF_8));
+            AtomicBoolean reached = new AtomicBoolean();
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            filter.doFilter(req, resp, (r, s) -> reached.set(true));
+            assertEquals(200, resp.getStatus(), route[0] + " " + route[1]);
+            assertTrue(reached.get(), route[0] + " " + route[1]);
+        }
+
+        MockHttpServletRequest plain = local("POST", "/api/channel-integrations/connections");
+        plain.setContentType("text/plain");
+        plain.setContent("token".getBytes(StandardCharsets.UTF_8));
+        MockHttpServletResponse plainResp = new MockHttpServletResponse();
+        filter.doFilter(plain, plainResp, (r, s) -> fail("Non-JSON channel bodies must be rejected"));
+        assertEquals(415, plainResp.getStatus());
+
+        MockHttpServletRequest huge = local("POST", "/api/channel-integrations/connections");
+        huge.setContentType("application/json");
+        huge.setContent(new byte[65_537]);
+        MockHttpServletResponse hugeResp = new MockHttpServletResponse();
+        filter.doFilter(huge, hugeResp, (r, s) -> fail("Oversized channel bodies must be rejected"));
+        assertEquals(413, hugeResp.getStatus());
+
+        MockHttpServletRequest query = local("GET", "/api/channel-integrations/connections");
+        query.setQueryString("debug=true");
+        MockHttpServletResponse queryResp = new MockHttpServletResponse();
+        filter.doFilter(query, queryResp, (r, s) -> fail("Unexpected channel queries must be rejected"));
+        assertEquals(400, queryResp.getStatus());
+
+        MockHttpServletRequest drop = local("DELETE", conn + "/telegram/webhook");
+        drop.setQueryString("dropPendingUpdates=false");
+        AtomicBoolean dropReached = new AtomicBoolean();
+        MockHttpServletResponse dropResp = new MockHttpServletResponse();
+        filter.doFilter(drop, dropResp, (r, s) -> dropReached.set(true));
+        assertTrue(dropReached.get());
+
+        for (String[] route : new String[][] {
+                {"POST", "/api/channel-integrations/browser-sessions"},
+                {"POST", "/api/channel-integrations/browser-sessions/exchange"},
+                {"POST", "/api/kclaw/channels/webhook/whatsapp"}, {"GET", "/api/kclaw/tasks"},
+                {"POST", conn + "/rotate"}, {"GET", "/api/channel-integrations/connections/Upper"},
+                {"PATCH", conn}, {"GET", "/api/oauth/providers"}}) {
+            MockHttpServletRequest req = local(route[0], route[1]);
+            MockHttpServletResponse resp = new MockHttpServletResponse();
+            filter.doFilter(req, resp, (r, s) -> fail("Must stay closed: " + route[0] + " " + route[1]));
+            assertEquals(404, resp.getStatus(), route[0] + " " + route[1]);
+        }
+    }
+
     @Test void ordinaryProcessRemainsUnchangedWithoutProductProfile() throws Exception {
         ProductChatSessionService products = mock(ProductChatSessionService.class); when(products.enabled()).thenReturn(false);
         ProductChatHttpFilter filter = new ProductChatHttpFilter(products, new MockEnvironment(), new ObjectMapper());

@@ -20,7 +20,7 @@ import { Router } from '@angular/router';
 import { firstValueFrom, Subscription } from 'rxjs';
 import { ShellNavItem } from '@shared/components/app-shell/app-shell.component';
 import { ConfigService } from '@shared/services/config.service';
-import { ProductChatContextService } from './components/product-chat/product-chat-context.service';
+import { ProductChatContextService, productAllowsRoute } from './components/product-chat/product-chat-context.service';
 
 /**
  * Chat app root. All chrome lives in the shared AppShellComponent; this supplies the tab bar
@@ -127,7 +127,12 @@ export class AppComponent implements OnInit, OnDestroy {
     try {
       const [descriptor] = await Promise.all([this.product.load(), configReady]);
       this.productMode = !!descriptor;
-      if (this.productMode) await this.router.navigateByUrl('/play', { replaceUrl: true });
+      // A product opens only /play plus generic routes its installed policy enables
+      // (for example #/channels in its own tab); every other hash lands on /play.
+      const requested = (window.location.hash || '').replace(/^#\/?/, '').split(/[/?]/)[0];
+      if (descriptor && !(requested !== 'play' && productAllowsRoute(descriptor, requested))) {
+        await this.router.navigateByUrl('/play', { replaceUrl: true });
+      }
     } catch {
       this.productError = 'Cannot establish the managed chat profile. No generic workspace was opened.';
     } finally { this.checkingProduct = false; }

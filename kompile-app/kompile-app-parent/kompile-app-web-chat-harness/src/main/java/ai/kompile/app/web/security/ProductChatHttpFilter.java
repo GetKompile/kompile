@@ -38,6 +38,10 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
     private static final String POSITIVE_ID = "[1-9][0-9]{0,15}";
     private static final String RUN = "harness-product-[0-9a-f]{32}";
     private static final String APPROVAL = BASE + "/product/content-approvals/[A-Za-z0-9][A-Za-z0-9_-]{0,127}";
+    private static final String CHANNELS = "/api/channel-integrations";
+    private static final String CHANNEL_CONNECTION = CHANNELS + "/connections/[a-z0-9][a-z0-9._-]{0,62}";
+    private static final String CHANNEL_PAIRING = CHANNEL_CONNECTION + "/telegram/pairings/[A-Za-z0-9_-]{1,128}";
+    private static final int CHANNEL_BODY_LIMIT = 65_536;
     private final ProductChatSessionService products;
     private final Environment environment;
     private final ObjectMapper mapper;
@@ -92,6 +96,9 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         }
         ProductChatPolicy policy = safePolicy();
         ProductChatPolicy.DomainProxy domainProxy = policy == null ? null : policy.domainProxy();
+        if (policy != null && policy.channels() != null && approvedChannelRoute(request.getMethod(), path)) {
+            filterChannelRequest(request, response, chain, path); return;
+        }
         if (!approvedRoute(request.getMethod(), path, domainProxy)) { reject(response, 404, "Not available in product chat"); return; }
         if (request.getQueryString() != null && request.getQueryString().length() > 2048) { reject(response, 413, "Query too large"); return; }
         boolean domainRead = approvedDomainRoute("GET", path, domainProxy);
@@ -174,6 +181,52 @@ public final class ProductChatHttpFilter extends OncePerRequestFilter {
         if (method.equals("POST")) return path.equals(BASE + "/product/session") || path.equals(BASE + "/stream")
                 || path.matches(BASE + "/(?:cancel|control)/" + RUN) || path.matches(APPROVAL);
         return method.equals("DELETE") && path.equals(BASE + "/product/session");
+    }
+
+    /**
+     * The harness channel control plane (the Web Harness Channels page API), opened only when the
+     * installed policy declares {@code channels}. Browser login-code minting and provider webhooks
+     * stay closed: the product host is loopback-only and never receives inbound provider traffic.
+     */
+    static boolean approvedChannelRoute(String method, String path) {
+        return switch (method) {
+            case "GET" -> path.equals(CHANNELS + "/providers")
+                    || path.matches(CHANNELS + "/providers/[a-z][a-z0-9_-]{0,31}/auth")
+                    || path.equals(CHANNELS + "/engines") || path.equals(CHANNELS + "/sessions")
+                    || path.equals(CHANNELS + "/connections") || path.matches(CHANNEL_CONNECTION)
+                    || path.matches(CHANNEL_CONNECTION + "/telegram/(?:diagnostics|webhook)")
+                    || path.matches(CHANNEL_PAIRING)
+                    || path.equals("/api/kclaw/channels");
+            case "POST" -> path.equals(CHANNELS + "/connections")
+                    || path.matches(CHANNEL_CONNECTION + "/(?:enable|disable|test|deliver)")
+                    || path.matches(CHANNEL_CONNECTION + "/telegram/pairings")
+                    || path.matches(CHANNEL_PAIRING + "/approve");
+            case "PUT" -> path.matches(CHANNEL_CONNECTION);
+            case "DELETE" -> path.matches(CHANNEL_CONNECTION) || path.matches(CHANNEL_PAIRING)
+                    || path.matches(CHANNEL_CONNECTION + "/telegram/webhook");
+            default -> false;
+        };
+    }
+
+    /** Bounded JSON pass-through; the harness channel controller owns authorization and validation. */
+    private static void filterChannelRequest(HttpServletRequest request, HttpServletResponse response,
+                                             FilterChain chain, String path) throws ServletException, IOException {
+        String method = request.getMethod();
+        String query = request.getQueryString();
+        if (query != null && !query.isEmpty()
+                && !(method.equals("DELETE") && path.endsWith("/telegram/webhook")
+                        && query.matches("dropPendingUpdates=(?:true|false)"))) {
+            reject(response, 400, "Unexpected channel query parameter"); return;
+        }
+        if (request.getDispatcherType() == DispatcherType.ASYNC || method.equals("GET")) {
+            chain.doFilter(request, response); return;
+        }
+        if (request.getContentLengthLong() > CHANNEL_BODY_LIMIT) { reject(response, 413, "Channel request too large"); return; }
+        byte[] body = request.getInputStream().readNBytes(CHANNEL_BODY_LIMIT + 1);
+        if (body.length > CHANNEL_BODY_LIMIT) { reject(response, 413, "Channel request too large"); return; }
+        if (method.equals("DELETE") && body.length != 0) { reject(response, 400, "Channel removal does not accept a body"); return; }
+        if (body.length != 0 && !jsonRequest(request)) { reject(response, 415, "UTF-8 JSON required"); return; }
+        chain.doFilter(new BodyRequest(request, body), response);
     }
 
     private static boolean approvedAuthRoute(String method, String path) {

@@ -65,6 +65,32 @@ describe('Product chat discovery and route boundary', () => {
     expect(await guard('play')).toBe('/chat' as any);
     expect(await guard('chat')).toBeTrue();
   });
+  it('reads the optional channel opt-in strictly', () => {
+    expect(readProductChatDescriptor(descriptor(), location.origin)!.channels).toBeUndefined();
+    const open = readProductChatDescriptor({ ...descriptor(), channels: { defaultAgent: 'elthoria-discord-gm' } }, location.origin)!;
+    expect(open.channels?.defaultAgent).toBe('elthoria-discord-gm');
+    expect(Object.isFrozen(open.channels)).toBeTrue();
+    expect(readProductChatDescriptor({ ...descriptor(), channels: {} }, location.origin)!.channels).toEqual({});
+    for (const channels of [true, [], { defaultAgent: '../coder' }, { defaultAgent: 7 }]) {
+      expect(() => readProductChatDescriptor({ ...descriptor(), channels }, location.origin)).toThrow();
+    }
+  });
+  it('opens the harness channels route only for products whose policy enables it', async () => {
+    let channels: unknown = undefined;
+    const router = { createUrlTree: jasmine.createSpy('tree').and.callFake((paths: string[]) => paths[0]) };
+    TestBed.configureTestingModule({ providers: [
+      { provide: ProductChatContextService, useValue: { load: () => Promise.resolve(
+        readProductChatDescriptor({ ...descriptor(), ...(channels ? { channels } : {}) }, location.origin)) } },
+      { provide: Router, useValue: router }
+    ] });
+    const guard = (path: string) => TestBed.runInInjectionContext(() => productChatRouteGuard(
+      { routeConfig: { path } } as ActivatedRouteSnapshot, {} as RouterStateSnapshot));
+    expect(await guard('channels')).toBe('/play' as any);
+    channels = { defaultAgent: 'elthoria-discord-gm' };
+    expect(await guard('channels')).toBeTrue();
+    expect(await guard('integrations')).toBe('/play' as any);
+    expect(await guard('settings')).toBe('/play' as any);
+  });
 });
 
 describe('Product chat page play-authority attachment', () => {
