@@ -128,7 +128,7 @@ describe('LocalAgentChatService managed product transport', () => {
       workingDirectory: '/ordinary', enableMemory: true, systemPromptOverride: 'Ordinary override', includeHistory: true,
       chatHistory: [{ role: 'USER', content: 'Ordinary browser history' }],
       enableRag: true, ragMaxResults: 5, ragSimilarityThreshold: 0, includeKeywordSearch: true, includeSemanticSearch: true,
-      enableGraphRag: false, graphRagMaxResults: 5, graphRagSearchType: 'LOCAL', timeoutSeconds: 300,
+      enableGraphRag: false, graphRagMaxResults: 5, graphRagSearchType: 'LOCAL', timeoutSeconds: 0,
       attachments: [{ filename: 'note.txt', mimeType: 'text/plain', textContent: 'note', isImage: false }]
     });
     expect(request.turnId).toBeUndefined();

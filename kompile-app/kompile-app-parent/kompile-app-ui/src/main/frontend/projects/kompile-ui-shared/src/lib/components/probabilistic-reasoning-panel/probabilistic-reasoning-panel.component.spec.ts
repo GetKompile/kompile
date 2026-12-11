@@ -16,6 +16,8 @@ import { BayesianService, MTheoryStructure } from '../../services/bayesian.servi
 import { PslInferenceResult, PslService } from '../../services/psl.service';
 import { KbGroundingService } from '../../services/kb-grounding.service';
 import { BayesianInferenceResult } from '../../models/attribution-models';
+import { provideHttpClient } from '@angular/common/http';
+import { provideHttpClientTesting } from '@angular/common/http/testing';
 
 describe('ProbabilisticReasoningPanelComponent', () => {
   let fixture: ComponentFixture<ProbabilisticReasoningPanelComponent>;
@@ -70,8 +72,11 @@ describe('ProbabilisticReasoningPanelComponent', () => {
     ]);
     pslSpy = jasmine.createSpyObj<PslService>('PslService', ['infer', 'inferWithRules', 'stats']);
     kbSpy = jasmine.createSpyObj<KbGroundingService>('KbGroundingService', [
-      'unifiedExplain', 'explainFused', 'exportExplainProv', 'getLearnedRuleWeights', 'getLearnedCausalWeights'
+      'unifiedExplain', 'explainFused', 'exportExplainProv', 'getLearnedRuleWeights', 'getLearnedCausalWeights',
+      'listPredicates'
     ]);
+    // GraphCatalogService.load (entity chips) asks the KB for predicates on init.
+    kbSpy.listPredicates.and.returnValue(of({ predicates: [] }));
     bayesianSpy.mebnTheory.and.returnValue(of(mockTheory));
     bayesianSpy.queryMebn.and.returnValue(of(mockMebnResult));
     bayesianSpy.queryMebnByType.and.returnValue(of(mockMebnResult));
@@ -118,7 +123,10 @@ describe('ProbabilisticReasoningPanelComponent', () => {
       providers: [
         { provide: BayesianService, useValue: bayesianSpy },
         { provide: PslService, useValue: pslSpy },
-        { provide: KbGroundingService, useValue: kbSpy }
+        { provide: KbGroundingService, useValue: kbSpy },
+        // GraphCatalogService -> GraphService (injected by the component) need an HttpClient.
+        provideHttpClient(),
+        provideHttpClientTesting()
       ]
     }).compileComponents();
 

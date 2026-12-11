@@ -1,10 +1,11 @@
+import { NgFor } from '@angular/common';
 import { Component, ViewChild } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { StickyBottomScrollDirective } from './sticky-bottom-scroll.directive';
 
 @Component({
   standalone: true,
-  imports: [StickyBottomScrollDirective],
+  imports: [NgFor, StickyBottomScrollDirective],
   template: `
     <div #scroller appStickyBottomScroll
          style="height: 120px; overflow-y: auto; border: 1px solid #ccc;">

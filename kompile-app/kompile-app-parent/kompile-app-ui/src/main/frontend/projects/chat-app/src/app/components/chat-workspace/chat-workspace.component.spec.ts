@@ -355,12 +355,13 @@ describe('Chat workspace', () => {
     http.expectOne(r => r.url.endsWith('/projects/p1/native-folders/claude-code')).flush({ source: 'claude-code', name: 'Claude Code', chats: [] });
     fixture.detectChanges();
     expect(sections[0].textContent).not.toContain('Loading');
-    // Empty vendor folder is tucked behind the empty-vendors toggle by default, and reveals its empty note on click.
+    // Empty vendor folder is tucked behind the empty-vendors toggle by default, and reveals its locate/pull action on click.
+    const emptyClaude = '[data-testid="empty-vendor-configure-claude-code"]';
     expect(sections[0].textContent).toContain('Show 1 empty vendor');
-    expect(sections[0].textContent).not.toContain('No chats for this project.');
+    expect(sections[0].querySelector(emptyClaude)).toBeNull();
     (sections[0].querySelector('.empty-vendors-toggle') as HTMLButtonElement).click();
     fixture.detectChanges();
-    expect(sections[0].textContent).toContain('No chats for this project.');
+    expect(sections[0].querySelector(emptyClaude)?.textContent).toContain('Locate Claude Code install / pull chats');
     expect(sections[0].textContent).toContain('Hide empty vendors');
   });
 
@@ -464,9 +465,10 @@ describe('Chat workspace', () => {
     extra.componentInstance.open(projects[0], projects[0].chats[0]); extra.detectChanges();
     const pane = extra.componentInstance.panes.first;
     pane.view = { lifecycleBusy: true } as any;
-    tick(10_000);
+    // Title refresh polls every 15 s.
+    tick(15_000);
     const pending = http.expectOne(r => r.url.endsWith('/agents/chat/workspace'));
-    tick(10_000);
+    tick(15_000);
     http.expectNone(r => r.url.endsWith('/agents/chat/workspace'));
     pending.flush({ enabled: true, projects: [{ ...projects[0], chats: [{ id: 'c1', name: 'Real resume title',
       framework: 'opencode', model: 'zai/glm-5', route: 'anthropic / claude-opus-5-5' }] }] });
@@ -477,7 +479,7 @@ describe('Chat workspace', () => {
     // The list shows where the chat runs now, after a vendor switch, not its launch selection.
     const route = extra.nativeElement.querySelector('aside [data-testid="chat-route"]');
     expect(route.textContent).toBe('anthropic / claude-opus-5-5');
-    extra.destroy(); tick(20_000);
+    extra.destroy(); tick(30_000);
     http.expectNone(r => r.url.endsWith('/agents/chat/workspace'));
   }));
 

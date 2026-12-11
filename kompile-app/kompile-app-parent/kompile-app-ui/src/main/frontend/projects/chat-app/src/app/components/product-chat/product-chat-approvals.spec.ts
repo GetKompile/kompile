@@ -42,7 +42,7 @@ describe('Product GM content approvals', () => {
     await page.openSession(); fixture.detectChanges();
     expect(http.post).toHaveBeenCalledTimes(1);
     expect(http.get).toHaveBeenCalledWith(jasmine.stringMatching('/content-approvals$'));
-    const section: HTMLElement = fixture.nativeElement.querySelector('[aria-label="GM pending content approvals"]');
+    const section: HTMLElement = fixture.nativeElement.querySelector('[aria-label="GM content approvals"]');
     expect(section.textContent).toContain('crawl_source'); expect(section.textContent).toContain('<img');
     expect(section.querySelector('img')).toBeNull(); expect(section.textContent).not.toContain('private prompt');
     expect(section.textContent).not.toContain('private-parameter');

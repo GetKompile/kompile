@@ -1,4 +1,6 @@
 import { TestBed, ComponentFixture } from '@angular/core/testing';
+import { provideHttpClient } from '@angular/common/http';
+import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 import { Observable, of, Subject, throwError } from 'rxjs';
@@ -76,6 +78,9 @@ describe('Session configuration: the CLI setup wizard for this chat', () => {
     await TestBed.configureTestingModule({
       imports: [CommandConfigDialogComponent, NoopAnimationsModule],
       providers: [
+        // The embedded model status indicator reads over HttpClient.
+        provideHttpClient(),
+        provideHttpClientTesting(),
         { provide: MAT_DIALOG_DATA, useValue: data },
         { provide: MatDialogRef, useValue: { close: jasmine.createSpy('close') } },
         { provide: LocalAgentChatService, useValue: {

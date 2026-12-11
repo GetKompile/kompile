@@ -18,6 +18,10 @@ describe('DashboardReportComponent', () => {
   beforeEach(() => {
     try { localStorage.removeItem('kompile.dashboardReport.view'); } catch { /* ignore */ }
   });
+  // The Raw toggle persists the view; clear it after too so hosts tested later (in random order) start visual.
+  afterEach(() => {
+    try { localStorage.removeItem('kompile.dashboardReport.view'); } catch { /* ignore */ }
+  });
 
   it('recognises /dashboard, /dashboard-<topic>, and /timeline commands while excluding panel controls', () => {
     expect(isDashboardCommand('/dashboard')).toBeTrue();

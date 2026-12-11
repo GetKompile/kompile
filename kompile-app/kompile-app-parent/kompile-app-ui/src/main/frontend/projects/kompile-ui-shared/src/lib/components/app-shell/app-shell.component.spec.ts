@@ -18,6 +18,8 @@ import { TestBed, ComponentFixture, fakeAsync, tick } from '@angular/core/testin
 import { Router } from '@angular/router';
 import { RouterTestingModule } from '@angular/router/testing';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
+import { provideHttpClient } from '@angular/common/http';
+import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { of, Subject } from 'rxjs';
 import { AppShellComponent } from './app-shell.component';
 import { ConfigService } from '../../services/config.service';
@@ -26,6 +28,7 @@ import { DocumentService } from '../../services/document.service';
 import { WebSocketService } from '../../services/websocket.service';
 import { MainPanelNavigationService } from '../../services/main-panel-navigation.service';
 import { ThemeService } from '../../services/theme.service';
+import { AppInteropService } from '../../services/app-interop.service';
 
 /**
  * Ported from the monolith's app.component.spec.ts. The behaviour it covered — legacy-key
@@ -77,12 +80,18 @@ describe('AppShellComponent', () => {
     await TestBed.configureTestingModule({
       imports: [RouterTestingModule.withRoutes([]), AppShellComponent],
       providers: [
+        // The admin persona renders the model status indicator, which reads over HttpClient.
+        provideHttpClient(),
+        provideHttpClientTesting(),
         { provide: ConfigService, useValue: configServiceStub },
         { provide: FactSheetService, useValue: factSheetServiceStub },
         { provide: DocumentService, useValue: documentServiceStub },
         { provide: WebSocketService, useValue: webSocketServiceStub },
         { provide: MainPanelNavigationService, useValue: mainPanelNavigationServiceStub },
-        { provide: ThemeService, useValue: themeServiceStub }
+        { provide: ThemeService, useValue: themeServiceStub },
+        // The shell subscribes to interop topology on init; the real service polls
+        // /api/interop/topology, an XHR a fakeAsync spec cannot make.
+        { provide: AppInteropService, useValue: { topology$: of(null) } }
       ],
       schemas: [NO_ERRORS_SCHEMA]
     })

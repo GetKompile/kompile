@@ -10,7 +10,9 @@
 
 import { TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
-import { Router } from '@angular/router';
+import { ActivatedRoute, Router, convertToParamMap } from '@angular/router';
+import { provideHttpClient } from '@angular/common/http';
+import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { BehaviorSubject, of } from 'rxjs';
 import { GraphQaPanelComponent } from './graph-qa-panel.component';
 import { GraphRagService } from '../../services/graph-rag.service';
@@ -49,8 +51,16 @@ describe('GraphQaPanelComponent', () => {
       providers: [
         { provide: GraphRagService, useValue: graphRagSpy },
         { provide: KbGroundingService, useValue: kbSpy },
-        { provide: FactSheetService, useValue: { activeSheet$: activeFs$.asObservable() } },
-        { provide: Router, useValue: routerSpy }
+        { provide: FactSheetService, useValue: {
+          activeSheet$: activeFs$.asObservable(),
+          sheets$: of([{ id: 7, name: 'Default' }]),
+          loadSheets: () => of([{ id: 7, name: 'Default' }])
+        } },
+        { provide: Router, useValue: routerSpy },
+        { provide: ActivatedRoute, useValue: { queryParamMap: of(convertToParamMap({})) } },
+        // GraphCatalogService -> GraphService need an HttpClient; catalog requests stay pending.
+        provideHttpClient(),
+        provideHttpClientTesting()
       ]
     });
 

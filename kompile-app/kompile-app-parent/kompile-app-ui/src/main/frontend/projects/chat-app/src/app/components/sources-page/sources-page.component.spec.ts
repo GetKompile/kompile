@@ -8,6 +8,7 @@ import { HttpClientTestingModule, HttpTestingController } from '@angular/common/
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 import { SourcesPageComponent } from './sources-page.component';
+import { PeerListenerStatus } from './sources-page.service';
 
 describe('SourcesPageComponent', () => {
   let fixture: ComponentFixture<SourcesPageComponent>;
@@ -81,7 +82,12 @@ describe('SourcesPageComponent', () => {
     expect(component.discovered.length).toBe(1);
     expect(component.peers?.length).toBe(1);
     expect(component.localFingerprint).toBe('deadbeef1234');
-    expect(component.localPeerPairingCommand).toContain('deadbeef1234');
+    // A broadcasting (or not yet started) listener is paired via discovery; only a private listener
+    // needs the fingerprint and token file in the command.
+    expect(component.localPeerPairingCommand).toBe('kompile peer add <name> --address tls://<this-host>:7337 --yes');
+    component.peerListener = { ok: true, listening: true, port: 7447, broadcast: false } as PeerListenerStatus;
+    expect(component.localPeerPairingCommand).toContain('tls://<this-host>:7447 --fingerprint deadbeef1234 --token-file');
+    component.peerListener = null;
     expect(component.blobStores.length).toBe(1);
     expect(component.browseSource).toBe('blob-team');
   });

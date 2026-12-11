@@ -16,7 +16,7 @@
 
 import { Component, OnInit, OnDestroy, Input, Output, EventEmitter, OnChanges, SimpleChanges, ChangeDetectorRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { HttpClient, HttpClientModule } from '@angular/common/http';
+import { HttpClient } from '@angular/common/http';
 import { interval, Subscription, forkJoin, of, catchError } from 'rxjs';
 import { takeUntil, filter } from 'rxjs/operators';
 import { Subject } from 'rxjs';
@@ -195,7 +195,9 @@ export type ModelSourceType = 'staging' | 'archive' | 'default' | 'registry';
 @Component({
   selector: 'app-model-status-indicator',
   standalone: true,
-  imports: [CommonModule, HttpClientModule, RouterModule],
+  // HttpClient comes from the host app's root injector; importing HttpClientModule here would give every
+  // standalone host its own HttpClient/HttpBackend (and bypass a test's HttpTestingController).
+  imports: [CommonModule, RouterModule],
   template: `
     <div class="model-status-bar" [class.expanded]="isExpanded">
       <!-- Main Status Bar (always visible) -->
