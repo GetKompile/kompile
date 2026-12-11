@@ -34,10 +34,17 @@ class ChannelAuthCommandTest {
                 "delete-webhook")));
 
         CommandLine.ParseResult parsed = command.parseArgs(
-                "connect", "slack", "--oauth", "--non-interactive");
+                "connect", "slack", "--oauth", "--type", "USER_SESSIONS", "--non-interactive");
         ChannelAuthCommand.Connect connect =
                 (ChannelAuthCommand.Connect) parsed.subcommand().commandSpec().userObject();
         assertTrue(connect.oauth);
+        assertEquals(ai.kompile.channel.api.ChannelType.USER_SESSIONS, connect.channelType);
+
+        CommandLine.ParseResult configureParsed = command.parseArgs(
+                "configure", "slack", "--type", "RESPOND");
+        ChannelAuthCommand.Configure configure =
+                (ChannelAuthCommand.Configure) configureParsed.subcommand().commandSpec().userObject();
+        assertEquals(ai.kompile.channel.api.ChannelType.RESPOND, configure.channelType);
 
         CommandLine.ParseResult interactiveLogin = command.parseArgs("login");
         ChannelAuthCommand.Login login =

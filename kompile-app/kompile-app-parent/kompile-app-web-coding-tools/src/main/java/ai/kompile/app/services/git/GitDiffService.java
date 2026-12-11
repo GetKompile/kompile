@@ -22,9 +22,13 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -51,9 +55,31 @@ public class GitDiffService {
     private static final Pattern FILES_CHANGED = Pattern.compile("(\\d+) files? changed");
     private static final Pattern INSERTIONS = Pattern.compile("(\\d+) insertions?\\(\\+\\)");
     private static final Pattern DELETIONS = Pattern.compile("(\\d+) deletions?\\(-\\)");
+    private static final Pattern FULL_COMMIT_HASH = Pattern.compile("^[0-9a-fA-F]{40}$");
+    private static final long REPO_ROOT_CACHE_TTL_MS = 10_000L;
+    private static final int GIT_CACHE_MAX_ENTRIES = 32;
 
     @Value("${kompile.project.root:}")
     protected String configuredRoot;
+
+    private record CachedRoot(String key, Path root, long cachedAtMs) {}
+    private volatile CachedRoot cachedRoot;
+
+    private final Map<String, List<GitCommit>> commitListCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(GIT_CACHE_MAX_ENTRIES, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, List<GitCommit>> eldest) {
+                    return size() > GIT_CACHE_MAX_ENTRIES;
+                }
+            });
+
+    private final Map<String, List<GitFileDiff>> commitDiffCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(GIT_CACHE_MAX_ENTRIES, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, List<GitFileDiff>> eldest) {
+                    return size() > GIT_CACHE_MAX_ENTRIES;
+                }
+            });
 
     /** Result of a git subprocess: exit code plus raw (untrimmed) combined output. */
     private record GitResult(int exitCode, String output) {
@@ -68,14 +94,56 @@ public class GitDiffService {
      * directory, then asks git for the actual toplevel.
      */
     public Path repoRoot() {
-        Path start = (configuredRoot != null && !configuredRoot.isBlank())
-                ? Path.of(configuredRoot)
-                : Path.of(System.getProperty("user.dir", "."));
-        GitResult r = exec(start, List.of("rev-parse", "--show-toplevel"));
-        if (r.ok() && !r.output().isBlank()) {
-            return Path.of(r.output().trim());
+        String key = (configuredRoot != null && !configuredRoot.isBlank())
+                ? configuredRoot.trim()
+                : System.getProperty("user.dir", ".");
+        CachedRoot c = cachedRoot;
+        long now = System.currentTimeMillis();
+        if (c != null && c.key().equals(key) && (now - c.cachedAtMs()) < REPO_ROOT_CACHE_TTL_MS) {
+            return c.root();
         }
-        return start.toAbsolutePath().normalize();
+        Path start = Path.of(key);
+        GitResult r = exec(start, List.of("rev-parse", "--show-toplevel"));
+        Path resolved = (r.ok() && !r.output().isBlank())
+                ? Path.of(r.output().trim())
+                : start.toAbsolutePath().normalize();
+        cachedRoot = new CachedRoot(key, resolved, now);
+        return resolved;
+    }
+
+    /** Lightweight fingerprint of HEAD/refs without spawning a git subprocess. */
+    private static String gitRefFingerprint(Path root) {
+        try {
+            Path dotGit = root.resolve(".git");
+            if (Files.isRegularFile(dotGit)) {
+                String line = Files.readString(dotGit, StandardCharsets.UTF_8).trim();
+                if (line.startsWith("gitdir:")) {
+                    dotGit = root.resolve(line.substring("gitdir:".length()).trim()).normalize();
+                }
+            }
+            Path headFile = dotGit.resolve("HEAD");
+            if (!Files.isRegularFile(headFile)) return null;
+            String head = Files.readString(headFile, StandardCharsets.UTF_8).trim();
+            StringBuilder sb = new StringBuilder(head).append('|');
+            if (head.startsWith("ref:")) {
+                Path refFile = dotGit.resolve(head.substring("ref:".length()).trim());
+                if (Files.isRegularFile(refFile)) {
+                    sb.append(Files.readString(refFile, StandardCharsets.UTF_8).trim());
+                } else {
+                    Path packed = dotGit.resolve("packed-refs");
+                    if (Files.isRegularFile(packed)) {
+                        sb.append(Files.getLastModifiedTime(packed).toMillis());
+                    }
+                }
+            }
+            Path headsDir = dotGit.resolve("refs/heads");
+            if (Files.isDirectory(headsDir)) {
+                sb.append('|').append(Files.getLastModifiedTime(headsDir).toMillis());
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** Whether the resolved root is inside a git work tree. */
@@ -112,6 +180,19 @@ public class GitDiffService {
     public List<GitCommit> listCommits(String branch, Integer limit, String since,
                                        String until, String path, String query) {
         int max = (limit != null && limit > 0) ? Math.min(limit, 1000) : 100;
+        Path root = repoRoot();
+        String refFp = gitRefFingerprint(root);
+        String cacheKey = refFp != null
+                ? (root + "\0" + refFp + "\0" + max + "\0" + (branch == null ? "" : branch)
+                        + "\0" + (since == null ? "" : since) + "\0" + (until == null ? "" : until)
+                        + "\0" + (path == null ? "" : path) + "\0" + (query == null ? "" : query))
+                : null;
+        if (cacheKey != null) {
+            List<GitCommit> cached = commitListCache.get(cacheKey);
+            if (cached != null) {
+                return cached;
+            }
+        }
         List<String> args = new ArrayList<>();
         args.add("log");
         args.add("--no-color");
@@ -132,7 +213,7 @@ public class GitDiffService {
             args.add(path);
         }
 
-        GitResult r = exec(repoRoot(), args);
+        GitResult r = exec(root, args);
         List<GitCommit> commits = new ArrayList<>();
         if (!r.ok()) {
             if (!r.output().isBlank()) log.debug("git log failed: {}", r.output());
@@ -162,7 +243,11 @@ public class GitDiffService {
             }
             commits.add(b.build());
         }
-        return commits;
+        List<GitCommit> immutable = List.copyOf(commits);
+        if (cacheKey != null) {
+            commitListCache.put(cacheKey, immutable);
+        }
+        return immutable;
     }
 
     // ── Per-commit diff ──────────────────────────────────────────────
@@ -172,14 +257,27 @@ public class GitDiffService {
      */
     public List<GitFileDiff> commitDiff(String hash) {
         if (!notBlank(hash)) return List.of();
+        Path root = repoRoot();
+        String trimmed = hash.trim();
+        String cacheKey = FULL_COMMIT_HASH.matcher(trimmed).matches() ? (root + ":" + trimmed) : null;
+        if (cacheKey != null) {
+            List<GitFileDiff> cached = commitDiffCache.get(cacheKey);
+            if (cached != null) {
+                return cached;
+            }
+        }
         // --format= suppresses the commit header so the output is just the patch.
-        GitResult r = exec(repoRoot(), List.of(
-                "show", "--no-color", "--format=", "-U3", "-M", hash));
+        GitResult r = exec(root, List.of(
+                "show", "--no-color", "--format=", "-U3", "-M", trimmed));
         if (!r.ok()) {
             if (!r.output().isBlank()) log.debug("git show failed: {}", r.output());
             return List.of();
         }
-        return parsePatch(r.output(), null);
+        List<GitFileDiff> parsed = List.copyOf(parsePatch(r.output(), null));
+        if (cacheKey != null) {
+            commitDiffCache.put(cacheKey, parsed);
+        }
+        return parsed;
     }
 
     // ── File history ─────────────────────────────────────────────────

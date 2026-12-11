@@ -47,11 +47,14 @@ interface ChannelEngine {
   status: string;
 }
 
+type ChannelType = 'RESPOND' | 'USER_SESSIONS';
+
 interface ChannelConnection {
   id: string;
   name: string;
   providerId: string;
   engine: string;
+  channelType?: ChannelType;
   agentId: string;
   model?: string | null;
   enabled: boolean;
@@ -134,6 +137,7 @@ interface ChatSessionOption {
               <div>
                 <strong>{{ conn.name }}</strong>
                 <span class="badge provider">{{ conn.providerId }}</span>
+                <span class="badge type" *ngIf="conn.channelType === 'USER_SESSIONS'">User Sessions</span>
                 <span class="badge" [ngClass]="'state-' + conn.runtimeState.toLowerCase()">
                   {{ conn.runtimeState }}
                 </span>
@@ -151,10 +155,13 @@ interface ChatSessionOption {
               </div>
             </div>
             <div class="conn-meta">
-              Engine: <code>{{ conn.engine }}</code> · Agent: <code>{{ conn.agentId }}</code>
+              Type: <code>{{ conn.channelType || 'RESPOND' }}</code> · Engine: <code>{{ conn.engine }}</code> · Agent: <code>{{ conn.agentId }}</code>
               <span *ngIf="conn.model"> · Model: <code>{{ conn.model }}</code></span>
               <span *ngIf="conn.settings?.['imapFolder']"> · Folder: <code>{{ conn.settings['imapFolder'] }}</code></span>
               <span *ngIf="conn.settings?.['sessionId']"> · Chat: <code>{{ conn.settings['sessionId'] }}</code></span>
+              <span *ngIf="conn.channelType === 'USER_SESSIONS' && asStringList(conn.settings['sessionUserNames']).length">
+                · Users: <code>{{ asStringList(conn.settings['sessionUserNames']).join(', ') }}</code>
+              </span>
               <span *ngIf="conn.settings?.['workingDirectory']"> · Workspace: <code>{{ conn.settings['workingDirectory'] }}</code></span>
             </div>
             <div class="conn-error" *ngIf="conn.lastError">{{ conn.lastError }}</div>
@@ -215,6 +222,19 @@ interface ChatSessionOption {
             </div>
 
             <mat-form-field appearance="outline" class="full">
+              <mat-label>Channel Type</mat-label>
+              <mat-select [(ngModel)]="formChannelType">
+                <mat-option value="RESPOND">Default — Respond directly in channel conversations</mat-option>
+                <mat-option value="USER_SESSIONS">User Sessions — Auto-create/reuse a separate harness session per named user</mat-option>
+              </mat-select>
+              <mat-hint>
+                {{ formChannelType === 'USER_SESSIONS'
+                  ? 'Each named sender ("from") gets their own Kompile harness session created or reused automatically.'
+                  : 'Messages respond directly in the channel or into an optional attached chat session.' }}
+              </mat-hint>
+            </mat-form-field>
+
+            <mat-form-field appearance="outline" class="full">
               <mat-label>Model Override (optional)</mat-label>
               <input matInput [(ngModel)]="formModel" placeholder="Leave empty for harness default model" />
             </mat-form-field>
@@ -233,7 +253,7 @@ interface ChatSessionOption {
             </div>
 
             <h4>Settings</h4>
-            <div *ngFor="let field of provider.settings" class="setting-field">
+            <div *ngFor="let field of visibleSettings(provider)" class="setting-field">
               <ng-container *ngIf="field.type === 'BOOLEAN'; else nonBoolSetting">
                 <mat-checkbox [(ngModel)]="formSettings[field.name]">
                   {{ field.label }}
@@ -339,6 +359,7 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
   /** Harness default, or the installed product policy's channel agent in product mode. */
   defaultAgentId = 'coder';
   formAgentId = 'coder';
+  formChannelType: ChannelType = 'RESPOND';
   formModel = '';
   productTitle: string | null = null;
   formEnable = true;
@@ -521,6 +542,22 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
     }
   }
 
+  visibleSettings(provider: ChannelProvider): ChannelField[] {
+    return provider.settings.filter(field => {
+      if (field.name === 'sessionUserNames') {
+        return this.formChannelType === 'USER_SESSIONS';
+      }
+      if (field.name === 'sessionId') {
+        return this.formChannelType !== 'USER_SESSIONS';
+      }
+      return true;
+    });
+  }
+
+  asStringList(value: unknown): string[] {
+    return Array.isArray(value) ? value.map(v => String(v)).filter(Boolean) : [];
+  }
+
   onProviderChange(): void {
     const provider = this.selectedProvider;
     if (!provider) return;
@@ -529,6 +566,7 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
     void this.loadProviderAuth(provider.id);
     this.formName = this.suggestUniqueName(provider.id);
     this.formAgentId = this.defaultAgentId;
+    this.formChannelType = 'RESPOND';
     this.formModel = '';
     this.formEnable = true;
     this.formSettings = {};
@@ -551,6 +589,7 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
     void this.loadProviderAuth(conn.providerId);
     this.formName = conn.name;
     this.formAgentId = conn.agentId || this.defaultAgentId;
+    this.formChannelType = conn.channelType || 'RESPOND';
     this.formModel = conn.model || '';
     this.formEnable = conn.enabled;
     this.formSecrets = {};
@@ -604,6 +643,7 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
         const targetName = this.editingName;
         const updatePayload = {
           engine: 'KOMPILE_CLI',
+          channelType: this.formChannelType,
           agentId: (this.formAgentId || this.defaultAgentId).trim(),
           model: this.formModel.trim() || null,
           settings,
@@ -622,6 +662,7 @@ export class ChannelsPageComponent implements OnInit, OnDestroy {
           name: (this.formName || this.suggestUniqueName(provider.id)).trim(),
           providerId: provider.id,
           engine: 'KOMPILE_CLI',
+          channelType: this.formChannelType,
           agentId: (this.formAgentId || this.defaultAgentId).trim(),
           model: this.formModel.trim() || null,
           settings,

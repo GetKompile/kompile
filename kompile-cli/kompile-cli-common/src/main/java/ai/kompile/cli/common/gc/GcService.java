@@ -140,6 +140,7 @@ public final class GcService {
                 .register(new DirectorySizeGcTarget("lib", "lib", "Distribution jars"))
                 .register(new DirectorySizeGcTarget("backups", "backups", "Backups"))
                 .register(new DirectorySizeGcTarget("agent-state", "agent-state", "Agent state and diff index"))
+                .register(new ProjectStoresGcTarget())
                 .register(new ManagedCachesGcTarget())
                 .register(new ExternalCachesGcTarget());
     }

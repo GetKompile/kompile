@@ -699,5 +699,140 @@
         </div>
       </mat-card-content>
     </mat-card>
+
+    <!-- STEP 5: Governance, Metrics, Answerability & Portable Interchange -->
+    <mat-card class="step-card" *ngIf="report?.ontologyBound && boundSchema">
+      <div class="step-card-header">
+        <span class="step-badge">Step 5</span>
+        <div>
+          <h3 class="step-title">Governance, Metrics, Answerability &amp; Portability</h3>
+          <p class="step-desc">Certify expert-reviewed concepts, define validated SQL metrics, test question answerability, and export/import Apache Ossie YAML, Auto-Ontology YAML, or OWL Turtle.</p>
+        </div>
+        <button mat-stroked-button (click)="runReadinessCheck()" [disabled]="readinessLoading">
+          <mat-icon>verified_user</mat-icon> {{ readinessLoading ? 'Checking…' : 'Check Readiness' }}
+        </button>
+      </div>
+
+      <mat-card-content>
+        <div *ngIf="readinessReport" class="validation-pass" [class.validation-fail]="!readinessReport.ready">
+          <strong>{{ readinessReport.ready ? 'READY' : 'NOT READY' }}</strong> —
+          {{ readinessReport.entityTypeCount }} terms, {{ readinessReport.metricCount }} metrics,
+          {{ readinessReport.certifiedEntityCount }} certified ({{ pct(readinessReport.certificationRatio) }}).
+          <span *ngIf="readinessReport.blockers?.length"> Blockers: {{ readinessReport.blockers.join('; ') }}</span>
+        </div>
+
+        <!-- Answerability pre-flight -->
+        <div class="verify-box" style="margin-top: 12px;">
+          <h4 class="verify-box-title"><mat-icon>help_outline</mat-icon> Question Answerability Pre-Flight</h4>
+          <div class="verify-input-row">
+            <mat-form-field appearance="outline" class="grow">
+              <mat-label>Ask a sample business question</mat-label>
+              <input matInput [(ngModel)]="answerabilityQuestion"
+                     placeholder="e.g. What was total revenue by customer in Pennsylvania?">
+            </mat-form-field>
+            <button mat-raised-button color="primary" (click)="runAnswerabilityCheck()"
+                    [disabled]="answerabilityLoading || !answerabilityQuestion.trim()">
+              <mat-icon>fact_check</mat-icon> {{ answerabilityLoading ? 'Grading…' : 'Check Answerable' }}
+            </button>
+          </div>
+          <div *ngIf="answerabilityReport" class="muted" style="margin-top: 6px;">
+            <strong>{{ answerabilityReport.verdict }}</strong>
+            (coverage {{ pct(answerabilityReport.coverageScore) }}) —
+            Matched terms: {{ answerabilityReport.matchedTerms?.join(', ') || 'none' }}
+            <span *ngIf="answerabilityReport.matchedMetrics?.length"> · Metrics: {{ answerabilityReport.matchedMetrics.join(', ') }}</span>
+            <span *ngIf="answerabilityReport.uncoveredConcepts?.length"> · Uncovered: {{ answerabilityReport.uncoveredConcepts.join(', ') }}</span>
+          </div>
+        </div>
+
+        <!-- Expert Certification -->
+        <div class="verify-box" style="margin-top: 12px;" *ngIf="boundSchema.entityTypes?.length">
+          <h4 class="verify-box-title"><mat-icon>workspace_premium</mat-icon> Expert Certification</h4>
+          <div class="schema-class-list">
+            <div *ngFor="let et of boundSchema.entityTypes" class="schema-class-row">
+              <strong>{{ et.name }}</strong>
+              <span class="badge" *ngIf="et.certification?.certified">certified</span>
+              <span class="muted" *ngIf="et.physicalTableRef">({{ et.physicalTableRef }})</span>
+              <button mat-stroked-button (click)="toggleEntityCertification(et)"
+                      [disabled]="certifyingTarget === et.name">
+                {{ et.certification?.certified ? 'Uncertify' : 'Certify' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Governed Metrics -->
+        <div class="verify-box" style="margin-top: 12px;">
+          <h4 class="verify-box-title"><mat-icon>functions</mat-icon> Governed Metrics ({{ boundSchema.metrics?.length || 0 }})</h4>
+          <div *ngIf="boundSchema.metrics?.length">
+            <div *ngFor="let m of boundSchema.metrics" class="schema-prop-row">
+              <span><strong>{{ m.name }}</strong> <span class="muted" *ngIf="m.unit">({{ m.unit }})</span>: <code>{{ m.expression }}</code></span>
+              <button mat-icon-button color="warn" (click)="removeGovernedMetric(m.id)" matTooltip="Delete metric">
+                <mat-icon>delete</mat-icon>
+              </button>
+            </div>
+          </div>
+          <div class="verify-input-row" style="margin-top: 8px; flex-wrap: wrap;">
+            <mat-form-field appearance="outline">
+              <mat-label>Metric name</mat-label>
+              <input matInput [(ngModel)]="newMetricName" placeholder="Net Revenue">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Entity type</mat-label>
+              <mat-select [(ngModel)]="newMetricEntityType">
+                <mat-option *ngFor="let et of boundSchema.entityTypes" [value]="et.name">{{ et.name }}</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <mat-form-field appearance="outline" class="grow">
+              <mat-label>SQL expression</mat-label>
+              <input matInput [(ngModel)]="newMetricExpression" placeholder="SELECT SUM(o.amount) FROM sales.orders o">
+            </mat-form-field>
+            <mat-form-field appearance="outline">
+              <mat-label>Unit</mat-label>
+              <input matInput [(ngModel)]="newMetricUnit" placeholder="USD">
+            </mat-form-field>
+            <button mat-raised-button color="accent" (click)="addGovernedMetric()"
+                    [disabled]="savingMetric || !newMetricName.trim() || !newMetricExpression.trim()">
+              <mat-icon>add</mat-icon> Add Metric
+            </button>
+          </div>
+          <div class="derive-error" *ngIf="metricError">{{ metricError }}</div>
+        </div>
+
+        <!-- Portable Interchange (Ossie YAML / Auto-Ontology YAML / OWL Turtle) -->
+        <div class="verify-box" style="margin-top: 12px;">
+          <h4 class="verify-box-title"><mat-icon>import_export</mat-icon> Portable Standards Interchange (Ossie / Auto-Ontology / OWL Turtle)</h4>
+          <div class="verify-input-row">
+            <mat-form-field appearance="outline">
+              <mat-label>Export format</mat-label>
+              <mat-select [(ngModel)]="exportFormat">
+                <mat-option value="ossie">Apache Ossie YAML</mat-option>
+                <mat-option value="auto_ontology">Auto-Ontology YAML</mat-option>
+                <mat-option value="owl_turtle">OWL 2 Turtle</mat-option>
+                <mat-option value="kompile_json">Kompile JSON</mat-option>
+              </mat-select>
+            </mat-form-field>
+            <button mat-stroked-button color="primary" (click)="exportBoundOntology()" [disabled]="exporting">
+              <mat-icon>download</mat-icon> {{ exporting ? 'Exporting…' : 'Export' }}
+            </button>
+          </div>
+          <mat-form-field *ngIf="exportResult" appearance="outline" class="full-width" style="margin-top: 8px;">
+            <mat-label>Exported {{ exportResult.format }} ({{ exportResult.contentType }})</mat-label>
+            <textarea matInput rows="6" readonly [value]="exportResult.content"></textarea>
+          </mat-form-field>
+
+          <mat-form-field appearance="outline" class="full-width" style="margin-top: 8px;">
+            <mat-label>Import Ossie YAML, Auto-Ontology YAML, OWL Turtle, or JSON</mat-label>
+            <textarea matInput rows="4" [(ngModel)]="importPayload" placeholder="Paste ontology YAML, Turtle, or JSON…"></textarea>
+          </mat-form-field>
+          <div class="verify-input-row">
+            <mat-checkbox [(ngModel)]="importReplace">Replace existing definitions</mat-checkbox>
+            <button mat-stroked-button (click)="importOntologyPayload(true)" [disabled]="importing || !importPayload.trim()">Dry-Run Check</button>
+            <button mat-raised-button color="primary" (click)="importOntologyPayload(false)" [disabled]="importing || !importPayload.trim()">Import</button>
+          </div>
+          <div class="validation-pass" *ngIf="importMessage">{{ importMessage }}</div>
+          <div class="derive-error" *ngIf="importError">{{ importError }}</div>
+        </div>
+      </mat-card-content>
+    </mat-card>
   </ng-container>
 </div>

@@ -38,6 +38,7 @@ class CodingToolsPersonaBoundaryTest {
 
     private static final Set<String> EXPECTED_CODING_TOOLS_PATHS = Set.of(
             "/api/code-reviews",
+            "/api/code-reviews/github",
             "/api/coding/builds",
             "/api/coding/code-index",
             "/api/coding/conversations",

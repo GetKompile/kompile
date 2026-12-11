@@ -71,7 +71,8 @@ public final class LocalGraphEnhancedDispatcher {
 
     public static final Set<String> ENHANCED_KG_ACTIONS = Set.of(
             "learn", "enrich", "communities", "psl_infer",
-            "create_snapshot", "restore_snapshot", "delete_snapshot");
+            "create_snapshot", "restore_snapshot", "delete_snapshot",
+            "ontology_readiness", "search_terms", "get_term", "find_concept_path", "check_answerable");
 
     private static final KompileProjectStore PROJECT_STORE = new KompileProjectStore();
 
@@ -118,6 +119,16 @@ public final class LocalGraphEnhancedDispatcher {
                 case "psl_infer" -> executePslInfer(params, context, mapper);
                 case "create_snapshot", "restore_snapshot", "delete_snapshot" ->
                         executeLocalSnapshot(action, params, context, mapper);
+                case "ontology_readiness" ->
+                        LocalOntologyExplorationHelper.readiness(loadSelectedGraph(context, params).graph(), mapper);
+                case "search_terms" ->
+                        LocalOntologyExplorationHelper.searchTerms(loadSelectedGraph(context, params).graph(), params, mapper);
+                case "get_term" ->
+                        LocalOntologyExplorationHelper.getTerm(loadSelectedGraph(context, params).graph(), params, mapper);
+                case "find_concept_path" ->
+                        LocalOntologyExplorationHelper.findConceptPath(loadSelectedGraph(context, params).graph(), params, mapper);
+                case "check_answerable" ->
+                        LocalOntologyExplorationHelper.checkAnswerable(loadSelectedGraph(context, params).graph(), params, mapper);
                 default -> ToolResult.error("Unsupported enhanced local action: " + action);
             };
         } catch (Exception e) {

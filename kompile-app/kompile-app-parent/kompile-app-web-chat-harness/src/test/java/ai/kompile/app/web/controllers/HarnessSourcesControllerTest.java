@@ -11,8 +11,12 @@ import ai.kompile.cli.common.blob.BlobStoreConfig;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -58,7 +62,8 @@ class HarnessSourcesControllerTest {
         ObjectNode status = controller.status();
         assertTrue(status.path("ok").asBoolean());
         assertEquals(9, status.path("availableComponents").size());
-        assertEquals(6, status.path("availableTypes").size());
+        assertEquals(7, status.path("availableTypes").size());
+        assertTrue(status.path("availableTypes").toString().contains("github-repo"));
 
         ObjectNode search = controller.search("needle", "memories,transcripts", "all", true, 25);
         assertEquals(1, search.path("hitCount").asInt());
@@ -436,5 +441,51 @@ class HarnessSourcesControllerTest {
         assertTrue(cleared.path("ok").asBoolean());
         assertTrue(captured.get(2).contains("default_write_for=none"),
                 "Expected default_write_for=none when clearing overrides: " + captured.get(2));
+    }
+
+    @Test
+    void projectDirectoryScopesEverySourcesCommandAndGithubRepoForwardsTheCredentialName() throws Exception {
+        List<List<String>> captured = new ArrayList<>();
+        HarnessSourcesWebService service = new HarnessSourcesWebService(
+                (args, timeout) -> {
+                    captured.add(List.copyOf(args));
+                    return new HarnessSourcesWebService.CommandOutcome(0, "{\"ok\":true}", "");
+                },
+                temp);
+        Path project = Files.createDirectories(temp.resolve("proj"));
+        String dir = project.toString();
+
+        service.withProject(dir, () -> service.addSource("team", "github-repo", "acme/team@main:.kompile",
+                null, null, null, null, null, null, null, "work"));
+        assertEquals(List.of("sources", "--project", dir, "add", "team", "type=github-repo",
+                "ref=acme/team@main:.kompile", "--json", "credential=work"), captured.get(0));
+
+        service.withProject(dir, service::status);
+        assertEquals(List.of("sources", "--project", dir, "status", "--json"), captured.get(1));
+        service.status();
+        assertEquals(List.of("sources", "status", "--json"), captured.get(2), "scoping ends with the call");
+        service.withProject(dir, service::listPeers);
+        assertFalse(captured.get(3).contains("--project"), "only sources commands are project-scoped: " + captured.get(3));
+
+        assertThrows(IllegalArgumentException.class, () -> service.withProject("relative/dir", service::status));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.withProject(temp.resolve("missing").toString(), service::status));
+        assertThrows(IllegalArgumentException.class, () -> service.addSource("team", "github-repo", "acme/team",
+                null, null, null, null, null, null, null, "../escape"));
+
+        HarnessSourcesController controller = new HarnessSourcesController(service);
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/agents/chat/sources");
+        request.setParameter(HarnessSourcesController.PROJECT_PARAM, dir);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+        try {
+            controller.status();
+            assertEquals(List.of("sources", "--project", dir, "status", "--json"), captured.get(captured.size() - 1));
+
+            request.setParameter(HarnessSourcesController.PROJECT_PARAM, "relative/dir");
+            ResponseStatusException bad = assertThrows(ResponseStatusException.class, controller::status);
+            assertEquals(400, bad.getStatusCode().value());
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+        }
     }
 }

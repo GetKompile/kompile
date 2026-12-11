@@ -62,9 +62,10 @@ public class DraftsController {
     public ResponseEntity<?> detail(
             @PathVariable String draftId,
             @RequestParam(required = false) String projectDirectory,
-            @RequestParam(required = false) String commitId) {
+            @RequestParam(required = false) String commitId,
+            @RequestParam(required = false, defaultValue = "false") boolean includeFullFiles) {
         try {
-            DraftDetail detail = draftsService.getDraft(draftId, projectDirectory, commitId);
+            DraftDetail detail = draftsService.getDraft(draftId, projectDirectory, commitId, includeFullFiles);
             if (detail == null) {
                 return ResponseEntity.notFound().build();
             }

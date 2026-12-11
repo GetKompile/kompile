@@ -18,6 +18,7 @@ package ai.kompile.cli.main.app;
 
 import ai.kompile.cli.main.a2a.A2ACommand;
 import ai.kompile.cli.main.graph.GraphCommand;
+import ai.kompile.cli.main.ontology.OntologyCommand;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 
@@ -58,6 +59,7 @@ import java.util.concurrent.Callable;
                 ScheduleCommand.class,
                 SubprocessCommand.class,
                 GraphCommand.class,
+                OntologyCommand.class,
                 A2ACommand.class
         },
         mixinStandardHelpOptions = true

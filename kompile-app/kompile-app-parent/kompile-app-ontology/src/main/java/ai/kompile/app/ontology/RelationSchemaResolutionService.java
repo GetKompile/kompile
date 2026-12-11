@@ -14,6 +14,7 @@ import ai.kompile.knowledgegraph.domain.GraphEdge;
 import ai.kompile.knowledgegraph.domain.GraphNode;
 import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
 import ai.kompile.process.ontology.Cardinality;
+import ai.kompile.process.ontology.CertificationMetadata;
 import ai.kompile.process.ontology.EntityTypeDefinition;
 import ai.kompile.process.ontology.OntologySchema;
 import ai.kompile.process.ontology.RelationshipTypeDefinition;
@@ -220,14 +221,18 @@ public class RelationSchemaResolutionService {
                 .targetEntityType(dominant != null ? canonical(dominant[1], canonicalTypeByAlias) : null)
                 .cardinality(induceCardinality(stats))
                 .description("Resolved from " + stats.total + " labeled graph edge(s).")
+                .certification(CertificationMetadata.generated())
                 .metadata(resolutionMetadata(stats))
                 .build();
         return definition;
     }
 
-    /** Fill gaps on an existing definition — human-authored values always stand. */
+    /** Fill gaps on an existing definition — human-authored and certified values always stand. */
     private boolean enrich(RelationshipTypeDefinition definition, LabelStats stats,
                            Map<String, String> canonicalTypeByAlias) {
+        if (definition.getCertification() != null && definition.getCertification().isCertified()) {
+            return false;
+        }
         boolean changed = false;
         String[] dominant = dominantPair(stats);
         if (dominant != null && isBlank(definition.getSourceEntityType())) {

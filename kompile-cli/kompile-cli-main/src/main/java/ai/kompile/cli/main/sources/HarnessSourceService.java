@@ -68,18 +68,104 @@ public final class HarnessSourceService {
         return registry;
     }
 
+    /**
+     * The global {@code sources.json}, the project's {@code <project>/.kompile/config/sources.json}
+     * (null without a project store) and the merged view in which project entries win.
+     *
+     * <p>A project store can arrive with a {@code git clone}, so only read-only {@code github-repo}
+     * entries are honoured from it — never a writable target or a {@code defaultWriteFor} claim that
+     * could redirect where memories and skills are written. Other entries are reported as ignored.</p>
+     */
+    private record Configs(HarnessSourceConfig global,
+                           HarnessSourceConfig project,
+                           Path projectDir,
+                           String projectError,
+                           Set<String> projectNames,
+                           List<String> projectIgnored,
+                           HarnessSourceConfig merged) {
+        boolean isProject(String name) {
+            return projectNames.contains(name);
+        }
+
+        /** The project config for a mutation; an unreadable one is never overwritten. */
+        HarnessSourceConfig writableProject() {
+            if (projectDir == null) {
+                throw new IllegalArgumentException("github-repo sources are stored per project in "
+                        + "<project>/.kompile/config/sources.json; run inside a project directory or pass --project <dir>.");
+            }
+            if (projectError != null) {
+                throw new IllegalStateException(projectError + " Fix or remove it before changing project sources.");
+            }
+            return project;
+        }
+    }
+
+    private Configs loadConfigs() throws IOException {
+        HarnessSourceConfig global = HarnessSourceConfig.load(kompileHome);
+        Path projectDir = registry.projectKompileDir().orElse(null);
+        HarnessSourceConfig project = null;
+        String projectError = null;
+        if (projectDir != null) {
+            try {
+                project = HarnessSourceConfig.load(projectDir);
+            } catch (IOException unreadable) {
+                projectError = "Project sources config " + HarnessSourceConfig.configFile(projectDir)
+                        + " is unreadable (" + unreadable.getMessage() + ").";
+            }
+        }
+        HarnessSourceConfig merged = new HarnessSourceConfig();
+        merged.sources.putAll(global.sources);
+        Set<String> projectNames = new LinkedHashSet<>();
+        List<String> ignored = new ArrayList<>();
+        if (project != null) {
+            for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : project.sources.entrySet()) {
+                HarnessSourceConfig.SourceEntry se = e.getValue();
+                if (se == null || !isGitHubRepo(se.type)) {
+                    ignored.add(e.getKey());
+                    continue;
+                }
+                se.mode = HarnessSourceConfig.MODE_READ_ONLY;
+                se.defaultWriteFor = new ArrayList<>();
+                merged.sources.put(e.getKey(), se);
+                projectNames.add(e.getKey());
+            }
+        }
+        return new Configs(global, project, projectDir, projectError, projectNames, ignored, merged);
+    }
+
+    private static boolean isGitHubRepo(String type) {
+        try {
+            return HarnessSourceConfig.TYPE_GITHUB_REPO.equals(HarnessSourceConfig.normalizeType(type));
+        } catch (IllegalArgumentException unknown) {
+            return false;
+        }
+    }
+
     public ObjectNode status() throws IOException {
-        HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
+        Configs configs = loadConfigs();
+        HarnessSourceConfig cfg = configs.merged();
         List<HarnessSourceRegistry.DiscoveredBackend> discovered = registry.discover(cfg);
         ObjectNode out = MAPPER.createObjectNode()
                 .put("ok", true)
                 .put("configFile", HarnessSourceConfig.configFile(kompileHome).toString())
                 .put("configuredCount", cfg.sources.size());
+        if (configs.projectDir() != null) {
+            out.put("projectConfigFile", HarnessSourceConfig.configFile(configs.projectDir()).toString());
+            if (configs.projectError() != null) {
+                out.put("projectConfigError", configs.projectError());
+            }
+            if (!configs.projectIgnored().isEmpty()) {
+                out.set("projectIgnoredSources", MAPPER.valueToTree(configs.projectIgnored()));
+                out.put("projectIgnoredNotice", "Project sources.json only configures github-repo sources; "
+                        + "other entries there are ignored: " + configs.projectIgnored());
+            }
+        }
 
         ArrayNode arr = out.putArray("sources");
         ObjectNode defaultWriteTargets = out.putObject("defaultWriteTargets");
         for (Map.Entry<String, HarnessSourceConfig.SourceEntry> e : cfg.sources.entrySet()) {
-            arr.add(entryToJson(e.getKey(), e.getValue(), false));
+            arr.add(entryToJson(e.getKey(), e.getValue(), false)
+                    .put("scope", configs.isProject(e.getKey()) ? "project" : "global"));
             HarnessSourceConfig.SourceEntry se = e.getValue();
             if (se != null && se.allowsWrite() && se.defaultWriteFor != null) {
                 for (String comp : se.defaultWriteFor) {
@@ -123,7 +209,7 @@ public final class HarnessSourceService {
     }
 
     public ObjectNode discover() throws IOException {
-        HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
+        HarnessSourceConfig cfg = loadConfigs().merged();
         List<HarnessSourceRegistry.DiscoveredBackend> discovered = registry.discover(cfg);
         ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("count", discovered.size());
         ArrayNode arr = out.putArray("discovered");
@@ -150,22 +236,51 @@ public final class HarnessSourceService {
                                 Boolean autoIncludeInSearch,
                                 List<String> defaultWriteFor,
                                 String description) throws IOException {
+        return addSource(name, type, ref, mode, components, priority, prefix, autoIncludeInSearch,
+                defaultWriteFor, description, null);
+    }
+
+    /**
+     * Adds a source. {@code github-repo} sources are stored in the project's
+     * {@code <project>/.kompile/config/sources.json} (a project store is required); every other
+     * type goes to the global {@code sources.json}. {@code credential} names a stored
+     * {@code github} credential and applies to {@code github-repo} only.
+     */
+    public ObjectNode addSource(String name,
+                                String type,
+                                String ref,
+                                String mode,
+                                List<String> components,
+                                Integer priority,
+                                String prefix,
+                                Boolean autoIncludeInSearch,
+                                List<String> defaultWriteFor,
+                                String description,
+                                String credential) throws IOException {
         if (!HarnessSourceConfig.isValidName(name)) {
             throw new IllegalArgumentException("Invalid source name: " + name + " (must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63})");
         }
         String normType = HarnessSourceConfig.normalizeType(type);
         if (ref == null || ref.isBlank()) {
-            throw new IllegalArgumentException("ref is required (peer name, blob store name, local directory path, or external harness adapter id)");
+            throw new IllegalArgumentException("ref is required (peer name, blob store name, local directory path, "
+                    + "external harness adapter id, or GitHub owner/repo)");
+        }
+        boolean githubRepo = HarnessSourceConfig.TYPE_GITHUB_REPO.equals(normType);
+        String cleanCredential = credential == null || credential.isBlank() ? null : credential.trim();
+        if (cleanCredential != null && !githubRepo) {
+            throw new IllegalArgumentException("credential applies only to github-repo sources.");
         }
         String normMode = HarnessSourceConfig.normalizeMode(mode);
         if (HarnessSourceConfig.TYPE_EXTERNAL_HARNESS.equals(normType)
                 || HarnessSourceConfig.TYPE_GITHUB_RELEASES.equals(normType)
+                || githubRepo
                 || HarnessSourceConfig.TYPE_INTEGRATION.equals(normType)) {
             normMode = HarnessSourceConfig.MODE_READ_ONLY;
         }
 
-        HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
-        if (cfg.sources.containsKey(name)) {
+        Configs configs = loadConfigs();
+        HarnessSourceConfig cfg = githubRepo ? configs.writableProject() : configs.global();
+        if (configs.merged().sources.containsKey(name) || cfg.sources.containsKey(name)) {
             throw new IllegalArgumentException("Source '" + name + "' already exists. Use configure to modify or remove first.");
         }
 
@@ -173,6 +288,7 @@ public final class HarnessSourceService {
         entry.enabled = true;
         entry.type = normType;
         entry.ref = ref.trim();
+        entry.credential = cleanCredential;
 
         // Guard against attaching our own Kompile home directory or self-pointing peer as a source.
         if (HarnessSourceConfig.TYPE_LOCAL_DIR.equals(normType)) {
@@ -206,6 +322,10 @@ public final class HarnessSourceService {
             }
         } else if (HarnessSourceConfig.TYPE_INTEGRATION.equals(normType)) {
             entry.components = new ArrayList<>(List.of(HarnessComponent.MEMORIES.id()));
+        } else if (githubRepo) {
+            entry.components = new ArrayList<>(HarnessComponent.defaultSet().stream()
+                    .filter(c -> c != HarnessComponent.TRANSCRIPTS)
+                    .map(HarnessComponent::id).toList());
         }
         if (defaultWriteFor != null && !defaultWriteFor.isEmpty()) {
             entry.defaultWriteFor = normalizeDefaultWriteFor(defaultWriteFor, entry);
@@ -221,9 +341,11 @@ public final class HarnessSourceService {
             clearDefaultWriteClaimsFromOthers(cfg, name, entry.defaultWriteFor);
         }
         cfg.sources.put(name, entry);
-        cfg.save(kompileHome);
-        ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("action", "added");
-        out.set("source", entryToJson(name, entry));
+        Path configHome = githubRepo ? configs.projectDir() : kompileHome;
+        cfg.save(configHome);
+        ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("action", "added")
+                .put("configFile", HarnessSourceConfig.configFile(configHome).toString());
+        out.set("source", entryToJson(name, entry).put("scope", githubRepo ? "project" : "global"));
         if (!entry.defaultWriteFor.isEmpty()) {
             out.put("offlineStorageNotice", activeRemoteStorageNotice(name, entry.defaultWriteFor));
         }
@@ -231,7 +353,10 @@ public final class HarnessSourceService {
     }
 
     public ObjectNode configureSource(String name, JsonNode updates) throws IOException {
-        HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
+        Configs configs = loadConfigs();
+        boolean projectScoped = configs.isProject(name);
+        HarnessSourceConfig cfg = projectScoped ? configs.writableProject() : configs.global();
+        Path configHome = projectScoped ? configs.projectDir() : kompileHome;
         HarnessSourceConfig.SourceEntry entry = cfg.sources.get(name);
         if (entry == null) {
             throw new IllegalArgumentException("Unknown source: " + name);
@@ -243,7 +368,7 @@ public final class HarnessSourceService {
         }
         if (updates.has("mode")) {
             entry.mode = HarnessSourceConfig.normalizeMode(updates.path("mode").asText());
-            if (HarnessSourceConfig.TYPE_EXTERNAL_HARNESS.equals(entry.type)) {
+            if (HarnessSourceConfig.TYPE_EXTERNAL_HARNESS.equals(entry.type) || isGitHubRepo(entry.type)) {
                 entry.mode = HarnessSourceConfig.MODE_READ_ONLY;
             }
             if (!entry.allowsWrite() && entry.defaultWriteFor != null && !entry.defaultWriteFor.isEmpty()) {
@@ -268,6 +393,17 @@ public final class HarnessSourceService {
             entry.description = updates.path("description").asText(null);
             changes.add("description updated");
         }
+        if (updates.has("credential")) {
+            if (!isGitHubRepo(entry.type)) {
+                throw new IllegalArgumentException("credential applies only to github-repo sources.");
+            }
+            String credential = updates.path("credential").asText("").trim();
+            entry.credential = credential.isEmpty() ? null : credential;
+            try (HarnessSource ignored = registry.open(name, entry)) {
+                // A named credential that does not exist fails closed here, before saving.
+            }
+            changes.add("credential=" + (entry.credential == null ? "(default)" : entry.credential));
+        }
         if (updates.has("components")) {
             List<String> parsed = readStringList(updates.path("components"));
             entry.components = new ArrayList<>(HarnessComponent.parseSet(parsed).stream()
@@ -282,10 +418,10 @@ public final class HarnessSourceService {
             }
             changes.add("defaultWriteFor=" + entry.defaultWriteFor);
         }
-        cfg.save(kompileHome);
+        cfg.save(configHome);
         ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("action", "configured");
         out.set("changes", MAPPER.valueToTree(changes));
-        out.set("source", entryToJson(name, entry));
+        out.set("source", entryToJson(name, entry).put("scope", projectScoped ? "project" : "global"));
         if (updates.has("defaultWriteFor") && !entry.defaultWriteFor.isEmpty()) {
             out.put("offlineStorageNotice", activeRemoteStorageNotice(name, entry.defaultWriteFor));
         }
@@ -293,12 +429,15 @@ public final class HarnessSourceService {
     }
 
     public ObjectNode removeSource(String name) throws IOException {
-        HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
+        Configs configs = loadConfigs();
+        boolean projectScoped = configs.isProject(name);
+        HarnessSourceConfig cfg = projectScoped ? configs.writableProject() : configs.global();
         if (cfg.sources.remove(name) == null) {
             throw new IllegalArgumentException("Unknown source: " + name);
         }
-        cfg.save(kompileHome);
-        return MAPPER.createObjectNode().put("ok", true).put("removed", name);
+        cfg.save(projectScoped ? configs.projectDir() : kompileHome);
+        return MAPPER.createObjectNode().put("ok", true).put("removed", name)
+                .put("scope", projectScoped ? "project" : "global");
     }
 
     /** Automatically attaches all discovered unattached peers, blob stores, and external harnesses. */
@@ -337,7 +476,7 @@ public final class HarnessSourceService {
     }
 
     public ObjectNode test(String nameOrAll) throws IOException {
-        HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
+        HarnessSourceConfig cfg = loadConfigs().merged();
         Map<String, String> openErrors = new LinkedHashMap<>();
         Map<String, HarnessSource> opened = registry.openMatching(cfg, nameOrAll, null, false, openErrors);
         ObjectNode out = MAPPER.createObjectNode().put("ok", true);
@@ -380,7 +519,7 @@ public final class HarnessSourceService {
                 : components;
         int cap = limit <= 0 ? 25 : Math.min(limit, 200);
 
-        HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
+        HarnessSourceConfig cfg = loadConfigs().merged();
         Map<String, String> errors = new LinkedHashMap<>();
         Map<String, HarnessSource> opened = registry.openMatching(cfg, sourceFilter, wanted, onlyAutoSearch, errors);
 
@@ -562,8 +701,15 @@ public final class HarnessSourceService {
         if (!dryRun && !confirmed) {
             throw new IllegalArgumentException("Explicit operator authorization required: confirmed=true (or use dryRun=true to preview).");
         }
-        LocalDirHarnessSource local = registry.localHomeSource();
-        try (HarnessSource src = openOne(sourceId)) {
+        Configs configs = loadConfigs();
+        // A project-scoped source pulls into the project store, where project memory, skills and
+        // agents are read from; every other source pulls into this Kompile home.
+        boolean projectScoped = configs.isProject(sourceId);
+        Path targetHome = projectScoped ? configs.projectDir() : kompileHome;
+        LocalDirHarnessSource local = projectScoped
+                ? registry.projectStoreSource().orElseThrow()
+                : registry.localHomeSource();
+        try (HarnessSource src = openOne(configs, sourceId)) {
             if (!src.isReadable()) {
                 throw new UnsupportedOperationException("Source '" + src.id() + "' is write-only.");
             }
@@ -606,13 +752,14 @@ public final class HarnessSourceService {
                 }
             }
             if (!dryRun && pulledMemories) {
-                MemoryTool.reconcileIndexBestEffort(kompileHome.resolve(HarnessComponent.MEMORIES.localDirName()));
+                MemoryTool.reconcileIndexBestEffort(targetHome.resolve(HarnessComponent.MEMORIES.localDirName()));
             }
             ObjectNode out = MAPPER.createObjectNode()
                     .put("ok", true)
                     .put("direction", "pull")
                     .put("source", src.id())
                     .put("sourceType", src.type())
+                    .put("target", targetHome.toString())
                     .put("dryRun", dryRun)
                     .put("itemCount", transferred.size());
             out.set("items", transferred);
@@ -861,10 +1008,14 @@ public final class HarnessSourceService {
     }
 
     private HarnessSource openOne(String sourceId) throws IOException {
+        return openOne(loadConfigs(), sourceId);
+    }
+
+    private HarnessSource openOne(Configs configs, String sourceId) throws IOException {
         if ("local".equalsIgnoreCase(sourceId)) {
             return registry.localHomeSource();
         }
-        HarnessSourceConfig cfg = HarnessSourceConfig.load(kompileHome);
+        HarnessSourceConfig cfg = configs.merged();
         HarnessSourceConfig.SourceEntry entry = cfg.sources.get(sourceId);
         if (entry == null) {
             Map<String, HarnessSourceConfig.SourceEntry> effective = registry.effectiveSources(cfg);
@@ -951,6 +1102,7 @@ public final class HarnessSourceService {
                 .put("autoDetected", autoDetected);
         if (e.prefix != null && !e.prefix.isEmpty()) o.put("prefix", e.prefix);
         if (e.description != null && !e.description.isEmpty()) o.put("description", e.description);
+        if (e.credential != null && !e.credential.isEmpty()) o.put("credential", e.credential);
         o.set("components", MAPPER.valueToTree(e.components));
         if (e.defaultWriteFor != null && !e.defaultWriteFor.isEmpty()) {
             o.set("defaultWriteFor", MAPPER.valueToTree(e.defaultWriteFor));

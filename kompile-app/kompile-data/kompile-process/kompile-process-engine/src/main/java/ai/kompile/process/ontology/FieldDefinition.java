@@ -52,4 +52,8 @@ public class FieldDefinition {
     private Double max;
     private String defaultValue;
     private String description;
+    /** Governance and expert-certification metadata for this field. */
+    private CertificationMetadata certification;
+    /** Optional statistical data profile, PII sensitivity tag, and physical column lineage. */
+    private FieldProfile profile;
 }

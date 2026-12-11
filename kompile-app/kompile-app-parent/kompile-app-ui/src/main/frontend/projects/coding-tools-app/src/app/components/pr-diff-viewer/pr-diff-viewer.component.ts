@@ -8,7 +8,7 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 
-import { Component, EventEmitter, Input, OnChanges, Output, SimpleChanges } from '@angular/core';
+import { ChangeDetectionStrategy, Component, EventEmitter, Input, OnChanges, Output, SimpleChanges } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { MatIconModule } from '@angular/material/icon';
@@ -52,7 +52,8 @@ export interface UpdateInlineCommentEvent {
   selector: 'app-pr-diff-viewer',
   imports: [CommonModule, FormsModule, MatIconModule, MatButtonModule, MatTooltipModule],
   templateUrl: './pr-diff-viewer.component.html',
-  styleUrls: ['./pr-diff-viewer.component.css']
+  styleUrls: ['./pr-diff-viewer.component.css'],
+  changeDetection: ChangeDetectionStrategy.OnPush
 })
 export class PrDiffViewerComponent implements OnChanges {
   @Input() filePath = '';
@@ -79,8 +80,8 @@ export class PrDiffViewerComponent implements OnChanges {
   @Output() inspectImpact = new EventEmitter<string>();
   @Output() inspectContext = new EventEmitter<string>();
 
-  private static readonly MAX_AUTO_PARSE_CHARS = 2_000_000;
-  private static readonly INITIAL_VISIBLE_LINES = 400;
+  private static readonly MAX_AUTO_PARSE_CHARS = 500_000;
+  private static readonly INITIAL_VISIBLE_LINES = 250;
   private static readonly SHOW_MORE_STEP = 500;
 
   lines: ParsedDiffLine[] = [];

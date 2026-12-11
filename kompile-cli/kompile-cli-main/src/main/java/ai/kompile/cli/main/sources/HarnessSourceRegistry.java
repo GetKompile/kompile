@@ -20,11 +20,14 @@ import ai.kompile.cli.common.blob.BlobStoreConfig;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.chat.sources.SourceInfo;
+import ai.kompile.cli.common.registry.KompileHomeIdentity;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.source.ErpConnectionCredentials;
 import ai.kompile.cli.main.auth.source.ObsidianVaultRegistry;
 import ai.kompile.cli.main.blob.BlobStoreRegistry;
+import ai.kompile.cli.main.chat.tools.DraftTool;
 import ai.kompile.cli.main.chat.tools.ExternalHarnessMemoryDiscovery;
+import ai.kompile.cli.main.github.GitHubApiClient;
 import ai.kompile.cli.main.sync.PeerIdentityGuard;
 import ai.kompile.cli.main.sync.PeerSearchClient;
 import ai.kompile.cli.main.sync.SyncPeerStore;
@@ -153,6 +156,11 @@ public final class HarnessSourceRegistry {
                     throw new IllegalArgumentException("GitHub releases source '" + name + "' requires ref=<owner>/<repo>");
                 }
                 yield new GitHubReleasesHarnessSource(name, entry.ref.trim(), readable);
+            }
+            case HarnessSourceConfig.TYPE_GITHUB_REPO -> {
+                GitHubRepoHarnessSource.RepoRef repoRef = GitHubRepoHarnessSource.RepoRef.parse(entry.ref, entry.prefix);
+                GitHubApiClient client = GitHubApiClient.open(entry.credential, false);
+                yield new GitHubRepoHarnessSource(name, repoRef, comps, readable, client, githubCacheRoot());
             }
             case HarnessSourceConfig.TYPE_INTEGRATION -> {
                 if (entry.ref == null || entry.ref.isBlank()) {
@@ -566,6 +574,30 @@ public final class HarnessSourceRegistry {
     /** Creates a local Kompile-home source used for local search and pull/push transfers. */
     public LocalDirHarnessSource localHomeSource() {
         return new LocalDirHarnessSource("local", kompileHome, EnumSet.allOf(HarnessComponent.class), true, true);
+    }
+
+    /**
+     * The working directory's project store, {@code <project>/.kompile}, resolved like drafts (the
+     * kompile project, else the enclosing git work tree, else the working directory). Empty when
+     * that store is this Kompile home itself (e.g. working from the user's home directory).
+     */
+    public Optional<Path> projectKompileDir() {
+        Path dir = DraftTool.projectRoot(workDir).resolve(".kompile").toAbsolutePath().normalize();
+        if (KompileHomeIdentity.isSameKompileHome(kompileHome, dir)) {
+            return Optional.empty();
+        }
+        return Optional.of(dir);
+    }
+
+    /** A source writing into the project store, the pull target of project-scoped sources. */
+    public Optional<LocalDirHarnessSource> projectStoreSource() {
+        return projectKompileDir().map(dir ->
+                new LocalDirHarnessSource("project", dir, EnumSet.allOf(HarnessComponent.class), true, true));
+    }
+
+    /** GitHub blob/tree cache: {@code <project>/.kompile/cache/github}, else under this Kompile home. */
+    Path githubCacheRoot() {
+        return projectKompileDir().orElse(kompileHome).resolve("cache").resolve("github");
     }
 
     private static List<String> discoverPeerComponents(ObjectNode peerMeta) {

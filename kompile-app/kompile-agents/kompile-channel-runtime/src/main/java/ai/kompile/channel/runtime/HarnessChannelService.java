@@ -16,6 +16,7 @@ import ai.kompile.channel.api.ChannelProviderAuthView;
 import ai.kompile.channel.api.ChannelProviderDescriptor;
 import ai.kompile.channel.api.ChannelTestRequest;
 import ai.kompile.channel.api.ChannelTestResult;
+import ai.kompile.channel.api.ChannelType;
 import ai.kompile.channel.api.TelegramDiagnosticsView;
 import ai.kompile.channel.api.TelegramPairingApprovalRequest;
 import ai.kompile.channel.api.TelegramPairingStartView;
@@ -275,9 +276,10 @@ public final class HarnessChannelService implements AutoCloseable {
         catalog.validateSecrets(providerId, resolvedSecrets);
 
         Instant now = Instant.now();
+        ChannelType channelType = request.channelType() != null ? request.channelType() : ChannelType.RESPOND;
         StoredChannelConnection connection = new StoredChannelConnection(
                 UUID.randomUUID(), name, providerId, engine, agentId, model,
-                request.enabled(), settings, encryptSecrets(plainSecrets), now, now);
+                request.enabled(), settings, encryptSecrets(plainSecrets), now, now, channelType);
         store.save(connection);
         if (connection.enabled()) {
             startConnection(connection, true);
@@ -303,10 +305,11 @@ public final class HarnessChannelService implements AutoCloseable {
         String agentId = update.agentId() != null ? normalizeAgentId(update.agentId()) : current.agentId();
         String model = update.model() != null ? clean(update.model()) : current.model();
         boolean enabled = update.enabled() != null ? update.enabled() : current.enabled();
+        ChannelType channelType = update.channelType() != null ? update.channelType() : current.channelType();
 
         StoredChannelConnection updated = new StoredChannelConnection(
                 current.id(), current.name(), current.providerId(), engine, agentId, model,
-                enabled, mergedSettings, encryptSecrets(plainSecrets), current.createdAt(), Instant.now());
+                enabled, mergedSettings, encryptSecrets(plainSecrets), current.createdAt(), Instant.now(), channelType);
         store.save(updated);
         if (updated.enabled()) {
             startConnection(updated, true);
@@ -321,7 +324,8 @@ public final class HarnessChannelService implements AutoCloseable {
         StoredChannelConnection enabled = new StoredChannelConnection(
                 current.id(), current.name(), current.providerId(), current.engine(),
                 current.agentId(), current.model(), true,
-                current.settings(), current.encryptedSecrets(), current.createdAt(), Instant.now());
+                current.settings(), current.encryptedSecrets(), current.createdAt(), Instant.now(),
+                current.channelType());
         store.save(enabled);
         startConnection(enabled, true);
         return view(enabled);
@@ -333,7 +337,8 @@ public final class HarnessChannelService implements AutoCloseable {
         StoredChannelConnection disabled = new StoredChannelConnection(
                 current.id(), current.name(), current.providerId(), current.engine(),
                 current.agentId(), current.model(), false,
-                current.settings(), current.encryptedSecrets(), current.createdAt(), Instant.now());
+                current.settings(), current.encryptedSecrets(), current.createdAt(), Instant.now(),
+                current.channelType());
         store.save(disabled);
         return view(disabled);
     }
@@ -409,7 +414,8 @@ public final class HarnessChannelService implements AutoCloseable {
         StoredChannelConnection updated = new StoredChannelConnection(
                 current.id(), current.name(), current.providerId(), current.engine(),
                 current.agentId(), current.model(), current.enabled(),
-                Map.copyOf(nextSettings), current.encryptedSecrets(), current.createdAt(), Instant.now());
+                Map.copyOf(nextSettings), current.encryptedSecrets(), current.createdAt(), Instant.now(),
+                current.channelType());
         store.save(updated);
         channelManager.getConnectionAdapter(current.name()).ifPresent(adapter -> {
             if (adapter instanceof HarnessChannelAdapters.TelegramHarnessAdapter tg) {
@@ -591,7 +597,8 @@ public final class HarnessChannelService implements AutoCloseable {
                 connection.engine(), connection.agentId(), connection.model(),
                 connection.enabled(), state, connection.settings(),
                 Set.copyOf(configuredSecrets),
-                connection.createdAt(), connection.updatedAt(), error);
+                connection.createdAt(), connection.updatedAt(), error,
+                connection.channelType());
     }
 
     private StoredChannelConnection require(String name) {

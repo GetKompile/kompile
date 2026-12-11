@@ -1,0 +1,199 @@
+<div class="github-pulls" data-testid="github-pulls">
+  <header class="page-header">
+    <div>
+      <h2><mat-icon>merge_type</mat-icon> GitHub Pull Requests</h2>
+      <p class="subtitle">Import a pull request into a project's reviews, comment inline, decide, and publish the review back to GitHub.</p>
+    </div>
+  </header>
+
+  <section class="toolbar">
+    <label class="field grow">
+      <span>Project directory</span>
+      <input type="text" [(ngModel)]="projectInput" (keyup.enter)="applyProject()"
+             placeholder="/absolute/path/to/project" data-testid="github-project">
+    </label>
+    <button type="button" class="btn-secondary" (click)="applyProject()" [disabled]="!projectInput.trim()">Open</button>
+  </section>
+
+  <section class="toolbar" *ngIf="projectDirectory">
+    <label class="field grow">
+      <span>Pull request</span>
+      <input type="text" [(ngModel)]="ref" (keyup.enter)="importPull()"
+             placeholder="owner/repo#123 or https://github.com/owner/repo/pull/123" data-testid="github-ref">
+    </label>
+    <label class="field">
+      <span>Credential (optional)</span>
+      <input type="text" [(ngModel)]="credential" placeholder="active github credential"
+             matTooltip="Name of a stored github credential; leave empty for the active one" data-testid="github-credential">
+    </label>
+    <button type="button" class="btn-primary" (click)="importPull()" [disabled]="!ref.trim() || importing" data-testid="github-import">
+      {{ importing ? 'Importing…' : 'Import' }}
+    </button>
+  </section>
+  <p class="hint" *ngIf="projectDirectory">{{ loginHint }}</p>
+
+  <div class="banner error" *ngIf="error" data-testid="github-error">
+    <mat-icon>error_outline</mat-icon><span>{{ error }}</span>
+    <button type="button" class="link-btn" (click)="error = null">Dismiss</button>
+  </div>
+  <div class="banner notice" *ngIf="notice">
+    <mat-icon>check_circle_outline</mat-icon><span>{{ notice }}</span>
+    <button type="button" class="link-btn" (click)="notice = null">Dismiss</button>
+  </div>
+
+  <div class="empty" *ngIf="!projectDirectory">
+    Choose a project: imported pull requests and their reviews are stored in &lt;project&gt;/.kompile/code-reviews.
+  </div>
+
+  <div class="layout" *ngIf="projectDirectory">
+    <aside class="pull-list">
+      <div class="list-header">
+        <span>Imported ({{ reviews.length }})</span>
+        <button type="button" class="link-btn" (click)="loadList()" [disabled]="loadingList">Refresh</button>
+      </div>
+      <div class="muted" *ngIf="loadingList">Loading…</div>
+      <div class="muted" *ngIf="!loadingList && !reviews.length">No pull requests imported in this project yet.</div>
+      <button type="button" *ngFor="let r of reviews; trackBy: trackByTarget" class="pull-item"
+              [class.active]="r.targetId === selectedId" (click)="select(r)">
+        <div class="pull-title">{{ r.github?.title || label(r) }}</div>
+        <div class="pull-meta">
+          <span class="mono">{{ label(r) }}</span>
+          <span class="status-pill" [ngClass]="'st-' + r.status">{{ statusLabel(r.status) }}</span>
+          <span *ngIf="unresolved(r) > 0" class="chip"><mat-icon>chat_bubble_outline</mat-icon>{{ unresolved(r) }}</span>
+          <span *ngIf="r.github?.lastPublishedAt" class="chip" matTooltip="Published to GitHub">
+            <mat-icon>cloud_done</mat-icon>
+          </span>
+        </div>
+      </button>
+    </aside>
+
+    <main class="pull-detail">
+      <div class="muted" *ngIf="loadingPull">Loading pull request…</div>
+      <div class="empty" *ngIf="!loadingPull && !current">Select or import a pull request.</div>
+
+      <ng-container *ngIf="current as pr">
+        <div class="pr-header">
+          <div class="pr-title-row">
+            <h3>{{ pr.pullRequest?.title || pr.review.github?.title || label(pr.review) }}</h3>
+            <a *ngIf="pr.review.github?.htmlUrl" [href]="pr.review.github?.htmlUrl" target="_blank" rel="noopener noreferrer"
+               class="link-btn">{{ label(pr.review) }} <mat-icon>open_in_new</mat-icon></a>
+          </div>
+          <div class="pr-meta">
+            <span class="chip">{{ pr.review.github?.state || pr.pullRequest?.state }}</span>
+            <span *ngIf="pr.pullRequest?.draft" class="chip">draft</span>
+            <span class="mono">{{ pr.review.github?.baseRef }} ← {{ pr.review.github?.headRef }}</span>
+            <span class="mono" matTooltip="Head commit the review is pinned to">&#64; {{ shortSha(pr.review.github?.headSha) }}</span>
+            <span *ngIf="pr.review.github?.author">by {{ pr.review.github?.author }}</span>
+            <span *ngIf="pr.review.github?.importedAt" class="ts">imported {{ pr.review.github?.importedAt | date:'short' }}</span>
+            <span class="spacer"></span>
+            <button type="button" class="btn-secondary" (click)="reimport()" [disabled]="importing"
+                    matTooltip="Fetch new commits, files and GitHub comments; local comments are kept">
+              <mat-icon>sync</mat-icon> {{ importing ? 'Refreshing…' : 'Re-import' }}
+            </button>
+          </div>
+          <pre class="pr-body" *ngIf="pr.pullRequest?.body">{{ pr.pullRequest?.body }}</pre>
+          <p class="hint" *ngIf="!pr.pullRequest">The pull request snapshot is missing; re-import to fetch its files.</p>
+        </div>
+
+        <section class="review-panel">
+          <div class="panel-col">
+            <h4>Your review</h4>
+            <label class="field">
+              <span>Decision</span>
+              <select [(ngModel)]="decision">
+                <option *ngFor="let s of statuses" [ngValue]="s.value">{{ s.label }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Summary</span>
+              <textarea rows="3" [(ngModel)]="summary" placeholder="Overall feedback (used as the GitHub review body)"></textarea>
+            </label>
+            <button type="button" class="btn-secondary" (click)="saveDecision()">Save decision</button>
+          </div>
+
+          <div class="panel-col">
+            <h4>Publish to GitHub</h4>
+            <label class="field">
+              <span>Event</span>
+              <select [(ngModel)]="publishEvent" data-testid="github-event">
+                <option [ngValue]="''">Follow decision ({{ eventLabel(autoEvent) }})</option>
+                <option *ngFor="let e of events" [ngValue]="e.value">{{ e.label }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Body (optional)</span>
+              <textarea rows="3" [(ngModel)]="publishBody" placeholder="Defaults to the saved summary"></textarea>
+            </label>
+            <p class="hint">
+              {{ pendingCount }} unpublished local comment(s). Line comments are posted inline on
+              {{ shortSha(pr.review.github?.headSha) }}; other comments join the body. Published comments are never posted twice.
+            </p>
+            <button type="button" class="btn-primary" (click)="publish()" [disabled]="publishing" data-testid="github-publish">
+              <mat-icon>send</mat-icon> {{ publishing ? 'Publishing…' : 'Publish review' }}
+            </button>
+            <p class="hint" *ngIf="pr.review.github?.lastPublishedAt">
+              Last published {{ pr.review.github?.lastPublishedAt | date:'short' }} as
+              "{{ eventLabel(pr.review.github?.lastPublishedEvent) }}" —
+              <a *ngIf="pr.review.github?.lastPublishedUrl" [href]="pr.review.github?.lastPublishedUrl" target="_blank"
+                 rel="noopener noreferrer">view on GitHub</a>
+            </p>
+          </div>
+        </section>
+
+        <section class="general-comments">
+          <h4>General comments</h4>
+          <div class="muted" *ngIf="!generalComments.length">No general comments.</div>
+          <div class="general-item" *ngFor="let c of generalComments" [class.resolved]="c.resolved">
+            <div class="general-head">
+              <span class="author">{{ c.author }}</span>
+              <span class="ts">{{ c.createdAt | date:'short' }}</span>
+              <span class="spacer"></span>
+              <button type="button" class="link-btn" (click)="onUpdateComment({ commentId: c.id, resolved: !c.resolved })">
+                {{ c.resolved ? 'Unresolve' : 'Resolve' }}
+              </button>
+              <button type="button" class="link-btn danger" *ngIf="c.origin !== 'github'" (click)="onDeleteComment(c.id)">Delete</button>
+            </div>
+            <div class="general-body">{{ c.body }}</div>
+          </div>
+          <div class="general-composer">
+            <textarea rows="2" [(ngModel)]="generalDraft" placeholder="Add a general comment (published in the review body)"></textarea>
+            <button type="button" class="btn-secondary" (click)="addGeneralComment()" [disabled]="!generalDraft.trim()">Comment</button>
+          </div>
+        </section>
+
+        <section class="files" *ngIf="pr.pullRequest">
+          <div class="files-header">
+            <h4>Files ({{ pr.pullRequest.files.length }})</h4>
+            <span class="muted">+{{ pr.pullRequest.additions || 0 }} −{{ pr.pullRequest.deletions || 0 }}</span>
+            <span class="spacer"></span>
+            <div class="seg">
+              <button type="button" [class.active]="viewMode === 'unified'" (click)="viewMode = 'unified'">Unified</button>
+              <button type="button" [class.active]="viewMode === 'split'" (click)="viewMode = 'split'">Split</button>
+            </div>
+          </div>
+          <p class="hint" *ngIf="pr.pullRequest.filesTruncated">
+            GitHub returned only part of the file list; the remaining files are not shown.
+          </p>
+          <div *ngFor="let f of pr.pullRequest.files; trackBy: trackByPath" class="file-block">
+            <app-pr-diff-viewer
+              [filePath]="f.path"
+              [displayPath]="f.previousPath ? f.previousPath + ' → ' + f.path : f.path"
+              [changeType]="changeType(f)"
+              [unifiedDiff]="f.patch || null"
+              [linesAdded]="f.additions"
+              [linesRemoved]="f.deletions"
+              [viewMode]="viewMode"
+              [viewed]="isViewed(f)"
+              [comments]="commentsByFile[f.path] || noComments"
+              (viewedChange)="onViewed(f, $event)"
+              (addComment)="onAddComment($event)"
+              (updateComment)="onUpdateComment($event)"
+              (deleteComment)="onDeleteComment($event)">
+            </app-pr-diff-viewer>
+            <p class="hint" *ngIf="!f.patchAvailable">GitHub sent no patch for this file (binary or too large to diff).</p>
+          </div>
+        </section>
+      </ng-container>
+    </main>
+  </div>
+</div>

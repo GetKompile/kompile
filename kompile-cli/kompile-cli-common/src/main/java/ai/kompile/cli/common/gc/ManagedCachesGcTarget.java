@@ -38,10 +38,17 @@ public final class ManagedCachesGcTarget implements GcTarget {
 
     public static final String ID = "cache";
 
+    /**
+     * Rebuildable caches Kompile keeps inside a project's own {@code .kompile/cache}: GitHub blobs
+     * (re-downloaded) and draft line stats (recomputed from {@code drafts.git}, which is never touched).
+     */
+    static final List<String> PROJECT_CACHES = List.of("github", "drafts");
+
     @Override public String id() { return ID; }
 
     @Override public String description() {
-        return "Clear managed caches under ~/.kompile/cache (Vulkan, Triton, DSP, CDS, LSP) — rebuilt on demand";
+        return "Clear managed caches under ~/.kompile/cache (Vulkan, Triton, DSP, CDS, LSP) and project "
+                + ".kompile/cache/{github,drafts} — rebuilt on demand";
     }
 
     @Override public boolean reversible() { return false; }
@@ -50,7 +57,8 @@ public final class ManagedCachesGcTarget implements GcTarget {
 
     @Override public GcResult run(GcOptions options, boolean dryRun) throws IOException {
         List<ManagedCacheCatalog.CacheSpec> specs = ManagedCacheCatalog.discoverKompileCaches(options.getKompileHome());
-        if (specs.isEmpty()) {
+        List<Path> projectCaches = projectCaches(options);
+        if (specs.isEmpty() && projectCaches.isEmpty()) {
             return new GcResult(ID, dryRun, 0L, 0L, 0, List.of("no managed caches under cache/"), List.of());
         }
 
@@ -80,6 +88,22 @@ public final class ManagedCachesGcTarget implements GcTarget {
                         + (subSummary.isEmpty() ? "" : " (" + subSummary + ")"));
             }
         }
+        for (Path cache : projectCaches) {
+            long bytes = GcFiles.size(cache);
+            scanned += bytes;
+            if (bytes <= 0L) continue;
+            if (!dryRun) {
+                try {
+                    GcFiles.delete(cache);
+                } catch (IOException failure) {
+                    failures.add(cache + ": " + failure.getMessage());
+                    continue;
+                }
+            }
+            reclaimed += bytes;
+            items++;
+            if (notes.size() < 10) notes.add(cache + ": " + GcReport.formatBytes(bytes));
+        }
         if (notes.isEmpty()) {
             notes.add("managed caches are empty");
         } else {
@@ -87,6 +111,22 @@ public final class ManagedCachesGcTarget implements GcTarget {
                     + items + " cache entr" + (items == 1 ? "y" : "ies"));
         }
         return new GcResult(ID, dryRun, scanned, reclaimed, items, notes, failures);
+    }
+
+    /** Existing project cache dirs for every project root in scope; the Kompile home's own caches are excluded. */
+    static List<Path> projectCaches(GcOptions options) {
+        List<Path> out = new ArrayList<>();
+        Path homeCache = options.getKompileHome().resolve("cache").toAbsolutePath().normalize();
+        for (Path project : options.projectRoots()) {
+            for (String name : PROJECT_CACHES) {
+                Path dir = project.resolve(".kompile").resolve("cache").resolve(name).toAbsolutePath().normalize();
+                if (dir.startsWith(homeCache)) continue;
+                if (Files.isDirectory(dir, NOFOLLOW_LINKS) && !Files.isSymbolicLink(dir) && !out.contains(dir)) {
+                    out.add(dir);
+                }
+            }
+        }
+        return out;
     }
 
     static String topSubdirsSummary(Path dir) {

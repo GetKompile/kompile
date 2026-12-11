@@ -66,9 +66,8 @@ public final class ProcessOutputGcTarget implements GcTarget {
         long idleDays = options.getProcessOutputMaxIdleDays();
         Set<Path> roots = new LinkedHashSet<>();
         roots.add(options.getKompileHome().resolve("process-output").toAbsolutePath().normalize());
-        if (options.getWorkingDirectory() != null) {
-            roots.add(options.getWorkingDirectory().resolve(".kompile").resolve("process-output")
-                    .toAbsolutePath().normalize());
+        for (Path project : options.projectRoots()) {
+            roots.add(project.resolve(".kompile").resolve("process-output").toAbsolutePath().normalize());
         }
 
         long scanned = 0;
@@ -120,7 +119,7 @@ public final class ProcessOutputGcTarget implements GcTarget {
         return new GcResult(ID, dryRun, scanned, reclaimed, removed, List.of(note), failures);
     }
 
-    /** Best-effort, 12h rate-limited startup sweep covering ~/.kompile and cwd's .kompile. */
+    /** Best-effort, 12h rate-limited startup sweep covering ~/.kompile and every known project's .kompile. */
     public static void sweepAtStartup() {
         try {
             File stamp = new File(LogPaths.logsDirectory(), ".process-output-sweep.stamp");
@@ -131,8 +130,11 @@ public final class ProcessOutputGcTarget implements GcTarget {
             GcConfig config = GcConfig.load();
             Path cwd = Path.of(System.getProperty("user.dir", ".")).toAbsolutePath().normalize();
             Path workingDir = Files.isDirectory(cwd.resolve(".kompile"), NOFOLLOW_LINKS) ? cwd : null;
-            new ProcessOutputGcTarget().run(
-                    config.toOptions(KompileHome.homeDirectory().toPath(), workingDir), false);
+            Path kompileHome = KompileHome.homeDirectory().toPath();
+            GcOptions options = config.toOptions(kompileHome, workingDir).toBuilder()
+                    .projectDirectories(KnownProjects.roots(kompileHome, workingDir))
+                    .build();
+            new ProcessOutputGcTarget().run(options, false);
             File parent = stamp.getParentFile();
             if (parent != null) Files.createDirectories(parent.toPath());
             Files.writeString(stamp.toPath(), Instant.now().toString());

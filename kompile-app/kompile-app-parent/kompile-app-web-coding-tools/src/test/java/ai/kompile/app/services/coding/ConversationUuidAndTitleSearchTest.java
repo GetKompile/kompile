@@ -22,6 +22,7 @@ import ai.kompile.cli.main.chat.drafts.DraftStore;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftAuthor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.http.ResponseEntity;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -87,7 +88,7 @@ class ConversationUuidAndTitleSearchTest {
         }
 
         CodeReviewStore reviewStore = new CodeReviewStore(tempDir.resolve("reviews"));
-        reviewStore.submitDecision("session", uuidAlpha, "APPROVED", "Looks solid", "alice", projectDir.toString());
+        reviewStore.submitDecision(projectDir.toString(), "session", uuidAlpha, "APPROVED", "Looks solid", "alice");
 
         DraftsWebService draftsService = new DraftsWebService(diffIndex, reviewStore);
         ConversationDiffsService convService = new ConversationDiffsService(
@@ -125,8 +126,22 @@ class ConversationUuidAndTitleSearchTest {
 
         // CodeReviewController filters session reviews by UUID prefix or conversation title
         CodeReviewController reviewController = new CodeReviewController(reviewStore, diffIndex);
-        assertEquals(1, reviewController.list("session", null, null, null, "Authentication").getBody().size());
-        assertEquals(1, reviewController.list("session", null, null, "aa11bb22", null).getBody().size());
-        assertEquals(0, reviewController.list("session", null, null, null, "nonexistent").getBody().size());
+        String project = projectDir.toString();
+        assertEquals(1, reviews(reviewController.list("session", null, project, null, "Authentication")).size());
+        assertEquals(1, reviews(reviewController.list("session", null, project, "aa11bb22", null)).size());
+        assertEquals(0, reviews(reviewController.list("session", null, project, null, "nonexistent")).size());
+        assertEquals(400, reviewController.list("session", null, null, null, null).getStatusCode().value(),
+                "listing without a project is refused, never answered from ~/.kompile");
+
+        // The conversation listing finds the session's review in the project it touched.
+        var approved = convService.listConversations(null, null, null, null, "APPROVED", null,
+                null, null, null, null, 50);
+        assertEquals(List.of(uuidAlpha), approved.stream().map(c -> c.sessionId()).toList());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<CodeReviewStore.CodeReview> reviews(ResponseEntity<?> response) {
+        assertEquals(200, response.getStatusCode().value(), String.valueOf(response.getBody()));
+        return (List<CodeReviewStore.CodeReview>) response.getBody();
     }
 }

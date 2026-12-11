@@ -48,10 +48,16 @@ public final class HarnessSourceConfig {
     public static final String TYPE_LOCAL_DIR = "local-dir";
     public static final String TYPE_EXTERNAL_HARNESS = "external-harness";
     public static final String TYPE_GITHUB_RELEASES = "github-releases";
+    /** Files of a GitHub repository (read-only); configured per project in {@code <project>/.kompile/config/sources.json}. */
+    public static final String TYPE_GITHUB_REPO = "github-repo";
     public static final String TYPE_INTEGRATION = "integration";
 
     public static final Set<String> VALID_TYPES = Set.of(
-            TYPE_PEER, TYPE_BLOB_STORE, TYPE_LOCAL_DIR, TYPE_EXTERNAL_HARNESS, TYPE_GITHUB_RELEASES, TYPE_INTEGRATION);
+            TYPE_PEER, TYPE_BLOB_STORE, TYPE_LOCAL_DIR, TYPE_EXTERNAL_HARNESS, TYPE_GITHUB_RELEASES,
+            TYPE_GITHUB_REPO, TYPE_INTEGRATION);
+
+    private static final String TYPE_LIST =
+            "peer, blob-store, local-dir, external-harness, github-releases, github-repo, integration";
 
     public static final String MODE_READ_WRITE = "read-write";
     public static final String MODE_READ_ONLY = "read-only";
@@ -87,6 +93,11 @@ public final class HarnessSourceConfig {
         public List<String> defaultWriteFor = new ArrayList<>();
         /** Optional human-readable description. */
         public String description;
+        /**
+         * Optional name of the stored credential to use ({@code github-repo}: a {@code github}
+         * credential in {@code ~/.kompile/auth.json}). Only the name is kept here, never a secret.
+         */
+        public String credential;
 
         public boolean allowsRead() {
             return enabled && !MODE_WRITE_ONLY.equalsIgnoreCase(mode);
@@ -107,17 +118,17 @@ public final class HarnessSourceConfig {
 
     public static String normalizeType(String raw) {
         if (raw == null || raw.isBlank()) {
-            throw new IllegalArgumentException("Source type is required (expected: peer, blob-store, local-dir, external-harness)");
+            throw new IllegalArgumentException("Source type is required (expected: " + TYPE_LIST + ")");
         }
         String norm = raw.trim().toLowerCase(Locale.ROOT).replace('_', '-');
         if ("blob".equals(norm) || "blobstore".equals(norm) || "s3".equals(norm)) return TYPE_BLOB_STORE;
         if ("dir".equals(norm) || "local".equals(norm) || "filesystem".equals(norm) || "fs".equals(norm)) return TYPE_LOCAL_DIR;
         if ("harness".equals(norm) || "external".equals(norm) || "chat-source".equals(norm)) return TYPE_EXTERNAL_HARNESS;
         if ("github".equals(norm) || "gh-releases".equals(norm) || "releases".equals(norm)) return TYPE_GITHUB_RELEASES;
+        if ("gh-repo".equals(norm) || "repo".equals(norm) || "github-files".equals(norm)) return TYPE_GITHUB_REPO;
         if ("connector".equals(norm) || "external-integration".equals(norm) || "workspace".equals(norm)) return TYPE_INTEGRATION;
         if (VALID_TYPES.contains(norm)) return norm;
-        throw new IllegalArgumentException("Unknown source type: " + raw
-                + " (expected: peer, blob-store, local-dir, external-harness, github-releases, integration)");
+        throw new IllegalArgumentException("Unknown source type: " + raw + " (expected: " + TYPE_LIST + ")");
     }
 
     public static String normalizeMode(String raw) {

@@ -39,6 +39,7 @@ import { ShellNavItem } from '@shared/components/app-shell/app-shell.component';
 export class AppComponent {
   readonly navItems: ShellNavItem[] = [
     { label: 'Pull Requests',   shortLabel: 'PRs',        icon: 'rate_review', route: '/reviews' },
+    { label: 'GitHub PRs',      shortLabel: 'GitHub',     icon: 'merge_type',  route: '/github' },
     { label: 'Drafts',          shortLabel: 'Drafts',     icon: 'edit_note',   route: '/drafts' },
     { label: 'Diff Index',      shortLabel: 'Diffs',      icon: 'difference',  route: '/diffs' },
     { label: 'Builds',          shortLabel: 'Builds',     icon: 'build',       route: '/builds' },
@@ -51,6 +52,7 @@ export class AppComponent {
 
   readonly legacyKeyMap: Record<string, string> = {
     reviews: '/reviews',
+    github: '/github',
     diffs: '/diffs',
     builds: '/builds',
     milestones: '/milestones',

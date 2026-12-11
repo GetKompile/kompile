@@ -6,6 +6,10 @@ server:
   # Contextual Intelligence (Graphs, Ontologies & Reasoning) owns 8083.
   port: ${KOMPILE_CONTEXTUAL_INTELLIGENCE_PORT:8083}
   address: ${KOMPILE_CONTEXTUAL_INTELLIGENCE_ADDRESS:0.0.0.0}
+  compression:
+    enabled: true
+    min-response-size: 1024
+    mime-types: text/html,text/xml,text/plain,text/css,text/javascript,application/javascript,application/json
 
 spring:
   application:

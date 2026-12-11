@@ -12,6 +12,7 @@ import ai.kompile.channel.api.ChannelChatEngine;
 import ai.kompile.channel.api.ChannelEngineDescriptor;
 import ai.kompile.channel.api.ChannelProviderDescriptor;
 import ai.kompile.channel.api.ChannelTestRequest;
+import ai.kompile.channel.api.ChannelType;
 import ai.kompile.channel.runtime.HarnessChannelExecutor;
 import ai.kompile.channel.runtime.HarnessChannelService;
 import ai.kompile.channel.runtime.HarnessWebhookServer;
@@ -301,6 +302,10 @@ public final class ChannelAuthCommand implements Callable<Integer> {
                 description = "Inbound engine: ${COMPLETION-CANDIDATES} (defaults to the first available engine on the target).")
         ChannelChatEngine engine;
 
+        @Option(names = "--type",
+                description = "Channel type: ${COMPLETION-CANDIDATES} (default: RESPOND; USER_SESSIONS auto-creates/reuses a separate harness session per named sender).")
+        ChannelType channelType;
+
         @Option(names = "--model", description = "Optional model override for compatible engines.")
         String model;
 
@@ -341,7 +346,8 @@ public final class ChannelAuthCommand implements Callable<Integer> {
                     String effectiveAgent = agentId == null || agentId.isBlank() ? "coder" : agentId;
                     ChannelConnectionView created = localService.create(new ChannelConnectionRequest(
                             connectionName, provider.id(), effectiveEngine, effectiveAgent, model,
-                            parsedSettings, secrets, false));
+                            parsedSettings, secrets, false,
+                            channelType == null ? ChannelType.RESPOND : channelType));
                     if (enable) {
                         created = localService.update(connectionName, new ChannelConnectionUpdate(
                                 null, null, null, null, null, Boolean.TRUE));
@@ -381,7 +387,8 @@ public final class ChannelAuthCommand implements Callable<Integer> {
                         : (selectedEngine == ChannelChatEngine.KOMPILE_CLI ? "coder" : null);
                 ChannelConnectionView created = client.create(new ChannelConnectionRequest(
                         connectionName, provider.id(), selectedEngine, effectiveAgent, model,
-                        parsedSettings, secrets, enable));
+                        parsedSettings, secrets, enable,
+                        channelType == null ? ChannelType.RESPOND : channelType));
                 printConnection(created, app.isJsonOutput());
                 return created.runtimeState() == ChannelConnectionView.RuntimeState.ERROR ? 1 : 0;
             });
@@ -405,12 +412,13 @@ public final class ChannelAuthCommand implements Callable<Integer> {
             } else if (connections.isEmpty()) {
                 System.out.println("No channel connections configured.");
             } else {
-                System.out.printf("%-20s %-12s %-14s %-10s %-16s %s%n",
-                        "NAME", "PROVIDER", "ENGINE", "ENABLED", "STATE", "AGENT");
+                System.out.printf("%-20s %-12s %-14s %-14s %-10s %-16s %s%n",
+                        "NAME", "PROVIDER", "TYPE", "ENGINE", "ENABLED", "STATE", "AGENT");
                 connections.forEach(connection -> System.out.printf(
-                        "%-20s %-12s %-14s %-10s %-16s %s%n",
-                        connection.name(), connection.providerId(), connection.engine(),
-                        connection.enabled(), connection.runtimeState(), connection.agentId()));
+                        "%-20s %-12s %-14s %-14s %-10s %-16s %s%n",
+                        connection.name(), connection.providerId(), connection.channelType(),
+                        connection.engine(), connection.enabled(), connection.runtimeState(),
+                        connection.agentId()));
             }
             return 0;
         }
@@ -449,6 +457,9 @@ public final class ChannelAuthCommand implements Callable<Integer> {
         @Option(names = "--engine", description = "Replace the inbound chat engine.")
         ChannelChatEngine engine;
 
+        @Option(names = "--type", description = "Replace the channel type: ${COMPLETION-CANDIDATES}.")
+        ChannelType channelType;
+
         @Option(names = "--model", description = "Replace/clear the model override.")
         String model;
 
@@ -472,13 +483,13 @@ public final class ChannelAuthCommand implements Callable<Integer> {
                 ChannelProviderDescriptor provider = requireProvider(client.providers(), current.providerId());
                 Map<String, Object> parsed = parseSettings(provider, settings, false);
                 Boolean enabled = enable ? Boolean.TRUE : disable ? Boolean.FALSE : null;
-                if (engine == null && agentId == null && model == null
+                if (engine == null && channelType == null && agentId == null && model == null
                         && parsed.isEmpty() && enabled == null) {
                     throw new IllegalArgumentException("No configuration change was supplied");
                 }
                 ChannelConnectionView updated = client.update(name,
                         new ChannelConnectionUpdate(engine, agentId, model,
-                                parsed, Map.of(), enabled));
+                                parsed, Map.of(), enabled, channelType));
                 printConnection(updated, app.isJsonOutput());
                 return updated.runtimeState() == ChannelConnectionView.RuntimeState.ERROR ? 1 : 0;
             });
@@ -1060,6 +1071,7 @@ public final class ChannelAuthCommand implements Callable<Integer> {
         }
         System.out.println("Name:       " + connection.name());
         System.out.println("Provider:   " + connection.providerId());
+        System.out.println("Type:       " + connection.channelType());
         System.out.println("Engine:     " + connection.engine());
         System.out.println("Agent:      " + connection.agentId());
         if (connection.model() != null) {

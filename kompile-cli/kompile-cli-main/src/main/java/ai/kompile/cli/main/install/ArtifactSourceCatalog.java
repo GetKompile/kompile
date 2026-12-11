@@ -19,6 +19,7 @@ import ai.kompile.cli.common.SafePaths;
 import ai.kompile.cli.common.blob.ArchiveBlobStore;
 import ai.kompile.cli.common.blob.BlobStoreConfig;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.auth.GitHubCredentials;
 import ai.kompile.cli.main.blob.BlobStoreRegistry;
 import ai.kompile.cli.main.extensions.CliExtensionDiscovery;
 import ai.kompile.cli.main.extensions.process.ProcessCliExtension;
@@ -976,8 +977,8 @@ public final class ArtifactSourceCatalog {
                 .timeout(Duration.ofMinutes(10))
                 .header("User-Agent", "kompile-cli")
                 .GET();
-        String token = githubToken();
-        if (token != null && !token.isBlank() && uri.getHost() != null && uri.getHost().contains("github")) {
+        String token = uri.getHost() != null && uri.getHost().contains("github") ? githubToken() : null;
+        if (token != null && !token.isBlank()) {
             req.header("Authorization", "Bearer " + token.trim());
         }
         HttpResponse<Path> resp = client.send(req.build(), HttpResponse.BodyHandlers.ofFile(dest));
@@ -1134,10 +1135,9 @@ public final class ArtifactSourceCatalog {
         return out;
     }
 
-    private static String githubToken() {
-        String env = System.getenv("GITHUB_TOKEN");
-        if (env != null && !env.isBlank()) return env;
-        return System.getenv("GH_TOKEN");
+    /** The stored {@code github} credential first, then GITHUB_TOKEN / GH_TOKEN (see {@link GitHubCredentials}). */
+    private static String githubToken() throws IOException {
+        return GitHubCredentials.resolve(null).map(GitHubCredentials.Token::value).orElse(null);
     }
 
     private static boolean isBlankOrAny(String v) {

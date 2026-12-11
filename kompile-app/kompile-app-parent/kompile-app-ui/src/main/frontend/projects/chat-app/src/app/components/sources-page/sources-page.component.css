@@ -30,6 +30,17 @@
   margin-bottom: 14px;
 }
 .error-banner span { flex: 1; }
+.project-scope-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(127, 127, 127, 0.25);
+  margin-bottom: 14px;
+}
+.project-scope-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .storage-notice-banner {
   display: flex;
   align-items: flex-start;

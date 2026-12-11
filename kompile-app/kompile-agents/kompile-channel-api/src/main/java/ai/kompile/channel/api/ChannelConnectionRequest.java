@@ -16,11 +16,25 @@ public record ChannelConnectionRequest(
         String model,
         Map<String, Object> settings,
         Map<String, String> secrets,
-        boolean enabled) {
+        boolean enabled,
+        ChannelType channelType) {
+
+    public ChannelConnectionRequest(
+            String name,
+            String providerId,
+            ChannelChatEngine engine,
+            String agentId,
+            String model,
+            Map<String, Object> settings,
+            Map<String, String> secrets,
+            boolean enabled) {
+        this(name, providerId, engine, agentId, model, settings, secrets, enabled, ChannelType.RESPOND);
+    }
 
     public ChannelConnectionRequest {
         engine = engine == null ? ChannelChatEngine.REACT : engine;
         settings = settings == null ? Map.of() : Map.copyOf(settings);
         secrets = secrets == null ? Map.of() : Map.copyOf(secrets);
+        channelType = channelType == null ? ChannelType.RESPOND : channelType;
     }
 }

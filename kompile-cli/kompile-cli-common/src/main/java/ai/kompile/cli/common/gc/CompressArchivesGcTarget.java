@@ -93,8 +93,7 @@ public final class CompressArchivesGcTarget implements GcTarget {
     @Override public GcResult run(GcOptions options, boolean dryRun) throws IOException {
         Path home = options.getKompileHome().toAbsolutePath().normalize();
         Path conversations = options.conversationsDirectory().toAbsolutePath().normalize();
-        Path working = options.getWorkingDirectory() == null ? null
-                : options.getWorkingDirectory().toAbsolutePath().normalize();
+        List<Path> projects = options.projectRoots();
         long cutoff = Instant.now().minus(MIN_IDLE_BEFORE_COMPRESS).toEpochMilli();
 
         long scanned = 0L;
@@ -152,7 +151,7 @@ public final class CompressArchivesGcTarget implements GcTarget {
         // 4. Exited idle (>24h) process-output/<session>/*.log -> *.log.gz
         Set<Path> processRoots = new LinkedHashSet<>();
         processRoots.add(home.resolve("process-output"));
-        if (working != null) processRoots.add(working.resolve(".kompile").resolve("process-output"));
+        for (Path project : projects) processRoots.add(project.resolve(".kompile").resolve("process-output"));
         long[] procStats = compressIdleProcessLogs(processRoots, conversations, options.getCurrentSessionId(),
                 cutoff, dryRun, failures);
         scanned += procStats[1];
@@ -180,9 +179,9 @@ public final class CompressArchivesGcTarget implements GcTarget {
         Set<Path> snapshotRoots = new LinkedHashSet<>();
         snapshotRoots.add(home.resolve("memory-backups"));
         snapshotRoots.add(home.resolve("archive"));
-        if (working != null) {
-            snapshotRoots.add(working.resolve(".kompile").resolve("memory-backups"));
-            snapshotRoots.add(working.resolve(".kompile").resolve("enforcer-archive"));
+        for (Path project : projects) {
+            snapshotRoots.add(project.resolve(".kompile").resolve("memory-backups"));
+            snapshotRoots.add(project.resolve(".kompile").resolve("enforcer-archive"));
         }
         long[] dirPackStats = packSnapshotDirectories(snapshotRoots, conversations, options.getCurrentSessionId(),
                 cutoff, dryRun, failures);

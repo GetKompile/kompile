@@ -289,8 +289,10 @@ export class DiffIndexExplorerComponent implements OnInit, OnDestroy {
     this.expanded[entry.id] = next;
     if (next) {
       this.ensureEntryHydrated(entry);
-      if (!this.reviewsByEntry[entry.id]) {
-        this.codingTools.getReview('diff', entry.id).subscribe({
+      // Reviews are stored in the entry's project (<project>/.kompile/code-reviews); an edit outside
+      // any project has nowhere to keep comments.
+      if (!this.reviewsByEntry[entry.id] && entry.projectDirectory) {
+        this.codingTools.getReview('diff', entry.id, entry.projectDirectory).subscribe({
           next: rev => (this.reviewsByEntry[entry.id] = rev),
           error: () => {}
         });
@@ -337,26 +339,32 @@ export class DiffIndexExplorerComponent implements OnInit, OnDestroy {
   }
 
   onAddInlineComment(entry: DiffIndexEntry, ev: NewInlineCommentEvent): void {
+    const project = this.reviewsByEntry[entry.id]?.projectDirectory || entry.projectDirectory;
+    if (!project) return;
     this.codingTools.addComment('diff', entry.id, {
       ...ev,
       entryId: entry.id,
-      projectDirectory: entry.projectDirectory
+      projectDirectory: project
     }).subscribe({
       next: updated => (this.reviewsByEntry[entry.id] = updated)
     });
   }
 
   onUpdateComment(entryId: string, ev: UpdateInlineCommentEvent): void {
+    const project = this.reviewsByEntry[entryId]?.projectDirectory;
+    if (!project) return;
     this.codingTools.updateComment('diff', entryId, ev.commentId, {
       resolved: ev.resolved,
       replyBody: ev.replyBody
-    }).subscribe({
+    }, project).subscribe({
       next: updated => (this.reviewsByEntry[entryId] = updated)
     });
   }
 
   onDeleteComment(entryId: string, commentId: string): void {
-    this.codingTools.deleteComment('diff', entryId, commentId).subscribe({
+    const project = this.reviewsByEntry[entryId]?.projectDirectory;
+    if (!project) return;
+    this.codingTools.deleteComment('diff', entryId, commentId, project).subscribe({
       next: updated => (this.reviewsByEntry[entryId] = updated)
     });
   }

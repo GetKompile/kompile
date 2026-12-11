@@ -21,10 +21,11 @@ import { ScriptRunBrowserComponent } from './components/script-run-browser/scrip
 import { GitHistoryComponent } from './components/git-history/git-history.component';
 import { CodeExplorerComponent } from './components/code-explorer/code-explorer.component';
 import { FileContextPageComponent } from './components/file-context-page/file-context-page.component';
+import { GitHubPullsComponent } from './components/github-pulls/github-pulls.component';
 
 /**
- * Coding Tools routes (:8084) — Pull Requests / Conversation Reviews, JGit Drafts,
- * Diff Index Explorer, File Context (file_context MCP), Git History, and Code Index Explorer.
+ * Coding Tools routes (:8084) — Pull Requests / Conversation Reviews, GitHub pull requests,
+ * JGit Drafts, Diff Index Explorer, File Context (file_context MCP), Git History, and Code Index Explorer.
  * Deliberately absent: /chat, /crawl, /developer, /agents, /enforcer.
  */
 export const routes: Routes = [
@@ -32,6 +33,7 @@ export const routes: Routes = [
 
   { path: 'reviews',            component: PrListComponent,            title: 'Coding Tools — Pull Requests' },
   { path: 'reviews/:sessionId', component: PrDetailComponent,          title: 'Coding Tools — Review Conversation' },
+  { path: 'github',             component: GitHubPullsComponent,       title: 'Coding Tools — GitHub Pull Requests' },
   { path: 'drafts',             component: DraftsBrowserComponent,     title: 'Coding Tools — Drafts' },
   { path: 'drafts/:draftId',    component: DraftsBrowserComponent,     title: 'Coding Tools — Review Draft' },
   { path: 'diffs',              component: DiffIndexExplorerComponent, title: 'Coding Tools — Diff Index' },

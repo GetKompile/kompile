@@ -12,6 +12,7 @@ import ai.kompile.channel.api.ChannelProviderDescriptor;
 import ai.kompile.channel.api.ChannelProviderAuthView;
 import ai.kompile.channel.api.ChannelChatEngine;
 import ai.kompile.channel.api.ChannelTestRequest;
+import ai.kompile.channel.api.ChannelType;
 import org.jline.reader.LineReader;
 import org.jline.reader.LineReaderBuilder;
 import org.jline.terminal.Terminal;
@@ -154,9 +155,10 @@ public final class ChannelSetupWizard {
             auth = attemptOAuthSignIn(reader, provider, auth);
         }
 
-        // Step 3: engine + agent/model (one readiness fetch feeds both prompts)
+        // Step 3: engine + channel type + agent/model (one readiness fetch feeds both prompts)
         List<ChannelEngineDescriptor> engines = client.engines();
         ChannelChatEngine engine = selectEngine(reader, engines);
+        ChannelType channelType = selectChannelType(reader);
         ChannelEngineDescriptor engineDescriptor = engines.stream()
                 .filter(candidate -> candidate.engine() == engine)
                 .findFirst()
@@ -169,7 +171,7 @@ public final class ChannelSetupWizard {
                 : null;
 
         // Step 4: non-secret settings
-        Map<String, Object> settings = collectSettings(reader, provider, auth);
+        Map<String, Object> settings = collectSettings(reader, provider, auth, channelType);
 
         // Step 5: secrets
         Map<String, String> secrets = collectSecrets(reader, provider, auth, settings);
@@ -183,7 +185,7 @@ public final class ChannelSetupWizard {
                     + name + "' when you are ready." + RESET);
         }
         ChannelConnectionView connection = client.create(new ChannelConnectionRequest(
-                name, provider.id(), engine, agentId, model, settings, secrets, enableNow));
+                name, provider.id(), engine, agentId, model, settings, secrets, enableNow, channelType));
         printConnectionSummary(connection);
 
         // Step 7: wait for readiness when enabled
@@ -349,10 +351,24 @@ public final class ChannelSetupWizard {
         return engine;
     }
 
+    private ChannelType selectChannelType(LineReader reader) {
+        List<String> labels = List.of(
+                "RESPOND — Default: respond directly in channel conversations",
+                "USER_SESSIONS — Automatically create or reuse a separate harness session per named user");
+        int selected = selectNumbered(reader, "Select a channel type:", labels);
+        if (selected < 0) {
+            throw new Cancelled();
+        }
+        ChannelType type = selected == 1 ? ChannelType.USER_SESSIONS : ChannelType.RESPOND;
+        System.out.println();
+        return type;
+    }
+
     private Map<String, Object> collectSettings(
             LineReader reader,
             ChannelProviderDescriptor provider,
-            ChannelProviderAuthView auth) {
+            ChannelProviderAuthView auth,
+            ChannelType channelType) {
         List<ChannelProviderDescriptor.Field> fields = provider.settings();
         if (fields.isEmpty()) {
             return Map.of();
@@ -361,6 +377,9 @@ public final class ChannelSetupWizard {
         System.out.println(BOLD + "  Connection settings for " + provider.displayName() + RESET);
         System.out.println();
         for (ChannelProviderDescriptor.Field field : fields) {
+            if ("sessionUserNames".equals(field.name()) && channelType != ChannelType.USER_SESSIONS) {
+                continue;
+            }
             Object defaultValue = settingDefault(field, auth);
             String description = field.description() == null ? "" : field.description().trim();
             if (!description.isEmpty()) {
@@ -507,6 +526,7 @@ public final class ChannelSetupWizard {
         System.out.println(GREEN + "  Connection saved!" + RESET);
         System.out.println("  Name:     " + BOLD + connection.name() + RESET);
         System.out.println("  Provider: " + connection.providerId());
+        System.out.println("  Type:     " + connection.channelType());
         System.out.println("  Engine:   " + connection.engine());
         System.out.println("  Agent:    " + connection.agentId());
         if (connection.model() != null) {

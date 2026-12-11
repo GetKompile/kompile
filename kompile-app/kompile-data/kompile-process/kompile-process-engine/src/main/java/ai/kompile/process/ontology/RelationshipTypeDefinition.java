@@ -64,4 +64,8 @@ public class RelationshipTypeDefinition {
      * OWL-RL reasoner computes their transitive closure — the basis for has-a navigation.
      */
     private boolean transitive;
+    /** Governance and expert-certification metadata for this relationship. */
+    private CertificationMetadata certification;
+    /** Physical join / semantic foreign-key verification evidence. */
+    private JoinEvidence joinEvidence;
 }

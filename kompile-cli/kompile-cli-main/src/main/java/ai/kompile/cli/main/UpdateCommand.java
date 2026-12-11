@@ -18,6 +18,8 @@ package ai.kompile.cli.main;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.auth.CredentialStore;
+import ai.kompile.cli.main.auth.GitHubCredentials;
 import ai.kompile.cli.main.util.OSResolver;
 import ai.kompile.utils.NativeImageInfo;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -796,7 +798,9 @@ public final class UpdateCommand implements Callable<Integer> {
 
         private final HttpClient client;
         private final Duration requestTimeout;
-        private final String githubToken;
+        private final Map<String, String> environment;
+        private String githubToken;
+        private boolean githubTokenResolved;
 
         JdkTransport() {
             this(System.getenv());
@@ -812,18 +816,43 @@ public final class UpdateCommand implements Callable<Integer> {
                     .connectTimeout(connectTimeout != null ? connectTimeout : DEFAULT_CONNECT_TIMEOUT)
                     .build();
             this.requestTimeout = requestTimeout != null ? requestTimeout : DEFAULT_REQUEST_TIMEOUT;
-            this.githubToken = githubToken(environment);
+            this.environment = environment == null ? Map.of() : Map.copyOf(environment);
         }
 
+        /** Environment-only resolution (no stored credential); kept for callers without a store. */
         static String githubToken(Map<String, String> environment) {
-            if (environment == null) return null;
-            return firstNonBlank(environment.get("GITHUB_TOKEN"), environment.get("GH_TOKEN"));
+            try {
+                return githubToken(null, environment);
+            } catch (IOException impossible) {
+                // Only a store read can fail, and no store is consulted here.
+                return null;
+            }
+        }
+
+        /** The stored {@code github} credential first, then GITHUB_TOKEN / GH_TOKEN. */
+        static String githubToken(CredentialStore store, Map<String, String> environment) throws IOException {
+            Map<String, String> env = environment == null ? Map.of() : environment;
+            return GitHubCredentials.resolve(store, null, env::get)
+                    .map(GitHubCredentials.Token::value)
+                    .orElse(null);
+        }
+
+        /** Resolved on the first GitHub API request so other commands never read the credential store. */
+        private synchronized String githubToken() throws IOException {
+            if (!githubTokenResolved) {
+                githubToken = githubToken(CredentialStore.create(), environment);
+                githubTokenResolved = true;
+            }
+            return githubToken;
+        }
+
+        static boolean targetsGithubApi(URI uri) {
+            return "https".equalsIgnoreCase(uri.getScheme())
+                    && "api.github.com".equalsIgnoreCase(uri.getHost());
         }
 
         static boolean shouldAttachGithubAuth(URI uri, String token) {
-            return token != null && !token.isBlank()
-                    && "https".equalsIgnoreCase(uri.getScheme())
-                    && "api.github.com".equalsIgnoreCase(uri.getHost());
+            return token != null && !token.isBlank() && targetsGithubApi(uri);
         }
 
         @Override
@@ -833,8 +862,9 @@ public final class UpdateCommand implements Callable<Integer> {
                     .header("Accept", "application/vnd.github+json")
                     .header("User-Agent", "kompile-update")
                     .GET();
-            if (shouldAttachGithubAuth(uri, githubToken)) {
-                builder.header("Authorization", "Bearer " + githubToken);
+            String token = targetsGithubApi(uri) ? githubToken() : null;
+            if (shouldAttachGithubAuth(uri, token)) {
+                builder.header("Authorization", "Bearer " + token);
             }
             HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
             int status = response.statusCode();
@@ -842,7 +872,8 @@ public final class UpdateCommand implements Callable<Integer> {
                 if ("api.github.com".equalsIgnoreCase(uri.getHost())) {
                     if (status == 403 || status == 429) {
                         throw new IOException("GitHub API rate limit or authorization error (HTTP " + status
-                                + "); set GH_TOKEN or GITHUB_TOKEN and retry");
+                                + "); add a GitHub token (`kompile auth login github --stdin`) "
+                                + "or set GH_TOKEN / GITHUB_TOKEN and retry");
                     }
                     if (status == 404 && uri.getPath() != null && uri.getPath().contains("/releases/tags/")) {
                         throw new IOException("release tag not found on GitHub: " + uri);

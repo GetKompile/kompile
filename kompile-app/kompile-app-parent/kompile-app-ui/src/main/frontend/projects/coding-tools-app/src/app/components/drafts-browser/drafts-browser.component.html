@@ -198,7 +198,7 @@
           </button>
           <button type="button"
                   class="tree-item"
-                  *ngFor="let f of detail.files"
+                  *ngFor="let f of detail.files; trackBy: trackByFilePath"
                   [class.selected]="selectedFilePath === f.path"
                   (click)="selectedFilePath = selectedFilePath === f.path ? null : f.path">
             <span class="tree-name">{{ f.path }}</span>
@@ -208,7 +208,7 @@
 
         <section class="draft-diffs-col">
           <app-pr-diff-viewer
-            *ngFor="let f of visibleFiles"
+            *ngFor="let f of visibleFiles; let idx = index; trackBy: trackByFilePath"
             [filePath]="f.path"
             [displayPath]="f.path"
             [changeType]="f.changeType"
@@ -218,6 +218,7 @@
             [linesAdded]="f.linesAdded"
             [linesRemoved]="f.linesRemoved"
             [viewMode]="viewMode"
+            [collapsed]="!selectedFilePath && idx >= 6"
             [viewed]="isFileViewed(f.path)"
             [reviewEnabled]="true"
             [comments]="commentsForFile(f.path)"

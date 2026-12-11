@@ -159,6 +159,14 @@ public final class DraftStore implements AutoCloseable {
                               DraftAuthor author, Instant time, String status, List<FileChange> changes,
                               DraftAuthor revertedBy, String revertCommit) {}
 
+    /**
+     * An apply as listings show it: the {@link ApplyRecord} metadata and the paths it wrote, without
+     * any file content. Read by {@link #applyEntries(String)}; use {@link #readApply(String)} for content.
+     */
+    public record ApplyEntry(String applyId, String commitId, String draftId, String draftCommit, int revision,
+                             DraftAuthor author, Instant time, String status, List<String> paths,
+                             DraftAuthor revertedBy, String revertCommit) {}
+
     /** Outcome of a rebase: a new revision, nothing to do, or per-file conflicts (nothing committed). */
     public record RebaseResult(DraftRevision revision, List<String> mergedPaths, Map<String, String> conflicts) {
         public boolean hasConflicts() { return !conflicts.isEmpty(); }
@@ -570,7 +578,7 @@ public final class DraftStore implements AutoCloseable {
                         effectiveStatus(status, commit.name(), apply),
                         parseInt(trailers.get("Revision")), commit.name(), author(trailers),
                         Instant.ofEpochSecond(commit.getCommitTime()),
-                        workPaths(commit, walk),
+                        treePaths(commit, walk, WORK),
                         apply == null ? null : apply.applyId(),
                         STATUS_SUPERSEDED.equals(status) ? trailers.get("Superseded-By") : null));
             }
@@ -580,21 +588,57 @@ public final class DraftStore implements AutoCloseable {
     }
 
     /**
-     * Paths under {@code work/} of a revision, without opening a single blob. A listing row needs
-     * only the path set; inflating every base and work blob of every draft is what made
+     * Paths under {@code prefix} ({@code work/}, {@code after/}) of a commit, without opening a single
+     * blob. A listing row needs only the path set; inflating every blob of every draft is what made
      * {@code draft action=list} take minutes on a store with a hundred large drafts.
      */
-    private static List<String> workPaths(RevCommit commit, RevWalk walk) throws IOException {
+    private static List<String> treePaths(RevCommit commit, RevWalk walk, String prefix) throws IOException {
         List<String> paths = new ArrayList<>();
         try (TreeWalk tree = new TreeWalk(walk.getObjectReader())) {
             tree.addTree(commit.getTree());
             tree.setRecursive(true);
             while (tree.next()) {
                 String path = tree.getPathString();
-                if (path.startsWith(WORK)) paths.add(path.substring(WORK.length()));
+                if (path.startsWith(prefix)) paths.add(path.substring(prefix.length()));
             }
         }
         return List.copyOf(paths);
+    }
+
+    /**
+     * Applies of one draft, or of every draft when {@code draftId} is null, newest first, with the
+     * paths each wrote (the same paths as {@link ApplyRecord#changes()}). Reads commit metadata and
+     * tree paths only: {@link #applies()} inflates every before/after blob, which on a store with a
+     * thousand applies costs seconds to minutes when a listing needs only paths.
+     */
+    public List<ApplyEntry> applyEntries(String draftId) throws IOException {
+        List<ApplyEntry> entries = new ArrayList<>();
+        try (RevWalk walk = new RevWalk(repo)) {
+            for (Ref ref : repo.getRefDatabase().getRefsByPrefix(APPLY_REFS)) {
+                RevCommit head = walk.parseCommit(ref.getObjectId());
+                Map<String, String> headTrailers = trailers(head);
+                boolean reverted = STATUS_REVERTED.equals(headTrailers.get("Status"));
+                RevCommit applyCommit = reverted ? walk.parseCommit(head.getParent(0)) : head;
+                Map<String, String> trailers = trailers(applyCommit);
+                if (draftId != null && !draftId.equals(trailers.get("Draft"))) continue;
+                entries.add(new ApplyEntry(ref.getName().substring(APPLY_REFS.length()), applyCommit.name(),
+                        trailers.get("Draft"), trailers.get("Draft-Commit"), parseInt(trailers.get("Revision")),
+                        author(trailers), Instant.ofEpochSecond(applyCommit.getCommitTime()),
+                        reverted ? STATUS_REVERTED : STATUS_APPLIED, treePaths(applyCommit, walk, AFTER),
+                        reverted ? author(headTrailers) : null, reverted ? head.name() : null));
+            }
+        }
+        entries.sort(Comparator.comparing(ApplyEntry::time).reversed());
+        return entries;
+    }
+
+    /** How many applies each draft has (draft id to count), from commit metadata alone. */
+    public Map<String, Integer> applyCounts() throws IOException {
+        Map<String, Integer> counts = new HashMap<>();
+        for (ApplySummary apply : applySummaries()) {
+            if (apply.draftId() != null) counts.merge(apply.draftId(), 1, Integer::sum);
+        }
+        return counts;
     }
 
     /** Every apply record, newest first, with full before/after content (for audit and revert). */

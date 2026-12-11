@@ -16,6 +16,7 @@ import ai.kompile.channel.api.ChannelProviderDescriptor;
 import ai.kompile.channel.api.ChannelProviderAuthView;
 import ai.kompile.channel.api.ChannelTestRequest;
 import ai.kompile.channel.api.ChannelTestResult;
+import ai.kompile.channel.api.ChannelType;
 import ai.kompile.channel.api.TelegramDiagnosticsView;
 import ai.kompile.channel.api.TelegramPairingApprovalRequest;
 import ai.kompile.channel.api.TelegramPairingStartView;
@@ -184,7 +185,8 @@ public final class ChannelIntegrationService {
                 settings,
                 encrypt(request.secrets()),
                 now,
-                now);
+                now,
+                request.channelType());
         validateOAuthBinding(connection);
         resolveCredentials(connection, request.secrets());
         store.save(connection);
@@ -224,7 +226,8 @@ public final class ChannelIntegrationService {
                 settings,
                 encryptedSecrets,
                 current.createdAt(),
-                Instant.now());
+                Instant.now(),
+                update.channelType() == null ? current.channelType() : update.channelType());
         validateAgent(replacement.engine(), replacement.agentId());
         validateModel(replacement.engine(), replacement.model());
         validateOAuthBinding(replacement);
@@ -521,7 +524,8 @@ public final class ChannelIntegrationService {
                 connection.encryptedSecrets().keySet(),
                 connection.createdAt(),
                 connection.updatedAt(),
-                error);
+                error,
+                connection.channelType());
     }
 
     private StoredChannelConnection require(String name) {
@@ -535,7 +539,8 @@ public final class ChannelIntegrationService {
         return new StoredChannelConnection(
                 current.id(), current.name(), current.providerId(), current.engine(),
                 current.agentId(), current.model(), enabled,
-                current.settings(), current.encryptedSecrets(), current.createdAt(), Instant.now());
+                current.settings(), current.encryptedSecrets(), current.createdAt(), Instant.now(),
+                current.channelType());
     }
 
     private StoredChannelConnection normalizedForRuntime(StoredChannelConnection connection) {
@@ -545,7 +550,8 @@ public final class ChannelIntegrationService {
                 connection.id(), connection.name(), connection.providerId(), connection.engine(),
                 connection.agentId(), connection.model(), connection.enabled(), settings,
                 connection.encryptedSecrets(),
-                connection.createdAt(), connection.updatedAt());
+                connection.createdAt(), connection.updatedAt(),
+                connection.channelType());
     }
 
     private ChannelCredentialResolver.ResolvedCredentials resolveCredentials(

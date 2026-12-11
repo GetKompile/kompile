@@ -80,7 +80,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     'memories', 'transcripts', 'skills', 'roles',
     'prompts', 'provider-skills', 'agents', 'config', 'extensions'
   ];
-  readonly sourceTypes = ['peer', 'blob-store', 'github-releases', 'local-dir', 'external-harness', 'integration'];
+  readonly sourceTypes = ['peer', 'blob-store', 'github-releases', 'github-repo', 'local-dir', 'external-harness', 'integration'];
+  /** Read-only source types: their mode is fixed and they never take write overrides. */
+  private readonly readOnlyTypes = new Set(['external-harness', 'github-releases', 'github-repo', 'integration']);
+  private readonly githubRepoDefaultComponents = ['memories', 'skills', 'roles', 'prompts', 'agents', 'config'];
   readonly catalogKindOptions = ['all', 'local-runtime', 'backend-libs', 'extension', 'distribution'];
 
   // Source-backed runtimes & extensions catalog panel
@@ -144,6 +147,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   sourceHealthMap: Record<string, any> = {};
   defaultWriteTargets: Record<string, string> = {};
   offlineStorageNotice = '';
+  projectConfigFile = '';
+  projectNotice = '';
   readonly writableOverrideComponents = ['memories', 'transcripts', 'skills', 'roles', 'prompts', 'agents', 'config', 'extensions'];
   blobStores: BlobStoresResponse['stores'] = [];
   blobStoreHealthMap: Record<string, any> = {};
@@ -155,6 +160,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   newMode = 'read-write';
   newPriority = 100;
   newPrefix = '';
+  newCredential = '';
   newComponents: Record<string, boolean> = {
     memories: true, transcripts: true, skills: true, roles: true,
     prompts: true, 'provider-skills': false, agents: true, config: true, extensions: false
@@ -284,6 +290,50 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     });
   }
 
+  /** Project directory sources are scoped to (github-repo sources live in <project>/.kompile). */
+  get projectDirectory(): string {
+    return this.api.projectDirectory;
+  }
+
+  pickProject(): void {
+    if (!this.dialog || this.busy) return;
+    const ref = this.dialog.open<WorkspaceFolderDialogComponent, WorkspaceFolderDialogData, WorkspaceFolderDialogResult>(
+      WorkspaceFolderDialogComponent,
+      {
+        width: '640px',
+        maxWidth: '94vw',
+        data: {
+          mode: 'pick-path',
+          includeHidden: false,
+          initialPath: this.projectDirectory || undefined,
+          title: 'Select Project Directory',
+          subtitle: 'Project-scoped sources (GitHub repositories) are stored in and pulled into <project>/.kompile.',
+          confirmLabel: 'Use Project'
+        }
+      }
+    );
+    ref.afterClosed().subscribe(result => {
+      if (result?.path) this.setProject(result.path);
+    });
+  }
+
+  clearProject(): void {
+    this.setProject('');
+  }
+
+  private setProject(path: string): void {
+    this.api.projectDirectory = path;
+    this.browseSource = 'local';
+    this.browseItems = [];
+    this.selectedItem = null;
+    this.sourceHealthMap = {};
+    this.refreshAll();
+  }
+
+  isReadOnlyType(type: string): boolean {
+    return this.readOnlyTypes.has(type);
+  }
+
   ngOnInit(): void {
     this.refreshAll(false);
     this.configurePolling();
@@ -337,6 +387,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
         this.discovered = (res.discovered || []).filter(d => !d.alreadyAttached && !d.autoDetected);
         this.defaultWriteTargets = res.defaultWriteTargets || {};
         this.offlineStorageNotice = res.offlineStorageNotice || '';
+        this.projectConfigFile = res.projectConfigFile || '';
+        this.projectNotice = res.projectConfigError || res.projectIgnoredNotice || '';
         if (this.browseSource === 'local' && this.sources.length > 0) {
           this.browseSource = this.sources[0].name;
           if (this.sources[0].components?.length > 0 && !this.sources[0].components.includes(this.browseComponent)) {
@@ -448,19 +500,31 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     this.busy = true;
     this.error = '';
     const isGitHub = this.newType === 'github-releases';
+    const isGitHubRepo = this.newType === 'github-repo';
     const isIntegration = this.newType === 'integration';
-    const isReadOnly = isGitHub || isIntegration || this.newType === 'external-harness' || this.newMode === 'read-only';
+    if (isGitHubRepo && !this.projectDirectory) {
+      this.busy = false;
+      this.error = 'GitHub repository sources belong to a project: select a project directory first.';
+      return;
+    }
+    const isReadOnly = this.isReadOnlyType(this.newType) || this.newMode === 'read-only';
     const defaultWrites = isReadOnly
       ? []
       : this.writableOverrideComponents.filter(c => this.newDefaultWriteFor[c]);
+    const components = isGitHub ? ['extensions']
+      : isIntegration ? ['memories']
+      : isGitHubRepo ? (picked.length > 0 ? picked.filter(c => c !== 'transcripts') : this.githubRepoDefaultComponents)
+      : (picked.length > 0 ? picked : ['memories', 'transcripts']);
+    const credential = isGitHubRepo ? this.newCredential.trim() : '';
     this.api.addSource({
       name: this.newName.trim(),
       type: this.newType,
       ref: this.newRef.trim(),
-      mode: isGitHub || isIntegration ? 'read-only' : this.newMode,
-      components: isGitHub ? ['extensions'] : (isIntegration ? ['memories'] : (picked.length > 0 ? picked : ['memories', 'transcripts'])),
+      mode: isGitHub || isGitHubRepo || isIntegration ? 'read-only' : this.newMode,
+      components: components.length > 0 ? components : this.githubRepoDefaultComponents,
       priority: this.newPriority,
       prefix: this.newPrefix.trim() || undefined,
+      ...(credential ? { credential } : {}),
       ...(defaultWrites.length > 0 ? { defaultWriteFor: defaultWrites } : {})
     }).pipe(finalize(() => this.busy = false)).subscribe({
       next: res => {
@@ -468,6 +532,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
         this.newName = '';
         this.newRef = '';
         this.newPrefix = '';
+        this.newCredential = '';
         for (const c of this.writableOverrideComponents) this.newDefaultWriteFor[c] = false;
         this.refreshAll();
       },
@@ -476,8 +541,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   }
 
   canOverrideWrites(src: HarnessSourceEntry): boolean {
-    return src.enabled && src.mode !== 'read-only'
-      && src.type !== 'external-harness' && src.type !== 'github-releases' && src.type !== 'integration';
+    return src.enabled && src.mode !== 'read-only' && !this.isReadOnlyType(src.type);
   }
 
   isDefaultWriteTarget(src: HarnessSourceEntry, component: string): boolean {

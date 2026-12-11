@@ -58,6 +58,7 @@ import ai.kompile.cli.main.models.LocalModelsCommand;
 import ai.kompile.cli.main.onboarding.ExplainCommand;
 import ai.kompile.cli.main.onboarding.OnboardCommand;
 import ai.kompile.cli.main.sources.SourcesCommand;
+import ai.kompile.cli.main.github.GitHubCommand;
 import ai.kompile.cli.main.pipeline.PipelineMain;
 import ai.kompile.cli.main.project.ProjectCommand;
 import ai.kompile.cli.main.run.RunCommand;
@@ -92,6 +93,7 @@ import java.util.concurrent.Callable;
                 ExplainCommand.class,
                 OnboardCommand.class,
                 SourcesCommand.class,
+                GitHubCommand.class,
                 ConfigureCommand.class,
                 ConfigMain.class,
                 AuthCommand.class,

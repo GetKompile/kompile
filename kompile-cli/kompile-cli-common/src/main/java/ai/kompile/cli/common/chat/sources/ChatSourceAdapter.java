@@ -59,6 +59,22 @@ public interface ChatSourceAdapter {
     }
 
     /**
+     * List up to {@code limit} sessions relevant to a working directory (newest first).
+     * Negative {@code limit} means unbounded. Adapters with large stores should override this
+     * to stop scanning as soon as {@code limit} matching sessions have been collected.
+     */
+    default List<ChatSessionSummary> list(Path workingDirectory, int limit) throws IOException {
+        if (limit == 0) {
+            return List.of();
+        }
+        List<ChatSessionSummary> sessions = list(workingDirectory);
+        if (limit < 0 || sessions.size() <= limit) {
+            return sessions;
+        }
+        return sessions.subList(0, limit);
+    }
+
+    /**
      * Whether {@link #list(Path)} already applies the provider's native local scope.
      *
      * <p>Most adapters still rely on the caller's exact-directory safety filter. Providers

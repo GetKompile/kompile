@@ -161,6 +161,13 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
     }
 
     @Override
+    public List<ChatSessionSummary> list(Path workingDirectory, int limit) throws IOException {
+        return listInternal(limit, workingDirectory == null
+                ? null
+                : workingDirectory.toAbsolutePath().normalize());
+    }
+
+    @Override
     public boolean isWorkingDirectoryScopeAuthoritative() {
         return true;
     }
@@ -206,7 +213,8 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
                 sql += " LIMIT ?";
             }
 
-            Map<String, SessionMetadata> metaBySession = readLatestMetadataBatch(conn);
+            record RawSessionRow(String id, String title, String dir, long modified, int count) { }
+            List<RawSessionRow> rows = new ArrayList<>();
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 int parameter = 1;
                 if (workingDirectory != null && projectScoped) {
@@ -221,27 +229,35 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
                         if (filterDirectoryInJava && !ChatAdapterSupport.pathsEqual(dir, workingDirectory)) {
                             continue;
                         }
-                        String sid = rs.getString("id");
-                        String title = rs.getString("title");
-                        long modified = rs.getLong("time_updated");
-                        int count = rs.getInt("mc");
-                        SessionMetadata meta = metaBySession.get(sid);
-                        out.add(new ChatSessionSummary(
-                                sid,
-                                id(),
-                                title == null || title.isBlank() ? "(opencode)" : title,
-                                id(),
-                                count,
-                                modified,
+                        rows.add(new RawSessionRow(
+                                rs.getString("id"),
+                                rs.getString("title"),
                                 dir,
-                                meta == null ? null : meta.model(),
-                                meta == null ? null : meta.provider(),
-                                meta == null ? null : meta.thinkingLevel()));
-                        if (filterDirectoryInJava && limit >= 0 && out.size() >= limit) {
+                                rs.getLong("time_updated"),
+                                rs.getInt("mc")));
+                        if (filterDirectoryInJava && limit >= 0 && rows.size() >= limit) {
                             break;
                         }
                     }
                 }
+            }
+            // Hydrate latest model/provider metadata ONLY for the selected sessions rather than
+            // full-table-scanning the entire message table (which can be multi-GB on active boxes).
+            Map<String, SessionMetadata> metaBySession = readLatestMetadataForSessions(
+                    conn, rows.stream().map(RawSessionRow::id).toList());
+            for (RawSessionRow row : rows) {
+                SessionMetadata meta = metaBySession.get(row.id());
+                out.add(new ChatSessionSummary(
+                        row.id(),
+                        id(),
+                        row.title() == null || row.title().isBlank() ? "(opencode)" : row.title(),
+                        id(),
+                        row.count(),
+                        row.modified(),
+                        row.dir(),
+                        meta == null ? null : meta.model(),
+                        meta == null ? null : meta.provider(),
+                        meta == null ? null : meta.thinkingLevel()));
             }
         } catch (SQLException e) {
             throw new IOException("Failed to list OpenCode sessions: " + e.getMessage(), e);
@@ -350,32 +366,42 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
         }
     }
 
-    private static Map<String, SessionMetadata> readLatestMetadataBatch(Connection conn) {
+    private static final int MAX_METADATA_HYDRATE_SESSIONS = 200;
+
+    private static Map<String, SessionMetadata> readLatestMetadataForSessions(
+            Connection conn, List<String> sessionIds) {
         Map<String, SessionMetadata> out = new LinkedHashMap<>();
+        if (sessionIds == null || sessionIds.isEmpty()) {
+            return out;
+        }
         try {
-            if (tableExists(conn, LEGACY_MESSAGE_TABLE)) {
-                String sql = "SELECT session_id, data FROM message ORDER BY time_created DESC, id DESC";
-                try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-                    while (rs.next()) {
-                        String sid = rs.getString("session_id");
-                        if (sid == null || out.containsKey(sid)) continue;
-                        SessionMetadata parsed = parseMessageMetadata(rs.getString("data"));
-                        if (parsed != null && !parsed.isEmpty()) {
-                            out.put(sid, parsed);
-                        }
-                    }
-                }
+            boolean hasLegacy = tableExists(conn, LEGACY_MESSAGE_TABLE);
+            boolean hasSessionMsg = tableExists(conn, SESSION_MESSAGE_TABLE);
+            if (!hasLegacy && !hasSessionMsg) {
+                return out;
             }
-            if (out.isEmpty() && tableExists(conn, SESSION_MESSAGE_TABLE)) {
-                String sql = "SELECT session_id, data FROM session_messages ORDER BY time_created DESC, id DESC";
-                try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-                    while (rs.next()) {
-                        String sid = rs.getString("session_id");
-                        if (sid == null || out.containsKey(sid)) continue;
-                        SessionMetadata parsed = parseMessageMetadata(rs.getString("data"));
-                        if (parsed != null && !parsed.isEmpty()) {
-                            out.put(sid, parsed);
-                        }
+            int hydrated = 0;
+            try (PreparedStatement legacyPs = hasLegacy
+                    ? conn.prepareStatement(
+                            "SELECT data FROM message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 10")
+                    : null;
+                 PreparedStatement sessionMsgPs = hasSessionMsg
+                    ? conn.prepareStatement(
+                            "SELECT data FROM session_message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 10")
+                    : null) {
+                for (String sid : sessionIds) {
+                    if (sid == null || sid.isBlank() || out.containsKey(sid)) {
+                        continue;
+                    }
+                    if (++hydrated > MAX_METADATA_HYDRATE_SESSIONS) {
+                        break;
+                    }
+                    SessionMetadata parsed = queryLatestMetadata(legacyPs, sid);
+                    if (parsed == null) {
+                        parsed = queryLatestMetadata(sessionMsgPs, sid);
+                    }
+                    if (parsed != null && !parsed.isEmpty()) {
+                        out.put(sid, parsed);
                     }
                 }
             }
@@ -383,6 +409,22 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
             // Best-effort metadata hydration.
         }
         return out;
+    }
+
+    private static SessionMetadata queryLatestMetadata(PreparedStatement ps, String sessionId) throws SQLException {
+        if (ps == null) {
+            return null;
+        }
+        ps.setString(1, sessionId);
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                SessionMetadata parsed = parseMessageMetadata(rs.getString("data"));
+                if (parsed != null && !parsed.isEmpty()) {
+                    return parsed;
+                }
+            }
+        }
+        return null;
     }
 
     private static SessionMetadata readSessionMetadata(Connection conn, String sessionId) throws SQLException {
@@ -401,7 +443,7 @@ public class OpenCodeAdapter implements ChatSourceAdapter {
             }
         }
         if (tableExists(conn, SESSION_MESSAGE_TABLE)) {
-            String sql = "SELECT data FROM session_messages WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 20";
+            String sql = "SELECT data FROM session_message WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT 20";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, sessionId);
                 try (ResultSet rs = ps.executeQuery()) {

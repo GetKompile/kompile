@@ -62,7 +62,9 @@ class IntegrationsToolTest {
 
         JsonNode parsed = MAPPER.readTree(output);
         assertEquals(6, parsed.path("oauthIntegrations").size());
-        assertEquals(2, parsed.path("tokenIntegrations").size());
+        assertEquals(3, parsed.path("tokenIntegrations").size());
+        assertEquals("github", parsed.path("tokenIntegrations").get(2).path("provider").asText());
+        assertFalse(parsed.path("tokenIntegrations").get(2).path("connected").asBoolean());
         assertEquals(1, parsed.path("obsidianVaults").size());
         assertEquals(1, parsed.path("erpConnections").size());
         assertFalse(parsed.path("noteSyncServer").path("reachable").asBoolean());

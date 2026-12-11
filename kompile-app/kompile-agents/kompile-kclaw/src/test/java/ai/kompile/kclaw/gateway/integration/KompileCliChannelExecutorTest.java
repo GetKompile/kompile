@@ -5,17 +5,23 @@
  */
 package ai.kompile.kclaw.gateway.integration;
 
+import ai.kompile.channel.api.ChannelType;
 import ai.kompile.gateway.core.model.AgentRequest;
 import ai.kompile.gateway.core.service.SessionService;
 import ai.kompile.kclaw.task.KompileCliRunner;
 import ai.kompile.react.model.ReActMessage;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -26,6 +32,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class KompileCliChannelExecutorTest {
+
+    @TempDir
+    Path tempDir;
 
     @Test
     void rendersPersistedHistoryAndPassesModelAgentAndSessionOptions() {
@@ -59,5 +68,36 @@ class KompileCliChannelExecutorTest {
         assertTrue(options.getValue().resume());
         assertTrue(response.isSuccess());
         verify(sessions, times(2)).appendMessage(eq("slack:U1"), any(ReActMessage.class));
+    }
+
+    @Test
+    void userSessionsChannelCreatesAndReusesNamedHarnessSession() throws Exception {
+        KompileCliRunner runner = mock(KompileCliRunner.class);
+        SessionService sessions = mock(SessionService.class);
+        when(sessions.loadSession("slack-team:user:alice")).thenReturn(List.of());
+        when(runner.runWithOptions(any(), any(KompileCliRunner.RunOptions.class)))
+                .thenReturn(new KompileCliRunner.Result(true, "hello alice", null));
+
+        KompileCliChannelExecutor executor = new KompileCliChannelExecutor(runner, sessions, tempDir);
+        var response = executor.execute(AgentRequest.builder()
+                .agentId("coder")
+                .sessionKey("slack-team:user:alice")
+                .message("check build")
+                .metadata(Map.of(
+                        "connectionName", "slack-team",
+                        "channelType", ChannelType.USER_SESSIONS.name(),
+                        "userId", "U42",
+                        "userName", "alice"))
+                .build());
+
+        assertTrue(response.isSuccess());
+        ArgumentCaptor<KompileCliRunner.RunOptions> options =
+                ArgumentCaptor.forClass(KompileCliRunner.RunOptions.class);
+        verify(runner).runWithOptions(eq("[slack-team:alice] check build"), options.capture());
+        assertEquals("channel-slack-team-alice", options.getValue().sessionId());
+        assertFalse(options.getValue().resume());
+        Path titleFile = tempDir.resolve("channel-slack-team-alice.txt.title");
+        assertTrue(Files.isRegularFile(titleFile));
+        assertEquals("alice (slack-team)", Files.readString(titleFile, StandardCharsets.UTF_8).trim());
     }
 }

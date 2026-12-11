@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.insights;
 
+import ai.kompile.cli.common.ChatWorkspaceStore;
+import ai.kompile.cli.common.gc.KnownProjects;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -126,6 +128,45 @@ class DiskInsightsTest {
                 InsightsQuery.parse("disk", "disk usage for harnesses", List.of(), NOW, ZoneOffset.UTC, 7));
         assertTrue(subject.getHeadline().contains("harnesses"), subject.getHeadline());
         assertTrue(subject.getText().contains("gemini-cli"), subject.getText());
+    }
+
+    @Test
+    void reportsEveryKnownProjectStoreButNeverCountsTheHomeAsAProject(@TempDir Path root) throws Exception {
+        Path kompileHome = root.resolve("user/.kompile");
+        Path current = root.resolve("work/current");
+        Path registered = root.resolve("work/registered");
+        writeFile(kompileHome.resolve("cache/dsp/plan.bin"), 100);
+        writeFile(current.resolve(".kompile/drafts.git/objects/pack.bin"), 5000);
+        writeFile(registered.resolve(".kompile/code-reviews/review-1.json"), 3000);
+        writeFile(registered.resolve(".kompile/cache/github/blob.bin"), 7000);
+        Files.createDirectories(root.resolve("work/no-store"));
+        ChatWorkspaceStore workspace = new ChatWorkspaceStore(kompileHome.resolve(KnownProjects.WORKSPACE_FILE));
+        // The user home's .kompile IS the Kompile home: it must not be listed as a project store too.
+        workspace.register(root.resolve("user"));
+        workspace.register(registered);
+        workspace.register(root.resolve("work/no-store"));
+
+        DiskInsights insights = new DiskInsights(kompileHome, null, current, InsightsConfig.defaults());
+        InsightReport overall = insights.report(
+                InsightsQuery.parse("disk", "disk usage", List.of(), NOW, ZoneOffset.UTC, 7));
+        String text = overall.getText();
+        assertTrue(text.contains("Project .kompile stores (2 known projects"), text);
+        assertTrue(text.contains(registered.toRealPath().resolve(".kompile").toString()), text);
+        assertTrue(text.contains(current.toRealPath().resolve(".kompile").toString()), text);
+        assertTrue(text.contains("drafts.git") && text.contains("code-reviews"), text);
+        assertFalse(text.contains(root.resolve("work/no-store").toString()), text);
+        assertTrue(text.contains("--all-projects"), "the section says how gc reaches the other projects: " + text);
+        assertTrue(overall.getHeadline().contains("in 2 project stores"), overall.getHeadline());
+        assertTrue(text.indexOf(registered.toRealPath().toString()) < text.indexOf(current.toRealPath().toString()),
+                "project stores are listed largest first: " + text);
+
+        InsightReport subject = insights.report(
+                InsightsQuery.parse("disk", "disk usage for \"projects\"", List.of(), NOW, ZoneOffset.UTC, 7));
+        assertTrue(subject.getHeadline().startsWith("Disk: 2 project stores"), subject.getHeadline());
+        assertFalse(subject.getText().contains("by directory"), subject.getText());
+
+        String panel = insights.panelLine(InsightsQuery.session("panel", NOW, ZoneOffset.UTC)).text();
+        assertTrue(panel.contains("projects ") && panel.contains("(2)"), panel);
     }
 
     private static void writeFile(Path file, long size) throws IOException {

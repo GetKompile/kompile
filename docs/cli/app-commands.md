@@ -115,3 +115,35 @@ kompile app schedule create --cron="0 0 * * *" --type=crawl
 kompile app schedule list
 kompile app schedule delete --id=<id>
 ```
+
+## Ontology
+
+Inspect, certify, exchange, and derive domain ontologies against a running Contextual Intelligence (`:8083`) or Admin (`:8080`) server:
+
+```bash
+# List stored ontology schemas
+kompile app ontology list
+
+# Readiness & semantic glossary exploration
+kompile app ontology readiness --fact-sheet=1
+kompile app ontology terms --fact-sheet=1 --query="customer"
+kompile app ontology describe Customer --fact-sheet=1
+kompile app ontology path Order Region --fact-sheet=1
+
+# Fast answerability pre-flight before running expensive queries
+kompile app ontology check-answerable "What was revenue by customer in Pennsylvania?" --fact-sheet=1
+
+# Expert certification (ENTITY_TYPE, FIELD, RELATIONSHIP, or METRIC)
+kompile app ontology certify sales-v1 --kind=ENTITY_TYPE --target=Order --by=alice --note="Reviewed with finance"
+
+# Portable export / import (ossie, auto_ontology, owl_turtle, json)
+kompile app ontology export sales-v1 --format=ossie --output=sales.ossie.yaml
+kompile app ontology import sales.ossie.yaml --target-id=sales-v1 --dry-run
+kompile app ontology import sales.ossie.yaml --target-id=sales-v1 --replace
+
+# Auto-derive an ontology draft from a SQL database & validate SQL against it
+kompile app ontology derive-sql --jdbc-url="jdbc:postgresql://localhost:5432/sales" --name="Sales SQL" --deny-regex="^tmp_.*"
+kompile app ontology validate-sql sales-v1 "SELECT SUM(o.amount) FROM sales.orders o"
+```
+
+See **[Ontology Governance, Metrics & Interchange](../concepts/ontology-governance-and-interchange.md)** and **[Ontologies, Type Schemas & Fuzzy Types](../concepts/ontologies-and-type-schemas.md)** for full details on certification, field profiles, conflict detection, and offline `.kgraph` MCP actions.

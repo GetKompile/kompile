@@ -9,13 +9,20 @@
  */
 package ai.kompile.app.codingtools;
 
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -31,12 +38,43 @@ import static org.junit.jupiter.api.Assertions.*;
 )
 class CodingToolsApplicationTest {
 
+    private static final String PREVIOUS_HOME = System.getProperty("user.home");
+    private static final String PREVIOUS_DATA_DIR = System.getProperty("kompile.data.dir");
+
+    static {
+        // The smoke test must never read the developer's real state: ~/.kompile (diff index, legacy
+        // reviews), agent chat histories under the home directory, or the drafts of every project the
+        // real diff index knows. Against real data the drafts listing alone took 11-65 s. Both
+        // properties are set before Spring starts, because the services resolve paths at construction.
+        try {
+            Path root = Files.createTempDirectory("kompile-coding-tools-smoke");
+            System.setProperty("user.home", Files.createDirectories(root.resolve("home")).toString());
+            System.setProperty("kompile.data.dir", Files.createDirectories(root.resolve("project")).toString());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @AfterAll
+    static void restoreProperties() {
+        restore("user.home", PREVIOUS_HOME);
+        restore("kompile.data.dir", PREVIOUS_DATA_DIR);
+    }
+
+    private static void restore(String key, String previous) {
+        if (previous == null) {
+            System.clearProperty(key);
+        } else {
+            System.setProperty(key, previous);
+        }
+    }
+
     @Autowired
     private TestRestTemplate restTemplate;
 
     @Test
     @SuppressWarnings("rawtypes")
-    void servesSpaAndCodingToolsEndpoints() {
+    void servesSpaAndCodingToolsEndpoints(@TempDir Path project) {
         ResponseEntity<String> index = restTemplate.getForEntity("/", String.class);
         assertEquals(HttpStatus.OK, index.getStatusCode());
         assertNotNull(index.getBody());
@@ -54,9 +92,11 @@ class CodingToolsApplicationTest {
         ResponseEntity<Map> stats = restTemplate.getForEntity("/api/diff-index/stats", Map.class);
         assertEquals(HttpStatus.OK, stats.getStatusCode());
         assertNotNull(stats.getBody());
+        assertEquals(0, stats.getBody().get("totalEntries"), "the diff index lives under the temporary home");
 
-        ResponseEntity<String> drafts = restTemplate.getForEntity("/api/drafts", String.class);
+        ResponseEntity<List> drafts = restTemplate.getForEntity("/api/drafts", List.class);
         assertEquals(HttpStatus.OK, drafts.getStatusCode());
+        assertEquals(List.of(), drafts.getBody(), "no real project's drafts are listed");
 
         ResponseEntity<String> conversations = restTemplate.getForEntity("/api/coding/conversations", String.class);
         assertEquals(HttpStatus.OK, conversations.getStatusCode());
@@ -79,8 +119,20 @@ class CodingToolsApplicationTest {
         ResponseEntity<String> scriptRegistry = restTemplate.getForEntity("/api/coding/scripts/registry", String.class);
         assertEquals(HttpStatus.OK, scriptRegistry.getStatusCode());
 
-        ResponseEntity<Map> review = restTemplate.getForEntity("/api/code-reviews/session/smoke-test", Map.class);
+        ResponseEntity<Map> review = restTemplate.getForEntity(
+                "/api/code-reviews/session/smoke-test?projectDirectory={project}", Map.class, project.toString());
         assertEquals(HttpStatus.OK, review.getStatusCode());
         assertEquals("OPEN", review.getBody().get("status"));
+        assertEquals(project.toString(), review.getBody().get("projectDirectory"));
+
+        ResponseEntity<Map> noProject = restTemplate.getForEntity("/api/code-reviews/session/smoke-test", Map.class);
+        assertEquals(HttpStatus.BAD_REQUEST, noProject.getStatusCode(),
+                "reviews live under <project>/.kompile; a request without a project is refused");
+        assertTrue(String.valueOf(noProject.getBody().get("error")).contains("projectDirectory is required"));
+
+        ResponseEntity<Map> githubPulls = restTemplate.getForEntity(
+                "/api/code-reviews/github?projectDirectory={project}", Map.class, project.toString());
+        assertEquals(HttpStatus.OK, githubPulls.getStatusCode(), "the GitHub PR routes are mounted and wired");
+        assertEquals(List.of(), githubPulls.getBody().get("reviews"));
     }
 }

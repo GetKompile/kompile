@@ -235,24 +235,43 @@ public class CodexAdapter implements ChatSourceAdapter {
 
     @Override
     public List<ChatSessionSummary> list() throws IOException {
-        return listInternal(null, true);
+        return listInternal(null, true, -1);
+    }
+
+    @Override
+    public List<ChatSessionSummary> list(int limit) throws IOException {
+        return listInternal(null, true, limit);
     }
 
     @Override
     public List<ChatSessionSummary> list(Path workingDirectory) throws IOException {
         return listInternal(workingDirectory == null
                 ? null
-                : workingDirectory.toAbsolutePath().normalize(), true);
+                : workingDirectory.toAbsolutePath().normalize(), true, -1);
+    }
+
+    @Override
+    public List<ChatSessionSummary> list(Path workingDirectory, int limit) throws IOException {
+        return listInternal(workingDirectory == null
+                ? null
+                : workingDirectory.toAbsolutePath().normalize(), true, limit);
     }
 
     private List<ChatSessionSummary> listInternal(Path workingDirectory, boolean allowAppServer) throws IOException {
+        return listInternal(workingDirectory, allowAppServer, -1);
+    }
+
+    private List<ChatSessionSummary> listInternal(Path workingDirectory, boolean allowAppServer, int limit) throws IOException {
+        if (limit == 0) {
+            return Collections.emptyList();
+        }
         // The indexed state DB is the same projection the app-server reads, and
         // real stores hold thousands of threads (this machine: 1.1 GB). Spawning
         // `codex app-server` cold for every resume listing costs seconds of
         // paginated subprocess round-trips, so read the indexed threads first
         // and keep the app-server spawn as the fallback for Codex installs
         // without (or with an unreadable) state DB.
-        Optional<List<ChatSessionSummary>> indexed = listIndexedThreads(workingDirectory);
+        Optional<List<ChatSessionSummary>> indexed = listIndexedThreads(workingDirectory, limit);
         if (indexed.isPresent()) {
             return indexed.get();
         }
@@ -260,7 +279,8 @@ public class CodexAdapter implements ChatSourceAdapter {
         if (allowAppServer) {
             Optional<List<ChatSessionSummary>> nativeThreads = listAppServerThreads(workingDirectory);
             if (nativeThreads.isPresent()) {
-                return nativeThreads.get();
+                List<ChatSessionSummary> threads = nativeThreads.get();
+                return limit >= 0 && threads.size() > limit ? new ArrayList<>(threads.subList(0, limit)) : threads;
             }
         }
 
@@ -331,10 +351,13 @@ public class CodexAdapter implements ChatSourceAdapter {
 
         List<ChatSessionSummary> result = new ArrayList<>(summaries.values());
         result.sort(Comparator.comparingLong(ChatSessionSummary::lastModifiedMillis).reversed());
+        if (limit >= 0 && result.size() > limit) {
+            return new ArrayList<>(result.subList(0, limit));
+        }
         return result;
     }
 
-    private Optional<List<ChatSessionSummary>> listIndexedThreads(Path workingDirectory) {
+    private Optional<List<ChatSessionSummary>> listIndexedThreads(Path workingDirectory, int limit) {
         if (!ChatAdapterSupport.sqliteAvailable()) {
             return Optional.empty();
         }
@@ -370,6 +393,7 @@ public class CodexAdapter implements ChatSourceAdapter {
                 try (PreparedStatement statement = connection.prepareStatement(sql);
                      ResultSet rows = statement.executeQuery()) {
                     anyReadable = true;
+                    int matchedInDb = 0;
                     while (rows.next()) {
                         if (!isInteractive(
                                 rows.getString("source"),
@@ -410,6 +434,9 @@ public class CodexAdapter implements ChatSourceAdapter {
                                     provider.isEmpty() ? "openai" : provider,
                                     effort.isEmpty() ? null : effort));
                         }
+                        if (limit >= 0 && ++matchedInDb >= limit) {
+                            break;
+                        }
                     }
                 }
             } catch (SQLException | RuntimeException ignore) {
@@ -421,6 +448,9 @@ public class CodexAdapter implements ChatSourceAdapter {
         }
         List<ChatSessionSummary> out = new ArrayList<>(merged.values());
         out.sort(Comparator.comparingLong(ChatSessionSummary::lastModifiedMillis).reversed());
+        if (limit >= 0 && out.size() > limit) {
+            return Optional.of(new ArrayList<>(out.subList(0, limit)));
+        }
         return Optional.of(out);
     }
 
@@ -578,18 +608,6 @@ public class CodexAdapter implements ChatSourceAdapter {
             s = s.substring("git@".length()).replace(':', '/');
         }
         return s;
-    }
-
-    @Override
-    public List<ChatSessionSummary> list(int limit) throws IOException {
-        if (limit == 0) {
-            return Collections.emptyList();
-        }
-        List<ChatSessionSummary> sessions = list();
-        if (limit < 0 || sessions.size() <= limit) {
-            return sessions;
-        }
-        return new ArrayList<>(sessions.subList(0, limit));
     }
 
     @Override
@@ -1547,7 +1565,7 @@ public class CodexAdapter implements ChatSourceAdapter {
             return appServer.get().stream()
                     .anyMatch(summary -> sessionId.equals(summary.sessionId()));
         }
-        Optional<List<ChatSessionSummary>> indexed = listIndexedThreads(null);
+        Optional<List<ChatSessionSummary>> indexed = listIndexedThreads(null, -1);
         if (indexed.isPresent()) {
             return indexed.get().stream()
                     .anyMatch(summary -> sessionId.equals(summary.sessionId()));

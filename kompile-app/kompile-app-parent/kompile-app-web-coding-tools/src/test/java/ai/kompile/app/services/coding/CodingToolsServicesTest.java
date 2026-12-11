@@ -29,6 +29,8 @@ import ai.kompile.cli.common.chat.sources.ChatTurn;
 import ai.kompile.cli.main.chat.drafts.DraftStore;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftAuthor;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftRevision;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -46,22 +48,24 @@ class CodingToolsServicesTest {
     Path tempDir;
 
     @Test
-    void codeReviewStorePersistsDecisionsViewedFilesAndThreadedComments() {
-        Path reviewDir = tempDir.resolve("reviews");
-        CodeReviewStore store = new CodeReviewStore(reviewDir);
+    void codeReviewStorePersistsDecisionsViewedFilesAndThreadedComments() throws Exception {
+        Path legacyDir = tempDir.resolve("home/.kompile/code-reviews");
+        String repo = Files.createDirectories(tempDir.resolve("repo")).toString();
+        CodeReviewStore store = new CodeReviewStore(legacyDir);
 
-        CodeReview initial = store.getOrEmpty("session", "sess-123");
+        CodeReview initial = store.getOrEmpty(repo, "session", "sess-123");
         assertEquals(CodeReviewStore.STATUS_OPEN, initial.status);
         assertTrue(initial.comments.isEmpty());
+        assertFalse(Files.exists(CodeReviewStore.projectStore(Path.of(repo))), "reading creates nothing");
 
-        store.setFileViewed("session", "sess-123", "src/App.java", true, "/repo");
+        store.setFileViewed(repo, "session", "sess-123", "src/App.java", true);
         CommentInput comment = new CommentInput();
         comment.filePath = "src/App.java";
         comment.side = "new";
         comment.lineNumber = 42;
         comment.author = "alice";
         comment.body = "Please add a null check here.";
-        CodeReview afterComment = store.addComment("session", "sess-123", comment);
+        CodeReview afterComment = store.addComment(repo, "session", "sess-123", comment);
         assertEquals(1, afterComment.comments.size());
         assertEquals(1, afterComment.unresolvedCommentCount());
         String commentId = afterComment.comments.get(0).id;
@@ -70,21 +74,95 @@ class CodingToolsServicesTest {
         reply.author = "bob";
         reply.replyBody = "Done in revision 2.";
         reply.resolved = true;
-        store.updateComment("session", "sess-123", commentId, reply);
+        store.updateComment(repo, "session", "sess-123", commentId, reply);
 
-        CodeReview approved = store.submitDecision("session", "sess-123", "APPROVED", "LGTM!", "alice", "/repo");
+        CodeReview approved = store.submitDecision(repo, "session", "sess-123", "APPROVED", "LGTM!", "alice");
         assertEquals(CodeReviewStore.STATUS_APPROVED, approved.status);
         assertEquals("LGTM!", approved.summary);
+        assertEquals(repo, approved.projectDirectory);
         assertEquals(0, approved.unresolvedCommentCount());
         assertEquals(1, approved.comments.get(0).replies.size());
         assertTrue(approved.viewedFiles.get("src/App.java"));
 
+        try (var files = Files.list(CodeReviewStore.projectStore(Path.of(repo)))) {
+            assertEquals(1, files.filter(p -> p.toString().endsWith(".json")).count(),
+                    "the review is stored under <project>/.kompile/code-reviews");
+        }
+        assertFalse(Files.exists(legacyDir), "nothing is written to the home store");
+
         // Re-open fresh instance from disk to confirm durability
-        CodeReviewStore reloaded = new CodeReviewStore(reviewDir);
-        CodeReview persisted = reloaded.getOrEmpty("session", "sess-123");
+        CodeReviewStore reloaded = new CodeReviewStore(legacyDir);
+        CodeReview persisted = reloaded.getOrEmpty(repo, "session", "sess-123");
         assertEquals(CodeReviewStore.STATUS_APPROVED, persisted.status);
         assertEquals(1, persisted.comments.size());
         assertTrue(persisted.comments.get(0).resolved);
+        assertEquals(1, reloaded.list(repo, null, "approved").size());
+
+        String otherRepo = Files.createDirectories(tempDir.resolve("other-repo")).toString();
+        assertEquals(CodeReviewStore.STATUS_OPEN, reloaded.getOrEmpty(otherRepo, "session", "sess-123").status,
+                "another project does not see this project's review");
+    }
+
+    @Test
+    void codeReviewStoreRequiresAnExistingAbsoluteProjectDirectory() {
+        CodeReviewStore store = new CodeReviewStore(tempDir.resolve("legacy"));
+        CommentInput comment = new CommentInput();
+        comment.body = "hi";
+        IllegalArgumentException missing = assertThrows(IllegalArgumentException.class,
+                () -> store.addComment(null, "session", "s", comment));
+        assertTrue(missing.getMessage().contains("projectDirectory is required"), missing.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> store.getOrEmpty("relative/repo", "session", "s"));
+        assertThrows(IllegalArgumentException.class,
+                () -> store.getOrEmpty(tempDir.resolve("does-not-exist").toString(), "session", "s"));
+        assertThrows(IllegalArgumentException.class, () -> store.list(" ", null, null));
+    }
+
+    @Test
+    void legacyHomeReviewsMoveIntoTheirProjectsAndNeverOverwrite() throws Exception {
+        Path legacyDir = Files.createDirectories(tempDir.resolve("home/.kompile/code-reviews"));
+        Path repoA = Files.createDirectories(tempDir.resolve("repo-a"));
+        Path repoB = Files.createDirectories(tempDir.resolve("repo-b"));
+
+        // Legacy files use the same <type>-<hash>.json names as a project store: build them in a scratch
+        // project, then copy them into the legacy directory with the project each one should record.
+        Path scratch = Files.createDirectories(tempDir.resolve("scratch"));
+        CodeReviewStore writer = new CodeReviewStore(tempDir.resolve("unused"));
+        writer.submitDecision(scratch.toString(), "session", "assigned", "APPROVED", "for A", "alice");
+        writer.submitDecision(scratch.toString(), "draft", "unassigned", "COMMENTED", "no project", "bob");
+        writer.submitDecision(scratch.toString(), "session", "conflict", "APPROVED", "legacy copy", "carol");
+        writer.submitDecision(scratch.toString(), "session", "gone", "APPROVED", "missing project", "dan");
+        ObjectMapper json = new ObjectMapper();
+        try (var files = Files.list(CodeReviewStore.projectStore(scratch))) {
+            for (Path file : files.toList()) {
+                ObjectNode review = (ObjectNode) json.readTree(file.toFile());
+                switch (review.path("targetId").asText()) {
+                    case "assigned", "conflict" -> review.put("projectDirectory", repoA.toString());
+                    case "unassigned" -> review.remove("projectDirectory");
+                    case "gone" -> review.put("projectDirectory", tempDir.resolve("deleted-repo").toString());
+                    default -> fail("unexpected review " + review);
+                }
+                json.writeValue(legacyDir.resolve(file.getFileName()).toFile(), review);
+            }
+        }
+        // repo-a already holds its own review of "conflict": the legacy copy must not replace it.
+        writer.submitDecision(repoA.toString(), "session", "conflict", "CHANGES_REQUESTED", "project copy", "erin");
+
+        CodeReviewStore store = new CodeReviewStore(legacyDir);
+        CodeReview assigned = store.getOrEmpty(repoA.toString(), "session", "assigned");
+        assertEquals("for A", assigned.summary, "a legacy review naming its project moves there");
+        assertEquals("project copy", store.getOrEmpty(repoA.toString(), "session", "conflict").summary);
+
+        CodeReview adopted = store.getOrEmpty(repoB.toString(), "draft", "unassigned");
+        assertEquals("no project", adopted.summary, "a legacy review without a project moves to the asking project");
+        assertEquals(repoB.toString(), adopted.projectDirectory);
+        assertEquals(CodeReviewStore.STATUS_OPEN, store.getOrEmpty(repoB.toString(), "session", "gone").status,
+                "a review recorded for another project is not adopted");
+
+        try (var left = Files.list(legacyDir)) {
+            List<String> remaining = left.map(p -> p.getFileName().toString()).sorted().toList();
+            assertEquals(2, remaining.size(), "only the conflicting and the missing-project reviews stay: " + remaining);
+        }
+        assertEquals(2, store.list(repoA.toString(), "session", null).size());
     }
 
     @Test
@@ -158,6 +236,13 @@ class CodingToolsServicesTest {
         assertNotNull(draftDetail);
         assertEquals(1, draftDetail.files().size());
         assertTrue(draftDetail.files().get(0).unifiedDiff().contains("+  int x = 42;"));
+
+        DraftDetail compactDraft = draftsService.getDraft(draftId, projectDir.toString(), null, false);
+        assertNotNull(compactDraft);
+        assertEquals(1, compactDraft.files().size());
+        assertTrue(compactDraft.files().get(0).unifiedDiff().contains("+  int x = 42;"));
+        assertNull(compactDraft.files().get(0).baseContent(), "includeFullFiles=false omits baseContent when unifiedDiff exists");
+        assertNull(compactDraft.files().get(0).workContent(), "includeFullFiles=false omits workContent when unifiedDiff exists");
 
         // Apply draft and confirm file on disk updates
         Map<String, Object> applied = draftsService.applyDraft(draftId, projectDir.toString(), null, "tester", "conv-alpha");
@@ -447,5 +532,26 @@ class CodingToolsServicesTest {
         assertNull(fileADiff.entries().get(0).getOldString(), "diffOnly hydration strips redundant oldString");
         assertNull(fileADiff.entries().get(0).getNewString(), "diffOnly hydration strips redundant newString");
         assertFalse(fileADiff.combinedTruncated());
+
+        // Compact conversation mode omits duplicated top-level entries and session-constant fields
+        ConversationReviewDetail compact = convService.getConversation("sess-lazy", false, true);
+        assertNotNull(compact);
+        assertTrue(compact.entries().isEmpty(), "compact mode must omit duplicated top-level entries");
+        assertEquals(2, compact.files().size());
+        for (ConversationFileGroup fg : compact.files()) {
+            for (DiffIndexEntry e : fg.entries()) {
+                assertNull(e.getConversationTitle(), "compact mode strips repeated conversationTitle");
+                assertNull(e.getFilePath(), "compact mode strips parent-duplicated filePath");
+            }
+        }
+
+        // Deduplicated file-diff mode keeps combinedUnifiedDiff while omitting duplicated per-entry unifiedDiff
+        ConversationDiffsService.ConversationFileDiff dedupDiff =
+                convService.getConversationFileDiff("sess-lazy", fileA.toString(), false);
+        assertNotNull(dedupDiff);
+        assertTrue(dedupDiff.combinedUnifiedDiff().contains("+new alpha"));
+        assertEquals(1, dedupDiff.entries().size());
+        assertNull(dedupDiff.entries().get(0).getUnifiedDiff(),
+                "includeEntryDiffs=false must omit duplicated entry unifiedDiff");
     }
 }

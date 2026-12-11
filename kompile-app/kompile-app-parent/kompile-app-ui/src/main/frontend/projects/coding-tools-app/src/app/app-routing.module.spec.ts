@@ -13,9 +13,10 @@ import { routes } from './app-routing.module';
 describe('coding-tools-app routing', () => {
   const paths = routes.map(r => r.path);
 
-  it('registers PR reviews, drafts, diff index, builds, script runs, file context, git history, and code explorer routes', () => {
+  it('registers PR reviews, GitHub PRs, drafts, diff index, builds, script runs, file context, git history, and code explorer routes', () => {
     expect(paths).toContain('reviews');
     expect(paths).toContain('reviews/:sessionId');
+    expect(paths).toContain('github');
     expect(paths).toContain('drafts');
     expect(paths).toContain('drafts/:draftId');
     expect(paths).toContain('diffs');

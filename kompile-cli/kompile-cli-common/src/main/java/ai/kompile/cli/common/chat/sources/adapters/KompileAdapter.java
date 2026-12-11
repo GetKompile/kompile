@@ -300,11 +300,14 @@ public class KompileAdapter implements ChatSourceAdapter {
         String safe = ChatAdapterSupport.safeSessionId(sessionId)
                 .orElseThrow(() -> new IOException("Invalid session id"));
         Path file = conversationsDir().resolve(safe + ".txt");
+        String override = KompileTranscriptFormat.readTitleOverride(file);
+        if (override != null) {
+            return override;
+        }
         if (!Files.isRegularFile(file)) {
             return null;
         }
-        String override = KompileTranscriptFormat.readTitleOverride(file);
-        return override != null ? override : KompileTranscriptFormat.readHeader(file).title();
+        return KompileTranscriptFormat.readHeader(file).title();
     }
 
     @Override

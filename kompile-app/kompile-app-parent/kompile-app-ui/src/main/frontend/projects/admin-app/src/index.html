@@ -31,7 +31,8 @@
     window.process = window.process || { env: {}, nextTick: function(fn) { setTimeout(fn, 0); } };
     window.Buffer = window.Buffer || { isBuffer: function() { return false; } };
   </script>
-  <!-- Local fonts: Roboto for UI, Source Code Pro for monospace, Material Icons -->
+  <!-- Local fonts: preload Material Icons immediately so icons render before API/JS work -->
+  <link rel="preload" href="assets/fonts/material-icons.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="assets/fonts/fonts.css">
 </head>
 <body>

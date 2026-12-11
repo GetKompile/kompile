@@ -15,7 +15,8 @@ import { backendUrl } from '@shared/services/base.service';
 import { DiffIndexEntry } from '@shared/services/diff-index.service';
 
 export type ReviewStatus = 'OPEN' | 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED';
-export type ReviewTargetType = 'session' | 'draft' | 'diff';
+export type ReviewTargetType = 'session' | 'draft' | 'diff' | 'github-pr';
+export type GitHubReviewEvent = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
 
 export interface CommentReply {
   id: string;
@@ -37,6 +38,10 @@ export interface ReviewComment {
   createdAt: string;
   updatedAt: string;
   replies: CommentReply[];
+  /** 'github' for a comment imported from the pull request (read-only here apart from resolving). */
+  origin?: string | null;
+  remoteId?: number | null;
+  remoteUrl?: string | null;
 }
 
 export interface ReviewEvent {
@@ -62,6 +67,69 @@ export interface CodeReview {
   viewedFiles: Record<string, boolean>;
   comments: ReviewComment[];
   events: ReviewEvent[];
+  /** Set on github-pr reviews: the linked pull request and what was published to it. */
+  github?: GitHubLink | null;
+}
+
+export interface GitHubLink {
+  repo: string;
+  number: number;
+  title?: string | null;
+  htmlUrl?: string | null;
+  state?: string | null;
+  author?: string | null;
+  baseRef?: string | null;
+  headRef?: string | null;
+  baseSha?: string | null;
+  headSha?: string | null;
+  credential?: string | null;
+  importedAt?: string | null;
+  lastPublishedReviewId?: number | null;
+  lastPublishedAt?: string | null;
+  lastPublishedUrl?: string | null;
+  lastPublishedEvent?: string | null;
+  publishedCommentIds?: string[];
+}
+
+/** One changed file of an imported pull request ({@code patch} is GitHub's unified hunk text). */
+export interface GitHubPullFile {
+  path: string;
+  previousPath?: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch?: string | null;
+  patchAvailable: boolean;
+}
+
+export interface GitHubPullSnapshot {
+  repo: string;
+  number: number;
+  title: string;
+  body?: string | null;
+  state: string;
+  draft?: boolean;
+  merged?: boolean;
+  author?: string | null;
+  htmlUrl: string;
+  baseRef: string;
+  headRef: string;
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  files: GitHubPullFile[];
+  filesTruncated?: boolean;
+  authenticated?: boolean;
+  tokenSource?: string | null;
+}
+
+/** A github-pr review with its imported snapshot (null before the first import). */
+export interface GitHubPullResult {
+  ok: boolean;
+  targetId: string;
+  review: CodeReview;
+  pullRequest: GitHubPullSnapshot | null;
+  published?: { reviewId: number; htmlUrl: string; event: string; commentCount?: number };
 }
 
 export interface ConversationReviewSummary {
@@ -675,10 +743,16 @@ export class CodingToolsService {
     return this.http.get<ConversationReviewSummary[]>(`${backendUrl}/coding/conversations`, { params: p });
   }
 
-  getConversation(sessionId: string, opts?: { includeContent?: boolean }): Observable<ConversationReviewDetail> {
+  getConversation(
+    sessionId: string,
+    opts?: { includeContent?: boolean; compact?: boolean }
+  ): Observable<ConversationReviewDetail> {
     let p = new HttpParams();
     if (opts?.includeContent !== undefined) {
       p = p.set('includeContent', String(opts.includeContent));
+    }
+    if (opts?.compact !== undefined) {
+      p = p.set('compact', String(opts.compact));
     }
     return this.http.get<ConversationReviewDetail>(
       `${backendUrl}/coding/conversations/${encodeURIComponent(sessionId)}`,
@@ -686,8 +760,15 @@ export class CodingToolsService {
     );
   }
 
-  getConversationFileDiff(sessionId: string, filePath: string): Observable<ConversationFileDiff> {
-    const p = new HttpParams().set('filePath', filePath);
+  getConversationFileDiff(
+    sessionId: string,
+    filePath: string,
+    opts?: { includeEntryDiffs?: boolean }
+  ): Observable<ConversationFileDiff> {
+    let p = new HttpParams().set('filePath', filePath);
+    if (opts?.includeEntryDiffs !== undefined) {
+      p = p.set('includeEntryDiffs', String(opts.includeEntryDiffs));
+    }
     return this.http.get<ConversationFileDiff>(
       `${backendUrl}/coding/conversations/${encodeURIComponent(sessionId)}/file-diff`,
       { params: p }
@@ -711,10 +792,18 @@ export class CodingToolsService {
     return this.http.get<DraftCard[]>(`${backendUrl}/drafts`, { params: p });
   }
 
-  getDraft(draftId: string, projectDirectory?: string, commitId?: string): Observable<DraftDetail> {
+  getDraft(
+    draftId: string,
+    projectDirectory?: string,
+    commitId?: string,
+    opts?: { includeFullFiles?: boolean }
+  ): Observable<DraftDetail> {
     let p = new HttpParams();
     if (projectDirectory) p = p.set('projectDirectory', projectDirectory);
     if (commitId) p = p.set('commitId', commitId);
+    if (opts?.includeFullFiles !== undefined) {
+      p = p.set('includeFullFiles', String(opts.includeFullFiles));
+    }
     return this.http.get<DraftDetail>(`${backendUrl}/drafts/${encodeURIComponent(draftId)}`, { params: p });
   }
 
@@ -747,10 +836,17 @@ export class CodingToolsService {
   }
 
   // ── Code Reviews & Inline Comments ─────────────────────────────────────────
+  // Reviews are stored per project in <project>/.kompile/code-reviews, so every call names the
+  // project (sent as the projectDirectory query parameter; the server answers 400 without it).
 
-  getReview(targetType: ReviewTargetType, targetId: string): Observable<CodeReview> {
+  private reviewParams(projectDirectory: string): HttpParams {
+    return new HttpParams().set('projectDirectory', projectDirectory);
+  }
+
+  getReview(targetType: ReviewTargetType, targetId: string, projectDirectory: string): Observable<CodeReview> {
     return this.http.get<CodeReview>(
-      `${backendUrl}/code-reviews/${targetType}/${encodeURIComponent(targetId)}`
+      `${backendUrl}/code-reviews/${targetType}/${encodeURIComponent(targetId)}`,
+      { params: this.reviewParams(projectDirectory) }
     );
   }
 
@@ -759,11 +855,12 @@ export class CodingToolsService {
     targetId: string,
     status: ReviewStatus,
     summary: string,
-    projectDirectory?: string
+    projectDirectory: string
   ): Observable<CodeReview> {
     return this.http.put<CodeReview>(
       `${backendUrl}/code-reviews/${targetType}/${encodeURIComponent(targetId)}/decision`,
-      { status, summary, projectDirectory }
+      { status, summary, projectDirectory },
+      { params: this.reviewParams(projectDirectory) }
     );
   }
 
@@ -772,11 +869,12 @@ export class CodingToolsService {
     targetId: string,
     filePath: string,
     viewed: boolean,
-    projectDirectory?: string
+    projectDirectory: string
   ): Observable<CodeReview> {
     return this.http.put<CodeReview>(
       `${backendUrl}/code-reviews/${targetType}/${encodeURIComponent(targetId)}/files/viewed`,
-      { filePath, viewed, projectDirectory }
+      { filePath, viewed, projectDirectory },
+      { params: this.reviewParams(projectDirectory) }
     );
   }
 
@@ -790,12 +888,13 @@ export class CodingToolsService {
       hunkHeader?: string;
       entryId?: string;
       body: string;
-      projectDirectory?: string;
+      projectDirectory: string;
     }
   ): Observable<CodeReview> {
     return this.http.post<CodeReview>(
       `${backendUrl}/code-reviews/${targetType}/${encodeURIComponent(targetId)}/comments`,
-      payload
+      payload,
+      { params: this.reviewParams(payload.projectDirectory) }
     );
   }
 
@@ -803,18 +902,60 @@ export class CodingToolsService {
     targetType: ReviewTargetType,
     targetId: string,
     commentId: string,
-    payload: { body?: string; resolved?: boolean; replyBody?: string }
+    payload: { body?: string; resolved?: boolean; replyBody?: string },
+    projectDirectory: string
   ): Observable<CodeReview> {
     return this.http.patch<CodeReview>(
       `${backendUrl}/code-reviews/${targetType}/${encodeURIComponent(targetId)}/comments/${encodeURIComponent(commentId)}`,
-      payload
+      payload,
+      { params: this.reviewParams(projectDirectory) }
     );
   }
 
-  deleteComment(targetType: ReviewTargetType, targetId: string, commentId: string): Observable<CodeReview> {
+  deleteComment(
+    targetType: ReviewTargetType,
+    targetId: string,
+    commentId: string,
+    projectDirectory: string
+  ): Observable<CodeReview> {
     return this.http.delete<CodeReview>(
-      `${backendUrl}/code-reviews/${targetType}/${encodeURIComponent(targetId)}/comments/${encodeURIComponent(commentId)}`
+      `${backendUrl}/code-reviews/${targetType}/${encodeURIComponent(targetId)}/comments/${encodeURIComponent(commentId)}`,
+      { params: this.reviewParams(projectDirectory) }
     );
+  }
+
+  // ── GitHub Pull Requests ───────────────────────────────────────────────────
+  // Import a PR into the project's reviews and publish the local review back. The server runs
+  // `kompile github pr ...`, which reads the named github credential from ~/.kompile/auth.json;
+  // only the credential NAME ever crosses this API. Inline comments, decisions and viewed files
+  // use the generic review endpoints with targetType 'github-pr' and targetId 'owner:repo:number'.
+
+  listGitHubPulls(projectDirectory: string): Observable<{ reviews: CodeReview[] }> {
+    return this.http.get<{ reviews: CodeReview[] }>(
+      `${backendUrl}/code-reviews/github`, { params: this.reviewParams(projectDirectory) });
+  }
+
+  getGitHubPull(projectDirectory: string, targetId: string): Observable<GitHubPullResult> {
+    return this.http.get<GitHubPullResult>(
+      `${backendUrl}/code-reviews/github/pull`,
+      { params: this.reviewParams(projectDirectory).set('targetId', targetId) });
+  }
+
+  importGitHubPull(projectDirectory: string, ref: string, credential?: string): Observable<GitHubPullResult> {
+    return this.http.post<GitHubPullResult>(
+      `${backendUrl}/code-reviews/github/import`,
+      { projectDirectory, ref, credential: credential || null });
+  }
+
+  publishGitHubReview(
+    projectDirectory: string,
+    targetId: string,
+    event?: GitHubReviewEvent | null,
+    body?: string | null
+  ): Observable<GitHubPullResult> {
+    return this.http.post<GitHubPullResult>(
+      `${backendUrl}/code-reviews/github/publish`,
+      { projectDirectory, targetId, event: event || null, body: body || null });
   }
 
   // ── Structural Code Index ──────────────────────────────────────────────────

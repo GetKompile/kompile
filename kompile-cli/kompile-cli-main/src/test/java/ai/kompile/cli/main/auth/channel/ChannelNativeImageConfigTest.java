@@ -45,6 +45,7 @@ class ChannelNativeImageConfigTest {
                     "ai.kompile.channel.api.ChannelProviderDescriptor",
                     "ai.kompile.channel.api.ChannelProviderDescriptor$Field",
                     "ai.kompile.channel.api.ChannelChatEngine",
+                    "ai.kompile.channel.api.ChannelType",
                     "ai.kompile.channel.api.ChannelEngineDescriptor",
                     "ai.kompile.channel.api.ChannelBrowserLoginView",
                     "ai.kompile.channel.api.ChannelConnectionRequest",
