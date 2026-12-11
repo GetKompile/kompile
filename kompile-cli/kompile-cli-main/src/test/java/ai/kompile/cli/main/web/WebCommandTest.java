@@ -12,14 +12,20 @@ package ai.kompile.cli.main.web;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import ai.kompile.cli.main.web.WebCommand.WebAppTarget;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import picocli.CommandLine;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Optional;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WebCommandTest {
@@ -117,6 +123,30 @@ class WebCommandTest {
         assertTrue(WebCommand.isWebInstanceType(ComponentRegistry.KOMPILE_MODEL_STAGING));
         assertFalse(WebCommand.isWebInstanceType("kompile-cli"));
         assertFalse(WebCommand.isWebInstanceType(null));
+    }
+
+    @Test
+    void serverJarWithLibrariesPastTwoGigabytesIsReportedAsUnstartable(@TempDir Path temp) throws Exception {
+        assertNull(WebCommand.bootLauncherProblem(Integer.MAX_VALUE, true));
+        assertNull(WebCommand.bootLauncherProblem(4_893_409_907L, false));
+        String problem = WebCommand.bootLauncherProblem(4_893_409_907L, true);
+        assertTrue(problem.contains("4.9 GB"), problem);
+        assertTrue(problem.contains("past 2 GB"), problem);
+
+        Path bootJar = temp.resolve("server.jar");
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(bootJar))) {
+            zip.putNextEntry(new ZipEntry("BOOT-INF/lib/"));
+            zip.closeEntry();
+        }
+        Path shadedJar = temp.resolve("cli.jar");
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(shadedJar))) {
+            zip.putNextEntry(new ZipEntry("ai/kompile/Main.class"));
+            zip.closeEntry();
+        }
+        Path nativeBinary = Files.writeString(temp.resolve("kompile-server"), "not a zip");
+        assertTrue(WebCommand.hasNestedLibraries(bootJar.toFile()));
+        assertFalse(WebCommand.hasNestedLibraries(shadedJar.toFile()));
+        assertFalse(WebCommand.hasNestedLibraries(nativeBinary.toFile()));
     }
 
     @Test

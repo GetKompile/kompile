@@ -28,7 +28,9 @@ import {
   ManagedServiceEndpoints,
   reachableFromBrowser,
   ServiceEndpointRouter,
-  ServiceEndpointRoutingInterceptor
+  ServiceEndpointRoutingInterceptor,
+  siblingUrlFieldsForBrowser,
+  siblingUrlForBrowser
 } from './service-endpoint-routing';
 
 describe('reachableFromBrowser', () => {
@@ -51,6 +53,40 @@ describe('reachableFromBrowser', () => {
       .toBe('http://localhost:8080');
     expect(reachableFromBrowser('https://admin.example.com', tailscaleServe))
       .toBe('https://admin.example.com');
+  });
+});
+
+describe('siblingUrlForBrowser', () => {
+  const server = { hostname: 'kompile.example.com', protocol: 'http:' };
+
+  it('addresses a loopback sibling by the name the page was opened under', () => {
+    expect(siblingUrlForBrowser('http://localhost:8083', server)).toBe('http://kompile.example.com:8083');
+    expect(siblingUrlForBrowser('http://localhost:8081/#/chat', server))
+      .toBe('http://kompile.example.com:8081/#/chat');
+  });
+
+  it('leaves a sibling alone when the page itself is on the Kompile host', () => {
+    expect(siblingUrlForBrowser('http://localhost:8083/', { hostname: 'localhost', protocol: 'http:' }))
+      .toBe('http://localhost:8083/');
+    expect(siblingUrlForBrowser('', server)).toBe('');
+  });
+
+  it('rewrites only the named string fields of a backend payload', () => {
+    const config = {
+      mode: 'harness',
+      contextualIntelligenceRunning: true,
+      contextualIntelligenceUrl: 'http://localhost:8083',
+      codingToolsUrl: '',
+      installHint: 'http://localhost:8083'
+    };
+    expect(siblingUrlFieldsForBrowser(config, ['contextualIntelligenceUrl', 'codingToolsUrl', 'chatUrl'], server))
+      .toEqual({
+        mode: 'harness',
+        contextualIntelligenceRunning: true,
+        contextualIntelligenceUrl: 'http://kompile.example.com:8083',
+        codingToolsUrl: '',
+        installHint: 'http://localhost:8083'
+      });
   });
 });
 

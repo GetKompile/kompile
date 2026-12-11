@@ -116,6 +116,41 @@ export function reachableFromBrowser(
   }
 }
 
+/**
+ * {@link reachableFromBrowser} for the page this code runs in. A rewritten URL comes back
+ * without the trailing slash that URL serialisation adds, because callers append `/#/route`.
+ */
+export function siblingUrlForBrowser(
+  raw: string,
+  page: Pick<Location, 'hostname' | 'protocol'> | null =
+    typeof window !== 'undefined' ? window.location : null
+): string {
+  if (!raw || !page) {
+    return raw;
+  }
+  const moved = reachableFromBrowser(raw, page);
+  return moved === raw ? raw : moved.replace(/\/+$/, '');
+}
+
+/** Applies {@link siblingUrlForBrowser} to the named string fields of a backend payload. */
+export function siblingUrlFieldsForBrowser<T extends object>(
+  payload: T,
+  fields: readonly string[],
+  page?: Pick<Location, 'hostname' | 'protocol'> | null
+): T {
+  if (!payload) {
+    return payload;
+  }
+  const next = { ...payload } as Record<string, unknown>;
+  for (const field of fields) {
+    const raw = next[field];
+    if (typeof raw === 'string') {
+      next[field] = siblingUrlForBrowser(raw, page);
+    }
+  }
+  return next as T;
+}
+
 function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
   return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
