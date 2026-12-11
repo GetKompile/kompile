@@ -419,6 +419,25 @@ class ArtifactSourceCatalogTest {
         assertEquals("cuda-12.9", probe.effectiveBackend());
     }
 
+    @Test
+    void releaseInstallLeavesTheBackendToTheInstallerUntilALaneIsRecorded() throws Exception {
+        Path installRoot = Files.createDirectories(temp.resolve("release-backend"));
+        Files.writeString(installRoot.resolve(".dist-info.json"), """
+                {
+                  "variant": "cli-harness",
+                  "version": "0.1.0-SNAPSHOT",
+                  "backendProfile": "none"
+                }
+                """, StandardCharsets.UTF_8);
+
+        assertEquals("auto", InstallLocalRuntime.resolveReleaseBackend("auto", installRoot));
+        assertEquals("auto", InstallLocalRuntime.resolveReleaseBackend(null, installRoot));
+        assertEquals("cuda-13.1", InstallLocalRuntime.resolveReleaseBackend(" cuda-13.1 ", installRoot));
+
+        InstallLocalRuntime.recordLocalRuntimeMetadata(installRoot, "cuda-13.1-compile", "local-runtime.zip", 1);
+        assertEquals("cuda-13.1-compile", InstallLocalRuntime.resolveReleaseBackend("auto", installRoot));
+    }
+
     private static void writeMinimalJar(Path dest, String entryName, String content) throws IOException {
         Files.write(dest, buildMinimalJarBytes(entryName, content));
     }
