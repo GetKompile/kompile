@@ -3,6 +3,7 @@
 This walkthrough shows you how to connect each of Kompile's five built-in messaging channels — **Telegram, Slack, Discord, WhatsApp, and Email** — so you and your team can talk to Kompile agents from chat apps or email, switch active repositories on the fly, and receive allowlisted updates.
 
 > **Want the full architecture, security model, and CLI/MCP reference?** See **[Channels: Messaging Surfaces for Federated Agents](../concepts/channels.md)**.
+> **Setting up a customer, community, or internal helpdesk support bot?** Follow **[Tutorials: Building Support Bots With Channels](./support-bot-tutorials.md)** for read-only agent profiles, `.kgraph` grounding, and human escalation workflows.
 
 ---
 
@@ -289,6 +290,7 @@ Kompile enforces two hard rails on agent delivery:
 
 ## Next steps
 
+- **[Tutorials: Building Support Bots With Channels](./support-bot-tutorials.md)** — step-by-step recipes for read-only Slack helpdesks, customer email support, Discord community support, and VIP Telegram/WhatsApp bots
 - **[Channels: Overview, Security & CLI/MCP Reference](../concepts/channels.md)** — full settings table, security model, and command reference
 - **[Walkthrough: Connecting & Using Integrations](./integrations-walkthrough.md)** — connect Google, Microsoft, Notion, Atlassian, Reddit, Obsidian, and 11 ERPs (and share Slack/Discord/Email credentials bilaterally)
 - **[24/7 Software Factories](./software-factories.md)** — pair channels with background monitors, failover, staged drafts, and quorum reviews

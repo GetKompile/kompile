@@ -135,6 +135,7 @@ export default defineConfig({
           { text: 'Customizing the Harness With an Agent', link: '/getting-started/customize-harness-with-agent' },
           { text: 'Hands-On Guide to Subagents', link: '/getting-started/subagent-walkthrough' },
           { text: 'Connecting Channels (Slack, Telegram, Discord, WhatsApp, Email)', link: '/getting-started/channel-walkthroughs' },
+          { text: 'Building Support Bots With Channels', link: '/getting-started/support-bot-tutorials' },
           { text: 'Connecting Integrations (Google, Notion, Obsidian, ERP)', link: '/getting-started/integrations-walkthrough' },
           { text: 'Connecting Peers & Remote Storage', link: '/getting-started/peer-walkthroughs' },
           { text: 'Hermes Agent Memory Layer', link: '/getting-started/hermes-memory-layer' },
