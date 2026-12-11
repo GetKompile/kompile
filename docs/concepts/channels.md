@@ -38,15 +38,25 @@ flowchart LR
 | **`whatsapp`** | Meta Business Cloud API **Webhook** (`/api/kclaw/channels/webhook/whatsapp`) | `accessToken` (`WHATSAPP_ACCESS_TOKEN`), `verifyToken` (`WHATSAPP_VERIFY_TOKEN`), `appSecret` (`WHATSAPP_APP_SECRET`) | `allowedPhoneNumbers` | `phoneNumberId` (required, 5–32 digits) |
 | **`email`** | IMAP polling + SMTP replies | `password` (`KOMPILE_EMAIL_PASSWORD`) | `allowedSenders` (exact addresses) | `imapHost`, `imapPort` (`993`), `smtpHost`, `smtpPort` (`587`), `username`, `fromAddress`, `fromName` (`Kompile`), `trustedAuthenticationServer` (required), `pollIntervalSeconds` (`60`, range `5`–`3600`) |
 
+### Channel types (`--type`)
+
+Every connection chooses one of two channel types:
+
+| Channel Type | Behavior |
+|---|---|
+| **`RESPOND`** *(default)* | Responds directly in each channel conversation (or into an explicitly attached `sessionId`). |
+| **`USER_SESSIONS`** | Automatically creates or reuses a separate named Kompile harness session for each sender (`from` / username). Matching sessions appear with the user's name in Web Harness and `/sessions`, route live into an already-open CLI/Web/Product session via `SessionChannelInbox` if running, and otherwise create/resume the named session transcript. |
+
 ### Common settings shared by every channel
 
-You can create **multiple named connections per provider** (for example `email-work` + `email-ops`, or `slack-eng` + `slack-alerts`) and edit them in place in `/#/channels`. Every connection also supports five optional harness-binding and safety settings (passed via `--set key=value` or the Web UI):
+You can create **multiple named connections per provider** (for example `email-work` + `email-ops`, or `slack-eng` + `slack-alerts`) and edit them in place in `/#/channels`. Every connection also supports optional harness-binding and safety settings (passed via `--set key=value` or the Web UI):
 
 | Setting | Default | Purpose |
 |---|---|---|
 | `workingDirectory` | current directory | Pin this channel to a specific repository or data workspace folder. |
 | `harnessInstance` | *(none)* | Attach this channel to a named running Kompile instance registered in `InstanceRegistry`. |
 | `sessionId` | *(auto)* | Pin this channel directly to an open live terminal chat or saved Web Chat session (updates the Web Harness live; can also be switched anytime via `/sessions` / `/attach`). |
+| `sessionUserNames` | *(empty)* | Optional list of sender names (`from`) for `USER_SESSIONS` mode (supports exact names or `sender=sessionName` aliases; when empty, every named sender automatically gets a dedicated harness session). |
 | `allowAllInbound` | `false` | Explicitly opt in to accepting inbound messages from senders outside the allowlist. |
 | `allowHarnessSend` | `false` | Allow agents using the `channel` MCP tool to send outbound messages (still restricted strictly to targets in the connection's explicit allowlist). |
 
@@ -103,10 +113,10 @@ Add `--local` to manage local `~/.kompile` channel storage directly without a ru
 | `kompile auth channel providers` | List all supported channel providers and their settings/secrets schemas. |
 | `kompile auth channel engines` | List available inbound chat engines and readiness status. |
 | `kompile auth channel login [provider]` | Launch the interactive setup wizard (or start Slack OAuth when `provider=slack`). |
-| `kompile auth channel connect <provider>` | Create a named connection (`--name`, `--agent`, `--engine`, `--model`, `--set k=v`, `--oauth`, `--secret-from-env`, `--secret-file`, `--secret-stdin`, `--enable`, `--local`). |
-| `kompile auth channel list` *(alias `ls`)* | List configured connections, engines, enabled flags, and runtime states. |
+| `kompile auth channel connect <provider>` | Create a named connection (`--name`, `--type RESPOND\|USER_SESSIONS`, `--agent`, `--engine`, `--model`, `--set k=v`, `--oauth`, `--secret-from-env`, `--secret-file`, `--secret-stdin`, `--enable`, `--local`). |
+| `kompile auth channel list` *(alias `ls`)* | List configured connections, types, engines, enabled flags, and runtime states. |
 | `kompile auth channel status <name>` | Inspect one connection's settings and runtime health (zero secrets shown). |
-| `kompile auth channel configure <name>` | Update non-secret settings, `--agent`, `--engine`, `--model`, `--enable`, or `--disable`. |
+| `kompile auth channel configure <name>` | Update non-secret settings, `--type`, `--agent`, `--engine`, `--model`, `--enable`, or `--disable`. |
 | `kompile auth channel rotate <name>` | Rotate selected secrets without recreating the connection. |
 | `kompile auth channel enable\|disable <name>` | Persistently enable or disable a connection. |
 | `kompile auth channel test <name> --target <t> [--message <m>]` | Send a test message through a running connection. |
@@ -134,5 +144,6 @@ Agents in CLI chat, Web Chat, or external MCP clients access non-secret channel 
 ## Next steps
 
 - **[Walkthrough: Connecting Telegram, Slack, Discord, WhatsApp & Email](../getting-started/channel-walkthroughs.md)** — step-by-step setup guide for every channel
+- **[Tutorials: Building Support Bots With Channels](../getting-started/support-bot-tutorials.md)** — end-to-end recipes for Slack helpdesks, customer email support, Discord community support, and Telegram/WhatsApp VIP & field support bots
 - **[24/7 Software Factories](../getting-started/software-factories.md)** — run continuous team engineering loops steered from Slack, Discord, Telegram, WhatsApp, or Email
 - **[Web Harness](./web-harness.md)** — manage channels from the `/#/channels` browser page alongside live multi-project chat
