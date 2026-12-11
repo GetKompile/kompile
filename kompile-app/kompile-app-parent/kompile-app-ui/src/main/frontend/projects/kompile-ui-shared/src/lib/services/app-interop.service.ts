@@ -16,6 +16,7 @@ import { catchError, finalize, map, tap } from 'rxjs/operators';
 import { environment } from '../../environments/environment';
 import { SKIP_ERROR_SNACKBAR } from './http-error.interceptor';
 import { AppConfig, ConfigService } from './config.service';
+import { siblingUrlForBrowser } from './service-endpoint-routing';
 
 export type KompileAppId =
   | 'chat-harness'
@@ -148,7 +149,7 @@ export class AppInteropService implements OnDestroy {
       .subscribe(topo => {
         if (topo && Array.isArray(topo.peers)) {
           this.loadedFromInteropEndpoint = true;
-          this.topologySubject.next(topo);
+          this.topologySubject.next({ ...topo, peers: topo.peers.map(p => AppInteropService.linksForBrowser(p)) });
         }
       });
   }
@@ -164,6 +165,7 @@ export class AppInteropService implements OnDestroy {
         context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
       })
       .pipe(
+        map(res => (res?.url ? AppInteropService.linksForBrowser(res) : res)),
         tap(res => {
           if (res?.ok && res.url) {
             this.patchPeerRunning(appId, res.url, res.deepLinks || {});
@@ -273,6 +275,25 @@ export class AppInteropService implements OnDestroy {
       }
     }
     return url;
+  }
+
+  /**
+   * The backend reports a peer by loopback URL, which only works in a browser on the Kompile
+   * host. Address its links by the name this page was opened under.
+   */
+  private static linksForBrowser<T extends { url: string; deepLinks?: Record<string, string> }>(peer: T): T {
+    const next = { ...peer } as { url: string; deepLinks?: Record<string, string> };
+    if (peer.url) {
+      next.url = siblingUrlForBrowser(peer.url);
+    }
+    if (peer.deepLinks) {
+      const deepLinks: Record<string, string> = {};
+      for (const [key, link] of Object.entries(peer.deepLinks)) {
+        deepLinks[key] = siblingUrlForBrowser(link);
+      }
+      next.deepLinks = deepLinks;
+    }
+    return next as T;
   }
 
   private openExternal(url: string): void {

@@ -47,6 +47,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.ZipFile;
 
 /**
  * Launches Kompile web applications (modular companion apps, admin console, or
@@ -549,6 +550,14 @@ public class WebCommand implements Callable<Integer> {
         // 4. Find or auto-install kompile-app-main JAR; on slim cli-harness installs (in auto mode),
         //    launch the installed chat harness webapp instead of failing on missing server.
         File appJar = findGlobalAppJar();
+        File unusableAppJar = null;
+        String launcherProblem = appJar == null ? null
+                : bootLauncherProblem(appJar.length(), hasNestedLibraries(appJar));
+        if (launcherProblem != null) {
+            System.out.println("  Skipping " + appJar.getAbsolutePath() + ": " + launcherProblem + ".");
+            unusableAppJar = appJar;
+            appJar = null;
+        }
         boolean harnessChatFallback = false;
         if (appJar == null && !forceAdmin) {
             ComponentRegistry registry = new ComponentRegistry();
@@ -562,6 +571,11 @@ public class WebCommand implements Callable<Integer> {
                 System.out.println("  Slim harness install detected — launching " + chatHarness.getName()
                         + " (for full admin/RAG server, run: kompile install full).");
             }
+        }
+        if (appJar == null && unusableAppJar != null) {
+            System.err.println("\nThe installed admin server cannot start. Reinstall it (kompile install full) or remove "
+                    + unusableAppJar.getAbsolutePath() + ".");
+            return 1;
         }
         if (appJar == null) {
             System.out.println("\n  kompile-app-main not installed. Installing...");
@@ -654,6 +668,30 @@ public class WebCommand implements Callable<Integer> {
         }
 
         return null;
+    }
+
+    /**
+     * Why the Spring Boot launcher cannot start a jar of this size and layout, or null when it
+     * can. The launcher (Spring Boot 3.2) reads the position of each nested library as a signed
+     * 32-bit value, so a library stored past 2 GiB fails with "Position must not be negative"
+     * the first time a class lookup reaches it.
+     */
+    static String bootLauncherProblem(long jarBytes, boolean nestedLibraries) {
+        if (jarBytes <= Integer.MAX_VALUE || !nestedLibraries) {
+            return null;
+        }
+        return String.format(Locale.ROOT,
+                "it is %.1f GB and Spring Boot's launcher cannot read libraries stored past 2 GB of a jar",
+                jarBytes / 1e9);
+    }
+
+    /** True for a Spring Boot executable jar, which keeps its libraries as nested jars. */
+    static boolean hasNestedLibraries(File jar) {
+        try (ZipFile zip = new ZipFile(jar)) {
+            return zip.getEntry("BOOT-INF/lib/") != null || zip.getEntry("BOOT-INF/classpath.idx") != null;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /**

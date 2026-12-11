@@ -17,10 +17,20 @@
 import { Injectable } from '@angular/core';
 import { HttpClient, HttpContext } from '@angular/common/http';
 import { BehaviorSubject, Observable, ReplaySubject, of } from 'rxjs';
-import { catchError, tap } from 'rxjs/operators';
+import { catchError, map, tap } from 'rxjs/operators';
 import { environment } from '../../environments/environment';
 import { backendUrl } from './base.service';
 import { SKIP_ERROR_SNACKBAR } from './http-error.interceptor';
+import { siblingUrlFieldsForBrowser } from './service-endpoint-routing';
+
+/**
+ * Fields in which the backend names a sibling app. It reports them by loopback URL, which only
+ * works in a browser on the Kompile host, so they are re-addressed to the name this page was
+ * opened under before anything links to them.
+ */
+const SIBLING_URL_FIELDS = [
+  'chatUrl', 'chatSettingsUrl', 'chatSourcesUrl', 'contextualIntelligenceUrl', 'codingToolsUrl', 'url'
+];
 
 export interface AppConfig {
   appTitle: string;
@@ -129,7 +139,8 @@ export class ConfigService {
         tap(config => {
           // Merge backend values over the current defaults so a backend that
           // omits branding fields doesn't wipe the bundled white-label defaults.
-          const merged = { ...this.configSubject.getValue(), ...config };
+          const merged = siblingUrlFieldsForBrowser(
+            { ...this.configSubject.getValue(), ...config }, SIBLING_URL_FIELDS);
           _runtimeBackendMode = merged.mode;
           _runtimeIngestAvailable = merged.ingestAvailable;
           _runtimeContextualIntelligenceUrl = merged.contextualIntelligenceUrl || undefined;
@@ -224,6 +235,7 @@ export class ConfigService {
       chatSourcesUrl: string;
       error?: string;
     }>(`${environment.apiUrl}/config/launch-web-harness`, {}).pipe(
+      map(res => siblingUrlFieldsForBrowser(res, SIBLING_URL_FIELDS)),
       tap(res => {
         if (res?.ok && res.chatUrl) {
           const merged: AppConfig = {
@@ -267,6 +279,7 @@ export class ConfigService {
       codingToolsUrl?: string;
       error?: string;
     }>(`${environment.apiUrl}/config/launch-companion/${encodeURIComponent(module)}`, {}).pipe(
+      map(res => siblingUrlFieldsForBrowser(res, SIBLING_URL_FIELDS)),
       tap(res => {
         if (res?.ok && res.url) {
           const current = this.configSubject.getValue();
