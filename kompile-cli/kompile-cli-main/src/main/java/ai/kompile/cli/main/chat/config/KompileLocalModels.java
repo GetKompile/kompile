@@ -47,7 +47,9 @@ public final class KompileLocalModels {
     /**
      * Every model id the local provider can currently resolve, deterministic and
      * deduplicated: HuggingFace-cached repos first, then installed distribution
-     * and user models, then the current project's registered chat models.
+     * and user models, then the current project's registered chat models. Each
+     * entry carries the thinking levels its own chat template declares
+     * ({@link LocalModelThinking}).
      */
     public static List<LiveModelDiscovery.Model> discover() {
         return discover(new KompileModelManager());
@@ -59,17 +61,17 @@ public final class KompileLocalModels {
         Set<String> seen = new LinkedHashSet<>();
         for (String id : cachedHuggingFaceModelIds(manager)) {
             if (seen.add(id.toLowerCase(Locale.ROOT))) {
-                models.add(new LiveModelDiscovery.Model(id, List.of()));
+                models.add(LocalModelThinking.liveModel(id, manager));
             }
         }
         for (String id : installedModelIds(manager.getBaseCachePath().resolve("pipelines"))) {
             if (seen.add(id.toLowerCase(Locale.ROOT))) {
-                models.add(new LiveModelDiscovery.Model(id, List.of()));
+                models.add(LocalModelThinking.liveModel(id, manager));
             }
         }
         for (String id : projectModelIds()) {
             if (seen.add(id.toLowerCase(Locale.ROOT))) {
-                models.add(new LiveModelDiscovery.Model(id, List.of()));
+                models.add(LocalModelThinking.liveModel(id, manager));
             }
         }
         return models;

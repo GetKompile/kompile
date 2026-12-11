@@ -51,6 +51,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -1620,8 +1621,25 @@ public final class KompileLocalServingBootstrap {
      */
     static List<String> installedModelIds(
             Path installHome, Path kompileHome, Path excluded, Map<String, String> environment) {
+        return List.copyOf(installedModels(installHome, kompileHome, excluded, environment).keySet());
+    }
+
+    /**
+     * The installed model directory or file the pickers list as {@code modelId} (an id from
+     * {@link #installedModelIds(Path)}), or {@code null}. A pure filesystem lookup: it never
+     * downloads, stages or starts anything.
+     */
+    public static Path installedModelPath(String modelId) {
+        if (modelId == null || modelId.isBlank()) return null;
+        return installedModels(resolveInstallHome(componentDirectory()),
+                KompileHome.homeDirectory().toPath(), null, System.getenv()).get(modelId.trim());
+    }
+
+    /** {@link #installedModelIds} with each id's directory or model file, in listing order. */
+    static Map<String, Path> installedModels(
+            Path installHome, Path kompileHome, Path excluded, Map<String, String> environment) {
         Path skip = excluded == null ? null : excluded.toAbsolutePath().normalize();
-        Set<String> ids = new LinkedHashSet<>();
+        Map<String, Path> ids = new LinkedHashMap<>();
         for (Path root : installedModelRoots(installHome, kompileHome)) {
             if (!Files.isDirectory(root)) continue;
             List<Path> paths;
@@ -1641,15 +1659,15 @@ public final class KompileLocalServingBootstrap {
                 if (Files.isDirectory(path)) {
                     if (isModelDirectory(path)) {
                         modelDirectories.add(path);
-                        ids.add(modelUnitId(path));
+                        ids.putIfAbsent(modelUnitId(path), path);
                     }
                 } else if (isSupportedModelFile(path)
                         && hasTokenizer(path, installHome, kompileHome, environment)) {
-                    ids.add(modelUnitId(path));
+                    ids.putIfAbsent(modelUnitId(path), path);
                 }
             }
         }
-        return List.copyOf(ids);
+        return ids;
     }
 
     /** A vision-language package, or a directory holding a runnable model and its tokenizer. */

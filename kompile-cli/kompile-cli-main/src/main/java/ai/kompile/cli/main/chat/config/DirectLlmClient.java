@@ -5420,6 +5420,13 @@ public class DirectLlmClient implements AutoCloseable {
             structured.put("toolDefinitionFormat", "STANDARD");
             structured.put("toolCallFormat", "NATIVE");
             structured.put("toolChoice", tools.isEmpty() ? "NONE" : "AUTO");
+            // The thinking level rides as chat-template arguments the model's own template
+            // declares (enable_thinking / reasoning_effort); the engine renders them as given.
+            Map<String, Object> templateArguments = LocalModelThinking.templateArguments(
+                    config.getModel(), config.getThinking());
+            if (!templateArguments.isEmpty()) {
+                structured.set("templateArguments", objectMapper.valueToTree(templateArguments));
+            }
             request.put("maxTokens", wireMaxTokens(
                     wireMaxOutputTokens > 0 ? wireMaxOutputTokens : KOMPILE_SERVING_MAX_TOKENS,
                     contextWindowTokens, estimateRequestInputTokens(messages, tools)));

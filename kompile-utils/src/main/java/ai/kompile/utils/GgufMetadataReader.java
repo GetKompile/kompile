@@ -27,8 +27,8 @@ import java.util.Optional;
 
 /**
  * Minimal streaming reader for the GGUF key-value header — just enough to answer
- * "what is this model's context window?" without loading the file or depending on an
- * inference runtime.
+ * "what is this model's context window?" or "what chat template does it declare?" without
+ * loading the file or depending on an inference runtime.
  *
  * <p>The context window lives under the architecture-scoped key
  * {@code <arch>.context_length} (e.g. {@code llama.context_length},
@@ -47,6 +47,8 @@ public final class GgufMetadataReader {
     /** Sanity caps so a corrupt header cannot make the scan pathological. */
     private static final long MAX_KV_COUNT = 1_000_000L;
     private static final long MAX_KEY_BYTES = 1L << 16;
+    /** Largest string value returned; chat templates run to tens of kilobytes. */
+    private static final long MAX_STRING_VALUE_BYTES = 16L << 20;
 
     // GGUF metadata value types.
     private static final int T_UINT8 = 0, T_INT8 = 1, T_UINT16 = 2, T_INT16 = 3,
@@ -63,19 +65,7 @@ public final class GgufMetadataReader {
     public static Optional<Integer> readContextLength(Path ggufFile) {
         try (InputStream raw = Files.newInputStream(ggufFile);
              BufferedInputStream in = new BufferedInputStream(raw, 1 << 16)) {
-            if (readU32(in) != GGUF_MAGIC) {
-                return Optional.empty();
-            }
-            long version = readU32(in);
-            if (version < 2 || version > 3) {
-                // v1 used 32-bit counts and is long obsolete; anything newer is unknown layout.
-                return Optional.empty();
-            }
-            readU64(in); // tensor_count — not needed
-            long kvCount = readU64(in);
-            if (kvCount < 0 || kvCount > MAX_KV_COUNT) {
-                return Optional.empty();
-            }
+            long kvCount = readKvCount(in);
             for (long i = 0; i < kvCount; i++) {
                 String key = readKeyString(in);
                 int type = (int) readU32(in);
@@ -93,6 +83,60 @@ public final class GgufMetadataReader {
             // module is dependency-free, so no logging here; callers log the resolved outcome.
         }
         return Optional.empty();
+    }
+
+    /**
+     * The string value stored under {@code key} (for example {@code tokenizer.chat_template}), or
+     * empty when the file is not GGUF v2/v3, the key is absent or not a string, or the header is
+     * malformed.
+     */
+    public static Optional<String> readString(Path ggufFile, String key) {
+        if (key == null || key.isEmpty()) {
+            return Optional.empty();
+        }
+        try (InputStream raw = Files.newInputStream(ggufFile);
+             BufferedInputStream in = new BufferedInputStream(raw, 1 << 16)) {
+            long kvCount = readKvCount(in);
+            for (long i = 0; i < kvCount; i++) {
+                String name = readKeyString(in);
+                int type = (int) readU32(in);
+                if (name.equals(key)) {
+                    if (type != T_STRING) {
+                        return Optional.empty();
+                    }
+                    long length = readU64Bounded(in);
+                    if (length > MAX_STRING_VALUE_BYTES) {
+                        return Optional.empty();
+                    }
+                    byte[] bytes = in.readNBytes((int) length);
+                    return bytes.length == length
+                            ? Optional.of(new String(bytes, StandardCharsets.UTF_8))
+                            : Optional.empty();
+                }
+                skipValue(in, type);
+            }
+        } catch (Exception e) {
+            // Same contract as readContextLength: empty means unknown.
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Reads the fixed header and returns the key-value count, or 0 when the stream is not a
+     * GGUF v2/v3 header or the count is implausible, so callers' scan loops simply do not run.
+     */
+    private static long readKvCount(InputStream in) throws IOException {
+        if (readU32(in) != GGUF_MAGIC) {
+            return 0;
+        }
+        long version = readU32(in);
+        if (version < 2 || version > 3) {
+            // v1 used 32-bit counts and is long obsolete; anything newer is unknown layout.
+            return 0;
+        }
+        readU64(in); // tensor_count — not needed
+        long kvCount = readU64(in);
+        return kvCount < 0 || kvCount > MAX_KV_COUNT ? 0 : kvCount;
     }
 
     /** Integral scalar value of the given GGUF type, or null for non-integral types. */

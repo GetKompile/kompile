@@ -8,10 +8,13 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -19,6 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @TemporaryUserHome
@@ -95,6 +99,48 @@ class DirectLlmClientKompileServingTest {
             assertEquals("NATIVE",
                     structured.path("toolCallFormat").asText());
             assertEquals(1024, request.path("maxTokens").asInt());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void sendsTheChosenThinkingLevelAsTheModelsOwnTemplateArguments(@TempDir Path modelDir)
+            throws Exception {
+        Files.writeString(modelDir.resolve("chat_template.jinja"),
+                "{%- if enable_thinking is defined and enable_thinking is false %}<think></think>{%- endif %}");
+        List<JsonNode> requests = new ArrayList<>();
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/chat", exchange -> {
+            try {
+                requests.add(mapper.readTree(exchange.getRequestBody()));
+                byte[] response = "{\"rawText\":\"ok\",\"content\":\"ok\",\"toolCalls\":[],\"parseErrors\":[]}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+
+        try {
+            ChatConfig config = new ChatConfig("kompile-local", null,
+                    modelDir.toAbsolutePath().toString(),
+                    "http://127.0.0.1:" + server.getAddress().getPort());
+            config.setThinking("disabled");
+            new DirectLlmClient(config, mapper).streamChat("hello", null, null, null);
+            config.setThinking(null);
+            new DirectLlmClient(config, mapper).streamChat("hello", null, null, null);
+
+            assertEquals(2, requests.size());
+            JsonNode chosen = requests.get(0).path("request").path("templateArguments");
+            assertTrue(chosen.path("enable_thinking").isBoolean());
+            assertFalse(chosen.path("enable_thinking").asBoolean());
+            assertTrue(requests.get(1).path("request").path("templateArguments").isMissingNode(),
+                    "the model's own default sends no template arguments");
         } finally {
             server.stop(0);
         }
