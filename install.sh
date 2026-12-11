@@ -596,7 +596,8 @@ select_download_url() {
     for lane in "${lanes[@]}"; do
         for extension in "${extensions[@]}"; do
             candidate=$(resolve_download_url "${variant}" "${extension}" "${lane}")
-            if url_exists "${candidate}"; then
+            # An archive of 2 GiB or more is published as <archive>.parts plus pieces.
+            if url_exists "${candidate}" || url_exists "${candidate}.parts"; then
                 printf '%s|%s|%s\n' "${extension}" "${lane}" "${candidate}"
                 return 0
             fi
@@ -1074,21 +1075,62 @@ step "Downloading ${ARCHIVE_NAME}"
 TEMP_DIR="$(mktemp -d)"
 TEMP_ARCHIVE="${TEMP_DIR}/${ARCHIVE_NAME}"
 
-if command -v curl &>/dev/null; then
-    if [ "${VERBOSE}" = true ]; then
-        curl -fSL -o "${TEMP_ARCHIVE}" "${DOWNLOAD_URL}"
+# Fetch one URL into a file, with the progress output the verbosity asks for.
+download_url() {
+    local url="$1" dest="$2"
+    if command -v curl &>/dev/null; then
+        if [ "${VERBOSE}" = true ]; then
+            curl -fSL -o "${dest}" "${url}"
+        else
+            curl -fsSL -o "${dest}" --progress-bar "${url}"
+        fi
+    elif command -v wget &>/dev/null; then
+        if [ "${VERBOSE}" = true ]; then
+            wget -O "${dest}" "${url}"
+        else
+            wget -q --show-progress -O "${dest}" "${url}"
+        fi
     else
-        curl -fsSL -o "${TEMP_ARCHIVE}" --progress-bar "${DOWNLOAD_URL}"
+        error "Neither curl nor wget found. Install one and retry."
+        exit 1
     fi
-elif command -v wget &>/dev/null; then
-    if [ "${VERBOSE}" = true ]; then
-        wget -O "${TEMP_ARCHIVE}" "${DOWNLOAD_URL}"
-    else
-        wget -q --show-progress -O "${TEMP_ARCHIVE}" "${DOWNLOAD_URL}"
+}
+
+# GitHub rejects a release asset of 2 GiB or more, so an archive that large is
+# published in pieces: <archive>.parts lists "<sha256>  <archive>.part-NNN" in
+# order. Each piece is checked and appended; the joined archive is then checked
+# against <archive>.sha256 below, like any other.
+PARTS_URL="${DOWNLOAD_URL}.parts"
+if ! url_exists "${DOWNLOAD_URL}" && url_exists "${PARTS_URL}"; then
+    PARTS_FILE="${TEMP_DIR}/${ARCHIVE_NAME}.parts"
+    download_url "${PARTS_URL}" "${PARTS_FILE}"
+    : > "${TEMP_ARCHIVE}"
+    PART_COUNT=0
+    while read -r PART_SHA PART_NAME; do
+        [ -n "${PART_SHA}" ] || continue
+        PART_NAME="${PART_NAME#\*}"
+        if [[ ! "${PART_SHA}" =~ ^[0-9a-f]{64}$ || "${PART_NAME}" != "${ARCHIVE_NAME}.part-"* \
+              || ! "${PART_NAME#"${ARCHIVE_NAME}.part-"}" =~ ^[0-9]+$ ]]; then
+            error "Invalid entry in ${PARTS_URL}: ${PART_SHA} ${PART_NAME}"
+            exit 1
+        fi
+        PART_FILE="${TEMP_DIR}/${PART_NAME}"
+        info "Downloading ${PART_NAME}"
+        download_url "${DOWNLOAD_URL%/*}/${PART_NAME}" "${PART_FILE}"
+        if PART_ACTUAL=$(sha256_file "${PART_FILE}") && [ "${PART_ACTUAL}" != "${PART_SHA}" ]; then
+            error "Checksum mismatch for ${PART_NAME}! Expected ${PART_SHA}, got ${PART_ACTUAL}"
+            exit 1
+        fi
+        cat "${PART_FILE}" >> "${TEMP_ARCHIVE}"
+        rm -f "${PART_FILE}"
+        PART_COUNT=$((PART_COUNT + 1))
+    done < "${PARTS_FILE}"
+    if [ "${PART_COUNT}" -eq 0 ]; then
+        error "No parts listed in ${PARTS_URL}"
+        exit 1
     fi
 else
-    error "Neither curl nor wget found. Install one and retry."
-    exit 1
+    download_url "${DOWNLOAD_URL}" "${TEMP_ARCHIVE}"
 fi
 
 info "Downloaded $(du -h "${TEMP_ARCHIVE}" | cut -f1) to ${TEMP_ARCHIVE}"

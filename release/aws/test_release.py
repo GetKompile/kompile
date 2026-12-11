@@ -4342,6 +4342,58 @@ class CliHarnessDistributionTest(unittest.TestCase):
                 self.assertIn(prefix + "lib/kompile-local-runtime.jar", names)
                 self.assertNotIn(prefix + "bin/kompile", names)
 
+            # 3. An archive of 2 GiB or more is released as <archive>.parts plus
+            # pieces, which install.sh joins and checks. Split the overlay the way
+            # publish-companion-overlay.yml does and install it over the harness.
+            import platform as _platform
+            if _sys.platform != "linux" or _platform.machine() != "x86_64":
+                return
+            mirror = pathlib.Path(tmp) / "mirror"
+            mirror.mkdir()
+            data = rt_zip.read_bytes()
+            piece = len(data) // 3 + 1
+            listing = []
+            for index in range(3):
+                name = f"{rt_zip.name}.part-{index:03d}"
+                chunk = data[index * piece:(index + 1) * piece]
+                (mirror / name).write_bytes(chunk)
+                listing.append(f"{hashlib.sha256(chunk).hexdigest()}  {name}\n")
+            (mirror / f"{rt_zip.name}.parts").write_text("".join(listing), encoding="utf-8")
+            shutil.copy2(f"{rt_zip}.sha256", mirror / f"{rt_zip.name}.sha256")
+
+            install = pathlib.Path(tmp) / "install"
+            home = pathlib.Path(tmp) / "home"
+            home.mkdir()
+
+            def run_installer(*arguments):
+                return subprocess.run(
+                    [
+                        "bash", str(REPOSITORY / "install.sh"), *arguments,
+                        "--version", "0.1.0-SNAPSHOT",
+                        "--dir", str(install),
+                        "--no-modify-path",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ, HOME=str(home)),
+                )
+
+            base = run_installer("--variant", "cli-harness", "--archive-url", harness_zip.as_uri())
+            self.assertEqual(0, base.returncode, base.stdout + base.stderr)
+            overlay = run_installer(
+                "--variant", "local-runtime", "--backend-profile", "cpu", "--url", mirror.as_uri())
+            self.assertEqual(0, overlay.returncode, overlay.stdout + overlay.stderr)
+            self.assertIn(f"{rt_zip.name}.part-002", overlay.stdout + overlay.stderr)
+            self.assertTrue((install / "lib" / "kompile-local-runtime.jar").is_file())
+
+            # A piece that does not match its listed digest stops the install.
+            (mirror / f"{rt_zip.name}.part-001").write_bytes(b"corrupt")
+            broken = run_installer(
+                "--variant", "local-runtime", "--backend-profile", "cpu", "--url", mirror.as_uri())
+            self.assertNotEqual(0, broken.returncode, broken.stdout + broken.stderr)
+            self.assertIn(
+                f"Checksum mismatch for {rt_zip.name}.part-001", broken.stdout + broken.stderr)
+
     def test_release_workflows_and_install_sh_expose_cli_harness(self):
         java_wf = (REPOSITORY / ".github" / "workflows" / "build-java-distributions.yml").read_text(encoding="utf-8")
         rel_wf = (REPOSITORY / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
