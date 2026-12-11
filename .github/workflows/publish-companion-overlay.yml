@@ -260,19 +260,50 @@ jobs:
             gh "${CREATE_ARGS[@]}"
           fi
 
+          # GitHub rejects a release asset of 2 GiB or more. An archive that large
+          # is published as <archive>.part-NNN pieces plus <archive>.parts, which
+          # lists them in order with their SHA-256; install.sh joins the pieces and
+          # checks the result against the unchanged <archive>.sha256.
+          LIMIT=$((2 * 1024 * 1024 * 1024))
+          PART_BYTES=$((1900 * 1024 * 1024))
+          EXISTING="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
+          UPLOADS=()
+          STALE=()
+          for FILE in "${ASSETS[@]}"; do
+            NAME="$(basename "${FILE}")"
+            if [ "$(stat -c %s "${FILE}")" -lt "${LIMIT}" ]; then
+              UPLOADS+=("${FILE}")
+              # A whole archive replaces a split one published earlier.
+              STALE+=("${NAME}.parts")
+              continue
+            fi
+            split --bytes="${PART_BYTES}" --numeric-suffixes --suffix-length=3 "${FILE}" "${FILE}.part-"
+            rm -- "${FILE}"
+            (cd "$(dirname "${FILE}")" && sha256sum "${NAME}".part-[0-9][0-9][0-9] > "${NAME}.parts")
+            UPLOADS+=("${FILE}".part-[0-9][0-9][0-9] "${FILE}.parts")
+            # A split archive replaces a whole one published earlier.
+            STALE+=("${NAME}")
+          done
+
           UPLOAD_FLAGS=()
           if [ "${CLOBBER}" = "true" ]; then
             UPLOAD_FLAGS+=(--clobber)
           fi
 
           gh release upload "${RELEASE_TAG}" \
-            "${ASSETS[@]}" \
+            "${UPLOADS[@]}" \
             "${UPLOAD_FLAGS[@]}" \
             --repo "${GITHUB_REPOSITORY}"
 
+          for NAME in "${STALE[@]}"; do
+            if grep -Fxq -- "${NAME}" <<< "${EXISTING}"; then
+              gh release delete-asset "${RELEASE_TAG}" "${NAME}" --yes --repo "${GITHUB_REPOSITORY}"
+            fi
+          done
+
           echo "published=true" >> "${GITHUB_OUTPUT}"
           echo "Published ${COMPONENT} overlay assets to ${RELEASE_TAG}:"
-          for f in "${ASSETS[@]}"; do
+          for f in "${UPLOADS[@]}"; do
             echo "  - $(basename "${f}")"
           done
 
