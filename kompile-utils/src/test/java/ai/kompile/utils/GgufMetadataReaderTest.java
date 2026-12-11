@@ -67,6 +67,40 @@ class GgufMetadataReaderTest {
     }
 
     @Test
+    void readsStringValuePastSkippedArraysAndRejectsNonStringKeys() throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeU32(out, 0x46554747L);          // "GGUF"
+        writeU32(out, 3);                    // version
+        writeU64(out, 0);                    // tensor_count
+        writeU64(out, 3);                    // kv_count
+
+        writeString(out, "tokenizer.ggml.tokens");
+        writeU32(out, 9);
+        writeU32(out, 8);                    // element type: string
+        writeU64(out, 2);
+        writeString(out, "a");
+        writeString(out, "bb");
+
+        writeString(out, "qwen3.context_length");
+        writeU32(out, 4);
+        writeU32(out, 40_960);
+
+        String template = "{%- if enable_thinking is defined and enable_thinking is false %}é{%- endif %}";
+        writeString(out, "tokenizer.chat_template");
+        writeU32(out, 8);
+        writeString(out, template);
+
+        Path file = tempDir.resolve("chat.gguf");
+        Files.write(file, out.toByteArray());
+
+        assertEquals(Optional.of(template), GgufMetadataReader.readString(file, "tokenizer.chat_template"));
+        assertTrue(GgufMetadataReader.readString(file, "qwen3.context_length").isEmpty(),
+                "a numeric key is not returned as a string");
+        assertTrue(GgufMetadataReader.readString(file, "general.missing").isEmpty());
+        assertEquals(Optional.of(40_960), GgufMetadataReader.readContextLength(file));
+    }
+
+    @Test
     void nonGgufAndTruncatedFilesReturnEmpty() throws IOException {
         Path notGguf = tempDir.resolve("weights.bin");
         Files.write(notGguf, "definitely not a gguf header".getBytes(StandardCharsets.UTF_8));
@@ -80,6 +114,8 @@ class GgufMetadataReaderTest {
         Path truncated = tempDir.resolve("truncated.gguf");
         Files.write(truncated, out.toByteArray());
         assertTrue(GgufMetadataReader.readContextLength(truncated).isEmpty());
+        assertTrue(GgufMetadataReader.readString(truncated, "tokenizer.chat_template").isEmpty());
+        assertTrue(GgufMetadataReader.readString(notGguf, "tokenizer.chat_template").isEmpty());
     }
 
     private static void writeU32(ByteArrayOutputStream out, long value) {
