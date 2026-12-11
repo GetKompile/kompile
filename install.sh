@@ -158,6 +158,11 @@ while [ $# -gt 0 ]; do
             echo "  --native                Prefer the native binary lane for cli-harness"
             echo "  --backend-profile P     Select a backend-qualified archive lane."
             echo "                          Examples: cpu, cpu-avx2, cuda-12.9, zluda-rocm-7.2.4, zluda-rocm-10.0.0"
+            echo "                          'auto' (the default for --variant local-runtime) detects the host"
+            echo "                          accelerator: NVIDIA installs the newest CUDA lane the driver supports,"
+            echo "                          AMD asks whether to use ROCm or Vulkan (ROCm when nobody is at the"
+            echo "                          terminal), Apple Silicon installs MPS. A lane the release does not"
+            echo "                          publish falls through to the next, ending at cpu."
             echo "  --dir, -d DIR           Install directory (default: ~/.kompile)"
             echo "  --url, -u URL           Base URL for distribution archives"
             echo "  --no-modify-path        Do not edit your shell profile to add bin/ to PATH"
@@ -221,6 +226,22 @@ if [ -n "${DISTRIBUTION_CLASSIFIER}" ]; then validate_token "distribution classi
 # candidates remain opt-in through --backend-profile.
 if [ -z "${BACKEND_PROFILE}" ] && [ "${VARIANT}" = "amd-zluda" ]; then
     BACKEND_PROFILE="zluda-rocm-7.2.4"
+fi
+
+# The local-runtime overlay follows the host accelerator unless a profile is
+# named; the choice is made against the release once its version is known. An
+# update keeps the installed lane, and an explicit archive URL names its own.
+AUTO_BACKEND=false
+if [ "${BACKEND_PROFILE}" = "auto" ]; then
+    if [ "${VARIANT}" != "local-runtime" ]; then
+        echo "--backend-profile auto is supported only with --variant local-runtime" >&2
+        exit 1
+    fi
+    BACKEND_PROFILE=""
+fi
+if [ "${VARIANT}" = "local-runtime" ] && [ -z "${BACKEND_PROFILE}" ] \
+        && [ "${UPDATE_MODE}" != true ] && [ -z "${ARCHIVE_URL}" ]; then
+    AUTO_BACKEND=true
 fi
 
 # ── Platform detection ───────────────────────────────────────────────────────
@@ -588,7 +609,9 @@ select_download_url() {
     fi
     if [ "${UPDATE_MODE}" = true ]; then
         local extensions=(zip)
-    elif [[ "${PLATFORM}" == windows* ]]; then
+    elif [[ "${PLATFORM}" == windows* ]] || [ "${variant}" = "local-runtime" ]; then
+        # The local-runtime overlay is published as ZIP only; asking for it first
+        # halves the lookups per lane.
         local extensions=(zip tar.gz)
     else
         local extensions=(tar.gz zip)
@@ -605,6 +628,126 @@ select_download_url() {
     done
     return 1
 }
+
+# ── Backend auto-detection (local-runtime) ───────────────────────────────────
+# Candidates are ordered best-first for the host accelerator and always end at
+# cpu. The first one this release publishes for the platform is installed, so a
+# lane that was never built (CUDA 12.9 on linux-arm64, say) is skipped.
+
+# CUDA lines Kompile builds, newest first (KOMPILE_PLATFORMS in build-scripts/build-common.sh).
+AUTO_CUDA_LINES="13.1 12.9 12.6"
+
+has_command() { command -v "$1" >/dev/null 2>&1; }
+
+# Major CUDA version the NVIDIA driver supports, from the nvidia-smi banner
+# ("CUDA Version: 12.8"); empty when the driver does not report one.
+nvidia_driver_cuda_major() {
+    local banner
+    banner="$(nvidia-smi 2>/dev/null | grep -m1 -o 'CUDA Version: *[0-9][0-9]*' || true)"
+    echo "${banner##*[: ]}"
+}
+
+# PCI vendor ids of the display adapters Linux exposes, e.g. 0x10de (NVIDIA), 0x1002 (AMD).
+linux_display_vendors() {
+    local device class vendor
+    for device in /sys/bus/pci/devices/*; do
+        { read -r class < "${device}/class" && read -r vendor < "${device}/vendor"; } 2>/dev/null || continue
+        case "${class}" in 0x03*) echo "${vendor}" ;; esac
+    done
+}
+
+host_has_amd_gpu() {
+    case "${PLATFORM}" in
+        linux-*)
+            [ -e /dev/kfd ] || has_command rocm-smi || [[ "$(linux_display_vendors)" == *0x1002* ]] ;;
+        windows-*)
+            has_command powershell.exe && [[ "$(powershell.exe -NoProfile -Command \
+                '(Get-CimInstance Win32_VideoController).Name' 2>/dev/null || true)" =~ AMD|Radeon ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+backend_candidates() {
+    local cuda_major line
+    if has_command nvidia-smi && nvidia-smi -L >/dev/null 2>&1; then
+        cuda_major="$(nvidia_driver_cuda_major)"
+        for line in ${AUTO_CUDA_LINES}; do
+            # The bundled CUDA runtime needs a driver of at least its own major
+            # version; minor versions are forward compatible (12.8 driver, 12.9 runtime).
+            if [ -z "${cuda_major}" ] || [ "${line%%.*}" -le "${cuda_major}" ]; then
+                echo "cuda-${line}"
+            else
+                info "cuda-${line}: needs a newer NVIDIA driver (this one supports CUDA ${cuda_major}.x)" >&2
+            fi
+        done
+    elif host_has_amd_gpu; then
+        # The qualified ZLUDA default, as for the amd-zluda variant; ROCm 10 stays opt-in.
+        echo "zluda-rocm-7.2.4"
+    fi
+    if [ "${PLATFORM}" = "macosx-arm64" ]; then echo "mps"; fi
+    if has_command vulkaninfo || [ -e /dev/dri/renderD128 ] \
+            || [ -e "${SYSTEMROOT:-/nonexistent}/System32/vulkan-1.dll" ]; then
+        echo "vulkan"
+    fi
+    echo "cpu"
+}
+
+# Points the install at one backend and remembers its archive when the release has one.
+try_backend() {
+    BACKEND_PROFILE="$1"
+    RELEASE_PLATFORM="$(release_platform)"
+    AUTO_DOWNLOAD_SELECTION="$(select_download_url local-runtime)"
+}
+
+# An AMD GPU runs on either runtime and only its owner knows which one they
+# want, so someone at a terminal is asked. Prints rocm or vulkan.
+ask_amd_runtime() {
+    local answer
+    {
+        echo ""
+        echo "  This machine has an AMD GPU. Which GPU runtime should Kompile install?"
+        echo "    1) ROCm    AMD's own GPU compute stack"
+        echo "    2) Vulkan  the cross-vendor GPU API that ships with every current graphics driver"
+    } >&2
+    while true; do
+        printf '  Choose 1 or 2 [1]: ' >&2
+        read -r answer || answer=""
+        case "${answer}" in
+            ""|1|[Rr]*) echo "rocm"; return ;;
+            2|[Vv]*) echo "vulkan"; return ;;
+        esac
+    done
+}
+
+AUTO_DOWNLOAD_SELECTION=""
+if [ "${AUTO_BACKEND}" = true ]; then
+    step "Detecting accelerator backend"
+    AUTO_CANDIDATES="$(backend_candidates)"
+    info "Candidates for this host, best first: $(echo ${AUTO_CANDIDATES})"
+    for AUTO_CANDIDATE in ${AUTO_CANDIDATES}; do
+        if try_backend "${AUTO_CANDIDATE}"; then break; fi
+        info "${AUTO_CANDIDATE}: no local-runtime archive for ${PLATFORM} in ${VERSION}"
+    done
+    # The ROCm lane was found for an AMD GPU. With Vulkan published as well and
+    # someone at the terminal, the choice is theirs; unattended installs keep ROCm.
+    if [[ "${BACKEND_PROFILE}" == zluda-rocm-* ]] && [ -n "${AUTO_DOWNLOAD_SELECTION}" ] \
+            && [[ " $(echo ${AUTO_CANDIDATES}) " == *" vulkan "* ]] && [ -t 0 ] && [ -t 2 ]; then
+        ROCM_PROFILE="${BACKEND_PROFILE}"
+        ROCM_SELECTION="${AUTO_DOWNLOAD_SELECTION}"
+        if ! try_backend vulkan || [ "$(ask_amd_runtime)" = "rocm" ]; then
+            BACKEND_PROFILE="${ROCM_PROFILE}"
+            RELEASE_PLATFORM="$(release_platform)"
+            AUTO_DOWNLOAD_SELECTION="${ROCM_SELECTION}"
+        fi
+    fi
+    if [ -n "${AUTO_DOWNLOAD_SELECTION}" ]; then
+        case "${BACKEND_PROFILE}" in
+            zluda-rocm-*) AUTO_LABEL=" (ROCm)" ;;
+            *) AUTO_LABEL="" ;;
+        esac
+        info "Selected backend: ${BACKEND_PROFILE}${AUTO_LABEL} (override with --backend-profile)"
+    fi
+fi
 
 if [ -z "${VARIANT}" ]; then
     # Auto: install cli-harness by default (fast native binary or portable JVM);
@@ -641,7 +784,9 @@ if [ -n "${ARCHIVE_URL}" ]; then
         *) echo "Unsupported archive URL (expected .tar.gz or .zip): ${ARCHIVE_URL}" >&2; exit 1 ;;
     esac
 else
-    if ! DOWNLOAD_SELECTION=$(select_download_url "${VARIANT}"); then
+    if [ -n "${AUTO_DOWNLOAD_SELECTION}" ]; then
+        DOWNLOAD_SELECTION="${AUTO_DOWNLOAD_SELECTION}"
+    elif ! DOWNLOAD_SELECTION=$(select_download_url "${VARIANT}"); then
         echo "No ${VARIANT}-${RELEASE_PLATFORM} distribution archive was found for version ${VERSION}" >&2
         exit 1
     fi
@@ -681,6 +826,36 @@ sha256_file() {
     else
         return 1
     fi
+}
+
+# SHA-256 of stdin, for hashing a download while it is being written.
+sha256_stream() {
+    if command -v sha256sum &>/dev/null; then
+        sha256sum | awk '{print $1}'
+    else
+        shasum -a 256 | awk '{print $1}'
+    fi
+}
+
+# Move an extracted tree into the install directory. A directory that already
+# exists there is merged entry by entry; everything else is renamed into place.
+# On one filesystem that copies no data, and a rename never rewrites a file that
+# a running process still has open.
+merge_tree() {
+    local source="$1" target="$2" entry name
+    for entry in "${source}"/* "${source}"/.[!.]* "${source}"/..?*; do
+        [ -e "${entry}" ] || [ -L "${entry}" ] || continue
+        name="${entry##*/}"
+        if [ -d "${target}/${name}" ]; then
+            if [ ! -d "${entry}" ] || [ -L "${entry}" ]; then
+                error "Cannot replace directory ${target}/${name} with a file from the archive"
+                return 1
+            fi
+            merge_tree "${entry}" "${target}/${name}"
+        else
+            mv -f -- "${entry}" "${target}/${name}"
+        fi
+    done
 }
 
 safe_relative_path() {
@@ -1072,8 +1247,13 @@ fi
 
 # Download
 step "Downloading ${ARCHIVE_NAME}"
-TEMP_DIR="$(mktemp -d)"
+# The workspace sits beside the install directory. A multi-gigabyte archive and
+# its extracted tree then stay out of /tmp, which is often RAM, and extraction
+# ends in renames instead of a second copy. $TMPDIR is the fallback when that
+# location is not writable.
+TEMP_DIR="$(mktemp -d "${INSTALL_DIR%/}.install.XXXXXX" 2>/dev/null || mktemp -d)"
 TEMP_ARCHIVE="${TEMP_DIR}/${ARCHIVE_NAME}"
+DOWNLOAD_STARTED=${SECONDS}
 
 # Fetch one URL into a file, with the progress output the verbosity asks for.
 download_url() {
@@ -1098,7 +1278,8 @@ download_url() {
 
 # GitHub rejects a release asset of 2 GiB or more, so an archive that large is
 # published in pieces: <archive>.parts lists "<sha256>  <archive>.part-NNN" in
-# order. Each piece is checked and appended; the joined archive is then checked
+# order. Each piece is streamed straight into the archive and hashed on the way,
+# so it is written once and never read back; the joined archive is then checked
 # against <archive>.sha256 below, like any other.
 PARTS_URL="${DOWNLOAD_URL}.parts"
 if ! url_exists "${DOWNLOAD_URL}" && url_exists "${PARTS_URL}"; then
@@ -1114,15 +1295,17 @@ if ! url_exists "${DOWNLOAD_URL}" && url_exists "${PARTS_URL}"; then
             error "Invalid entry in ${PARTS_URL}: ${PART_SHA} ${PART_NAME}"
             exit 1
         fi
-        PART_FILE="${TEMP_DIR}/${PART_NAME}"
+        PART_URL="${DOWNLOAD_URL%/*}/${PART_NAME}"
         info "Downloading ${PART_NAME}"
-        download_url "${DOWNLOAD_URL%/*}/${PART_NAME}" "${PART_FILE}"
-        if PART_ACTUAL=$(sha256_file "${PART_FILE}") && [ "${PART_ACTUAL}" != "${PART_SHA}" ]; then
-            error "Checksum mismatch for ${PART_NAME}! Expected ${PART_SHA}, got ${PART_ACTUAL}"
-            exit 1
+        if command -v sha256sum &>/dev/null || command -v shasum &>/dev/null; then
+            PART_ACTUAL=$(download_url "${PART_URL}" - | tee -a "${TEMP_ARCHIVE}" | sha256_stream)
+            if [ "${PART_ACTUAL}" != "${PART_SHA}" ]; then
+                error "Checksum mismatch for ${PART_NAME}! Expected ${PART_SHA}, got ${PART_ACTUAL}"
+                exit 1
+            fi
+        else
+            download_url "${PART_URL}" - >> "${TEMP_ARCHIVE}"
         fi
-        cat "${PART_FILE}" >> "${TEMP_ARCHIVE}"
-        rm -f "${PART_FILE}"
         PART_COUNT=$((PART_COUNT + 1))
     done < "${PARTS_FILE}"
     if [ "${PART_COUNT}" -eq 0 ]; then
@@ -1134,6 +1317,8 @@ else
 fi
 
 info "Downloaded $(du -h "${TEMP_ARCHIVE}" | cut -f1) to ${TEMP_ARCHIVE}"
+DOWNLOAD_SECONDS=$((SECONDS - DOWNLOAD_STARTED))
+VERIFY_STARTED=${SECONDS}
 
 # Download checksum. Updates fail closed when the sidecar or a SHA-256 tool is
 # unavailable; the legacy fresh-install path retains its optional-sidecar behavior.
@@ -1241,14 +1426,17 @@ else
     fi
 
     step "Extracting to ${INSTALL_DIR}"
+    VERIFY_SECONDS=$((SECONDS - VERIFY_STARTED))
+    EXTRACT_STARTED=${SECONDS}
     if [ "${ARCHIVE_EXT}" = "tar.gz" ]; then
         tar -xzf "${TEMP_ARCHIVE}" -C "${INSTALL_DIR}" --strip-components=1
     else
         UNZIP_TEMP="${TEMP_DIR}/unzip"
         mkdir -p "${UNZIP_TEMP}"
         unzip -o -q "${TEMP_ARCHIVE}" -d "${UNZIP_TEMP}"
-        cp -a "${UNZIP_TEMP}/${ARCHIVE_TOP_DIR}/." "${INSTALL_DIR}/"
+        merge_tree "${UNZIP_TEMP}/${ARCHIVE_TOP_DIR}" "${INSTALL_DIR}"
     fi
+    EXTRACT_SECONDS=$((SECONDS - EXTRACT_STARTED))
     if [ -n "${PRESERVED_MCP_CONFIG}" ]; then
         mkdir -p "${INSTALL_DIR}/data"
         cp -p "${PRESERVED_MCP_CONFIG}" "${INSTALL_DIR}/data/mcp-config.json"
@@ -1353,6 +1541,7 @@ fi
 step "Installation complete!"
 echo ""
 info "Installed to: ${INSTALL_DIR}"
+info "Time:         download ${DOWNLOAD_SECONDS}s, verify ${VERIFY_SECONDS}s, extract ${EXTRACT_SECONDS}s"
 if [ -d "${INSTALL_DIR}/bin" ]; then
     info "Binaries:     ${INSTALL_DIR}/bin/"
     ls "${INSTALL_DIR}/bin/" 2>/dev/null | while read -r f; do

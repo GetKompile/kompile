@@ -145,6 +145,17 @@ class SyncBootstrapAndCatalogTest {
     }
 
     @Test
+    void nvidiaHostDefaultsToTheCudaLineBuiltForItsPlatform() {
+        assertEquals("cuda-13.1", RemoteInstallProbe.defaultCudaProfile("linux-arm64"));
+        assertEquals("cuda-12.9", RemoteInstallProbe.defaultCudaProfile("linux-x86_64"));
+        assertEquals("cuda-12.9", RemoteInstallProbe.defaultCudaProfile("windows-x86_64"));
+
+        String script = RemoteInstallProbe.buildRemoteProbeScript(null);
+        assertTrue(script.contains("Linux-aarch64|Linux-arm64) BACKEND=cuda-13.1;;"), script);
+        assertTrue(script.contains("*) BACKEND=cuda-12.9;;"), script);
+    }
+
+    @Test
     void artifactDeployerHandlesEmptyBootstrapAndCrossBackendPolicies() throws Exception {
         Path localInstall = temp.resolve("local-install");
         write(localInstall.resolve("bin/kompile"), "#!/usr/bin/env bash\necho 0.1.0-SNAPSHOT\n");

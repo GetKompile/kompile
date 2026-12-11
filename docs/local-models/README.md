@@ -39,7 +39,7 @@ kompile install local-runtime
 # Or pin a specific hardware backend profile explicitly
 kompile install local-runtime --backend cuda-12.9
 kompile install local-runtime --backend cpu-avx2
-kompile install local-runtime --backend zluda
+kompile install local-runtime --backend zluda-rocm-7.2.4
 
 # Install from a configured mirror / S3 / R2 / local directory source
 kompile install local-runtime --from-source <source-name>
@@ -51,6 +51,15 @@ kompile install local-runtime --build-from-source /path/to/kompile-repo
 # Or sync local-runtime directly from a paired peer over pinned TLS
 kompile sync <peer> --artifacts local-runtime
 ```
+
+With no `--backend`, a release install picks the lane for the host and the release together:
+an NVIDIA GPU gets the newest CUDA lane its driver supports (the driver's CUDA major version
+must be at least the lane's, so a `CUDA Version: 12.8` driver installs `cuda-12.9`, not
+`cuda-13.1`), Apple Silicon gets `mps`. On an AMD GPU, Linux or Windows, the installer asks
+whether to use ROCm or Vulkan when both are published; an unattended install takes ROCm.
+The `-compile` build of a lane is preferred where it is published, and a lane the release
+does not publish for the platform falls through to the next one, ending at `cpu`. An install
+that already records a backend keeps it; `--backend <profile>` overrides the choice.
 
 Kompile stages the overlay at `<install-root>/lib/kompile-local-runtime.jar` with metadata in `.local-runtime-info.json`. It activates automatically on the next `kompile` invocation — no extra config flags required.
 

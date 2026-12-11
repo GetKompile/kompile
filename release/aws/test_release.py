@@ -4365,18 +4365,29 @@ class CliHarnessDistributionTest(unittest.TestCase):
             home = pathlib.Path(tmp) / "home"
             home.mkdir()
 
-            def run_installer(*arguments):
-                return subprocess.run(
-                    [
-                        "bash", str(REPOSITORY / "install.sh"), *arguments,
-                        "--version", "0.1.0-SNAPSHOT",
-                        "--dir", str(install),
-                        "--no-modify-path",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    env=dict(os.environ, HOME=str(home)),
-                )
+            def run_installer(*arguments, path_prefix=None, typed=None):
+                env = dict(os.environ, HOME=str(home))
+                if path_prefix is not None:
+                    env["PATH"] = f"{path_prefix}{os.pathsep}{env['PATH']}"
+                command = [
+                    "bash", str(REPOSITORY / "install.sh"), *arguments,
+                    "--version", "0.1.0-SNAPSHOT",
+                    "--dir", str(install),
+                    "--no-modify-path",
+                ]
+                if typed is None:
+                    return subprocess.run(command, capture_output=True, text=True, env=env)
+                # A terminal on stdin and stderr, with the answer already typed.
+                import pty
+                master, slave = pty.openpty()
+                try:
+                    os.write(master, typed)
+                    return subprocess.run(
+                        command, stdin=slave, stdout=subprocess.PIPE, stderr=slave,
+                        text=True, env=env, timeout=120)
+                finally:
+                    os.close(master)
+                    os.close(slave)
 
             base = run_installer("--variant", "cli-harness", "--archive-url", harness_zip.as_uri())
             self.assertEqual(0, base.returncode, base.stdout + base.stderr)
@@ -4385,6 +4396,60 @@ class CliHarnessDistributionTest(unittest.TestCase):
             self.assertEqual(0, overlay.returncode, overlay.stdout + overlay.stderr)
             self.assertIn(f"{rt_zip.name}.part-002", overlay.stdout + overlay.stderr)
             self.assertTrue((install / "lib" / "kompile-local-runtime.jar").is_file())
+
+            # 4. With no backend profile the overlay follows the host accelerator. A
+            # driver that reports CUDA 12.8 rules out the 13.1 runtime, and lanes the
+            # release does not publish fall through until cpu, the only one mirrored.
+            stub_bin = pathlib.Path(tmp) / "stub-bin"
+            stub_bin.mkdir()
+            stub = stub_bin / "nvidia-smi"
+            stub.write_text(
+                "#!/bin/sh\n"
+                "echo '| NVIDIA-SMI 570.144   Driver Version: 570.144   CUDA Version: 12.8 |'\n",
+                encoding="utf-8")
+            stub.chmod(0o755)
+            detected = run_installer(
+                "--variant", "local-runtime", "--url", mirror.as_uri(), path_prefix=stub_bin)
+            detected_output = detected.stdout + detected.stderr
+            self.assertEqual(0, detected.returncode, detected_output)
+            self.assertIn("best first: cuda-12.9 cuda-12.6 ", detected_output)
+            self.assertIn("cuda-13.1: needs a newer NVIDIA driver", detected_output)
+            self.assertIn("Selected backend: cpu", detected_output)
+            self.assertRegex(detected_output, r"Time: +download \d+s, verify \d+s, extract \d+s")
+            # The workspace beside the install directory is removed afterwards.
+            self.assertEqual([], sorted(p.name for p in install.parent.glob("install.install.*")))
+
+            # A published GPU lane wins over cpu. The stand-in archive is empty, so
+            # the install itself stops after the lane has been chosen.
+            gpu_mirror = pathlib.Path(tmp) / "gpu-mirror"
+            gpu_mirror.mkdir()
+            shutil.copy2(rt_zip, gpu_mirror / rt_zip.name)
+            (gpu_mirror / rt_zip.name.replace(".zip", "-cuda-12.9.zip")).write_bytes(b"")
+            gpu = run_installer(
+                "--variant", "local-runtime", "--backend-profile", "auto",
+                "--url", gpu_mirror.as_uri(), path_prefix=stub_bin)
+            self.assertNotEqual(0, gpu.returncode, gpu.stdout + gpu.stderr)
+            self.assertIn("Selected backend: cuda-12.9", gpu.stdout + gpu.stderr)
+
+            # An AMD GPU runs on ROCm or Vulkan. Unattended installs take ROCm; at a
+            # terminal the owner is asked, in those words, and the answer is used.
+            amd_bin = pathlib.Path(tmp) / "amd-bin"
+            amd_bin.mkdir()
+            for tool, status in (("nvidia-smi", 1), ("rocm-smi", 0), ("vulkaninfo", 0)):
+                (amd_bin / tool).write_text(f"#!/bin/sh\nexit {status}\n", encoding="utf-8")
+                (amd_bin / tool).chmod(0o755)
+            amd_mirror = pathlib.Path(tmp) / "amd-mirror"
+            amd_mirror.mkdir()
+            for lane in ("cuda-12.9-zluda-rocm-7.2.4", "vulkan"):
+                (amd_mirror / rt_zip.name.replace(".zip", f"-{lane}.zip")).write_bytes(b"")
+            unattended = run_installer(
+                "--variant", "local-runtime", "--url", amd_mirror.as_uri(), path_prefix=amd_bin)
+            self.assertIn("Selected backend: zluda-rocm-7.2.4 (ROCm)", unattended.stdout)
+            self.assertNotIn("Which GPU runtime", unattended.stdout + unattended.stderr)
+            asked = run_installer(
+                "--variant", "local-runtime", "--url", amd_mirror.as_uri(),
+                path_prefix=amd_bin, typed=b"2\n")
+            self.assertIn("Selected backend: vulkan", asked.stdout)
 
             # A piece that does not match its listed digest stops the install.
             (mirror / f"{rt_zip.name}.part-001").write_bytes(b"corrupt")

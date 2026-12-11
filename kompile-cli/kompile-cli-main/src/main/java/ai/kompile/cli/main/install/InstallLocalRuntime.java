@@ -129,7 +129,7 @@ public class InstallLocalRuntime implements Callable<Integer> {
             if (sourceRepo != null) {
                 return buildAndInstallFromSource(sourceRepo.toPath().toAbsolutePath().normalize(), targetRoot, effectiveBackend);
             }
-            return installFromRelease(targetRoot, effectiveBackend);
+            return installFromRelease(targetRoot, resolveReleaseBackend(backend, targetRoot));
         } catch (Exception e) {
             System.err.println("Failed to install local-runtime: " + e.getMessage());
             if (verbose) {
@@ -145,6 +145,20 @@ public class InstallLocalRuntime implements Callable<Integer> {
             return requestedBackend.trim();
         }
         return RemoteInstallProbe.probeLocal(targetRoot).effectiveBackend();
+    }
+
+    /**
+     * Backend handed to the release installer. With no backend requested and no lane recorded
+     * for the install, {@code auto} lets install.sh pick among the lanes the release publishes
+     * for this host.
+     */
+    static String resolveReleaseBackend(String requestedBackend, Path targetRoot) {
+        if (requestedBackend != null && !requestedBackend.isBlank()
+                && !"auto".equalsIgnoreCase(requestedBackend.trim())) {
+            return requestedBackend.trim();
+        }
+        RemoteInstallProbe probe = RemoteInstallProbe.probeLocal(targetRoot);
+        return probe.hasInstalledBackend() ? probe.installedBackend() : "auto";
     }
 
     private static void printStatus(Path targetRoot) throws IOException {

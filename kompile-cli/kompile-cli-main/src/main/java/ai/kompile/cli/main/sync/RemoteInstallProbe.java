@@ -52,10 +52,24 @@ public record RemoteInstallProbe(
 
     /** Prefers the installed backend profile from .dist-info.json, falling back to hardware detection. */
     public String effectiveBackend() {
-        if (installedBackend != null && !installedBackend.isBlank() && !"none".equalsIgnoreCase(installedBackend)) {
+        if (hasInstalledBackend()) {
             return installedBackend;
         }
         return (detectedBackend == null || detectedBackend.isBlank()) ? "cpu" : detectedBackend;
+    }
+
+    /** True when the install's metadata records a backend lane. */
+    public boolean hasInstalledBackend() {
+        return installedBackend != null && !installedBackend.isBlank() && !"none".equalsIgnoreCase(installedBackend);
+    }
+
+    /**
+     * CUDA line assumed for an NVIDIA host before a release is consulted: linux-arm64 is built
+     * for CUDA 13.1 only. A release install refines this in install.sh, which checks the driver
+     * and the lanes the release publishes.
+     */
+    static String defaultCudaProfile(String platform) {
+        return "linux-arm64".equals(platform) ? "cuda-13.1" : "cuda-12.9";
     }
 
     /** Probes a local Kompile install root without spawning SSH. */
@@ -123,7 +137,7 @@ public record RemoteInstallProbe(
         String osLower = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         if (osLower.contains("win")) {
             if (commandAvailable("nvidia-smi.exe") || commandAvailable("nvidia-smi")) {
-                return "cuda-12.9";
+                return defaultCudaProfile(currentPlatform());
             }
             if (commandAvailable("vulkaninfo.exe") || commandAvailable("vulkaninfo")) {
                 return "vulkan";
@@ -131,7 +145,7 @@ public record RemoteInstallProbe(
             return "cpu";
         }
         if (Files.exists(Path.of("/dev/nvidiactl")) && commandAvailable("nvidia-smi")) {
-            return "cuda-12.9";
+            return defaultCudaProfile(currentPlatform());
         }
         if (Files.exists(Path.of("/dev/kfd")) || commandAvailable("rocm-smi")) {
             return "zluda";
@@ -202,7 +216,10 @@ public record RemoteInstallProbe(
                 + "elif [ -x \"$KHOME/runtime/bin/java\" ]; then JBIN=\"$KHOME/runtime/bin/java\"; fi; "
                 + "if [ -n \"$JBIN\" ]; then JVER=\"$($JBIN -version 2>&1 | head -n 1)\"; else JVER=\"\"; fi; "
                 + "printf 'JAVA_VERSION=%s\\n' \"$JVER\"; "
-                + "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then BACKEND=cuda-12.9; "
+                + "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then "
+                + "case \"$(uname -s 2>/dev/null)-$(uname -m 2>/dev/null)\" in "
+                + "Linux-aarch64|Linux-arm64) BACKEND=" + defaultCudaProfile("linux-arm64") + ";; "
+                + "*) BACKEND=" + defaultCudaProfile("linux-x86_64") + ";; esac; "
                 + "elif [ -e /dev/kfd ] || command -v rocm-smi >/dev/null 2>&1; then BACKEND=zluda; "
                 + "elif command -v vulkaninfo >/dev/null 2>&1 || [ -e /dev/dri/renderD128 ]; then BACKEND=vulkan; "
                 + "else BACKEND=cpu; fi; "
