@@ -40,7 +40,7 @@ public class CliTerminalWebSocketConfiguration implements WebSocketConfigurer {
                     }
                     @Override public void afterHandshake(ServerHttpRequest request, ServerHttpResponse response,
                                                          WebSocketHandler handler, Exception exception) { }
-                }); // Spring's default same-origin policy, in addition to the loopback guard.
+                }); // Spring's default same-origin policy, in addition to CliTerminalController's guard.
     }
     private final class TerminalHandler extends TextWebSocketHandler {
         private String owner(WebSocketSession socket) { return (String) socket.getAttributes().get("owner"); }

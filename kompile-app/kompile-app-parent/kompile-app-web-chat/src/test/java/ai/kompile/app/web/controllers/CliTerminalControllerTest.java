@@ -36,22 +36,30 @@ class CliTerminalControllerTest {
         request.addHeader("X-Kompile-Terminal", "1");
         return request;
     }
-    @Test void loopbackSameOriginCliHandoffIsRequired() {
-        assertEquals(true, controller.capabilities(local()).get("available"));
-        var request = local(); request.setRemoteAddr("192.168.1.3");
-        assertEquals(false, controller.capabilities(request).get("available"));
-        assertThrows(ResponseStatusException.class, () -> controller.launch(request, null));
-        verifyNoInteractions(service);
+    /** A browser on another machine, opening the harness by the host's own name over plain HTTP. */
+    private MockHttpServletRequest remote() {
+        var request = new MockHttpServletRequest();
+        request.setScheme("http"); request.setServerName("kompile-box.lan"); request.setServerPort(8081);
+        request.setRemoteAddr("192.168.1.3"); request.setLocalAddr("192.168.1.2");
+        request.addHeader("Origin", "http://kompile-box.lan:8081");
+        request.addHeader("X-Kompile-Terminal", "1");
+        return request;
     }
-    @Test void rejectsRemoteBindDnsRebindingAndCrossOriginIncludingOtherPorts() {
+    @Test void browsersOnOtherMachinesCanOpenATerminalOnTheHarnessHost() throws Exception {
+        assertEquals(true, controller.capabilities(local()).get("available"));
+        assertEquals(true, controller.capabilities(remote()).get("available"));
+        var request = remote();
+        controller.launch(request, new CliTerminalService.Launch(null, 80, 24));
+        verify(service).launch(eq(request.getSession().getId()), any());
+    }
+    @Test void rejectsCrossOriginIncludingOtherPorts() {
         for (String origin : new String[]{"https://attacker.example", "http://localhost:9999", "null", "http://user@localhost:8081", "http://localhost:8081/path"}) {
             var request = local(); request.removeHeader("Origin"); request.addHeader("Origin", origin);
             assertThrows(ResponseStatusException.class, () -> controller.list(request));
         }
-        var rebinding = local(); rebinding.setServerName("attacker.example"); rebinding.removeHeader("Origin");
-        assertThrows(ResponseStatusException.class, () -> controller.list(rebinding));
-        var remoteBind = local(); remoteBind.setLocalAddr("192.168.1.2");
-        assertThrows(ResponseStatusException.class, () -> controller.list(remoteBind));
+        var remoteCrossOrigin = remote(); remoteCrossOrigin.removeHeader("Origin");
+        remoteCrossOrigin.addHeader("Origin", "http://kompile-box.lan:9999");
+        assertThrows(ResponseStatusException.class, () -> controller.list(remoteCrossOrigin));
         verifyNoInteractions(service);
     }
     @Test void mutationRequiresNonSimpleHeaderAndOwnerComesOnlyFromHttpSession() throws Exception {
@@ -87,10 +95,6 @@ class CliTerminalControllerTest {
         var crossOrigin = viaTailscaleServe(); crossOrigin.removeHeader("Origin");
         crossOrigin.addHeader("Origin", "https://attacker.example");
         assertThrows(ResponseStatusException.class, () -> controller.list(crossOrigin));
-        var plainHttpRemote = viaTailscaleServe(); plainHttpRemote.setSecure(false); plainHttpRemote.setScheme("http");
-        assertThrows(ResponseStatusException.class, () -> controller.list(plainHttpRemote));
-        var directTlsRemoteSocket = viaTailscaleServe(); directTlsRemoteSocket.setLocalAddr("100.64.0.9");
-        assertThrows(ResponseStatusException.class, () -> controller.list(directTlsRemoteSocket));
         verifyNoMoreInteractions(service);
     }
     @Test void hostedServerDoesNotOfferTerminal() {
