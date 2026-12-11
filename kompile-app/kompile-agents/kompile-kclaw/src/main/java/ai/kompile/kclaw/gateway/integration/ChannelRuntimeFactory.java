@@ -5,6 +5,8 @@
  */
 package ai.kompile.kclaw.gateway.integration;
 
+import ai.kompile.channel.api.ChannelType;
+import ai.kompile.channel.runtime.ChannelUserSessionResolver;
 import ai.kompile.gateway.core.gateway.channel.BaseChannelAdapter;
 import ai.kompile.gateway.core.gateway.channel.ChannelAdapter;
 import ai.kompile.gateway.core.gateway.channel.DefaultEmailClient;
@@ -73,6 +75,15 @@ public class ChannelRuntimeFactory {
         };
         adapter.setEventPublisher(eventPublisher);
         adapter.setAsyncDispatch(true);
+        if (connection.channelType() == ChannelType.USER_SESSIONS) {
+            List<String> sessionUserNames = strings(connection.settings(), "sessionUserNames");
+            adapter.setSessionKeyResolver((config, message) -> {
+                String userLabel = ChannelUserSessionResolver.resolveUserLabel(message, sessionUserNames);
+                return userLabel == null
+                        ? null
+                        : ChannelUserSessionResolver.buildUserSessionKey(connection.name(), userLabel);
+            });
+        }
         adapter.updateConfig(new ChannelAdapter.AdapterConfig(
                 "*",
                 connection.agentId(),
@@ -113,6 +124,7 @@ public class ChannelRuntimeFactory {
         if (request.getMetadata() != null) metadata.putAll(request.getMetadata());
         metadata.put("connectionName", connection.name());
         metadata.put("engine", connection.engine().name());
+        metadata.put("channelType", connection.channelType().name());
         if (connection.model() != null && !connection.model().isBlank()) {
             metadata.put("model", connection.model());
         }
@@ -124,6 +136,10 @@ public class ChannelRuntimeFactory {
             String instance = string(connection.settings(), "harnessInstance");
             if (instance != null && !instance.isBlank()) {
                 metadata.put("harnessInstance", instance.trim());
+            }
+            List<String> sessionUserNames = strings(connection.settings(), "sessionUserNames");
+            if (!sessionUserNames.isEmpty()) {
+                metadata.put("sessionUserNames", sessionUserNames);
             }
         }
         return AgentRequest.builder()

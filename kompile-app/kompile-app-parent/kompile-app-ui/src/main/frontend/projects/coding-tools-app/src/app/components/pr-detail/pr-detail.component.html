@@ -27,7 +27,8 @@
         <button *ngIf="detail.webChatUrl" type="button" class="hdr-btn" (click)="openInWebChat()">
           <mat-icon>open_in_new</mat-icon> Open in Web Chat
         </button>
-        <button type="button" class="hdr-btn primary" (click)="reviewMenuOpen = !reviewMenuOpen">
+        <button type="button" class="hdr-btn primary" (click)="reviewMenuOpen = !reviewMenuOpen"
+                [disabled]="!reviewProject" [matTooltip]="reviewProject ? '' : noReviewProjectHint">
           <mat-icon>rate_review</mat-icon> Review Changes
         </button>
       </div>
@@ -51,6 +52,11 @@
           <span class="del">-{{ detail.summary.linesRemoved }}</span>
         </span>
         <span class="viewed-progress">{{ viewedCount }} / {{ detail.files.length }} files viewed</span>
+      </div>
+
+      <div *ngIf="reviewError" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+        <mat-icon>error_outline</mat-icon>
+        <span>{{ reviewError }}</span>
       </div>
 
       <!-- Review Decision Drawer -->
@@ -106,7 +112,7 @@
       </button>
       <button type="button" class="pr-tab" [class.active]="activeTab === 'conversation'" (click)="setActiveTab('conversation')">
         <mat-icon>forum</mat-icon> Conversation &amp; Timeline
-        <span class="tab-count">{{ detail.turns.length || detail.entries.length }}</span>
+        <span class="tab-count">{{ detail.turns.length || allEntries.length }}</span>
       </button>
       <button type="button" class="pr-tab" [class.active]="activeTab === 'drafts'" (click)="setActiveTab('drafts')">
         <mat-icon>edit_note</mat-icon> Drafts <span class="tab-count">{{ detail.drafts.length }}</span>
@@ -133,7 +139,7 @@
         <div class="file-tree-items">
           <button type="button"
                   class="tree-item"
-                  *ngFor="let f of filteredFiles; trackBy: trackByFilePath"
+                  *ngFor="let f of displayedSidebarFiles; trackBy: trackByFilePath"
                   [class.selected]="activeJuxtaposeFile?.filePath === f.filePath"
                   [class.viewed]="isFileViewed(f.filePath)"
                   (click)="selectJuxtaposeFile(f.filePath)">
@@ -148,6 +154,12 @@
               <span class="add">+{{ f.linesAdded }}</span>
               <span class="del">-{{ f.linesRemoved }}</span>
             </span>
+          </button>
+          <button type="button"
+                  class="tree-item"
+                  *ngIf="filteredFiles.length > displayedSidebarFiles.length"
+                  (click)="showMoreSidebarFiles()">
+            <span class="tree-name">Show more files ({{ filteredFiles.length - displayedSidebarFiles.length }} remaining)…</span>
           </button>
         </div>
       </aside>
@@ -165,29 +177,35 @@
             </button>
             <button type="button"
                     class="step-chip"
-                    *ngFor="let e of f.entries; let idx = index"
+                    *ngFor="let e of visibleStepEntries(f); let idx = index; trackBy: trackByEntryId"
                     [class.active]="stepIndexFor(f.filePath) === idx"
                     (click)="setStepIndex(f.filePath, idx)">
               #{{ idx + 1 }} {{ e.diffType || e.toolName }} (+{{ e.linesAdded }}/-{{ e.linesRemoved }})
             </button>
+            <button type="button"
+                    class="step-chip"
+                    *ngIf="f.entries.length > visibleStepEntries(f).length"
+                    (click)="expandStepChips(f.filePath)">
+              +{{ f.entries.length - visibleStepEntries(f).length }} more edits
+            </button>
           </div>
 
-          <div *ngIf="loadingFileDiff[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+          <div *ngIf="loadingFileDiff[f.filePath] || isActiveStepLoading(f)" class="muted-card" style="display:flex;align-items:center;gap:10px;">
             <mat-spinner diameter="20"></mat-spinner>
             <span>Loading diff for {{ f.displayPath }}…</span>
           </div>
-          <div *ngIf="!loadingFileDiff[f.filePath] && fileDiffError[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+          <div *ngIf="!loadingFileDiff[f.filePath] && !isActiveStepLoading(f) && fileDiffError[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
             <mat-icon>error_outline</mat-icon>
             <span>{{ fileDiffError[f.filePath] }}</span>
             <button type="button" class="btn-outline" (click)="ensureFileHydrated(f.filePath, true)">Retry</button>
           </div>
-          <div *ngIf="!loadingFileDiff[f.filePath] && !fileDiffError[f.filePath] && !isFileHydrated(f)" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+          <div *ngIf="!loadingFileDiff[f.filePath] && !isActiveStepLoading(f) && !fileDiffError[f.filePath] && !isFileHydrated(f)" class="muted-card" style="display:flex;align-items:center;gap:10px;">
             <span>Diff content for {{ f.displayPath }} is loaded on demand.</span>
             <button type="button" class="btn-outline" (click)="ensureFileHydrated(f.filePath)">Load diff</button>
           </div>
 
           <app-pr-diff-viewer
-            *ngIf="!loadingFileDiff[f.filePath] && !fileDiffError[f.filePath] && isFileHydrated(f)"
+            *ngIf="!loadingFileDiff[f.filePath] && !isActiveStepLoading(f) && !fileDiffError[f.filePath] && isFileHydrated(f)"
             [filePath]="f.filePath"
             [displayPath]="f.displayPath"
             [changeType]="f.changeType"
@@ -362,7 +380,7 @@
         <div class="file-tree-items">
           <button type="button"
                   class="tree-item"
-                  *ngFor="let f of filteredFiles; trackBy: trackByFilePath"
+                  *ngFor="let f of displayedSidebarFiles; trackBy: trackByFilePath"
                   [class.selected]="selectedFilePath === f.filePath"
                   [class.viewed]="isFileViewed(f.filePath)"
                   (click)="selectFile(f.filePath)">
@@ -378,12 +396,18 @@
               <span class="del">-{{ f.linesRemoved }}</span>
             </span>
           </button>
+          <button type="button"
+                  class="tree-item"
+                  *ngIf="filteredFiles.length > displayedSidebarFiles.length"
+                  (click)="showMoreSidebarFiles()">
+            <span class="tree-name">Show more files ({{ filteredFiles.length - displayedSidebarFiles.length }} remaining)…</span>
+          </button>
         </div>
       </aside>
 
       <!-- Right Diff Stream -->
       <section class="diff-stream">
-        <div *ngFor="let f of visibleFiles; trackBy: trackByFilePath" class="file-diff-block">
+        <div *ngFor="let f of displayedVisibleFiles; trackBy: trackByFilePath" class="file-diff-block">
           <!-- Step selector & surrounding transcript toggle -->
           <div class="step-bar">
             <ng-container *ngIf="f.entries.length > 1">
@@ -393,10 +417,16 @@
               </button>
               <button type="button"
                       class="step-chip"
-                      *ngFor="let e of f.entries; let idx = index"
+                      *ngFor="let e of visibleStepEntries(f); let idx = index; trackBy: trackByEntryId"
                       [class.active]="stepIndexFor(f.filePath) === idx"
                       (click)="setStepIndex(f.filePath, idx)">
                 #{{ idx + 1 }} {{ e.diffType || e.toolName }} (+{{ e.linesAdded }}/-{{ e.linesRemoved }})
+              </button>
+              <button type="button"
+                      class="step-chip"
+                      *ngIf="f.entries.length > visibleStepEntries(f).length"
+                      (click)="expandStepChips(f.filePath)">
+                +{{ f.entries.length - visibleStepEntries(f).length }} more edits
               </button>
             </ng-container>
             <span class="spacer"></span>
@@ -412,21 +442,21 @@
 
           <div class="file-diff-split" [class.with-transcript]="transcriptDrawerFilePath === f.filePath">
             <div class="file-diff-main">
-              <div *ngIf="loadingFileDiff[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+              <div *ngIf="loadingFileDiff[f.filePath] || isActiveStepLoading(f)" class="muted-card" style="display:flex;align-items:center;gap:10px;">
                 <mat-spinner diameter="20"></mat-spinner>
                 <span>Loading diff for {{ f.displayPath }}…</span>
               </div>
-              <div *ngIf="!loadingFileDiff[f.filePath] && fileDiffError[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+              <div *ngIf="!loadingFileDiff[f.filePath] && !isActiveStepLoading(f) && fileDiffError[f.filePath]" class="muted-card" style="display:flex;align-items:center;gap:10px;">
                 <mat-icon>error_outline</mat-icon>
                 <span>{{ fileDiffError[f.filePath] }}</span>
                 <button type="button" class="btn-outline" (click)="ensureFileHydrated(f.filePath, true)">Retry</button>
               </div>
-              <div *ngIf="!loadingFileDiff[f.filePath] && !fileDiffError[f.filePath] && !isFileHydrated(f)" class="muted-card" style="display:flex;align-items:center;gap:10px;">
+              <div *ngIf="!loadingFileDiff[f.filePath] && !isActiveStepLoading(f) && !fileDiffError[f.filePath] && !isFileHydrated(f)" class="muted-card" style="display:flex;align-items:center;gap:10px;">
                 <span>{{ f.displayPath }} (+{{ f.linesAdded }}/-{{ f.linesRemoved }}, {{ f.editCount }} edit{{ f.editCount === 1 ? '' : 's' }})</span>
                 <button type="button" class="btn-outline" (click)="ensureFileHydrated(f.filePath)">Load diff</button>
               </div>
               <app-pr-diff-viewer
-                *ngIf="!loadingFileDiff[f.filePath] && !fileDiffError[f.filePath] && isFileHydrated(f)"
+                *ngIf="!loadingFileDiff[f.filePath] && !isActiveStepLoading(f) && !fileDiffError[f.filePath] && isFileHydrated(f)"
                 [filePath]="f.filePath"
                 [displayPath]="f.displayPath"
                 [changeType]="f.changeType"
@@ -483,6 +513,10 @@
             </app-file-context-panel>
           </div>
         </div>
+        <div *ngIf="visibleFiles.length > displayedVisibleFiles.length" class="muted-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+          <span>Showing {{ displayedVisibleFiles.length }} of {{ visibleFiles.length }} files</span>
+          <button type="button" class="btn-outline" (click)="showMoreVisibleFiles()">Show 25 more files</button>
+        </div>
       </section>
     </div>
 
@@ -520,7 +554,7 @@
         <h3 class="section-heading">Conversation Transcript ({{ detail.turns.length }} turns)</h3>
         <div *ngIf="detail.turns.length === 0" class="muted-card">
           Transcript turns were not found on local adapters for session <code>{{ sessionId }}</code>.
-          The {{ detail.entries.length }} indexed edits are shown below.
+          The {{ allEntries.length }} indexed edits are shown below.
         </div>
 
         <div class="turn-card" *ngFor="let t of detail.turns" [ngClass]="'role-' + t.role">
@@ -544,8 +578,8 @@
       </div>
 
       <aside class="timeline-sidebar">
-        <h3 class="section-heading">Edit Timeline ({{ detail.entries.length }})</h3>
-        <div class="edit-timeline-item" *ngFor="let e of detail.entries">
+        <h3 class="section-heading">Edit Timeline ({{ allEntries.length }})</h3>
+        <div class="edit-timeline-item" *ngFor="let e of displayedTimelineEntries; trackBy: trackByEntryId">
           <div class="et-top">
             <span class="et-type">{{ e.diffType || e.toolName }}</span>
             <span class="diffstat small">
@@ -553,7 +587,7 @@
               <span class="del">-{{ e.linesRemoved }}</span>
             </span>
           </div>
-          <button type="button" class="et-file" (click)="activeTab = 'files'; selectedFilePath = e.filePath">
+          <button type="button" class="et-file" (click)="activeTab = 'files'; selectedFilePath = e.filePath; ensureFileHydrated(e.filePath)">
             {{ e.filePath }}
           </button>
           <div class="et-meta">
@@ -562,6 +596,13 @@
             <span>· {{ formatTime(e.timestamp) }}</span>
           </div>
         </div>
+        <button type="button"
+                class="btn-outline"
+                style="width:100%;margin-top:8px;"
+                *ngIf="allEntries.length > displayedTimelineEntries.length"
+                (click)="showMoreTimelineEntries()">
+          Show more edits ({{ allEntries.length - displayedTimelineEntries.length }} remaining)
+        </button>
       </aside>
     </div>
 
@@ -616,7 +657,10 @@
       </a>
 
       <div class="dlc-top" style="margin: 18px 0 8px; gap: 10px;">
-        <strong>Test Milestones ({{ detail.testMilestones?.length || 0 }})</strong>
+        <strong>Test Milestones ({{ detail.summary.milestoneCount ?? detail.testMilestones?.length ?? 0 }})</strong>
+        <span *ngIf="detail.testMilestones && detail.summary.milestoneCount && detail.summary.milestoneCount > detail.testMilestones.length" class="chip">
+          Showing latest {{ detail.testMilestones.length }}
+        </span>
         <a class="open-pr-link" [routerLink]="['/milestones']" [queryParams]="{ sessionId: sessionId }" style="font-size: 12px;">
           Open in Test Milestones →
         </a>

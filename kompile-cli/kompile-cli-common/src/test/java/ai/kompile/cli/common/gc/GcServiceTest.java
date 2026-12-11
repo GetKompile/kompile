@@ -167,7 +167,7 @@ class GcServiceTest {
         assertEquals(List.of("chats", "trash", "journals", "logs", "temp", "session-tmp",
                         "process-output", "aux-state", "compress", "models",
                         "components", "harnesses", "native-libs", "code-index", "lib", "backups",
-                        "agent-state", "cache", "external-caches"),
+                        "agent-state", "projects", "cache", "external-caches"),
                 report.results().stream().map(GcResult::targetId).toList());
         assertEquals(List.of("chats", "logs", "temp", "session-tmp", "process-output", "aux-state", "compress",
                         "native-libs"),

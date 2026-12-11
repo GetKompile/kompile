@@ -38,19 +38,35 @@ public final class LogsGcTarget implements GcTarget {
 
     public static final String ID = "logs";
 
-    private final BiFunction<Path, Path, Integer> sweep;
+    /** Runs retention for the home logs and every given project root; returns runs retired. */
+    @FunctionalInterface
+    interface Sweep {
+        int run(Path homeLogs, List<Path> projectRoots);
+    }
+
+    private final Sweep sweep;
 
     public LogsGcTarget() {
-        this(LogsGcTarget::sweepConfiguredLogs);
+        this.sweep = LogsGcTarget::sweepConfiguredLogs;
     }
 
     /** @param sweep runs retention for the home logs and the given project (may be null); returns runs retired */
     public LogsGcTarget(ToIntFunction<Path> sweep) {
-        this((homeLogs, workingDirectory) -> sweep.applyAsInt(workingDirectory));
+        this.sweep = (homeLogs, roots) -> {
+            if (roots.isEmpty()) return sweep.applyAsInt(null);
+            int retired = 0;
+            for (Path root : roots) retired += sweep.applyAsInt(root);
+            return retired;
+        };
     }
 
     public LogsGcTarget(BiFunction<Path, Path, Integer> sweep) {
-        this.sweep = sweep;
+        this.sweep = (homeLogs, roots) -> {
+            if (roots.isEmpty()) return sweep.apply(homeLogs, null);
+            int retired = sweep.apply(homeLogs, roots.get(0));
+            for (int i = 1; i < roots.size(); i++) retired += sweep.apply(null, roots.get(i));
+            return retired;
+        };
     }
 
     @Override public String id() { return ID; }
@@ -64,25 +80,37 @@ public final class LogsGcTarget implements GcTarget {
     @Override public GcResult run(GcOptions options, boolean dryRun) throws IOException {
         Path homeLogs = options.getKompileHome().resolve("logs").toAbsolutePath().normalize();
         // Only a project's own store is counted, so running from the home directory never counts it twice.
-        Path projectLogs = options.getWorkingDirectory() == null ? null
-                : options.getWorkingDirectory().resolve(".kompile").resolve("logs").toAbsolutePath().normalize();
-        if (homeLogs.equals(projectLogs)) projectLogs = null;
-        long before = GcFiles.size(homeLogs) + GcFiles.size(projectLogs);
+        List<Path> roots = options.projectRoots();
+        long before = GcFiles.size(homeLogs) + projectLogsSize(homeLogs, roots);
         if (dryRun)
             return new GcResult(ID, true, before, 0, 0,
                     List.of("log retention has no preview mode: sizes only, nothing was evaluated"), List.of());
-        int retired = sweep.apply(homeLogs, options.getWorkingDirectory());
-        long after = GcFiles.size(homeLogs) + GcFiles.size(projectLogs);
+        int retired = sweep.run(homeLogs, roots);
+        long after = GcFiles.size(homeLogs) + projectLogsSize(homeLogs, roots);
         return new GcResult(ID, false, before, Math.max(0, before - after), retired,
-                List.of("retired " + retired + " log run(s) under the configured log retention policy"), List.of());
+                List.of("retired " + retired + " log run(s) under the configured log retention policy"
+                        + (roots.size() > 1 ? " across " + roots.size() + " projects" : "")), List.of());
     }
 
-    private static int sweepConfiguredLogs(Path homeLogs, Path workingDirectory) {
+    private static long projectLogsSize(Path homeLogs, List<Path> roots) throws IOException {
+        long total = 0;
+        for (Path root : roots) {
+            Path projectLogs = projectLogs(root);
+            if (!projectLogs.equals(homeLogs)) total += GcFiles.size(projectLogs);
+        }
+        return total;
+    }
+
+    private static Path projectLogs(Path root) {
+        return root.resolve(".kompile").resolve("logs").toAbsolutePath().normalize();
+    }
+
+    private static int sweepConfiguredLogs(Path homeLogs, List<Path> roots) {
         LogRetentionPolicy policy = LogRetentionConfig.load().toPolicy();
         File homeLogsDir = homeLogs != null ? homeLogs.toFile() : null;
         int retired = RetentionSweeper.runNow(homeLogsDir, policy).totalRetired();
-        if (workingDirectory != null) {
-            Path projectLogs = workingDirectory.resolve(".kompile").resolve("logs").toAbsolutePath().normalize();
+        for (Path root : roots) {
+            Path projectLogs = projectLogs(root);
             if (homeLogs == null || !homeLogs.equals(projectLogs)) {
                 retired += RetentionSweeper.runNow(projectLogs.toFile(), policy).totalRetired();
             }

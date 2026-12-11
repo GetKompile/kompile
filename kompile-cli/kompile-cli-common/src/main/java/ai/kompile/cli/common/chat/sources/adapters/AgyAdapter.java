@@ -76,6 +76,10 @@ public class AgyAdapter implements ChatSourceAdapter {
 
     record DesktopCatalogEntry(String id, String title, int stepCount, long updatedAtMillis, String workspacePath) { }
 
+    private record CachedDesktopCatalog(Path dbPath, long mtimeMs, long sizeBytes,
+                                        Map<String, DesktopCatalogEntry> entries) { }
+    private volatile CachedDesktopCatalog desktopCatalogCache;
+
     @Override
     public String id() {
         return ID;
@@ -346,6 +350,28 @@ public class AgyAdapter implements ChatSourceAdapter {
 
     @Override
     public List<ChatSessionSummary> list() throws IOException {
+        return listInternal(null, -1);
+    }
+
+    @Override
+    public List<ChatSessionSummary> list(int limit) throws IOException {
+        return listInternal(null, limit);
+    }
+
+    @Override
+    public List<ChatSessionSummary> list(Path workingDirectory) throws IOException {
+        return listInternal(workingDirectory == null ? null : workingDirectory.toAbsolutePath().normalize(), -1);
+    }
+
+    @Override
+    public List<ChatSessionSummary> list(Path workingDirectory, int limit) throws IOException {
+        return listInternal(workingDirectory == null ? null : workingDirectory.toAbsolutePath().normalize(), limit);
+    }
+
+    private List<ChatSessionSummary> listInternal(Path workingDirectory, int limit) throws IOException {
+        if (limit == 0) {
+            return Collections.emptyList();
+        }
         Map<String, ChatSessionSummary> merged = new LinkedHashMap<>();
         Map<String, DesktopCatalogEntry> desktopCatalog = readDesktopStateVscdbSummaries();
 
@@ -354,12 +380,15 @@ public class AgyAdapter implements ChatSourceAdapter {
                     root.getFileName() == null ? "" : root.getFileName().toString());
 
             // 1. Live SQLite catalog (most complete & freshest metadata, including workspace URIs).
-            for (ChatSessionSummary summary : readSummariesDb(root, desktopCatalog)) {
+            for (ChatSessionSummary summary : readSummariesDb(root, desktopCatalog, workingDirectory, limit)) {
                 merged.putIfAbsent(summary.sessionId(), summary);
             }
 
             // 2. Legacy metadata cache (fills in older sessions not present in SQLite).
             for (ChatSessionSummary summary : readLegacyMetadataSummaries(root)) {
+                if (workingDirectory != null && !matchesWorkspace(summary.workingDirectory(), workingDirectory)) {
+                    continue;
+                }
                 merged.putIfAbsent(summary.sessionId(), summary);
             }
 
@@ -373,11 +402,17 @@ public class AgyAdapter implements ChatSourceAdapter {
                         if (merged.containsKey(id)) {
                             continue;
                         }
+                        DesktopCatalogEntry desktop = desktopCatalog.get(id);
+                        String workspace = firstNonBlankString(
+                                desktop == null ? null : desktop.workspacePath(),
+                                lastBySession.get(id));
+                        if (workingDirectory != null && !matchesWorkspace(workspace, workingDirectory)) {
+                            continue;
+                        }
                         Path transcript = transcriptFile(dir);
                         if (!Files.isRegularFile(transcript)) {
                             continue;
                         }
-                        DesktopCatalogEntry desktop = desktopCatalog.get(id);
                         long updated = ChatAdapterSupport.lastModified(transcript);
                         if (desktop != null && desktop.updatedAtMillis() > updated) {
                             updated = desktop.updatedAtMillis();
@@ -392,9 +427,6 @@ public class AgyAdapter implements ChatSourceAdapter {
                         if (title == null || title.isBlank()) {
                             title = (isDesktopRoot ? "(antigravity desktop) " : "(agy) ") + id;
                         }
-                        String workspace = firstNonBlankString(
-                                desktop == null ? null : desktop.workspacePath(),
-                                lastBySession.get(id));
                         int steps = desktop != null && desktop.stepCount() > 0 ? desktop.stepCount() : -1;
                         merged.put(id, new ChatSessionSummary(id, id(), title, id(), steps, updated, workspace));
                     }
@@ -417,13 +449,16 @@ public class AgyAdapter implements ChatSourceAdapter {
                             continue;
                         }
                         DesktopCatalogEntry desktop = desktopCatalog.get(id);
+                        String workspace = firstNonBlankString(
+                                desktop == null ? null : desktop.workspacePath(),
+                                lastBySession.get(id));
+                        if (workingDirectory != null && !matchesWorkspace(workspace, workingDirectory)) {
+                            continue;
+                        }
                         long updated = ChatAdapterSupport.lastModified(file);
                         if (desktop != null && desktop.updatedAtMillis() > updated) {
                             updated = desktop.updatedAtMillis();
                         }
-                        String workspace = firstNonBlankString(
-                                desktop == null ? null : desktop.workspacePath(),
-                                lastBySession.get(id));
                         String title = desktop != null ? cleanTitle(desktop.title()) : null;
                         Path brainSessionDir = root.resolve("brain").resolve(id);
                         if (title == null && Files.isDirectory(brainSessionDir)) {
@@ -453,6 +488,9 @@ public class AgyAdapter implements ChatSourceAdapter {
             if (merged.containsKey(entry.id())) {
                 continue;
             }
+            if (workingDirectory != null && !matchesWorkspace(entry.workspacePath(), workingDirectory)) {
+                continue;
+            }
             String title = cleanTitle(entry.title());
             if (title == null && entry.workspacePath() == null) {
                 continue;
@@ -470,7 +508,24 @@ public class AgyAdapter implements ChatSourceAdapter {
 
         List<ChatSessionSummary> out = new ArrayList<>(merged.values());
         out.sort((a, b) -> Long.compare(b.lastModifiedMillis(), a.lastModifiedMillis()));
+        if (limit >= 0 && out.size() > limit) {
+            return new ArrayList<>(out.subList(0, limit));
+        }
         return out;
+    }
+
+    private static boolean matchesWorkspace(String workspace, Path targetDirectory) {
+        if (targetDirectory == null) {
+            return true;
+        }
+        if (workspace == null || workspace.isBlank()) {
+            return false;
+        }
+        if (ChatAdapterSupport.pathsEqual(workspace, targetDirectory)) {
+            return true;
+        }
+        Path parsed = workspaceToPath(workspace);
+        return parsed != null && ChatAdapterSupport.pathsEqual(parsed.toString(), targetDirectory);
     }
 
     @Override
@@ -944,7 +999,11 @@ public class AgyAdapter implements ChatSourceAdapter {
 
     // ── SQLite catalog reader ────────────────────────────────────────────
 
-    private List<ChatSessionSummary> readSummariesDb(Path root, Map<String, DesktopCatalogEntry> desktopCatalog) {
+    private List<ChatSessionSummary> readSummariesDb(
+            Path root,
+            Map<String, DesktopCatalogEntry> desktopCatalog,
+            Path workingDirectory,
+            int limit) {
         Path db = root.resolve("conversation_summaries.db");
         if (!Files.isRegularFile(db)) {
             return Collections.emptyList();
@@ -968,6 +1027,14 @@ public class AgyAdapter implements ChatSourceAdapter {
                     continue;
                 }
                 DesktopCatalogEntry desktop = desktopCatalog.get(id);
+                Path workspacePath = primaryWorkspaceFromJsonArray(rs.getString("workspace_uris"));
+                String workspaceText = workspacePath != null
+                        ? workspacePath.toString()
+                        : (desktop != null ? desktop.workspacePath() : null);
+                // Filter by workspace BEFORE touching brain/transcript files on disk.
+                if (workingDirectory != null && !matchesWorkspace(workspaceText, workingDirectory)) {
+                    continue;
+                }
                 String title = cleanTitle(rs.getString("title"));
                 if (title == null) {
                     title = cleanTitle(rs.getString("preview"));
@@ -993,11 +1060,10 @@ public class AgyAdapter implements ChatSourceAdapter {
                 if (updated == 0L) {
                     updated = conversationModifiedFallback(root, id);
                 }
-                Path workspacePath = primaryWorkspaceFromJsonArray(rs.getString("workspace_uris"));
-                String workspaceText = workspacePath != null
-                        ? workspacePath.toString()
-                        : (desktop != null ? desktop.workspacePath() : null);
                 out.add(new ChatSessionSummary(id, id(), title, id(), steps, updated, workspaceText));
+                if (limit >= 0 && out.size() >= limit) {
+                    break;
+                }
             }
         } catch (Exception ignored) {
             return Collections.emptyList();
@@ -1370,24 +1436,40 @@ public class AgyAdapter implements ChatSourceAdapter {
     // ── Antigravity Desktop state.vscdb protobuf catalog reader ──────────
 
     private Map<String, DesktopCatalogEntry> readDesktopStateVscdbSummaries() {
-        Optional<Path> db = desktopStateDb();
-        if (db.isEmpty() || !ChatAdapterSupport.sqliteAvailable()) {
+        Optional<Path> dbOpt = desktopStateDb();
+        if (dbOpt.isEmpty() || !ChatAdapterSupport.sqliteAvailable()) {
             return Collections.emptyMap();
         }
-        try (Connection conn = openReadOnlySqlite(db.get());
+        Path db = dbOpt.get();
+        long mtime = ChatAdapterSupport.lastModified(db);
+        long size = -1L;
+        try {
+            size = Files.size(db);
+        } catch (IOException ignored) {
+        }
+        CachedDesktopCatalog cached = desktopCatalogCache;
+        if (cached != null && cached.dbPath().equals(db)
+                && cached.mtimeMs() == mtime && cached.sizeBytes() == size) {
+            return cached.entries();
+        }
+        try (Connection conn = openReadOnlySqlite(db);
              PreparedStatement ps = conn.prepareStatement(
                      "SELECT value FROM ItemTable WHERE key = ? LIMIT 1")) {
             ps.setString(1, DESKTOP_STATE_KEY);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
+                    desktopCatalogCache = new CachedDesktopCatalog(db, mtime, size, Collections.emptyMap());
                     return Collections.emptyMap();
                 }
                 String encoded = rs.getString(1);
                 if (encoded == null || encoded.isBlank()) {
+                    desktopCatalogCache = new CachedDesktopCatalog(db, mtime, size, Collections.emptyMap());
                     return Collections.emptyMap();
                 }
                 byte[] decoded = Base64.getDecoder().decode(encoded.trim());
-                return parseAgentManagerInitState(decoded);
+                Map<String, DesktopCatalogEntry> parsed = Collections.unmodifiableMap(parseAgentManagerInitState(decoded));
+                desktopCatalogCache = new CachedDesktopCatalog(db, mtime, size, parsed);
+                return parsed;
             }
         } catch (Exception ignored) {
             return Collections.emptyMap();

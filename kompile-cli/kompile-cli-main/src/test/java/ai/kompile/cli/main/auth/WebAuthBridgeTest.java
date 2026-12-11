@@ -236,6 +236,51 @@ class WebAuthBridgeTest {
     }
 
     @Test
+    void githubTokenIsATokenOnlyIntegrationLikeDiscordAndNeverLeaks() throws Exception {
+        CredentialStore store = new CredentialStore(tempDir.resolve("auth.json"));
+        OAuthClientSettings clients = new OAuthClientSettings(tempDir.resolve("oauth-clients.json"));
+        ObsidianVaultRegistry vaults = new ObsidianVaultRegistry(tempDir.resolve("obsidian-vaults.json"), store);
+        OAuthProviderRegistry registry = new OAuthProviderRegistry();
+
+        JsonNode before = findProvider(
+                WebAuthBridge.buildStatus(store, registry, clients, vaults, fakeProbes(false, null, false)), "github");
+        assertEquals("integration", before.path("category").asText());
+        assertEquals("api-key", before.path("kind").asText());
+        assertFalse(before.path("connected").asBoolean());
+        assertTrue(before.path("supportsApiKey").asBoolean());
+        assertTrue(before.path("apiKeyLabel").asText().contains("github_pat_"), before.toString());
+
+        for (String name : List.of("personal", "work")) {
+            ObjectNode saved = WebAuthBridge.handleAction(MAPPER.readTree(
+                    "{\"action\":\"api-key\",\"provider\":\"github\",\"credentialName\":\"" + name
+                            + "\",\"apiKey\":\"ghp_secret_" + name + "\",\"activate\":true}"),
+                    store, registry, clients, vaults);
+            assertTrue(saved.path("ok").asBoolean(), saved.toString());
+        }
+
+        ObjectNode status = WebAuthBridge.buildStatus(store, registry, clients, vaults, fakeProbes(false, null, false));
+        String serialized = MAPPER.writeValueAsString(status);
+        assertFalse(serialized.contains("ghp_secret_personal"), "Must never leak a GitHub token");
+        assertFalse(serialized.contains("ghp_secret_work"), "Must never leak a GitHub token");
+        JsonNode github = findProvider(status, "github");
+        assertTrue(github.path("connected").asBoolean());
+        assertEquals("work", github.path("activeAccount").asText());
+        assertEquals(2, github.path("credentials").size());
+
+        assertTrue(WebAuthBridge.handleAction(MAPPER.readTree(
+                "{\"action\":\"switch\",\"provider\":\"github\",\"credentialName\":\"personal\"}"),
+                store, registry, clients, vaults).path("ok").asBoolean());
+        GitHubCredentials.Token token = GitHubCredentials.resolve(store, null, name -> null).orElseThrow();
+        assertEquals("ghp_secret_personal", token.value());
+        assertEquals("stored:personal", token.source());
+
+        assertTrue(WebAuthBridge.handleAction(MAPPER.readTree(
+                "{\"action\":\"logout\",\"provider\":\"github\",\"credentialName\":\"work\"}"),
+                store, registry, clients, vaults).path("ok").asBoolean());
+        assertEquals(1, store.list("github").size());
+    }
+
+    @Test
     void interactiveLoginPromptsForMissingClientRegistrationOverWebProtocol() throws Exception {
         String previousHome = System.getProperty("user.home");
         System.setProperty("user.home", tempDir.toString());

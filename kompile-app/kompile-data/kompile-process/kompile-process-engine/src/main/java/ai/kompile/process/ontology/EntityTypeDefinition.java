@@ -64,4 +64,12 @@ public class EntityTypeDefinition {
      * by {@code OntologySchemaTypeRegistry}.
      */
     private String parentType;
+    /** Governance and expert-certification metadata for this concept. */
+    private CertificationMetadata certification;
+    /** Optional term family grouping schema copies told apart by naming prefix (e.g., OLD_/NEW_). */
+    private String termFamily;
+    /** Optional physical table/dataset lineage pointer (e.g., "sales.orders"). */
+    private String physicalTableRef;
+    /** True when this concept represents a relational junction/bridge table. */
+    private Boolean junctionTable;
 }

@@ -196,12 +196,16 @@ export class DraftsBrowserComponent implements OnInit, OnDestroy {
     return d.draftId;
   }
 
+  trackByFilePath(_idx: number, f: { path: string }): string {
+    return f.path;
+  }
+
   loadDetail(draftId: string, commitId?: string, silent = false): void {
     if (!silent) {
       this.loadingDetail = true;
     }
     this.actionError = '';
-    this.codingTools.getDraft(draftId, this.selectedProjectForDetail, commitId).subscribe({
+    this.codingTools.getDraft(draftId, this.selectedProjectForDetail, commitId, { includeFullFiles: false }).subscribe({
       next: data => {
         this.detail = data;
         this.selectedCommitId = data.headCommit;
@@ -331,43 +335,53 @@ export class DraftsBrowserComponent implements OnInit, OnDestroy {
     return (this.detail?.review?.comments || []).filter(c => c.filePath === path);
   }
 
+  /** The draft's project: its review is stored in <project>/.kompile/code-reviews next to drafts.git. */
+  private get reviewProject(): string | undefined {
+    return this.detail?.review?.projectDirectory || this.detail?.projectDirectory || undefined;
+  }
+
   onFileViewed(path: string, viewed: boolean): void {
-    if (!this.detail) return;
-    this.codingTools.setFileViewed('draft', this.detail.draftId, path, viewed, this.detail.projectDirectory).subscribe({
+    const project = this.reviewProject;
+    if (!this.detail || !project) return;
+    this.codingTools.setFileViewed('draft', this.detail.draftId, path, viewed, project).subscribe({
       next: updated => { if (this.detail) this.detail.review = updated; }
     });
   }
 
   onAddInlineComment(ev: NewInlineCommentEvent): void {
-    if (!this.detail) return;
+    const project = this.reviewProject;
+    if (!this.detail || !project) return;
     this.codingTools.addComment('draft', this.detail.draftId, {
       ...ev,
-      projectDirectory: this.detail.projectDirectory
+      projectDirectory: project
     }).subscribe({
       next: updated => { if (this.detail) this.detail.review = updated; }
     });
   }
 
   onUpdateComment(ev: UpdateInlineCommentEvent): void {
-    if (!this.detail) return;
+    const project = this.reviewProject;
+    if (!this.detail || !project) return;
     this.codingTools.updateComment('draft', this.detail.draftId, ev.commentId, {
       resolved: ev.resolved,
       replyBody: ev.replyBody
-    }).subscribe({
+    }, project).subscribe({
       next: updated => { if (this.detail) this.detail.review = updated; }
     });
   }
 
   onDeleteComment(commentId: string): void {
-    if (!this.detail) return;
-    this.codingTools.deleteComment('draft', this.detail.draftId, commentId).subscribe({
+    const project = this.reviewProject;
+    if (!this.detail || !project) return;
+    this.codingTools.deleteComment('draft', this.detail.draftId, commentId, project).subscribe({
       next: updated => { if (this.detail) this.detail.review = updated; }
     });
   }
 
   submitReview(status: ReviewStatus): void {
-    if (!this.detail) return;
-    this.codingTools.submitDecision('draft', this.detail.draftId, status, this.reviewSummaryDraft, this.detail.projectDirectory).subscribe({
+    const project = this.reviewProject;
+    if (!this.detail || !project) return;
+    this.codingTools.submitDecision('draft', this.detail.draftId, status, this.reviewSummaryDraft, project).subscribe({
       next: updated => {
         if (this.detail) this.detail.review = updated;
         this.reviewMenuOpen = false;

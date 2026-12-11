@@ -9,6 +9,7 @@ import ai.kompile.cli.common.http.KompileHttpClient;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.AuthCommand;
 import ai.kompile.cli.main.auth.CredentialStore;
+import ai.kompile.cli.main.auth.GitHubCredentials;
 import ai.kompile.cli.main.auth.oauth.OAuthClientSettings;
 import ai.kompile.cli.main.auth.source.ErpConnectionCredentials;
 import ai.kompile.cli.main.auth.source.LocalChannelCredentialBridge;
@@ -44,7 +45,7 @@ public final class IntegrationsTool implements CliTool {
     private static final Set<String> STATIC_TOKEN_OAUTH_PROVIDERS = Set.of(
             "notion", "atlassian", "slack");
     private static final List<String> TOKEN_PROVIDERS = List.of(
-            "discord", "email");
+            "discord", "email", GitHubCredentials.PROVIDER_ID);
     private static final Set<String> READ_ONLY_ACTIONS = Set.of(
             "status", "oauth_guide", "obsidian_list", "erp_list", "sync_connections", "sync_test");
 
@@ -321,7 +322,7 @@ public final class IntegrationsTool implements CliTool {
         String provider = rawProvider == null ? "" : rawProvider.trim().toLowerCase(Locale.ROOT);
         if (provider.isEmpty()) {
             throw new IllegalArgumentException(
-                    "provider is required (google, microsoft, notion, reddit, atlassian, slack, discord, email, obsidian, erp).");
+                    "provider is required (google, microsoft, notion, reddit, atlassian, slack, discord, email, github, obsidian, erp).");
         }
         ObjectNode out = MAPPER.createObjectNode();
         out.put("provider", provider);

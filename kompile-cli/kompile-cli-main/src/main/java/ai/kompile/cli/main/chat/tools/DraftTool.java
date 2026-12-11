@@ -20,6 +20,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.drafts.DraftDiffIndexFeed;
 import ai.kompile.cli.main.chat.drafts.DraftStore;
+import ai.kompile.cli.main.chat.drafts.DraftStore.ApplyEntry;
 import ai.kompile.cli.main.chat.drafts.DraftStore.ApplyRecord;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftAuthor;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftException;
@@ -422,8 +423,8 @@ public class DraftTool implements CliTool {
         String session = text(params, "session_id");
         StringBuilder out = new StringBuilder();
         int shown = 0;
-        for (ApplyRecord record : store.applies()) {
-            if (draftId != null && !draftId.equals(record.draftId())) continue;
+        // Paths only: the audit never shows file content, so no before/after blob is inflated.
+        for (ApplyEntry record : store.applyEntries(draftId)) {
             if (session != null && !session.equals(record.author().sessionId())
                     && (record.revertedBy() == null || !session.equals(record.revertedBy().sessionId()))) continue;
             shown++;
@@ -435,8 +436,7 @@ public class DraftTool implements CliTool {
                 out.append("\n    reverted ").append(DraftStore.shortId(record.revertCommit())).append(" by ")
                         .append(describe(record.revertedBy()));
             }
-            out.append("\n    files: ").append(String.join(", ",
-                    record.changes().stream().map(FileChange::path).toList())).append('\n');
+            out.append("\n    files: ").append(String.join(", ", record.paths())).append('\n');
         }
         if (shown == 0) out.append("No applies recorded").append(draftId == null ? "." : " for " + draftId + ".");
         return ToolResult.success("draft audit", out.toString(), Map.of("count", shown));
@@ -572,7 +572,7 @@ public class DraftTool implements CliTool {
     }
 
     /** Project root: the kompile project, else the enclosing git work tree, else the working directory. */
-    static Path projectRoot(Path workingDirectory) {
+    public static Path projectRoot(Path workingDirectory) {
         Path working = (workingDirectory == null ? Path.of(".") : workingDirectory).toAbsolutePath().normalize();
         Optional<Path> project = new KompileProjectStore().findProjectRoot(working);
         if (project.isPresent()) return project.get();

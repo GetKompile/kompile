@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.insights.DiskInsights;
 import ai.kompile.cli.insights.InsightReport;
@@ -215,7 +216,7 @@ public class InsightsTool implements CliTool {
                 .register(new ToolUsageInsights(ToolUsageInsights.defaultToolCallsDir(), config))
                 .register(new MilestoneInsights(TestMilestoneReader.storeDir(workDir),
                         TestMilestoneReader.storeDir(Path.of(System.getProperty("user.home"))), config))
-                .register(new DiskInsights(config))
+                .register(new DiskInsights(KompileHome.homeDirectory().toPath(), null, workDir, config))
                 .register(new MessageInsights(workDir.resolve(".kompile").resolve("coordination"), config))
                 .register(new CrawlInsights(workDir, crawlBaseUrl, config))
                 .register(new GraphInsights(workDir, graphBaseUrl, config));

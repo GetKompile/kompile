@@ -1297,6 +1297,10 @@
     "allDeclaredMethods": true
   },
   {
+    "name": "ai.kompile.channel.api.ChannelType",
+    "allDeclaredMethods": true
+  },
+  {
     "name": "ai.kompile.channel.api.ChannelEngineDescriptor",
     "allDeclaredFields": true,
     "allDeclaredMethods": true,

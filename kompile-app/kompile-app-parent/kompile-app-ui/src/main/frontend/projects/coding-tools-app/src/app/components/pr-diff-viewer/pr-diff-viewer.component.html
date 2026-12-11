@@ -93,7 +93,9 @@
                   <button type="button" class="thread-btn" (click)="toggleResolve(c)">
                     {{ c.resolved ? 'Unresolve' : 'Resolve' }}
                   </button>
-                  <button type="button" class="thread-btn danger" (click)="onDeleteComment(c.id)" matTooltip="Delete comment">
+                  <a *ngIf="c.origin === 'github' && c.remoteUrl" class="thread-btn" [href]="c.remoteUrl" target="_blank"
+                     rel="noopener noreferrer" matTooltip="Imported from GitHub: reply, edit or delete it there">on GitHub</a>
+                  <button *ngIf="c.origin !== 'github'" type="button" class="thread-btn danger" (click)="onDeleteComment(c.id)" matTooltip="Delete comment">
                     <mat-icon>delete_outline</mat-icon>
                   </button>
                 </div>
@@ -107,7 +109,7 @@
                       <div class="reply-text">{{ r.body }}</div>
                     </div>
                   </div>
-                  <div class="reply-actions">
+                  <div class="reply-actions" *ngIf="c.origin !== 'github'">
                     <button *ngIf="!replyOpen[c.id]" type="button" class="thread-btn" (click)="toggleReply(c.id)">Reply</button>
                     <div *ngIf="replyOpen[c.id]" class="reply-composer">
                       <textarea [(ngModel)]="replyDraft[c.id]" rows="2" placeholder="Write a reply..."></textarea>
@@ -179,7 +181,9 @@
                   <span *ngIf="c.resolved" class="resolved-badge">Resolved</span>
                   <span class="spacer"></span>
                   <button type="button" class="thread-btn" (click)="toggleResolve(c)">{{ c.resolved ? 'Unresolve' : 'Resolve' }}</button>
-                  <button type="button" class="thread-btn danger" (click)="onDeleteComment(c.id)"><mat-icon>delete_outline</mat-icon></button>
+                  <a *ngIf="c.origin === 'github' && c.remoteUrl" class="thread-btn" [href]="c.remoteUrl" target="_blank"
+                     rel="noopener noreferrer" matTooltip="Imported from GitHub: reply, edit or delete it there">on GitHub</a>
+                  <button *ngIf="c.origin !== 'github'" type="button" class="thread-btn danger" (click)="onDeleteComment(c.id)"><mat-icon>delete_outline</mat-icon></button>
                 </div>
                 <div class="thread-body" *ngIf="!c.resolved || expandedResolved[c.id]">
                   <div class="comment-text">{{ c.body }}</div>
@@ -190,7 +194,7 @@
                       <div class="reply-text">{{ r.body }}</div>
                     </div>
                   </div>
-                  <div class="reply-actions">
+                  <div class="reply-actions" *ngIf="c.origin !== 'github'">
                     <button *ngIf="!replyOpen[c.id]" type="button" class="thread-btn" (click)="toggleReply(c.id)">Reply</button>
                     <div *ngIf="replyOpen[c.id]" class="reply-composer">
                       <textarea [(ngModel)]="replyDraft[c.id]" rows="2" placeholder="Write a reply..."></textarea>

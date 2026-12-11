@@ -16,6 +16,7 @@
 
 package ai.kompile.cli.insights;
 
+import ai.kompile.cli.common.gc.KnownProjects;
 import ai.kompile.cli.common.gc.ManagedCacheCatalog;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 
@@ -34,9 +35,10 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 /**
  * Disk space under the kompile home: the filesystem's free space, the largest top-level
- * directories (the cache first), and the cache's own breakdown one level down. The report is the
- * current state of the tree, not a time window, and every scan is bounded so a huge store cannot
- * make the answer unbounded.
+ * directories (the cache first), and the cache's own breakdown one level down, plus every known
+ * project's own {@code <project>/.kompile} store (the current project and the chat workspace's
+ * registered projects). The report is the current state of the tree, not a time window, and every
+ * scan is bounded so a huge store cannot make the answer unbounded.
  */
 public final class DiskInsights implements InsightSource {
 
@@ -47,10 +49,11 @@ public final class DiskInsights implements InsightSource {
 
     private final Path kompileHome;
     private final Path userHome;
+    private final Path workingDirectory;
     private final InsightsConfig config;
 
     public DiskInsights(InsightsConfig config) {
-        this(Path.of(System.getProperty("user.home"), ".kompile"), null, config);
+        this(Path.of(System.getProperty("user.home"), ".kompile"), null, null, config);
     }
 
     /** @param kompileHome the directory the report measures; injectable for tests and alternate homes */
@@ -60,8 +63,17 @@ public final class DiskInsights implements InsightSource {
 
     /** @param userHome optional OS user home for sibling external caches (null resolves only for real ~/.kompile) */
     public DiskInsights(Path kompileHome, Path userHome, InsightsConfig config) {
+        this(kompileHome, userHome, null, config);
+    }
+
+    /**
+     * @param workingDirectory the current project, listed first among the project stores; null lists
+     *                         only the projects registered in the chat workspace
+     */
+    public DiskInsights(Path kompileHome, Path userHome, Path workingDirectory, InsightsConfig config) {
         this.kompileHome = kompileHome == null ? Path.of("") : kompileHome.toAbsolutePath().normalize();
         this.userHome = ManagedCacheCatalog.resolveUserHome(this.kompileHome, userHome);
+        this.workingDirectory = workingDirectory;
         this.config = config == null ? InsightsConfig.defaults() : config;
     }
 
@@ -72,12 +84,13 @@ public final class DiskInsights implements InsightSource {
 
     @Override
     public String description() {
-        return "disk space: free space of the kompile home's filesystem and the size of its directories, cache first";
+        return "disk space: free space of the kompile home's filesystem, the size of its directories (cache first), "
+                + "and every known project's .kompile store";
     }
 
     @Override
     public List<String> keywords() {
-        return List.of("disk", "space", "cache", "storage", "size");
+        return List.of("disk", "space", "cache", "storage", "size", "projects");
     }
 
     @Override
@@ -98,6 +111,14 @@ public final class DiskInsights implements InsightSource {
         String subject = query.matchSubject(sectionNames());
         StringBuilder head = new StringBuilder("Disk: ");
 
+        // A home directory that happens to be called "projects" keeps its own subject report.
+        if (PROJECTS_SUBJECT.equals(subject) && !Files.isDirectory(kompileHome.resolve(subject), NOFOLLOW_LINKS)) {
+            ProjectStores projects = projectStores(coverage);
+            head.append(Format.count(projects.rows().size(), "project store")).append(' ')
+                    .append(Format.bytes(projects.total()));
+            appendProjectStores(text, projects);
+            return head.toString();
+        }
         if (subject != null) {
             Path dir = kompileHome.resolve(subject);
             long bytes = size(dir, coverage);
@@ -122,15 +143,21 @@ public final class DiskInsights implements InsightSource {
                     .append(" (").append(Format.percent(usable, total)).append(" free)\n");
         }
 
+        ProjectStores projects = projectStores(coverage);
         List<Section> sections = sections(coverage);
         if (sections.isEmpty()) {
             coverage.add(0, "no directories under " + kompileHome + " could be read");
-            if (store == null) head.append("nothing measurable");
+            if (store == null && projects.rows().isEmpty()) head.append("nothing measurable");
+            appendProjectStores(text, projects);
             return head.toString();
         }
         long total = sections.stream().mapToLong(Section::bytes).sum();
         head.append(head.length() == "Disk: ".length() ? "" : " · ")
                 .append(Format.bytes(total)).append(" under ").append(kompileHome);
+        if (!projects.rows().isEmpty()) {
+            head.append(" · ").append(Format.bytes(projects.total())).append(" in ")
+                    .append(Format.count(projects.rows().size(), "project store"));
+        }
         text.append('\n').append(kompileHome).append(" by directory:\n");
         for (Section section : sections) {
             text.append(section.row());
@@ -139,7 +166,70 @@ public final class DiskInsights implements InsightSource {
         appendHarnesses(text, coverage);
         appendKompileTmp(text, coverage);
         appendExternalCaches(text, coverage);
+        appendProjectStores(text, projects);
         return head.toString();
+    }
+
+    /** Subject that narrows the report to the project stores ("disk projects"). */
+    static final String PROJECTS_SUBJECT = "projects";
+
+    /** One project's {@code .kompile} store and its largest entries. */
+    private record ProjectStore(Path store, long bytes, List<Section> entries) {
+    }
+
+    private record ProjectStores(List<ProjectStore> rows, long total) {
+    }
+
+    /** Every known project's {@code .kompile}, largest first; the current project is included when it has one. */
+    private ProjectStores projectStores(List<String> coverage) throws IOException {
+        List<ProjectStore> rows = new ArrayList<>();
+        long total = 0L;
+        for (Path root : KnownProjects.roots(kompileHome, workingDirectory)) {
+            Path store = root.resolve(".kompile");
+            List<Section> entries = new ArrayList<>();
+            long bytes = 0L;
+            try (var stream = Files.newDirectoryStream(store)) {
+                for (Path entry : stream) {
+                    long entryBytes = Files.isDirectory(entry, NOFOLLOW_LINKS) ? size(entry, coverage)
+                            : Files.isRegularFile(entry, NOFOLLOW_LINKS) ? Files.size(entry) : 0L;
+                    bytes += entryBytes;
+                    entries.add(new Section(entry.getFileName().toString(), entryBytes));
+                }
+            } catch (IOException unreadable) {
+                coverage.add(store + " could not be read");
+                continue;
+            }
+            entries.sort(Comparator.comparingLong(Section::bytes).reversed().thenComparing(Section::name));
+            rows.add(new ProjectStore(store, bytes, entries));
+            total += bytes;
+        }
+        rows.sort(Comparator.comparingLong(ProjectStore::bytes).reversed()
+                .thenComparing(row -> row.store().toString()));
+        return new ProjectStores(rows, total);
+    }
+
+    /** Project stores, largest first, each with its three largest entries; at most {@value MAX_ROWS} projects. */
+    private void appendProjectStores(StringBuilder text, ProjectStores projects) {
+        if (projects.rows().isEmpty()) {
+            return;
+        }
+        text.append("\nProject .kompile stores (").append(Format.count(projects.rows().size(), "known project"))
+                .append(", ").append(Format.bytes(projects.total())).append("):\n");
+        int limit = Math.min(projects.rows().size(), MAX_ROWS);
+        for (int i = 0; i < limit; i++) {
+            ProjectStore row = projects.rows().get(i);
+            text.append(String.format("%s  %s%n", Format.bytes(row.bytes()), row.store()));
+            int entries = Math.min(row.entries().size(), 3);
+            for (int e = 0; e < entries; e++) {
+                Section entry = row.entries().get(e);
+                if (entry.bytes() <= 0) continue;
+                text.append(String.format("  %-18s %s%n", entry.name(), Format.bytes(entry.bytes())));
+            }
+        }
+        if (projects.rows().size() > limit) {
+            text.append("  +").append(Format.count(projects.rows().size() - limit, "smaller project store")).append('\n');
+        }
+        text.append("  gc cleans only the current project's .kompile; add --all-projects to clean every known project\n");
     }
 
     /** Kompile-managed 3rd-party CLI harnesses under ~/.kompile/harnesses, largest first. */
@@ -257,6 +347,7 @@ public final class DiskInsights implements InsightSource {
 
     private List<String> sectionNames() {
         List<String> names = new ArrayList<>();
+        names.add(PROJECTS_SUBJECT);
         try (var stream = Files.newDirectoryStream(kompileHome, Files::isDirectory)) {
             for (Path dir : stream) {
                 names.add(dir.getFileName().toString());
@@ -348,8 +439,10 @@ public final class DiskInsights implements InsightSource {
             Snapshot snapshot = panelSnapshot();
             FileStore store = fileStore(new ArrayList<>());
             String free = store == null ? "" : " · " + Format.bytes(store.getUsableSpace()) + " free";
+            String projects = snapshot.projectCount == 0 ? ""
+                    : " · projects " + Format.bytes(snapshot.projects) + " (" + snapshot.projectCount + ")";
             return Panel.Line.of("Disk: " + Format.bytes(snapshot.total) + " under " + kompileHome
-                    + " · cache " + Format.bytes(snapshot.cache) + free);
+                    + " · cache " + Format.bytes(snapshot.cache) + projects + free);
         } catch (IOException | RuntimeException e) {
             return Panel.Line.of("Disk: unavailable (" + Format.clamp(String.valueOf(e.getMessage()), 80) + ")");
         }
@@ -369,14 +462,20 @@ public final class DiskInsights implements InsightSource {
         if (snapshot != null && now - panelSnapshotAtNanos < PANEL_TTL_SECONDS * 1_000_000_000L) {
             return snapshot;
         }
+        long projects = 0L;
+        int projectCount = 0;
+        for (Path root : KnownProjects.roots(kompileHome, workingDirectory)) {
+            projects += size(root.resolve(".kompile"), new ArrayList<>());
+            projectCount++;
+        }
         snapshot = new Snapshot(size(kompileHome.resolve("cache"), new ArrayList<>()),
-                size(kompileHome, new ArrayList<>()));
+                size(kompileHome, new ArrayList<>()), projects, projectCount);
         panelSnapshot = snapshot;
         panelSnapshotAtNanos = now;
         return snapshot;
     }
 
-    private record Snapshot(long cache, long total) {
+    private record Snapshot(long cache, long total, long projects, int projectCount) {
     }
 
     private record Section(String name, long bytes) {

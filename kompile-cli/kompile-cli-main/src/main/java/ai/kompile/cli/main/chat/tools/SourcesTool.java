@@ -60,8 +60,10 @@ public final class SourcesTool implements CliTool {
             /sources list                                                      list configured sources
             /sources discover                                                  discover peers, blob stores & external harnesses
             /sources auto-attach [--yes]                                       attach all discovered peers, blob stores & harnesses
-            /sources add <name> type=peer|blob-store|github-releases|local-dir|external-harness|integration ref=<target> [mode=read-write|read-only] [components=memories,skills,...] [priority=N] [prefix=...]
-            /sources config <name> [enabled=true|false] [mode=...] [components=...] [priority=N] [prefix=...] [auto_search=true|false]
+            /sources add <name> type=peer|blob-store|github-releases|github-repo|local-dir|external-harness|integration ref=<target> [mode=read-write|read-only] [components=memories,skills,...] [priority=N] [prefix=...]
+            /sources add <name> type=github-repo ref=<owner>/<repo>[@<branch|tag|sha>][:<subdir>] [credential=<github credential>] [components=...]
+                                                                               read a GitHub repo's files (project-scoped: <project>/.kompile/config/sources.json)
+            /sources config <name> [enabled=true|false] [mode=...] [components=...] [priority=N] [prefix=...] [auto_search=true|false] [credential=...]
             /sources remove <name>                                             remove a configured source
             /sources test [<name>]                                             test connectivity and readability/writability
             /sources catalog <source> [--kind all|local-runtime|backend-libs|extension|distribution]
@@ -75,7 +77,7 @@ public final class SourcesTool implements CliTool {
             /sources read <source> <component> <path> [--offset N] [--limit M] page an item from any source
             /sources write <source> <component> <path> --file <path>|--content <text> --yes
             /sources delete <source> <component> <path> --yes                  delete an item from a writable source
-            /sources pull <source> [--components memories,skills,...] [--yes]  pull/import components from source into local Kompile home
+            /sources pull <source> [--components memories,skills,...] [--yes]  pull/import components into local Kompile home (project sources: into <project>/.kompile)
             /sources push <source> [--components memories,skills,...] [--yes]  push/export local components to a writable source""";
 
     public record Command(ObjectNode params, String message, boolean dryRunNotice, boolean jsonOutput) {
@@ -130,9 +132,11 @@ public final class SourcesTool implements CliTool {
         props.putObject("name").put("type", "string").put("description", "Source identifier (for add/configure/remove/test)");
         props.putObject("source").put("type", "string").put("description", "Source id or 'all' / 'local' (for search/items/read/write/delete/pull/push/catalog/install/publish)");
         props.putObject("type").put("type", "string")
-                .put("description", "For action=add: peer|blob-store|github-releases|local-dir|external-harness|integration");
+                .put("description", "For action=add: peer|blob-store|github-releases|github-repo|local-dir|external-harness|integration");
+        props.putObject("credential").put("type", "string")
+                .put("description", "For github-repo add/configure: name of a stored github credential (default: the active one, then GITHUB_TOKEN/GH_TOKEN; public repos need none)");
         props.putObject("ref").put("type", "string")
-                .put("description", "For action=add: peer name, blob store name, GitHub owner/repo, local directory path, external harness adapter id, or integration ref (<provider>[:<locator>] e.g. obsidian:work, reddit:r/LocalLLaMA, notion:<page-or-db-id>)");
+                .put("description", "For action=add: peer name, blob store name, GitHub owner/repo (github-repo: <owner>/<repo>[@<ref>][:<subdir>]), local directory path, external harness adapter id, or integration ref (<provider>[:<locator>] e.g. obsidian:work, reddit:r/LocalLLaMA, notion:<page-or-db-id>)");
         props.putObject("mode").put("type", "string")
                 .put("description", "Access mode: read-write (default), read-only, or write-only");
         props.putObject("enabled").put("type", "boolean");
@@ -211,7 +215,8 @@ public final class SourcesTool implements CliTool {
                         params.path("prefix").asText(""),
                         params.has("autoIncludeInSearch") ? params.path("autoIncludeInSearch").asBoolean(true) : null,
                         stringList(params.path("defaultWriteFor")),
-                        params.hasNonNull("description") ? params.path("description").asText() : null);
+                        params.hasNonNull("description") ? params.path("description").asText() : null,
+                        params.hasNonNull("credential") ? params.path("credential").asText() : null);
                 case "configure" -> svc.configureSource(
                         params.path("name").asText(params.path("source").asText("")).trim(), params);
                 case "remove" -> svc.removeSource(
@@ -390,7 +395,7 @@ public final class SourcesTool implements CliTool {
             }
             case "add" -> {
                 if (cleaned.size() < 2) {
-                    return new Command(null, "Usage: /sources add <name> type=peer|blob-store|github-releases|local-dir|external-harness|integration ref=<target> [mode=...] [components=...]", false, jsonFlag);
+                    return new Command(null, "Usage: /sources add <name> type=peer|blob-store|github-releases|github-repo|local-dir|external-harness|integration ref=<target> [mode=...] [components=...] [credential=...]", false, jsonFlag);
                 }
                 params.put("action", "add").put("name", cleaned.get(1)).put("confirmed", true);
                 parseKeyValues(cleaned, 2, params);
@@ -630,6 +635,7 @@ public final class SourcesTool implements CliTool {
                     case "mode" -> params.put("mode", v);
                     case "prefix" -> params.put("prefix", v);
                     case "description", "desc" -> params.put("description", v);
+                    case "credential", "cred" -> params.put("credential", v);
                     case "priority" -> params.put("priority", Integer.parseInt(v));
                     case "enabled" -> params.put("enabled", Boolean.parseBoolean(v));
                     case "auto_search", "auto_include_in_search", "autoincludeinsearch" ->

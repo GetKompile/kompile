@@ -75,7 +75,7 @@ import { DiffViewMode, PrDiffViewerComponent } from '../pr-diff-viewer/pr-diff-v
               </div>
             </div>
             <app-pr-diff-viewer
-              *ngFor="let f of commitDiffs"
+              *ngFor="let f of commitDiffs; let idx = index"
               [filePath]="f.path"
               [displayPath]="f.path"
               [changeType]="f.changeType"
@@ -83,6 +83,7 @@ import { DiffViewMode, PrDiffViewerComponent } from '../pr-diff-viewer/pr-diff-v
               [linesAdded]="f.linesAdded"
               [linesRemoved]="f.linesRemoved"
               [viewMode]="viewMode"
+              [collapsed]="idx >= 6"
               [reviewEnabled]="false">
             </app-pr-diff-viewer>
           </ng-container>

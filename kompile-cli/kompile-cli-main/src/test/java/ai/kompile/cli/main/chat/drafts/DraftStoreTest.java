@@ -2,10 +2,12 @@ package ai.kompile.cli.main.chat.drafts;
 
 import ai.kompile.app.services.diffindex.DiffIndexEntry;
 import ai.kompile.app.services.diffindex.DiffIndexService;
+import ai.kompile.cli.main.chat.drafts.DraftStore.ApplyEntry;
 import ai.kompile.cli.main.chat.drafts.DraftStore.ApplyRecord;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftAuthor;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftException;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftRevision;
+import ai.kompile.cli.main.chat.drafts.DraftStore.FileChange;
 import ai.kompile.cli.main.chat.drafts.DraftStore.RebaseResult;
 import ai.kompile.cli.main.chat.drafts.DraftStore.Workspace;
 import org.eclipse.jgit.lib.Repository;
@@ -123,6 +125,51 @@ class DraftStoreTest {
             assertEquals(DraftStore.STATUS_REVERTED, reverted.status());
             assertEquals("sonnet", reverted.revertedBy().model());
             assertEquals(1, store.applies().size(), "revert is recorded on the same apply ref");
+        }
+    }
+
+    @Test
+    void applyEntriesAndCountsMatchTheFullRecordsWithoutTheirContent() throws Exception {
+        file("a.txt", "a\n");
+        try (DraftStore store = DraftStore.open(project)) {
+            DraftRevision first = store.create("first", WORKER, Map.of("a.txt", "A\n", "new.txt", "N\n"),
+                    store.projectWorkspace());
+            ApplyRecord undone = store.apply(first.draftId(), null, LEAD, store.projectWorkspace());
+            store.revert(undone.applyId(), "undo", WORKER, store.projectWorkspace());
+            store.apply(first.draftId(), null, LEAD, store.projectWorkspace());
+            DraftRevision second = store.create("second", LEAD, Map.of("b.txt", "B\n"), store.projectWorkspace());
+            store.apply(second.draftId(), null, WORKER, store.projectWorkspace());
+
+            Map<String, ApplyRecord> full = new TreeMap<>();
+            store.applies().forEach(r -> full.put(r.applyId(), r));
+            Map<String, ApplyEntry> entries = new TreeMap<>();
+            store.applyEntries(null).forEach(e -> entries.put(e.applyId(), e));
+            assertEquals(3, full.size());
+            assertEquals(full.keySet(), entries.keySet());
+            for (ApplyRecord r : full.values()) {
+                ApplyEntry e = entries.get(r.applyId());
+                assertEquals(r.commitId(), e.commitId());
+                assertEquals(r.draftId(), e.draftId());
+                assertEquals(r.draftCommit(), e.draftCommit());
+                assertEquals(r.revision(), e.revision());
+                assertEquals(r.author(), e.author());
+                assertEquals(r.time(), e.time());
+                assertEquals(r.status(), e.status());
+                assertEquals(r.changes().stream().map(FileChange::path).toList(), e.paths(),
+                        "the same paths as the full record, read from the tree");
+                assertEquals(r.revertedBy(), e.revertedBy());
+                assertEquals(r.revertCommit(), e.revertCommit());
+            }
+            ApplyEntry reverted = entries.get(undone.applyId());
+            assertEquals(DraftStore.STATUS_REVERTED, reverted.status());
+            assertEquals("sonnet", reverted.revertedBy().model());
+            assertEquals(List.of("a.txt", "new.txt"), reverted.paths(), "a created file is listed too");
+
+            assertEquals(Map.of(first.draftId(), 2, second.draftId(), 1), store.applyCounts());
+            assertEquals(2, store.applyEntries(first.draftId()).size());
+            assertEquals(List.of(second.draftId()),
+                    store.applyEntries(second.draftId()).stream().map(ApplyEntry::draftId).toList());
+            assertTrue(store.applyEntries("no-such-draft").isEmpty());
         }
     }
 
@@ -383,6 +430,16 @@ class DraftStoreTest {
                     "status() reflects the latest apply without reading its blobs");
             assertTrue(listMillis < 2_000, "list() took " + listMillis + " ms; it must not inflate blobs");
             assertTrue(statusMillis < 2_000, "status() took " + statusMillis + " ms; it must not inflate blobs");
+
+            started = System.nanoTime();
+            List<ApplyEntry> applyEntries = store.applyEntries(null);
+            Map<String, Integer> applyCounts = store.applyCounts();
+            long appliesMillis = (System.nanoTime() - started) / 1_000_000;
+            assertEquals(20, applyEntries.size());
+            assertTrue(applyEntries.stream().allMatch(e -> e.paths().size() == 12), "each apply wrote 12 files");
+            assertEquals(20, applyCounts.values().stream().mapToInt(Integer::intValue).sum());
+            assertTrue(appliesMillis < 2_000, "applyEntries()+applyCounts() took " + appliesMillis
+                    + " ms; they must not inflate before/after blobs");
         }
     }
 }

@@ -20,6 +20,23 @@
     </div>
   </header>
 
+  <div class="project-scope-row" data-testid="sources-project-scope">
+    <mat-icon>folder_special</mat-icon>
+    <div class="project-scope-text">
+      <strong>Project:</strong>
+      <code *ngIf="projectDirectory; else noProject">{{ projectDirectory }}</code>
+      <ng-template #noProject><span class="muted">none selected (server working directory)</span></ng-template>
+      <div class="muted small" *ngIf="projectConfigFile">GitHub repository sources: <code>{{ projectConfigFile }}</code></div>
+    </div>
+    <button mat-stroked-button (click)="pickProject()" [disabled]="busy">Select Project</button>
+    <button mat-button *ngIf="projectDirectory" (click)="clearProject()" [disabled]="busy">Clear</button>
+  </div>
+
+  <div *ngIf="projectNotice" class="error-banner" role="status">
+    <mat-icon>warning_amber</mat-icon>
+    <span>{{ projectNotice }}</span>
+  </div>
+
   <div *ngIf="error" class="error-banner" role="alert">
     <mat-icon>error_outline</mat-icon>
     <span>{{ error }}</span>
@@ -75,6 +92,8 @@
                 <div class="row-title">
                   <strong>{{ s.name }}</strong>
                   <span class="badge">{{ s.type }}</span>
+                  <span *ngIf="s.scope === 'project'" class="badge ok-badge" title="Stored in the project's .kompile/config/sources.json">project</span>
+                  <span *ngIf="s.credential" class="badge muted-badge">credential: {{ s.credential }}</span>
                   <span *ngIf="s.autoDetected" class="badge ok-badge">auto-detected</span>
                   <span class="badge muted-badge">{{ s.mode }}</span>
                   <span class="badge muted-badge">p={{ s.priority }}</span>
@@ -235,17 +254,22 @@
               </mat-select>
             </mat-form-field>
             <mat-form-field appearance="outline">
-              <mat-label>{{ newType === 'integration' ? 'Integration Ref (provider[:locator])' : 'Target Ref (peer, blob store, GitHub owner/repo, dir, adapter, or integration)' }}</mat-label>
+              <mat-label>{{ newType === 'integration' ? 'Integration Ref (provider[:locator])' : newType === 'github-repo' ? 'GitHub Repository (owner/repo[@ref][:subdir])' : 'Target Ref (peer, blob store, GitHub owner/repo, dir, adapter, or integration)' }}</mat-label>
               <input matInput [(ngModel)]="newRef"
-                     [placeholder]="newType === 'integration' ? 'e.g. obsidian:work, reddit:r/LocalLLaMA, notion, discord:<guildId>, jira:https://site.atlassian.net|PROJ, gmail:label:inbox, erp:odoo:prod' : 'e.g. GetKompile/kompile, r2-archive, obsidian:work, or /mnt/shared-kompile'">
-              <button mat-icon-button matSuffix type="button" (click)="browseDirectoryFor('sourceRef')" [disabled]="busy"
+                     [placeholder]="newType === 'integration' ? 'e.g. obsidian:work, reddit:r/LocalLLaMA, notion, discord:<guildId>, jira:https://site.atlassian.net|PROJ, gmail:label:inbox, erp:odoo:prod' : newType === 'github-repo' ? 'e.g. acme/agent-config@main:.kompile' : 'e.g. GetKompile/kompile, r2-archive, obsidian:work, or /mnt/shared-kompile'">
+              <button mat-icon-button matSuffix type="button" *ngIf="newType !== 'github-repo'" (click)="browseDirectoryFor('sourceRef')" [disabled]="busy"
                 aria-label="Browse local directory" title="Browse host directories">
                 <mat-icon>folder_open</mat-icon>
               </button>
             </mat-form-field>
+            <mat-form-field appearance="outline" *ngIf="newType === 'github-repo'">
+              <mat-label>GitHub Credential (optional)</mat-label>
+              <input matInput [(ngModel)]="newCredential" placeholder="stored credential name; empty = active one">
+              <mat-hint>Public repos need none. Tokens are managed in Integrations.</mat-hint>
+            </mat-form-field>
             <mat-form-field appearance="outline">
               <mat-label>Mode</mat-label>
-              <mat-select [(ngModel)]="newMode" [disabled]="newType === 'external-harness' || newType === 'github-releases' || newType === 'integration'">
+              <mat-select [(ngModel)]="newMode" [disabled]="isReadOnlyType(newType)">
                 <mat-option value="read-write">read-write</mat-option>
                 <mat-option value="read-only">read-only</mat-option>
                 <mat-option value="write-only">write-only</mat-option>
@@ -264,7 +288,12 @@
             <span class="small muted">Components:</span>
             <mat-checkbox *ngFor="let c of allComponents" [(ngModel)]="newComponents[c]">{{ c }}</mat-checkbox>
           </div>
-          <div class="checkbox-row" *ngIf="newMode !== 'read-only' && newType !== 'external-harness' && newType !== 'github-releases' && newType !== 'integration'">
+          <p class="muted small" *ngIf="newType === 'github-repo'">
+            Read-only. Stored in the selected project's <code>.kompile/config/sources.json</code>; Pull copies files into
+            <code>&lt;project&gt;/.kompile</code>. Components map to <code>&lt;subdir&gt;/memory/</code>, <code>skills/</code>,
+            <code>roles/</code>, … — with a single component selected, the subdirectory itself is read.
+          </p>
+          <div class="checkbox-row" *ngIf="newMode !== 'read-only' && !isReadOnlyType(newType)">
             <span class="small muted">Optional remote write overrides (default = local disk):</span>
             <mat-checkbox *ngFor="let c of writableOverrideComponents" [(ngModel)]="newDefaultWriteFor[c]">{{ c }}</mat-checkbox>
           </div>
@@ -625,7 +654,7 @@
                 <button *ngIf="!isInvalidPeer(p)" mat-stroked-button color="primary" type="button"
                         (click)="openPeerDistribution(peerKey(p))" [disabled]="busy"
                         data-testid="peer-distribution-btn">
-                  <mat-icon>deployed_code</mat-icon> Backends &amp; Plugins
+                  <mat-icon>inventory_2</mat-icon> Backends &amp; Plugins
                 </button>
                 <button mat-stroked-button (click)="checkPeer(peerKey(p))" [disabled]="busy">Check Status</button>
                 <button mat-icon-button color="warn" (click)="removePeer(peerKey(p))" [disabled]="busy" aria-label="Remove peer">

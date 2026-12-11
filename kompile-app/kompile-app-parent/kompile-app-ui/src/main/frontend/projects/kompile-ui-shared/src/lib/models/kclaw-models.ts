@@ -80,6 +80,7 @@ export interface ToolCall {
 }
 
 export type ChannelChatEngine = 'REACT' | 'KOMPILE_CLI' | 'WEB_CHAT';
+export type ChannelType = 'RESPOND' | 'USER_SESSIONS';
 export type ChannelRuntimeState = 'DISABLED' | 'STARTING' | 'RUNNING' | 'ERROR';
 export type ChannelFieldType = 'STRING' | 'INTEGER' | 'BOOLEAN' | 'STRING_LIST' | 'LONG_LIST';
 
@@ -117,6 +118,7 @@ export interface ChannelConnectionView {
   name: string;
   providerId: string;
   engine: ChannelChatEngine;
+  channelType?: ChannelType;
   agentId: string;
   model?: string;
   enabled: boolean;
@@ -132,6 +134,7 @@ export interface ChannelConnectionWrite {
   name?: string;
   providerId?: string;
   engine?: ChannelChatEngine;
+  channelType?: ChannelType;
   agentId?: string;
   model?: string;
   settings: Record<string, unknown>;

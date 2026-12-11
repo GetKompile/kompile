@@ -17,11 +17,13 @@ package ai.kompile.app.web.controllers;
 
 import ai.kompile.app.ontology.OntologyDerivationJobService;
 import ai.kompile.app.ontology.OntologyDerivationService;
+import ai.kompile.app.ontology.RelationalCatalogOntologyGenerator;
 import ai.kompile.app.web.dto.ontology.DeriveOntologyRequest;
 import ai.kompile.app.web.dto.ontology.DerivationJobView;
 import ai.kompile.process.ontology.OntologySchema;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -56,11 +58,20 @@ public class OntologyDerivationController {
 
     private final OntologyDerivationService derivationService;
     private final OntologyDerivationJobService jobService;
+    private final RelationalCatalogOntologyGenerator sqlGenerator;
+
+    @Autowired
+    public OntologyDerivationController(OntologyDerivationService derivationService,
+                                        OntologyDerivationJobService jobService,
+                                        @Autowired(required = false) RelationalCatalogOntologyGenerator sqlGenerator) {
+        this.derivationService = derivationService;
+        this.jobService = jobService;
+        this.sqlGenerator = sqlGenerator;
+    }
 
     public OntologyDerivationController(OntologyDerivationService derivationService,
                                         OntologyDerivationJobService jobService) {
-        this.derivationService = derivationService;
-        this.jobService = jobService;
+        this(derivationService, jobService, null);
     }
 
     /**
@@ -136,5 +147,27 @@ public class OntologyDerivationController {
         }
         return ResponseEntity.ok(new DerivationJobView(
                 job.getJobId(), job.getTaskId(), job.getStatus(), job.getDraft(), job.getError()));
+    }
+
+    /**
+     * Derive an unsaved ontology draft by profiling a live JDBC/SQL database catalog
+     * (tables, columns, PKs, declared &amp; data-verified semantic FKs, PII, enums, junction tables).
+     * {@code POST /api/process/ontology/derive/sql}
+     */
+    @PostMapping("/derive/sql")
+    public ResponseEntity<?> deriveFromSql(@RequestBody RelationalCatalogOntologyGenerator.DeriveSqlRequest request) {
+        if (sqlGenerator == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("error", "SQL catalog ontology generator is not available."));
+        }
+        try {
+            return ResponseEntity.ok(sqlGenerator.generate(request));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+        } catch (Exception e) {
+            logger.error("SQL catalog ontology derivation failed", e);
+            return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                    .body(Map.of("error", "SQL catalog derivation failed: " + e.getMessage()));
+        }
     }
 }

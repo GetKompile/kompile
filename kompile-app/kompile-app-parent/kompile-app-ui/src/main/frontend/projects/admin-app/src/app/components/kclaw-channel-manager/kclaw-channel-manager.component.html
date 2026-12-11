@@ -60,6 +60,7 @@
           <span>{{ engineStatus(connection.engine)?.displayName || connection.engine }}</span>
         </div>
         <dl>
+          <dt>Type</dt><dd>{{ connection.channelType === 'USER_SESSIONS' ? 'User Sessions (per sender)' : 'Default (Respond)' }}</dd>
           <dt>Agent</dt><dd>{{ connection.agentId }}</dd>
           <dt *ngIf="connection.model">Model</dt><dd *ngIf="connection.model">{{ connection.model }}</dd>
           <dt>Credentials</dt><dd>{{ connection.configuredSecrets.join(', ') || 'none' }}</dd>
@@ -121,6 +122,15 @@
         </div>
 
         <mat-form-field appearance="outline" class="full-width">
+          <mat-label>Channel type</mat-label>
+          <mat-select formControlName="channelType">
+            <mat-option value="RESPOND">Default — Respond directly in channel conversations</mat-option>
+            <mat-option value="USER_SESSIONS">User Sessions — Auto-create/reuse a separate harness session per named user</mat-option>
+          </mat-select>
+          <mat-hint>User Sessions creates or reuses a dedicated harness session keyed by each sender's name ("from").</mat-hint>
+        </mat-form-field>
+
+        <mat-form-field appearance="outline" class="full-width">
           <mat-label>Model override</mat-label>
           <input matInput formControlName="model" placeholder="Use engine default"
                  [readonly]="!selectedEngine()?.supportsModel">
@@ -130,7 +140,7 @@
 
         <h4>Provider settings</h4>
         <div formGroupName="settings" class="field-list">
-          <ng-container *ngFor="let field of selectedProvider.settings">
+          <ng-container *ngFor="let field of visibleProviderSettings()">
             <mat-slide-toggle *ngIf="field.type === 'BOOLEAN'" [formControlName]="field.name">
               {{ field.label }}
             </mat-slide-toggle>

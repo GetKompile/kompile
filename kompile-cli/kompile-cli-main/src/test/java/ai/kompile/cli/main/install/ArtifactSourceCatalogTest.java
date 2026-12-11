@@ -14,6 +14,8 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.tools.SourcesTool;
 import ai.kompile.cli.main.chat.tools.ToolContext;
+import ai.kompile.cli.main.auth.CredentialStore;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.main.chat.tools.ToolResult;
 import ai.kompile.cli.main.extensions.process.ProcessExtensionStore;
 import ai.kompile.cli.main.sources.HarnessSourceConfig;
@@ -36,6 +38,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.zip.ZipEntry;
@@ -43,6 +46,7 @@ import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@TemporaryUserHome
 @ResourceLock("java.lang.System.properties")
 class ArtifactSourceCatalogTest {
 
@@ -153,10 +157,12 @@ class ArtifactSourceCatalogTest {
         String extSha = sha256Hex(extZipBytes);
         String extAsset = "kompile-extension-gh-plugin-2.0.0.zip";
 
+        AtomicReference<String> seenAuthorization = new AtomicReference<>();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         int port = server.getAddress().getPort();
         String baseUrl = "http://127.0.0.1:" + port;
         server.createContext("/repos/GetKompile/test-plugins/releases", exchange -> {
+            seenAuthorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
             String json = """
                     [
                       {
@@ -225,6 +231,8 @@ class ArtifactSourceCatalogTest {
         String prevApiBase = System.getProperty(ArtifactSourceCatalog.GITHUB_API_BASE_PROP);
         System.setProperty(ArtifactSourceCatalog.GITHUB_API_BASE_PROP, baseUrl);
         try {
+            // The stored `github` integration token (temporary user home) authenticates the Releases API.
+            CredentialStore.create().putApiKey("github", "ci", "ghp_test_catalog_token", true);
             HarnessSourceService srcSvc = new HarnessSourceService(kompileHome, temp);
             ObjectNode added = srcSvc.addSource(
                     "gh-releases", HarnessSourceConfig.TYPE_GITHUB_RELEASES, "GetKompile/test-plugins",
@@ -237,6 +245,7 @@ class ArtifactSourceCatalogTest {
             ObjectNode catalog = ArtifactSourceCatalog.listCatalog(kompileHome, installRoot, "gh-releases", "all");
             assertTrue(catalog.path("ok").asBoolean());
             assertEquals(2, catalog.path("count").asInt());
+            assertEquals("Bearer ghp_test_catalog_token", seenAuthorization.get());
 
             // Dry-run preview first
             ObjectNode preview = ArtifactSourceCatalog.installFromSource(

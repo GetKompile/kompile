@@ -7,7 +7,7 @@ package ai.kompile.app.services.agent;
 import ai.kompile.app.web.dto.AgentChatRequest;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.WebChatContext;
-import ai.kompile.cli.common.util.JavaRuntimeLocator;
+import ai.kompile.cli.common.util.KompileCliLauncher;
 import ai.kompile.core.llm.StructuredChatLanguageModel;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -1862,52 +1862,14 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         return ((ObjectNode) raw).deepCopy();
     }
 
+    /** The installed CLI launcher, shared with the other personas ({@link KompileCliLauncher}). */
     static List<String> resolveLauncher() throws IOException {
-        String explicitBinary = firstNonBlank(
-                System.getProperty("kompile.cli.binary"),
-                System.getenv("KOMPILE_CLI_BINARY"), System.getenv("KOMPILE_CLI"));
-        String explicitJar = firstNonBlank(
-                System.getProperty("kompile.cli.jar"), System.getenv("KOMPILE_CLI_JAR"));
-        List<String> configuredLauncher = resolveExplicitLauncher(explicitBinary, explicitJar);
-        if (!configuredLauncher.isEmpty()) return configuredLauncher;
-
-        Path install = KompileHome.installDirectory().toPath().toAbsolutePath().normalize();
-        Path binary = firstExecutable(
-                install.resolve("bin").resolve(isWindows() ? "kompile.exe" : "kompile"),
-                KompileHome.binDirectory().toPath().resolve(isWindows() ? "kompile.exe" : "kompile"));
-        if (binary != null) return List.of(binary.toString());
-        Path jar = regularJar(install.resolve("lib/kompile-cli.jar").toString());
-        if (jar == null) jar = regularJar(install.resolve("lib/kompile-cli-harness.jar").toString());
-        if (jar == null) jar = regularJar(KompileHome.homeDirectory().toPath()
-                .resolve("lib/kompile-cli.jar").toString());
-        if (jar == null) jar = regularJar(KompileHome.homeDirectory().toPath()
-                .resolve("lib/kompile-cli-harness.jar").toString());
-        if (jar != null) return List.of(JavaRuntimeLocator.javaExecutable(), "-jar", jar.toString());
-        binary = findOnPath(isWindows() ? "kompile.exe" : "kompile");
-        if (binary != null) return List.of(binary.toString());
-        throw new IOException("No Kompile CLI harness found; set KOMPILE_CLI_BINARY / KOMPILE_CLI_JAR "
-                + "or install Kompile under " + install);
+        return KompileCliLauncher.resolve();
     }
 
     static List<String> resolveExplicitLauncher(
             String explicitBinary, String explicitJar) throws IOException {
-        if (explicitBinary != null && !explicitBinary.isBlank()) {
-            Path binary = executable(explicitBinary);
-            if (binary == null) {
-                throw new IOException("Configured Kompile CLI binary is not executable: "
-                        + explicitBinary);
-            }
-            return List.of(binary.toString());
-        }
-
-        if (explicitJar != null && !explicitJar.isBlank()) {
-            Path jar = regularJar(explicitJar);
-            if (jar == null) {
-                throw new IOException("Configured Kompile CLI jar is not readable: " + explicitJar);
-            }
-            return List.of(JavaRuntimeLocator.javaExecutable(), "-jar", jar.toString());
-        }
-        return List.of();
+        return KompileCliLauncher.resolveExplicit(explicitBinary, explicitJar);
     }
 
     static String harnessSessionId(Path workDir, String sessionId) {
@@ -2240,48 +2202,6 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             thread.setDaemon(true);
             return thread;
         };
-    }
-
-    private static Path executable(String value) {
-        if (value == null || value.isBlank()) return null;
-        try {
-            Path path = Path.of(value).toAbsolutePath().normalize();
-            return Files.isRegularFile(path) && Files.isExecutable(path) ? path : null;
-        } catch (RuntimeException ignored) { return null; }
-    }
-
-    private static Path firstExecutable(Path... candidates) {
-        for (Path candidate : candidates) {
-            if (candidate != null && Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
-                return candidate.toAbsolutePath().normalize();
-            }
-        }
-        return null;
-    }
-
-    private static Path regularJar(String value) {
-        if (value == null || value.isBlank()) return null;
-        try {
-            Path path = Path.of(value).toAbsolutePath().normalize();
-            return Files.isRegularFile(path) && path.getFileName().toString().endsWith(".jar")
-                    ? path : null;
-        } catch (RuntimeException ignored) { return null; }
-    }
-
-    private static Path findOnPath(String executable) {
-        String path = System.getenv("PATH");
-        if (path == null || path.isBlank()) return null;
-        for (String entry : path.split(java.io.File.pathSeparator)) {
-            Path candidate = Path.of(entry).resolve(executable);
-            if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
-                return candidate.toAbsolutePath().normalize();
-            }
-        }
-        return null;
-    }
-
-    private static boolean isWindows() {
-        return System.getProperty("os.name", "").toLowerCase().contains("win");
     }
 
     private static String safeFilename(String raw, int index) {

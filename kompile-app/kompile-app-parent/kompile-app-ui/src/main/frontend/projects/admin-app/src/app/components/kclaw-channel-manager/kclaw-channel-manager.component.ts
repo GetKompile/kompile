@@ -148,6 +148,7 @@ export class KClawChannelManagerComponent implements OnInit, OnDestroy {
         .filter(([, value]) => value.length > 0));
     const request: ChannelConnectionWrite = {
       engine: raw.engine,
+      channelType: raw.channelType || 'RESPOND',
       agentId: String(raw.agentId || 'jarvis').trim(),
       model: String(raw.model || '').trim(),
       settings,
@@ -304,6 +305,17 @@ export class KClawChannelManagerComponent implements OnInit, OnDestroy {
     return this.engineStatus(this.form?.get('engine')?.value);
   }
 
+  visibleProviderSettings(): ChannelFieldDescriptor[] {
+    if (!this.selectedProvider) return [];
+    const channelType = this.form?.get('channelType')?.value || 'RESPOND';
+    return this.selectedProvider.settings.filter(field => {
+      if (field.name === 'sessionUserNames') {
+        return channelType === 'USER_SESSIONS';
+      }
+      return true;
+    });
+  }
+
   getChannelIcon(providerId: string): string {
     return ({ telegram: 'send', discord: 'videogame_asset', slack: 'chat',
       whatsapp: 'message', email: 'email' } as Record<string, string>)[providerId] || 'device_hub';
@@ -331,6 +343,7 @@ export class KClawChannelManagerComponent implements OnInit, OnDestroy {
         Validators.pattern('[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}')]),
       providerId: new FormControl(provider.id),
       engine: new FormControl(connection?.engine || defaultEngine, Validators.required),
+      channelType: new FormControl(connection?.channelType || 'RESPOND', Validators.required),
       agentId: new FormControl(connection?.agentId || 'jarvis', Validators.required),
       model: new FormControl(connection?.model || ''),
       enabled: new FormControl(connection?.enabled || false),

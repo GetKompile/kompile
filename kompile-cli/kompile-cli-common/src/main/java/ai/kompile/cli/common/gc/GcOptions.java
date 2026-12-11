@@ -19,7 +19,11 @@ package ai.kompile.cli.common.gc;
 import lombok.Builder;
 import lombok.Value;
 
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Inputs for one garbage-collection run. Every path a target touches is derived from
@@ -34,6 +38,15 @@ public class GcOptions {
 
     /** Project directory for project-scoped stores; may be null. */
     Path workingDirectory;
+
+    /**
+     * Further project roots whose {@code .kompile} stores project-scoped targets clean, in
+     * addition to {@link #workingDirectory}. Empty by default, so a run cleans only the current
+     * project; callers fill it with {@link KnownProjects#roots} when the user opts into every
+     * known project.
+     */
+    @Builder.Default
+    List<Path> projectDirectories = List.of();
 
     /**
      * Optional OS user home override for external sibling caches ({@code ~/.nd4j},
@@ -101,5 +114,33 @@ public class GcOptions {
 
     public Path conversationsDirectory() {
         return kompileHome.resolve("conversations");
+    }
+
+    /**
+     * The project roots project-scoped targets act on: {@link #workingDirectory} first, then
+     * {@link #projectDirectories}; absolute and normalized. Duplicates are dropped by real path, so
+     * a symlinked working directory and the real path {@link KnownProjects} records for the same
+     * project count once (the first spelling is kept).
+     */
+    public List<Path> projectRoots() {
+        Map<Path, Path> roots = new LinkedHashMap<>();
+        if (workingDirectory != null) addRoot(roots, workingDirectory);
+        if (projectDirectories != null) {
+            for (Path root : projectDirectories) {
+                if (root != null) addRoot(roots, root);
+            }
+        }
+        return List.copyOf(roots.values());
+    }
+
+    private static void addRoot(Map<Path, Path> roots, Path root) {
+        Path normalized = root.toAbsolutePath().normalize();
+        Path key;
+        try {
+            key = normalized.toRealPath();
+        } catch (IOException | RuntimeException missing) {
+            key = normalized;
+        }
+        roots.putIfAbsent(key, normalized);
     }
 }

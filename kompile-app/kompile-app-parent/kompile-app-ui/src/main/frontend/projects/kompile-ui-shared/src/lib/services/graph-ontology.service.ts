@@ -19,6 +19,7 @@ import { HttpClient } from '@angular/common/http';
 import { Observable, of } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { BaseService } from './base.service';
+import { MetricDefinition, OntologySchema } from './process-engine.service';
 
 /** A non-conforming ENTITY node. Mirrors GraphConformanceReport.NodeViolation. */
 export interface NodeViolation {
@@ -163,6 +164,55 @@ export interface TypedEntityMatchResponse {
 }
 
 /** Mirrors ai.kompile.app.web.dto.ontology.GraphConformanceReport. */
+export interface OntologyReadinessReport {
+  factSheetId: number;
+  ready: boolean;
+  ontologyBound: boolean;
+  ontologyId?: string;
+  ontologyName?: string;
+  ontologyVersion?: number;
+  entityTypeCount: number;
+  relationshipTypeCount: number;
+  metricCount: number;
+  graphEntityCount: number;
+  owlConsistent: boolean;
+  owlInconsistencyCount: number;
+  certifiedEntityCount: number;
+  certifiedMetricCount: number;
+  certificationRatio: number;
+  blockers: string[];
+  warnings: string[];
+}
+
+export interface OntologyAnswerabilityReport {
+  factSheetId: number;
+  question: string;
+  ontologyBound: boolean;
+  verdict: 'ANSWERABLE' | 'PARTIALLY_ANSWERABLE' | 'UNANSWERABLE';
+  coverageScore: number;
+  extractedConcepts: string[];
+  matchedTerms: string[];
+  matchedMetrics: string[];
+  uncoveredConcepts: string[];
+  recommendation: string;
+}
+
+export interface OntologyExportResult {
+  ontologyId: string;
+  version: number;
+  format: string;
+  contentType: string;
+  content: string;
+}
+
+export interface OntologySqlValidationResult {
+  valid: boolean;
+  syntaxError: boolean;
+  referencedTables: string[];
+  referencedColumns: string[];
+  issues: { code: string; severity: string; message: string; identifier?: string; suggestion?: string }[];
+}
+
 export interface GraphConformanceReport {
   factSheetId: number;
   ontologyBound: boolean;
@@ -305,5 +355,72 @@ export class GraphOntologyService extends BaseService {
     return this.http.get<TypedEntityMatchResponse>(
       `${this.backendUrl}/graph-ontology/types/entities`,
       { params: { factSheetId, type, includeInherited, minConfidence } });
+  }
+
+  /** Check overall ontology + graph readiness for a fact sheet. */
+  readiness(factSheetId: number): Observable<OntologyReadinessReport> {
+    return this.http.get<OntologyReadinessReport>(
+      `${this.backendUrl}/graph-ontology/readiness`, { params: { factSheetId } });
+  }
+
+  /** Fast answerability pre-flight checking whether the ontology covers a question. */
+  checkAnswerable(factSheetId: number, question: string): Observable<OntologyAnswerabilityReport> {
+    return this.http.post<OntologyAnswerabilityReport>(
+      `${this.backendUrl}/graph-ontology/answerable`, { factSheetId, question });
+  }
+
+  /** Certify or uncertify an ontology entity type, field, relationship, or metric. */
+  certify(
+    ontologyId: string,
+    body: {
+      targetKind: 'ENTITY_TYPE' | 'FIELD' | 'RELATIONSHIP' | 'METRIC';
+      targetName: string;
+      fieldName?: string;
+      certified: boolean;
+      certifiedBy?: string;
+      note?: string;
+    }
+  ): Observable<OntologySchema> {
+    return this.http.patch<OntologySchema>(
+      `${this.backendUrl}${this.apiPath}/${encodeURIComponent(ontologyId)}/certify`, body);
+  }
+
+  /** Add a governed metric definition (validated against the ontology catalog). */
+  addMetric(ontologyId: string, metric: MetricDefinition, validate = true): Observable<OntologySchema> {
+    return this.http.post<OntologySchema>(
+      `${this.backendUrl}${this.apiPath}/${encodeURIComponent(ontologyId)}/metrics`,
+      metric, { params: { validate } });
+  }
+
+  /** Delete a governed metric definition. */
+  deleteMetric(ontologyId: string, metricId: string): Observable<OntologySchema> {
+    return this.http.delete<OntologySchema>(
+      `${this.backendUrl}${this.apiPath}/${encodeURIComponent(ontologyId)}/metrics/${encodeURIComponent(metricId)}`);
+  }
+
+  /** Validate a SQL query against the ontology catalog and join uniqueness rules. */
+  validateSql(ontologyId: string, sql: string): Observable<OntologySqlValidationResult> {
+    return this.http.post<OntologySqlValidationResult>(
+      `${this.backendUrl}${this.apiPath}/${encodeURIComponent(ontologyId)}/sql/validate`,
+      { sql, requireSelectQuery: true });
+  }
+
+  /** Export an ontology in Apache Ossie YAML, Auto-Ontology YAML, OWL Turtle, or JSON. */
+  exportOntology(ontologyId: string, format: string, version?: number): Observable<OntologyExportResult> {
+    return this.http.post<OntologyExportResult>(
+      `${this.backendUrl}${this.apiPath}/export`,
+      { ontologyId, format, version });
+  }
+
+  /** Import an ontology from Ossie YAML, Auto-Ontology YAML, OWL Turtle, or JSON. */
+  importOntology(body: {
+    content: string;
+    format?: string;
+    targetOntologyId?: string;
+    replace?: boolean;
+    dryRun?: boolean;
+    allowCertifiedOverwrite?: boolean;
+  }): Observable<any> {
+    return this.http.post<any>(`${this.backendUrl}${this.apiPath}/import`, body);
   }
 }

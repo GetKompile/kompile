@@ -135,6 +135,7 @@ public final class PersonaSurfaces {
      */
     public static final Set<String> CODING_TOOLS = Set.of(
             "/api/code-reviews",
+            "/api/code-reviews/github",
             "/api/coding/builds",
             "/api/coding/code-index",
             "/api/coding/conversations",
@@ -172,6 +173,7 @@ public final class PersonaSurfaces {
             "/api/channel-integrations",
             "/api/cluster",
             "/api/code-reviews",
+            "/api/code-reviews/github",
             "/api/coding/builds",
             "/api/coding/code-index",
             "/api/coding/conversations",

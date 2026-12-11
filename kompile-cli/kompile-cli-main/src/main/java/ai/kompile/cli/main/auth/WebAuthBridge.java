@@ -77,7 +77,7 @@ public final class WebAuthBridge {
     private static final Set<String> INTEGRATION_STATIC_TOKEN_PROVIDERS = Set.of(
             "notion", "atlassian", "slack");
     private static final List<String> INTEGRATION_TOKEN_ONLY_PROVIDERS = List.of(
-            "discord", "email");
+            "discord", "email", GitHubCredentials.PROVIDER_ID);
 
     private WebAuthBridge() {
     }
@@ -1763,6 +1763,7 @@ public final class WebAuthBridge {
             case "slack" -> "Slack";
             case "discord" -> "Discord (Bot Token)";
             case "email" -> "Email (IMAP / App Password)";
+            case GitHubCredentials.PROVIDER_ID -> "GitHub (Personal Access Token)";
             default -> fallback;
         };
     }
@@ -1774,6 +1775,7 @@ public final class WebAuthBridge {
             case "slack" -> "Slack Bot / User Token (xoxb-... / xoxp-...)";
             case "discord" -> "Discord Bot Token";
             case "email" -> "IMAP / Mail App Password";
+            case GitHubCredentials.PROVIDER_ID -> "GitHub Personal Access Token (ghp_... / github_pat_...)";
             default -> null;
         };
     }

@@ -21,12 +21,14 @@ import ai.kompile.gateway.core.service.AgentExecutor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 
 /**
  * Shared base class for channel adapters in kompile-kclaw.
@@ -45,6 +47,7 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
     protected volatile String lastError;
     private volatile boolean asyncDispatch = false;
     private volatile ExecutorService dispatchExecutor;
+    private volatile BiFunction<AdapterConfig, IncomingMessage, String> sessionKeyResolver;
     private final ConcurrentHashMap<String, CompletableFuture<Void>> sessionChains =
             new ConcurrentHashMap<>();
 
@@ -70,6 +73,11 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
      */
     public void setAsyncDispatch(boolean asyncDispatch) {
         this.asyncDispatch = asyncDispatch;
+    }
+
+    /** Optional override for computing per-message session keys (for example, USER_SESSIONS mode). */
+    public void setSessionKeyResolver(BiFunction<AdapterConfig, IncomingMessage, String> sessionKeyResolver) {
+        this.sessionKeyResolver = sessionKeyResolver;
     }
 
     @Override
@@ -172,19 +180,27 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
                 return;
             }
 
-            String sessionKey = buildSessionKey(config, message);
+            BiFunction<AdapterConfig, IncomingMessage, String> customResolver = sessionKeyResolver;
+            String sessionKey = null;
+            if (customResolver != null) {
+                sessionKey = customResolver.apply(config, message);
+            }
+            if (sessionKey == null || sessionKey.isBlank()) {
+                sessionKey = buildSessionKey(config, message);
+            }
+            String resolvedSessionKey = sessionKey;
             if (!asyncDispatch) {
-                executeTurn(config, sessionKey, message, responder);
+                executeTurn(config, resolvedSessionKey, message, responder);
                 return;
             }
             ExecutorService executor = ensureDispatchExecutor();
             AdapterConfig selectedConfig = config;
-            sessionChains.compute(sessionKey, (key, previous) -> {
+            sessionChains.compute(resolvedSessionKey, (key, previous) -> {
                 CompletableFuture<Void> base = previous == null
                         ? CompletableFuture.completedFuture(null)
                         : previous.exceptionally(ignored -> null);
                 CompletableFuture<Void> next = base.thenRunAsync(
-                        () -> executeTurn(selectedConfig, sessionKey, message, responder),
+                        () -> executeTurn(selectedConfig, resolvedSessionKey, message, responder),
                         executor);
                 next.whenComplete((ignored, err) -> sessionChains.remove(key, next));
                 return next;
@@ -201,15 +217,27 @@ public abstract class BaseChannelAdapter implements ChannelAdapter {
         responder.typing();
 
         try {
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            if (message.metadata() != null) {
+                for (String key : new String[]{"from", "reply_to", "phone_number", "slack_user_name", "slack_real_name"}) {
+                    Object val = message.metadata().get(key);
+                    if (val != null) {
+                        metadata.put(key, val);
+                    }
+                }
+            }
+            metadata.put("channel", getChannelName());
+            if (message.userId() != null) {
+                metadata.put("userId", message.userId());
+            }
+            if (message.userName() != null) {
+                metadata.put("userName", message.userName());
+            }
             AgentRequest request = AgentRequest.builder()
                     .agentId(agentId)
                     .sessionKey(sessionKey)
                     .message(truncateMessage(message.content(), config.maxMessageLength()))
-                    .metadata(Map.of(
-                            "channel", getChannelName(),
-                            "userId", message.userId(),
-                            "userName", message.userName()
-                    ))
+                    .metadata(Map.copyOf(metadata))
                     .build();
 
             AgentResponse response = agentExecutor.execute(request);

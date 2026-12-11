@@ -22,6 +22,7 @@ import ai.kompile.core.llm.chat.LLMChat;
 import ai.kompile.knowledgegraph.domain.GraphNode;
 import ai.kompile.knowledgegraph.domain.NodeLevel;
 import ai.kompile.knowledgegraph.service.KnowledgeGraphService;
+import ai.kompile.process.ontology.CertificationMetadata;
 import ai.kompile.process.ontology.EntityClassification;
 import ai.kompile.process.ontology.EntityTypeDefinition;
 import ai.kompile.process.ontology.FieldDefinition;
@@ -313,6 +314,7 @@ public class OntologyTypeInductionService {
                         .classification(OntologyDerivationService.guessClassification(canonicalName))
                         .parentType(resolveParent(index, candidate.parentType))
                         .confidence(candidate.confidence)
+                        .certification(CertificationMetadata.generated())
                         .fields(defaultFields())
                         .build();
                 schema.getEntityTypes().add(target);
@@ -322,10 +324,14 @@ public class OntologyTypeInductionService {
             if (target == null) {
                 continue;
             }
-            if (!hasText(target.getDescription()) && hasText(candidate.description)) {
+            CertificationMetadata cert = target.getCertification();
+            boolean descriptionLocked = cert != null
+                    && (cert.isCertified() || cert.isDescriptionCertified());
+            boolean structureLocked = cert != null && cert.isCertified();
+            if (!descriptionLocked && !hasText(target.getDescription()) && hasText(candidate.description)) {
                 target.setDescription(candidate.description);
             }
-            if (!hasText(target.getParentType()) && hasText(candidate.parentType)) {
+            if (!structureLocked && !hasText(target.getParentType()) && hasText(candidate.parentType)) {
                 ensureParentExists(schema, index, candidate.parentType);
                 target.setParentType(resolveParent(index, candidate.parentType));
             }

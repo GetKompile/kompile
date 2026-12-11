@@ -26,6 +26,11 @@ import java.util.Map;
  * REST API for GitHub-PR-style code review workflows over conversation sessions, drafts,
  * and individual diff entries: submit decisions, mark files viewed, and manage inline
  * line-level comment threads.
+ *
+ * <p>Every endpoint requires {@code projectDirectory} (query parameter, or the request body's
+ * field where the body has one): reviews are stored in {@code <project>/.kompile/code-reviews}.
+ * A missing, relative, or non-directory project answers 400; nothing falls back to
+ * {@code ~/.kompile}.</p>
  */
 @RestController
 @RequestMapping("/api/code-reviews")
@@ -47,13 +52,18 @@ public class CodeReviewController {
     }
 
     @GetMapping
-    public ResponseEntity<List<CodeReview>> list(
+    public ResponseEntity<?> list(
             @RequestParam(required = false) String targetType,
             @RequestParam(required = false) String status,
             @RequestParam(required = false) String projectDirectory,
             @RequestParam(required = false) String sessionId,
             @RequestParam(required = false) String query) {
-        List<CodeReview> reviews = store.list(targetType, status, projectDirectory);
+        List<CodeReview> reviews;
+        try {
+            reviews = store.list(projectDirectory, targetType, status);
+        } catch (IllegalArgumentException e) {
+            return badRequest(e);
+        }
         String sessionNeedle = sessionId != null && !sessionId.isBlank()
                 ? sessionId.trim().toLowerCase(Locale.ROOT) : null;
         String queryNeedle = query != null && !query.isBlank()
@@ -93,24 +103,30 @@ public class CodeReviewController {
     }
 
     @GetMapping("/{targetType}/{targetId}")
-    public ResponseEntity<CodeReview> get(
+    public ResponseEntity<?> get(
             @PathVariable String targetType,
-            @PathVariable String targetId) {
-        return ResponseEntity.ok(store.getOrEmpty(targetType, targetId));
+            @PathVariable String targetId,
+            @RequestParam(required = false) String projectDirectory) {
+        try {
+            return ResponseEntity.ok(store.getOrEmpty(projectDirectory, targetType, targetId));
+        } catch (IllegalArgumentException e) {
+            return badRequest(e);
+        }
     }
 
     @PutMapping("/{targetType}/{targetId}/decision")
     public ResponseEntity<?> submitDecision(
             @PathVariable String targetType,
             @PathVariable String targetId,
+            @RequestParam(required = false) String projectDirectory,
             @RequestBody DecisionRequest request) {
         try {
             CodeReview updated = store.submitDecision(
-                    targetType, targetId, request.status(), request.summary(),
-                    request.reviewer(), request.projectDirectory());
+                    project(projectDirectory, request.projectDirectory()), targetType, targetId,
+                    request.status(), request.summary(), request.reviewer());
             return ResponseEntity.ok(updated);
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return badRequest(e);
         }
     }
 
@@ -118,13 +134,15 @@ public class CodeReviewController {
     public ResponseEntity<?> setFileViewed(
             @PathVariable String targetType,
             @PathVariable String targetId,
+            @RequestParam(required = false) String projectDirectory,
             @RequestBody ViewedFileRequest request) {
         try {
             CodeReview updated = store.setFileViewed(
-                    targetType, targetId, request.filePath(), request.viewed(), request.projectDirectory());
+                    project(projectDirectory, request.projectDirectory()), targetType, targetId,
+                    request.filePath(), request.viewed());
             return ResponseEntity.ok(updated);
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return badRequest(e);
         }
     }
 
@@ -132,12 +150,14 @@ public class CodeReviewController {
     public ResponseEntity<?> addComment(
             @PathVariable String targetType,
             @PathVariable String targetId,
+            @RequestParam(required = false) String projectDirectory,
             @RequestBody CommentInput request) {
         try {
-            CodeReview updated = store.addComment(targetType, targetId, request);
+            CodeReview updated = store.addComment(
+                    project(projectDirectory, request.projectDirectory), targetType, targetId, request);
             return ResponseEntity.ok(updated);
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return badRequest(e);
         }
     }
 
@@ -146,21 +166,37 @@ public class CodeReviewController {
             @PathVariable String targetType,
             @PathVariable String targetId,
             @PathVariable String commentId,
+            @RequestParam(required = false) String projectDirectory,
             @RequestBody CommentUpdateInput request) {
         try {
-            CodeReview updated = store.updateComment(targetType, targetId, commentId, request);
+            CodeReview updated = store.updateComment(
+                    project(projectDirectory, request.projectDirectory), targetType, targetId, commentId, request);
             return ResponseEntity.ok(updated);
         } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
+            return badRequest(e);
         }
     }
 
     @DeleteMapping("/{targetType}/{targetId}/comments/{commentId}")
-    public ResponseEntity<CodeReview> deleteComment(
+    public ResponseEntity<?> deleteComment(
             @PathVariable String targetType,
             @PathVariable String targetId,
-            @PathVariable String commentId) {
-        return ResponseEntity.ok(store.deleteComment(targetType, targetId, commentId));
+            @PathVariable String commentId,
+            @RequestParam(required = false) String projectDirectory) {
+        try {
+            return ResponseEntity.ok(store.deleteComment(projectDirectory, targetType, targetId, commentId));
+        } catch (IllegalArgumentException e) {
+            return badRequest(e);
+        }
+    }
+
+    /** The query parameter wins; the body's field covers callers that only send it there. */
+    private static String project(String query, String body) {
+        return query != null && !query.isBlank() ? query : body;
+    }
+
+    private static ResponseEntity<Map<String, String>> badRequest(IllegalArgumentException e) {
+        return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
     }
 
     public record DecisionRequest(String status, String summary, String reviewer, String projectDirectory) {}

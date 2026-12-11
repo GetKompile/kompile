@@ -15,7 +15,7 @@ import { SKIP_ERROR_SNACKBAR } from '@shared/services/http-error.interceptor';
 export interface HarnessSourceEntry {
   name: string;
   enabled: boolean;
-  type: 'peer' | 'blob-store' | 'github-releases' | 'local-dir' | 'external-harness' | 'integration' | string;
+  type: 'peer' | 'blob-store' | 'github-releases' | 'github-repo' | 'local-dir' | 'external-harness' | 'integration' | string;
   ref: string;
   mode: 'read-write' | 'read-only' | 'write-only' | string;
   priority: number;
@@ -25,6 +25,10 @@ export interface HarnessSourceEntry {
   description?: string;
   components: string[];
   defaultWriteFor?: string[];
+  /** 'project' for entries in <project>/.kompile/config/sources.json, else 'global'. */
+  scope?: 'project' | 'global' | string;
+  /** Name of the stored github credential a github-repo source uses (never the token). */
+  credential?: string;
 }
 
 export interface SourceCatalogItem {
@@ -91,6 +95,10 @@ export interface DiscoveredBackend {
 export interface SourcesStatusResponse {
   ok: boolean;
   configFile?: string;
+  projectConfigFile?: string;
+  projectConfigError?: string;
+  projectIgnoredSources?: string[];
+  projectIgnoredNotice?: string;
   configuredCount: number;
   autoDetectedCount?: number;
   discoveredUnattachedCount: number;
@@ -445,19 +453,49 @@ export interface PeerModelsResponse {
 @Injectable({ providedIn: 'root' })
 export class HarnessSourcesService {
   private readonly base = '/api/agents/chat/sources';
+  private static readonly PROJECT_KEY = 'kompile.sources.projectDirectory';
+  private project = '';
 
-  constructor(private readonly http: HttpClient) {}
+  constructor(private readonly http: HttpClient) {
+    try {
+      this.project = localStorage.getItem(HarnessSourcesService.PROJECT_KEY) ?? '';
+    } catch {
+      this.project = '';
+    }
+  }
+
+  /**
+   * Absolute project directory every sources call is scoped to; project-scoped sources such as
+   * github-repo live in <project>/.kompile. Empty = the server's working directory.
+   */
+  get projectDirectory(): string {
+    return this.project;
+  }
+
+  set projectDirectory(value: string) {
+    this.project = (value ?? '').trim();
+    try {
+      if (this.project) localStorage.setItem(HarnessSourcesService.PROJECT_KEY, this.project);
+      else localStorage.removeItem(HarnessSourcesService.PROJECT_KEY);
+    } catch {
+      // Storage unavailable (private window): the selection lasts for this page only.
+    }
+  }
+
+  private scoped(params: HttpParams = new HttpParams()): HttpParams {
+    return this.project ? params.set('projectDirectory', this.project) : params;
+  }
 
   private opts(silent: boolean): { context?: HttpContext } {
     return silent ? { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) } : {};
   }
 
   status(silent = false): Observable<SourcesStatusResponse> {
-    return this.http.get<SourcesStatusResponse>(this.base, this.opts(silent));
+    return this.http.get<SourcesStatusResponse>(this.base, { ...this.opts(silent), params: this.scoped() });
   }
 
   autoAttach(apply: boolean): Observable<any> {
-    return this.http.post(`${this.base}/auto-attach`, { apply });
+    return this.http.post(`${this.base}/auto-attach`, { apply }, { params: this.scoped() });
   }
 
   addSource(body: {
@@ -471,8 +509,9 @@ export class HarnessSourcesService {
     autoIncludeInSearch?: boolean;
     defaultWriteFor?: string[];
     description?: string;
+    credential?: string;
   }): Observable<any> {
-    return this.http.post(this.base, body);
+    return this.http.post(this.base, body, { params: this.scoped() });
   }
 
   configureSource(name: string, body: {
@@ -484,15 +523,15 @@ export class HarnessSourcesService {
     autoIncludeInSearch?: boolean;
     defaultWriteFor?: string[];
   }): Observable<any> {
-    return this.http.put(`${this.base}/${encodeURIComponent(name)}`, body);
+    return this.http.put(`${this.base}/${encodeURIComponent(name)}`, body, { params: this.scoped() });
   }
 
   removeSource(name: string): Observable<any> {
-    return this.http.delete(`${this.base}/${encodeURIComponent(name)}`);
+    return this.http.delete(`${this.base}/${encodeURIComponent(name)}`, { params: this.scoped() });
   }
 
   testSources(name?: string): Observable<any> {
-    return this.http.post(`${this.base}/test`, name ? { name } : {});
+    return this.http.post(`${this.base}/test`, name ? { name } : {}, { params: this.scoped() });
   }
 
   search(query: string, components: string[], source: string, includeLocal: boolean, limit = 30): Observable<SourceSearchResponse> {
@@ -502,7 +541,7 @@ export class HarnessSourcesService {
       .set('limit', String(limit));
     if (components.length > 0) params = params.set('components', components.join(','));
     if (source && source !== 'all') params = params.set('source', source);
-    return this.http.get<SourceSearchResponse>(`${this.base}/search`, { params });
+    return this.http.get<SourceSearchResponse>(`${this.base}/search`, { params: this.scoped(params) });
   }
 
   listItems(source: string, component: string, prefix = '', query = '', offset = 0, limit = 100): Observable<SourceItemsResponse> {
@@ -512,7 +551,7 @@ export class HarnessSourcesService {
       .set('limit', String(limit > 0 ? limit : 100));
     if (prefix.trim()) params = params.set('prefix', prefix.trim());
     if (query.trim()) params = params.set('query', query.trim());
-    return this.http.get<SourceItemsResponse>(`${this.base}/${encodeURIComponent(source)}/items`, { params });
+    return this.http.get<SourceItemsResponse>(`${this.base}/${encodeURIComponent(source)}/items`, { params: this.scoped(params) });
   }
 
   readItem(source: string, component: string, path: string, offset = 1, limit = 200): Observable<SourceReadResponse> {
@@ -521,23 +560,25 @@ export class HarnessSourcesService {
       .set('path', path)
       .set('offset', String(offset))
       .set('limit', String(limit));
-    return this.http.get<SourceReadResponse>(`${this.base}/${encodeURIComponent(source)}/read`, { params });
+    return this.http.get<SourceReadResponse>(`${this.base}/${encodeURIComponent(source)}/read`, { params: this.scoped(params) });
   }
 
   writeItem(source: string, component: string, path: string, content: string): Observable<any> {
-    return this.http.post(`${this.base}/${encodeURIComponent(source)}/write`, { component, path, content });
+    return this.http.post(`${this.base}/${encodeURIComponent(source)}/write`, { component, path, content }, { params: this.scoped() });
   }
 
   deleteItem(source: string, component: string, path: string): Observable<any> {
-    return this.http.post(`${this.base}/${encodeURIComponent(source)}/delete`, { component, path });
+    return this.http.post(`${this.base}/${encodeURIComponent(source)}/delete`, { component, path }, { params: this.scoped() });
   }
 
   pull(source: string, components: string[], paths: string[], apply: boolean): Observable<TransferResponse> {
-    return this.http.post<TransferResponse>(`${this.base}/${encodeURIComponent(source)}/pull`, { components, paths, apply });
+    return this.http.post<TransferResponse>(`${this.base}/${encodeURIComponent(source)}/pull`,
+      { components, paths, apply }, { params: this.scoped() });
   }
 
   push(source: string, components: string[], paths: string[], apply: boolean): Observable<TransferResponse> {
-    return this.http.post<TransferResponse>(`${this.base}/${encodeURIComponent(source)}/push`, { components, paths, apply });
+    return this.http.post<TransferResponse>(`${this.base}/${encodeURIComponent(source)}/push`,
+      { components, paths, apply }, { params: this.scoped() });
   }
 
   getSourceCatalog(source: string, kind = 'all', silent = false): Observable<SourceCatalogResponse> {
@@ -545,14 +586,16 @@ export class HarnessSourcesService {
     if (kind && kind !== 'all') {
       params = params.set('kind', kind);
     }
-    return this.http.get<SourceCatalogResponse>(`${this.base}/${encodeURIComponent(source)}/catalog`, { ...this.opts(silent), params });
+    return this.http.get<SourceCatalogResponse>(`${this.base}/${encodeURIComponent(source)}/catalog`,
+      { ...this.opts(silent), params: this.scoped(params) });
   }
 
   installFromSource(
     source: string,
     body: { artifactId?: string; kind?: string; backend?: string; replace?: boolean; apply: boolean }
   ): Observable<SourceInstallResponse> {
-    return this.http.post<SourceInstallResponse>(`${this.base}/${encodeURIComponent(source)}/install`, body);
+    return this.http.post<SourceInstallResponse>(`${this.base}/${encodeURIComponent(source)}/install`, body,
+      { params: this.scoped() });
   }
 
   listPeers(silent = false): Observable<PeerListResponse> {

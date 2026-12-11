@@ -58,7 +58,11 @@ public class ChatWorkspaceController {
     private static final long REMOTE_TRANSCRIPT_TARGET_TTL_MS = 60_000L;
     private static final int DEFAULT_TRANSCRIPT_PAGE_LIMIT = 50;
     private static final int MAX_TRANSCRIPT_PAGE_LIMIT = 500;
-    private static final long NATIVE_FOLDER_CACHE_TTL_MS = 20_000L;
+    private static final int DEFAULT_NATIVE_FOLDER_LIMIT = 150;
+    private static final int MAX_NATIVE_FOLDER_LIMIT = 500;
+    private static final int MAX_NATIVE_TITLE_CHARS = 240;
+    private static final long NATIVE_FOLDER_CACHE_TTL_MS = 60_000L;
+    private static final long NATIVE_FOLDER_TIMEOUT_MS = 12_000L;
     private static final int MAX_NATIVE_FOLDER_CACHE_ENTRIES = 128;
     private static final long EXTERNAL_ACTIVE_WINDOW_MS = 15_000L;
     private static final long LIVE_POLL_INTERVAL_MS = 400L;
@@ -75,9 +79,19 @@ public class ChatWorkspaceController {
                 return t;
             });
 
+    private final ExecutorService nativeFolderExecutor = new ThreadPoolExecutor(
+            0, 8, 30L, TimeUnit.SECONDS,
+            new SynchronousQueue<>(),
+            runnable -> {
+                Thread t = new Thread(runnable, "chat-native-folder");
+                t.setDaemon(true);
+                return t;
+            });
+
     @PreDestroy
     void shutdownLiveStreamExecutor() {
         liveStreamExecutor.shutdownNow();
+        nativeFolderExecutor.shutdownNow();
     }
 
     private record CachedNativeFolder(NativeFolder folder, long expiresAtMs) { }
@@ -200,8 +214,10 @@ public class ChatWorkspaceController {
     public NativeFolder projectNativeFolder(
             @PathVariable String projectId,
             @PathVariable String source,
-            @RequestParam(name = "refresh", defaultValue = "false") boolean refresh) {
+            @RequestParam(name = "refresh", defaultValue = "false") boolean refresh,
+            @RequestParam(name = "limit", required = false) Integer limit) {
         requireWorkspace();
+        int effectiveLimit = normalizeNativeFolderLimit(limit);
         final ChatSourceAdapter adapter;
         final ChatWorkspaceStore.Project project;
         try {
@@ -218,7 +234,7 @@ public class ChatWorkspaceController {
             return new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
                     "Project folder is unavailable on disk");
         }
-        String cacheKey = directory + "\0" + adapter.id();
+        String cacheKey = directory + "\0" + adapter.id() + "\0" + effectiveLimit;
         long now = System.currentTimeMillis();
         if (!refresh) {
             CachedNativeFolder cached = nativeFolderCache.get(cacheKey);
@@ -232,13 +248,14 @@ public class ChatWorkspaceController {
         CompletableFuture<NativeFolder> existing = refresh ? null : nativeFolderInFlight.putIfAbsent(cacheKey, probe);
         if (existing != null) {
             try {
-                return existing.join();
-            } catch (RuntimeException ignored) {
-                // Fall through to compute directly if the coalesced call failed unexpectedly.
+                return existing.get(NATIVE_FOLDER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+                return new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
+                        "Timed out reading vendor chats");
             }
         }
         try {
-            NativeFolder folder = computeProjectNativeFolder(adapter, directory);
+            NativeFolder folder = computeProjectNativeFolderBounded(adapter, directory, effectiveLimit);
             if (folder.error() == null) {
                 if (nativeFolderCache.size() >= MAX_NATIVE_FOLDER_CACHE_ENTRIES) {
                     nativeFolderCache.clear();
@@ -257,18 +274,52 @@ public class ChatWorkspaceController {
 
     /** Convenience overload for unit tests invoking the controller directly. */
     NativeFolder projectNativeFolder(String projectId, String source) {
-        return projectNativeFolder(projectId, source, false);
+        return projectNativeFolder(projectId, source, false, null);
     }
 
-    private NativeFolder computeProjectNativeFolder(ChatSourceAdapter adapter, Path directory) {
+    /** Convenience overload for unit tests invoking the controller directly. */
+    NativeFolder projectNativeFolder(String projectId, String source, boolean refresh) {
+        return projectNativeFolder(projectId, source, refresh, null);
+    }
+
+    private static int normalizeNativeFolderLimit(Integer limit) {
+        if (limit == null || limit <= 0) {
+            return DEFAULT_NATIVE_FOLDER_LIMIT;
+        }
+        return Math.min(limit, MAX_NATIVE_FOLDER_LIMIT);
+    }
+
+    private NativeFolder computeProjectNativeFolderBounded(ChatSourceAdapter adapter, Path directory, int limit) {
+        CompletableFuture<NativeFolder> future;
+        try {
+            future = CompletableFuture.supplyAsync(
+                    () -> computeProjectNativeFolder(adapter, directory, limit),
+                    nativeFolderExecutor);
+        } catch (RejectedExecutionException saturated) {
+            return computeProjectNativeFolder(adapter, directory, limit);
+        }
+        try {
+            return future.get(NATIVE_FOLDER_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (Exception timedOut) {
+            future.cancel(true);
+            String configuredPath = ExternalVendorPathsStore.configuredDataDir(adapter.id())
+                    .map(Path::toString).orElse(null);
+            return new NativeFolder(adapter.id(), adapter.displayName(), List.of(),
+                    "Timed out reading vendor chats", configuredPath, configuredPath);
+        }
+    }
+
+    private NativeFolder computeProjectNativeFolder(ChatSourceAdapter adapter, Path directory, int limit) {
         String configuredPath = ExternalVendorPathsStore.configuredDataDir(adapter.id())
                 .map(Path::toString).orElse(null);
         String resolvedPath = configuredPath;
         try {
             boolean authoritative = adapter.isWorkingDirectoryScopeAuthoritative();
-            var sessions = adapter.list(directory).stream()
+            var sessions = adapter.list(directory, limit).stream()
                     .filter(s -> !s.sessionId().startsWith("subagent-"))
                     .filter(s -> authoritative || belongsToProject(adapter, s, directory))
+                    .limit(limit)
+                    .map(ChatWorkspaceController::truncateNativeSummaryTitle)
                     .toList();
             return new NativeFolder(adapter.id(), adapter.displayName(), sessions, null, resolvedPath, configuredPath);
         } catch (IOException | RuntimeException unavailable) {
@@ -277,6 +328,24 @@ public class ChatWorkspaceController {
                     message == null || message.isBlank() ? "Cannot read vendor chats" : message,
                     resolvedPath, configuredPath);
         }
+    }
+
+    private static ChatSessionSummary truncateNativeSummaryTitle(ChatSessionSummary summary) {
+        if (summary == null || summary.title() == null || summary.title().length() <= MAX_NATIVE_TITLE_CHARS) {
+            return summary;
+        }
+        String clipped = summary.title().substring(0, MAX_NATIVE_TITLE_CHARS - 1).trim() + "…";
+        return new ChatSessionSummary(
+                summary.sessionId(),
+                summary.source(),
+                clipped,
+                summary.agent(),
+                summary.messageCount(),
+                summary.lastModifiedMillis(),
+                summary.workingDirectory(),
+                summary.model(),
+                summary.provider(),
+                summary.thinkingLevel());
     }
 
     private static boolean belongsToProject(ChatSourceAdapter adapter, ChatSessionSummary session, Path directory) {
@@ -479,7 +548,10 @@ public class ChatWorkspaceController {
                 // Resolve old workspace aliases only when their original transcript exists.
                 String id = transcripts.resolveSessionId(root, chat.id());
                 String title = transcripts.readTitle(id);
-                chats.put(id, new ChatWorkspaceStore.Chat(id, "(untitled)".equals(title) ? chat.name() : title,
+                String resolvedName = (title == null || title.isBlank() || "(untitled)".equals(title))
+                        ? chat.name()
+                        : title;
+                chats.put(id, new ChatWorkspaceStore.Chat(id, resolvedName,
                         chat.framework(), chat.model(), null, null, chat.route()));
             }
             for (var session : sessions) {

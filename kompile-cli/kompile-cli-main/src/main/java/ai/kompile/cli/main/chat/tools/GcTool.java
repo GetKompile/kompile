@@ -22,6 +22,7 @@ import ai.kompile.cli.common.gc.GcOptions;
 import ai.kompile.cli.common.gc.GcReport;
 import ai.kompile.cli.common.gc.GcResult;
 import ai.kompile.cli.common.gc.GcService;
+import ai.kompile.cli.common.gc.KnownProjects;
 import ai.kompile.cli.main.chat.ConversationSearchIndex;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.tools.MemoryTool;
@@ -65,8 +66,11 @@ public class GcTool implements CliTool {
             /gc compress [--yes]               losslessly compress pre-existing archives & legacy stores in place
             /gc chats [--older-than N] [--yes] archive+pack old sessions only (reversible)
             /gc purge [targets] [--grace N] [--yes] compact journals/search-index (never deletes conversations unless 'trash --delete-conversations' is passed)
-            /gc memory [apply]        report or apply the memory dedupe plan
-            /gc pin|unpin|restore <session-id>""";
+            /gc memory [apply]        report or apply the memory dedupe plan (current project)
+            /gc pin|unpin|restore <session-id>
+            --all-projects            with /gc, run, purge or compress: also clean every known project's
+                                      .kompile (logs, process-output, aux-state, compress, drafts);
+                                      without it only the current project's .kompile is touched""";
 
     /**
      * A parsed {@code /gc} command line: the tool parameters to run, or the text to show instead
@@ -91,18 +95,23 @@ public class GcTool implements CliTool {
         ObjectNode params = new ObjectMapper().createObjectNode();
         boolean notice = false;
         switch (sub) {
-            case "" -> params.put("action", "report");
+            case "", "report", "--all-projects" -> {
+                params.put("action", "report");
+                if (List.of(parts).contains("--all-projects")) params.put("all_projects", true);
+            }
             case "run", "purge" -> {
                 boolean purge = sub.equals("purge");
                 params.put("action", purge ? "purge" : "run");
                 boolean apply = false;
                 boolean deleteConversations = false;
+                boolean allProjects = false;
                 List<String> targets = new ArrayList<>();
                 long grace = -1;
                 for (int i = 1; i < parts.length; i++) {
                     String token = parts[i].toLowerCase(Locale.ROOT);
                     if (token.equals("--yes") || token.equals("apply") || token.equals("-y")) apply = true;
                     else if (token.equals("--delete-conversations")) deleteConversations = true;
+                    else if (token.equals("--all-projects")) allProjects = true;
                     else if (token.startsWith("--grace=")) grace = parseDays(token.substring("--grace=".length()));
                     else if (token.equals("--grace") && i + 1 < parts.length) grace = parseDays(parts[++i]);
                     else targets.add(token);
@@ -115,6 +124,7 @@ public class GcTool implements CliTool {
                 if (!targets.isEmpty()) targets.forEach(params.putArray("targets")::add);
                 if (grace > 0) params.put("grace_days", grace);
                 if (deleteConversations) params.put("allow_conversation_deletion", true);
+                if (allProjects) params.put("all_projects", true);
                 params.put("apply", apply);
                 notice = !apply;
             }
@@ -136,8 +146,10 @@ public class GcTool implements CliTool {
             case "compress" -> {
                 params.put("action", "run");
                 params.putArray("targets").add("compress");
-                boolean apply = List.of(parts).subList(1, parts.length).stream()
-                        .anyMatch(token -> Set.of("apply", "--yes", "-y").contains(token.toLowerCase(Locale.ROOT)));
+                List<String> flags = List.of(parts).subList(1, parts.length).stream()
+                        .map(token -> token.toLowerCase(Locale.ROOT)).toList();
+                boolean apply = flags.stream().anyMatch(Set.of("apply", "--yes", "-y")::contains);
+                if (flags.contains("--all-projects")) params.put("all_projects", true);
                 params.put("apply", apply);
                 notice = !apply;
             }
@@ -175,7 +187,8 @@ public class GcTool implements CliTool {
                 + "redirect: pass session_id to empty one session's scratch now, otherwise scratch "
                 + "idle past sessionTmpMaxIdleDays is swept (the current session is protected). "
                 + "search-index, memory, and drafts are optional targets. Without apply=true, run/purge is a "
-                + "dry run that only reports.";
+                + "dry run that only reports. The report lists every known project's .kompile store; run/purge "
+                + "clean only the current project's .kompile unless all_projects=true.";
     }
 
     @Override
@@ -201,6 +214,8 @@ public class GcTool implements CliTool {
                 + "logs, temp, session-tmp, process-output, aux-state, compress, search-index, memory, drafts); "
                 + "omitted = default targets for the action");
         addBooleanProp(props, "apply", "Required true for run/purge to change anything; false = dry run (default)");
+        addBooleanProp(props, "all_projects", "Also clean every known project's .kompile (logs, process-output, "
+                + "aux-state, compress, drafts), not just the current project's (default false)");
         addBooleanProp(props, "allow_conversation_deletion",
                 "Explicitly allow irreversible deletion of archived conversations when targeting trash (default false; without it, conversations are only compressed)");
         addIntegerProp(props, "older_than_days", "Archive sessions idle longer than this (chats target)");
@@ -230,7 +245,7 @@ public class GcTool implements CliTool {
 
         try {
             return switch (action) {
-                case "report" -> report(context, kompileHome, workingDirectory);
+                case "report" -> report(context, params, kompileHome, workingDirectory);
                 case "run", "purge" -> runOrPurge(context, params, kompileHome, workingDirectory,
                         action.equals("purge"));
                 case "restore" -> restore(params, kompileHome);
@@ -248,12 +263,14 @@ public class GcTool implements CliTool {
 
     // ------------------------------------------------------------------ actions
 
-    private ToolResult report(ToolContext context, Path kompileHome, Path workingDirectory) throws IOException {
-        GcReport gcReport = GcService.withDefaultTargets().report(options(context, kompileHome, workingDirectory, null));
+    private ToolResult report(ToolContext context, JsonNode params, Path kompileHome, Path workingDirectory)
+            throws IOException {
+        GcOptions options = options(context, kompileHome, workingDirectory, params);
+        GcReport gcReport = GcService.withDefaultTargets().report(options);
         List<GcResult> extras = List.of(
                 runSearchIndexGc(kompileHome, true, List.of()),
                 runMemoryGc(workingDirectory, true, false),
-                runDraftsGc(workingDirectory, true));
+                runDraftsGc(options.projectRoots(), true));
         return ToolResult.success("gc report (dry run)", gcReport.render() + renderExtraResults(extras));
     }
 
@@ -332,7 +349,7 @@ public class GcTool implements CliTool {
             extraResults.add(runMemoryGc(workingDirectory, !apply, apply));
         }
         if (extraTargets.contains("drafts")) {
-            extraResults.add(runDraftsGc(workingDirectory, !apply));
+            extraResults.add(runDraftsGc(options.projectRoots(), !apply));
         }
         if (!extraResults.isEmpty()) {
             text.append(renderExtraResults(extraResults));
@@ -393,6 +410,9 @@ public class GcTool implements CliTool {
                 .allowConversationDeletion(params != null && params.path("allow_conversation_deletion").asBoolean(false))
                 .explicitSessionTmpId(explicitSession.isEmpty() ? null : explicitSession)
                 .currentSessionId(context.getSessionId());
+        if (params != null && params.path("all_projects").asBoolean(false)) {
+            builder.projectDirectories(KnownProjects.roots(kompileHome, workingDirectory));
+        }
         return builder.build();
     }
 
@@ -474,6 +494,35 @@ public class GcTool implements CliTool {
         }
         if (dryRun && apply) notes.add("dry run: no memory files were changed");
         return new GcResult("memory", dryRun, scanned, 0, items, notes, failures);
+    }
+
+    /**
+     * drafts across several projects (the current one, or every known one with --all-projects):
+     * one combined result, each note prefixed with its project when there is more than one.
+     */
+    public static GcResult runDraftsGc(List<Path> projectRoots, boolean dryRun) throws IOException {
+        if (projectRoots == null || projectRoots.isEmpty()) return runDraftsGc((Path) null, dryRun);
+        if (projectRoots.size() == 1) return runDraftsGc(projectRoots.get(0), dryRun);
+        long scanned = 0;
+        long reclaimed = 0;
+        int items = 0;
+        List<String> notes = new ArrayList<>();
+        List<String> failures = new ArrayList<>();
+        int empty = 0;
+        for (Path root : projectRoots) {
+            GcResult result = runDraftsGc(root, dryRun);
+            scanned += result.scannedBytes();
+            reclaimed += result.reclaimedBytes();
+            items += result.items();
+            if (result.scannedBytes() == 0 && result.failures().isEmpty()) {
+                empty++;
+                continue;
+            }
+            result.notes().forEach(note -> notes.add(root + ": " + note));
+            result.failures().forEach(failure -> failures.add(root + ": " + failure));
+        }
+        if (empty > 0) notes.add("no drafts.git store in " + empty + " of " + projectRoots.size() + " projects");
+        return new GcResult("drafts", dryRun, scanned, reclaimed, items, notes, failures);
     }
 
     /** drafts: JGit repack/gc on {@code <project>/.kompile/drafts.git}. */

@@ -32,6 +32,7 @@ import org.springframework.stereotype.Service;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -54,6 +55,8 @@ public class ConversationDiffsService {
     private static final long DISK_SYNC_TTL_MS = 5_000L;
     private static final int MAX_TRANSCRIPT_TURNS = 200;
     private static final int MAX_ADAPTER_TITLE_LOOKUPS_PER_LIST = 25;
+    private static final int COMPACT_MAX_TEST_MILESTONES = 100;
+    private static final int FILE_DIFF_CACHE_MAX = 32;
 
     private final DiffIndexService diffIndexService;
     private final DraftsWebService draftsWebService;
@@ -65,6 +68,13 @@ public class ConversationDiffsService {
     private final ConversationTitleResolver titleResolver;
 
     private final AtomicLong lastDiskSyncAtMs = new AtomicLong(0L);
+    private final Map<String, ConversationFileDiff> fileDiffCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(FILE_DIFF_CACHE_MAX, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, ConversationFileDiff> eldest) {
+                    return size() > FILE_DIFF_CACHE_MAX;
+                }
+            });
 
     @Autowired
     public ConversationDiffsService(
@@ -212,7 +222,8 @@ public class ConversationDiffsService {
                 targetedLookups++;
             }
             String title = resolveDisplayTitle(acc, chatMeta, allowLookup);
-            CodeReview review = codeReviewStore.getOrEmpty("session", acc.sessionId);
+            // The review lives in one of the projects the conversation touched (the UI writes to the first).
+            CodeReview review = codeReviewStore.find(acc.projects, "session", acc.sessionId);
 
             if (normReviewStatus != null && !normReviewStatus.equals(review.status)) {
                 continue;
@@ -323,6 +334,16 @@ public class ConversationDiffsService {
      * callers then hydrate individual files lazily via {@link #getConversationFileDiff(String, String)}.
      */
     public ConversationReviewDetail getConversation(String sessionId, boolean includeContent) {
+        return getConversation(sessionId, includeContent, false);
+    }
+
+    /**
+     * Load conversation review detail. When {@code compact} is true, strips redundant
+     * session-constant fields from per-file entries, omits the duplicated top-level {@code entries}
+     * list (clients derive it from {@code files[*].entries}), and caps eagerly returned
+     * {@code testMilestones} while keeping full counts in {@code summary}.
+     */
+    public ConversationReviewDetail getConversation(String sessionId, boolean includeContent, boolean compact) {
         if (sessionId == null || sessionId.isBlank()) {
             return null;
         }
@@ -397,7 +418,7 @@ public class ConversationDiffsService {
 
         ChatSessionSummary chatMeta = titleResolver.findSummary(resolvedSessionId, true);
         String title = resolveDisplayTitle(acc, chatMeta, true);
-        CodeReview review = codeReviewStore.getOrEmpty("session", resolvedSessionId);
+        CodeReview review = codeReviewStore.find(acc.projects, "session", resolvedSessionId);
 
         // Group edits by filePath in chronological order (oldest -> newest) so the PR reviewer
         // can inspect per-file history and cumulative diffstat.
@@ -445,9 +466,11 @@ public class ConversationDiffsService {
                             combinedDiff.append(fe.getUnifiedDiff(), 0, remaining);
                         }
                     }
-                    compactFileEntries.add(DiffIndexService.stripRedundantRawStrings(fe));
+                    compactFileEntries.add(compact
+                            ? slimEntryForFileGroup(DiffIndexService.stripRedundantRawStrings(fe), true)
+                            : DiffIndexService.stripRedundantRawStrings(fe));
                 } else {
-                    compactFileEntries.add(fe);
+                    compactFileEntries.add(compact ? slimEntryForFileGroup(fe, false) : fe);
                 }
             }
 
@@ -538,9 +561,16 @@ public class ConversationDiffsService {
 
         // Avoid duplicating full diff bodies a third time inside detail.entries; per-file diffs
         // already live on fileGroups (when includeContent=true) or load lazily via /file-diff.
-        List<DiffIndexEntry> timelineEntries = includeContent
-                ? chronological.stream().map(DiffIndexService::stripRedundantRawStrings).toList()
-                : chronological;
+        // In compact mode, omit top-level entries completely (the SPA builds its index from fileGroups)
+        // and bound testMilestones (summary.testMilestoneCount keeps the exact total).
+        List<DiffIndexEntry> timelineEntries = compact
+                ? List.of()
+                : (includeContent
+                        ? chronological.stream().map(DiffIndexService::stripRedundantRawStrings).toList()
+                        : chronological);
+        List<TestMilestoneView> returnedMilestones = (compact && testMilestones.size() > COMPACT_MAX_TEST_MILESTONES)
+                ? testMilestones.subList(0, COMPACT_MAX_TEST_MILESTONES)
+                : testMilestones;
 
         return new ConversationReviewDetail(
                 summary,
@@ -552,7 +582,7 @@ public class ConversationDiffsService {
                 webChatUrl,
                 builds,
                 scriptRuns,
-                testMilestones
+                returnedMilestones
         );
     }
 
@@ -561,6 +591,16 @@ public class ConversationDiffsService {
      * large multi-thousand-diff sessions instantaneous on initial load.
      */
     public ConversationFileDiff getConversationFileDiff(String sessionId, String filePath) {
+        return getConversationFileDiff(sessionId, filePath, true);
+    }
+
+    /**
+     * Lazily hydrates diff content for a single file within a conversation session.
+     * When {@code includeEntryDiffs} is false, returns {@code combinedUnifiedDiff} alongside
+     * metadata-only {@code entries} so individual entry diffs are not duplicated 2x over the wire;
+     * callers can fetch any single edit step on demand via {@code /api/diff-index/entries/{id}}.
+     */
+    public ConversationFileDiff getConversationFileDiff(String sessionId, String filePath, boolean includeEntryDiffs) {
         if (sessionId == null || sessionId.isBlank() || filePath == null || filePath.isBlank() || diffIndexService == null) {
             return null;
         }
@@ -571,6 +611,12 @@ public class ConversationDiffsService {
             if (unique != null) {
                 resolvedSessionId = unique;
             }
+        }
+        String cacheKey = resolvedSessionId + "\0" + filePath + "\0" + includeEntryDiffs + "\0"
+                + diffIndexService.getEntriesVersion();
+        ConversationFileDiff cached = fileDiffCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
         }
         List<DiffIndexEntry> fileEntries = diffIndexService.sessionFileEntries(resolvedSessionId, filePath, true);
         if (fileEntries.isEmpty()) {
@@ -598,7 +644,41 @@ public class ConversationDiffsService {
                 }
             }
         }
-        return new ConversationFileDiff(filePath, combined.toString(), fileEntries, truncated);
+        List<DiffIndexEntry> returnedEntries;
+        if (includeEntryDiffs) {
+            returnedEntries = fileEntries;
+        } else {
+            returnedEntries = new ArrayList<>(fileEntries.size());
+            for (DiffIndexEntry fe : fileEntries) {
+                returnedEntries.add(slimEntryForFileGroup(fe, false));
+            }
+        }
+        ConversationFileDiff result = new ConversationFileDiff(filePath, combined.toString(), returnedEntries, truncated);
+        fileDiffCache.put(cacheKey, result);
+        return result;
+    }
+
+    /**
+     * Strips session-constant and parent-duplicated fields from a per-file entry so multi-thousand-diff
+     * conversations don't repeat conversationTitle/filePath/projectDirectory/sessionFingerprint thousands of times.
+     */
+    private static DiffIndexEntry slimEntryForFileGroup(DiffIndexEntry e, boolean keepDiff) {
+        return DiffIndexEntry.builder()
+                .id(e.getId())
+                .agent(e.getAgent())
+                .source(e.getSource())
+                .toolName(e.getToolName())
+                .diffType(e.getDiffType())
+                .oldString(keepDiff ? e.getOldString() : null)
+                .newString(keepDiff ? e.getNewString() : null)
+                .unifiedDiff(keepDiff ? e.getUnifiedDiff() : null)
+                .timestamp(e.getTimestamp())
+                .linesAdded(e.getLinesAdded())
+                .linesRemoved(e.getLinesRemoved())
+                .model(e.getModel())
+                .draftId(e.getDraftId())
+                .commitId(e.getCommitId())
+                .build();
     }
 
     private List<TranscriptTurnView> loadTranscriptTurns(String sessionId, Set<String> sources,

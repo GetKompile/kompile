@@ -64,7 +64,10 @@ public class HarnessSourcesWebService {
             "agents", "config", "extensions", "transcripts", "judge-records");
 
     public static final List<String> AVAILABLE_TYPES = List.of(
-            "peer", "blob-store", "github-releases", "local-dir", "external-harness", "integration");
+            "peer", "blob-store", "github-releases", "github-repo", "local-dir", "external-harness", "integration");
+
+    /** Project directory of the current request; {@code sources} commands run with {@code --project <dir>}. */
+    private static final ThreadLocal<String> REQUEST_PROJECT = new ThreadLocal<>();
 
     private static final Set<String> VALID_MODES = Set.of("read-write", "read-only", "write-only");
     private static final Set<String> VALID_CATALOG_KINDS = Set.of(
@@ -133,6 +136,65 @@ public class HarnessSourcesWebService {
         this.authWorker = authWorker;
     }
 
+    @FunctionalInterface
+    public interface IoCall<T> {
+        T run() throws IOException;
+    }
+
+    /**
+     * Runs {@code call} with every {@code kompile sources} command scoped to
+     * {@code projectDirectory} ({@code --project <dir>}), so project-scoped sources such as
+     * {@code github-repo} resolve from {@code <project>/.kompile}. A blank directory leaves the
+     * call unscoped; a relative or missing one is rejected.
+     */
+    public <T> T withProject(String projectDirectory, IoCall<T> call) throws IOException {
+        String project = normalizeProject(projectDirectory);
+        String previous = REQUEST_PROJECT.get();
+        if (project == null) REQUEST_PROJECT.remove();
+        else REQUEST_PROJECT.set(project);
+        try {
+            return call.run();
+        } finally {
+            if (previous == null) REQUEST_PROJECT.remove();
+            else REQUEST_PROJECT.set(previous);
+        }
+    }
+
+    static String normalizeProject(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String clean = cleanValue(raw, "projectDirectory");
+        Path path;
+        try {
+            path = Path.of(clean);
+        } catch (RuntimeException invalid) {
+            throw new IllegalArgumentException("projectDirectory is not a valid path: " + clean);
+        }
+        if (!path.isAbsolute()) {
+            throw new IllegalArgumentException("projectDirectory must be an absolute path: " + clean);
+        }
+        Path normalized = path.normalize();
+        if (!Files.isDirectory(normalized)) {
+            throw new IllegalArgumentException("projectDirectory is not an existing directory: " + normalized);
+        }
+        return normalized.toString();
+    }
+
+    /** Inserts {@code --project <dir>} after {@code sources} when the current request names a project. */
+    private static List<String> scoped(List<String> args) {
+        String project = REQUEST_PROJECT.get();
+        if (project == null || args == null || args.isEmpty() || !"sources".equals(args.get(0))) {
+            return args;
+        }
+        List<String> out = new ArrayList<>(args.size() + 2);
+        out.add(args.get(0));
+        out.add("--project");
+        out.add(project);
+        out.addAll(args.subList(1, args.size()));
+        return out;
+    }
+
     public ObjectNode status() throws IOException {
         ObjectNode out = runCachedReadJson(List.of("sources", "status", "--json"));
         out.set("availableComponents", MAPPER.valueToTree(AVAILABLE_COMPONENTS));
@@ -175,6 +237,15 @@ public class HarnessSourcesWebService {
                                 List<String> components, Integer priority, String prefix,
                                 Boolean autoIncludeInSearch, List<String> defaultWriteFor,
                                 String description) throws IOException {
+        return addSource(name, type, ref, mode, components, priority, prefix, autoIncludeInSearch,
+                defaultWriteFor, description, null);
+    }
+
+    /** {@code credential} names a stored {@code github} credential for a {@code github-repo} source (never the token). */
+    public ObjectNode addSource(String name, String type, String ref, String mode,
+                                List<String> components, Integer priority, String prefix,
+                                Boolean autoIncludeInSearch, List<String> defaultWriteFor,
+                                String description, String credential) throws IOException {
         String validName = validateName(name, "name");
         String validType = validateToken(type, "type");
         if (ref == null || ref.isBlank()) {
@@ -209,6 +280,9 @@ public class HarnessSourcesWebService {
         }
         if (description != null && !description.isBlank()) {
             args.add("description=" + cleanValue(description, "description"));
+        }
+        if (credential != null && !credential.isBlank()) {
+            args.add("credential=" + validateName(credential.trim(), "credential"));
         }
         return runJson(args);
     }
@@ -926,7 +1000,8 @@ public class HarnessSourcesWebService {
         return runJson(args);
     }
 
-    private ObjectNode runCachedReadJson(List<String> args) throws IOException {
+    private ObjectNode runCachedReadJson(List<String> rawArgs) throws IOException {
+        List<String> args = scoped(rawArgs);
         if (!enableReadCache) {
             return runJsonInternal(args, DEFAULT_TIMEOUT_SECONDS, true);
         }
@@ -969,7 +1044,7 @@ public class HarnessSourcesWebService {
 
     private ObjectNode runJson(List<String> args, int timeoutSeconds) throws IOException {
         // Any direct non-cached call (add/remove/sync/pull/push/listener control) clears the read cache.
-        ObjectNode out = runJsonInternal(args, timeoutSeconds, timeoutSeconds <= DEFAULT_TIMEOUT_SECONDS);
+        ObjectNode out = runJsonInternal(scoped(args), timeoutSeconds, timeoutSeconds <= DEFAULT_TIMEOUT_SECONDS);
         readCache.clear();
         return out;
     }

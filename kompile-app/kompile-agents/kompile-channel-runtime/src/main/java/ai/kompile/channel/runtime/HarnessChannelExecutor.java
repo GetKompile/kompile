@@ -6,6 +6,7 @@
  */
 package ai.kompile.channel.runtime;
 
+import ai.kompile.channel.api.ChannelType;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.chat.SessionChannelInbox;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
@@ -73,6 +74,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
         volatile String instanceNameOverride;
         volatile String attachedSessionId;
         volatile int sessionEpoch = 0;
+        volatile String userSessionId;
     }
 
     /** Serializable snapshot persisted to {@code <dataDir>/kclaw/harness-channel-sessions.json}. */
@@ -86,7 +88,8 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             String workingDirectoryOverride,
             String instanceNameOverride,
             String attachedSessionId,
-            int sessionEpoch) {}
+            int sessionEpoch,
+            String userSessionId) {}
 
     private final TurnRunner turnRunner;
     private final BooleanSupplier availability;
@@ -220,7 +223,29 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             String configuredSessionId,
             ChannelAdapter.IncomingMessage message,
             ChannelAdapter.MessageResponder responder) {
-        String sessionKey = buildSessionKey(connectionName, message);
+        return dispatch(connectionName, agentId, model, configuredWorkingDirectory,
+                configuredHarnessInstance, configuredSessionId,
+                ChannelType.RESPOND, List.of(), message, responder);
+    }
+
+    public CompletableFuture<Void> dispatch(
+            String connectionName,
+            String agentId,
+            String model,
+            String configuredWorkingDirectory,
+            String configuredHarnessInstance,
+            String configuredSessionId,
+            ChannelType channelType,
+            List<String> sessionUserNames,
+            ChannelAdapter.IncomingMessage message,
+            ChannelAdapter.MessageResponder responder) {
+        ChannelType effectiveType = channelType == null ? ChannelType.RESPOND : channelType;
+        String resolvedUserLabel = effectiveType == ChannelType.USER_SESSIONS
+                ? ChannelUserSessionResolver.resolveUserLabel(message, sessionUserNames)
+                : null;
+        String sessionKey = resolvedUserLabel != null
+                ? ChannelUserSessionResolver.buildUserSessionKey(connectionName, resolvedUserLabel)
+                : buildSessionKey(connectionName, message);
         return sessionChains.compute(sessionKey, (key, previous) -> {
             CompletableFuture<Void> base = previous == null
                     ? CompletableFuture.completedFuture(null)
@@ -228,7 +253,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             CompletableFuture<Void> next = base.thenRunAsync(
                     () -> runTurn(connectionName, sessionKey, agentId, model,
                             configuredWorkingDirectory, configuredHarnessInstance, configuredSessionId,
-                            message, responder),
+                            effectiveType, resolvedUserLabel, message, responder),
                     executor);
             next.whenComplete((ignored, err) -> sessionChains.remove(key, next));
             return next;
@@ -243,6 +268,8 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             String configuredWorkingDirectory,
             String configuredHarnessInstance,
             String configuredSessionId,
+            ChannelType channelType,
+            String resolvedUserLabel,
             ChannelAdapter.IncomingMessage message,
             ChannelAdapter.MessageResponder responder) {
         try {
@@ -253,7 +280,8 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                 String commandReply = handleCommand(
                         commandCandidate, connectionName, sessionKey, state,
                         defaultAgentId, defaultModel, configuredWorkingDirectory,
-                        configuredHarnessInstance, configuredSessionId);
+                        configuredHarnessInstance, configuredSessionId,
+                        channelType, resolvedUserLabel);
                 if (commandReply != null) {
                     responder.reply(ChannelAdapter.OutgoingMessage.reply(commandReply, message.messageId()));
                     return;
@@ -265,10 +293,22 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             String effectiveModel = state.modelOverride != null ? state.modelOverride : defaultModel;
             String attachedSession = resolveAttachedSession(state, configuredSessionId, configuredHarnessInstance);
             File effectiveDir = resolveWorkingDirectory(state, configuredWorkingDirectory, configuredHarnessInstance);
-            String cliSessionId = attachedSession != null
-                    ? attachedSession
-                    : toCliSessionId(sessionKey, state.sessionEpoch);
-            boolean resume = attachedSession != null || activeCliSessions.contains(cliSessionId);
+            boolean userManagedSession = channelType == ChannelType.USER_SESSIONS
+                    && resolvedUserLabel != null
+                    && attachedSession == null;
+            String cliSessionId;
+            boolean resume;
+            if (attachedSession != null) {
+                cliSessionId = attachedSession;
+                resume = true;
+            } else if (userManagedSession) {
+                cliSessionId = resolveOrProvisionUserSession(state, connectionName, resolvedUserLabel);
+                resume = activeCliSessions.contains(cliSessionId)
+                        || ChannelUserSessionResolver.transcriptExists(conversationsDir, cliSessionId);
+            } else {
+                cliSessionId = toCliSessionId(sessionKey, state.sessionEpoch);
+                resume = activeCliSessions.contains(cliSessionId);
+            }
 
             String prompt = rawPrompt.length() > 16_000 ? rawPrompt.substring(0, 16_000) : rawPrompt;
             ScheduledFuture<?> typingKeepalive = typingIntervalMs > 0
@@ -285,23 +325,27 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             String sourceLabel = connectionName + (sender == null || sender.isBlank() ? "" : ":" + sender);
             String attributedPrompt = "[" + sourceLabel + "] " + prompt;
             try {
-                if (attachedSession != null && SessionChannelInbox.isLiveListener(conversationsDir, attachedSession)) {
+                boolean harnessSession = attachedSession != null || userManagedSession;
+                if (harnessSession && SessionChannelInbox.isLiveListener(conversationsDir, cliSessionId)) {
                     log.info("Channel '{}' routing message to LIVE interactive chat session {}",
-                            connectionName, attachedSession);
+                            connectionName, cliSessionId);
                     SessionChannelInbox.Response liveReply = SessionChannelInbox.submitAndAwait(
-                            conversationsDir, attachedSession, sourceLabel, prompt, Duration.ofMinutes(10));
+                            conversationsDir, cliSessionId, sourceLabel, prompt, Duration.ofMinutes(10));
                     if (liveReply != null) {
                         result = new KompileCliRunner.Result(liveReply.success(), liveReply.output(), liveReply.error());
                     } else {
                         // Live listener exited between check and submit; fall back to resuming the transcript.
                         log.info("Channel '{}' live listener gone for session {}; falling back to kompile exec --resume",
                                 connectionName, cliSessionId);
+                        boolean fallbackResume = attachedSession != null
+                                || activeCliSessions.contains(cliSessionId)
+                                || ChannelUserSessionResolver.transcriptExists(conversationsDir, cliSessionId);
                         result = runAttachedHeadlessTurn(
-                                cliSessionId, effectiveModel, effectiveAgent, effectiveDir, attributedPrompt, true);
+                                cliSessionId, effectiveModel, effectiveAgent, effectiveDir, attributedPrompt, fallbackResume);
                     }
-                } else if (attachedSession != null) {
-                    log.info("Channel '{}' running headless kompile exec for attached session {} (resume={})",
-                            connectionName, cliSessionId, resume);
+                } else if (harnessSession) {
+                    log.info("Channel '{}' running headless kompile exec for {} session {} (resume={})",
+                            connectionName, userManagedSession ? "user" : "attached", cliSessionId, resume);
                     result = runAttachedHeadlessTurn(
                             cliSessionId, effectiveModel, effectiveAgent, effectiveDir, attributedPrompt, resume);
                 } else {
@@ -344,6 +388,29 @@ public final class HarnessChannelExecutor implements AutoCloseable {
         }
     }
 
+    private String resolveOrProvisionUserSession(
+            ConversationState state,
+            String connectionName,
+            String userLabel) {
+        String resolved = state.userSessionId;
+        if (resolved == null || !SessionChannelInbox.isSafeSessionId(resolved)) {
+            resolved = ChannelUserSessionResolver.resolveOrCreateSessionId(
+                    conversationsDir,
+                    connectionName,
+                    userLabel,
+                    state.sessionEpoch,
+                    listRecentSessions(),
+                    SessionChannelInbox.listLiveSessions(conversationsDir));
+            state.userSessionId = resolved;
+            persistState();
+        }
+        ChannelUserSessionResolver.ensureSessionTitle(
+                conversationsDir,
+                resolved,
+                ChannelUserSessionResolver.formatSessionTitle(connectionName, userLabel));
+        return resolved;
+    }
+
     private KompileCliRunner.Result runAttachedHeadlessTurn(
             String cliSessionId,
             String effectiveModel,
@@ -376,7 +443,9 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             String defaultModel,
             String configuredWorkingDirectory,
             String configuredHarnessInstance,
-            String configuredSessionId) {
+            String configuredSessionId,
+            ChannelType channelType,
+            String resolvedUserLabel) {
         String trimmed = line.trim();
         int space = trimmed.indexOf(' ');
         String rawVerb = (space < 0 ? trimmed : trimmed.substring(0, space)).toLowerCase(Locale.ROOT);
@@ -398,7 +467,8 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                     - /use <instance|local> — attach this conversation to a registered harness instance""";
             case "/status" -> formatStatus(
                     connectionName, sessionKey, state, defaultAgentId, defaultModel,
-                    configuredWorkingDirectory, configuredHarnessInstance, configuredSessionId);
+                    configuredWorkingDirectory, configuredHarnessInstance, configuredSessionId,
+                    channelType, resolvedUserLabel);
             case "/sessions" -> formatSessions();
             case "/attach" -> attachToSession(arg, state);
             case "/detach" -> {
@@ -407,14 +477,24 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                 }
                 state.attachedSessionId = null;
                 persistState();
-                yield "Detached. Messages now use this channel's own session ("
-                        + toCliSessionId(sessionKey, state.sessionEpoch) + ").";
+                String ownId = channelType == ChannelType.USER_SESSIONS && resolvedUserLabel != null
+                        ? (state.userSessionId != null
+                                ? state.userSessionId
+                                : ChannelUserSessionResolver.toUserSessionId(connectionName, resolvedUserLabel, state.sessionEpoch))
+                        : toCliSessionId(sessionKey, state.sessionEpoch);
+                yield "Detached. Messages now use this channel's own session (" + ownId + ").";
             }
             case "/new", "/reset" -> {
                 state.attachedSessionId = null;
+                state.userSessionId = null;
                 state.sessionEpoch++;
+                String nextId = channelType == ChannelType.USER_SESSIONS && resolvedUserLabel != null
+                        ? ChannelUserSessionResolver.toUserSessionId(connectionName, resolvedUserLabel, state.sessionEpoch)
+                        : toCliSessionId(sessionKey, state.sessionEpoch);
+                if (channelType == ChannelType.USER_SESSIONS && resolvedUserLabel != null) {
+                    state.userSessionId = nextId;
+                }
                 persistState();
-                String nextId = toCliSessionId(sessionKey, state.sessionEpoch);
                 yield "Started a fresh harness session (" + nextId + ").";
             }
             case "/agent" -> {
@@ -510,26 +590,51 @@ public final class HarnessChannelExecutor implements AutoCloseable {
             String defaultModel,
             String configuredWorkingDirectory,
             String configuredHarnessInstance,
-            String configuredSessionId) {
+            String configuredSessionId,
+            ChannelType channelType,
+            String resolvedUserLabel) {
         String agent = state.agentOverride != null ? state.agentOverride : defaultAgentId;
         String model = state.modelOverride != null ? state.modelOverride : defaultModel;
         String instanceName = state.instanceNameOverride != null ? state.instanceNameOverride : configuredHarnessInstance;
         File dir = resolveWorkingDirectory(state, configuredWorkingDirectory, configuredHarnessInstance);
         String attachedSession = resolveAttachedSession(state, configuredSessionId, configuredHarnessInstance);
-        String cliSessionId = attachedSession != null
-                ? attachedSession
-                : toCliSessionId(sessionKey, state.sessionEpoch);
+        boolean userManaged = channelType == ChannelType.USER_SESSIONS
+                && resolvedUserLabel != null
+                && attachedSession == null;
+        String cliSessionId;
+        if (attachedSession != null) {
+            cliSessionId = attachedSession;
+        } else if (userManaged) {
+            cliSessionId = state.userSessionId != null
+                    ? state.userSessionId
+                    : ChannelUserSessionResolver.toUserSessionId(connectionName, resolvedUserLabel, state.sessionEpoch);
+        } else {
+            cliSessionId = toCliSessionId(sessionKey, state.sessionEpoch);
+        }
         String sessionState;
         if (attachedSession != null) {
             sessionState = SessionChannelInbox.isLiveListener(conversationsDir, attachedSession)
                     ? " (attached · LIVE interactive CLI)"
                     : " (attached · saved/web chat)";
+        } else if (userManaged) {
+            if (SessionChannelInbox.isLiveListener(conversationsDir, cliSessionId)) {
+                sessionState = " (user session · LIVE interactive CLI)";
+            } else if (activeCliSessions.contains(cliSessionId)
+                    || ChannelUserSessionResolver.transcriptExists(conversationsDir, cliSessionId)) {
+                sessionState = " (user session · active)";
+            } else {
+                sessionState = " (user session · new)";
+            }
         } else {
             sessionState = activeCliSessions.contains(cliSessionId) ? " (active)" : " (new)";
         }
         int liveCount = safeInstances().size();
+        String typeLine = channelType == ChannelType.USER_SESSIONS
+                ? "USER_SESSIONS" + (resolvedUserLabel != null ? " (from=" + resolvedUserLabel + ")" : " (default fallback)")
+                : "RESPOND";
         return "Harness Status:\n"
                 + "- Connection: " + connectionName + "\n"
+                + "- Type: " + typeLine + "\n"
                 + "- Instance: " + (instanceName == null || instanceName.isBlank() ? "local" : instanceName)
                 + " (" + liveCount + " live registered)\n"
                 + "- Workspace: " + (dir == null ? "(default)" : dir.getAbsolutePath()) + "\n"
@@ -772,6 +877,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                     state.instanceNameOverride = persisted.instanceNameOverride();
                     state.attachedSessionId = persisted.attachedSessionId();
                     state.sessionEpoch = Math.max(0, persisted.sessionEpoch());
+                    state.userSessionId = persisted.userSessionId();
                     if (persisted.workingDirectoryOverride() != null
                             && !persisted.workingDirectoryOverride().isBlank()) {
                         File dir = new File(persisted.workingDirectoryOverride());
@@ -806,6 +912,7 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                             || s.workingDirectoryOverride != null
                             || s.instanceNameOverride != null
                             || s.attachedSessionId != null
+                            || s.userSessionId != null
                             || s.sessionEpoch > 0;
                     if (!hasState) continue;
                     conversations.put(entry.getKey(), new PersistedConversation(
@@ -814,7 +921,8 @@ public final class HarnessChannelExecutor implements AutoCloseable {
                             s.workingDirectoryOverride == null ? null : s.workingDirectoryOverride.getAbsolutePath(),
                             s.instanceNameOverride,
                             s.attachedSessionId,
-                            s.sessionEpoch));
+                            s.sessionEpoch,
+                            s.userSessionId));
                 }
                 PersistedState snapshot = new PersistedState(
                         new ArrayList<>(activeCliSessions),

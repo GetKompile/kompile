@@ -191,6 +191,13 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
     }
 
     @Override
+    public List<ChatSessionSummary> list(Path workingDirectory, int limit) throws IOException {
+        return list(limit, workingDirectory == null
+                ? null
+                : workingDirectory.toAbsolutePath().normalize());
+    }
+
+    @Override
     public boolean isWorkingDirectoryScopeAuthoritative() {
         return true;
     }
@@ -222,9 +229,9 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 HistorySession historySession = history.find(indexed.sessionId(), fallbackId);
 
                 // Claude's picker title metadata is appended throughout the transcript. Read a
-                // bounded header and tail so recent ai-title/last-prompt records win without
-                // reparsing multi-megabyte conversations.
-                SessionMeta meta = readMeta(path, SUMMARY_SCAN_LINES);
+                // bounded header and tail (cached by file mtime+size) so repeated project folder
+                // scans do not reparse gigabytes of unchanged JSONL transcripts.
+                SessionMeta meta = readSummaryMetaCached(path);
                 if (indexed == IndexedSession.EMPTY) {
                     indexed = indexedSession(path, meta, index);
                 }
@@ -847,6 +854,9 @@ public class ClaudeCodeAdapter implements ChatSourceAdapter {
                 return cached.meta();
             }
             SessionMeta meta = readMeta(path, SUMMARY_SCAN_LINES);
+            if (summaryMetaCache.size() >= 8192) {
+                summaryMetaCache.clear();
+            }
             summaryMetaCache.put(path, new CachedSummaryMeta(mtime, size, meta));
             return meta;
         } catch (IOException e) {

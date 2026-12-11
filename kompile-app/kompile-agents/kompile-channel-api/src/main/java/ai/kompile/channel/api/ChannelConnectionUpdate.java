@@ -14,7 +14,18 @@ public record ChannelConnectionUpdate(
         String model,
         Map<String, Object> settings,
         Map<String, String> secrets,
-        Boolean enabled) {
+        Boolean enabled,
+        ChannelType channelType) {
+
+    public ChannelConnectionUpdate(
+            ChannelChatEngine engine,
+            String agentId,
+            String model,
+            Map<String, Object> settings,
+            Map<String, String> secrets,
+            Boolean enabled) {
+        this(engine, agentId, model, settings, secrets, enabled, null);
+    }
 
     public ChannelConnectionUpdate {
         settings = settings == null ? Map.of() : Map.copyOf(settings);

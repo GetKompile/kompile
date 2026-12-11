@@ -4489,7 +4489,8 @@ public class ChatCommandRouter {
      * /gc — garbage-collect Kompile home stores through the shared {@link GcTool}.
      * Subcommands: (none) report, run [targets...], chats, purge [--grace N],
      * memory [apply], pin/unpin/restore &lt;id&gt;. Any form that destroys data
-     * requires an explicit apply/yes token; everything else is a dry run.
+     * requires an explicit apply/yes token; everything else is a dry run. --all-projects widens
+     * report/run/purge/compress from the current project's .kompile to every known project's.
      */
     private void handleGc(String rest) {
         var tool = new GcTool(objectMapper);

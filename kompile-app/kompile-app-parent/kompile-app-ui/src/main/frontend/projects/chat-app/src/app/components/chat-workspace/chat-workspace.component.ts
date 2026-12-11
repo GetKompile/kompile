@@ -234,7 +234,7 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                     <span class="source-label">Kompile</span>
                     <span class="source-count">{{ workspaceChats(project).length }}{{ titleSearch.trim() ? ' / ' + workspaceChatCount(project) : '' }}</span>
                   </summary>
-                  <ng-container *ngFor="let chat of workspaceChats(project); trackBy: trackWorkspaceChat">
+                  <ng-container *ngFor="let chat of visibleWorkspaceChats(project); trackBy: trackWorkspaceChat">
                     <div class="chat-row" [class.active-row]="activeId === chat.id">
                       <button mat-button type="button" class="chat" (click)="open(project, chat)"
                         [class.selected]="activeId === chat.id" [attr.aria-pressed]="activeId === chat.id"
@@ -257,6 +257,11 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                       </form>
                     </div>
                   </ng-container>
+                  <button mat-button type="button" class="show-more-chats-btn"
+                    *ngIf="hiddenWorkspaceChatCount(project) > 0"
+                    (click)="showMoreChats(project.id, 'kompile')">
+                    Show more ({{ hiddenWorkspaceChatCount(project) }} more)
+                  </button>
                   <small class="empty-folder-note" *ngIf="!workspaceChats(project).length" role="status">{{ titleSearch.trim() ? 'No matching chat titles.' : 'No Kompile chats yet.' }}</small>
                 </details>
                 <p *ngIf="nativeLoading" class="status-note" role="status">Loading vendor folders…</p>
@@ -288,12 +293,17 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
                     <span>Locate {{ folder.name }} install / pull chats…</span>
                   </button>
                   <small class="empty-folder-note" *ngIf="!folder.loading && !nativeChats(folder).length && !folder.error && titleSearch.trim()" role="status">No matching chat titles.</small>
-                  <button mat-button type="button" class="chat native-chat" *ngFor="let chat of nativeChats(folder); trackBy: trackNativeChat"
+                  <button mat-button type="button" class="chat native-chat" *ngFor="let chat of visibleNativeChats(project.id, folder); trackBy: trackNativeChat"
                     [disabled]="saving" (click)="openNative(folder, chat, project)" [title]="chat.title || chat.sessionId">
                     <span class="chat-item-body">
                       <span class="chat-title">{{ chat.title || chat.sessionId }}</span>
                       <span class="chat-subline" *ngIf="nativeChatMetaLabel(chat) as meta" data-testid="native-chat-meta">{{ meta }}</span>
                     </span>
+                  </button>
+                  <button mat-button type="button" class="show-more-chats-btn"
+                    *ngIf="hiddenNativeChatCount(project.id, folder) > 0"
+                    (click)="showMoreChats(project.id, folder.source)">
+                    Show more ({{ hiddenNativeChatCount(project.id, folder) }} more)
                   </button>
                 </details>
                 <small class="empty-folder-note" *ngIf="projectHasNoVisibleVendors(project)" role="status">No chats in this project yet.</small>
@@ -580,7 +590,8 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
       padding:2px 6px 6px; border-top:1px solid var(--border-color, #dee2e6);
       background:var(--bg-surface, #fff);
     }
-    .empty-vendors-toggle.mat-mdc-button {
+    .empty-vendors-toggle.mat-mdc-button,
+    .show-more-chats-btn.mat-mdc-button {
       width:100%; justify-content:flex-start; font-size:0.74rem; min-height:26px; height:26px;
       padding:0 6px; margin-top:2px; color:var(--text-tertiary, #868e96);
     }
@@ -826,6 +837,10 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private readonly collapsedVendors: Record<string, Record<string, boolean>> = {};
   private readonly collapsedProjects: Record<string, boolean> = {};
   readonly showEmptyVendors: Record<string, boolean> = {};
+  private static readonly DEFAULT_VISIBLE_CHATS = 40;
+  private static readonly VISIBLE_CHATS_STEP = 50;
+  private readonly folderVisibleLimits: Record<string, number> = {};
+  private readonly inFlightNativeFolders = new Set<string>();
   private titleRevision = 0;
   directory = '';
   parentDirectory = '';
@@ -867,15 +882,21 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         }
       }));
     }
-    // Poll status badges outside Angular so idle workspaces never trigger 1Hz change detection.
+    // Poll status badges and workspace title refreshes outside Angular so idle workspaces
+    // never trigger unnecessary full-tree change detection cycles.
     this.zone.runOutsideAngular(() => {
       this.statusTimer = setInterval(() => {
         if (this.opened.length && this.panes?.some(pane => pane.busy || pane.activity.active)) {
           this.zone.run(() => this.cdr.markForCheck());
         }
       }, 1000);
+      this.titleTimer = setInterval(() => {
+        if (this.enabled && !this.loading && !this.saving && !this.titleReadPending
+            && document.visibilityState !== 'hidden') {
+          this.zone.run(() => this.refreshTitles());
+        }
+      }, 15_000);
     });
-    this.titleTimer = setInterval(() => this.refreshTitles(), 10_000);
     this.subscriptions.add(this.http.get<WorkspaceView>(this.url).subscribe({
       next: view => {
         this.enabled = view.enabled;
@@ -972,10 +993,10 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         if (view.discoveredProjects) this.discoveredProjects = view.discoveredProjects;
         this.activeCliSessions = new Set(view.activeCliSessions || []);
         this.syncNativeProjects();
-        // Every 3rd visible tick (~30s), quietly refresh vendor chat lists for expanded projects
-        // so newly started or updated external vendor chats appear without manual sync.
+        // Every 4th visible tick (~60s), quietly refresh vendor chat lists for expanded projects
+        // so newly started or updated external vendor chats appear without thrashing vendor stores.
         this.titleRefreshTick++;
-        if (this.titleRefreshTick % 3 === 0) {
+        if (this.titleRefreshTick % 4 === 0) {
           this.refreshExpandedNativeFoldersSilently();
         }
         this.cdr.markForCheck();
@@ -1013,8 +1034,10 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       if (target.available === false) continue;
       const folders = this.nativeFolders[target.id] ||= this.nativeSources.map(source => ({ ...source, chats: [], loading: false }));
       for (const folder of folders) {
-        if (folder.loading) continue;
+        const key = `${target.id}\0${folder.source}`;
+        if (folder.loading || this.inFlightNativeFolders.has(key)) continue;
         folder.loading = true; folder.error = '';
+        this.inFlightNativeFolders.add(key);
         this.enqueueNativeFolderFetch(() => {
           this.subscriptions.add(this.http.get<NativeFolder>(
             `${this.url}/projects/${encodeURIComponent(target.id)}/native-folders/${encodeURIComponent(folder.source)}`,
@@ -1023,12 +1046,14 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
               // Preserve the last successful list on failure, and keep live panes mounted.
               if (!result.error) folder.chats = result.chats;
               folder.error = result.error; folder.loading = false;
+              this.inFlightNativeFolders.delete(key);
               this.completeNativeFolderFetch();
               this.cdr.markForCheck();
             },
             error: err => {
               folder.error = err?.error?.message || err?.message || 'Cannot read vendor chats';
               folder.loading = false;
+              this.inFlightNativeFolders.delete(key);
               this.completeNativeFolderFetch();
               this.cdr.markForCheck();
             }
@@ -1045,7 +1070,9 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       const folders = this.nativeFolders[target.id];
       if (!folders) continue;
       for (const folder of folders) {
-        if (folder.loading) continue;
+        const key = `${target.id}\0${folder.source}`;
+        if (folder.loading || this.inFlightNativeFolders.has(key)) continue;
+        this.inFlightNativeFolders.add(key);
         this.enqueueNativeFolderFetch(() => {
           this.subscriptions.add(this.http.get<NativeFolder>(
             `${this.url}/projects/${encodeURIComponent(target.id)}/native-folders/${encodeURIComponent(folder.source)}`,
@@ -1055,10 +1082,12 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
                 folder.chats = result.chats;
                 folder.error = '';
               }
+              this.inFlightNativeFolders.delete(key);
               this.completeNativeFolderFetch();
               this.cdr.markForCheck();
             },
             error: () => {
+              this.inFlightNativeFolders.delete(key);
               this.completeNativeFolderFetch();
             }
           }));
@@ -1082,6 +1111,35 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
       this.activeNativeFolderFetches++;
       next();
     }
+  }
+  private folderVisibleLimit(projectId: string, source: string): number {
+    const key = `${projectId}\0${source}`;
+    const configured = this.folderVisibleLimits[key] ?? ChatWorkspaceComponent.DEFAULT_VISIBLE_CHATS;
+    return this.titleSearch.trim() ? Math.max(configured, 80) : configured;
+  }
+  showMoreChats(projectId: string, source: string): void {
+    const key = `${projectId}\0${source}`;
+    const current = this.folderVisibleLimit(projectId, source);
+    this.folderVisibleLimits[key] = current + ChatWorkspaceComponent.VISIBLE_CHATS_STEP;
+    this.cdr.markForCheck();
+  }
+  visibleWorkspaceChats(project: WorkspaceProject): WorkspaceChat[] {
+    const all = this.workspaceChats(project);
+    const limit = this.folderVisibleLimit(project.id, 'kompile');
+    return all.length > limit ? all.slice(0, limit) : all;
+  }
+  hiddenWorkspaceChatCount(project: WorkspaceProject): number {
+    const total = this.workspaceChats(project).length;
+    return Math.max(0, total - this.folderVisibleLimit(project.id, 'kompile'));
+  }
+  visibleNativeChats(projectId: string, folder: NativeFolder): NativeChat[] {
+    const all = this.nativeChats(folder);
+    const limit = this.folderVisibleLimit(projectId, folder.source);
+    return all.length > limit ? all.slice(0, limit) : all;
+  }
+  hiddenNativeChatCount(projectId: string, folder: NativeFolder): number {
+    const total = this.nativeChats(folder).length;
+    return Math.max(0, total - this.folderVisibleLimit(projectId, folder.source));
   }
   workspaceChats(project: WorkspaceProject): WorkspaceChat[] {
     const query = this.titleSearch.trim().toLocaleLowerCase();

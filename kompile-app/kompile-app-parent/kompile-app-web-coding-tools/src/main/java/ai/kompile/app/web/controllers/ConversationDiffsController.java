@@ -83,8 +83,9 @@ public class ConversationDiffsController {
     @GetMapping("/{sessionId}")
     public ResponseEntity<ConversationReviewDetail> detail(
             @PathVariable String sessionId,
-            @RequestParam(required = false, defaultValue = "true") boolean includeContent) {
-        ConversationReviewDetail detail = service.getConversation(sessionId, includeContent);
+            @RequestParam(required = false, defaultValue = "true") boolean includeContent,
+            @RequestParam(required = false, defaultValue = "false") boolean compact) {
+        ConversationReviewDetail detail = service.getConversation(sessionId, includeContent, compact);
         if (detail == null) {
             return ResponseEntity.notFound().build();
         }
@@ -94,8 +95,9 @@ public class ConversationDiffsController {
     @GetMapping("/{sessionId}/file-diff")
     public ResponseEntity<ConversationFileDiff> fileDiff(
             @PathVariable String sessionId,
-            @RequestParam String filePath) {
-        ConversationFileDiff diff = service.getConversationFileDiff(sessionId, filePath);
+            @RequestParam String filePath,
+            @RequestParam(required = false, defaultValue = "true") boolean includeEntryDiffs) {
+        ConversationFileDiff diff = service.getConversationFileDiff(sessionId, filePath, includeEntryDiffs);
         if (diff == null) {
             return ResponseEntity.notFound().build();
         }

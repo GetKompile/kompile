@@ -52,6 +52,7 @@ class ChannelSetupWizardTest {
         ScriptedTerminal terminal = new ScriptedTerminal(List.of(
                 "1",        // provider → demo
                 "1",        // engine → REACT
+                "1",        // channel type → RESPOND
                 "",         // agent → default jarvis
                 "",         // setting appUrl → default value (engine does not support model)
                 "",         // setting teamId → default value
@@ -74,6 +75,7 @@ class ChannelSetupWizardTest {
         assertEquals("demo", created.path("name").asText());
         assertEquals("demo", created.path("providerId").asText());
         assertEquals("REACT", created.path("engine").asText());
+        assertEquals("RESPOND", created.path("channelType").asText());
         assertEquals("jarvis", created.path("agentId").asText());
         assertTrue(created.path("enabled").asBoolean());
         assertEquals("s3cr3t", created.path("secrets").path("botToken").asText());
@@ -100,6 +102,7 @@ class ChannelSetupWizardTest {
         ScriptedTerminal terminal = new ScriptedTerminal(List.of(
                 "1",        // provider → demo
                 "1",        // engine → REACT
+                "2",        // channel type → USER_SESSIONS
                 "",         // agent → default
                 "",         // setting appUrl → default
                 "",         // setting teamId → default
@@ -114,9 +117,10 @@ class ChannelSetupWizardTest {
         assertEquals("demo", outcome.connectionName());
         assertFalse(outcome.running());
         assertNull(outcome.testTarget());
-        assertFalse(MAPPER.readTree(
-                        capturedBodies.get("POST /api/channel-integrations/connections"))
-                .path("enabled").asBoolean());
+        JsonNode created = MAPPER.readTree(
+                capturedBodies.get("POST /api/channel-integrations/connections"));
+        assertFalse(created.path("enabled").asBoolean());
+        assertEquals("USER_SESSIONS", created.path("channelType").asText());
         assertNull(capturedBodies.get("POST /api/channel-integrations/connections/demo/test"));
     }
 
@@ -146,7 +150,7 @@ class ChannelSetupWizardTest {
     void endOfInputAtEnablePromptCancelsWithoutCreatingAConnection() throws Exception {
         startControlPlane();
         ScriptedTerminal terminal = new ScriptedTerminal(List.of(
-                "1", "1", "", "", "", "s3cr3t", "", ""));
+                "1", "1", "1", "", "", "", "s3cr3t", "", ""));
 
         ChannelSetupWizard.SetupOutcome outcome = ChannelSetupWizard.runWithReader(
                 client(), terminal.reader());
@@ -163,6 +167,7 @@ class ChannelSetupWizardTest {
                 "1",        // OAuth menu → sign in
                 "",         // authorization completed
                 "1",        // engine → REACT
+                "1",        // channel type → RESPOND
                 "",         // agent → default
                 "",         // useOAuth → effective default true
                 "",         // botToken → reuse OAuth source
@@ -186,7 +191,7 @@ class ChannelSetupWizardTest {
     void runningConnectionCanSendWizardTestDelivery() throws Exception {
         startControlPlane();
         ScriptedTerminal terminal = new ScriptedTerminal(List.of(
-                "1", "1", "", "", "", "s3cr3t", "", "", "", "y", "C01"));
+                "1", "1", "1", "", "", "", "s3cr3t", "", "", "", "y", "C01"));
 
         ChannelSetupWizard.SetupOutcome outcome = ChannelSetupWizard.runWithReader(
                 client(), terminal.reader());

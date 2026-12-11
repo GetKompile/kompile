@@ -26,6 +26,57 @@ import {
 
 // ─── Interfaces ───────────────────────────────────────────────────────────────
 
+export interface CertificationMetadata {
+  certified?: boolean;
+  nameCertified?: boolean;
+  descriptionCertified?: boolean;
+  generationStatus?: 'GENERATED' | 'FALLBACK' | 'MANUAL';
+  certifiedBy?: string;
+  certifiedAt?: string;
+  ownerGroup?: string;
+  note?: string;
+}
+
+export interface FieldProfile {
+  distinctRatio?: number;
+  nullRatio?: number;
+  unique?: boolean;
+  allNull?: boolean;
+  sampleValues?: any[];
+  detectedDateFormat?: string;
+  pii?: boolean;
+  piiCategory?: string;
+  physicalColumnRef?: string;
+}
+
+export interface JoinEvidence {
+  method?: string;
+  sourceColumn?: string;
+  targetColumn?: string;
+  joinVerified?: boolean;
+  containment?: number;
+  vectorDistance?: number;
+  useInJoinPaths?: boolean;
+  junctionTable?: boolean;
+  rationale?: string;
+}
+
+export interface MetricDefinition {
+  id?: string;
+  name: string;
+  entityType?: string;
+  description?: string;
+  expression: string;
+  dialect?: 'SQL' | 'CYPHER' | 'CEL';
+  unit?: string;
+  grain?: string;
+  numerator?: string;
+  denominator?: string;
+  sourceBindings?: string[];
+  source?: 'MANUAL' | 'TABLE' | 'HISTORY' | 'BRIDGE';
+  certification?: CertificationMetadata;
+}
+
 export interface OntologySchema {
   id?: string;
   name: string;
@@ -37,6 +88,7 @@ export interface OntologySchema {
   entityTypes?: EntityTypeDefinition[];
   relationshipTypes?: RelationshipTypeDefinition[];
   globalRules?: ValidationRule[];
+  metrics?: MetricDefinition[];
   metadata?: Record<string, any>;
 }
 
@@ -75,6 +127,10 @@ export interface EntityTypeDefinition {
   fields?: FieldDefinition[];
   rules?: ValidationRule[];
   provenance?: ProvenanceCitation[];
+  certification?: CertificationMetadata;
+  termFamily?: string;
+  physicalTableRef?: string;
+  junctionTable?: boolean;
 }
 
 export interface FieldDefinition {
@@ -100,6 +156,8 @@ export interface FieldDefinition {
   max?: number;
   defaultValue?: string;
   description?: string;
+  certification?: CertificationMetadata;
+  profile?: FieldProfile;
 }
 
 export interface RelationshipTypeDefinition {

@@ -23,6 +23,7 @@ import ai.kompile.cli.common.gc.GcOptions;
 import ai.kompile.cli.common.gc.GcReport;
 import ai.kompile.cli.common.gc.GcResult;
 import ai.kompile.cli.common.gc.GcService;
+import ai.kompile.cli.common.gc.KnownProjects;
 import ai.kompile.cli.main.chat.tools.GcTool;
 import picocli.CommandLine;
 
@@ -74,6 +75,12 @@ public class GcCommand implements Callable<Integer> {
             description = "Session id for session-tmp / restore / pin / unpin")
     String sessionId;
 
+    @CommandLine.Option(names = {"--all-projects"},
+            description = "Also clean every known project's .kompile (logs, process-output, aux-state, compress, "
+                    + "drafts); by default only the current project's .kompile is touched. The report always "
+                    + "lists every known project's store.")
+    boolean allProjects;
+
     @Override
     public Integer call() throws Exception {
         Path kompileHome = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
@@ -89,7 +96,7 @@ public class GcCommand implements Callable<Integer> {
                 System.out.print(GcTool.renderExtraResults(List.of(
                         GcTool.runSearchIndexGc(kompileHome, true, List.of()),
                         GcTool.runMemoryGc(workingDir, true, false),
-                        GcTool.runDraftsGc(workingDir, true))));
+                        GcTool.runDraftsGc(opts.projectRoots(), true))));
                 return 0;
             }
             case "chats" -> {
@@ -113,7 +120,8 @@ public class GcCommand implements Callable<Integer> {
                 return res.failures().isEmpty() ? 0 : 1;
             }
             case "drafts" -> {
-                GcResult res = GcTool.runDraftsGc(workingDir, !apply);
+                GcResult res = GcTool.runDraftsGc(
+                        buildOptions(config, kompileHome, workingDir).projectRoots(), !apply);
                 System.out.print(GcTool.renderExtraResults(List.of(res)));
                 if (!apply) System.out.println("Pass --yes to repack drafts.git.");
                 return res.failures().isEmpty() ? 0 : 1;
@@ -165,12 +173,13 @@ public class GcCommand implements Callable<Integer> {
         return null;
     }
 
-    private GcOptions buildOptions(GcConfig config, Path kompileHome, Path workingDir) {
-        return config.toOptions(kompileHome, workingDir).toBuilder()
+    GcOptions buildOptions(GcConfig config, Path kompileHome, Path workingDir) {
+        GcOptions.GcOptionsBuilder builder = config.toOptions(kompileHome, workingDir).toBuilder()
                 .chatMaxAgeDays(olderThanDays != null ? olderThanDays : config.chatMaxAgeDays)
                 .trashGraceDays(graceDays != null ? Math.max(1L, graceDays) : config.trashGraceDays)
                 .allowConversationDeletion(deleteConversations)
-                .explicitSessionTmpId(sessionId != null && !sessionId.isBlank() ? sessionId.trim() : null)
-                .build();
+                .explicitSessionTmpId(sessionId != null && !sessionId.isBlank() ? sessionId.trim() : null);
+        if (allProjects) builder.projectDirectories(KnownProjects.roots(kompileHome, workingDir));
+        return builder.build();
     }
 }

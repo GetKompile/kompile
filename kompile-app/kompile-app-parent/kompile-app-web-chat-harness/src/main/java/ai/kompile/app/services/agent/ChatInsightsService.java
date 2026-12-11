@@ -636,7 +636,7 @@ public class ChatInsightsService {
                 .register(new ToolUsageInsights(ToolUsageInsights.defaultToolCallsDir(), config))
                 .register(new MilestoneInsights(TestMilestoneReader.storeDir(workDir),
                         TestMilestoneReader.storeDir(Path.of(System.getProperty("user.home"))), config))
-                .register(new DiskInsights(KompileHome.homeDirectory().toPath(), config))
+                .register(new DiskInsights(KompileHome.homeDirectory().toPath(), null, workDir, config))
                 .register(new MessageInsights(workDir.resolve(".kompile").resolve("coordination"), config));
     }
 

@@ -16,6 +16,8 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.ChatWorkspaceStore;
+import ai.kompile.cli.common.gc.KnownProjects;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
@@ -26,6 +28,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -64,6 +67,48 @@ class GcToolTest {
         assertFalse(result.isError(), result.getOutput());
         assertTrue(result.getOutput().contains("Dry run"), result.getOutput());
         assertTrue(result.getOutput().contains("chats"), result.getOutput());
+    }
+
+    @Test
+    void allProjectsParsesForReportRunPurgeAndCompressAndIsNeverATarget() {
+        GcTool.Command bare = GcTool.parseCommand("--all-projects");
+        assertEquals("report", bare.params().path("action").asText());
+        assertTrue(bare.params().path("all_projects").asBoolean(), bare.params().toString());
+        assertTrue(GcTool.parseCommand("report --all-projects").params().path("all_projects").asBoolean());
+        assertFalse(GcTool.parseCommand("").params().has("all_projects"));
+        assertFalse(GcTool.parseCommand("run").params().has("all_projects"));
+
+        GcTool.Command purge = GcTool.parseCommand("purge journals --all-projects --yes");
+        assertTrue(purge.params().path("all_projects").asBoolean());
+        assertEquals("[\"journals\"]", purge.params().path("targets").toString(), "the flag is not a target id");
+        assertTrue(purge.changes());
+
+        GcTool.Command compress = GcTool.parseCommand("compress --all-projects");
+        assertTrue(compress.params().path("all_projects").asBoolean());
+        assertFalse(compress.changes(), "without --yes compress stays a dry run");
+    }
+
+    @Test
+    void allProjectsExtendsTheRunFromTheCurrentProjectToEveryRegisteredProject(@TempDir Path work) throws Exception {
+        Path current = Files.createDirectories(work.resolve("current/.kompile/drafts.git")).getParent().getParent().toRealPath();
+        Path other = Files.createDirectories(work.resolve("other/.kompile/drafts.git")).getParent().getParent().toRealPath();
+        Files.writeString(current.resolve(".kompile/drafts.git/HEAD"), "ref: refs/heads/main\n");
+        Path otherHead = Files.writeString(other.resolve(".kompile/drafts.git/HEAD"), "ref: refs/heads/main\n");
+        Path kompileHome = Files.createDirectories(Path.of(System.getProperty("user.home"), ".kompile"));
+        new ChatWorkspaceStore(kompileHome.resolve(KnownProjects.WORKSPACE_FILE)).register(other);
+
+        String currentOnly = run(context(current), GcTool.parseCommand("run drafts").params()).getOutput();
+        assertTrue(currentOnly.contains("repacks loose JGit objects"), currentOnly);
+        assertFalse(currentOnly.contains(other.toString()), "without --all-projects other projects are untouched: " + currentOnly);
+
+        String everyProject = run(context(current), GcTool.parseCommand("run drafts --all-projects").params()).getOutput();
+        assertTrue(everyProject.contains(current + ": repacks loose JGit objects"), everyProject);
+        assertTrue(everyProject.contains(other + ": repacks loose JGit objects"), everyProject);
+        assertEquals("ref: refs/heads/main\n", Files.readString(otherHead), "a dry run changes nothing");
+
+        String report = run(context(current), GcTool.parseCommand("").params()).getOutput();
+        assertTrue(report.contains("projects") && report.contains(other + "/.kompile"),
+                "the report lists every known project's store even without the flag: " + report);
     }
 
     @Test

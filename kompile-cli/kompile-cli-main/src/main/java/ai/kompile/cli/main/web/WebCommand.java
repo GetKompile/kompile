@@ -16,17 +16,21 @@
 
 package ai.kompile.cli.main.web;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.registry.InstanceInfo;
 import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.routing.ServiceEndpointsConfigManager;
+import ai.kompile.cli.common.util.EnvironmentUtils;
 import ai.kompile.cli.main.GlobalBootstrap;
 import ai.kompile.cli.main.Info;
 import ai.kompile.cli.main.install.ComponentInstaller;
+import ai.kompile.cli.main.install.InstallCodingTools;
+import ai.kompile.cli.main.install.InstallContextualIntelligence;
+import ai.kompile.cli.main.install.InstallModelStaging;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import ai.kompile.cli.main.manage.ServiceManager;
 import ai.kompile.cli.main.manage.ServiceManager.ComponentStatus;
 import ai.kompile.cli.main.manage.ServiceManager.ProcessResult;
-import ai.kompile.cli.common.util.EnvironmentUtils;
 import org.apache.maven.shared.invoker.*;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
@@ -39,52 +43,45 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Launches the kompile web application (kompile-app-main).
- *
- * <p>Operates in two modes:</p>
- * <ul>
- *   <li><b>Project mode</b> — when run from a kompile project directory (or with
- *       {@code --project-dir}), starts the project's built JAR along with a
- *       model staging server.</li>
- *   <li><b>Global mode</b> — when run from any other directory, starts the
- *       globally installed {@code kompile-app-main} from
- *       {@code ~/.kompile/components/}. Auto-bootstraps {@code ~/.kompile/} and
- *       auto-installs the component if needed.</li>
- * </ul>
+ * Launches Kompile web applications (modular companion apps, admin console, or
+ * a local Kompile project JAR).
  *
  * <p>Delegates process lifecycle management to {@link ServiceManager} so that
- * instances started via {@code kompile web} are fully visible to
- * {@code kompile manage list/status/stop} and {@code kompile info}.</p>
- *
- * Usage:
- *   kompile web                                  # auto-detect: project or global
- *   kompile web --project-dir=/path/to/project   # force project mode
- *   kompile web --port=9090                      # custom app port
- *   kompile web --build                          # rebuild project before starting
- *   kompile web --no-staging                     # skip staging server
- *   kompile web --no-open                        # don't auto-open browser
- *   kompile web stop                             # stop running instances
- *   kompile web status                           # check what's running
+ * instances started via {@code kompile web} are visible to
+ * {@code kompile web status/stop}, {@code kompile manage list/status/stop}, and
+ * {@code kompile info}.</p>
  */
 @Command(name = "web",
-        description = "Launch the kompile web application.%n%n" +
-                "When run from a kompile project directory, starts that project's JAR.%n" +
-                "When run from any other directory, starts the globally installed%n" +
-                "kompile-app-main (auto-installs if needed).%n%n" +
+        description = "Launch a Kompile web application.%n%n" +
+                "Supported --app targets:%n" +
+                "  auto                    (default) Project JAR if in a Kompile project, else global server (or slim chat-harness)%n" +
+                "  chat-harness            Web Chat Harness: chat, /channels, /integrations, /sources (default port 8081)%n" +
+                "  crawl-manager           Crawl Manager: crawls, ingest/indexing, document & index browser (default port 8082)%n" +
+                "  contextual-intelligence Contextual Intelligence: Graph Explorer, .kgraph, Fact Sheets, reasoning (default port 8083)%n" +
+                "  coding-tools            Coding Tools: Diff Index, build provenance, test milestones, scripts (default port 8084)%n" +
+                "  model-staging           Model Staging: HuggingFace downloads, model conversion, OpenAI /v1 serving (default port 8090)%n" +
+                "  admin                   Admin Console: kompile-app-main / kompile-server (default port 8080)%n%n" +
                 "Examples:%n" +
-                "  kompile web                              # start (auto-detect mode)%n" +
-                "  kompile web --project-dir=./my-rag-app   # start a specific project%n" +
-                "  kompile web --port=9090                  # custom port%n" +
-                "  kompile web --build                      # rebuild project first%n" +
-                "  kompile web --no-staging                 # skip staging server%n" +
-                "  kompile web --no-open                    # don't open browser%n" +
-                "  kompile web stop                         # stop running instances%n" +
-                "  kompile web status                       # check status%n",
+                "  kompile web                                      # start (auto-detect mode)%n" +
+                "  kompile web --app chat-harness                   # Web Chat Harness on :8081%n" +
+                "  kompile web --app crawl-manager                  # Crawl Manager on :8082%n" +
+                "  kompile web --app contextual-intelligence        # Contextual Intelligence on :8083%n" +
+                "  kompile web --app coding-tools                   # Coding Tools on :8084%n" +
+                "  kompile web --app model-staging                  # Model Staging on :8090%n" +
+                "  kompile web --app admin                          # Admin Console on :8080%n" +
+                "  kompile web --project-dir=./my-rag-app           # start a specific project%n" +
+                "  kompile web --app coding-tools --port=9090       # custom port%n" +
+                "  kompile web --build                              # rebuild project first%n" +
+                "  kompile web --no-staging                         # skip staging server%n" +
+                "  kompile web --no-open                            # don't open browser%n" +
+                "  kompile web status [--all | --app <name>]        # check running web apps%n" +
+                "  kompile web stop [--all | --app <name>]          # stop running web apps%n",
         subcommands = {
                 WebCommand.StopCommand.class,
                 WebCommand.StatusCommand.class
@@ -92,10 +89,152 @@ import java.util.regex.Pattern;
         mixinStandardHelpOptions = true)
 public class WebCommand implements Callable<Integer> {
 
+    private static final int DEFAULT_PORT = 8080;
     private static final int STAGING_STARTUP_TIMEOUT_SECONDS = 60;
-    private static final String TYPE_APP = "kompile-app-main";
-    private static final String TYPE_STAGING = "kompile-model-staging";
+    private static final String TYPE_APP = ComponentRegistry.KOMPILE_APP_MAIN;
+    private static final String TYPE_STAGING = ComponentRegistry.KOMPILE_MODEL_STAGING;
     static final String GLOBAL_INSTANCE_NAME = "kompile-web-global";
+
+    enum WebAppTarget {
+        CHAT_HARNESS(
+                "chat-harness",
+                "Kompile Web Chat Harness",
+                ComponentRegistry.KOMPILE_APP_CHAT_HARNESS,
+                ComponentRegistry.KOMPILE_APP_CHAT,
+                "kompile-chat-harness",
+                8081,
+                "kompile install chat-harness",
+                List.of("chat-harness", "chat", "harness", "web-harness", "kompile-chat-harness", "kompile-app-chat-harness", "kompile-app-chat")),
+        CRAWL_MANAGER(
+                "crawl-manager",
+                "Kompile Crawl Manager",
+                ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER,
+                null,
+                "kompile-crawl-manager",
+                8082,
+                "kompile install crawl-manager",
+                List.of("crawl-manager", "crawl", "kompile-crawl-manager", "kompile-app-crawl-manager")),
+        CONTEXTUAL_INTELLIGENCE(
+                "contextual-intelligence",
+                "Kompile Contextual Intelligence",
+                ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE,
+                null,
+                "kompile-contextual-intelligence",
+                InstallContextualIntelligence.DEFAULT_PORT,
+                "kompile install contextual-intelligence",
+                List.of("contextual-intelligence", "ci", "ci-app", "graphs", "knowledge-graph", "kompile-contextual-intelligence", "kompile-app-contextual-intelligence")),
+        CODING_TOOLS(
+                "coding-tools",
+                "Kompile Coding Tools",
+                ComponentRegistry.KOMPILE_APP_CODING_TOOLS,
+                null,
+                "kompile-coding-tools",
+                InstallCodingTools.DEFAULT_PORT,
+                "kompile install coding-tools",
+                List.of("coding-tools", "code", "code-review", "diffs", "diff-index", "kompile-coding-tools", "kompile-app-coding-tools")),
+        MODEL_STAGING(
+                "model-staging",
+                "Kompile Model Staging",
+                ComponentRegistry.KOMPILE_MODEL_STAGING,
+                null,
+                "kompile-model-staging",
+                InstallModelStaging.DEFAULT_PORT,
+                "kompile install model-staging",
+                List.of("model-staging", "staging", "models", "kompile-model-staging")),
+        ADMIN(
+                "admin",
+                "Kompile Admin Console",
+                ComponentRegistry.KOMPILE_APP_MAIN,
+                null,
+                "kompile-web-global",
+                DEFAULT_PORT,
+                "kompile install full",
+                List.of("admin", "server", "main", "kompile-app-main", "kompile-app-admin", "kompile-server"));
+
+        private final String canonicalName;
+        private final String displayName;
+        private final String componentId;
+        private final String fallbackComponentId;
+        private final String instancePrefix;
+        private final int defaultPort;
+        private final String installCommand;
+        private final List<String> aliases;
+
+        WebAppTarget(
+                String canonicalName,
+                String displayName,
+                String componentId,
+                String fallbackComponentId,
+                String instancePrefix,
+                int defaultPort,
+                String installCommand,
+                List<String> aliases) {
+            this.canonicalName = canonicalName;
+            this.displayName = displayName;
+            this.componentId = componentId;
+            this.fallbackComponentId = fallbackComponentId;
+            this.instancePrefix = instancePrefix;
+            this.defaultPort = defaultPort;
+            this.installCommand = installCommand;
+            this.aliases = aliases;
+        }
+
+        String canonicalName() { return canonicalName; }
+        String displayName() { return displayName; }
+        String componentId() { return componentId; }
+        String fallbackComponentId() { return fallbackComponentId; }
+        String instancePrefix() { return instancePrefix; }
+        int defaultPort() { return defaultPort; }
+        String installCommand() { return installCommand; }
+
+        boolean matchesInstanceType(String type) {
+            if (type == null) {
+                return false;
+            }
+            return componentId.equals(type)
+                    || (fallbackComponentId != null && fallbackComponentId.equals(type));
+        }
+
+        static Optional<WebAppTarget> resolve(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return Optional.empty();
+            }
+            String norm = raw.trim().toLowerCase(Locale.ROOT);
+            for (WebAppTarget target : values()) {
+                if (target.aliases.contains(norm)) {
+                    return Optional.of(target);
+                }
+            }
+            return Optional.empty();
+        }
+
+        static String validNamesSummary() {
+            return "auto, chat-harness, crawl-manager, contextual-intelligence, coding-tools, model-staging, admin";
+        }
+    }
+
+    static boolean isAutoPersona(String raw) {
+        return raw == null || raw.isBlank() || "auto".equalsIgnoreCase(raw.trim());
+    }
+
+    static boolean isWebInstanceType(String type) {
+        if (type == null || type.isBlank()) {
+            return false;
+        }
+        for (WebAppTarget target : WebAppTarget.values()) {
+            if (target.matchesInstanceType(type)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static int resolveEffectivePort(Integer explicitPort, WebAppTarget target) {
+        if (explicitPort != null) {
+            return explicitPort;
+        }
+        return target != null ? target.defaultPort() : DEFAULT_PORT;
+    }
 
     private final ServiceManager serviceManager = new ServiceManager();
 
@@ -104,17 +243,19 @@ public class WebCommand implements Callable<Integer> {
     private File projectDir;
 
     @Option(names = {"--app"},
-            description = "Specific installed web app persona to launch: auto (default), contextual-intelligence, coding-tools, crawl-manager, chat-harness, admin.",
+            description = "Web application to launch: auto (default), chat-harness (:8081), crawl-manager (:8082), " +
+                    "contextual-intelligence (:8083), coding-tools (:8084), model-staging (:8090), admin (:8080).",
             defaultValue = "auto")
     private String appPersona;
 
     @Option(names = {"--port", "-p"},
-            description = "Port for the main web application. Default: 8080 (8083 for contextual-intelligence, 8084 for coding-tools)",
-            defaultValue = "8080")
-    private int appPort;
+            description = "Port for the web application. Defaults to the selected app's port " +
+                    "(8080 auto/admin, 8081 chat-harness, 8082 crawl-manager, 8083 contextual-intelligence, " +
+                    "8084 coding-tools, 8090 model-staging).")
+    private Integer appPort;
 
     @Option(names = {"--staging-port"},
-            description = "Port for the model staging server. Default: 8090",
+            description = "Port for the model staging server in project mode. Default: 8090",
             defaultValue = "8090")
     private int stagingPort;
 
@@ -134,7 +275,7 @@ public class WebCommand implements Callable<Integer> {
     private boolean noOpenBrowser;
 
     @Option(names = {"--jvm-args"},
-            description = "Additional JVM arguments for the main application (comma-separated)",
+            description = "Additional JVM arguments for the web application (comma-separated)",
             split = ",")
     private List<String> jvmArgs;
 
@@ -149,47 +290,37 @@ public class WebCommand implements Callable<Integer> {
 
     @Override
     public Integer call() throws Exception {
-        if (isContextualIntelligenceRequested()) {
-            return runContextualIntelligenceMode();
-        }
-        if (isCodingToolsRequested()) {
-            return runCodingToolsMode();
-        }
-        if (isCrawlManagerRequested()) {
-            return runCrawlManagerMode();
+        if (!isAutoPersona(appPersona)) {
+            Optional<WebAppTarget> resolved = WebAppTarget.resolve(appPersona);
+            if (resolved.isEmpty()) {
+                System.err.println("Unknown web application: '" + appPersona + "'");
+                System.err.println("Valid --app values: " + WebAppTarget.validNamesSummary());
+                System.err.println("Run `kompile web --help` for examples.");
+                return 1;
+            }
+            WebAppTarget target = resolved.get();
+            if (target == WebAppTarget.ADMIN) {
+                return runGlobalMode(true);
+            }
+            return runCompanionAppMode(target);
         }
         if (isProjectMode()) {
             return runProjectMode();
         } else {
-            return runGlobalMode();
+            return runGlobalMode(false);
         }
     }
 
-    private boolean isCodingToolsRequested() {
-        if (appPersona == null) {
-            return false;
-        }
-        String norm = appPersona.trim().toLowerCase(Locale.ROOT);
-        return "coding-tools".equals(norm)
-                || "kompile-coding-tools".equals(norm)
-                || "code".equals(norm)
-                || "code-review".equals(norm)
-                || "diffs".equals(norm);
-    }
-
-    private Integer runCodingToolsMode() throws Exception {
-        System.out.println("Kompile Coding Tools");
-        System.out.println("====================");
+    private Integer runCompanionAppMode(WebAppTarget target) throws Exception {
+        System.out.println(target.displayName());
+        System.out.println("=".repeat(target.displayName().length()));
         GlobalBootstrap.ensureHomeDirectory();
         GlobalBootstrap.ensureConfigs();
 
-        int effectivePort = (appPort == 8080)
-                ? ai.kompile.cli.main.install.InstallCodingTools.DEFAULT_PORT
-                : appPort;
-
+        int effectivePort = resolveEffectivePort(appPort, target);
         if (serviceManager.checkHealth(effectivePort)) {
             String url = "http://localhost:" + effectivePort;
-            System.out.println("\n  kompile-coding-tools is already running at " + url);
+            System.out.println("\n  " + target.instancePrefix() + " is already running at " + url);
             if (!noOpenBrowser) {
                 openBrowser(url);
             }
@@ -197,176 +328,36 @@ public class WebCommand implements Callable<Integer> {
         }
 
         ComponentRegistry registry = new ComponentRegistry();
-        File appJar = registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CODING_TOOLS);
+        File appJar = registry.findInstalledJar(target.componentId());
+        String resolvedType = target.componentId();
+        if ((appJar == null || !appJar.isFile()) && target.fallbackComponentId() != null) {
+            appJar = registry.findInstalledJar(target.fallbackComponentId());
+            if (appJar != null && appJar.isFile()) {
+                resolvedType = target.fallbackComponentId();
+            }
+        }
         if (appJar == null || !appJar.isFile()) {
-            System.err.println("\n  kompile-coding-tools is not installed.");
-            System.err.println("  Install it with: kompile install coding-tools");
+            System.err.println("\n  " + target.instancePrefix() + " is not installed.");
+            System.err.println("  Install it with: " + target.installCommand());
             return 1;
         }
 
         File homeDir = Info.homeDirectory();
         List<String> effectiveJvmArgs = jvmArgs != null ? new ArrayList<>(jvmArgs) : new ArrayList<>();
-        String instanceName = "kompile-coding-tools-" + effectivePort;
-        System.out.println("  App JAR: " + appJar.getAbsolutePath());
-        System.out.println("  Port:    " + effectivePort);
-
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            System.out.println("\nShutting down...");
-            try {
-                InstanceRegistry.unregister(instanceName);
-            } catch (Exception ignored) { }
-        }));
-
-        System.out.println("\nStarting " + ComponentRegistry.KOMPILE_APP_CODING_TOOLS
-                + " on port " + effectivePort + "...");
-        System.out.println("  Press Ctrl+C to stop.\n");
-
-        if (!noOpenBrowser) {
-            scheduleOpenBrowser(effectivePort);
-        }
-
-        Process appProcess = serviceManager.startProjectComponent(
-                instanceName,
-                ComponentRegistry.KOMPILE_APP_CODING_TOOLS,
-                appJar,
-                effectivePort,
-                homeDir,
-                effectiveJvmArgs,
-                buildGlobalAppArgs(homeDir),
-                null,
-                true);
-
-        System.out.println("  PID: " + appProcess.pid());
-        int exitCode = appProcess.waitFor();
-        InstanceRegistry.unregister(instanceName);
-        return exitCode;
-    }
-
-    private boolean isCrawlManagerRequested() {
-        if (appPersona == null) {
-            return false;
-        }
-        String norm = appPersona.trim().toLowerCase(Locale.ROOT);
-        return "crawl-manager".equals(norm)
-                || "kompile-crawl-manager".equals(norm)
-                || "crawl".equals(norm);
-    }
-
-    private Integer runCrawlManagerMode() throws Exception {
-        System.out.println("Kompile Crawl Manager");
-        System.out.println("=====================");
-        GlobalBootstrap.ensureHomeDirectory();
-        GlobalBootstrap.ensureConfigs();
-
-        int effectivePort = (appPort == 8080) ? 8082 : appPort;
-        if (serviceManager.checkHealth(effectivePort)) {
-            String url = "http://localhost:" + effectivePort;
-            System.out.println("\n  kompile-crawl-manager is already running at " + url);
-            if (!noOpenBrowser) {
-                openBrowser(url);
+        String loaderPath = "";
+        if (target == WebAppTarget.CONTEXTUAL_INTELLIGENCE) {
+            File installRoot = KompileHome.installDirectory();
+            loaderPath = resolveContextualIntelligenceLoaderPath(installRoot);
+            if (!loaderPath.isEmpty()) {
+                effectiveJvmArgs.add("-Dloader.path=" + loaderPath);
+            } else {
+                System.out.println("  Note: local-runtime not found under " + new File(installRoot, "lib")
+                        + " — install via `kompile install local-runtime` if ND4J graph/reasoning compute is needed.");
             }
-            return 0;
         }
 
-        ComponentRegistry registry = new ComponentRegistry();
-        File appJar = registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER);
-        if (appJar == null || !appJar.isFile()) {
-            System.err.println("\n  kompile-crawl-manager is not installed.");
-            System.err.println("  Install it with: kompile install crawl-manager");
-            return 1;
-        }
-
-        File homeDir = Info.homeDirectory();
-        List<String> effectiveJvmArgs = jvmArgs != null ? new ArrayList<>(jvmArgs) : new ArrayList<>();
-        String instanceName = "kompile-crawl-manager-" + effectivePort;
-        System.out.println("  App JAR: " + appJar.getAbsolutePath());
-        System.out.println("  Port:    " + effectivePort);
-
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            System.out.println("\nShutting down...");
-            try {
-                InstanceRegistry.unregister(instanceName);
-            } catch (Exception ignored) { }
-        }));
-
-        System.out.println("\nStarting " + ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER
-                + " on port " + effectivePort + "...");
-        System.out.println("  Press Ctrl+C to stop.\n");
-
-        if (!noOpenBrowser) {
-            scheduleOpenBrowser(effectivePort);
-        }
-
-        Process appProcess = serviceManager.startProjectComponent(
-                instanceName,
-                ComponentRegistry.KOMPILE_APP_CRAWL_MANAGER,
-                appJar,
-                effectivePort,
-                homeDir,
-                effectiveJvmArgs,
-                buildGlobalAppArgs(homeDir),
-                null,
-                true);
-
-        System.out.println("  PID: " + appProcess.pid());
-        int exitCode = appProcess.waitFor();
-        InstanceRegistry.unregister(instanceName);
-        return exitCode;
-    }
-
-    private boolean isContextualIntelligenceRequested() {
-        if (appPersona == null) {
-            return false;
-        }
-        String norm = appPersona.trim().toLowerCase(Locale.ROOT);
-        return "contextual-intelligence".equals(norm)
-                || "kompile-contextual-intelligence".equals(norm)
-                || "ci".equals(norm)
-                || "ci-app".equals(norm);
-    }
-
-    private Integer runContextualIntelligenceMode() throws Exception {
-        System.out.println("Kompile Contextual Intelligence");
-        System.out.println("===============================");
-        GlobalBootstrap.ensureHomeDirectory();
-        GlobalBootstrap.ensureConfigs();
-
-        int effectivePort = (appPort == 8080)
-                ? ai.kompile.cli.main.install.InstallContextualIntelligence.DEFAULT_PORT
-                : appPort;
-
-        if (serviceManager.checkHealth(effectivePort)) {
-            String url = "http://localhost:" + effectivePort;
-            System.out.println("\n  kompile-contextual-intelligence is already running at " + url);
-            if (!noOpenBrowser) {
-                openBrowser(url);
-            }
-            return 0;
-        }
-
-        ComponentRegistry registry = new ComponentRegistry();
-        File appJar = registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE);
-        if (appJar == null || !appJar.isFile()) {
-            System.err.println("\n  kompile-contextual-intelligence is not installed.");
-            System.err.println("  Install it with: kompile install contextual-intelligence");
-            return 1;
-        }
-
-        File homeDir = Info.homeDirectory();
-        File installRoot = ai.kompile.cli.common.KompileHome.installDirectory();
-        List<String> effectiveJvmArgs = new ArrayList<>();
-        if (jvmArgs != null) {
-            effectiveJvmArgs.addAll(jvmArgs);
-        }
-        String loaderPath = resolveContextualIntelligenceLoaderPath(installRoot);
-        if (!loaderPath.isEmpty()) {
-            effectiveJvmArgs.add("-Dloader.path=" + loaderPath);
-        } else {
-            System.out.println("  Note: local-runtime not found under " + new File(installRoot, "lib")
-                    + " — install via `kompile install local-runtime` if ND4J graph/reasoning compute is needed.");
-        }
-
-        String instanceName = "kompile-contextual-intelligence-" + effectivePort;
+        List<String> appArgs = buildAppArgsForTarget(target, homeDir);
+        String instanceName = target.instancePrefix() + "-" + effectivePort;
         System.out.println("  App JAR: " + appJar.getAbsolutePath());
         System.out.println("  Port:    " + effectivePort);
         if (!loaderPath.isEmpty()) {
@@ -377,11 +368,10 @@ public class WebCommand implements Callable<Integer> {
             System.out.println("\nShutting down...");
             try {
                 InstanceRegistry.unregister(instanceName);
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) { }
         }));
 
-        System.out.println("\nStarting " + ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE
-                + " on port " + effectivePort + "...");
+        System.out.println("\nStarting " + resolvedType + " on port " + effectivePort + "...");
         System.out.println("  Press Ctrl+C to stop.\n");
 
         if (!noOpenBrowser) {
@@ -390,12 +380,12 @@ public class WebCommand implements Callable<Integer> {
 
         Process appProcess = serviceManager.startProjectComponent(
                 instanceName,
-                ComponentRegistry.KOMPILE_APP_CONTEXTUAL_INTELLIGENCE,
+                resolvedType,
                 appJar,
                 effectivePort,
                 homeDir,
                 effectiveJvmArgs,
-                buildGlobalAppArgs(homeDir),
+                appArgs,
                 null,
                 true);
 
@@ -403,6 +393,21 @@ public class WebCommand implements Callable<Integer> {
         int exitCode = appProcess.waitFor();
         InstanceRegistry.unregister(instanceName);
         return exitCode;
+    }
+
+    private List<String> buildAppArgsForTarget(WebAppTarget target, File homeDir) {
+        if (target == WebAppTarget.CHAT_HARNESS) {
+            return List.of();
+        }
+        if (target == WebAppTarget.MODEL_STAGING) {
+            List<String> args = new ArrayList<>();
+            args.add("--server");
+            File modelsDir = new File(homeDir, "data/models");
+            args.add("--kompile.staging.model-dir=" + modelsDir.getAbsolutePath());
+            args.add("--kompile.staging.staging-dir=" + new File(modelsDir, ".staging").getAbsolutePath());
+            return args;
+        }
+        return buildGlobalAppArgs(homeDir);
     }
 
     static String resolveContextualIntelligenceLoaderPath(File installRoot) {
@@ -518,9 +523,9 @@ public class WebCommand implements Callable<Integer> {
      * Start kompile-app-main from the global install at ~/.kompile/components/.
      * Auto-bootstraps ~/.kompile/ and auto-installs the component if needed.
      */
-    private Integer runGlobalMode() throws Exception {
-        System.out.println("Kompile Web");
-        System.out.println("===========");
+    private Integer runGlobalMode(boolean forceAdmin) throws Exception {
+        System.out.println(forceAdmin ? "Kompile Admin Console" : "Kompile Web");
+        System.out.println(forceAdmin ? "=====================" : "===========");
 
         // 1. Ensure ~/.kompile/ directory layout exists
         System.out.println("  Checking kompile home directory...");
@@ -529,9 +534,11 @@ public class WebCommand implements Callable<Integer> {
         // 2. Bootstrap config files if not already present
         GlobalBootstrap.ensureConfigs();
 
+        int effectivePort = resolveEffectivePort(appPort, WebAppTarget.ADMIN);
+
         // 3. Check if already running on the target port
-        if (serviceManager.checkHealth(appPort)) {
-            String url = "http://localhost:" + appPort;
+        if (serviceManager.checkHealth(effectivePort)) {
+            String url = "http://localhost:" + effectivePort;
             System.out.println("\n  kompile-app-main is already running at " + url);
             if (!noOpenBrowser) {
                 openBrowser(url);
@@ -539,11 +546,11 @@ public class WebCommand implements Callable<Integer> {
             return 0;
         }
 
-        // 4. Find or auto-install kompile-app-main JAR; on slim cli-harness installs,
+        // 4. Find or auto-install kompile-app-main JAR; on slim cli-harness installs (in auto mode),
         //    launch the installed chat harness webapp instead of failing on missing server.
         File appJar = findGlobalAppJar();
         boolean harnessChatFallback = false;
-        if (appJar == null) {
+        if (appJar == null && !forceAdmin) {
             ComponentRegistry registry = new ComponentRegistry();
             File chatHarness = registry.findInstalledJar(ComponentRegistry.KOMPILE_APP_CHAT_HARNESS);
             if (chatHarness == null) {
@@ -570,7 +577,7 @@ public class WebCommand implements Callable<Integer> {
         File homeDir = Info.homeDirectory();
         System.out.println("  Mode:    global (~/.kompile)");
         System.out.println("  App JAR: " + appJar.getAbsolutePath());
-        System.out.println("  Port:    " + appPort);
+        System.out.println("  Port:    " + effectivePort);
 
         // 5. Build app args with absolute paths for global mode
         List<String> appArgs = harnessChatFallback ? List.of() : buildGlobalAppArgs(homeDir);
@@ -585,16 +592,16 @@ public class WebCommand implements Callable<Integer> {
         }));
 
         // 7. Start the app (foreground, blocks until Ctrl+C)
-        System.out.println("\nStarting " + launchType + " on port " + appPort + "...");
+        System.out.println("\nStarting " + launchType + " on port " + effectivePort + "...");
         System.out.println("  Press Ctrl+C to stop.\n");
 
         // Open browser after a delay so the app has time to start
         if (!noOpenBrowser) {
-            scheduleOpenBrowser(appPort);
+            scheduleOpenBrowser(effectivePort);
         }
 
         Process appProcess = serviceManager.startProjectComponent(
-                GLOBAL_INSTANCE_NAME, launchType, appJar, appPort,
+                GLOBAL_INSTANCE_NAME, launchType, appJar, effectivePort,
                 homeDir, jvmArgs, appArgs, null, true);
 
         System.out.println("  PID: " + appProcess.pid());
@@ -700,7 +707,7 @@ public class WebCommand implements Callable<Integer> {
             }
             Process p = pb.redirectErrorStream(true).start();
             p.getInputStream().transferTo(OutputStream.nullOutputStream());
-            p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS);
+            p.waitFor(10, TimeUnit.SECONDS);
             p.destroyForcibly();
         } catch (Exception ignored) {
             // Browser open is best-effort
@@ -771,8 +778,9 @@ public class WebCommand implements Callable<Integer> {
             return 1;
         }
 
+        int effectivePort = resolveEffectivePort(appPort, null);
         System.out.println("  App JAR: " + appJar.getName());
-        System.out.println("  App port: " + appPort);
+        System.out.println("  App port: " + effectivePort);
 
         String webInstanceName = instanceName(projDir, "web");
         String stagingInstanceName = instanceName(projDir, "staging");
@@ -803,7 +811,7 @@ public class WebCommand implements Callable<Integer> {
         }
 
         // 7. Start main application (foreground, blocks until Ctrl+C)
-        System.out.println("\nStarting kompile-app-main on port " + appPort + "...");
+        System.out.println("\nStarting kompile-app-main on port " + effectivePort + "...");
         System.out.println("  Press Ctrl+C to stop.\n");
 
         // Register shutdown hook to clean up staging server and registry entries
@@ -827,12 +835,12 @@ public class WebCommand implements Callable<Integer> {
 
         // Open browser if requested
         if (!noOpenBrowser) {
-            scheduleOpenBrowser(appPort);
+            scheduleOpenBrowser(effectivePort);
         }
 
         // Start main app via ServiceManager (foreground with inherited IO)
         Process appProcess = serviceManager.startProjectComponent(
-                webInstanceName, TYPE_APP, appJar, appPort, projDir,
+                webInstanceName, TYPE_APP, appJar, effectivePort, projDir,
                 jvmArgs, appArgs, null, true);
 
         System.out.println("  PID: " + appProcess.pid());
@@ -1069,6 +1077,11 @@ public class WebCommand implements Callable<Integer> {
      * ~/.kompile/components/kompile-model-staging/
      */
     private File findGlobalStagingJar() {
+        ComponentRegistry registry = new ComponentRegistry();
+        File installed = registry.findInstalledJar(ComponentRegistry.KOMPILE_MODEL_STAGING);
+        if (installed != null && installed.isFile()) {
+            return installed;
+        }
         String home = System.getProperty("user.home");
         File globalDir = new File(home, ".kompile/components/kompile-model-staging");
         if (!globalDir.isDirectory()) {
@@ -1156,7 +1169,8 @@ public class WebCommand implements Callable<Integer> {
     /**
      * Stop running kompile web instances for a project or the global instance.
      */
-    @Command(name = "stop", description = "Stop running kompile web instances",
+    @Command(name = "stop",
+            description = "Stop running Kompile web application instances (project, global, or a specific --app).",
             mixinStandardHelpOptions = true)
     public static class StopCommand implements Callable<Integer> {
 
@@ -1164,14 +1178,30 @@ public class WebCommand implements Callable<Integer> {
                 description = "Path to the kompile project directory. Default: current directory")
         private File projectDir;
 
+        @Option(names = {"--app"},
+                description = "Stop running instances of a specific web app: chat-harness, crawl-manager, " +
+                        "contextual-intelligence, coding-tools, model-staging, admin.")
+        private String appPersona;
+
         @Option(names = {"--all"},
-                description = "Stop all kompile web instances across all projects",
+                description = "Stop all running Kompile web instances (admin, chat-harness, crawl-manager, " +
+                        "contextual-intelligence, coding-tools, model-staging) across all projects",
                 defaultValue = "false")
         private boolean stopAll;
 
         @Override
         public Integer call() throws Exception {
             ServiceManager manager = new ServiceManager();
+
+            if (appPersona != null && !appPersona.isBlank() && !isAutoPersona(appPersona)) {
+                Optional<WebAppTarget> resolved = WebAppTarget.resolve(appPersona);
+                if (resolved.isEmpty()) {
+                    System.err.println("Unknown web application: '" + appPersona + "'");
+                    System.err.println("Valid --app values: " + WebAppTarget.validNamesSummary());
+                    return 1;
+                }
+                return stopAppInstances(manager, resolved.get());
+            }
 
             if (stopAll) {
                 return stopAllWebInstances(manager);
@@ -1219,11 +1249,31 @@ public class WebCommand implements Callable<Integer> {
                 // Global mode: stop the global instance
                 boolean stopped = tryStopByName(manager, GLOBAL_INSTANCE_NAME, "Global web application");
                 if (!stopped) {
-                    System.out.println("No running kompile web instance found.");
+                    System.out.println("No running global kompile web instance found.");
+                    System.out.println("To stop a companion app, pass --app <name> or --all.");
                     System.out.println("Check all instances with: kompile web status --all");
                 }
             }
 
+            return 0;
+        }
+
+        private int stopAppInstances(ServiceManager manager, WebAppTarget target) throws Exception {
+            List<InstanceInfo> allInstances = InstanceRegistry.listAll();
+            boolean stoppedAny = false;
+            for (InstanceInfo info : allInstances) {
+                if (target.matchesInstanceType(info.getType())) {
+                    ProcessResult result = manager.stopByName(info.getName());
+                    if (!result.hasError()) {
+                        stoppedAny = true;
+                    } else {
+                        System.err.println("  " + result.getMessage());
+                    }
+                }
+            }
+            if (!stoppedAny) {
+                System.out.println("No running " + target.canonicalName() + " instances found.");
+            }
             return 0;
         }
 
@@ -1232,7 +1282,7 @@ public class WebCommand implements Callable<Integer> {
             boolean stoppedAny = false;
 
             for (InstanceInfo info : allInstances) {
-                if (TYPE_APP.equals(info.getType()) || TYPE_STAGING.equals(info.getType())) {
+                if (isWebInstanceType(info.getType())) {
                     ProcessResult result = manager.stopByName(info.getName());
                     if (!result.hasError()) {
                         stoppedAny = true;
@@ -1258,9 +1308,10 @@ public class WebCommand implements Callable<Integer> {
     }
 
     /**
-     * Show status of kompile web instances for a project or the global instance.
+     * Show status of kompile web instances for a project, companion apps, or all instances.
      */
-    @Command(name = "status", description = "Show status of kompile web instances",
+    @Command(name = "status",
+            description = "Show status of Kompile web application instances (project, global/companions, or a specific --app).",
             mixinStandardHelpOptions = true)
     public static class StatusCommand implements Callable<Integer> {
 
@@ -1268,8 +1319,14 @@ public class WebCommand implements Callable<Integer> {
                 description = "Path to the kompile project directory. Default: current directory")
         private File projectDir;
 
+        @Option(names = {"--app"},
+                description = "Filter status to a specific web app: chat-harness, crawl-manager, " +
+                        "contextual-intelligence, coding-tools, model-staging, admin.")
+        private String appPersona;
+
         @Option(names = {"--all"},
-                description = "Show all kompile web instances across all projects",
+                description = "Show all Kompile web instances (admin, chat-harness, crawl-manager, " +
+                        "contextual-intelligence, coding-tools, model-staging) across all projects",
                 defaultValue = "false")
         private boolean showAll;
 
@@ -1281,6 +1338,16 @@ public class WebCommand implements Callable<Integer> {
         @Override
         public Integer call() throws Exception {
             ServiceManager manager = new ServiceManager();
+
+            if (appPersona != null && !appPersona.isBlank() && !isAutoPersona(appPersona)) {
+                Optional<WebAppTarget> resolved = WebAppTarget.resolve(appPersona);
+                if (resolved.isEmpty()) {
+                    System.err.println("Unknown web application: '" + appPersona + "'");
+                    System.err.println("Valid --app values: " + WebAppTarget.validNamesSummary());
+                    return 1;
+                }
+                return showAppInstances(manager, resolved.get());
+            }
 
             if (showAll) {
                 return showAllWebInstances(manager);
@@ -1320,31 +1387,53 @@ public class WebCommand implements Callable<Integer> {
             } else {
                 System.out.println("  Mode:    global (~/.kompile)");
                 System.out.println();
-                printStatus(manager, GLOBAL_INSTANCE_NAME, "Web Application");
+                printStatus(manager, GLOBAL_INSTANCE_NAME, "Global Web App");
+                for (InstanceInfo info : InstanceRegistry.listAll()) {
+                    if (isWebInstanceType(info.getType()) && !GLOBAL_INSTANCE_NAME.equals(info.getName())) {
+                        printStatus(manager, info.getName(), info.getName());
+                    }
+                }
             }
 
             return 0;
         }
 
+        private int showAppInstances(ServiceManager manager, WebAppTarget target) throws Exception {
+            System.out.println("Kompile Web Status (" + target.canonicalName() + ")");
+            System.out.println("=".repeat(21 + target.canonicalName().length()));
+            System.out.println();
+            boolean found = false;
+            for (InstanceInfo info : InstanceRegistry.listAll()) {
+                if (target.matchesInstanceType(info.getType())) {
+                    found = true;
+                    printStatus(manager, info.getName(), info.getName());
+                }
+            }
+            if (!found) {
+                System.out.println("  " + target.canonicalName() + ": not running (default port " + target.defaultPort() + ")");
+            }
+            return 0;
+        }
+
         private int showAllWebInstances(ServiceManager manager) throws Exception {
-            System.out.println("Kompile Web Instances (all projects)");
-            System.out.println("====================================");
+            System.out.println("Kompile Web Instances (all apps & projects)");
+            System.out.println("===========================================");
             System.out.println();
 
             List<InstanceInfo> allInstances = InstanceRegistry.listAll();
             boolean found = false;
 
-            System.out.printf("%-25s %-22s %-10s %-8s %-6s %-30s%n",
+            System.out.printf("%-34s %-34s %-10s %-8s %-6s %-30s%n",
                     "INSTANCE", "TYPE", "STATUS", "PID", "PORT", "PROJECT");
-            System.out.println("-".repeat(105));
+            System.out.println("-".repeat(126));
 
             for (InstanceInfo info : allInstances) {
-                if (TYPE_APP.equals(info.getType()) || TYPE_STAGING.equals(info.getType())) {
+                if (isWebInstanceType(info.getType())) {
                     found = true;
                     ComponentStatus status = manager.getInstanceStatus(info.getName());
                     String projectLabel = info.getProjectDir() != null ?
                             info.getProjectDir() : "(global)";
-                    System.out.printf("%-25s %-22s %s %-8s %-8s %-6s %-30s%n",
+                    System.out.printf("%-34s %-34s %s %-8s %-8s %-6s %-30s%n",
                             info.getName(),
                             info.getType(),
                             status.getStatusIcon(),

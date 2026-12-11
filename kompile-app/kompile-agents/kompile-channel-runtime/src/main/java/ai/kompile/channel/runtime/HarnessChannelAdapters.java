@@ -121,6 +121,7 @@ public final class HarnessChannelAdapters {
             String workDir = string(settings, "workingDirectory");
             String harnessInstance = string(settings, "harnessInstance");
             String sessionId = string(settings, "sessionId");
+            List<String> sessionUserNames = strings(settings, "sessionUserNames");
             executor.dispatch(
                     connection.name(),
                     connection.agentId(),
@@ -128,6 +129,8 @@ public final class HarnessChannelAdapters {
                     workDir,
                     harnessInstance,
                     sessionId,
+                    connection.channelType(),
+                    sessionUserNames,
                     incoming,
                     responder);
         }
@@ -322,12 +325,46 @@ public final class HarnessChannelAdapters {
                     connection.name(), message.userId(), message.channelId(), cleanText.length());
             String threadId = message.threadTs() == null || message.threadTs().isBlank()
                     ? message.ts() : message.threadTs();
+            SlackApiClient.SlackUser slackUser = resolveSlackUser(message.userId());
+            String resolvedUserName = resolveUserName(message.userId(), slackUser);
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            metadata.put("slack_channel", message.channelId());
+            metadata.put("conversation_key", message.channelId() + ":" + threadId);
+            if (slackUser != null) {
+                if (slackUser.name() != null && !slackUser.name().isBlank()) {
+                    metadata.put("slack_user_name", slackUser.name());
+                }
+                if (slackUser.realName() != null && !slackUser.realName().isBlank()) {
+                    metadata.put("slack_real_name", slackUser.realName());
+                }
+            }
             IncomingMessage incoming = new IncomingMessage(
-                    message.ts(), message.userId(), "User" + message.userId(),
+                    message.ts(), message.userId(), resolvedUserName,
                     cleanText, message.channelId(), System.currentTimeMillis(), message.threadTs(),
-                    Map.of("slack_channel", message.channelId(),
-                            "conversation_key", message.channelId() + ":" + threadId));
+                    Map.copyOf(metadata));
             dispatch(incoming, new SlackMessageResponder(client, message.channelId(), threadId));
+        }
+
+        private SlackApiClient.SlackUser resolveSlackUser(String userId) {
+            if (userId == null || userId.isBlank()) {
+                return null;
+            }
+            try {
+                return client.getUsers().stream()
+                        .filter(u -> userId.equals(u.id()))
+                        .findFirst()
+                        .orElse(null);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+
+        private static String resolveUserName(String userId, SlackApiClient.SlackUser user) {
+            if (user != null) {
+                if (user.name() != null && !user.name().isBlank()) return user.name();
+                if (user.realName() != null && !user.realName().isBlank()) return user.realName();
+            }
+            return "User" + userId;
         }
 
         @Override public void onReady() { markReady(); }

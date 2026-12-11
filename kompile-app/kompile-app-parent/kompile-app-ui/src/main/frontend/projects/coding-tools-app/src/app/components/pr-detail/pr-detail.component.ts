@@ -18,6 +18,7 @@ import { MatTooltipModule } from '@angular/material/tooltip';
 import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { Subscription } from 'rxjs';
 import {
+  CodeReview,
   CodingToolsService,
   ConversationFileDiff,
   ConversationFileGroup,
@@ -35,7 +36,7 @@ import {
   UpdateInlineCommentEvent
 } from '../pr-diff-viewer/pr-diff-viewer.component';
 import { FileContextPanelComponent } from '../file-context-panel/file-context-panel.component';
-import { DiffIndexEntry } from '@shared/services/diff-index.service';
+import { DiffIndexEntry, DiffIndexService } from '@shared/services/diff-index.service';
 import { TranscriptContextPaneComponent } from '@shared/components/transcript-context-pane/transcript-context-pane.component';
 
 @Component({
@@ -61,6 +62,8 @@ export class PrDetailComponent implements OnInit, OnDestroy {
   detail: ConversationReviewDetail | null = null;
   loading = true;
   error = '';
+  /** Why the last review action failed or cannot run (no project to store the review in). */
+  reviewError = '';
   hasPendingLiveUpdates = false;
   private readonly liveSubs = new Subscription();
 
@@ -80,12 +83,26 @@ export class PrDetailComponent implements OnInit, OnDestroy {
   hydratedFileDiffs: Record<string, ConversationFileDiff> = {};
   loadingFileDiff: Record<string, boolean> = {};
   fileDiffError: Record<string, string> = {};
+  // Lazy per-edit-step hydration when user inspects an individual edit chip
+  hydratedEntryDiffs: Record<string, DiffIndexEntry> = {};
+  loadingEntryDiff: Record<string, boolean> = {};
+  // DOM windowing caps so multi-thousand-file/edit sessions stay instant in Chrome
+  sidebarFileLimit = 100;
+  diffStreamFileLimit = 25;
+  timelineEntryLimit = 100;
+  expandedStepChips: Record<string, boolean> = {};
   private static readonly MAX_AUTO_HYDRATE_ALL_FILES = 6;
+  private static readonly MAX_INITIAL_STEP_CHIPS = 25;
   private static readonly EMPTY_COMMENTS: ReviewComment[] = [];
   private readonly fileBadgesCache = new Map<string, string[]>();
   private readonly formattedTimeCache = new Map<string, string>();
   private commentsByFileCache = new Map<string, ReviewComment[]>();
   private lastCommentsRef: ReviewComment[] | null = null;
+  private allEntriesList: DiffIndexEntry[] = [];
+  private entryById = new Map<string, DiffIndexEntry>();
+  private cachedFilteredFiles: ConversationFileGroup[] = [];
+  private lastFilterDetailRef: ConversationReviewDetail | null = null;
+  private lastFilterQuery = '';
 
   // Review decision drawer
   reviewMenuOpen = false;
@@ -103,6 +120,7 @@ export class PrDetailComponent implements OnInit, OnDestroy {
     private readonly route: ActivatedRoute,
     private readonly router: Router,
     private readonly codingTools: CodingToolsService,
+    private readonly diffIndexService: DiffIndexService,
     private readonly liveRefresh: CodingLiveRefreshService
   ) {}
 
@@ -116,6 +134,12 @@ export class PrDetailComponent implements OnInit, OnDestroy {
         this.hydratedFileDiffs = {};
         this.loadingFileDiff = {};
         this.fileDiffError = {};
+        this.hydratedEntryDiffs = {};
+        this.loadingEntryDiff = {};
+        this.expandedStepChips = {};
+        this.sidebarFileLimit = 100;
+        this.diffStreamFileLimit = 25;
+        this.timelineEntryLimit = 100;
         this.fileBadgesCache.clear();
         this.loadDetail();
       }
@@ -148,9 +172,10 @@ export class PrDetailComponent implements OnInit, OnDestroy {
       this.loading = true;
     }
     this.error = '';
-    this.codingTools.getConversation(this.sessionId, { includeContent: false }).subscribe({
+    this.codingTools.getConversation(this.sessionId, { includeContent: false, compact: true }).subscribe({
       next: data => {
         this.detail = data;
+        this.rebuildEntryIndex(data);
         this.hasPendingLiveUpdates = false;
         this.rebuildCommentsByFileCache();
         if (!silent || !this.reviewSummaryDraft) {
@@ -220,7 +245,7 @@ export class PrDetailComponent implements OnInit, OnDestroy {
     this.loadingFileDiff[filePath] = true;
     delete this.fileDiffError[filePath];
     const reqSession = this.sessionId;
-    this.codingTools.getConversationFileDiff(reqSession, filePath).subscribe({
+    this.codingTools.getConversationFileDiff(reqSession, filePath, { includeEntryDiffs: false }).subscribe({
       next: diff => {
         if (this.sessionId !== reqSession) return;
         this.hydratedFileDiffs[filePath] = diff;
@@ -234,16 +259,73 @@ export class PrDetailComponent implements OnInit, OnDestroy {
     });
   }
 
+  private rebuildEntryIndex(data: ConversationReviewDetail): void {
+    const byId = new Map<string, DiffIndexEntry>();
+    let flat: DiffIndexEntry[];
+    if (data.entries && data.entries.length > 0) {
+      flat = data.entries;
+    } else {
+      flat = [];
+      for (const fg of data.files || []) {
+        for (const e of fg.entries || []) {
+          const entry = e.filePath ? e : { ...e, filePath: fg.filePath };
+          flat.push(entry);
+        }
+      }
+      flat.sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
+    }
+    for (const e of flat) {
+      if (e.id) byId.set(e.id, e);
+    }
+    this.allEntriesList = flat;
+    this.entryById = byId;
+  }
+
+  get allEntries(): DiffIndexEntry[] {
+    return this.allEntriesList;
+  }
+
+  get displayedTimelineEntries(): DiffIndexEntry[] {
+    return this.allEntriesList.length > this.timelineEntryLimit
+      ? this.allEntriesList.slice(0, this.timelineEntryLimit)
+      : this.allEntriesList;
+  }
+
+  showMoreTimelineEntries(): void {
+    this.timelineEntryLimit += 100;
+  }
+
   trackByFilePath(_idx: number, f: ConversationFileGroup): string {
     return f.filePath;
+  }
+
+  trackByEntryId(idx: number, e: DiffIndexEntry): string {
+    return e.id || String(idx);
   }
 
   get filteredFiles(): ConversationFileGroup[] {
     if (!this.detail) return [];
     const q = this.fileFilter.trim().toLowerCase();
-    return this.detail.files.filter(f =>
-      !q || f.displayPath.toLowerCase().includes(q) || f.filePath.toLowerCase().includes(q)
-    );
+    if (this.detail === this.lastFilterDetailRef && q === this.lastFilterQuery) {
+      return this.cachedFilteredFiles;
+    }
+    this.lastFilterDetailRef = this.detail;
+    this.lastFilterQuery = q;
+    this.cachedFilteredFiles = !q
+      ? this.detail.files
+      : this.detail.files.filter(f =>
+          f.displayPath.toLowerCase().includes(q) || f.filePath.toLowerCase().includes(q)
+        );
+    return this.cachedFilteredFiles;
+  }
+
+  get displayedSidebarFiles(): ConversationFileGroup[] {
+    const list = this.filteredFiles;
+    return list.length > this.sidebarFileLimit ? list.slice(0, this.sidebarFileLimit) : list;
+  }
+
+  showMoreSidebarFiles(): void {
+    this.sidebarFileLimit += 150;
   }
 
   get visibleFiles(): ConversationFileGroup[] {
@@ -253,6 +335,26 @@ export class PrDetailComponent implements OnInit, OnDestroy {
       if (hit.length) return hit;
     }
     return list;
+  }
+
+  get displayedVisibleFiles(): ConversationFileGroup[] {
+    const list = this.visibleFiles;
+    return list.length > this.diffStreamFileLimit ? list.slice(0, this.diffStreamFileLimit) : list;
+  }
+
+  showMoreVisibleFiles(): void {
+    this.diffStreamFileLimit += 25;
+  }
+
+  visibleStepEntries(file: ConversationFileGroup): DiffIndexEntry[] {
+    if (this.expandedStepChips[file.filePath] || file.entries.length <= PrDetailComponent.MAX_INITIAL_STEP_CHIPS) {
+      return file.entries;
+    }
+    return file.entries.slice(0, PrDetailComponent.MAX_INITIAL_STEP_CHIPS);
+  }
+
+  expandStepChips(filePath: string): void {
+    this.expandedStepChips[filePath] = true;
   }
 
   get activeJuxtaposeFile(): ConversationFileGroup | null {
@@ -292,10 +394,14 @@ export class PrDetailComponent implements OnInit, OnDestroy {
 
   entriesForTurn(turn: TranscriptTurnView, filterFilePath?: string | null): DiffIndexEntry[] {
     if (!this.detail || !turn.relatedEntryIds?.length) return [];
-    const ids = new Set(turn.relatedEntryIds);
-    return this.detail.entries.filter(e =>
-      ids.has(e.id) && (!filterFilePath || e.filePath === filterFilePath)
-    );
+    const out: DiffIndexEntry[] = [];
+    for (const id of turn.relatedEntryIds) {
+      const e = this.entryById.get(id);
+      if (e && (!filterFilePath || e.filePath === filterFilePath)) {
+        out.push(e);
+      }
+    }
+    return out;
   }
 
   displayPathFor(filePath: string): string {
@@ -358,6 +464,28 @@ export class PrDetailComponent implements OnInit, OnDestroy {
   setStepIndex(filePath: string, idx: number): void {
     this.selectedStepIndex[filePath] = idx;
     this.ensureFileHydrated(filePath);
+    if (idx >= 0) {
+      const group = this.detail?.files?.find(f => f.filePath === filePath);
+      const list = group ? this.effectiveEntriesFor(group) : [];
+      const entry = idx < list.length ? list[idx] : null;
+      if (entry?.id && !entry.unifiedDiff && !entry.oldString && !entry.newString
+          && !this.hydratedEntryDiffs[entry.id] && !this.loadingEntryDiff[entry.id]) {
+        const entryId = entry.id;
+        const reqSession = this.sessionId;
+        this.loadingEntryDiff[entryId] = true;
+        this.diffIndexService.getEntry(entryId, { diffOnly: true }).subscribe({
+          next: full => {
+            if (this.sessionId !== reqSession) return;
+            this.hydratedEntryDiffs[entryId] = full;
+            this.loadingEntryDiff[entryId] = false;
+          },
+          error: () => {
+            if (this.sessionId !== reqSession) return;
+            this.loadingEntryDiff[entryId] = false;
+          }
+        });
+      }
+    }
   }
 
   private effectiveEntriesFor(file: ConversationFileGroup): DiffIndexEntry[] {
@@ -368,9 +496,15 @@ export class PrDetailComponent implements OnInit, OnDestroy {
     const idx = this.stepIndexFor(file.filePath);
     const list = this.effectiveEntriesFor(file);
     if (idx >= 0 && idx < list.length) {
-      return list[idx];
+      const entry = list[idx];
+      return (entry.id && this.hydratedEntryDiffs[entry.id]) || entry;
     }
     return null;
+  }
+
+  isActiveStepLoading(file: ConversationFileGroup): boolean {
+    const active = this.activeEntryFor(file);
+    return !!(active?.id && this.loadingEntryDiff[active.id]);
   }
 
   /** Entry used to anchor the side-by-side surrounding transcript pane for a file or edit step. */
@@ -455,26 +589,53 @@ export class PrDetailComponent implements OnInit, OnDestroy {
     return this.commentsByFileCache.get(filePath) || PrDetailComponent.EMPTY_COMMENTS;
   }
 
+  /**
+   * The project this conversation's review is stored in (<project>/.kompile/code-reviews): the one
+   * the server found it in, else the first project the conversation touched.
+   */
+  get reviewProject(): string | undefined {
+    return this.detail?.review?.projectDirectory || this.detail?.summary?.projects?.[0] || undefined;
+  }
+
+  readonly noReviewProjectHint =
+    'This conversation edited no project directory, so it has nowhere to keep a review (<project>/.kompile/code-reviews).';
+
+  /** The review project, or undefined after showing why reviewing is unavailable. */
+  private requireReviewProject(): string | undefined {
+    const project = this.reviewProject;
+    this.reviewError = project ? '' : this.noReviewProjectHint;
+    return project;
+  }
+
+  private applyReview(updated: CodeReview): void {
+    this.reviewError = '';
+    if (this.detail) this.detail.review = updated;
+  }
+
+  private reviewFailed(err: any): void {
+    this.reviewError = err?.error?.error || err?.message || 'The review could not be saved.';
+  }
+
   onFileViewed(filePath: string, viewed: boolean): void {
     if (!this.detail) return;
-    const projectDir = this.detail.summary.projects[0];
+    const projectDir = this.requireReviewProject();
+    if (!projectDir) return;
     this.codingTools.setFileViewed('session', this.sessionId, filePath, viewed, projectDir).subscribe({
-      next: updated => {
-        if (this.detail) this.detail.review = updated;
-      }
+      next: updated => this.applyReview(updated),
+      error: err => this.reviewFailed(err)
     });
   }
 
   onAddInlineComment(ev: NewInlineCommentEvent): void {
     if (!this.detail) return;
-    const projectDir = this.detail.summary.projects[0];
+    const projectDir = this.requireReviewProject();
+    if (!projectDir) return;
     this.codingTools.addComment('session', this.sessionId, {
       ...ev,
       projectDirectory: projectDir
     }).subscribe({
-      next: updated => {
-        if (this.detail) this.detail.review = updated;
-      }
+      next: updated => this.applyReview(updated),
+      error: err => this.reviewFailed(err)
     });
   }
 
@@ -487,60 +648,66 @@ export class PrDetailComponent implements OnInit, OnDestroy {
   }
 
   get totalChecksCount(): number {
-    return (this.detail?.builds?.length || 0)
-      + (this.detail?.testMilestones?.length || 0)
-      + (this.detail?.scriptRuns?.length || 0);
+    return (this.detail?.summary?.buildCount ?? this.detail?.builds?.length ?? 0)
+      + (this.detail?.summary?.milestoneCount ?? this.detail?.testMilestones?.length ?? 0)
+      + (this.detail?.summary?.scriptRunCount ?? this.detail?.scriptRuns?.length ?? 0);
   }
 
   onAddGeneralComment(): void {
     const body = this.generalCommentDraft.trim();
     if (!body || !this.detail) return;
-    const projectDir = this.detail.summary.projects[0];
+    const projectDir = this.requireReviewProject();
+    if (!projectDir) return;
     this.codingTools.addComment('session', this.sessionId, {
       body,
       side: 'general',
       projectDirectory: projectDir
     }).subscribe({
       next: updated => {
-        if (this.detail) this.detail.review = updated;
+        this.applyReview(updated);
         this.generalCommentDraft = '';
-      }
+      },
+      error: err => this.reviewFailed(err)
     });
   }
 
   onUpdateComment(ev: UpdateInlineCommentEvent): void {
+    const projectDir = this.requireReviewProject();
+    if (!projectDir) return;
     this.codingTools.updateComment('session', this.sessionId, ev.commentId, {
       resolved: ev.resolved,
       replyBody: ev.replyBody
-    }).subscribe({
-      next: updated => {
-        if (this.detail) this.detail.review = updated;
-      }
+    }, projectDir).subscribe({
+      next: updated => this.applyReview(updated),
+      error: err => this.reviewFailed(err)
     });
   }
 
   onDeleteComment(commentId: string): void {
-    this.codingTools.deleteComment('session', this.sessionId, commentId).subscribe({
-      next: updated => {
-        if (this.detail) this.detail.review = updated;
-      }
+    const projectDir = this.requireReviewProject();
+    if (!projectDir) return;
+    this.codingTools.deleteComment('session', this.sessionId, commentId, projectDir).subscribe({
+      next: updated => this.applyReview(updated),
+      error: err => this.reviewFailed(err)
     });
   }
 
   submitReview(status: ReviewStatus): void {
     if (!this.detail) return;
+    const projectDir = this.requireReviewProject();
+    if (!projectDir) return;
     this.submittingReview = true;
-    const projectDir = this.detail.summary.projects[0];
     this.codingTools.submitDecision('session', this.sessionId, status, this.reviewSummaryDraft, projectDir).subscribe({
       next: updated => {
+        this.applyReview(updated);
         if (this.detail) {
-          this.detail.review = updated;
           this.detail.summary = { ...this.detail.summary, reviewStatus: updated.status };
         }
         this.submittingReview = false;
         this.reviewMenuOpen = false;
       },
-      error: () => {
+      error: err => {
+        this.reviewFailed(err);
         this.submittingReview = false;
       }
     });

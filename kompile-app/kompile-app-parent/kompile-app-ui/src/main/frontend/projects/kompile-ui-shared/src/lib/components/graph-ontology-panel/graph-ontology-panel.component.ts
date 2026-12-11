@@ -33,6 +33,9 @@ import { MatExpansionModule } from '@angular/material/expansion';
 import {
   GraphOntologyService,
   GraphConformanceReport,
+  OntologyAnswerabilityReport,
+  OntologyExportResult,
+  OntologyReadinessReport,
   OwlReasoningStatus,
   OwlEntailmentDecision,
   OwlEntailmentKind,
@@ -42,6 +45,7 @@ import {
   ProcessEngineService,
   OntologySchema,
   EntityTypeDefinition,
+  MetricDefinition,
   RelationshipTypeDefinition,
   ValidationRule,
   DeriveOntologyRequest
@@ -157,6 +161,29 @@ export class GraphOntologyPanelComponent implements OnInit, OnChanges, OnDestroy
   savingDraft = false;
   derivedDraft: OntologySchema | null = null;
   deriveError: string | null = null;
+
+  // Step 5: Governance, Metrics, Readiness, Answerability & Portability state
+  readinessReport: OntologyReadinessReport | null = null;
+  readinessLoading = false;
+  answerabilityQuestion = '';
+  answerabilityLoading = false;
+  answerabilityReport: OntologyAnswerabilityReport | null = null;
+  certifyingTarget: string | null = null;
+  newMetricName = '';
+  newMetricEntityType = '';
+  newMetricExpression = '';
+  newMetricUnit = '';
+  newMetricGrain = '';
+  savingMetric = false;
+  metricError: string | null = null;
+  exportFormat: 'ossie' | 'auto_ontology' | 'owl_turtle' | 'kompile_json' = 'ossie';
+  exportResult: OntologyExportResult | null = null;
+  exporting = false;
+  importPayload = '';
+  importReplace = false;
+  importing = false;
+  importMessage: string | null = null;
+  importError: string | null = null;
 
   private readonly destroy$ = new Subject<void>();
   private conformanceSub?: Subscription;
@@ -844,6 +871,164 @@ export class GraphOntologyPanelComponent implements OnInit, OnChanges, OnDestroy
 
   openTypeBuilder(schemaId?: string | null): void {
     this.openBuilder.emit(schemaId ?? this.boundSchema?.id ?? this.selectedOntologyId ?? null);
+  }
+
+  runReadinessCheck(): void {
+    if (this.factSheetId == null || this.readinessLoading) return;
+    this.readinessLoading = true;
+    this.ontologyService.readiness(this.factSheetId)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: (r) => {
+          this.readinessLoading = false;
+          this.readinessReport = r;
+        },
+        error: (e) => {
+          this.readinessLoading = false;
+          this.error('Readiness check failed', e);
+        }
+      });
+  }
+
+  runAnswerabilityCheck(): void {
+    if (this.factSheetId == null || !this.answerabilityQuestion.trim() || this.answerabilityLoading) return;
+    this.answerabilityLoading = true;
+    this.ontologyService.checkAnswerable(this.factSheetId, this.answerabilityQuestion.trim())
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: (r) => {
+          this.answerabilityLoading = false;
+          this.answerabilityReport = r;
+        },
+        error: (e) => {
+          this.answerabilityLoading = false;
+          this.error('Answerability check failed', e);
+        }
+      });
+  }
+
+  toggleEntityCertification(et: EntityTypeDefinition): void {
+    if (!this.boundSchema?.id || this.certifyingTarget) return;
+    const nextState = !(et.certification?.certified || (et.certification?.nameCertified && et.certification?.descriptionCertified));
+    this.certifyingTarget = et.name;
+    this.ontologyService.certify(this.boundSchema.id, {
+      targetKind: 'ENTITY_TYPE',
+      targetName: et.name,
+      certified: nextState,
+      certifiedBy: 'ui-user'
+    }).pipe(takeUntil(this.destroy$)).subscribe({
+      next: (updated) => {
+        this.certifyingTarget = null;
+        this.boundSchema = updated;
+        this.ok(`${et.name} ${nextState ? 'certified' : 'uncertified'} (v${updated.version})`);
+        this.schemaChanged.emit();
+      },
+      error: (e) => {
+        this.certifyingTarget = null;
+        this.error('Certification update failed', e);
+      }
+    });
+  }
+
+  addGovernedMetric(): void {
+    if (!this.boundSchema?.id || !this.newMetricName.trim() || !this.newMetricExpression.trim() || this.savingMetric) {
+      return;
+    }
+    this.savingMetric = true;
+    this.metricError = null;
+    const metric: MetricDefinition = {
+      name: this.newMetricName.trim(),
+      entityType: this.newMetricEntityType || undefined,
+      expression: this.newMetricExpression.trim(),
+      dialect: 'SQL',
+      unit: this.newMetricUnit.trim() || undefined,
+      grain: this.newMetricGrain.trim() || undefined
+    };
+    this.ontologyService.addMetric(this.boundSchema.id, metric, true)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: (updated) => {
+          this.savingMetric = false;
+          this.boundSchema = updated;
+          this.newMetricName = '';
+          this.newMetricExpression = '';
+          this.newMetricUnit = '';
+          this.newMetricGrain = '';
+          this.ok(`Added governed metric (v${updated.version})`);
+          this.schemaChanged.emit();
+        },
+        error: (e) => {
+          this.savingMetric = false;
+          const issues = e?.error?.issues;
+          this.metricError = Array.isArray(issues) && issues.length
+            ? issues.map((i: any) => i.message).join('; ')
+            : (e?.error?.error || e?.message || 'Metric validation failed');
+        }
+      });
+  }
+
+  removeGovernedMetric(metricId: string | undefined): void {
+    if (!this.boundSchema?.id || !metricId) return;
+    this.ontologyService.deleteMetric(this.boundSchema.id, metricId)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: (updated) => {
+          this.boundSchema = updated;
+          this.ok(`Removed metric (v${updated.version})`);
+          this.schemaChanged.emit();
+        },
+        error: (e) => this.error('Delete metric failed', e)
+      });
+  }
+
+  exportBoundOntology(): void {
+    if (!this.boundSchema?.id || this.exporting) return;
+    this.exporting = true;
+    this.ontologyService.exportOntology(this.boundSchema.id, this.exportFormat, this.boundSchema.version)
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: (res) => {
+          this.exporting = false;
+          this.exportResult = res;
+        },
+        error: (e) => {
+          this.exporting = false;
+          this.error('Export failed', e);
+        }
+      });
+  }
+
+  importOntologyPayload(dryRun: boolean): void {
+    if (!this.importPayload.trim() || this.importing) return;
+    this.importing = true;
+    this.importError = null;
+    this.importMessage = null;
+    this.ontologyService.importOntology({
+      content: this.importPayload,
+      targetOntologyId: this.boundSchema?.id,
+      replace: this.importReplace,
+      dryRun
+    }).pipe(takeUntil(this.destroy$)).subscribe({
+      next: (res) => {
+        this.importing = false;
+        const diff = res?.conflictReport?.diff;
+        this.importMessage = dryRun
+          ? `Dry-run clean (${res?.detectedFormat}): +${diff?.entitiesAdded || 0} entities, ~${diff?.entitiesUpdated || 0} updated, +${diff?.metricsAdded || 0} metrics.`
+          : `Imported ${res?.schema?.name || 'ontology'} v${res?.schema?.version || 1} (${res?.detectedFormat}).`;
+        if (!dryRun && res?.schema) {
+          this.boundSchema = res.schema;
+          this.loadOntologies();
+          this.schemaChanged.emit();
+        }
+      },
+      error: (e) => {
+        this.importing = false;
+        const conflicts = e?.error?.detail?.conflicts;
+        this.importError = Array.isArray(conflicts) && conflicts.length
+          ? conflicts.map((c: any) => `[${c.kind}] ${c.message}`).join(' | ')
+          : (e?.error?.error || e?.message || 'Import failed');
+      }
+    });
   }
 
   private loadOntologies(): void {

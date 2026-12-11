@@ -242,6 +242,7 @@ public final class ChannelProviderCatalog {
                         workingDirectoryField(),
                         harnessInstanceField(),
                         sessionIdField(),
+                        sessionUserNamesField(),
                         allowAllField(),
                         allowHarnessSendField()),
                 List.of(secret("botToken", "Bot token", true, "TELEGRAM_BOT_TOKEN")));
@@ -261,6 +262,7 @@ public final class ChannelProviderCatalog {
                         workingDirectoryField(),
                         harnessInstanceField(),
                         sessionIdField(),
+                        sessionUserNamesField(),
                         allowAllField(),
                         allowHarnessSendField()),
                 List.of(
@@ -282,6 +284,7 @@ public final class ChannelProviderCatalog {
                         workingDirectoryField(),
                         harnessInstanceField(),
                         sessionIdField(),
+                        sessionUserNamesField(),
                         allowAllField(),
                         allowHarnessSendField()),
                 List.of(secret("botToken", "Bot token", true, "DISCORD_BOT_TOKEN")));
@@ -299,6 +302,7 @@ public final class ChannelProviderCatalog {
                         workingDirectoryField(),
                         harnessInstanceField(),
                         sessionIdField(),
+                        sessionUserNamesField(),
                         allowAllField(),
                         allowHarnessSendField()),
                 List.of(
@@ -330,6 +334,7 @@ public final class ChannelProviderCatalog {
                         workingDirectoryField(),
                         harnessInstanceField(),
                         sessionIdField(),
+                        sessionUserNamesField(),
                         allowAllField(),
                         allowHarnessSendField()),
                 List.of(secret("password", "Password or app password", true, "KOMPILE_EMAIL_PASSWORD")));
@@ -348,6 +353,11 @@ public final class ChannelProviderCatalog {
     private static Field sessionIdField() {
         return field("sessionId", "Target chat session", FieldType.STRING, false, null,
                 "Optional existing Kompile chat session ID (live interactive CLI chat or saved/web chat) to route messages into.");
+    }
+
+    private static Field sessionUserNamesField() {
+        return field("sessionUserNames", "Named session users", FieldType.STRING_LIST, false, null,
+                "Optional sender names ('from') for USER_SESSIONS mode (supports exact names or sender=session aliases; empty auto-creates a separate session for every named sender).");
     }
 
     private static Field allowAllField() {

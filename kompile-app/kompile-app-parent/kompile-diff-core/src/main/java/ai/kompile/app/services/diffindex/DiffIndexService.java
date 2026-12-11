@@ -73,8 +73,9 @@ public class DiffIndexService {
 
     private static final Logger log = LoggerFactory.getLogger(DiffIndexService.class);
 
-    private static final int CONTENT_CACHE_MAX_ENTRIES = 64;
-    private static final long CONTENT_CACHE_MAX_BYTES = 8L * 1024 * 1024;
+    private static final int CONTENT_CACHE_MAX_ENTRIES = 512;
+    private static final long CONTENT_CACHE_MAX_BYTES = 32L * 1024 * 1024;
+    private static final int PARALLEL_HYDRATE_THRESHOLD = 8;
     private static final String CATALOG_FILE_NAME = "_catalog.jsonl";
     private static final String CATALOG_META_FILE_NAME = "_catalog.meta";
     private static final String CATALOG_SKIP_FILE_NAME = "_catalog.skip";
@@ -1473,11 +1474,34 @@ public class DiffIndexService {
         }
         matches.sort(Comparator.comparing(e -> e.getTimestamp() == null ? "" : e.getTimestamp()));
         List<DiffIndexEntry> hydrated = new ArrayList<>(matches.size());
-        for (DiffIndexEntry e : matches) {
-            DiffIndexEntry full = hydrate(e, true);
-            hydrated.add(diffOnly ? stripRedundantRawStrings(full) : full);
+        if (matches.size() >= PARALLEL_HYDRATE_THRESHOLD) {
+            List<Future<DiffIndexEntry>> futures = new ArrayList<>(matches.size());
+            for (DiffIndexEntry e : matches) {
+                futures.add(CONTENT_SCAN_POOL.submit(() -> {
+                    DiffIndexEntry full = hydrate(e, true);
+                    return diffOnly ? stripRedundantRawStrings(full) : full;
+                }));
+            }
+            for (int i = 0; i < futures.size(); i++) {
+                try {
+                    hydrated.add(futures.get(i).get());
+                } catch (Exception ex) {
+                    DiffIndexEntry fallback = hydrate(matches.get(i), true);
+                    hydrated.add(diffOnly ? stripRedundantRawStrings(fallback) : fallback);
+                }
+            }
+        } else {
+            for (DiffIndexEntry e : matches) {
+                DiffIndexEntry full = hydrate(e, true);
+                hydrated.add(diffOnly ? stripRedundantRawStrings(full) : full);
+            }
         }
         return enrichTitles(hydrated, false);
+    }
+
+    /** Monotonic catalog version incremented whenever diff index entries change. */
+    public long getEntriesVersion() {
+        return entriesVersion.get();
     }
 
     /**

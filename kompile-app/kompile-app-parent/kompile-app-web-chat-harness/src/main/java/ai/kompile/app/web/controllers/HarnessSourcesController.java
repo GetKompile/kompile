@@ -23,6 +23,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
@@ -40,6 +42,9 @@ public class HarnessSourcesController {
 
     private static final Logger log = LoggerFactory.getLogger(HarnessSourcesController.class);
 
+    /** Query parameter naming the project directory a request is scoped to. */
+    public static final String PROJECT_PARAM = "projectDirectory";
+
     public record ApplyRequest(boolean apply) { }
 
     public record AddSourceRequest(
@@ -52,11 +57,20 @@ public class HarnessSourcesController {
             String prefix,
             Boolean autoIncludeInSearch,
             List<String> defaultWriteFor,
-            String description) {
+            String description,
+            String credential) {
         public AddSourceRequest(
                 String name, String type, String ref, String mode, List<String> components,
                 Integer priority, String prefix, Boolean autoIncludeInSearch, String description) {
-            this(name, type, ref, mode, components, priority, prefix, autoIncludeInSearch, null, description);
+            this(name, type, ref, mode, components, priority, prefix, autoIncludeInSearch, null, description, null);
+        }
+
+        public AddSourceRequest(
+                String name, String type, String ref, String mode, List<String> components,
+                Integer priority, String prefix, Boolean autoIncludeInSearch, List<String> defaultWriteFor,
+                String description) {
+            this(name, type, ref, mode, components, priority, prefix, autoIncludeInSearch, defaultWriteFor,
+                    description, null);
         }
     }
 
@@ -178,7 +192,7 @@ public class HarnessSourcesController {
         return invoke(() -> service.addSource(
                 req.name(), req.type(), req.ref(), req.mode(),
                 req.components(), req.priority(), req.prefix(),
-                req.autoIncludeInSearch(), req.defaultWriteFor(), req.description()));
+                req.autoIncludeInSearch(), req.defaultWriteFor(), req.description(), req.credential()));
     }
 
     @PutMapping("/{name}")
@@ -436,9 +450,13 @@ public class HarnessSourcesController {
         ObjectNode run() throws IOException;
     }
 
-    private static ObjectNode invoke(Action action) {
+    /**
+     * Runs an endpoint scoped to the request's {@value #PROJECT_PARAM} query parameter (an absolute
+     * project directory), which project-scoped sources such as {@code github-repo} live under.
+     */
+    private ObjectNode invoke(Action action) {
         try {
-            return action.run();
+            return service.withProject(requestProject(), action::run);
         } catch (IllegalArgumentException bad) {
             log.warn("Sources/Peers validation error (400): {}", bad.getMessage());
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, bad.getMessage(), bad);
@@ -446,5 +464,12 @@ public class HarnessSourcesController {
             log.warn("Sources/Peers backend error (502): {}", io.getMessage(), io);
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, io.getMessage(), io);
         }
+    }
+
+    private static String requestProject() {
+        if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attrs) {
+            return attrs.getRequest().getParameter(PROJECT_PARAM);
+        }
+        return null;
     }
 }

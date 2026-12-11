@@ -15,6 +15,7 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.WebChatContext;
 import ai.kompile.cli.main.chat.drafts.DraftDiffIndexFeed;
 import ai.kompile.cli.main.chat.drafts.DraftStore;
+import ai.kompile.cli.main.chat.drafts.DraftStore.ApplyEntry;
 import ai.kompile.cli.main.chat.drafts.DraftStore.ApplyRecord;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftAuthor;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftException;
@@ -22,6 +23,9 @@ import ai.kompile.cli.main.chat.drafts.DraftStore.DraftFile;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftRevision;
 import ai.kompile.cli.main.chat.drafts.DraftStore.DraftSummary;
 import ai.kompile.cli.main.chat.drafts.DraftStore.RebaseResult;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,9 +35,12 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -55,17 +62,35 @@ public class DraftsWebService {
     private static final Logger log = LoggerFactory.getLogger(DraftsWebService.class);
     /** Above this combined blob size (512 KB), approximate diff line counts instead of running Myers diff on list scans. */
     private static final int MAX_MYERS_DIFF_CHARS = 512_000;
+    /** Draft heads read per parallel diff batch: bounds how much draft content is held in memory at once. */
+    private static final int DIFF_STAT_BATCH = 64;
+    /** Maximum immutable commit file-diff entries retained in memory for instant draft detail views. */
+    private static final int DRAFT_FILES_CACHE_MAX = 64;
+    /** Higher Myers cap for single-draft detail views (cached per immutable commit) so large C++/Java files still yield tiny unified diffs. */
+    private static final int DETAIL_MYERS_DIFF_MAX_CHARS = 4 * 1024 * 1024;
+    /** Format of the persisted diff-stat file; bump when the line-count computation changes. */
+    private static final int DIFF_STAT_CACHE_VERSION = 1;
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final DiffIndexService diffIndexService;
     private final CodeReviewStore codeReviewStore;
     /** Immutable git commit SHA -> (linesAdded, linesRemoved) cache so Myers diff runs at most once per revision. */
     private final Map<String, DiffStat> commitDiffStatCache = new ConcurrentHashMap<>();
+    /** Immutable git commit SHA -> rendered DraftFileView list (LRU) so repeated draft opens avoid re-diffing. */
+    private final Map<String, CachedDraftFiles> draftFilesCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(DRAFT_FILES_CACHE_MAX, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedDraftFiles> eldest) {
+                    return size() > DRAFT_FILES_CACHE_MAX;
+                }
+            });
     /** Per-project cached draft snapshots keyed by fast .kompile/drafts.git ref fingerprint. */
     private final Map<Path, CachedProjectDrafts> projectDraftsCache = new ConcurrentHashMap<>();
     /** Single-flight locks per project so startup warmup and HTTP requests never duplicate JGit scans. */
     private final Map<Path, Object> projectLoadLocks = new ConcurrentHashMap<>();
 
     private record DiffStat(long linesAdded, long linesRemoved) {}
+    private record CachedDraftFiles(List<DraftFileView> files, long totalAdded, long totalRemoved) {}
     private record CachedDraftEntry(
             DraftSummary summary,
             String authorSessionId,
@@ -181,7 +206,7 @@ public class DraftsWebService {
                     continue;
                 }
 
-                CodeReviewStore.CodeReview review = codeReviewStore.getOrEmpty("draft", summary.draftId());
+                CodeReviewStore.CodeReview review = codeReviewStore.find(List.of(projDirStr), "draft", summary.draftId());
                 DraftCard card = new DraftCard(
                         summary.draftId(),
                         summary.title(),
@@ -246,33 +271,34 @@ public class DraftsWebService {
         List<CachedDraftEntry> loaded = new ArrayList<>();
         try (DraftStore store = DraftStore.open(project)) {
             List<DraftSummary> summaries = store.list();
-            Map<String, Integer> appliesByDraftId = new HashMap<>();
-            for (ApplyRecord a : store.applies()) {
-                if (a.draftId() != null) {
-                    appliesByDraftId.merge(a.draftId(), 1, Integer::sum);
-                }
-            }
+            Map<String, Integer> appliesByDraftId = store.applyCounts();
 
-            // Read any uncached DraftRevisions sequentially from the JGit repo, then compute Myers diffs in parallel.
-            Map<String, List<DraftFile>> filesToDiff = new LinkedHashMap<>();
+            // Line stats need each head's full content, so only heads missing from the persisted stats are
+            // read: sequentially from the JGit repo, diffed in parallel batches.
+            Map<String, DiffStat> persisted = readPersistedDiffStats(project);
+            Set<String> unreadable = new HashSet<>();
+            Map<String, List<DraftFile>> batch = new LinkedHashMap<>();
             for (DraftSummary summary : summaries) {
                 String cacheKey = diffStatKey(project, summary.headCommit());
-                if (cacheKey != null && !commitDiffStatCache.containsKey(cacheKey)) {
-                    try {
-                        DraftRevision head = store.head(summary.draftId());
-                        filesToDiff.put(cacheKey, head.files());
-                    } catch (Exception ignored) {
-                        commitDiffStatCache.put(cacheKey, new DiffStat(0L, 0L));
-                    }
+                if (cacheKey == null || commitDiffStatCache.containsKey(cacheKey)) continue;
+                DiffStat known = persisted.get(summary.headCommit());
+                if (known != null) {
+                    commitDiffStatCache.put(cacheKey, known);
+                    continue;
+                }
+                try {
+                    batch.put(cacheKey, store.head(summary.draftId()).files());
+                } catch (Exception unreadableHead) {
+                    unreadable.add(summary.headCommit());
+                    commitDiffStatCache.put(cacheKey, new DiffStat(0L, 0L));
+                }
+                if (batch.size() >= DIFF_STAT_BATCH) {
+                    computeDiffStats(batch);
                 }
             }
+            computeDiffStats(batch);
 
-            if (!filesToDiff.isEmpty()) {
-                filesToDiff.entrySet().parallelStream().forEach(entry -> {
-                    commitDiffStatCache.put(entry.getKey(), computeDiffStat(entry.getValue()));
-                });
-            }
-
+            Map<String, DiffStat> current = new LinkedHashMap<>();
             for (DraftSummary summary : summaries) {
                 DraftAuthor author = summary.lastAuthor();
                 String authorSessionId = author != null ? author.sessionId() : null;
@@ -280,6 +306,9 @@ public class DraftsWebService {
                 DiffStat stat = cacheKey != null
                         ? commitDiffStatCache.getOrDefault(cacheKey, new DiffStat(0L, 0L))
                         : new DiffStat(0L, 0L);
+                if (cacheKey != null && !unreadable.contains(summary.headCommit())) {
+                    current.put(summary.headCommit(), stat);
+                }
                 loaded.add(new CachedDraftEntry(
                         summary,
                         authorSessionId,
@@ -289,6 +318,9 @@ public class DraftsWebService {
                         stat.linesRemoved(),
                         appliesByDraftId.getOrDefault(summary.draftId(), 0)
                 ));
+            }
+            if (!current.equals(persisted)) {
+                writePersistedDiffStats(project, current);
             }
         } catch (Exception e) {
             log.warn("Failed reading draft store in {}: {}", project, e.getMessage());
@@ -300,6 +332,65 @@ public class DraftsWebService {
             projectDraftsCache.put(project, new CachedProjectDrafts(fingerprint, immutable));
         }
         return immutable;
+    }
+
+    /** Diffs one batch of draft heads in parallel into the stat cache, then empties the batch. */
+    private void computeDiffStats(Map<String, List<DraftFile>> batch) {
+        if (batch.isEmpty()) return;
+        batch.entrySet().parallelStream()
+                .forEach(entry -> commitDiffStatCache.put(entry.getKey(), computeDiffStat(entry.getValue())));
+        batch.clear();
+    }
+
+    /**
+     * Line stats of a project's draft heads ({@code headCommit -> [added, removed]}), persisted so a
+     * restart re-reads only drafts whose head moved. Computing them inflates every head's base and work
+     * content; on a store with a thousand drafts in loose objects the first listing after each start
+     * took from ten seconds to over a minute. Commits are immutable, so an entry never goes stale; the
+     * file holds only the current heads. It is a cache under {@code .kompile/cache}: {@code /gc} may
+     * delete it and it is rebuilt.
+     */
+    static Path diffStatCacheFile(Path project) {
+        return project.resolve(".kompile").resolve("cache").resolve("drafts").resolve("diff-stats.json");
+    }
+
+    private static Map<String, DiffStat> readPersistedDiffStats(Path project) {
+        Path file = diffStatCacheFile(project);
+        if (!Files.isRegularFile(file)) return Map.of();
+        try {
+            JsonNode root = JSON.readTree(file.toFile());
+            if (root == null || root.path("version").asInt() != DIFF_STAT_CACHE_VERSION) return Map.of();
+            Map<String, DiffStat> stats = new HashMap<>();
+            root.path("stats").fields().forEachRemaining(e -> {
+                JsonNode v = e.getValue();
+                if (v.isArray() && v.size() == 2 && v.get(0).canConvertToLong() && v.get(1).canConvertToLong()) {
+                    stats.put(e.getKey(), new DiffStat(v.get(0).asLong(), v.get(1).asLong()));
+                }
+            });
+            return stats;
+        } catch (IOException | RuntimeException e) {
+            log.debug("Ignoring unreadable draft diff-stat cache {}: {}", file, e.getMessage());
+            return Map.of();
+        }
+    }
+
+    private static void writePersistedDiffStats(Path project, Map<String, DiffStat> stats) {
+        Path file = diffStatCacheFile(project);
+        try {
+            Files.createDirectories(file.getParent());
+            ObjectNode root = JSON.createObjectNode().put("version", DIFF_STAT_CACHE_VERSION);
+            ObjectNode entries = root.putObject("stats");
+            stats.forEach((commit, s) -> entries.putArray(commit).add(s.linesAdded()).add(s.linesRemoved()));
+            Path tmp = Files.createTempFile(file.getParent(), "diff-stats", ".tmp");
+            try {
+                JSON.writeValue(tmp.toFile(), root);
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+        } catch (IOException | RuntimeException e) {
+            log.debug("Could not persist draft diff stats in {}: {}", file, e.getMessage());
+        }
     }
 
     private static DiffStat computeDiffStat(List<DraftFile> files) {
@@ -401,6 +492,11 @@ public class DraftsWebService {
 
     public DraftDetail getDraft(String draftId, String projectDirectory, String commitId)
             throws IOException, DraftException {
+        return getDraft(draftId, projectDirectory, commitId, true);
+    }
+
+    public DraftDetail getDraft(String draftId, String projectDirectory, String commitId, boolean includeFullFiles)
+            throws IOException, DraftException {
         Path project = resolveProjectForDraft(draftId, projectDirectory);
         if (project == null) {
             return null;
@@ -411,31 +507,53 @@ public class DraftsWebService {
                     : store.head(draftId);
             List<DraftRevision> history = store.log(draftId);
             String status = store.status(draftId);
-            List<ApplyRecord> applies = store.applies().stream()
-                    .filter(a -> draftId.equals(a.draftId()))
-                    .toList();
+            List<ApplyEntry> applies = store.applyEntries(draftId);
 
-            List<DraftFileView> fileViews = new ArrayList<>();
-            long totalAdded = 0;
-            long totalRemoved = 0;
-            for (DraftFile f : selected.files()) {
-                String diff = DraftStore.unifiedDiff(f.path(), f.base(), f.work());
-                long added = countLines(diff, '+');
-                long removed = countLines(diff, '-');
-                totalAdded += added;
-                totalRemoved += removed;
-                String changeType = f.isNew() ? "ADDED" : (f.work() == null ? "DELETED" : "MODIFIED");
-                fileViews.add(new DraftFileView(
-                        f.path(),
-                        project.resolve(f.path()).toString(),
-                        changeType,
-                        f.base(),
-                        f.work(),
-                        diff,
-                        added,
-                        removed
-                ));
+            String filesCacheKey = project + ":" + selected.commitId() + ":" + includeFullFiles;
+            CachedDraftFiles cachedFiles = draftFilesCache.get(filesCacheKey);
+            if (cachedFiles == null) {
+                List<DraftFileView> builtViews = new ArrayList<>(selected.files().size());
+                long totalAdded = 0;
+                long totalRemoved = 0;
+                for (DraftFile f : selected.files()) {
+                    String base = f.base();
+                    String work = f.work();
+                    int combinedLen = (base != null ? base.length() : 0) + (work != null ? work.length() : 0);
+                    String diff;
+                    long added;
+                    long removed;
+                    if (combinedLen > DETAIL_MYERS_DIFF_MAX_CHARS) {
+                        diff = "";
+                        long baseLines = countRawLines(base);
+                        long workLines = countRawLines(work);
+                        added = Math.max(0L, workLines - baseLines);
+                        removed = Math.max(0L, baseLines - workLines);
+                    } else {
+                        diff = DraftStore.unifiedDiff(f.path(), base, work);
+                        added = countLines(diff, '+');
+                        removed = countLines(diff, '-');
+                    }
+                    totalAdded += added;
+                    totalRemoved += removed;
+                    String changeType = f.isNew() ? "ADDED" : (work == null ? "DELETED" : "MODIFIED");
+                    boolean sendRaw = includeFullFiles || diff == null || diff.isBlank();
+                    builtViews.add(new DraftFileView(
+                            f.path(),
+                            project.resolve(f.path()).toString(),
+                            changeType,
+                            sendRaw ? base : null,
+                            sendRaw ? work : null,
+                            diff,
+                            added,
+                            removed
+                    ));
+                }
+                cachedFiles = new CachedDraftFiles(List.copyOf(builtViews), totalAdded, totalRemoved);
+                draftFilesCache.put(filesCacheKey, cachedFiles);
             }
+            List<DraftFileView> fileViews = cachedFiles.files();
+            long totalAdded = cachedFiles.totalAdded();
+            long totalRemoved = cachedFiles.totalRemoved();
 
             List<DraftRevisionSummary> revSummaries = history.stream()
                     .map(r -> new DraftRevisionSummary(
@@ -467,16 +585,18 @@ public class DraftsWebService {
                             a.time() != null ? a.time().toString() : null,
                             DraftStore.STATUS_REVERTED.equals(a.status()),
                             a.revertCommit(),
-                            a.changes().stream().map(DraftStore.FileChange::path).toList()
+                            a.paths()
                     ))
                     .toList();
 
+            // Metadata-only projection avoids hydrating megabytes of raw diff bodies into DraftDetail;
+            // the UI only uses linked entries for transcript context anchoring (id, filePath, commitId, timestamp).
             List<DiffIndexEntry> linkedEntries = diffIndexService != null
                     ? diffIndexService.search(null, project.toString(), null, null, null,
-                            null, null, 200, "timestamp", "desc", 0, null, null, draftId, null)
+                            null, null, 200, "timestamp", "desc", 0, null, null, draftId, null, null, false)
                     : List.of();
 
-            CodeReviewStore.CodeReview review = codeReviewStore.getOrEmpty("draft", draftId);
+            CodeReviewStore.CodeReview review = codeReviewStore.find(List.of(project.toString()), "draft", draftId);
             String detailSessionId = selected.author() != null ? selected.author().sessionId() : null;
 
             return new DraftDetail(

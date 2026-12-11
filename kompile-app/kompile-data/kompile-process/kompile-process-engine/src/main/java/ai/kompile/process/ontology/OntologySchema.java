@@ -49,5 +49,7 @@ public class OntologySchema {
     private List<EntityTypeDefinition> entityTypes;
     private List<RelationshipTypeDefinition> relationshipTypes;
     private List<ValidationRule> globalRules;
+    /** Governed derived metrics / reusable SQL, Cypher, or CEL measure contracts. */
+    private List<MetricDefinition> metrics;
     private Map<String, Object> metadata;
 }

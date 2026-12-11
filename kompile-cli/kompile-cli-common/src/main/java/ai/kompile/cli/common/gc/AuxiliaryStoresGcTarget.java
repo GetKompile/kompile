@@ -69,8 +69,7 @@ public final class AuxiliaryStoresGcTarget implements GcTarget {
     @Override public GcResult run(GcOptions options, boolean dryRun) throws IOException {
         Path home = options.getKompileHome().toAbsolutePath().normalize();
         Path conversations = options.conversationsDirectory().toAbsolutePath().normalize();
-        Path working = options.getWorkingDirectory() == null ? null
-                : options.getWorkingDirectory().toAbsolutePath().normalize();
+        List<Path> projects = options.projectRoots();
         long auxAgeDays = options.getAuxMaxAgeDays();
         int keepBackups = options.getMemoryBackupsKeep();
 
@@ -133,8 +132,8 @@ public final class AuxiliaryStoresGcTarget implements GcTarget {
 
         // 6. memory-backups/ (global and project), keep newest memoryBackupsKeep snapshots
         collectBackupPruning(home.resolve("memory-backups"), keepBackups, scanned, candidates, candidateBytes);
-        if (working != null) {
-            Path projectBackups = working.resolve(".kompile").resolve("memory-backups");
+        for (Path project : projects) {
+            Path projectBackups = project.resolve(".kompile").resolve("memory-backups");
             if (!projectBackups.equals(home.resolve("memory-backups"))) {
                 collectBackupPruning(projectBackups, keepBackups, scanned, candidates, candidateBytes);
             }
@@ -144,8 +143,8 @@ public final class AuxiliaryStoresGcTarget implements GcTarget {
         collectLibBackupPruning(home.resolve("backups").resolve("lib"), options.getLibBackupsKeep(),
                 scanned, candidates, candidateBytes);
 
-        // 7. <project>/.kompile/enforcer-archive/<session> (> 7d)
-        if (working != null) {
+        // 7. <project>/.kompile/enforcer-archive/<session> (> 7d), for every project root in scope
+        for (Path working : projects) {
             for (Path entry : list(working.resolve(".kompile").resolve("enforcer-archive"))) {
                 if (Files.isSymbolicLink(entry)) continue;
                 String id = entry.getFileName().toString();
