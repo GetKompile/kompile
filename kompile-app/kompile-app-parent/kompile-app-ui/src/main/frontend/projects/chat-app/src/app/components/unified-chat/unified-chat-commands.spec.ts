@@ -946,7 +946,7 @@ describe('UnifiedChat session configuration modal', () => {
       .map(item => item.command);
     expect(new Set(all).size).toBe(all.length);
     const pro = ['/processes', '/process-output', '/process-status', '/process-kill', '/process-monitors',
-      '/progress-reports', '/progress-reports-subagents'];
+      '/progress-reports', '/progress-reports-subagents', '/process-logs'];
     typeInput('/');
     expect(offered()).toEqual(all);
     typeInput('/pro');

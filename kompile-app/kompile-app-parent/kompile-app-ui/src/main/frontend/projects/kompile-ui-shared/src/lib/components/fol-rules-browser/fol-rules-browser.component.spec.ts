@@ -18,6 +18,8 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
 import { of, throwError } from 'rxjs';
 import { MatSnackBar } from '@angular/material/snack-bar';
+import { provideHttpClient } from '@angular/common/http';
+import { provideHttpClientTesting } from '@angular/common/http/testing';
 
 import { FolRulesBrowserComponent } from './fol-rules-browser.component';
 import { GraphFolRulesService, RuleDto } from '../../services/graph-fol-rules.service';
@@ -69,7 +71,10 @@ describe('FolRulesBrowserComponent', () => {
     await TestBed.configureTestingModule({
       imports: [FolRulesBrowserComponent, NoopAnimationsModule],
       providers: [
-        { provide: GraphFolRulesService, useValue: rulesSpy }
+        { provide: GraphFolRulesService, useValue: rulesSpy },
+        // KbGroundingService (injected by the component) needs an HttpClient; requests stay pending.
+        provideHttpClient(),
+        provideHttpClientTesting()
       ]
     })
     .overrideProvider(MatSnackBar, { useValue: snackBarSpy })

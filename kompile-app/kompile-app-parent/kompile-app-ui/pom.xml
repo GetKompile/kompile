@@ -58,6 +58,15 @@
             binding would silently ignore -DskipTests instead of honouring it.
         -->
         <skipTests>false</skipTests>
+        <!--
+            Temp directory for the Karma browser. Chrome binds its process-singleton Unix socket
+            at $TMPDIR/.com.google.Chrome.XXXXXX/SingletonSocket, and a socket path must fit in
+            sun_path (108 bytes). Kompile sessions export TMPDIR=~/.kompile/conversations/<uuid>/tmp
+            (80 chars on a short home), which leaves no room: official Chrome builds then die with
+            SIGTRAP (a CHECK with its message stripped) and Karma reports only
+            "Cannot start ChromeHeadless" with empty stdout/stderr. Override with -Dkarma.tmpdir=...
+        -->
+        <karma.tmpdir>/tmp</karma.tmpdir>
     </properties>
 
     <build>
@@ -275,6 +284,9 @@
                                 <configuration>
                                     <workingDirectory>src/main/frontend</workingDirectory>
                                     <arguments>run test</arguments>
+                                    <environmentVariables>
+                                        <TMPDIR>${karma.tmpdir}</TMPDIR>
+                                    </environmentVariables>
                                     <skip>${skipTests}</skip>
                                 </configuration>
                             </execution>

@@ -16,7 +16,7 @@
 
 import { Component, OnInit, OnDestroy, Output, EventEmitter } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { HttpClient, HttpClientModule } from '@angular/common/http';
+import { HttpClient } from '@angular/common/http';
 import { interval, Subscription } from 'rxjs';
 import { BaseService } from '../../services/base.service';
 
@@ -45,7 +45,7 @@ export interface IndexStatus {
 @Component({
   selector: 'app-index-status-banner',
   standalone: true,
-  imports: [CommonModule, HttpClientModule],
+  imports: [CommonModule],
   template: `
     <!-- Prominent warning banner when no index is loaded -->
     <div *ngIf="showBanner && status" class="index-status-banner" [class.warning]="!status.anyIndexLoaded" [class.info]="status.anyIndexLoaded && hasWarning">

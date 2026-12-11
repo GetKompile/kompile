@@ -7,6 +7,7 @@ import { HttpClientTestingModule, HttpTestingController } from '@angular/common/
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { MAT_DIALOG_DATA, MatDialogRef } from '@angular/material/dialog';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
+import { backendUrl } from '@shared/services/base.service';
 import { CliAuthDialogComponent } from './cli-auth-dialog.component';
 
 describe('CliAuthDialogComponent', () => {
@@ -132,7 +133,7 @@ describe('CliAuthDialogComponent', () => {
     component = fixture.componentInstance;
     http = TestBed.inject(HttpTestingController);
     fixture.detectChanges();
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status').flush(statusPayload);
     fixture.detectChanges();
   });
 
@@ -151,7 +152,7 @@ describe('CliAuthDialogComponent', () => {
     component.clientSecretInput = 'reddit-secret';
     component.saveClientRegistration();
 
-    const saveReq = http.expectOne('/api/agents/chat/auth/client');
+    const saveReq = http.expectOne(backendUrl + '/agents/chat/auth/client');
     expect(saveReq.request.method).toBe('POST');
     expect(saveReq.request.body).toEqual({
       provider: 'reddit',
@@ -160,7 +161,7 @@ describe('CliAuthDialogComponent', () => {
       tenantId: null
     });
     saveReq.flush({ ok: true, message: 'Saved OAuth application registration for reddit.' });
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status').flush(statusPayload);
     expect(component.changed).toBeTrue();
   });
 
@@ -168,7 +169,7 @@ describe('CliAuthDialogComponent', () => {
     component.setTab('obsidian');
     fixture.detectChanges();
 
-    const cfgReq = http.expectOne('/api/agents/chat/integrations/sync-config');
+    const cfgReq = http.expectOne(backendUrl + '/agents/chat/integrations/sync-config');
     expect(cfgReq.request.method).toBe('GET');
     cfgReq.flush({
       obsidianEnabled: true,
@@ -182,7 +183,7 @@ describe('CliAuthDialogComponent', () => {
 
     component.noteSyncNotionEnabled = true;
     component.saveNoteSyncConfig();
-    const putReq = http.expectOne('/api/agents/chat/integrations/sync-config');
+    const putReq = http.expectOne(backendUrl + '/agents/chat/integrations/sync-config');
     expect(putReq.request.method).toBe('PUT');
     expect(putReq.request.body.notionEnabled).toBeTrue();
     putReq.flush({
@@ -195,12 +196,12 @@ describe('CliAuthDialogComponent', () => {
 
     component.noteSyncFactSheetId = 4;
     component.loadNoteSyncConnections();
-    const listReq = http.expectOne('/api/agents/chat/integrations/sync-connections?factSheetId=4');
+    const listReq = http.expectOne(backendUrl + '/agents/chat/integrations/sync-connections?factSheetId=4');
     listReq.flush({ ok: true, items: [{ id: 9, provider: 'OBSIDIAN', enabled: true, direction: 'BIDIRECTIONAL' }] });
     expect(component.noteSyncConnections.length).toBe(1);
 
     component.runNoteSyncAction(component.noteSyncConnections[0], 'pull');
-    const pullReq = http.expectOne('/api/agents/chat/integrations/sync-connections/9/pull');
+    const pullReq = http.expectOne(backendUrl + '/agents/chat/integrations/sync-connections/9/pull');
     expect(pullReq.request.method).toBe('POST');
     pullReq.flush({ ok: true });
     expect(component.notice).toContain('pull succeeded');
@@ -208,19 +209,19 @@ describe('CliAuthDialogComponent', () => {
 
   it('handles offline Crawl Manager NoteSync gracefully and saves local Obsidian vault profiles', () => {
     component.setTab('obsidian');
-    http.expectOne('/api/agents/chat/integrations/sync-config').error(new ProgressEvent('error'), { status: 503 });
+    http.expectOne(backendUrl + '/agents/chat/integrations/sync-config').error(new ProgressEvent('error'), { status: 503 });
     expect(component.noteSyncReachable).toBeFalse();
 
     component.obsName = 'personal';
     component.obsVaultPath = '/notes/personal';
     component.saveObsidianVault();
 
-    const saveReq = http.expectOne('/api/agents/chat/auth/obsidian');
+    const saveReq = http.expectOne(backendUrl + '/agents/chat/auth/obsidian');
     expect(saveReq.request.method).toBe('POST');
     expect(saveReq.request.body.name).toBe('personal');
     expect(saveReq.request.body.vaultPath).toBe('/notes/personal');
     saveReq.flush({ ok: true, message: 'Saved Obsidian vault.' });
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status').flush(statusPayload);
   });
 
   it('saves and removes named ERP connections on the ERP tab', () => {
@@ -232,19 +233,19 @@ describe('CliAuthDialogComponent', () => {
     component.erpSecret = 'secret-pass';
     component.saveErpConnection();
 
-    const saveReq = http.expectOne('/api/agents/chat/auth/erp');
+    const saveReq = http.expectOne(backendUrl + '/agents/chat/auth/erp');
     expect(saveReq.request.method).toBe('POST');
     expect(saveReq.request.body.sourceType).toBe('ODATA');
     expect(saveReq.request.body.name).toBe('qa-odata');
     saveReq.flush({ ok: true });
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status').flush(statusPayload);
 
     component.removeErpConnection(component.erpConnections[0]);
-    const removeReq = http.expectOne('/api/agents/chat/auth/erp/remove');
+    const removeReq = http.expectOne(backendUrl + '/agents/chat/auth/erp/remove');
     expect(removeReq.request.method).toBe('POST');
     expect(removeReq.request.body).toEqual({ sourceType: 'ODATA', name: 'prod-odata' });
     removeReq.flush({ ok: true, removed: true });
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status').flush(statusPayload);
   });
 
   it('detects missing vs installed 3rd-party harnesses and supports install, update, and uninstall', () => {
@@ -262,7 +263,7 @@ describe('CliAuthDialogComponent', () => {
 
     // Install missing harness (gemini)
     component.installHarness(component.harnesses[1], false);
-    const installReq = http.expectOne('/api/agents/chat/auth/harnesses/install');
+    const installReq = http.expectOne(backendUrl + '/agents/chat/auth/harnesses/install');
     expect(installReq.request.method).toBe('POST');
     expect(installReq.request.body).toEqual({ harness: 'gemini', force: false });
     installReq.flush({
@@ -273,31 +274,31 @@ describe('CliAuthDialogComponent', () => {
       message: 'Installed Gemini under ~/.kompile/harnesses/gemini-cli.',
       output: ['Installing Gemini...']
     });
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status').flush(statusPayload);
     expect(component.harnessOutput['gemini']).toEqual(['Installing Gemini...']);
     expect(component.changed).toBeTrue();
 
     // Update installed harness (claude)
     component.updateHarness(component.harnesses[0]);
-    const updateReq = http.expectOne('/api/agents/chat/auth/harnesses/update');
+    const updateReq = http.expectOne(backendUrl + '/agents/chat/auth/harnesses/update');
     expect(updateReq.request.method).toBe('POST');
     expect(updateReq.request.body).toEqual({ harness: 'claude' });
     updateReq.flush({ ok: true, harness: 'claude', updated: true, message: 'Updated Claude Code.' });
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status').flush(statusPayload);
 
     // Uninstall Kompile-managed harness (claude)
     component.uninstallHarness(component.harnesses[0]);
-    const uninstallReq = http.expectOne('/api/agents/chat/auth/harnesses/uninstall');
+    const uninstallReq = http.expectOne(backendUrl + '/agents/chat/auth/harnesses/uninstall');
     expect(uninstallReq.request.method).toBe('POST');
     expect(uninstallReq.request.body).toEqual({ harness: 'claude' });
     uninstallReq.flush({ ok: true, harness: 'claude', installed: false, message: 'Removed Kompile-managed Claude Code.' });
-    http.expectOne('/api/agents/chat/auth/status').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status').flush(statusPayload);
 
     // Save and reset custom vendor install/chat paths
     component.vendorBinaryInputs['claude-code'] = 'C:\\tools\\claude.exe';
     component.vendorDataInputs['claude-code'] = 'C:\\Users\\me\\.claude';
     component.saveVendorPaths('claude-code', 'Claude Code');
-    const pathSaveReq = http.expectOne('/api/agents/chat/auth/harnesses/paths');
+    const pathSaveReq = http.expectOne(backendUrl + '/agents/chat/auth/harnesses/paths');
     expect(pathSaveReq.request.method).toBe('POST');
     expect(pathSaveReq.request.body).toEqual({
       vendor: 'claude-code',
@@ -306,12 +307,12 @@ describe('CliAuthDialogComponent', () => {
       reset: false
     });
     pathSaveReq.flush({ ok: true, vendor: 'claude-code', message: 'Saved custom paths for claude-code.' });
-    http.expectOne('/api/agents/chat/auth/status?refresh=true').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status?refresh=true').flush(statusPayload);
 
     component.resetVendorPaths('claude-code', 'Claude Code');
-    const pathResetReq = http.expectOne('/api/agents/chat/auth/harnesses/paths');
+    const pathResetReq = http.expectOne(backendUrl + '/agents/chat/auth/harnesses/paths');
     expect(pathResetReq.request.body.reset).toBeTrue();
     pathResetReq.flush({ ok: true, vendor: 'claude-code', reset: true });
-    http.expectOne('/api/agents/chat/auth/status?refresh=true').flush(statusPayload);
+    http.expectOne(backendUrl + '/agents/chat/auth/status?refresh=true').flush(statusPayload);
   });
 });

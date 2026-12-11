@@ -17,6 +17,8 @@ import { GraphOntologyPanelComponent } from './graph-ontology-panel.component';
 import { GraphOntologyService, GraphConformanceReport, OwlReasoningStatus } from '../../services/graph-ontology.service';
 import { ProcessEngineService, OntologySchema } from '../../services/process-engine.service';
 import { MatSnackBar } from '@angular/material/snack-bar';
+import { provideHttpClient } from '@angular/common/http';
+import { provideHttpClientTesting } from '@angular/common/http/testing';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -145,6 +147,9 @@ describe('GraphOntologyPanelComponent', () => {
         { provide: GraphOntologyService, useValue: ontologyServiceSpy },
         { provide: ProcessEngineService,  useValue: processEngineSpy  },
         { provide: MatSnackBar,           useValue: snackBarSpy       },
+        // KgraphActivationService (injected by the component) needs an HttpClient; requests stay pending.
+        provideHttpClient(),
+        provideHttpClientTesting(),
       ],
       schemas: [NO_ERRORS_SCHEMA],
     })
@@ -478,7 +483,8 @@ describe('GraphOntologyPanelComponent', () => {
       expect(component.filteredEntailmentTraces.length).toBe(3);
       expect(component.countTracesByKind('FUZZY_TYPE')).toBe(1);
 
-      component.entailmentFilter = 'INFERRED_RELATION';
+      // Filtered traces are a stored slice rebuilt by the setter (no allocating template getter).
+      component.setEntailmentFilter('INFERRED_RELATION');
       expect(component.filteredEntailmentTraces.length).toBe(1);
       expect(component.filteredEntailmentTraces[0].ruleId).toBe('prp-trp');
 
@@ -519,6 +525,8 @@ describe('GraphOntologyPanelComponent', () => {
     it('saves a derived draft and activates it on the current graph in one click', fakeAsync(() => {
       component.factSheetId = 7;
       component.derivedDraft = { name: 'Derived Schema', entityTypes: [{ name: 'Vendor', fields: [] }] };
+      // Activation reloads conformance; once bound, the server reports the new schema.
+      ontologyServiceSpy.conformance.and.returnValue(of(makeReport({ ontologyId: 'ont-new' })));
 
       component.saveDraft(true);
       tick();

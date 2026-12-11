@@ -23,7 +23,6 @@ import {
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { HttpClientModule } from '@angular/common/http';
 import { Subject } from 'rxjs';
 import { takeUntil } from 'rxjs/operators';
 import { CodeGraphService } from '@shared/services/code-graph.service';
@@ -35,7 +34,7 @@ export type ActiveTab = 'build' | 'search' | 'directories' | 'stats' | 'visualiz
 @Component({
   selector: 'app-code-graph-builder',
   standalone: true,
-  imports: [CommonModule, FormsModule, HttpClientModule, GraphCanvasComponent],
+  imports: [CommonModule, FormsModule, GraphCanvasComponent],
   templateUrl: './code-graph-builder.component.html',
   styleUrls: ['./code-graph-builder.component.css'],
   changeDetection: ChangeDetectionStrategy.OnPush

@@ -16,7 +16,7 @@
 
 import { Component, OnInit, OnDestroy, Output, EventEmitter } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { HttpClient, HttpClientModule } from '@angular/common/http';
+import { HttpClient } from '@angular/common/http';
 import { interval, Subscription } from 'rxjs';
 import { catchError } from 'rxjs/operators';
 import { of } from 'rxjs';
@@ -52,7 +52,7 @@ export interface SetupStatus {
 @Component({
   selector: 'app-setup-wizard',
   standalone: true,
-  imports: [CommonModule, HttpClientModule],
+  imports: [CommonModule],
   template: `
     <div class="wizard-overlay" *ngIf="visible && status && !status.setupComplete">
       <div class="wizard-container">
