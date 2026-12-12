@@ -5584,16 +5584,35 @@ public class DirectLlmClient implements AutoCloseable {
         if (binding == null) {
             String explicitUrl = config.getBaseUrl();
             if (explicitUrl != null && !explicitUrl.isBlank()) {
-                // Explicit, caller-owned endpoints retain their existing lifecycle.
-                return sendKompileServing(explicitUrl, request);
+                try {
+                    return sendKompileServing(explicitUrl, request);
+                } catch (java.net.ConnectException disconnected) {
+                    // A managed persistent local server may have exited after idle timeout or
+                    // crashed between tool rounds; transparently re-acquire and retry once.
+                    if (!config.isLocalServingManagedUrl()
+                            || !ai.kompile.cli.main.models.LocalModelManagerService.isPersistentServingEnabled()) {
+                        throw disconnected;
+                    }
+                    URI fresh = ai.kompile.cli.main.models.LocalModelManagerService.ensureWarmServer(
+                            KompileHome.homeDirectory().toPath(), config, 180);
+                    config.setManagedLocalServingUrl(fresh.toString());
+                    return sendKompileServing(fresh.toString(), request);
+                }
             }
             // No binding or URL yet (e.g. mid-session switch onto kompile-local or a direct
-            // headless caller): reuse a running persistent local server if one serves this model,
-            // otherwise acquire from the shared LocalServingRuntimePool and attach the binding.
+            // headless caller): reuse or start a persistent local server when enabled, otherwise
+            // acquire from the in-process LocalServingRuntimePool and attach the binding.
+            Path kompileHome = KompileHome.homeDirectory().toPath();
+            if (ai.kompile.cli.main.models.LocalModelManagerService.isPersistentServingEnabled()) {
+                URI endpoint = ai.kompile.cli.main.models.LocalModelManagerService.ensureWarmServer(
+                        kompileHome, config, 180);
+                config.setManagedLocalServingUrl(endpoint.toString());
+                return sendKompileServing(endpoint.toString(), request);
+            }
             URI running = ai.kompile.cli.main.models.LocalModelManagerService.resolveRunningEndpoint(
-                    KompileHome.homeDirectory().toPath(), config.getModel());
+                    kompileHome, config);
             if (running != null) {
-                config.setBaseUrl(running.toString());
+                config.setManagedLocalServingUrl(running.toString());
                 return sendKompileServing(running.toString(), request);
             }
             try (LocalServingRuntimePool.Lease runtime =

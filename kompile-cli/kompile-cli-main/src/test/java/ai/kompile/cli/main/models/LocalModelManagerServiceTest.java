@@ -1,0 +1,335 @@
+package ai.kompile.cli.main.models;
+
+import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
+import ai.kompile.cli.main.chat.LocalServingRuntimePool;
+import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.DirectLlmClient;
+import ai.kompile.cli.main.chat.exec.ChatSessionStateStore;
+import ai.kompile.cli.main.chat.exec.HeadlessAgentRunner;
+import ai.kompile.cli.main.chat.exec.HeadlessRunEvent;
+import ai.kompile.cli.main.chat.exec.WebChatInput;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
+import ai.kompile.cli.common.util.JsonUtils;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@TemporaryUserHome
+class LocalModelManagerServiceTest {
+
+    private final List<HttpServer> startedServers = new ArrayList<>();
+
+    @AfterEach
+    void cleanup() {
+        LocalModelManagerService.resetForTests();
+        for (HttpServer server : startedServers) {
+            server.stop(0);
+        }
+        startedServers.clear();
+    }
+
+    @Test
+    void probeRecognizesStandaloneStatusAndHealthAndRejectsUnloadedModel() throws Exception {
+        AtomicBoolean loaded = new AtomicBoolean(true);
+        HttpServer statusOnly = startFakeServingServer("Qwen2.5-0.5B-Instruct", loaded, false);
+        String statusUrl = "http://127.0.0.1:" + statusOnly.getAddress().getPort();
+
+        assertTrue(LocalModelManagerService.probeHttpHealthy(statusUrl));
+        LocalModelManagerService.RunningServer srv = new LocalModelManagerService.RunningServer(
+                "Qwen2.5-0.5B-Instruct", -1L, "127.0.0.1", statusOnly.getAddress().getPort(),
+                statusUrl, LocalModelManagerService.MODE_AUTO_SERVING, "2026-12-12T00:00:00Z", "");
+        assertTrue(LocalModelManagerService.probeServingEndpointHealthy(srv));
+
+        loaded.set(false);
+        assertFalse(LocalModelManagerService.probeServingEndpointHealthy(srv),
+                "an unloaded /api/llm/status server must not be treated as ready");
+
+        HttpServer healthOnly = startFakeServingServer("Qwen2.5-0.5B-Instruct", new AtomicBoolean(true), true);
+        String healthUrl = "http://127.0.0.1:" + healthOnly.getAddress().getPort();
+        assertTrue(LocalModelManagerService.probeHttpHealthy(healthUrl));
+    }
+
+    @Test
+    void ensureWarmServerReusesResidentSubprocessAcrossTurnsAndEnablesPrefixCache(@TempDir Path tempDir)
+            throws Exception {
+        Path home = tempDir.resolve("kompile-home");
+        List<Map<String, Object>> launchOptions = new CopyOnWriteArrayList<>();
+        AtomicInteger launches = new AtomicInteger();
+
+        LocalModelManagerService.setDetachedStarterForTests((config, timeoutSeconds, opts) -> {
+            launches.incrementAndGet();
+            launchOptions.add(Map.copyOf(opts));
+            HttpServer server;
+            try {
+                server = startFakeServingServer(config.getModel(), new AtomicBoolean(true), false);
+            } catch (IOException e) {
+                throw new KompileLocalServingBootstrap.BootstrapException(e.getMessage(), e);
+            }
+            URI baseUrl = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            Path modelFile = tempDir.resolve(config.getModel() + ".sdz");
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), modelFile, null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(tempDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        ChatConfig turn1 = new ChatConfig("kompile-local", null, "Qwen2.5-0.5B-Instruct", null);
+        URI first = LocalModelManagerService.ensureWarmServer(home, turn1, 60);
+        assertEquals(1, launches.get());
+        assertEquals(Boolean.TRUE, launchOptions.get(0).get("detached"));
+        assertEquals(Boolean.TRUE, launchOptions.get(0).get("prefixCacheEnabled"));
+        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES,
+                launchOptions.get(0).get("prefixCacheMaxBytes"));
+        assertTrue(((Number) launchOptions.get(0).get("idleShutdownMs")).longValue() > 0L);
+
+        // Turn 2 (simulating a brand-new web harness CLI process) reuses the exact same warm server.
+        ChatConfig turn2 = new ChatConfig("kompile-local", null, "qwen2.5-0.5b-instruct", null);
+        URI second = LocalModelManagerService.ensureWarmServer(home, turn2, 60);
+        assertEquals(first, second);
+        assertEquals(1, launches.get(), "second turn must reuse the warm serving subprocess");
+
+        // Null/blank model defaults to DEFAULT_MODEL and also resolves the warm server.
+        URI defaultResolved = LocalModelManagerService.resolveRunningEndpoint(home, (String) null);
+        assertEquals(first, defaultResolved);
+
+        // Switching to a different model launches a replacement and updates servers.json.
+        ChatConfig modelB = new ChatConfig("kompile-local", null, "Qwen2.5-1.5B-Instruct", null);
+        URI third = LocalModelManagerService.ensureWarmServer(home, modelB, 60);
+        assertNotEquals(first, third);
+        assertEquals(2, launches.get());
+        List<LocalModelManagerService.RunningServer> recorded = LocalModelManagerService.loadAndPruneServers(home);
+        assertEquals(1, recorded.size(), "auto-managed capacity=1 must evict prior auto model entry");
+        assertEquals("Qwen2.5-1.5B-Instruct", recorded.get(0).modelId());
+    }
+
+    @Test
+    void startServerEnablesPrefixCacheAndReusesAlreadyRunningServer(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("kompile-home");
+        List<Map<String, Object>> launchOptions = new CopyOnWriteArrayList<>();
+        AtomicInteger launches = new AtomicInteger();
+
+        LocalModelManagerService.setDetachedStarterForTests((config, timeoutSeconds, opts) -> {
+            launches.incrementAndGet();
+            launchOptions.add(Map.copyOf(opts));
+            HttpServer server;
+            try {
+                server = startFakeServingServer(config.getModel(), new AtomicBoolean(true), false);
+            } catch (IOException e) {
+                throw new KompileLocalServingBootstrap.BootstrapException(e.getMessage(), e);
+            }
+            URI baseUrl = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), tempDir.resolve("m.sdz"), null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(tempDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        var first = LocalModelManagerService.startServer(
+                home, tempDir, "Qwen2.5-0.5B-Instruct", "127.0.0.1", null, false, 60);
+        assertTrue(first.path("ok").asBoolean());
+        assertFalse(first.path("alreadyRunning").asBoolean(false));
+        assertEquals(1, launches.get());
+        assertEquals(Boolean.TRUE, launchOptions.get(0).get("prefixCacheEnabled"));
+
+        var second = LocalModelManagerService.startServer(
+                home, tempDir, "Qwen2.5-0.5B-Instruct", "127.0.0.1", null, false, 60);
+        assertTrue(second.path("ok").asBoolean());
+        assertTrue(second.path("alreadyRunning").asBoolean(false),
+                "second startServer must detect live standalone server via /api/llm/status or /health");
+        assertEquals(1, launches.get());
+    }
+
+    @Test
+    void headlessWebChatReusesWarmServerAcrossMultipleTurnsAndHandlesModelSwitch(@TempDir Path workDir)
+            throws Exception {
+        AtomicInteger launches = new AtomicInteger();
+        AtomicInteger modelACalls = new AtomicInteger();
+        AtomicInteger modelBCalls = new AtomicInteger();
+        AtomicInteger titleRequests = new AtomicInteger();
+
+        LocalModelManagerService.setDetachedStarterForTests((config, timeoutSeconds, opts) -> {
+            launches.incrementAndGet();
+            AtomicInteger counter = "Model-B".equals(config.getModel()) ? modelBCalls : modelACalls;
+            HttpServer server;
+            try {
+                server = startFakeChatServer(config.getModel(), counter, titleRequests);
+            } catch (IOException e) {
+                throw new KompileLocalServingBootstrap.BootstrapException(e.getMessage(), e);
+            }
+            URI baseUrl = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), workDir.resolve(config.getModel() + ".sdz"), null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(workDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        ChatSessionStateStore stateStore = new ChatSessionStateStore(workDir.resolve("session-state"));
+        stateStore.updateModel("web-sess-1", workDir, "Model-A");
+
+        // Turn 1: cold start for Model-A.
+        ChatConfig cfg1 = new ChatConfig("kompile-local", null, "Model-A", null);
+        List<HeadlessRunEvent> events1 = new ArrayList<>();
+        HeadlessAgentRunner.Result res1 = new HeadlessAgentRunner().run(new HeadlessAgentRunner.Options(
+                "Hello 1", "web-sess-1", false, null, null,
+                HeadlessAgentRunner.OutputMode.JSON, workDir, 30_000L, null, null,
+                null, events1::add, cfg1, null, false, false, null, true,
+                List.of(), new WebChatInput(WebChatInput.VERSION, "Hello 1", "", "web-sess-1"), stateStore));
+        assertEquals(0, res1.exitCode());
+        assertEquals(1, launches.get());
+        assertEquals(1, modelACalls.get());
+
+        // Turn 2 (fresh HeadlessAgentRunner + fresh ChatConfig, as a new web-harness CLI process does):
+        // must reuse Model-A's warm server with ZERO extra launches.
+        ChatConfig cfg2 = new ChatConfig("kompile-local", null, "Model-A", null);
+        List<HeadlessRunEvent> events2 = new ArrayList<>();
+        HeadlessAgentRunner.Result res2 = new HeadlessAgentRunner().run(new HeadlessAgentRunner.Options(
+                "Hello 2", "web-sess-1", true, null, null,
+                HeadlessAgentRunner.OutputMode.JSON, workDir, 30_000L, null, null,
+                null, events2::add, cfg2, null, false, false, null, true,
+                List.of(), new WebChatInput(WebChatInput.VERSION, "Hello 2", "", "web-sess-1"), stateStore));
+        assertEquals(0, res2.exitCode());
+        assertEquals(1, launches.get(), "Turn 2 must reuse warm server instead of reloading model");
+        assertEquals(2, modelACalls.get());
+
+        // Turn 3: user switches session model to Model-B; even if cfg3 inherited Model-A's URL,
+        // HeadlessAgentRunner drops the stale URL and routes to Model-B.
+        stateStore.updateModel("web-sess-1", workDir, "Model-B");
+        ChatConfig cfg3 = new ChatConfig("kompile-local", null, "Model-A", cfg2.getBaseUrl());
+        List<HeadlessRunEvent> events3 = new ArrayList<>();
+        HeadlessAgentRunner.Result res3 = new HeadlessAgentRunner().run(new HeadlessAgentRunner.Options(
+                "Hello 3", "web-sess-1", true, null, null,
+                HeadlessAgentRunner.OutputMode.JSON, workDir, 30_000L, null, null,
+                null, events3::add, cfg3, null, false, false, null, true,
+                List.of(), new WebChatInput(WebChatInput.VERSION, "Hello 3", "", "web-sess-1"), stateStore));
+        assertEquals(0, res3.exitCode());
+        assertEquals(2, launches.get());
+        assertEquals(1, modelBCalls.get(), "Model switch must hit Model-B, not stale Model-A server");
+        assertEquals(0, titleRequests.get(),
+                "kompile-local must not issue a competing ChatTitleGenerator request on the single-tenant runner");
+    }
+
+    @Test
+    void directLlmClientReconnectsWhenManagedPersistentServerExits(@TempDir Path tempDir) throws Exception {
+        AtomicInteger launches = new AtomicInteger();
+        List<HttpServer> spawned = new ArrayList<>();
+
+        LocalModelManagerService.setDetachedStarterForTests((config, timeoutSeconds, opts) -> {
+            int n = launches.incrementAndGet();
+            HttpServer server;
+            try {
+                server = startFakeChatServer(config.getModel() + "#" + n, new AtomicInteger(), new AtomicInteger());
+            } catch (IOException e) {
+                throw new KompileLocalServingBootstrap.BootstrapException(e.getMessage(), e);
+            }
+            spawned.add(server);
+            URI baseUrl = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), tempDir.resolve("m.sdz"), null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(tempDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        Path home = KompileHome.homeDirectory().toPath();
+        ChatConfig config = new ChatConfig("kompile-local", null, "Qwen2.5-0.5B-Instruct", null);
+        URI first = LocalModelManagerService.ensureWarmServer(home, config, 60);
+        config.setManagedLocalServingUrl(first.toString());
+
+        // Simulate idle auto-shutdown of the first serving subprocess before the next request.
+        spawned.get(0).stop(0);
+
+        try (DirectLlmClient client = new DirectLlmClient(config, JsonUtils.standardMapper())) {
+            DirectLlmClient.StreamResult res = client.streamChat("hi after idle", "sys", null, null);
+            assertFalse(res.failed, "reconnect should succeed: " + res.failureMessage);
+            assertEquals("reply-from-Qwen2.5-0.5B-Instruct#2", res.text);
+        }
+        assertEquals(2, launches.get());
+        assertNotEquals(first.toString(), config.getBaseUrl());
+        assertTrue(config.isLocalServingManagedUrl());
+    }
+
+    private HttpServer startFakeServingServer(String modelId, AtomicBoolean loaded, boolean healthOnly)
+            throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        if (healthOnly) {
+            server.createContext("/health", exchange -> {
+                byte[] body = "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+                exchange.close();
+            });
+        } else {
+            server.createContext("/api/llm/status", exchange -> {
+                byte[] body = ("{\"loaded\":" + loaded.get() + ",\"modelId\":\"" + modelId + "\"}")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+                exchange.close();
+            });
+        }
+        server.start();
+        startedServers.add(server);
+        return server;
+    }
+
+    private HttpServer startFakeChatServer(String modelId, AtomicInteger callCount, AtomicInteger titleRequests)
+            throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/health", exchange -> {
+            byte[] body = "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.createContext("/api/llm/status", exchange -> {
+            byte[] body = ("{\"loaded\":true,\"modelId\":\"" + modelId + "\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.createContext("/api/llm/chat", exchange -> {
+            callCount.incrementAndGet();
+            String requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (requestBody.contains("Generate a concise, specific chat title")) {
+                titleRequests.incrementAndGet();
+            }
+            byte[] body = ("{\"rawText\":\"reply-from-" + modelId + "\",\"content\":\"reply-from-" + modelId
+                    + "\",\"toolCalls\":[],\"parseErrors\":[],\"finishReason\":\"completed\"}")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        startedServers.add(server);
+        return server;
+    }
+}

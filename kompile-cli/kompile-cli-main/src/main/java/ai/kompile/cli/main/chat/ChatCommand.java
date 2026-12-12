@@ -1312,20 +1312,40 @@ public class ChatCommand implements Callable<Integer> {
                     config, serverUrl, isResume, resolvedRole, prompt, outputMode);
         }
 
-        if (config.isKompileLocalServing()) {
-            LocalServingRuntimePool.Lease acquired = null;
-            String startupError = null;
-            PrintStream previousOut = redirectStartupOutput(outputMode);
-            try {
-                acquired = LocalServingRuntimePool.acquire(config, startupTimeoutSeconds);
-            } catch (KompileLocalServingBootstrap.BootstrapException e) {
-                startupError = "Could not start Kompile local serving: " + e.getMessage();
-            } finally {
-                restoreStartupOutput(previousOut);
-            }
-            if (startupError != null) return headlessError(startupError, 1);
-            try (LocalServingRuntimePool.Lease runtime = acquired) {
-                runtime.applyTo(config);
+        // Web-json turns resolve their session-persisted /model and provider inside
+        // HeadlessAgentRunner first; do not eagerly launch a serving subprocess for the
+        // workspace default model here before the session override is applied.
+        if (config.isKompileLocalServing() && webInput == null) {
+            if (ai.kompile.cli.main.models.LocalModelManagerService.isPersistentServingEnabled()) {
+                String startupError = null;
+                PrintStream previousOut = redirectStartupOutput(outputMode);
+                try {
+                    java.net.URI endpoint = ai.kompile.cli.main.models.LocalModelManagerService
+                            .ensureWarmServer(
+                                    ai.kompile.cli.common.KompileHome.homeDirectory().toPath(),
+                                    config, startupTimeoutSeconds);
+                    config.setManagedLocalServingUrl(endpoint.toString());
+                } catch (KompileLocalServingBootstrap.BootstrapException e) {
+                    startupError = "Could not start Kompile local serving: " + e.getMessage();
+                } finally {
+                    restoreStartupOutput(previousOut);
+                }
+                if (startupError != null) return headlessError(startupError, 1);
+            } else {
+                LocalServingRuntimePool.Lease acquired = null;
+                String startupError = null;
+                PrintStream previousOut = redirectStartupOutput(outputMode);
+                try {
+                    acquired = LocalServingRuntimePool.acquire(config, startupTimeoutSeconds);
+                } catch (KompileLocalServingBootstrap.BootstrapException e) {
+                    startupError = "Could not start Kompile local serving: " + e.getMessage();
+                } finally {
+                    restoreStartupOutput(previousOut);
+                }
+                if (startupError != null) return headlessError(startupError, 1);
+                try (LocalServingRuntimePool.Lease runtime = acquired) {
+                    runtime.applyTo(config);
+                }
             }
             return runHeadlessTurn(
                     config, null, isResume, resolvedRole, prompt, outputMode);
@@ -1872,10 +1892,20 @@ public class ChatCommand implements Callable<Integer> {
      */
     private int runKompileLocalServingMode(
             ChatConfig config, boolean isResume, String assignedRole) {
-        try (LocalServingRuntimePool.Lease runtime =
-                     LocalServingRuntimePool.acquire(
-                             config, startupTimeoutSeconds)) {
-            runtime.applyTo(config);
+        try {
+            if (ai.kompile.cli.main.models.LocalModelManagerService.isPersistentServingEnabled()) {
+                java.net.URI endpoint = ai.kompile.cli.main.models.LocalModelManagerService
+                        .ensureWarmServer(
+                                ai.kompile.cli.common.KompileHome.homeDirectory().toPath(),
+                                config, startupTimeoutSeconds);
+                config.setManagedLocalServingUrl(endpoint.toString());
+            } else {
+                try (LocalServingRuntimePool.Lease runtime =
+                             LocalServingRuntimePool.acquire(
+                                     config, startupTimeoutSeconds)) {
+                    runtime.applyTo(config);
+                }
+            }
         } catch (KompileLocalServingBootstrap.BootstrapException e) {
             System.err.println("Could not start Kompile local serving: "
                     + e.getMessage());

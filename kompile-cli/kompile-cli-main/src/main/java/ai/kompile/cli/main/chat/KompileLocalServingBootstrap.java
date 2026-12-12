@@ -74,13 +74,14 @@ import java.util.regex.Pattern;
  */
 public final class KompileLocalServingBootstrap {
 
-    static final String DEFAULT_MODEL = "Qwen2.5-0.5B-Instruct";
+    public static final String DEFAULT_MODEL = "Qwen2.5-0.5B-Instruct";
     static final String SERVING_EXECUTABLE_PROPERTY = "kompile.model.serving.executable";
     static final String SERVING_EXECUTABLE_ENV = "KOMPILE_MODEL_SERVING_EXECUTABLE";
     static final String SERVING_JAR_PROPERTY = "kompile.model.serving.jar";
     static final String SERVING_JAR_ENV = "KOMPILE_MODEL_SERVING_JAR";
     static final String SERVING_CLASSPATH_PROPERTY = "kompile.model.serving.classpath";
     static final String SERVING_PLACEMENT_PROPERTY = "kompile.model.serving.placement";
+    static final String IDLE_SHUTDOWN_MS_PROPERTY = "kompile.serving.subprocess.idle-shutdown-ms";
     static final String JAVA_EXECUTABLE_PROPERTY = "kompile.model.serving.java";
     static final String HEAP_PROPERTY = "kompile.model.serving.heap";
     static final String PORT_PROPERTY = "kompile.chat.serving.port";
@@ -640,7 +641,8 @@ public final class KompileLocalServingBootstrap {
             URI baseUrl = URI.create("http://" + host + ":" + port);
             // A staged (already-optimized) SDZ must skip the load-time optimizer:
             // re-optimizing it only triggers the dup() round-trip for zero benefit.
-            if (!servingModel.modelPath().equals(model.modelPath())
+            if ((!servingModel.modelPath().equals(model.modelPath())
+                    || isStagedArtifactValid(servingModel.modelPath()))
                     && !runtimeOptions.containsKey("optimizerEnabled")) {
                 runtimeOptions = new java.util.LinkedHashMap<>(runtimeOptions);
                 runtimeOptions.put("optimizerEnabled", Boolean.FALSE);
@@ -659,6 +661,7 @@ public final class KompileLocalServingBootstrap {
                 Path logDir = KompileHome.homeDirectory().toPath().resolve("logs").resolve("subprocesses");
                 Files.createDirectories(logDir);
                 detachedLogFile = logDir.resolve("model-serving-" + subprocessRunId + ".log");
+                processBuilder.redirectInput(ProcessBuilder.Redirect.from(nullDevice()));
                 processBuilder.redirectOutput(ProcessBuilder.Redirect.appendTo(detachedLogFile.toFile()));
             }
             process = processBuilder.start();
@@ -885,6 +888,7 @@ public final class KompileLocalServingBootstrap {
             command.add(launcher.path().toString());
             command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
             appendPlacementJvmFlags(command, properties, runtimeOptions);
+            appendIdleShutdownFlag(command, runtimeOptions);
         } else {
             String configuredJava = property(properties, JAVA_EXECUTABLE_PROPERTY);
             if (configuredJava != null && !configuredJava.isBlank()) {
@@ -911,6 +915,7 @@ public final class KompileLocalServingBootstrap {
             command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
             appendForwardedNd4jProperties(command);
             appendPlacementJvmFlags(command, properties, runtimeOptions);
+            appendIdleShutdownFlag(command, runtimeOptions);
             if (launcher.classpathMode()) {
                 command.add("-cp");
                 command.add(launcher.classpath());
@@ -922,6 +927,22 @@ public final class KompileLocalServingBootstrap {
         }
         command.add(argsFile.toAbsolutePath().normalize().toString());
         return command;
+    }
+
+    private static void appendIdleShutdownFlag(
+            List<String> command,
+            Map<String, Object> runtimeOptions) {
+        if (runtimeOptions == null) {
+            return;
+        }
+        long idleMs = longOption(runtimeOptions, "idleShutdownMs", 0L);
+        if (idleMs > 0) {
+            command.add("-D" + IDLE_SHUTDOWN_MS_PROPERTY + "=" + idleMs);
+        }
+    }
+
+    private static File nullDevice() {
+        return new File(OSResolver.isWindows() ? "NUL" : "/dev/null");
     }
 
     private static void appendForwardedNd4jProperties(List<String> command) {
@@ -1970,11 +1991,11 @@ public final class KompileLocalServingBootstrap {
     }
 
     public static final class BootstrapException extends Exception {
-        BootstrapException(String message) {
+        public BootstrapException(String message) {
             super(message);
         }
 
-        BootstrapException(String message, Throwable cause) {
+        public BootstrapException(String message, Throwable cause) {
             super(message, cause);
         }
     }

@@ -135,6 +135,20 @@ class KompileLocalServingBootstrapTest {
         assertEquals(args.toAbsolutePath().toString(), jvmCommand.get(jvmCommand.size() - 1));
         assertFalse(jvmCommand.contains("-cp"));
         assertFalse(jvmCommand.contains("--subprocess=serving"));
+        assertFalse(jvmCommand.stream().anyMatch(arg -> arg.startsWith(
+                "-D" + KompileLocalServingBootstrap.IDLE_SHUTDOWN_MS_PROPERTY + "=")));
+
+        List<String> nativeWithIdle = KompileLocalServingBootstrap.buildCommand(
+                new KompileLocalServingBootstrap.LauncherArtifact(nativeApp, true),
+                args, new Properties(), Map.of("idleShutdownMs", 600_000L));
+        assertTrue(nativeWithIdle.contains(
+                "-D" + KompileLocalServingBootstrap.IDLE_SHUTDOWN_MS_PROPERTY + "=600000"));
+
+        List<String> jvmWithIdle = KompileLocalServingBootstrap.buildCommand(
+                new KompileLocalServingBootstrap.LauncherArtifact(jar, false),
+                args, properties, Map.of("idleShutdownMs", 600_000L));
+        assertTrue(jvmWithIdle.contains(
+                "-D" + KompileLocalServingBootstrap.IDLE_SHUTDOWN_MS_PROPERTY + "=600000"));
     }
 
     @Test

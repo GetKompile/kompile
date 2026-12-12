@@ -38,7 +38,7 @@ public final class LocalServingRuntimePool {
 
     private static final long DEFAULT_IDLE_MILLIS = 120_000L;
     private static final int DEFAULT_MAX_RUNTIMES = 1;
-    static final long STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES = 128L * 1024L * 1024L;
+    public static final long STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES = 128L * 1024L * 1024L;
 
     @FunctionalInterface
     interface RuntimeStarter {
@@ -425,5 +425,10 @@ public final class LocalServingRuntimePool {
 
     static void setStarterForTests(RuntimeStarter testStarter) {
         starter = Objects.requireNonNull(testStarter, "testStarter");
+    }
+
+    /** True when a test has replaced the default runtime starter seam. */
+    public static boolean isUsingCustomTestStarter() {
+        return starter != DEFAULT_STARTER;
     }
 }

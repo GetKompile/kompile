@@ -82,6 +82,10 @@ class ServingSubprocessHttpServerTest {
         HttpResponse<String> unload = request("POST", "/api/llm/unload", "");
         assertEquals(200, unload.statusCode());
         assertEquals(true, objectMapper.readTree(unload.body()).get("unloaded").asBoolean());
+
+        HttpResponse<String> health = request("GET", "/health", null);
+        assertEquals(200, health.statusCode());
+        assertEquals("ok", objectMapper.readTree(health.body()).get("status").asText());
     }
 
     @Test
@@ -91,6 +95,13 @@ class ServingSubprocessHttpServerTest {
         HttpResponse<String> wrongMethod = request("GET", "/api/llm/load", null);
         assertEquals(405, wrongMethod.statusCode());
         assertEquals("POST, OPTIONS", wrongMethod.headers().firstValue("Allow").orElseThrow());
+
+        HttpResponse<String> wrongHealthMethod = request("POST", "/health", "{}");
+        assertEquals(405, wrongHealthMethod.statusCode());
+        assertEquals("GET, OPTIONS", wrongHealthMethod.headers().firstValue("Allow").orElseThrow());
+
+        HttpResponse<String> nestedHealthPath = request("GET", "/health/extra", null);
+        assertEquals(404, nestedHealthPath.statusCode());
 
         HttpResponse<String> nestedPath = request("POST", "/api/llm/load/extra", "{}");
         assertEquals(404, nestedPath.statusCode());

@@ -68,6 +68,7 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
     private static final String GENERATE_PATH = "/api/llm/generate";
     private static final String CHAT_PATH = "/api/llm/chat";
     private static final String UNLOAD_PATH = "/api/llm/unload";
+    private static final String HEALTH_PATH = "/health";
     private static final Set<String> HOP_BY_HOP_HEADERS = Set.of(
             "connection", "content-length", "keep-alive", "proxy-authenticate",
             "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade");
@@ -176,6 +177,9 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         httpServer.createContext(UNLOAD_PATH, exchange -> adapter.handle(
                 exchange, UNLOAD_PATH, "POST", Operation.UNLOAD, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
+        httpServer.createContext(HEALTH_PATH, exchange -> adapter.handle(
+                exchange, HEALTH_PATH, "GET", Operation.HEALTH, objectMapper, api,
+                maxRequestBytes, maxResponseBytes));
         httpServer.setExecutor(httpExecutor);
         httpServer.start();
         logger.info("LLM serving HTTP server listening on {}:{}", host, adapter.port());
@@ -222,6 +226,7 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
                 case GENERATE -> api.generate(readMapRequest(exchange, objectMapper, maxRequestBytes));
                 case CHAT -> api.chat(readMapRequest(exchange, objectMapper, maxRequestBytes));
                 case UNLOAD -> api.unload();
+                case HEALTH -> api.health();
             };
             Map<String, Object> body = response.getBody() != null ? response.getBody() : Map.of();
             copyResponseHeaders(exchange, response);
@@ -485,6 +490,10 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         ResponseEntity<Map<String, Object>> chat(Map<String, Object> request);
 
         ResponseEntity<Map<String, Object>> unload();
+
+        default ResponseEntity<Map<String, Object>> health() {
+            return ResponseEntity.ok(Map.of("status", "ok"));
+        }
     }
 
     private enum Operation {
@@ -492,7 +501,8 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         STATUS(false),
         GENERATE(true),
         CHAT(true),
-        UNLOAD(false);
+        UNLOAD(false),
+        HEALTH(false);
 
         private final boolean requiresJsonBody;
 

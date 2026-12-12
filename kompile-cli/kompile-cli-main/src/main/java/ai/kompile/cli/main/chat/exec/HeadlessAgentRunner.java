@@ -416,8 +416,14 @@ public final class HeadlessAgentRunner {
                         config.setProvider(persistedProvider);
                         config.setApiKey(null);
                         config.setBaseUrl(null);
+                        config.setLocalServingBinding(null);
                         config.setAuthenticationMethod(
                                 ChatConfig.authenticationMethodAfterProviderSwitch(persistedProvider));
+                    } else if (routeChanged && config.isKompileLocalServing()) {
+                        // Switching local models within kompile-local must drop any inherited
+                        // serving URL/binding so the new model binds to its own warm server.
+                        config.setBaseUrl(null);
+                        config.setLocalServingBinding(null);
                     }
                     config.setModel(persisted);
                     if (routeChanged) config.setThinking(ai.kompile.cli.main.chat.config.SetupWizard.compatibleThinking(
@@ -454,29 +460,44 @@ public final class HeadlessAgentRunner {
         }
 
         // First-party local model mode in the web/headless harness: reuse a running persistent
-        // local server for this model if present, else bind via LocalServingRuntimePool just like
-        // interactive ChatCommand.runKompileLocalServingMode() does.
+        // local server for this model or start a detached auto-managed one (with prefix caching
+        // and idle auto-shutdown) so subsequent web/CLI turns do not reload the model from disk.
         if (!serverMode && !durableResume && config.isKompileLocalServing()
                 && config.getLocalServingBinding() == null
                 && (config.getBaseUrl() == null || config.getBaseUrl().isBlank())) {
-            java.net.URI running = ai.kompile.cli.main.models.LocalModelManagerService.resolveRunningEndpoint(
-                    ai.kompile.cli.common.KompileHome.homeDirectory().toPath(), config.getModel());
-            if (running != null) {
-                config.setBaseUrl(running.toString());
-            } else {
-                int startupTimeoutSeconds = opts.timeoutMs() > 0
-                        ? (int) Math.max(60L, Math.min(600L, opts.timeoutMs() / 1000L))
-                        : 180;
-                try (ai.kompile.cli.main.chat.LocalServingRuntimePool.Lease runtime =
-                             ai.kompile.cli.main.chat.LocalServingRuntimePool.acquire(
-                                     config, startupTimeoutSeconds)) {
-                    runtime.applyTo(config);
+            int startupTimeoutSeconds = opts.timeoutMs() > 0
+                    ? (int) Math.max(60L, Math.min(600L, opts.timeoutMs() / 1000L))
+                    : 180;
+            Path kompileHome = ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+            if (ai.kompile.cli.main.models.LocalModelManagerService.isPersistentServingEnabled()) {
+                try {
+                    java.net.URI endpoint = ai.kompile.cli.main.models.LocalModelManagerService
+                            .ensureWarmServer(kompileHome, config, startupTimeoutSeconds);
+                    config.setManagedLocalServingUrl(endpoint.toString());
                 } catch (ai.kompile.cli.main.chat.KompileLocalServingBootstrap.BootstrapException e) {
                     String msg = "Could not start Kompile local serving for model '"
                             + config.getModel() + "': " + e.getMessage();
                     events.publishTerminal(HeadlessRunEvent.failed(opts.sessionId(), msg, 2));
                     if (opts.outputMode() != OutputMode.JSON) realErr.println(msg);
                     return new Result(2, "", opts.sessionId());
+                }
+            } else {
+                java.net.URI running = ai.kompile.cli.main.models.LocalModelManagerService
+                        .resolveRunningEndpoint(kompileHome, config);
+                if (running != null) {
+                    config.setManagedLocalServingUrl(running.toString());
+                } else {
+                    try (ai.kompile.cli.main.chat.LocalServingRuntimePool.Lease runtime =
+                                 ai.kompile.cli.main.chat.LocalServingRuntimePool.acquire(
+                                         config, startupTimeoutSeconds)) {
+                        runtime.applyTo(config);
+                    } catch (ai.kompile.cli.main.chat.KompileLocalServingBootstrap.BootstrapException e) {
+                        String msg = "Could not start Kompile local serving for model '"
+                                + config.getModel() + "': " + e.getMessage();
+                        events.publishTerminal(HeadlessRunEvent.failed(opts.sessionId(), msg, 2));
+                        if (opts.outputMode() != OutputMode.JSON) realErr.println(msg);
+                        return new Result(2, "", opts.sessionId());
+                    }
                 }
             }
         }
@@ -764,6 +785,7 @@ public final class HeadlessAgentRunner {
                 KompileHome.homeDirectory().toPath().resolve("conversations"), opts.sessionId()),
                 opts.workingDirectory());
         loop.setSessionMetrics(metrics);
+        loop.setMemoryMandateAllowed(opts.memoryEnabled());
 
         AtomicBoolean cancel = new AtomicBoolean(false);
         loop.setCancelSignal(cancel);
@@ -825,7 +847,11 @@ public final class HeadlessAgentRunner {
         if (generateTitle && fallbackTitle != null) history.logSessionTitle(fallbackTitle);
         if (opts.webInput() != null && fallbackTitle != null)
             events.publish(HeadlessRunEvent.sessionTitle(opts.sessionId(), fallbackTitle));
-        ChatTitleGenerator titleGeneration = generateTitle && fallbackTitle != null && !serverMode
+        // Single-tenant kompile-local serving serializes generations on one GPU/CPU runner;
+        // a concurrent title request competes with Turn 1, thrashes the prefix cache, and can
+        // stall await() at turn end. Keep the immediate prompt-derived fallbackTitle instead.
+        ChatTitleGenerator titleGeneration = generateTitle && fallbackTitle != null
+                && !serverMode && !config.isKompileLocalServing()
                 ? ChatTitleGenerator.start(config, opts.workingDirectory(), opts.webInput().rawInput(), title -> {
                     synchronized (history) {
                         if (history.readTitleOverride() == null

@@ -3709,7 +3709,8 @@ public class ChatRepl implements AutoCloseable {
             if (activeTerminal != null) {
                 renderer.setReadyTerminalTitle(sessionTitle.get());
             }
-            if (chatConfig != null && !resourcesClosed.get() && !interactiveFinished) {
+            if (chatConfig != null && !chatConfig.isKompileLocalServing()
+                    && !resourcesClosed.get() && !interactiveFinished) {
                 titleGeneration = ChatTitleGenerator.start(chatConfig, workingDirectory, prompt,
                         this::applyGeneratedSessionTitle);
             }

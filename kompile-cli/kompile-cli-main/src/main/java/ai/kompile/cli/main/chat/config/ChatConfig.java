@@ -107,6 +107,10 @@ public class ChatConfig {
     @JsonIgnore
     private transient LocalServingRuntimePool.Binding localServingBinding;
 
+    /** True when {@link #baseUrl} points at a cross-process persistent local serving daemon managed by Kompile. */
+    @JsonIgnore
+    private transient boolean localServingManagedUrl;
+
     /** Selected non-secret authentication route: none, native, oauth, or api-key. */
     @JsonProperty
     private String authenticationMethod;
@@ -501,6 +505,7 @@ public class ChatConfig {
         copy.fastMode = fastMode;
         copy.ultracode = ultracode;
         copy.localServingBinding = localServingBinding;
+        copy.localServingManagedUrl = localServingManagedUrl;
         copy.authenticationMethod = authenticationMethod;
         copy.authenticationScope = authenticationScope;
         copy.credentialNames = new LinkedHashMap<>(credentialNames);
@@ -1057,7 +1062,18 @@ public class ChatConfig {
     }
 
     public String getBaseUrl() { return baseUrl; }
-    public void setBaseUrl(String baseUrl) { this.baseUrl = baseUrl; }
+    public void setBaseUrl(String baseUrl) {
+        this.baseUrl = baseUrl;
+        this.localServingManagedUrl = false;
+    }
+
+    @JsonIgnore
+    public boolean isLocalServingManagedUrl() { return localServingManagedUrl; }
+
+    public void setManagedLocalServingUrl(String baseUrl) {
+        this.baseUrl = baseUrl;
+        this.localServingManagedUrl = baseUrl != null && !baseUrl.isBlank();
+    }
 
     @JsonIgnore
     public LocalServingRuntimePool.Binding getLocalServingBinding() { return localServingBinding; }
@@ -1161,6 +1177,7 @@ public class ChatConfig {
         this.ultracode = source.useUltracode();
         this.baseUrl = source.baseUrl;
         this.localServingBinding = source.localServingBinding;
+        this.localServingManagedUrl = source.localServingManagedUrl;
         this.authenticationMethod = source.authenticationMethod;
         this.authenticationScope = source.authenticationScope;
         this.credentialNames = new LinkedHashMap<>(source.credentialNames);

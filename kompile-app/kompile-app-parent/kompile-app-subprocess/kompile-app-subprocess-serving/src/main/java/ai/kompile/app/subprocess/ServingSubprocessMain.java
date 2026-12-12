@@ -49,7 +49,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 /**
  * Subprocess entry point for modular LLM serving.
@@ -75,9 +82,18 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>{@code POST /api/llm/unload} — Unload the current model</li>
  *   <li>{@code GET  /api/llm/status} — Current model status</li>
  *   <li>{@code POST /api/llm/generate} — Text generation (via {@link SameDiffLanguageModelImpl})</li>
+ *   <li>{@code POST /api/llm/chat} — Structured chat generation</li>
+ *   <li>{@code GET  /health} — Liveness probe</li>
  * </ul>
  */
 public class ServingSubprocessMain {
+
+    /**
+     * Optional idle auto-shutdown window in milliseconds (0 = disabled). Used by detached
+     * auto-managed local chat serving processes so warm models stay resident across turns
+     * and release GPU/RAM cleanly after inactivity.
+     */
+    static final String IDLE_SHUTDOWN_MS_PROPERTY = "kompile.serving.subprocess.idle-shutdown-ms";
 
     private static final Logger logger = LoggerFactory.getLogger(ServingSubprocessMain.class);
     private static final ObjectMapper OBJECT_MAPPER = JsonUtils.standardMapper();
@@ -152,17 +168,28 @@ public class ServingSubprocessMain {
                     stagingUrl, System.getProperty("kompile.llm.cache.dir"));
 
             AtomicReference<ServingSubprocessHttpServer> httpServerRef = new AtomicReference<>();
+            AtomicReference<IdleActivityTracker> idleTrackerRef = new AtomicReference<>();
+            AtomicBoolean shutdownExecuted = new AtomicBoolean(false);
             CountDownLatch shutdownLatch = new CountDownLatch(1);
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            Runnable shutdownOnce = () -> {
+                if (!shutdownExecuted.compareAndSet(false, true)) {
+                    return;
+                }
                 logger.info("Shutting down LLM serving subprocess...");
+                IdleActivityTracker tracker = idleTrackerRef.getAndSet(null);
+                if (tracker != null) {
+                    tracker.close();
+                }
                 closeWatchdog();
-                ServingSubprocessHttpServer server = httpServerRef.get();
+                ServingSubprocessHttpServer server = httpServerRef.getAndSet(null);
                 if (server != null) {
                     server.close();
                 }
                 components.close();
                 shutdownLatch.countDown();
-            }, "serving-subprocess-shutdown"));
+            };
+            Runtime.getRuntime().addShutdownHook(new Thread(
+                    shutdownOnce, "serving-subprocess-shutdown"));
 
             // Finish optional initialization before accepting requests. This prevents
             // concurrent load/generate calls from racing startup model construction.
@@ -171,11 +198,19 @@ public class ServingSubprocessMain {
                 trimGpuMemoryPools("post-model-preload");
             }
 
+            long idleShutdownMs = configuredIdleShutdownMs();
+            IdleActivityTracker idleTracker = idleShutdownMs > 0
+                    ? new IdleActivityTracker(idleShutdownMs, shutdownOnce)
+                    : null;
+            if (idleTracker != null) {
+                idleTrackerRef.set(idleTracker);
+            }
+
             ServingSubprocessHttpServer httpServer = ServingSubprocessHttpServer.start(
                     host,
                     port,
                     components.objectMapper(),
-                    servingApiWithWatchdog(components),
+                    servingApiWithWatchdog(components, idleTracker),
                     // Keep the transport defaults identical to the controller-based overload.
                     defaultPositive("kompile.serving.subprocess.max-request-bytes",
                             ServingSubprocessHttpServer.DEFAULT_MAX_REQUEST_BYTES),
@@ -187,6 +222,13 @@ public class ServingSubprocessMain {
                             ServingSubprocessHttpServer.DEFAULT_HTTP_QUEUE_CAPACITY));
             httpServerRef.set(httpServer);
 
+            if (idleTracker != null) {
+                long checkIntervalMs = Math.max(1_000L, Math.min(idleShutdownMs / 4L, 15_000L));
+                idleTracker.start(checkIntervalMs);
+                logger.info("Idle auto-shutdown enabled: {}ms (poll interval {}ms)",
+                        idleShutdownMs, checkIntervalMs);
+            }
+
             logger.info("LLM serving subprocess started on port {}", port);
 
             // Block until shutdown
@@ -196,6 +238,109 @@ public class ServingSubprocessMain {
         } catch (Exception e) {
             logger.error("Serving subprocess failed to start", e);
             System.exit(1);
+        }
+    }
+
+    static long configuredIdleShutdownMs() {
+        try {
+            String value = System.getProperty(IDLE_SHUTDOWN_MS_PROPERTY);
+            if (value == null || value.isBlank()) {
+                return 0L;
+            }
+            long parsed = Long.parseLong(value.trim());
+            return parsed > 0 ? parsed : 0L;
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    /**
+     * Tracks active serving requests and triggers a clean shutdown after a configured
+     * idle window with zero in-flight load/generate/chat/unload calls.
+     *
+     * <p>Liveness/status probes deliberately do not touch this tracker so periodic health
+     * checks never keep an unused model pinned in GPU memory.</p>
+     */
+    static final class IdleActivityTracker implements AutoCloseable {
+        private final long idleTimeoutMs;
+        private final long idleTimeoutNanos;
+        private final LongSupplier clock;
+        private final Runnable onIdleShutdown;
+        private final AtomicInteger inFlight = new AtomicInteger();
+        private final AtomicLong lastActivityNanos;
+        private final AtomicBoolean triggered = new AtomicBoolean();
+        private volatile ScheduledExecutorService scheduler;
+
+        IdleActivityTracker(long idleTimeoutMs, Runnable onIdleShutdown) {
+            this(idleTimeoutMs, System::nanoTime, onIdleShutdown);
+        }
+
+        IdleActivityTracker(long idleTimeoutMs, LongSupplier clock, Runnable onIdleShutdown) {
+            if (idleTimeoutMs <= 0) {
+                throw new IllegalArgumentException("idleTimeoutMs must be positive: " + idleTimeoutMs);
+            }
+            this.idleTimeoutMs = idleTimeoutMs;
+            this.idleTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(idleTimeoutMs);
+            this.clock = clock;
+            this.onIdleShutdown = onIdleShutdown;
+            this.lastActivityNanos = new AtomicLong(clock.getAsLong());
+        }
+
+        long idleTimeoutMs() {
+            return idleTimeoutMs;
+        }
+
+        void onRequestStart() {
+            inFlight.incrementAndGet();
+            lastActivityNanos.set(clock.getAsLong());
+        }
+
+        void onRequestEnd() {
+            lastActivityNanos.set(clock.getAsLong());
+            inFlight.decrementAndGet();
+        }
+
+        boolean checkOnce() {
+            if (inFlight.get() > 0) {
+                return false;
+            }
+            long elapsedNanos = clock.getAsLong() - lastActivityNanos.get();
+            if (elapsedNanos < idleTimeoutNanos) {
+                return false;
+            }
+            if (triggered.compareAndSet(false, true)) {
+                logger.info("Serving subprocess idle for {}ms (threshold {}ms) with no in-flight requests — shutting down",
+                        TimeUnit.NANOSECONDS.toMillis(elapsedNanos), idleTimeoutMs);
+                onIdleShutdown.run();
+                return true;
+            }
+            return false;
+        }
+
+        void start(long checkIntervalMs) {
+            long interval = Math.max(10L, checkIntervalMs);
+            ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "serving-subprocess-idle-monitor");
+                t.setDaemon(true);
+                return t;
+            });
+            this.scheduler = exec;
+            exec.scheduleAtFixedRate(() -> {
+                try {
+                    checkOnce();
+                } catch (Throwable t) {
+                    logger.warn("Idle monitor check failed: {}", t.getMessage());
+                }
+            }, interval, interval, TimeUnit.MILLISECONDS);
+        }
+
+        @Override
+        public void close() {
+            ScheduledExecutorService exec = this.scheduler;
+            this.scheduler = null;
+            if (exec != null) {
+                exec.shutdownNow();
+            }
         }
     }
 
@@ -287,9 +432,13 @@ public class ServingSubprocessMain {
         }
     }
 
+    private static ServingSubprocessHttpServer.Api servingApiWithWatchdog(ServingComponents components) {
+        return servingApiWithWatchdog(components, null);
+    }
+
     /**
      * Wrap the serving API so {@code GET /api/llm/status} also reports the in-JVM
-     * watchdog state. Load/generate/chat/unload are passed through untouched.
+     * watchdog state and active work resets the optional idle auto-shutdown timer.
      *
      * <p>Generate and chat are synchronized like load/unload: generation mutates the
      * process-global NativePlanCache (per-thread SameDiff session reset/teardown clears
@@ -300,13 +449,19 @@ public class ServingSubprocessMain {
      * single-tenant already. Opt-out via -Dkompile.serving.subprocess.generate-serialization=false
      * for controlled concurrency testing.</p>
      */
-    private static ServingSubprocessHttpServer.Api servingApiWithWatchdog(ServingComponents components) {
+    static ServingSubprocessHttpServer.Api servingApiWithWatchdog(
+            ServingComponents components, IdleActivityTracker idleTracker) {
         boolean serializeGenerations = defaultPositive(
                 "kompile.serving.subprocess.generate-serialization", 1) == 1;
         return new ServingSubprocessHttpServer.Api() {
             @Override
             public synchronized ResponseEntity<Map<String, Object>> load(LoadRequest request) {
-                return components.modelController().load(request);
+                if (idleTracker != null) idleTracker.onRequestStart();
+                try {
+                    return components.modelController().load(request);
+                } finally {
+                    if (idleTracker != null) idleTracker.onRequestEnd();
+                }
             }
 
             @Override
@@ -317,6 +472,9 @@ public class ServingSubprocessMain {
                 if (response.getBody() != null) {
                     if (watchdog != null) response.getBody().put("memoryWatchdog", watchdog);
                     response.getBody().put("deviceMemory", SubprocessMemoryWatchdog.deviceMemoryStatus());
+                    if (idleTracker != null) {
+                        response.getBody().put("idleShutdownMs", idleTracker.idleTimeoutMs());
+                    }
                 }
                 return response;
             }
@@ -324,28 +482,43 @@ public class ServingSubprocessMain {
             @Override
             public ResponseEntity<Map<String, Object>> generate(
                     Map<String, Object> request) {
-                if (serializeGenerations) {
-                    synchronized (components.generateController()) {
-                        return components.generateController().generate(request);
+                if (idleTracker != null) idleTracker.onRequestStart();
+                try {
+                    if (serializeGenerations) {
+                        synchronized (components.generateController()) {
+                            return components.generateController().generate(request);
+                        }
                     }
+                    return components.generateController().generate(request);
+                } finally {
+                    if (idleTracker != null) idleTracker.onRequestEnd();
                 }
-                return components.generateController().generate(request);
             }
 
             @Override
             public ResponseEntity<Map<String, Object>> chat(
                     Map<String, Object> request) {
-                if (serializeGenerations) {
-                    synchronized (components.generateController()) {
-                        return components.generateController().chat(request);
+                if (idleTracker != null) idleTracker.onRequestStart();
+                try {
+                    if (serializeGenerations) {
+                        synchronized (components.generateController()) {
+                            return components.generateController().chat(request);
+                        }
                     }
+                    return components.generateController().chat(request);
+                } finally {
+                    if (idleTracker != null) idleTracker.onRequestEnd();
                 }
-                return components.generateController().chat(request);
             }
 
             @Override
             public synchronized ResponseEntity<Map<String, Object>> unload() {
-                return components.modelController().unload();
+                if (idleTracker != null) idleTracker.onRequestStart();
+                try {
+                    return components.modelController().unload();
+                } finally {
+                    if (idleTracker != null) idleTracker.onRequestEnd();
+                }
             }
         };
     }

@@ -13,9 +13,11 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.SafePaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
+import ai.kompile.cli.main.chat.LocalServingRuntimePool;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.KompileLocalModels;
 import ai.kompile.cli.main.chat.config.LiveModelDiscovery;
+import ai.kompile.cli.main.chat.config.ProviderPromptCacheCapabilities;
 import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.main.sync.RemoteInstallProbe;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -28,9 +30,12 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -40,6 +45,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -54,11 +60,31 @@ public final class LocalModelManagerService {
 
     public static final String STAGING_URL_PROP = "kompile.model.staging.url";
     public static final String CACHE_DIR_PROP = "kompile.models.cacheDir";
+    public static final String MODE_LOCAL_SERVING = "local-serving";
+    public static final String MODE_AUTO_SERVING = "local-serving-auto";
+    public static final String PERSISTENT_SERVING_PROPERTY = "kompile.local.serving.persistent";
+    public static final String AUTO_IDLE_MS_PROPERTY = "kompile.local.serving.autoIdleMs";
+    public static final String MAX_AUTO_SERVERS_PROPERTY = "kompile.local.serving.maxAutoServers";
+    static final long DEFAULT_AUTO_IDLE_MS = 600_000L;
+    private static final int DEFAULT_MAX_AUTO_SERVERS = 1;
     private static final String DEFAULT_STAGING_URL = "http://127.0.0.1:8090";
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2))
             .build();
+    private static final Object SERVERS_JVM_LOCK = new Object();
+
+    @FunctionalInterface
+    interface DetachedServerStarter {
+        KompileLocalServingBootstrap.StartupResult start(
+                ChatConfig config,
+                int timeoutSeconds,
+                Map<String, Object> runtimeOptions) throws KompileLocalServingBootstrap.BootstrapException;
+    }
+
+    private static final DetachedServerStarter DEFAULT_DETACHED_STARTER =
+            KompileLocalServingBootstrap::ensureReady;
+    private static volatile DetachedServerStarter detachedStarter = DEFAULT_DETACHED_STARTER;
 
     private LocalModelManagerService() { }
 
@@ -70,7 +96,20 @@ public final class LocalModelManagerService {
             String baseUrl,
             String mode,
             String startedAt,
-            String logFile) {
+            String logFile,
+            String modelPath,
+            Boolean prefixCacheEnabled) {
+        public RunningServer(
+                String modelId,
+                long pid,
+                String host,
+                int port,
+                String baseUrl,
+                String mode,
+                String startedAt,
+                String logFile) {
+            this(modelId, pid, host, port, baseUrl, mode, startedAt, logFile, "", null);
+        }
     }
 
     public static Path defaultPipelinesCacheDir() {
@@ -308,76 +347,191 @@ public final class LocalModelManagerService {
         }
         Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
         String cleanModel = modelId.trim();
-        List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
-        for (RunningServer existing : servers) {
-            if (existing.modelId().equalsIgnoreCase(cleanModel) && probeHttpHealthy(existing.baseUrl())) {
+        return withServersLock(normHome, () -> {
+            List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
+            for (RunningServer existing : servers) {
+                if (modelMatches(existing, cleanModel) && probeServingEndpointHealthy(existing)) {
+                    ObjectNode out = MAPPER.createObjectNode();
+                    out.put("ok", true);
+                    out.put("alreadyRunning", true);
+                    out.set("server", serverToJson(existing));
+                    out.put("message", "Model '" + cleanModel + "' is already running at " + existing.baseUrl());
+                    return out;
+                }
+            }
+
+            if (viaStaging) {
+                String stagingUrl = stagingBaseUrl();
+                int targetPort = (port != null && port > 0) ? port : 8091;
+                ObjectNode reqBody = MAPPER.createObjectNode()
+                        .put("modelId", cleanModel)
+                        .put("port", targetPort);
+                HttpRequest req = HttpRequest.newBuilder(URI.create(stagingUrl + "/api/staging/serve"))
+                        .header("Content-Type", "application/json")
+                        .timeout(Duration.ofSeconds(Math.max(30, timeoutSeconds)))
+                        .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(reqBody)))
+                        .build();
+                HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                    throw new IOException("Staging service failed to start model (HTTP " + resp.statusCode() + "): " + resp.body());
+                }
+                String endpoint = "http://127.0.0.1:" + targetPort;
+                RunningServer srv = new RunningServer(cleanModel, -1L, "127.0.0.1", targetPort,
+                        endpoint, "staging", Instant.now().toString(), "", "", null);
+                servers.removeIf(s -> modelMatches(s, cleanModel));
+                servers.add(srv);
+                saveServers(normHome, servers);
                 ObjectNode out = MAPPER.createObjectNode();
                 out.put("ok", true);
-                out.put("alreadyRunning", true);
-                out.set("server", serverToJson(existing));
-                out.put("message", "Model '" + cleanModel + "' is already running at " + existing.baseUrl());
+                out.set("server", serverToJson(srv));
+                out.put("message", "Started model '" + cleanModel + "' via kompile-model-staging at " + endpoint);
                 return out;
             }
-        }
 
-        if (viaStaging) {
-            String stagingUrl = stagingBaseUrl();
-            int targetPort = (port != null && port > 0) ? port : 8091;
-            ObjectNode reqBody = MAPPER.createObjectNode()
-                    .put("modelId", cleanModel)
-                    .put("port", targetPort);
-            HttpRequest req = HttpRequest.newBuilder(URI.create(stagingUrl + "/api/staging/serve"))
-                    .header("Content-Type", "application/json")
-                    .timeout(Duration.ofSeconds(Math.max(30, timeoutSeconds)))
-                    .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(reqBody)))
-                    .build();
-            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
-            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                throw new IOException("Staging service failed to start model (HTTP " + resp.statusCode() + "): " + resp.body());
+            String effectiveHost = (host == null || host.isBlank()) ? "127.0.0.1" : host.trim();
+            Map<String, Object> opts = new LinkedHashMap<>();
+            opts.put("host", effectiveHost);
+            opts.put("detached", Boolean.TRUE);
+            opts.put("prefixCacheEnabled", Boolean.TRUE);
+            opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
+            if (port != null && port > 0) {
+                opts.put("port", port);
             }
-            String endpoint = "http://127.0.0.1:" + targetPort;
-            RunningServer srv = new RunningServer(cleanModel, -1L, "127.0.0.1", targetPort,
-                    endpoint, "staging", Instant.now().toString(), "");
-            servers.removeIf(s -> s.modelId().equalsIgnoreCase(cleanModel));
+            ChatConfig cfg = new ChatConfig("kompile-local", null, cleanModel, null);
+            KompileLocalServingBootstrap.StartupResult started =
+                    detachedStarter.start(cfg, Math.max(30, timeoutSeconds), opts);
+            URI uri = started.baseUrl();
+            RunningServer srv = new RunningServer(
+                    started.modelId(),
+                    started.process() != null ? started.process().pid() : -1L,
+                    uri.getHost(),
+                    uri.getPort(),
+                    uri.toString(),
+                    MODE_LOCAL_SERVING,
+                    Instant.now().toString(),
+                    started.logFile() != null ? started.logFile().toString() : "",
+                    started.modelPath() != null ? started.modelPath().toString() : "",
+                    Boolean.TRUE);
+            servers.removeIf(s -> modelMatches(s, cleanModel) || modelMatches(s, started.modelId()));
             servers.add(srv);
             saveServers(normHome, servers);
+
             ObjectNode out = MAPPER.createObjectNode();
             out.put("ok", true);
             out.set("server", serverToJson(srv));
-            out.put("message", "Started model '" + cleanModel + "' via kompile-model-staging at " + endpoint);
+            out.put("message", "Started local model server for '" + started.modelId() + "' at " + uri
+                    + " (PID " + srv.pid() + ").");
             return out;
+        });
+    }
+
+    /**
+     * Whether cross-process persistent local serving reuse is enabled.
+     *
+     * <p>Enabled by default so web chat turns and repeated headless/CLI invocations reuse a
+     * warm resident serving subprocess instead of reloading the model from disk on every turn.
+     * Disabled when {@code -Dkompile.local.serving.persistent=false} or when unit tests install
+     * a custom {@link LocalServingRuntimePool} starter seam.</p>
+     */
+    public static boolean isPersistentServingEnabled() {
+        if (LocalServingRuntimePool.isUsingCustomTestStarter()) {
+            return false;
+        }
+        String prop = System.getProperty(PERSISTENT_SERVING_PROPERTY);
+        return prop == null || prop.isBlank() || !"false".equalsIgnoreCase(prop.trim());
+    }
+
+    /**
+     * Reuses a live persistent serving subprocess for {@code config}'s model, or starts a
+     * detached auto-managed one with prefix caching and idle auto-shutdown so subsequent turns
+     * across separate CLI/web-harness processes hit the already-loaded model and KV prefix cache.
+     */
+    public static URI ensureWarmServer(Path kompileHome,
+                                       ChatConfig config,
+                                       int timeoutSeconds)
+            throws KompileLocalServingBootstrap.BootstrapException {
+        Objects.requireNonNull(config, "config");
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        String requestedModel = normalizeRequestedModelId(config.getModel());
+        boolean prefixCacheEnabled = config.promptCacheRetention()
+                != ProviderPromptCacheCapabilities.Retention.NONE;
+
+        // Lock-free fast path: already running and healthy.
+        URI existing = resolveRunningEndpoint(normHome, requestedModel, prefixCacheEnabled);
+        if (existing != null) {
+            return existing;
         }
 
-        String effectiveHost = (host == null || host.isBlank()) ? "127.0.0.1" : host.trim();
-        Map<String, Object> opts = new LinkedHashMap<>();
-        opts.put("host", effectiveHost);
-        opts.put("detached", Boolean.TRUE);
-        if (port != null && port > 0) {
-            opts.put("port", port);
-        }
-        ChatConfig cfg = new ChatConfig("kompile-local", null, cleanModel, null);
-        KompileLocalServingBootstrap.StartupResult started =
-                KompileLocalServingBootstrap.ensureReady(cfg, Math.max(30, timeoutSeconds), opts);
-        URI uri = started.baseUrl();
-        RunningServer srv = new RunningServer(
-                started.modelId(),
-                started.process().pid(),
-                uri.getHost(),
-                uri.getPort(),
-                uri.toString(),
-                "local-serving",
-                Instant.now().toString(),
-                started.logFile() != null ? started.logFile().toString() : "");
-        servers.removeIf(s -> s.modelId().equalsIgnoreCase(cleanModel) || s.modelId().equalsIgnoreCase(started.modelId()));
-        servers.add(srv);
-        saveServers(normHome, servers);
+        try {
+            return withServersLock(normHome, () -> {
+                List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
+                for (RunningServer srv : servers) {
+                    if (modelMatches(srv, requestedModel)
+                            && prefixCacheCompatible(srv, prefixCacheEnabled)
+                            && probeServingEndpointHealthy(srv)) {
+                        return URI.create(srv.baseUrl());
+                    }
+                }
 
-        ObjectNode out = MAPPER.createObjectNode();
-        out.put("ok", true);
-        out.set("server", serverToJson(srv));
-        out.put("message", "Started local model server for '" + started.modelId() + "' at " + uri
-                + " (PID " + srv.pid() + ").");
-        return out;
+                // Evict older auto-managed servers before loading a new model so we respect
+                // GPU VRAM capacity (default 1 resident auto-managed model) without touching
+                // servers explicitly started by `kompile local-models start`.
+                int maxAuto = configuredMaxAutoServers();
+                List<RunningServer> autoServers = servers.stream()
+                        .filter(s -> MODE_AUTO_SERVING.equals(s.mode()))
+                        .toList();
+                int toEvict = Math.max(0, autoServers.size() - Math.max(1, maxAuto) + 1);
+                if (toEvict > 0) {
+                    Set<RunningServer> evicted = new LinkedHashSet<>();
+                    for (int i = 0; i < toEvict && i < autoServers.size(); i++) {
+                        RunningServer victim = autoServers.get(i);
+                        stopProcessHandle(victim.pid());
+                        evicted.add(victim);
+                    }
+                    servers.removeAll(evicted);
+                    saveServers(normHome, servers);
+                }
+
+                Map<String, Object> opts = new LinkedHashMap<>();
+                opts.put("host", "127.0.0.1");
+                opts.put("detached", Boolean.TRUE);
+                opts.put("prefixCacheEnabled", prefixCacheEnabled);
+                if (prefixCacheEnabled) {
+                    opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
+                }
+                long idleMs = configuredAutoIdleMs();
+                if (idleMs > 0) {
+                    opts.put("idleShutdownMs", idleMs);
+                }
+
+                ChatConfig launchConfig = new ChatConfig("kompile-local", null, requestedModel, null);
+                KompileLocalServingBootstrap.StartupResult started =
+                        detachedStarter.start(launchConfig, Math.max(30, timeoutSeconds), opts);
+                URI uri = started.baseUrl();
+                RunningServer srv = new RunningServer(
+                        started.modelId(),
+                        started.process() != null ? started.process().pid() : -1L,
+                        uri.getHost(),
+                        uri.getPort(),
+                        uri.toString(),
+                        MODE_AUTO_SERVING,
+                        Instant.now().toString(),
+                        started.logFile() != null ? started.logFile().toString() : "",
+                        started.modelPath() != null ? started.modelPath().toString() : "",
+                        prefixCacheEnabled);
+                servers.removeIf(s -> MODE_AUTO_SERVING.equals(s.mode())
+                        && (modelMatches(s, requestedModel) || modelMatches(s, started.modelId())));
+                servers.add(srv);
+                saveServers(normHome, servers);
+                return uri;
+            });
+        } catch (KompileLocalServingBootstrap.BootstrapException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new KompileLocalServingBootstrap.BootstrapException(
+                    "Could not start persistent local model server for '" + requestedModel + "': "
+                            + e.getMessage(), e);
+        }
     }
 
     /** Stops a persistent local model server recorded in {@code servers.json}. */
@@ -387,40 +541,36 @@ public final class LocalModelManagerService {
         }
         Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
         String cleanModel = modelId.trim();
-        List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
-        RunningServer target = servers.stream()
-                .filter(s -> s.modelId().equalsIgnoreCase(cleanModel))
-                .findFirst()
-                .orElse(null);
-        if (target == null) {
-            ObjectNode out = MAPPER.createObjectNode();
-            out.put("ok", true);
-            out.put("stopped", false);
-            out.put("message", "No running local model server found for '" + cleanModel + "'.");
-            return out;
-        }
-        if (target.pid() > 0) {
-            Optional<ProcessHandle> ph = ProcessHandle.of(target.pid());
-            if (ph.isPresent() && ph.get().isAlive()) {
-                ph.get().destroy();
-                try {
-                    ph.get().onExit().get(5, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (Exception ignored) {
-                    if (ph.get().isAlive()) {
-                        ph.get().destroyForcibly();
-                    }
+        try {
+            return withServersLock(normHome, () -> {
+                List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
+                RunningServer target = servers.stream()
+                        .filter(s -> modelMatches(s, cleanModel))
+                        .findFirst()
+                        .orElse(null);
+                if (target == null) {
+                    ObjectNode out = MAPPER.createObjectNode();
+                    out.put("ok", true);
+                    out.put("stopped", false);
+                    out.put("message", "No running local model server found for '" + cleanModel + "'.");
+                    return out;
                 }
-            }
+                stopProcessHandle(target.pid());
+                servers.removeIf(s -> modelMatches(s, cleanModel));
+                saveServers(normHome, servers);
+                ObjectNode out = MAPPER.createObjectNode();
+                out.put("ok", true);
+                out.put("stopped", true);
+                out.put("modelId", target.modelId());
+                out.put("pid", target.pid());
+                out.put("message", "Stopped local model server for '" + target.modelId() + "' (PID " + target.pid() + ").");
+                return out;
+            });
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("Failed to stop local model server: " + e.getMessage(), e);
         }
-        servers.removeIf(s -> s.modelId().equalsIgnoreCase(cleanModel));
-        saveServers(normHome, servers);
-        ObjectNode out = MAPPER.createObjectNode();
-        out.put("ok", true);
-        out.put("stopped", true);
-        out.put("modelId", target.modelId());
-        out.put("pid", target.pid());
-        out.put("message", "Stopped local model server for '" + target.modelId() + "' (PID " + target.pid() + ").");
-        return out;
     }
 
     /** Deletes a cached HuggingFace model directory from {@code ~/.cache/kompile/models/pipelines}. */
@@ -458,12 +608,29 @@ public final class LocalModelManagerService {
 
     /** Returns the live endpoint URI if a persistent local server is already serving {@code modelId}. */
     public static URI resolveRunningEndpoint(Path kompileHome, String modelId) {
-        if (kompileHome == null || modelId == null || modelId.isBlank()) {
+        return resolveRunningEndpoint(kompileHome, modelId, null);
+    }
+
+    /** Returns the live endpoint URI if a persistent local server matches {@code config}'s model and cache policy. */
+    public static URI resolveRunningEndpoint(Path kompileHome, ChatConfig config) {
+        if (kompileHome == null || config == null) {
             return null;
         }
+        boolean prefixCacheEnabled = config.promptCacheRetention()
+                != ProviderPromptCacheCapabilities.Retention.NONE;
+        return resolveRunningEndpoint(kompileHome, config.getModel(), prefixCacheEnabled);
+    }
+
+    static URI resolveRunningEndpoint(Path kompileHome, String modelId, Boolean prefixCacheEnabled) {
+        if (kompileHome == null) {
+            return null;
+        }
+        String requested = normalizeRequestedModelId(modelId);
         try {
             for (RunningServer srv : loadAndPruneServers(SafePaths.resolveTrustedPrefix(kompileHome))) {
-                if (srv.modelId().equalsIgnoreCase(modelId.trim()) && probeHttpHealthy(srv.baseUrl())) {
+                if (modelMatches(srv, requested)
+                        && prefixCacheCompatible(srv, prefixCacheEnabled)
+                        && probeServingEndpointHealthy(srv)) {
                     return URI.create(srv.baseUrl());
                 }
             }
@@ -557,9 +724,13 @@ public final class LocalModelManagerService {
             String host = n.path("host").asText("127.0.0.1");
             int port = n.path("port").asInt(0);
             String baseUrl = n.path("baseUrl").asText("");
-            String mode = n.path("mode").asText("local-serving");
+            String mode = n.path("mode").asText(MODE_LOCAL_SERVING);
             String startedAt = n.path("startedAt").asText("");
             String logFile = n.path("logFile").asText("");
+            String modelPath = n.path("modelPath").asText("");
+            Boolean prefixCacheEnabled = n.hasNonNull("prefixCacheEnabled") && n.get("prefixCacheEnabled").isBoolean()
+                    ? n.get("prefixCacheEnabled").asBoolean()
+                    : null;
             if (modelId.isBlank() || baseUrl.isBlank()) {
                 pruned = true;
                 continue;
@@ -568,7 +739,8 @@ public final class LocalModelManagerService {
                     ? ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false)
                     : probeHttpHealthy(baseUrl);
             if (isAlive) {
-                alive.add(new RunningServer(modelId, pid, host, port, baseUrl, mode, startedAt, logFile));
+                alive.add(new RunningServer(modelId, pid, host, port, baseUrl, mode, startedAt, logFile,
+                        modelPath, prefixCacheEnabled));
             } else {
                 pruned = true;
             }
@@ -601,6 +773,27 @@ public final class LocalModelManagerService {
         return kompileHome.resolve("local-models").resolve("servers.json");
     }
 
+    private static Path serversLockFile(Path kompileHome) {
+        return kompileHome.resolve("local-models").resolve(".servers.lock");
+    }
+
+    @FunctionalInterface
+    private interface LockedAction<T> {
+        T run() throws Exception;
+    }
+
+    private static <T> T withServersLock(Path kompileHome, LockedAction<T> action) throws Exception {
+        Path lockPath = serversLockFile(kompileHome);
+        Files.createDirectories(lockPath.getParent());
+        synchronized (SERVERS_JVM_LOCK) {
+            try (FileChannel channel = FileChannel.open(lockPath,
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                 FileLock ignored = channel.lock()) {
+                return action.run();
+            }
+        }
+    }
+
     private static ObjectNode serverToJson(RunningServer s) {
         ObjectNode n = MAPPER.createObjectNode();
         n.put("modelId", s.modelId());
@@ -613,7 +806,111 @@ public final class LocalModelManagerService {
         if (s.logFile() != null && !s.logFile().isBlank()) {
             n.put("logFile", s.logFile());
         }
+        if (s.modelPath() != null && !s.modelPath().isBlank()) {
+            n.put("modelPath", s.modelPath());
+        }
+        if (s.prefixCacheEnabled() != null) {
+            n.put("prefixCacheEnabled", s.prefixCacheEnabled());
+        }
         return n;
+    }
+
+    private static void stopProcessHandle(long pid) {
+        if (pid <= 0) {
+            return;
+        }
+        Optional<ProcessHandle> ph = ProcessHandle.of(pid);
+        if (ph.isPresent() && ph.get().isAlive()) {
+            ph.get().destroy();
+            try {
+                ph.get().onExit().get(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                if (ph.get().isAlive()) {
+                    ph.get().destroyForcibly();
+                }
+            }
+        }
+    }
+
+    static String normalizeRequestedModelId(String modelId) {
+        return modelId == null || modelId.isBlank()
+                ? KompileLocalServingBootstrap.DEFAULT_MODEL
+                : modelId.trim();
+    }
+
+    static boolean modelMatches(RunningServer srv, String requestedModelId) {
+        if (srv == null || srv.modelId() == null || requestedModelId == null || requestedModelId.isBlank()) {
+            return false;
+        }
+        String req = requestedModelId.trim();
+        if (srv.modelId().equalsIgnoreCase(req)) {
+            return true;
+        }
+        String normSrv = normalizeModelKey(srv.modelId());
+        String normReq = normalizeModelKey(req);
+        if (!normSrv.isEmpty() && normSrv.equals(normReq)) {
+            return true;
+        }
+        if (srv.modelPath() != null && !srv.modelPath().isBlank()) {
+            try {
+                Path reqPath = Path.of(req).toAbsolutePath().normalize();
+                Path srvPath = Path.of(srv.modelPath()).toAbsolutePath().normalize();
+                if (reqPath.equals(srvPath)) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+                // Not a filesystem path.
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeModelKey(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]", "");
+    }
+
+    static boolean prefixCacheCompatible(RunningServer srv, Boolean requestedPrefixCache) {
+        if (requestedPrefixCache == null || srv == null || srv.prefixCacheEnabled() == null) {
+            return true;
+        }
+        return Objects.equals(srv.prefixCacheEnabled(), requestedPrefixCache);
+    }
+
+    static long configuredAutoIdleMs() {
+        String raw = System.getProperty(AUTO_IDLE_MS_PROPERTY);
+        if (raw == null || raw.isBlank()) {
+            raw = System.getProperty("kompile.serving.subprocess.idle-shutdown-ms");
+        }
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_AUTO_IDLE_MS;
+        }
+        try {
+            long parsed = Long.parseLong(raw.trim());
+            return Math.max(0L, parsed);
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_AUTO_IDLE_MS;
+        }
+    }
+
+    private static int configuredMaxAutoServers() {
+        String raw = System.getProperty(MAX_AUTO_SERVERS_PROPERTY);
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_MAX_AUTO_SERVERS;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            return Math.max(1, parsed);
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_MAX_AUTO_SERVERS;
+        }
+    }
+
+    static void setDetachedStarterForTests(DetachedServerStarter starter) {
+        detachedStarter = starter == null ? DEFAULT_DETACHED_STARTER : starter;
+    }
+
+    static void resetForTests() {
+        detachedStarter = DEFAULT_DETACHED_STARTER;
     }
 
     private static Path findServingLauncher(Path installRoot, Path kompileHome) {
@@ -633,26 +930,76 @@ public final class LocalModelManagerService {
         return null;
     }
 
+    static boolean probeServingEndpointHealthy(RunningServer srv) {
+        if (srv == null || srv.baseUrl() == null || srv.baseUrl().isBlank()) {
+            return false;
+        }
+        String clean = stripTrailingSlash(srv.baseUrl());
+        boolean directServing = MODE_LOCAL_SERVING.equals(srv.mode()) || MODE_AUTO_SERVING.equals(srv.mode());
+        if (directServing) {
+            Boolean statusResult = probeLlmStatus(clean);
+            if (statusResult != null) {
+                return statusResult;
+            }
+            // Fallback for lightweight or legacy servers exposing only /health.
+            return probePath2xx(clean, "/health");
+        }
+        return probeHttpHealthy(srv.baseUrl());
+    }
+
     static boolean probeHttpHealthy(String baseUrl) {
         if (baseUrl == null || baseUrl.isBlank()) {
             return false;
         }
         String clean = stripTrailingSlash(baseUrl);
-        for (String path : List.of("/health", "/api/staging/models")) {
-            try {
-                HttpRequest req = HttpRequest.newBuilder(URI.create(clean + path))
-                        .timeout(Duration.ofMillis(1200))
-                        .GET()
-                        .build();
-                HttpResponse<Void> resp = HTTP.send(req, HttpResponse.BodyHandlers.discarding());
-                if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
-                    return true;
-                }
-            } catch (Exception ignored) {
-                // Not reachable at this endpoint.
-            }
+        if (probePath2xx(clean, "/health")) {
+            return true;
         }
-        return false;
+        Boolean statusResult = probeLlmStatus(clean);
+        if (statusResult != null) {
+            return statusResult;
+        }
+        return probePath2xx(clean, "/api/staging/models");
+    }
+
+    private static Boolean probeLlmStatus(String cleanBaseUrl) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(cleanBaseUrl + "/api/llm/status"))
+                    .timeout(Duration.ofMillis(1200))
+                    .GET()
+                    .build();
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                String body = resp.body();
+                if (body != null && !body.isBlank()) {
+                    try {
+                        JsonNode json = MAPPER.readTree(body);
+                        if (json.has("loaded") && json.get("loaded").isBoolean()) {
+                            return json.get("loaded").asBoolean();
+                        }
+                    } catch (Exception ignored) {
+                        // Non-JSON 2xx still indicates a live endpoint.
+                    }
+                }
+                return Boolean.TRUE;
+            }
+        } catch (Exception ignored) {
+            // Not reachable or not a direct serving endpoint.
+        }
+        return null;
+    }
+
+    private static boolean probePath2xx(String cleanBaseUrl, String path) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(cleanBaseUrl + path))
+                    .timeout(Duration.ofMillis(1200))
+                    .GET()
+                    .build();
+            HttpResponse<Void> resp = HTTP.send(req, HttpResponse.BodyHandlers.discarding());
+            return resp.statusCode() >= 200 && resp.statusCode() < 300;
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private static void attachModelMetadata(
