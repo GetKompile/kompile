@@ -1,0 +1,101 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ */
+package ai.kompile.utils;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class LocalModelMetadataTest {
+
+    @Test
+    void parsesGptOssHarmonyReasoningEffortDefault() {
+        String template = """
+                {%- set reasoning_effort = reasoning_effort | default('medium') -%}
+                <|start|>system<|message|>Reasoning: {{ reasoning_effort }}<|end|>
+                """;
+        LocalModelMetadata.ThinkingControls controls = LocalModelMetadata.parseChatTemplate(template);
+        assertTrue(controls.supported());
+        assertEquals(List.of("low", "medium", "high"), controls.values());
+        assertEquals("medium", controls.defaultValue());
+        assertTrue(controls.defaultThinkingEnabled());
+        assertEquals(Map.of("reasoning_effort", "high"), controls.templateArguments("high"));
+    }
+
+    @Test
+    void parsesQwenEnableThinkingDefaultOn() {
+        String template = """
+                {%- if enable_thinking is defined and enable_thinking is false %}
+                <think>
+                </think>
+                {%- endif %}
+                """;
+        LocalModelMetadata.ThinkingControls controls = LocalModelMetadata.parseChatTemplate(template);
+        assertEquals(List.of("enabled", "disabled"), controls.values());
+        assertEquals("enabled", controls.defaultValue());
+        assertTrue(controls.defaultThinkingEnabled());
+        assertEquals(Map.of("enable_thinking", false), controls.templateArguments("disabled"));
+    }
+
+    @Test
+    void thinkingEnabledHandlesToggleEffortAndDefault() {
+        assertTrue(LocalModelMetadata.ThinkingControls.isThinkingEnabled(Map.of("enable_thinking", true), false));
+        assertFalse(LocalModelMetadata.ThinkingControls.isThinkingEnabled(Map.of("enable_thinking", false), true));
+        assertTrue(LocalModelMetadata.ThinkingControls.isThinkingEnabled(Map.of("thinking", true), false));
+        assertFalse(LocalModelMetadata.ThinkingControls.isThinkingEnabled(Map.of("thinking", false), true));
+        assertTrue(LocalModelMetadata.ThinkingControls.isThinkingEnabled(Map.of("reasoning_effort", "high"), false));
+        assertFalse(LocalModelMetadata.ThinkingControls.isThinkingEnabled(Map.of("reasoning_effort", "none"), true));
+        assertTrue(LocalModelMetadata.ThinkingControls.isThinkingEnabled(Map.of(), true));
+        assertFalse(LocalModelMetadata.ThinkingControls.isThinkingEnabled(Map.of(), false));
+    }
+
+    @Test
+    void inspectsConfigJsonContextLengthVisionAndTokenizerTemplate(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve("config.json"), """
+                {
+                  "model_type": "gemma4",
+                  "vision_config": { "hidden_size": 1152 },
+                  "text_config": { "max_position_embeddings": 131072 }
+                }
+                """);
+        Files.writeString(dir.resolve("tokenizer_config.json"), """
+                {
+                  "bos_token": "<bos>",
+                  "chat_template": "{% if enable_thinking is defined and enable_thinking %}think{% endif %}"
+                }
+                """);
+        LocalModelMetadata.ModelInfo info = LocalModelMetadata.inspectLocation(dir);
+        assertEquals(131072, info.contextLength());
+        assertEquals(Boolean.TRUE, info.supportsImageInput());
+        assertEquals(List.of("enabled", "disabled"), info.thinking().values());
+        assertEquals("disabled", info.thinking().defaultValue());
+        assertFalse(info.thinking().defaultThinkingEnabled());
+    }
+
+    @Test
+    void extractsNamedArrayChatTemplateFromTokenizerConfig() {
+        String json = """
+                {
+                  "chat_template": [
+                    { "name": "tool_use", "template": "plain" },
+                    { "name": "default", "template": "{% if thinking | default(false) %}on{% endif %}" }
+                  ]
+                }
+                """;
+        String extracted = LocalModelMetadata.extractChatTemplateFromJson(json);
+        LocalModelMetadata.ThinkingControls controls = LocalModelMetadata.parseChatTemplate(extracted);
+        assertEquals(List.of("enabled", "disabled"), controls.values());
+        assertEquals("disabled", controls.defaultValue());
+        assertEquals(Map.of("thinking", true), controls.templateArguments("enabled"));
+    }
+}

@@ -135,9 +135,18 @@ public final class WebModelCatalog {
         String current = config == null ? null : emptyToNull(config.getModel());
         ModelCatalogSelection.CatalogList catalog =
                 ModelCatalogSelection.listForPicker(result, provider, fallbackStorePath);
+        Map<String, Integer> discoveredContext = new java.util.HashMap<>();
+        if (result != null && result.models() != null) {
+            for (ai.kompile.cli.main.chat.config.LiveModelDiscovery.Model discovered : result.models()) {
+                if (discovered.contextWindow() > 0) {
+                    discoveredContext.putIfAbsent(discovered.id().toLowerCase(java.util.Locale.ROOT), discovered.contextWindow());
+                }
+            }
+        }
         List<Entry> entries = new ArrayList<>();
         for (String id : catalog.models()) {
-            entries.add(new Entry(id, id, contextLimit(provider, id)));
+            Integer liveCtx = discoveredContext.get(id.toLowerCase(java.util.Locale.ROOT));
+            entries.add(new Entry(id, id, liveCtx != null && liveCtx > 0 ? liveCtx : contextLimit(provider, id)));
         }
         String note = !catalog.banner().isBlank() ? catalog.banner()
                 : entries.isEmpty() ? result.message() : "";
@@ -225,9 +234,15 @@ public final class WebModelCatalog {
                 SetupWizard.providerPickerOrder());
         String currentVendor = config == null ? null
                 : SetupWizard.vendorForProvider(config.getProvider());
+        if (ai.kompile.cli.main.extensions.InstalledCliExtensions.isLocalRuntimePresent()
+                || "kompile-local".equalsIgnoreCase(currentVendor)) {
+            vendorIds.add("kompile-local");
+        }
+        if ("kompile-peer".equalsIgnoreCase(currentVendor)) {
+            vendorIds.add("kompile-peer");
+        }
         if (currentVendor != null && !currentVendor.isBlank()
-                && !"kompile".equalsIgnoreCase(currentVendor)
-                && !"kompile-local".equalsIgnoreCase(currentVendor)) {
+                && !"kompile".equalsIgnoreCase(currentVendor)) {
             vendorIds.add(currentVendor);
         }
         List<VendorEntry> vendors = new ArrayList<>();

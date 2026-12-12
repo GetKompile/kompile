@@ -560,8 +560,10 @@ class ChatCommandRoutingTest {
 
         assertTrue(ChatRepl.canHotSwitchLocalProvider(direct));
         assertFalse(ChatRepl.canHotSwitchLocalProvider(server));
-        assertFalse(ChatRepl.canHotSwitchLocalProvider(
+        assertTrue(ChatRepl.canHotSwitchLocalProvider(
                 new ChatConfig("kompile-local", null, "Qwen2.5-0.5B-Instruct", null)));
+        assertTrue(ChatRepl.canHotSwitchLocalProvider(
+                new ChatConfig("kompile-peer", null, "gpu-box/Qwen3-8B", null)));
         assertFalse(ChatRepl.canHotSwitchLocalProvider(passthrough));
     }
 

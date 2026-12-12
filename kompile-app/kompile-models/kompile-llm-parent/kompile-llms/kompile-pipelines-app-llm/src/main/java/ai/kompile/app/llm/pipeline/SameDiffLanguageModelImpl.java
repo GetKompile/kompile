@@ -26,6 +26,7 @@ import ai.kompile.pipelines.framework.core.context.DefaultContext;
 import ai.kompile.pipelines.framework.core.context.NoOpProfiler;
 import ai.kompile.pipelines.steps.samediff.llm.SameDiffLanguageModelStepRunner;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.utils.LocalModelMetadata;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.deeplearning4j.llm.generation.ChatGenerationResult;
@@ -330,6 +331,17 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     public int getMaxContextLength() {
         LoadedModel current = this.loaded;
         return current == null ? 0 : current.backend.contextWindow();
+    }
+
+    /**
+     * Thinking/reasoning controls declared by the loaded model's chat template, or
+     * {@link LocalModelMetadata.ThinkingControls#NONE} when none are declared.
+     * Surfaces in {@code /api/llm/status} so chat harnesses and OpenAI facades can reconcile
+     * live capabilities without re-reading artifacts from disk.
+     */
+    public LocalModelMetadata.ThinkingControls getThinkingControls() {
+        LoadedModel current = this.loaded;
+        return current == null ? LocalModelMetadata.ThinkingControls.NONE : current.backend.thinkingControls();
     }
 
     /**
@@ -1786,8 +1798,13 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     }
 
     static boolean thinkingEnabled(ChatTemplate.Request request) {
-        return request != null
-                && booleanOpt(request.getTemplateArguments(), "enable_thinking", false);
+        return thinkingEnabled(request, false);
+    }
+
+    static boolean thinkingEnabled(ChatTemplate.Request request, boolean defaultEnabled) {
+        return LocalModelMetadata.ThinkingControls.isThinkingEnabled(
+                request == null ? null : request.getTemplateArguments(),
+                defaultEnabled);
     }
 
     private static boolean booleanOpt(Map<String, Object> opts, String key, boolean defaultValue) {
@@ -1865,6 +1882,10 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             );
         }
 
+        default LocalModelMetadata.ThinkingControls thinkingControls() {
+            return LocalModelMetadata.ThinkingControls.NONE;
+        }
+
         /** The context window generation enforces, in tokens; 0 when the backend doesn't know it. */
         default int contextWindow() {
             return 0;
@@ -1900,6 +1921,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         }
         private final int continuationChunkTokens;
         private final SamplingConfig thinkingSampling;
+        private final LocalModelMetadata.ThinkingControls thinkingControls;
         /**
          * Model-owned tool definition shape resolved at load time (model opts, default STANDARD).
          * Takes precedence over any per-request wire hint: the loaded pipeline's chat template is
@@ -1927,7 +1949,13 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     validateContinuationChunkTokens(continuationChunkTokens);
             this.thinkingSampling = Objects.requireNonNull(
                     thinkingSampling, "thinkingSampling");
+            this.thinkingControls = LocalModelMetadata.parseChatTemplate(chatTemplate);
             this.modelToolDefinitionFormat = modelToolDefinitionFormat;
+        }
+
+        @Override
+        public LocalModelMetadata.ThinkingControls thinkingControls() {
+            return thinkingControls;
         }
 
         @Override
@@ -1988,7 +2016,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 throw new IllegalArgumentException(
                         "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
             }
-            SamplingConfig requestSampling = thinkingEnabled(request)
+            SamplingConfig requestSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
                     ? thinkingSampling : pipeline.getSamplingConfig();
             return pipeline.generateChat(
                     request, requestedMaxNewTokens, requestSampling);

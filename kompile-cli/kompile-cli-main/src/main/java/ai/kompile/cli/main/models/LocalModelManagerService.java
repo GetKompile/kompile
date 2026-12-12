@@ -220,9 +220,12 @@ public final class LocalModelManagerService {
             node.put("stagingUrl", stagingUrl);
         }
 
-        // Attach active local serving status
+        // Attach active local serving status and reconciled thinking/context metadata
+        ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.KompileStatusMetadata stagingStatus =
+                ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.probeKompileStatus(stagingUrl).orElse(null);
         for (ObjectNode node : byIdLower.values()) {
-            String idLower = node.path("id").asText("").toLowerCase(Locale.ROOT);
+            String modelId = node.path("id").asText("");
+            String idLower = modelId.toLowerCase(Locale.ROOT);
             RunningServer srv = serverByModelLower.get(idLower);
             if (srv != null) {
                 node.put("serving", true);
@@ -232,6 +235,7 @@ public final class LocalModelManagerService {
             } else {
                 node.put("serving", false);
             }
+            attachModelMetadata(node, modelId, stagingStatus);
         }
 
         ObjectNode out = MAPPER.createObjectNode();
@@ -651,7 +655,57 @@ public final class LocalModelManagerService {
         return false;
     }
 
-    private static List<String> fetchStagingModelIds(String stagingUrl) {
+    private static void attachModelMetadata(
+            ObjectNode node,
+            String modelId,
+            ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.KompileStatusMetadata stagingStatus) {
+        String pathStr = node.path("path").asText("");
+        ai.kompile.utils.LocalModelMetadata.ModelInfo info = !pathStr.isBlank()
+                ? ai.kompile.utils.LocalModelMetadata.inspectLocation(Path.of(pathStr))
+                : KompileLocalModels.inspectModel(modelId, null);
+        int contextWindow = info.contextLength();
+        List<String> variants = info.thinking().values();
+        Map<String, String> labels = info.thinking().labels();
+        String defaultThinking = info.thinking().defaultValue();
+        String toggleArg = info.thinking().toggleArgument();
+        String effortArg = info.thinking().effortArgument();
+
+        if (stagingStatus != null && stagingStatus.modelId() != null
+                && stagingStatus.modelId().equalsIgnoreCase(modelId)) {
+            if (stagingStatus.maxContextLength() > 0) {
+                contextWindow = stagingStatus.maxContextLength();
+            }
+            if (variants.isEmpty() && !stagingStatus.thinkingVariants().isEmpty()) {
+                variants = stagingStatus.thinkingVariants();
+                labels = stagingStatus.thinkingLabels();
+                defaultThinking = stagingStatus.defaultThinking();
+                toggleArg = stagingStatus.thinkingToggleArgument();
+                effortArg = stagingStatus.thinkingEffortArgument();
+            }
+        }
+        if (contextWindow > 0) {
+            node.put("contextWindow", contextWindow);
+        }
+        if (!variants.isEmpty()) {
+            ArrayNode varArr = node.putArray("thinkingVariants");
+            variants.forEach(varArr::add);
+            if (!labels.isEmpty()) {
+                ObjectNode lblObj = node.putObject("thinkingLabels");
+                labels.forEach(lblObj::put);
+            }
+            if (defaultThinking != null && !defaultThinking.isBlank()) {
+                node.put("defaultThinking", defaultThinking);
+            }
+            if (toggleArg != null && !toggleArg.isBlank()) {
+                node.put("thinkingToggleArgument", toggleArg);
+            }
+            if (effortArg != null && !effortArg.isBlank()) {
+                node.put("thinkingEffortArgument", effortArg);
+            }
+        }
+    }
+
+    public static List<String> fetchStagingModelIds(String stagingUrl) {
         try {
             HttpRequest req = HttpRequest.newBuilder(URI.create(stripTrailingSlash(stagingUrl) + "/api/staging/models"))
                     .header("Accept", "application/json")
@@ -669,7 +723,10 @@ public final class LocalModelManagerService {
             }
             List<String> ids = new ArrayList<>();
             for (JsonNode n : listNode) {
-                String id = n.isTextual() ? n.asText("") : n.path("id").asText(n.path("modelId").asText(""));
+                // StagingModelInfo serializes @JsonProperty("model_id"); accept id/modelId too.
+                String id = n.isTextual()
+                        ? n.asText("")
+                        : n.path("model_id").asText(n.path("id").asText(n.path("modelId").asText("")));
                 if (!id.isBlank()) {
                     ids.add(id.trim());
                 }

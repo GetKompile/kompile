@@ -117,6 +117,20 @@ public final class PeerModelHandler {
             throw new IllegalArgumentException("request JSON object is required for model_chat.");
         }
         ObjectNode payload = (ObjectNode) payloadNode.deepCopy();
+        // Resolve client thinking choice against the peer's own model files/template when the
+        // client didn't have the model locally to compute templateArguments.
+        String thinking = payload.path("thinking").asText("").trim();
+        payload.remove("thinking");
+        if (!thinking.isEmpty() && payload.path("request").isObject()) {
+            ObjectNode structured = (ObjectNode) payload.path("request");
+            if (!structured.has("templateArguments") || structured.path("templateArguments").isEmpty()) {
+                java.util.Map<String, Object> args =
+                        ai.kompile.cli.main.chat.config.KompileLocalModels.templateArguments(modelId, thinking);
+                if (!args.isEmpty()) {
+                    structured.set("templateArguments", MAPPER.valueToTree(args));
+                }
+            }
+        }
         ChatResult result = chatExecutor.execute(modelId, payload);
         ObjectNode out = SyncProtocol.ok(id);
         out.put("model", modelId);

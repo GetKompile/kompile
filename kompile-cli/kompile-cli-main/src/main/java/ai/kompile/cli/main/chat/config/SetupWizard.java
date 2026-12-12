@@ -1817,7 +1817,8 @@ public class SetupWizard {
         if (sameProvider) provider = config.routeProvider();
         String baseUrl = sameProvider ? config.getBaseUrl() : null;
         if (transientApiKey != null && !transientApiKey.isBlank()) {
-            return ModelDiscoveryHttp.refreshResult(provider, transientApiKey, baseUrl);
+            return LocalRunnerMetadataProber.enrichIfLocal(
+                    provider, baseUrl, ModelDiscoveryHttp.refreshResult(provider, transientApiKey, baseUrl));
         }
         if (sameProvider && config.isClaudeCliNative()) {
             return ModelDiscoveryHttp.discoverClaudeCliResult(config);
@@ -1832,13 +1833,15 @@ public class SetupWizard {
                     return ModelDiscovery.Result.failure(ModelDiscovery.Status.AUTH_REQUIRED,
                             "No API key is available for the selected authentication route.", List.of());
                 }
-                return ModelDiscoveryHttp.refreshResultWithAuth(provider, auth, baseUrl);
+                return LocalRunnerMetadataProber.enrichIfLocal(
+                        provider, baseUrl, ModelDiscoveryHttp.refreshResultWithAuth(provider, auth, baseUrl));
             } catch (ChatConfig.AuthenticationException error) {
                 return ModelDiscovery.Result.failure(ModelDiscoveryHttp.credentialStatus(error.failure()),
                         error.failure().message(), List.of());
             }
         }
-        return ModelDiscoveryHttp.refreshResult(provider, transientApiKey, baseUrl);
+        return LocalRunnerMetadataProber.enrichIfLocal(
+                provider, baseUrl, ModelDiscoveryHttp.refreshResult(provider, transientApiKey, baseUrl));
     }
 
     /** Force a live provider request, bypassing and refreshing the model cache. */
@@ -2287,9 +2290,6 @@ public class SetupWizard {
         }
 
         ChatProvider providerDescriptor = ChatProviderRegistry.find(provider);
-        if (providerDescriptor == null) {
-            return ThinkingCapabilityProvider.ThinkingCapabilities.none();
-        }
 
         LiveModelDiscovery.Model liveModel = discovery == null ? null
                 : discovery.models().stream()
@@ -2298,6 +2298,11 @@ public class SetupWizard {
                 .orElse(null);
         if (liveModel == null) {
             liveModel = new LiveModelDiscovery.Model(model.trim(), List.of());
+        }
+        if (providerDescriptor == null) {
+            // External local endpoints (custom, ollama, LM Studio, llama.cpp, vLLM, staging /v1)
+            // have no static ServiceLoader ChatProvider, yet still carry live probed capabilities.
+            return ProviderThinkingCapabilities.forProvider(provider).resolve(liveModel);
         }
         return providerDescriptor.thinkingCapabilityProvider().resolve(liveModel);
     }

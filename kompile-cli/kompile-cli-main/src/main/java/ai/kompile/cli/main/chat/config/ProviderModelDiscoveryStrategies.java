@@ -63,7 +63,30 @@ final class ProviderModelDiscoveryStrategies {
             for (JsonNode m : discovered.path("models")) {
                 String qid = m.path("qualifiedId").asText("").trim();
                 if (!qid.isEmpty()) {
-                    models.add(new LiveModelDiscovery.Model(qid, List.of()));
+                    List<String> variants = new ArrayList<>();
+                    if (m.path("thinkingVariants").isArray()) {
+                        for (JsonNode v : m.path("thinkingVariants")) {
+                            String val = v.asText("").trim();
+                            if (!val.isEmpty()) variants.add(val);
+                        }
+                    }
+                    java.util.Map<String, String> labels = new java.util.LinkedHashMap<>();
+                    if (m.path("thinkingLabels").isObject()) {
+                        m.path("thinkingLabels").fields().forEachRemaining(e -> {
+                            if (e.getValue().isTextual()) labels.put(e.getKey(), e.getValue().asText());
+                        });
+                    }
+                    String defaultThinking = m.path("defaultThinking").asText("").trim();
+                    int contextWindow = Math.max(0, m.path("contextWindow").asInt(0));
+                    models.add(new LiveModelDiscovery.Model(
+                            qid,
+                            variants,
+                            labels,
+                            defaultThinking,
+                            false,
+                            variants.isEmpty() ? "" : "peer:chat_template",
+                            contextWindow,
+                            0));
                 }
             }
             if (models.isEmpty()) {

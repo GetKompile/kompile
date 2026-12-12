@@ -861,8 +861,28 @@ public final class LiveModelDiscovery {
 
         addVariantNode(model.path("supportedReasoningEfforts"), builder);
         addVariantNode(model.path("supported_reasoning_levels"), builder);
+        addVariantNode(model.path("thinking_variants"), builder);
+        addVariantNode(model.path("thinkingVariants"), builder);
         addVariantNode(model.path("variants"), builder);
+        JsonNode thinkingLabels = model.path("thinking_labels");
+        if (!thinkingLabels.isObject()) thinkingLabels = model.path("thinkingLabels");
+        if (thinkingLabels.isObject()) {
+            thinkingLabels.fields().forEachRemaining(entry -> {
+                if (entry.getValue().isTextual() && builder.variants.contains(entry.getKey())) {
+                    builder.addVariant(entry.getKey(), entry.getValue().asText());
+                }
+            });
+        }
         JsonNode capabilities = model.path("capabilities");
+        if (capabilities.isArray()) {
+            for (JsonNode cap : capabilities) {
+                String capName = cap.asText("").trim().toLowerCase(Locale.ROOT);
+                if ("thinking".equals(capName) || "reasoning".equals(capName)) {
+                    builder.addVariant("enabled", "Thinking on");
+                    builder.addVariant("disabled", "Thinking off");
+                }
+            }
+        }
         addVariantNode(capabilities.path("variants"), builder);
         addVariantNode(capabilities.path("thinking").path("variants"), builder);
         addVariantNode(capabilities.path("thinking").path("efforts"), builder);
