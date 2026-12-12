@@ -17,6 +17,7 @@ package ai.kompile.app.llm.pipeline;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.routing.ServiceEndpointsConfigManager;
+import ai.kompile.utils.LocalModelMetadata;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -293,6 +294,20 @@ public class LlmModelController {
         if (maxContextLength > 0) {
             // Omitted when unknown, so a client falls back to its own default window.
             response.put("maxContextLength", maxContextLength);
+        }
+        LocalModelMetadata.ThinkingControls thinking = languageModel.getThinkingControls();
+        if (thinking != null && thinking.supported()) {
+            response.put("thinkingVariants", thinking.values());
+            response.put("thinkingLabels", thinking.labels());
+            if (!thinking.defaultValue().isBlank()) {
+                response.put("defaultThinking", thinking.defaultValue());
+            }
+            if (thinking.toggleArgument() != null) {
+                response.put("thinkingToggleArgument", thinking.toggleArgument());
+            }
+            if (thinking.effortArgument() != null) {
+                response.put("thinkingEffortArgument", thinking.effortArgument());
+            }
         }
         response.put("inflightGenerations", languageModel.getInflightGenerationCount());
         if (languageModel.getInflightGenerationCount() > 0) {

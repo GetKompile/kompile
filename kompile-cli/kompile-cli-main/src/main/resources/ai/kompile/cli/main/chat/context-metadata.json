@@ -56,6 +56,16 @@
       "source": "https://docs.x.ai/developers/rest-api-reference/inference/models"
     },
     "zai": {"context": [], "output": []},
-    "deepseek": {"context": [], "output": []}
+    "deepseek": {"context": [], "output": []},
+    "custom": {
+      "context": ["/context_length", "/max_model_len", "/max_context_length", "/loaded_context_length", "/context_window", "/max_context_window_tokens", "/n_ctx", "/meta/n_ctx_train"],
+      "output": ["/max_output_tokens", "/max_completion_tokens", "/max_tokens"],
+      "source": "Local OpenAI-compatible servers (Kompile staging, vLLM, LM Studio, llama.cpp)"
+    },
+    "ollama": {
+      "context": ["/context_length", "/context_window", "/max_context_length"],
+      "output": ["/max_output_tokens", "/max_tokens"],
+      "source": "https://docs.ollama.com/api"
+    }
   }
 }

@@ -162,6 +162,15 @@ public class ModelContextResolver {
             }
         }
 
+        // Before a kompile-local serving child starts (e.g. /model or setup), read the model's
+        // declared context length from config.json or GGUF header rather than falling back to 128K.
+        if (context == 0 && KOMPILE_LOCAL.equals(provider) && model != null && !model.isBlank()) {
+            int localCtx = KompileLocalModels.localContextLength(model);
+            if (localCtx > 0) {
+                context = localCtx;
+            }
+        }
+
         // Pass provider and literal model id separately: flattening them loses provenance when
         // an aggregator publishes ids such as "openai/gpt-6-astra" in its own namespace.
         if (context <= 0) context = ModelContextWindows.getContextWindow(provider, model);

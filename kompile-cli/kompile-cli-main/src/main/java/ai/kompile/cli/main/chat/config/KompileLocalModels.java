@@ -8,11 +8,14 @@ package ai.kompile.cli.main.chat.config;
 import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
+import ai.kompile.cli.main.models.LocalModelManagerService;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import ai.kompile.modelmanager.KompileModelManager;
 import ai.kompile.project.KompileProjectStore;
+import ai.kompile.utils.LocalModelMetadata;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -59,22 +62,109 @@ public final class KompileLocalModels {
     static List<LiveModelDiscovery.Model> discover(KompileModelManager manager) {
         List<LiveModelDiscovery.Model> models = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
+        LocalRunnerMetadataProber.KompileStatusMetadata stagingStatus =
+                LocalRunnerMetadataProber.probeKompileStatus(LocalModelManagerService.stagingBaseUrl()).orElse(null);
         for (String id : cachedHuggingFaceModelIds(manager)) {
             if (seen.add(id.toLowerCase(Locale.ROOT))) {
-                models.add(LocalModelThinking.liveModel(id, manager));
+                models.add(reconciledLiveModel(id, manager, stagingStatus));
             }
         }
         for (String id : installedModelIds(manager.getBaseCachePath().resolve("pipelines"))) {
             if (seen.add(id.toLowerCase(Locale.ROOT))) {
-                models.add(LocalModelThinking.liveModel(id, manager));
+                models.add(reconciledLiveModel(id, manager, stagingStatus));
             }
         }
         for (String id : projectModelIds()) {
             if (seen.add(id.toLowerCase(Locale.ROOT))) {
-                models.add(LocalModelThinking.liveModel(id, manager));
+                models.add(reconciledLiveModel(id, manager, stagingStatus));
             }
         }
+        for (String id : LocalModelManagerService.fetchStagingModelIds(LocalModelManagerService.stagingBaseUrl())) {
+            if (seen.add(id.toLowerCase(Locale.ROOT))) {
+                models.add(reconciledLiveModel(id, manager, stagingStatus));
+            }
+        }
+        if (stagingStatus != null && stagingStatus.modelId() != null && !stagingStatus.modelId().isBlank()
+                && seen.add(stagingStatus.modelId().toLowerCase(Locale.ROOT))) {
+            models.add(reconciledLiveModel(stagingStatus.modelId(), manager, stagingStatus));
+        }
         return models;
+    }
+
+    /**
+     * Build one reconciled {@link LiveModelDiscovery.Model} for a local model id using both local
+     * artifact metadata ({@link LocalModelMetadata}) and live staging/serving status when loaded.
+     */
+    static LiveModelDiscovery.Model reconciledLiveModel(
+            String modelId,
+            KompileModelManager manager,
+            LocalRunnerMetadataProber.KompileStatusMetadata stagingStatus) {
+        LocalModelMetadata.ModelInfo info = inspectModel(modelId, manager);
+        LocalModelMetadata.ThinkingControls controls = info.thinking();
+        List<String> variants = controls.values();
+        Map<String, String> labels = controls.labels();
+        String defaultValue = controls.defaultValue();
+        String source = variants.isEmpty() ? "" : LocalModelThinking.CAPABILITY_SOURCE;
+        int contextWindow = info.contextLength();
+        int maxOutput = 0;
+
+        if (stagingStatus != null && stagingStatus.modelId() != null
+                && stagingStatus.modelId().equalsIgnoreCase(modelId)) {
+            if (stagingStatus.maxContextLength() > 0) {
+                contextWindow = stagingStatus.maxContextLength();
+            }
+            if (stagingStatus.maxOutputTokens() > 0) {
+                maxOutput = stagingStatus.maxOutputTokens();
+            }
+            if (variants.isEmpty() && !stagingStatus.thinkingVariants().isEmpty()) {
+                variants = stagingStatus.thinkingVariants();
+                labels = stagingStatus.thinkingLabels();
+                defaultValue = stagingStatus.defaultThinking();
+                source = "local:kompile-status";
+            }
+        }
+        return new LiveModelDiscovery.Model(
+                modelId, variants, labels, defaultValue, false, source, contextWindow, maxOutput);
+    }
+
+    /** Reconciled local artifact metadata (thinking controls, context length, vision support). */
+    public static LocalModelMetadata.ModelInfo inspectModel(String modelId, KompileModelManager manager) {
+        try {
+            Path location = LocalModelThinking.modelLocation(modelId, manager == null ? new KompileModelManager() : manager);
+            return location == null ? LocalModelMetadata.ModelInfo.EMPTY : LocalModelMetadata.inspectLocation(location);
+        } catch (RuntimeException unavailable) {
+            return LocalModelMetadata.ModelInfo.EMPTY;
+        }
+    }
+
+    /** Local disk context length (config.json or GGUF header) for a kompile-local model, or 0 if unknown. */
+    public static int localContextLength(String modelId) {
+        if (modelId == null || modelId.isBlank()) return 0;
+        return inspectModel(modelId, null).contextLength();
+    }
+
+    /** Chat-template arguments for the configured local model and thinking choice. */
+    public static Map<String, Object> templateArguments(String modelId, String thinking) {
+        if (thinking == null || thinking.isBlank()) return Map.of();
+        LocalModelMetadata.ThinkingControls controls = inspectModel(modelId, null).thinking();
+        if (controls.supported()) {
+            return controls.templateArguments(thinking);
+        }
+        // Fallback when the model is served remotely/by staging and not on standard local disk paths:
+        LocalRunnerMetadataProber.KompileStatusMetadata status =
+                LocalRunnerMetadataProber.probeKompileStatus(LocalModelManagerService.stagingBaseUrl()).orElse(null);
+        if (status != null && status.modelId() != null && status.modelId().equalsIgnoreCase(modelId)
+                && !status.thinkingVariants().isEmpty()) {
+            String toggle = status.thinkingToggleArgument();
+            String effort = status.thinkingEffortArgument();
+            List<String> efforts = status.thinkingVariants().stream()
+                    .filter(v -> !LocalModelMetadata.ENABLED.equalsIgnoreCase(v)
+                            && !LocalModelMetadata.DISABLED.equalsIgnoreCase(v))
+                    .toList();
+            return new LocalModelMetadata.ThinkingControls(toggle, effort, efforts, status.defaultThinking())
+                    .templateArguments(thinking);
+        }
+        return LocalModelThinking.templateArguments(modelId, thinking);
     }
 
     /**

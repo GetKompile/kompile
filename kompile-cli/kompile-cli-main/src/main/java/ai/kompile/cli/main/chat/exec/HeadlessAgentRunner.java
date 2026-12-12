@@ -453,6 +453,34 @@ public final class HeadlessAgentRunner {
             return new Result(2, "", opts.sessionId());
         }
 
+        // First-party local model mode in the web/headless harness: reuse a running persistent
+        // local server for this model if present, else bind via LocalServingRuntimePool just like
+        // interactive ChatCommand.runKompileLocalServingMode() does.
+        if (!serverMode && !durableResume && config.isKompileLocalServing()
+                && config.getLocalServingBinding() == null
+                && (config.getBaseUrl() == null || config.getBaseUrl().isBlank())) {
+            java.net.URI running = ai.kompile.cli.main.models.LocalModelManagerService.resolveRunningEndpoint(
+                    ai.kompile.cli.common.KompileHome.homeDirectory().toPath(), config.getModel());
+            if (running != null) {
+                config.setBaseUrl(running.toString());
+            } else {
+                int startupTimeoutSeconds = opts.timeoutMs() > 0
+                        ? (int) Math.max(60L, Math.min(600L, opts.timeoutMs() / 1000L))
+                        : 180;
+                try (ai.kompile.cli.main.chat.LocalServingRuntimePool.Lease runtime =
+                             ai.kompile.cli.main.chat.LocalServingRuntimePool.acquire(
+                                     config, startupTimeoutSeconds)) {
+                    runtime.applyTo(config);
+                } catch (ai.kompile.cli.main.chat.KompileLocalServingBootstrap.BootstrapException e) {
+                    String msg = "Could not start Kompile local serving for model '"
+                            + config.getModel() + "': " + e.getMessage();
+                    events.publishTerminal(HeadlessRunEvent.failed(opts.sessionId(), msg, 2));
+                    if (opts.outputMode() != OutputMode.JSON) realErr.println(msg);
+                    return new Result(2, "", opts.sessionId());
+                }
+            }
+        }
+
         if (productPolicy != null && (config.isKompileServer() || config.isClaudeCliNative() || config.isOpenCodeNative()
                 || ai.kompile.cli.main.chat.workflow.WorkflowSessionContext.current() != null))
             throw new IllegalArgumentException("Product worker requires a direct/local configured model without a workflow");

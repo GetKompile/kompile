@@ -3543,6 +3543,26 @@ public class DirectLlmClient implements AutoCloseable {
             // simply omit them.
             reasoning.put("summary", "auto");
             request.set("reasoning", reasoning);
+        } else if (ModelContextResolver.isLocalEndpoint(config.resolveBaseUrl())
+                || "ollama".equalsIgnoreCase(config.getProvider())) {
+            boolean ollama = LocalRunnerMetadataProber.isOllamaHint(
+                    config.getProvider(), config.resolveBaseUrl());
+            if ("enabled".equalsIgnoreCase(effort) || "disabled".equalsIgnoreCase(effort)) {
+                boolean enabled = "enabled".equalsIgnoreCase(effort);
+                ObjectNode kwargs = request.has("chat_template_kwargs")
+                        && request.get("chat_template_kwargs").isObject()
+                        ? (ObjectNode) request.get("chat_template_kwargs")
+                        : request.putObject("chat_template_kwargs");
+                kwargs.put("enable_thinking", enabled);
+                if (ollama) {
+                    request.put("think", enabled);
+                }
+            } else {
+                request.put("reasoning_effort", effort);
+                if (ollama) {
+                    request.put("think", effort);
+                }
+            }
         } else {
             request.put("reasoning_effort", effort);
         }
@@ -5422,10 +5442,15 @@ public class DirectLlmClient implements AutoCloseable {
             structured.put("toolChoice", tools.isEmpty() ? "NONE" : "AUTO");
             // The thinking level rides as chat-template arguments the model's own template
             // declares (enable_thinking / reasoning_effort); the engine renders them as given.
-            Map<String, Object> templateArguments = LocalModelThinking.templateArguments(
+            Map<String, Object> templateArguments = KompileLocalModels.templateArguments(
                     config.getModel(), config.getThinking());
             if (!templateArguments.isEmpty()) {
                 structured.set("templateArguments", objectMapper.valueToTree(templateArguments));
+            } else if (config.isKompilePeerServing()
+                    && config.getThinking() != null && !config.getThinking().isBlank()) {
+                // Peer models live on the peer host; forward the choice so PeerModelHandler
+                // resolves templateArguments against the peer's own template.
+                request.put("thinking", config.getThinking().trim());
             }
             request.put("maxTokens", wireMaxTokens(
                     wireMaxOutputTokens > 0 ? wireMaxOutputTokens : KOMPILE_SERVING_MAX_TOKENS,
@@ -5484,6 +5509,7 @@ public class DirectLlmClient implements AutoCloseable {
             }
 
             String rawText = payload.path("rawText").asText("");
+            String reasoning = payload.path("reasoningContent").asText("");
             result.text = payload.path("content").asText("");
             JsonNode encodedCalls = payload.path("toolCalls");
             if (encodedCalls.isArray()) {
@@ -5509,6 +5535,9 @@ public class DirectLlmClient implements AutoCloseable {
             // Rescue last: only fires when the serving child returned no native
             // tool calls and the text echoed the replayed "[Tool call ...]" shape.
             result.toolCalls.addAll(rescueTextEncodedToolCalls(result, toolDefs));
+            if (!reasoning.isEmpty() && !isCancelled()) {
+                printThinkingChunk(reasoning);
+            }
             if (!result.text.isEmpty() && !isCancelled()) {
                 printStreamingChunk(result.text);
             } else if (isCancelled()) {
@@ -5553,8 +5582,27 @@ public class DirectLlmClient implements AutoCloseable {
     private HttpResponse<String> sendKompileServing(ObjectNode request) throws Exception {
         LocalServingRuntimePool.Binding binding = config.getLocalServingBinding();
         if (binding == null) {
-            // Explicit, caller-owned endpoints retain their existing lifecycle.
-            return sendKompileServing(config.getBaseUrl(), request);
+            String explicitUrl = config.getBaseUrl();
+            if (explicitUrl != null && !explicitUrl.isBlank()) {
+                // Explicit, caller-owned endpoints retain their existing lifecycle.
+                return sendKompileServing(explicitUrl, request);
+            }
+            // No binding or URL yet (e.g. mid-session switch onto kompile-local or a direct
+            // headless caller): reuse a running persistent local server if one serves this model,
+            // otherwise acquire from the shared LocalServingRuntimePool and attach the binding.
+            URI running = ai.kompile.cli.main.models.LocalModelManagerService.resolveRunningEndpoint(
+                    KompileHome.homeDirectory().toPath(), config.getModel());
+            if (running != null) {
+                config.setBaseUrl(running.toString());
+                return sendKompileServing(running.toString(), request);
+            }
+            try (LocalServingRuntimePool.Lease runtime =
+                         LocalServingRuntimePool.acquire(config, 180)) {
+                runtime.applyTo(config);
+                synchronized (runtime.coordinationLock()) {
+                    return sendKompileServing(runtime.baseUrl().toString(), request);
+                }
+            }
         }
         try (LocalServingRuntimePool.Lease runtime = binding.acquire()) {
             String liveUrl = runtime.baseUrl().toString();

@@ -5021,6 +5021,15 @@ public class ChatRepl implements AutoCloseable {
 
         String previousProvider = this.chatConfig.getProvider();
         String previousModel = this.chatConfig.getModel();
+        boolean localModelChanged = config.isKompileLocalServing()
+                && (!java.util.Objects.equals(previousProvider, config.getProvider())
+                || !java.util.Objects.equals(previousModel, config.getModel()));
+        if (localModelChanged) {
+            // Drop any stale serving subprocess binding/URL from the previous local model so the
+            // newly selected local model binds to its own LocalServingRuntimePool / server.
+            config.setLocalServingBinding(null);
+            config.setBaseUrl(null);
+        }
         // A model change on the same provider-owned route (Claude Code,
         // OpenCode) keeps that session and its process; a route change
         // rebuilds the wire history for the new route.
@@ -5053,8 +5062,7 @@ public class ChatRepl implements AutoCloseable {
         return config != null
                 && "standard".equalsIgnoreCase(config.getChatMode())
                 && config.getProvider() != null
-                && !config.isKompileServer()
-                && !config.isKompileLocalServing();
+                && !config.isKompileServer();
     }
 
     ChatMemory getChatMemory() { return chatMemory; }
@@ -5859,9 +5867,15 @@ public class ChatRepl implements AutoCloseable {
     private List<String> switchableProviders() {
         LinkedHashSet<String> providers = new LinkedHashSet<>(SetupWizard.providerPickerOrder());
         String currentVendor = SetupWizard.vendorForProvider(chatConfig.getProvider());
+        if (ai.kompile.cli.main.extensions.InstalledCliExtensions.isLocalRuntimePresent()
+                || "kompile-local".equalsIgnoreCase(currentVendor)) {
+            providers.add("kompile-local");
+        }
+        if ("kompile-peer".equalsIgnoreCase(currentVendor)) {
+            providers.add("kompile-peer");
+        }
         if (currentVendor != null && !currentVendor.isBlank()
-                && !"kompile".equalsIgnoreCase(currentVendor)
-                && !"kompile-local".equalsIgnoreCase(currentVendor)) {
+                && !"kompile".equalsIgnoreCase(currentVendor)) {
             providers.add(currentVendor);
         }
         return List.copyOf(providers);
