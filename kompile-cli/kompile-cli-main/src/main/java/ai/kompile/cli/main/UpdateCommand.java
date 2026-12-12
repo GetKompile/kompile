@@ -40,8 +40,10 @@ import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -49,14 +51,15 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
-/** Updates a complete Kompile distribution without changing its release lane. */
+/** Updates a complete Kompile distribution and any installed companion components without changing their release lane. */
 @CommandLine.Command(
         name = "update",
         subcommands = {
                 UpdateCommand.ChannelCommand.class
         },
-        description = "Update this managed Kompile distribution while preserving its variant and backend.")
+        description = "Update this managed Kompile distribution and installed companion components while preserving their variant and backend.")
 public final class UpdateCommand implements Callable<Integer> {
 
     static final String INSTALLER_RESOURCE = "installer/install.sh";
@@ -68,6 +71,14 @@ public final class UpdateCommand implements Callable<Integer> {
     private static final Pattern QUALIFIER_TOKEN = Pattern.compile("[0-9]+|[A-Za-z]+");
     private static final Set<String> SUPPORTED_VARIANTS = Set.of(
             "full", "local", "cli-only", "cli-harness", "cli-remote", "hosted", "cpu-intel", "cpu-arm", "cuda", "amd-zluda");
+    static final List<String> COMPANION_OVERLAY_VARIANTS = List.of(
+            "local-runtime",
+            "contextual-intelligence",
+            "coding-tools",
+            "crawl-manager",
+            "model-staging",
+            "pipeline-serving");
+    private static final Set<String> COMPANION_OVERLAY_VARIANT_SET = Set.copyOf(COMPANION_OVERLAY_VARIANTS);
     private static final Set<String> UPDATE_CONTROL_ENV = Set.of(
             "KOMPILE_BASE_URL", "KOMPILE_VERSION", "KOMPILE_VARIANT",
             "KOMPILE_BACKEND_PROFILE", "KOMPILE_DEV", "KOMPILE_MODIFY_PATH",
@@ -103,6 +114,14 @@ public final class UpdateCommand implements Callable<Integer> {
     @CommandLine.Option(names = "--stable",
             description = "Use the stable channel only (alias for --channel stable).")
     private boolean stable;
+
+    @CommandLine.Option(names = "--base-only",
+            description = "Update only the base Kompile distribution and skip installed companion components.")
+    private boolean baseOnly;
+
+    @CommandLine.Option(names = {"--component", "--components"}, paramLabel = "COMPONENT", split = ",",
+            description = "Update only the named installed companion component(s) (e.g. local-runtime, model-staging).")
+    private List<String> requestedComponents;
 
     @CommandLine.Option(names = "--verbose", description = "Show installer download and extraction details.")
     private boolean verbose;
@@ -256,62 +275,147 @@ public final class UpdateCommand implements Callable<Integer> {
             return 2;
         }
 
-        ReleaseArtifact artifact;
+        List<String> componentFilter;
         try {
-            artifact = releaseResolver.resolve(
-                    installed, version, baseUrl, resolvedChannel.channel().includesPrereleases());
-        } catch (Exception e) {
-            err.println("Could not resolve a compatible Kompile update: " + usefulMessage(e));
-            err.println("No fallback variant or backend was selected; the installed lane was left unchanged.");
-            return 1;
+            componentFilter = parseRequestedComponents();
+        } catch (IllegalArgumentException e) {
+            err.println(e.getMessage());
+            return 2;
+        }
+        if (baseOnly && !componentFilter.isEmpty()) {
+            err.println("Cannot combine --base-only with --component.");
+            return 2;
         }
 
-        if (baseUrl == null && version == null) {
-            UpdateCheckNotifier.recordCheckResult(
-                    cachePath, resolvedChannel.channel(), installed, artifact, Instant.now(), objectMapper);
+        List<InstalledDistribution> installedOverlays = List.of();
+        if (!baseOnly) {
+            try {
+                installedOverlays = readInstalledOverlays(root, platform.get(), objectMapper);
+            } catch (IOException | IllegalArgumentException e) {
+                err.println("Cannot safely read installed component metadata: " + e.getMessage());
+                return 3;
+            }
         }
 
-        printResolution(installed, artifact, resolvedChannel);
-        boolean sameVersion = installed.version().equals(normalizeVersion(artifact.version()));
-        int versionComparison = compareVersions(artifact.version(), installed.version());
-        if (version == null && (versionComparison < 0 || (versionComparison == 0 && !force))) {
-            out.println(sameVersion
-                    ? "Kompile is up to date."
-                    : "No newer compatible release was found (newest: " + artifact.version() + ").");
-            return 0;
+        List<InstalledDistribution> selectedOverlays;
+        if (componentFilter.isEmpty()) {
+            selectedOverlays = installedOverlays;
+        } else {
+            Map<String, InstalledDistribution> byVariant = new LinkedHashMap<>();
+            for (InstalledDistribution overlay : installedOverlays) {
+                byVariant.put(overlay.variant(), overlay);
+            }
+            selectedOverlays = new ArrayList<>();
+            for (String requested : componentFilter) {
+                InstalledDistribution match = byVariant.get(requested);
+                if (match == null) {
+                    err.println("Component '" + requested + "' is not installed as a managed overlay in "
+                            + installed.root() + ". Install it first with 'kompile install " + requested + "'.");
+                    return 2;
+                }
+                selectedOverlays.add(match);
+            }
+        }
+
+        boolean includeBase = componentFilter.isEmpty();
+        boolean includePrerelease = resolvedChannel.channel().includesPrereleases();
+        record PlannedUpdate(InstalledDistribution target, ReleaseArtifact artifact, boolean overlay,
+                             boolean sameVersion, int versionComparison, boolean needsApply) {
+        }
+
+        List<PlannedUpdate> planned = new ArrayList<>();
+        if (includeBase) {
+            ReleaseArtifact artifact;
+            try {
+                artifact = releaseResolver.resolve(installed, version, baseUrl, includePrerelease);
+            } catch (Exception e) {
+                err.println("Could not resolve a compatible Kompile update: " + usefulMessage(e));
+                err.println("No fallback variant or backend was selected; the installed lane was left unchanged.");
+                return 1;
+            }
+            if (baseUrl == null && version == null) {
+                UpdateCheckNotifier.recordCheckResult(
+                        cachePath, resolvedChannel.channel(), installed, artifact, Instant.now(), objectMapper);
+            }
+            boolean sameVersion = installed.version().equals(normalizeVersion(artifact.version()));
+            int versionComparison = compareVersions(artifact.version(), installed.version());
+            boolean needsApply = shouldApply(version, sameVersion, versionComparison, force);
+            planned.add(new PlannedUpdate(installed, artifact, false, sameVersion, versionComparison, needsApply));
+        }
+
+        for (InstalledDistribution overlay : selectedOverlays) {
+            ReleaseArtifact overlayArtifact;
+            try {
+                overlayArtifact = releaseResolver.resolve(overlay, version, baseUrl, includePrerelease);
+            } catch (Exception e) {
+                if (!componentFilter.isEmpty()) {
+                    err.println("Could not resolve a compatible update for component "
+                            + overlay.variant() + " (" + overlay.distributionClassifier() + "): "
+                            + usefulMessage(e));
+                    err.println("No fallback variant or backend was selected; the installed lane was left unchanged.");
+                    return 1;
+                }
+                err.println("Skipping component " + overlay.variant()
+                        + " (" + overlay.distributionClassifier() + "): " + usefulMessage(e));
+                continue;
+            }
+            boolean sameVersion = overlay.version().equals(normalizeVersion(overlayArtifact.version()));
+            int versionComparison = compareVersions(overlayArtifact.version(), overlay.version());
+            boolean needsApply = shouldApply(version, sameVersion, versionComparison, force);
+            planned.add(new PlannedUpdate(overlay, overlayArtifact, true, sameVersion, versionComparison, needsApply));
+        }
+
+        for (PlannedUpdate entry : planned) {
+            printResolution(entry.target(), entry.artifact(), resolvedChannel, entry.overlay());
+            if (!entry.needsApply() || check) {
+                printTargetStatus(entry.target(), entry.artifact(), entry.overlay(),
+                        version, entry.sameVersion(), entry.versionComparison());
+            }
         }
         if (check) {
-            if (sameVersion) {
-                out.println("Kompile is up to date.");
-            } else if (versionComparison > 0) {
-                out.println("Update available: " + installed.version() + " -> " + artifact.version());
-            } else {
-                out.println("Requested version " + artifact.version() + " is older than " + installed.version() + ".");
+            return 0;
+        }
+
+        List<PlannedUpdate> toApply = planned.stream().filter(PlannedUpdate::needsApply).toList();
+        if (toApply.isEmpty()) {
+            return 0;
+        }
+
+        for (PlannedUpdate entry : toApply) {
+            InstalledDistribution target = entry.target();
+            if (target.platform().startsWith("windows-")
+                    || ("any".equals(target.platform()) && "windows".equalsIgnoreCase(OSResolver.os()))) {
+                err.println("Windows can check for updates, but in-process replacement is not yet supported safely.");
+                err.println("Close Kompile and run the installer for " + entry.artifact().version()
+                        + " with variant " + target.variant() + " at " + target.root() + ".");
+                return 3;
             }
-            return 0;
-        }
-        if (sameVersion && !force) {
-            out.println("Kompile is already at " + installed.version() + ". Use --force to reinstall it.");
-            return 0;
-        }
-        if (installed.platform().startsWith("windows-")
-                || ("any".equals(installed.platform()) && "windows".equalsIgnoreCase(OSResolver.os()))) {
-            err.println("Windows can check for updates, but in-process replacement is not yet supported safely.");
-            err.println("Close Kompile and run the installer for " + artifact.version()
-                    + " with variant " + installed.variant() + " at " + installed.root() + ".");
-            return 3;
         }
 
         Path installer = null;
         try {
             installer = installerMaterializer.materialize();
-            List<String> command = installerCommand(installer, installed, artifact,
-                    force, verbose, environment.get("KOMPILE_BASH"));
             Map<String, String> childEnvironment = installerEnvironment(environment, installed.root());
-            int launchCode = installerLauncher.launch(command, childEnvironment);
-            if (launchCode != 0) {
-                err.println("Kompile updater failed (exit code " + launchCode + ").");
-                return launchCode;
+            String configuredBash = environment.get("KOMPILE_BASH");
+            for (PlannedUpdate entry : toApply) {
+                List<String> command = entry.overlay()
+                        ? overlayInstallerCommand(installer, entry.target(), entry.artifact(),
+                                force, verbose, configuredBash)
+                        : installerCommand(installer, entry.target(), entry.artifact(),
+                                force, verbose, configuredBash);
+                int launchCode = installerLauncher.launch(command, childEnvironment);
+                if (launchCode != 0) {
+                    if (entry.overlay()) {
+                        err.println("Kompile component updater failed for " + entry.target().variant()
+                                + " (exit code " + launchCode + ").");
+                    } else {
+                        err.println("Kompile updater failed (exit code " + launchCode + ").");
+                    }
+                    return launchCode;
+                }
+                if (entry.overlay()) {
+                    clearBootInfExtracted(entry.target().root());
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -325,8 +429,99 @@ public final class UpdateCommand implements Callable<Integer> {
         }
 
         UpdateCheckNotifier.invalidateCache(cachePath);
-        out.println("Kompile updated to " + artifact.version() + ". Restart running Kompile services to use it.");
+        boolean updatedBase = toApply.stream().anyMatch(entry -> !entry.overlay());
+        List<String> updatedComponents = toApply.stream()
+                .filter(PlannedUpdate::overlay)
+                .map(entry -> entry.target().variant() + " " + entry.artifact().version())
+                .toList();
+        if (updatedBase) {
+            String baseVersion = toApply.stream()
+                    .filter(entry -> !entry.overlay())
+                    .findFirst()
+                    .map(entry -> entry.artifact().version())
+                    .orElse("");
+            if (updatedComponents.isEmpty()) {
+                out.println("Kompile updated to " + baseVersion + ". Restart running Kompile services to use it.");
+            } else {
+                out.println("Kompile updated to " + baseVersion
+                        + " (components: " + String.join(", ", updatedComponents)
+                        + "). Restart running Kompile services to use it.");
+            }
+        } else {
+            out.println("Kompile components updated (" + String.join(", ", updatedComponents)
+                    + "). Restart running Kompile services to use them.");
+        }
         return 0;
+    }
+
+    private static boolean shouldApply(String requestedVersion, boolean sameVersion,
+                                       int versionComparison, boolean force) {
+        if (requestedVersion == null) {
+            return versionComparison > 0 || (versionComparison == 0 && force);
+        }
+        return !sameVersion || force;
+    }
+
+    private void printTargetStatus(
+            InstalledDistribution target,
+            ReleaseArtifact artifact,
+            boolean overlay,
+            String requestedVersion,
+            boolean sameVersion,
+            int versionComparison) {
+        String label = overlay ? "Component " + target.variant() : "Kompile";
+        if (requestedVersion == null && (versionComparison < 0 || (versionComparison == 0 && !force))) {
+            out.println(sameVersion
+                    ? label + " is up to date."
+                    : "No newer compatible release was found"
+                            + (overlay ? " for " + target.variant() : "")
+                            + " (newest: " + artifact.version() + ").");
+            return;
+        }
+        if (check) {
+            if (sameVersion) {
+                out.println(label + " is up to date.");
+            } else if (versionComparison > 0) {
+                out.println((overlay ? "Update available (" + target.variant() + "): " : "Update available: ")
+                        + target.version() + " -> " + artifact.version());
+            } else {
+                out.println("Requested version " + artifact.version() + " is older than " + target.version() + ".");
+            }
+            return;
+        }
+        if (sameVersion && !force) {
+            out.println(label + " is already at " + target.version() + ". Use --force to reinstall it.");
+        }
+    }
+
+    private List<String> parseRequestedComponents() {
+        if (requestedComponents == null || requestedComponents.isEmpty()) {
+            return List.of();
+        }
+        Set<String> normalized = new LinkedHashSet<>();
+        for (String raw : requestedComponents) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            String token = normalizeComponentName(raw);
+            if (!COMPANION_OVERLAY_VARIANT_SET.contains(token)) {
+                throw new IllegalArgumentException("Unknown component '" + raw.trim()
+                        + "' (supported: " + String.join(", ", COMPANION_OVERLAY_VARIANTS) + ").");
+            }
+            normalized.add(token);
+        }
+        return List.copyOf(normalized);
+    }
+
+    static String normalizeComponentName(String raw) {
+        String token = raw.trim().toLowerCase(Locale.ROOT);
+        if (token.startsWith("kompile-")) {
+            token = token.substring("kompile-".length());
+        }
+        if ("staging".equals(token)) {
+            return "model-staging";
+        }
+        return token;
     }
 
     private UpdateChannel parseCliChannelOverride() {
@@ -357,8 +552,9 @@ public final class UpdateCommand implements Callable<Integer> {
     private void printResolution(
             InstalledDistribution installed,
             ReleaseArtifact artifact,
-            UpdateConfig.ResolvedChannel resolvedChannel) {
-        out.println("Kompile update");
+            UpdateConfig.ResolvedChannel resolvedChannel,
+            boolean overlay) {
+        out.println(overlay ? "Kompile component update (" + installed.variant() + ")" : "Kompile update");
         out.println("  Install:    " + installed.root());
         out.println("  Channel:    " + resolvedChannel.channel().id()
                 + " (" + resolvedChannel.source().label() + ")");
@@ -437,7 +633,33 @@ public final class UpdateCommand implements Callable<Integer> {
         if (!Files.isRegularFile(metadata)) {
             throw new IllegalArgumentException("this is not a managed distribution (missing .dist-info.json)");
         }
+        return readDistributionMetadata(resolvedRoot, metadata, currentPlatform, objectMapper, null);
+    }
 
+    static List<InstalledDistribution> readInstalledOverlays(
+            Path root, String currentPlatform, ObjectMapper objectMapper) throws IOException {
+        if (!Files.isDirectory(root)) {
+            return List.of();
+        }
+        Path resolvedRoot = root.toRealPath();
+        List<InstalledDistribution> overlays = new ArrayList<>();
+        for (String overlayVariant : COMPANION_OVERLAY_VARIANTS) {
+            Path metadata = resolvedRoot.resolve("." + overlayVariant + "-dist-info.json");
+            if (!Files.isRegularFile(metadata)) {
+                continue;
+            }
+            overlays.add(readDistributionMetadata(
+                    resolvedRoot, metadata, currentPlatform, objectMapper, overlayVariant));
+        }
+        return List.copyOf(overlays);
+    }
+
+    private static InstalledDistribution readDistributionMetadata(
+            Path resolvedRoot,
+            Path metadata,
+            String currentPlatform,
+            ObjectMapper objectMapper,
+            String expectedOverlayVariant) throws IOException {
         JsonNode json = objectMapper.readTree(metadata.toFile());
         String version = requiredToken(json, "version");
         String variant = requiredToken(json, "variant");
@@ -445,7 +667,12 @@ public final class UpdateCommand implements Callable<Integer> {
         String classifier = requiredToken(json, "distributionClassifier");
         String backendProfile = optionalToken(json, "backendProfile", "none");
 
-        if (!SUPPORTED_VARIANTS.contains(variant)) {
+        if (expectedOverlayVariant != null) {
+            if (!expectedOverlayVariant.equals(variant)) {
+                throw new IllegalArgumentException("overlay metadata " + metadata.getFileName()
+                        + " declares unexpected variant: " + variant);
+            }
+        } else if (!SUPPORTED_VARIANTS.contains(variant)) {
             throw new IllegalArgumentException("unsupported installed variant: " + variant);
         }
         boolean platformNeutral = "any".equals(installedPlatform) || "noarch".equals(installedPlatform);
@@ -461,7 +688,8 @@ public final class UpdateCommand implements Callable<Integer> {
         }
         // Slim cli-harness archives are backend-agnostic (backendProfile=none) even when a
         // local-runtime companion overlay has stamped its active backend into .dist-info.json.
-        if ("cli-harness".equals(variant) && !"none".equals(backendProfile)
+        if (expectedOverlayVariant == null && "cli-harness".equals(variant)
+                && !"none".equals(backendProfile)
                 && !classifier.contains("-" + backendProfile)) {
             backendProfile = "none";
         }
@@ -524,6 +752,57 @@ public final class UpdateCommand implements Callable<Integer> {
         if (force) command.add("--force");
         if (verbose) command.add("--verbose");
         return List.copyOf(command);
+    }
+
+    static List<String> overlayInstallerCommand(
+            Path installer,
+            InstalledDistribution installed,
+            ReleaseArtifact artifact,
+            boolean force,
+            boolean verbose,
+            String configuredBash) {
+        String bash = configuredBash == null || configuredBash.isBlank() ? "bash" : configuredBash.trim();
+        List<String> command = new ArrayList<>();
+        command.add(bash);
+        command.add(installer.toString());
+        command.add("--no-modify-path");
+        command.add("--version");
+        command.add(artifact.version());
+        command.add("--variant");
+        command.add(installed.variant());
+        if (!"none".equals(installed.backendProfile())) {
+            command.add("--backend-profile");
+            command.add(installed.backendProfile());
+        }
+        command.add("--distribution-classifier");
+        command.add(installed.distributionClassifier());
+        command.add("--dir");
+        command.add(installed.root().toString());
+        command.add("--archive-url");
+        command.add(formatInstallerUri(artifact.archiveUri()));
+        command.add("--checksum-url");
+        command.add(formatInstallerUri(artifact.checksumUri()));
+        if (force) command.add("--force");
+        if (verbose) command.add("--verbose");
+        return List.copyOf(command);
+    }
+
+    private static void clearBootInfExtracted(Path installRoot) {
+        Path extracted = installRoot.resolve("lib").resolve(".boot-inf-extracted");
+        if (!Files.exists(extracted)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(extracted)) {
+            walk.sorted(Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException ignored) {
+                    // Best-effort cache cleanup after swapping an overlay JAR.
+                }
+            });
+        } catch (IOException ignored) {
+            // Best-effort cache cleanup.
+        }
     }
 
     static String formatInstallerUri(URI uri) {
@@ -738,8 +1017,9 @@ public final class UpdateCommand implements Callable<Integer> {
             for (String extension : preferredExtensions(installed.platform())) {
                 String name = archiveName(version, installed.distributionClassifier(), extension);
                 URI archive = append(base, name);
+                URI parts = append(base, name + ".parts");
                 URI checksum = append(base, name + ".sha256");
-                if (transport.exists(archive) && transport.exists(checksum)) {
+                if ((transport.exists(archive) || transport.exists(parts)) && transport.exists(checksum)) {
                     return new ReleaseArtifact(version, name, archive, checksum);
                 }
             }
@@ -757,13 +1037,29 @@ public final class UpdateCommand implements Callable<Integer> {
             }
             for (String extension : preferredExtensions(installed.platform())) {
                 String name = archiveName(version, installed.distributionClassifier(), extension);
-                URI archive = assets.get(name);
                 URI checksum = assets.get(name + ".sha256");
-                if (archive != null && checksum != null) {
+                if (checksum == null) continue;
+                URI archive = assets.get(name);
+                if (archive != null) {
                     return new ReleaseArtifact(version, name, archive, checksum);
+                }
+                URI parts = assets.get(name + ".parts");
+                if (parts != null) {
+                    URI logicalArchive = stripPartsSuffix(parts);
+                    if (logicalArchive != null) {
+                        return new ReleaseArtifact(version, name, logicalArchive, checksum);
+                    }
                 }
             }
             return null;
+        }
+
+        private static URI stripPartsSuffix(URI partsUri) {
+            String text = partsUri.toString();
+            if (!text.endsWith(".parts")) {
+                return null;
+            }
+            return URI.create(text.substring(0, text.length() - ".parts".length()));
         }
 
         private static URI validatedBaseUri(String raw) {

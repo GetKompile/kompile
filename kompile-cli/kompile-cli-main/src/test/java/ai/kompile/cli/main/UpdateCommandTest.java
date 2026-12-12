@@ -930,6 +930,316 @@ class UpdateCommandTest {
         assertEquals("# untouched\n", Files.readString(cleanRc));
     }
 
+    @Test
+    void readsInstalledCompanionOverlayMetadata(@TempDir Path tempDir) throws Exception {
+        writeMetadata(tempDir, "1.0.0", "cli-harness", "any", "none", "cli-harness-any");
+        writeOverlayMetadata(tempDir, "local-runtime", "1.0.0", "linux-arm64",
+                "cuda-13.1-compile", "local-runtime-linux-arm64-cuda-13.1-compile");
+        writeOverlayMetadata(tempDir, "model-staging", "1.0.0", "any",
+                "none", "model-staging-any");
+
+        List<UpdateCommand.InstalledDistribution> overlays = UpdateCommand.readInstalledOverlays(
+                tempDir, "linux-arm64", JsonUtils.standardMapper());
+
+        assertEquals(2, overlays.size());
+        assertEquals("local-runtime", overlays.get(0).variant());
+        assertEquals("cuda-13.1-compile", overlays.get(0).backendProfile());
+        assertEquals("local-runtime-linux-arm64-cuda-13.1-compile", overlays.get(0).distributionClassifier());
+        assertEquals("model-staging", overlays.get(1).variant());
+        assertEquals("any", overlays.get(1).platform());
+        assertEquals("model-staging-any", overlays.get(1).distributionClassifier());
+    }
+
+    @Test
+    void githubResolverSupportsSplitPartsOverlayArchive() throws Exception {
+        String releasesJson = """
+                [
+                  {
+                    "tag_name": "v0.1.0-rc.3",
+                    "draft": false,
+                    "prerelease": true,
+                    "assets": [
+                      {
+                        "name": "kompile-dist-0.1.0-rc.3-local-runtime-linux-arm64-cuda-13.1-compile.zip.parts",
+                        "browser_download_url": "https://example.test/v0.1.0-rc.3/kompile-dist-0.1.0-rc.3-local-runtime-linux-arm64-cuda-13.1-compile.zip.parts"
+                      },
+                      {
+                        "name": "kompile-dist-0.1.0-rc.3-local-runtime-linux-arm64-cuda-13.1-compile.zip.part-000",
+                        "browser_download_url": "https://example.test/v0.1.0-rc.3/kompile-dist-0.1.0-rc.3-local-runtime-linux-arm64-cuda-13.1-compile.zip.part-000"
+                      },
+                      {
+                        "name": "kompile-dist-0.1.0-rc.3-local-runtime-linux-arm64-cuda-13.1-compile.zip.sha256",
+                        "browser_download_url": "https://example.test/v0.1.0-rc.3/kompile-dist-0.1.0-rc.3-local-runtime-linux-arm64-cuda-13.1-compile.zip.sha256"
+                      }
+                    ]
+                  }
+                ]
+                """;
+        UpdateCommand.DefaultReleaseResolver resolver = new UpdateCommand.DefaultReleaseResolver(
+                uri -> releasesJson, JsonUtils.standardMapper());
+        UpdateCommand.InstalledDistribution overlay = new UpdateCommand.InstalledDistribution(
+                Path.of("/tmp/kompile"), "0.1.0-rc.2", "local-runtime", "linux-arm64",
+                "cuda-13.1-compile", "local-runtime-linux-arm64-cuda-13.1-compile");
+
+        UpdateCommand.ReleaseArtifact resolved = resolver.resolve(overlay, null, null, true);
+
+        assertEquals("0.1.0-rc.3", resolved.version());
+        assertEquals("kompile-dist-0.1.0-rc.3-local-runtime-linux-arm64-cuda-13.1-compile.zip",
+                resolved.archiveName());
+        assertEquals(URI.create("https://example.test/v0.1.0-rc.3/kompile-dist-0.1.0-rc.3-local-runtime-linux-arm64-cuda-13.1-compile.zip"),
+                resolved.archiveUri());
+        assertEquals(URI.create("https://example.test/v0.1.0-rc.3/kompile-dist-0.1.0-rc.3-local-runtime-linux-arm64-cuda-13.1-compile.zip.sha256"),
+                resolved.checksumUri());
+    }
+
+    @Test
+    void updateRefreshesBaseAndInstalledOverlayAndRespectsBaseOnlyAndComponentFilter(@TempDir Path tempDir)
+            throws Exception {
+        writeMetadata(tempDir, "1.0.0", "cli-harness", "any", "none", "cli-harness-any");
+        writeOverlayMetadata(tempDir, "local-runtime", "1.0.0", "linux-arm64",
+                "cuda-13.1-compile", "local-runtime-linux-arm64-cuda-13.1-compile");
+        Files.createDirectories(tempDir.resolve("lib/.boot-inf-extracted"));
+        Files.writeString(tempDir.resolve("lib/.boot-inf-extracted/stale.class"), "stale");
+        Path installer = Files.writeString(tempDir.resolve("installer.sh"), "#!/bin/sh\n");
+
+        // 1. Default update refreshes base first, then local-runtime, and clears .boot-inf-extracted.
+        List<List<String>> launched = new ArrayList<>();
+        StringWriter stdout = new StringWriter();
+        StringWriter stderr = new StringWriter();
+        UpdateCommand defaultCmd = command(tempDir, "linux-arm64", Map.of(),
+                (installed, version, baseUrl, includePrerelease) -> artifact("2.0.0",
+                        installed.distributionClassifier(), "zip"),
+                () -> installer,
+                (arguments, childEnvironment) -> {
+                    launched.add(arguments);
+                    return 0;
+                },
+                stdout, stderr);
+
+        assertEquals(0, new CommandLine(defaultCmd).execute());
+        assertEquals(2, launched.size(), "expected base + local-runtime updates: " + launched);
+        assertTrue(launched.get(0).contains("--update"));
+        assertContainsPair(launched.get(0), "--variant", "cli-harness");
+        assertFalse(launched.get(1).contains("--update"), "overlay must use companion overlay install path");
+        assertTrue(launched.get(1).contains("--no-modify-path"));
+        assertContainsPair(launched.get(1), "--variant", "local-runtime");
+        assertContainsPair(launched.get(1), "--backend-profile", "cuda-13.1-compile");
+        assertContainsPair(launched.get(1), "--distribution-classifier",
+                "local-runtime-linux-arm64-cuda-13.1-compile");
+        assertFalse(Files.exists(tempDir.resolve("lib/.boot-inf-extracted")));
+        assertTrue(stdout.toString().contains("components: local-runtime 2.0.0"));
+
+        // 2. --base-only skips companion overlays.
+        launched.clear();
+        UpdateCommand baseOnlyCmd = command(tempDir, "linux-arm64", Map.of(),
+                (installed, version, baseUrl, includePrerelease) -> artifact("2.0.0",
+                        installed.distributionClassifier(), "zip"),
+                () -> installer,
+                (arguments, childEnvironment) -> {
+                    launched.add(arguments);
+                    return 0;
+                },
+                new StringWriter(), new StringWriter());
+        assertEquals(0, new CommandLine(baseOnlyCmd).execute("--base-only"));
+        assertEquals(1, launched.size());
+        assertContainsPair(launched.get(0), "--variant", "cli-harness");
+
+        // 3. --component updates only the selected installed component (accepting kompile- prefix).
+        launched.clear();
+        StringWriter compOut = new StringWriter();
+        UpdateCommand compCmd = command(tempDir, "linux-arm64", Map.of(),
+                (installed, version, baseUrl, includePrerelease) -> artifact("2.0.0",
+                        installed.distributionClassifier(), "zip"),
+                () -> installer,
+                (arguments, childEnvironment) -> {
+                    launched.add(arguments);
+                    return 0;
+                },
+                compOut, new StringWriter());
+        assertEquals(0, new CommandLine(compCmd).execute("--component", "kompile-local-runtime"));
+        assertEquals(1, launched.size());
+        assertContainsPair(launched.get(0), "--variant", "local-runtime");
+        assertTrue(compOut.toString().contains("Kompile components updated (local-runtime 2.0.0)"));
+
+        // 4. --component for a non-installed component fails cleanly with exit code 2.
+        StringWriter missingErr = new StringWriter();
+        UpdateCommand missingCompCmd = command(tempDir, "linux-arm64", Map.of(),
+                (installed, version, baseUrl, includePrerelease) -> artifact("2.0.0",
+                        installed.distributionClassifier(), "zip"),
+                () -> installer,
+                (arguments, childEnvironment) -> 0,
+                new StringWriter(), missingErr);
+        assertEquals(2, new CommandLine(missingCompCmd).execute("--component", "model-staging"));
+        assertTrue(missingErr.toString().contains("not installed as a managed overlay"));
+
+        // 5. Missing overlay release during implicit update warns and still updates base.
+        launched.clear();
+        StringWriter skipErr = new StringWriter();
+        UpdateCommand skipOverlayCmd = command(tempDir, "linux-arm64", Map.of(),
+                (installed, version, baseUrl, includePrerelease) -> {
+                    if ("local-runtime".equals(installed.variant())) {
+                        throw new IOException("no archive for lane");
+                    }
+                    return artifact("2.0.0", installed.distributionClassifier(), "zip");
+                },
+                () -> installer,
+                (arguments, childEnvironment) -> {
+                    launched.add(arguments);
+                    return 0;
+                },
+                new StringWriter(), skipErr);
+        assertEquals(0, new CommandLine(skipOverlayCmd).execute());
+        assertEquals(1, launched.size());
+        assertContainsPair(launched.get(0), "--variant", "cli-harness");
+        assertTrue(skipErr.toString().contains("Skipping component local-runtime"));
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    void endToEndCliHarnessAndSplitPartsLocalRuntimeOverlayUpdateViaFileMirror(@TempDir Path tempDir)
+            throws Exception {
+        Path mirror = Files.createDirectories(tempDir.resolve("mirror"));
+        Path install = tempDir.resolve("install");
+        Path installer = findRepositoryFile("install.sh");
+
+        // 1. Publish v1.0.0 cli-harness-any and v1.0.0 local-runtime-linux-x86_64.
+        Path harnessV1 = createHarnessArchive(tempDir.resolve("h1"), mirror, "1.0.0", "cli-v1");
+        writeChecksum(harnessV1, sha256(harnessV1));
+        Path rtV1 = createLocalRuntimeArchive(tempDir.resolve("rt1"), mirror, "1.0.0",
+                "linux-x86_64", "cpu", "local-runtime-linux-x86_64", "rt-v1", "cpu-v1");
+        writeChecksum(rtV1, sha256(rtV1));
+
+        // 2. Publish v2.0.0 cli-harness-any AND split .parts v2.0.0 local-runtime-linux-x86_64.
+        Path harnessV2 = createHarnessArchive(tempDir.resolve("h2"), mirror, "2.0.0", "cli-v2");
+        writeChecksum(harnessV2, sha256(harnessV2));
+        Path rtV2Zip = createLocalRuntimeArchive(tempDir.resolve("rt2"), mirror, "2.0.0",
+                "linux-x86_64", "cpu", "local-runtime-linux-x86_64", "rt-v2", "cpu-v2");
+        writeChecksum(rtV2Zip, sha256(rtV2Zip));
+        splitArchiveIntoParts(rtV2Zip); // Removes monolithic .zip; leaves .parts + .part-000/.part-001 + .sha256.
+
+        // 3. Fresh install cli-harness v1.0.0 and overlay local-runtime v1.0.0.
+        ProcessResult installRes = runScript(
+                "bash", installer.toString(),
+                "--variant", "cli-harness",
+                "--version", "1.0.0",
+                "--url", mirror.toUri().toString(),
+                "--dir", install.toString());
+        assertEquals(0, installRes.exitCode(), installRes.output());
+        ProcessResult overlayRes = runScript(
+                "bash", installer.toString(),
+                "--variant", "local-runtime",
+                "--backend-profile", "cpu",
+                "--version", "1.0.0",
+                "--url", mirror.toUri().toString(),
+                "--dir", install.toString());
+        assertEquals(0, overlayRes.exitCode(), overlayRes.output());
+        Files.createDirectories(install.resolve("lib/.boot-inf-extracted"));
+        Files.writeString(install.resolve("lib/.boot-inf-extracted/stale.class"), "stale");
+
+        // 4. Run real UpdateCommand against the file:// mirror -> updates BOTH cli-harness and split local-runtime.
+        StringWriter stdout = new StringWriter();
+        StringWriter stderr = new StringWriter();
+        StringWriter installerOut = new StringWriter();
+        UpdateCommand updateCommand = new UpdateCommand(
+                () -> install,
+                () -> "linux-x86_64",
+                () -> true,
+                System.getenv(),
+                new UpdateCommand.DefaultReleaseResolver(
+                        uri -> {
+                            throw new AssertionError("file mirror must not call GitHub");
+                        },
+                        JsonUtils.standardMapper()),
+                () -> {
+                    Path copy = tempDir.resolve("materialized-install.sh");
+                    Files.copy(installer, copy, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    return copy;
+                },
+                (cmd, env) -> {
+                    ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+                    pb.environment().clear();
+                    pb.environment().putAll(env);
+                    Process proc = pb.start();
+                    assertTrue(proc.waitFor(30, TimeUnit.SECONDS), "installer update timed out");
+                    installerOut.write(new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+                    return proc.exitValue();
+                },
+                JsonUtils.standardMapper(),
+                new PrintWriter(stdout, true),
+                new PrintWriter(stderr, true));
+
+        int exitCode = new CommandLine(updateCommand).execute(
+                "--url", mirror.toUri().toString(), "--version", "2.0.0");
+
+        assertEquals(0, exitCode, "stdout=" + stdout + "\nstderr=" + stderr + "\ninstaller=" + installerOut);
+        assertEquals("2.0.0\n", Files.readString(install.resolve(".version")));
+        assertEquals("cli-harness\n", Files.readString(install.resolve(".variant")));
+        assertEquals("cli-v2", Files.readString(install.resolve("lib/kompile-cli.jar")));
+        assertEquals("rt-v2", Files.readString(install.resolve("lib/kompile-local-runtime.jar")));
+        assertEquals("cpu-v2", Files.readString(install.resolve("lib/backends/cpu/nd4j-cpu.jar")));
+        assertFalse(Files.exists(install.resolve("lib/.boot-inf-extracted")));
+        List<UpdateCommand.InstalledDistribution> refreshedOverlays = UpdateCommand.readInstalledOverlays(
+                install, "linux-x86_64", JsonUtils.standardMapper());
+        assertEquals(1, refreshedOverlays.size());
+        assertEquals("2.0.0", refreshedOverlays.get(0).version());
+        assertEquals("cpu", refreshedOverlays.get(0).backendProfile());
+    }
+
+    private static Path createLocalRuntimeArchive(
+            Path stage,
+            Path mirror,
+            String version,
+            String platform,
+            String backend,
+            String classifier,
+            String runtimeJarBody,
+            String backendJarBody) throws Exception {
+        Files.createDirectories(stage.resolve("lib/backends/" + backend));
+        Files.writeString(stage.resolve("lib/kompile-local-runtime.jar"), runtimeJarBody);
+        Files.writeString(stage.resolve("lib/backends/" + backend + "/nd4j-" + backend + ".jar"), backendJarBody);
+        Files.writeString(stage.resolve(".version"), version + "\n");
+        Files.writeString(stage.resolve(".variant"), "local-runtime\n");
+        writeMetadata(stage, version, "local-runtime", platform, backend, classifier);
+        writeManifest(stage, stage.resolve("manifest.sha256"), List.of(
+                "lib/kompile-local-runtime.jar",
+                "lib/backends/" + backend + "/nd4j-" + backend + ".jar",
+                ".version", ".variant", ".dist-info.json"));
+        return zipStage(stage, mirror, "kompile-dist-" + version + "-" + classifier);
+    }
+
+    private static void splitArchiveIntoParts(Path archive) throws Exception {
+        byte[] all = Files.readAllBytes(archive);
+        int mid = Math.max(1, all.length / 2);
+        String archiveName = archive.getFileName().toString();
+        Path part0 = archive.resolveSibling(archiveName + ".part-000");
+        Path part1 = archive.resolveSibling(archiveName + ".part-001");
+        Files.write(part0, java.util.Arrays.copyOfRange(all, 0, mid));
+        Files.write(part1, java.util.Arrays.copyOfRange(all, mid, all.length));
+        Files.writeString(archive.resolveSibling(archiveName + ".parts"),
+                sha256(part0) + "  " + part0.getFileName() + "\n"
+                        + sha256(part1) + "  " + part1.getFileName() + "\n");
+        Files.delete(archive);
+    }
+
+    private static void writeOverlayMetadata(
+            Path root,
+            String overlayVariant,
+            String version,
+            String platform,
+            String backend,
+            String classifier) throws IOException {
+        Files.createDirectories(root);
+        Files.writeString(root.resolve("." + overlayVariant + "-dist-info.json"), """
+                {
+                  "version": "%s",
+                  "variant": "%s",
+                  "platform": "%s",
+                  "backendProfile": "%s",
+                  "distributionClassifier": "%s"
+                }
+                """.formatted(version, overlayVariant, platform, backend, classifier));
+    }
+
     private static Path createHarnessArchive(Path stage, Path mirror, String version, String jarBody)
             throws Exception {
         Files.createDirectories(stage.resolve("bin"));
