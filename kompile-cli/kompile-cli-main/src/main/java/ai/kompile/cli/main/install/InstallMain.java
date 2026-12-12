@@ -44,7 +44,8 @@ import java.util.concurrent.Callable;
         InstallDistribution.class,
         InstallKompileApp.class,
         InstallModelStaging.class,
-        InstallPipelineServing.class
+        InstallPipelineServing.class,
+        ListComponentsCommand.class
 })
 public class InstallMain implements Callable<Integer> {
     public InstallMain() {

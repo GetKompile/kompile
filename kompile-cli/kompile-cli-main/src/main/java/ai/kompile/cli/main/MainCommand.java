@@ -50,6 +50,7 @@ import ai.kompile.cli.main.config.ConfigMain;
 import ai.kompile.cli.main.configure.ConfigureCommand;
 import ai.kompile.cli.main.graph.GraphCommand;
 import ai.kompile.cli.main.install.InstallMain;
+import ai.kompile.cli.main.install.ListComponentsCommand;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
 import ai.kompile.cli.main.kclaw.KclawCommand;
 import ai.kompile.cli.main.knowledge.KnowledgeCommand;
@@ -104,6 +105,7 @@ import java.util.concurrent.Callable;
                 ProjectCommand.class,
                 InstallMain.class,
                 UnInstallMain.class,
+                ListComponentsCommand.class,
                 ManageComponents.class,
                 LocalModelsCommand.class,
                 SdkMain.class,

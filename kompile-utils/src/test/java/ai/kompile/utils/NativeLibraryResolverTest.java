@@ -490,6 +490,51 @@ class NativeLibraryResolverTest {
         }
     }
 
+    @Test
+    void shadedClasspathJarTakesPrecedenceOverStaleJavaCppCache() throws Exception {
+        String platform = NativeLibraryResolver.currentPlatform();
+        String libName = platform.startsWith("windows") ? "jnind4jcuda.dll"
+                : platform.startsWith("macosx") ? "libjnind4jcuda.dylib" : "libjnind4jcuda.so";
+
+        // Populate a stale ~/.javacpp/cache directory with an older backend library.
+        Path staleCache = temporaryDirectory.resolve("stale-javacpp-cache");
+        Path staleBackendDir = Files.createDirectories(
+                staleCache.resolve("nd4j-cuda-12.9-1.0.0-SNAPSHOT-" + platform + ".jar")
+                        .resolve("org/nd4j/linalg/jcublas/bindings/" + platform));
+        Files.writeString(staleBackendDir.resolve(libName), "stale-cuda-12-9-so");
+
+        // Package a fresh shaded kompile-local-runtime.jar carrying a -compile native library.
+        Path shadedJar = temporaryDirectory.resolve("kompile-local-runtime.jar");
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(shadedJar))) {
+            out.putNextEntry(new JarEntry(
+                    "org/nd4j/linalg/jcublas/bindings/" + platform + "-compile/" + libName));
+            out.write("fresh-cuda-13-1-compile-so".getBytes());
+            out.closeEntry();
+        }
+
+        Path isolatedDataDir = Files.createDirectories(temporaryDirectory.resolve("kompile-data"));
+        String prevClasspath = System.getProperty("java.class.path");
+        String prevJavaCppCache = System.getProperty("org.bytedeco.javacpp.cachedir");
+        String prevDataDir = System.getProperty("kompile.data.dir");
+        try {
+            System.setProperty("java.class.path", shadedJar.toAbsolutePath().toString());
+            System.setProperty("org.bytedeco.javacpp.cachedir", staleCache.toAbsolutePath().toString());
+            System.setProperty("kompile.data.dir", isolatedDataDir.toAbsolutePath().toString());
+
+            List<Path> resolved = NativeLibraryResolver.resolve();
+
+            assertEquals(1, resolved.size(), "expected single fingerprinted classpath cache dir: " + resolved);
+            Path selectedDir = resolved.get(0);
+            assertNotEquals(staleBackendDir, selectedDir);
+            assertEquals("fresh-cuda-13-1-compile-so", Files.readString(selectedDir.resolve(libName)));
+            NativeLibraryResolver.releaseCacheInUseLock(selectedDir);
+        } finally {
+            restoreProperty("java.class.path", prevClasspath);
+            restoreProperty("org.bytedeco.javacpp.cachedir", prevJavaCppCache);
+            restoreProperty("kompile.data.dir", prevDataDir);
+        }
+    }
+
     private static void restoreProperty(String name, String value) {
         if (value == null) {
             System.clearProperty(name);

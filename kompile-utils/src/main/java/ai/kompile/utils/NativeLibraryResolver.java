@@ -292,7 +292,17 @@ public class NativeLibraryResolver {
             return List.of();
         }
 
-        // 3. JavaCPP cache (JVM/development only)
+        // 3. Classpath native JARs (JVM mode — shaded fat JARs like kompile-local-runtime.jar,
+        //    kompile-model-serving.jar, and classifier JARs like *-linux-arm64-compile.jar).
+        //    MUST run BEFORE ~/.javacpp/cache/ so stale native libs from older installs/backends
+        //    (e.g. cuda-12.9 or pre-upgrade cuda-13.1) can never shadow the native libs packaged
+        //    inside the JAR currently executing on this JVM's classpath.
+        List<Path> classpathDirs = resolveFromClasspath();
+        if (!classpathDirs.isEmpty()) {
+            return classpathDirs;
+        }
+
+        // 4. JavaCPP cache (JVM/development fallback when classpath carries no native libs)
         Path javacppCache = getJavaCppCacheDir();
         if (javacppCache != null && Files.isDirectory(javacppCache)) {
             List<Path> cachedDirs = findInJavaCppCache(javacppCache);
@@ -302,18 +312,11 @@ public class NativeLibraryResolver {
             }
         }
 
-        // 4. Kompile cache (may have been populated by a prior run)
+        // 5. Kompile cache (may have been populated by a prior run)
         Path kompileLibs = getKompileNativeLibDir();
         if (kompileLibs != null && containsAnyNativeLib(kompileLibs)) {
             logger.info("Using native libs from kompile cache: " + kompileLibs);
             return List.of(kompileLibs);
-        }
-
-        // 5. Try classpath scanning (works in JVM mode even without classifier JARs
-        //    on the class path — picks up directory entries, fat JARs, etc.)
-        List<Path> classpathDirs = resolveFromClasspath();
-        if (!classpathDirs.isEmpty()) {
-            return classpathDirs;
         }
 
         // 6. Scan Maven local repo for any classifier JARs
@@ -1627,7 +1630,7 @@ public class NativeLibraryResolver {
 
     private static boolean hasClassifierJarsOnClasspath() {
         String cp = System.getProperty("java.class.path", "");
-        return cp.contains(PLATFORM + ".jar");
+        return cp.contains(PLATFORM + ".jar") || cp.contains(PLATFORM + "-");
     }
 
     private static Path getBinaryDirectory() {
