@@ -5,6 +5,7 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.main.auth.AgyNativeLogin;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
 import ai.kompile.cli.main.auth.oauth.CredentialFailure;
@@ -175,6 +176,9 @@ public final class ModelDiscoveryHttp {
         } catch (ChatConfig.AuthenticationException error) {
             return ModelDiscovery.Result.failure(credentialStatus(error.failure()), error.getMessage(),
                     List.of(AGY_CLI_ENDPOINT));
+        }
+        if (login == null) {
+            AgyNativeLogin.refreshHostLoginStatus();
         }
         String cacheIdentity = AgyCliClient.loginIdentity(login);
         if (!forceRefresh) {

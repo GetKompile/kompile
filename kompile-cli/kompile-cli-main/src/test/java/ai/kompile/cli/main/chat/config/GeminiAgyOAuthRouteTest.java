@@ -487,6 +487,63 @@ class GeminiAgyOAuthRouteTest {
         }
     }
 
+    @Test
+    void switchingAgysOwnGoogleAccountRestartsTheRunningAcpServerAndResumesConversation(
+            @TempDir Path workDir) throws Exception {
+        Path fake = FakeAcpServer.write(workDir);
+        Path log = workDir.resolve("acp.log");
+        Path geminiHome = workDir.resolve("gemini-home");
+        Path agyLogDir = geminiHome.resolve("antigravity-cli").resolve("log");
+        Files.createDirectories(agyLogDir);
+        Path firstLogin = agyLogDir.resolve("acp-login-20261211_200119-101.log");
+        Files.writeString(firstLogin,
+                "I1211 20:01:19 server_oauth.go:314] applyAuthResult: email=first@example.test, authMethod=consumer\n");
+        Files.setLastModifiedTime(firstLogin, java.nio.file.attribute.FileTime.fromMillis(1_000_000L));
+
+        var config = new ChatConfig("gemini", null, "gemini-3.8-flash", null);
+        config.setAuthenticationMethod("native");
+        DirectLlmClient client = new DirectLlmClient(config, new ObjectMapper(), workDir);
+        client.setOutputConsumer(ignored -> { });
+        try {
+            var agyClientMethod = DirectLlmClient.class.getDeclaredMethod("agyClient");
+            agyClientMethod.setAccessible(true);
+            AgyCliClient agy = (AgyCliClient) agyClientMethod.invoke(client);
+            agy.setBinaryOverride(fake.toString());
+            agy.setToolFree(true, "");
+            agy.setExtraLaunchEnvironment(Map.of(
+                    "FAKE_ACP_LOG", log.toString(),
+                    "GEMINI_HOME", geminiHome.toString()));
+
+            DirectLlmClient.StreamResult first = client.streamChat("hello on account A", null, null, null);
+            assertFalse(first.failed, first.failureMessage);
+            assertEquals("S1", first.agyNativeSession);
+            assertEquals(1, FakeAcpServer.count(log, "METHOD initialize"),
+                    "first turn starts one ACP server");
+
+            // Switching agy's own login writes a newer login log with account B.
+            Path secondLogin = agyLogDir.resolve("acp-login-20261212_090733-202.log");
+            Files.writeString(secondLogin,
+                    "I1212 09:07:45 server_oauth.go:314] applyAuthResult: email=second@example.test, authMethod=consumer\n");
+            Files.setLastModifiedTime(secondLogin, java.nio.file.attribute.FileTime.fromMillis(2_000_000L));
+
+            DirectLlmClient.StreamResult second = client.streamChat("hello on account B", null, null, null);
+            assertFalse(second.failed, second.failureMessage);
+            assertEquals("S1", second.agyNativeSession);
+            assertEquals(2, FakeAcpServer.count(log, "METHOD initialize"),
+                    "switching agy's own Google account must restart the running ACP server");
+            assertEquals(1, FakeAcpServer.count(log, "METHOD session/resume"),
+                    "restarted ACP server must resume S1 on the new account");
+
+            // A follow-up turn without another account switch reuses the restarted server.
+            DirectLlmClient.StreamResult third = client.streamChat("still account B", null, null, null);
+            assertFalse(third.failed, third.failureMessage);
+            assertEquals(2, FakeAcpServer.count(log, "METHOD initialize"),
+                    "unchanged account must keep reusing the restarted ACP server");
+        } finally {
+            client.close();
+        }
+    }
+
     private static void invokeRecordStreamFailure(
             DirectLlmClient client, DirectLlmClient.StreamResult result,
             Exception failure) throws Exception {

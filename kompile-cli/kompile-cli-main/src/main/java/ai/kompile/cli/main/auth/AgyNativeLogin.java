@@ -5,6 +5,7 @@
 package ai.kompile.cli.main.auth;
 
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
+import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -21,9 +22,12 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -61,12 +65,47 @@ public final class AgyNativeLogin {
     private static final Pattern AUTH_EMAIL = Pattern.compile(
             "(?:authenticated successfully as|applyAuthResult: email=)\\s*([^\\s,]+@[^\\s,]+)");
 
+    /** Output of {@code agy login --status}: {@code Signed in as <email> (Google OAuth).} */
+    private static final Pattern SIGNED_IN_STATUS_EMAIL = Pattern.compile(
+            "(?i)signed in as\\s+([^\\s,()]+@[^\\s,()]+)");
+
+    /** Environment variables stripped when probing {@code agy login --status} non-interactively. */
+    private static final List<String> STATUS_STRIPPED_ENV = List.of(
+            "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH",
+            "DISPLAY", "WAYLAND_DISPLAY", "BROWSER");
+
     /** agy's app-data subdirectory under the Gemini dir (its {@code --app-data-dir} default). */
     private static final String APP_DATA_DIR = "antigravity-cli";
 
-    /** How long to wait for agy to present the link, and to finish after the code is sent. */
+    /** How long to wait for agy to present the link, to finish after the code is sent, or to report status. */
     private static final Duration URL_WAIT = Duration.ofSeconds(60);
     private static final Duration FINISH_WAIT = Duration.ofSeconds(120);
+    private static final Duration STATUS_WAIT = Duration.ofSeconds(3);
+
+    /**
+     * Monotonically bumped on every successful in-process {@link #login}, so any running
+     * {@code agy acp} server restarts even when re-authenticating the same account or when
+     * no login log changed.
+     */
+    private static final AtomicLong LOGIN_GENERATION = new AtomicLong();
+
+    /** Last live {@code agy login --status} outcome observed for the host's default Gemini dir. */
+    private static volatile LoginStatus observedStatus;
+
+    enum LoginStatusState { SIGNED_IN, SIGNED_OUT, UNAVAILABLE }
+
+    record LoginStatus(LoginStatusState state, String email) {
+        static final LoginStatus SIGNED_OUT = new LoginStatus(LoginStatusState.SIGNED_OUT, null);
+        static final LoginStatus UNAVAILABLE = new LoginStatus(LoginStatusState.UNAVAILABLE, null);
+
+        static LoginStatus signedIn(String email) {
+            return new LoginStatus(LoginStatusState.SIGNED_IN, email);
+        }
+    }
+
+    private record LoginLogSnapshot(String email, String logKey) {
+        static final LoginLogSnapshot EMPTY = new LoginLogSnapshot(null, "");
+    }
 
     private AgyNativeLogin() {
     }
@@ -108,10 +147,14 @@ public final class AgyNativeLogin {
     public static Accounts accounts() {
         Path geminiDir = geminiDir();
         Accounts stale = accounts(geminiDir.resolve("google_accounts.json"));
-        String active = activeAccount(geminiDir);
+        String fromLog = activeAccount(geminiDir);
+        String active = activeAccount();
         Set<String> known = new LinkedHashSet<>();
         if (active != null) {
             known.add(active);
+        }
+        if (fromLog != null) {
+            known.add(fromLog);
         }
         if (stale.active() != null) {
             known.add(stale.active());
@@ -123,9 +166,23 @@ public final class AgyNativeLogin {
         return new Accounts(active, others);
     }
 
-    /** agy's active Google account, from its login log, else the stale account file, else null. */
+    /**
+     * agy's active Google account: live {@code agy login --status} when using the host's default
+     * Gemini dir (so external {@code agy login}/{@code agy logout} switches are seen immediately),
+     * else agy's login log, else the stale account file, else null.
+     */
     public static String activeAccount() {
-        return activeAccount(geminiDir());
+        Path dir = geminiDir();
+        if (isDefaultHostGeminiDir(dir)) {
+            LoginStatus live = refreshLoginStatus(null);
+            if (live.state() == LoginStatusState.SIGNED_IN && live.email() != null) {
+                return live.email();
+            }
+            if (live.state() == LoginStatusState.SIGNED_OUT) {
+                return null;
+            }
+        }
+        return activeAccount(dir);
     }
 
     static String activeAccount(Path geminiDir) {
@@ -134,6 +191,216 @@ public final class AgyNativeLogin {
             return fromLog;
         }
         return accounts(geminiDir.resolve("google_accounts.json")).active();
+    }
+
+    /**
+     * Fast, zero-subprocess identity for agy's own sign-in (for ACP server reuse and model-discovery
+     * cache keying). Changes whenever an in-process login succeeds, a newer {@code *login*.log} is
+     * written, or a live {@code agy login --status} probe observes a different account or sign-out.
+     */
+    public static String ownLoginIdentity(Path geminiDir) {
+        Path resolved = normalize(geminiDir == null ? geminiDir() : geminiDir);
+        LoginLogSnapshot snapshot = latestLoginLog(resolved);
+        String account = snapshot.email();
+        String source = "";
+        if (isDefaultHostGeminiDir(resolved)) {
+            LoginStatus live = observedStatus;
+            if (live != null) {
+                if (live.state() == LoginStatusState.SIGNED_IN && live.email() != null) {
+                    account = live.email();
+                    source = "live";
+                } else if (live.state() == LoginStatusState.SIGNED_OUT) {
+                    account = "signed-out";
+                    source = "live";
+                }
+            }
+        }
+        String normalizedAccount = account == null || account.isBlank()
+                ? "" : account.strip().toLowerCase(Locale.ROOT);
+        return "agy-own-login"
+                + "|gen=" + LOGIN_GENERATION.get()
+                + "|account=" + normalizedAccount
+                + (source.isEmpty() ? "" : "|src=" + source)
+                + (snapshot.logKey().isEmpty() ? "" : "|log=" + snapshot.logKey());
+    }
+
+    /**
+     * Resolve agy's own-login identity before opening/reusing an {@code agy acp} server. When
+     * {@code allowLiveStatusProbe} is true and the launch targets the host's default Gemini dir
+     * with the real {@code agy} binary, refreshes {@code agy login --status} first so external
+     * {@code agy login}/{@code agy logout} switches restart the running ACP server on the next turn.
+     */
+    public static String resolveOwnLoginIdentity(String binary, Path geminiDir, boolean allowLiveStatusProbe) {
+        Path resolved = normalize(geminiDir == null ? geminiDir() : geminiDir);
+        if (allowLiveStatusProbe && isDefaultHostGeminiDir(resolved) && isRealAgyBinary(binary)) {
+            refreshLoginStatus(binary);
+        }
+        return ownLoginIdentity(resolved);
+    }
+
+    /**
+     * Refresh the cached live {@code agy login --status} observation for the host's default Gemini
+     * dir. Safe on older {@code agy} binaries without {@code login --status}: returns UNAVAILABLE
+     * and leaves log-based detection in charge.
+     */
+    public static void refreshHostLoginStatus() {
+        Path dir = geminiDir();
+        if (isDefaultHostGeminiDir(dir)) {
+            refreshLoginStatus(null);
+        }
+    }
+
+    static boolean isRealAgyBinary(String binary) {
+        if (binary == null || binary.isBlank()) {
+            return false;
+        }
+        try {
+            Path namePath = Path.of(binary.strip()).getFileName();
+            if (namePath == null) {
+                return false;
+            }
+            String name = namePath.toString().toLowerCase(Locale.ROOT);
+            return "agy".equals(name) || "agy.exe".equals(name);
+        } catch (RuntimeException invalidPath) {
+            return false;
+        }
+    }
+
+    static LoginStatus refreshLoginStatus(String binaryOverride) {
+        String binary = binaryOverride != null && !binaryOverride.isBlank()
+                ? binaryOverride : SubprocessAgentRunner.resolveAgentBinary("agy");
+        if (!isRealAgyBinary(binary)) {
+            return LoginStatus.UNAVAILABLE;
+        }
+        LoginStatus status = probeLoginStatus(List.of(binary, "login", "--status"));
+        if (status.state() != LoginStatusState.UNAVAILABLE) {
+            observedStatus = status;
+        }
+        return status;
+    }
+
+    /**
+     * Runs {@code agy login --status} (or the supplied command in tests) non-interactively with
+     * credential and GUI browser env vars stripped while preserving D-Bus/runtime vars for keyring
+     * lookup. Never reads token material.
+     */
+    static LoginStatus probeLoginStatus(List<String> command) {
+        if (command == null || command.isEmpty()) {
+            return LoginStatus.UNAVAILABLE;
+        }
+        Process process = null;
+        try {
+            ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
+            Map<String, String> env = builder.environment();
+            STATUS_STRIPPED_ENV.forEach(env::remove);
+            env.put("CI", "true");
+            process = builder.start();
+            try {
+                process.getOutputStream().close();
+            } catch (IOException ignored) {
+                // Best-effort stdin close so the probe never blocks waiting for input.
+            }
+            StringBuilder output = new StringBuilder();
+            Process started = process;
+            Thread reader = new Thread(() -> {
+                try (BufferedReader in = new BufferedReader(
+                        new InputStreamReader(started.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = in.readLine()) != null) {
+                        if (output.length() < 4096) {
+                            output.append(line).append('\n');
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Process exited or was destroyed.
+                }
+            }, "agy-login-status-reader");
+            reader.setDaemon(true);
+            reader.start();
+            if (!process.waitFor(STATUS_WAIT.toMillis(), TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly();
+                return LoginStatus.UNAVAILABLE;
+            }
+            reader.join(500);
+            return parseLoginStatus(process.exitValue(), output.toString());
+        } catch (IOException unreadable) {
+            return LoginStatus.UNAVAILABLE;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            if (process != null) {
+                process.destroyForcibly();
+            }
+            return LoginStatus.UNAVAILABLE;
+        }
+    }
+
+    static LoginStatus parseLoginStatus(int exitCode, String output) {
+        String text = output == null ? "" : output;
+        if (exitCode == 0) {
+            Matcher match = SIGNED_IN_STATUS_EMAIL.matcher(text);
+            if (match.find()) {
+                return LoginStatus.signedIn(match.group(1));
+            }
+            String email = emailInText(text);
+            return email != null ? LoginStatus.signedIn(email) : LoginStatus.UNAVAILABLE;
+        }
+        String lower = text.toLowerCase(Locale.ROOT);
+        if ((lower.contains("not signed in") || lower.contains("not logged in")
+                || lower.contains("not authenticated"))
+                && !lower.contains("unknown command")
+                && !lower.contains("usage:")
+                && !lower.contains("flag provided but not defined")) {
+            return LoginStatus.SIGNED_OUT;
+        }
+        return LoginStatus.UNAVAILABLE;
+    }
+
+    private static boolean hasExplicitGeminiDirOverride() {
+        String property = System.getProperty("kompile.agy.geminiDir");
+        if (property != null && !property.isBlank()) {
+            return true;
+        }
+        String env = System.getenv("ANTIGRAVITY_GEMINI_DIR");
+        return env != null && !env.isBlank();
+    }
+
+    private static boolean isDefaultHostGeminiDir(Path dir) {
+        if (dir == null || hasExplicitGeminiDirOverride()) {
+            return false;
+        }
+        Path defaultDir = normalize(Path.of(System.getProperty("user.home"), ".gemini"));
+        return normalize(dir).equals(defaultDir);
+    }
+
+    private static Path normalize(Path path) {
+        return path.toAbsolutePath().normalize();
+    }
+
+    private static LoginLogSnapshot latestLoginLog(Path geminiDir) {
+        Path logsDir = logDir(geminiDir);
+        try {
+            if (Files.isDirectory(logsDir)) {
+                List<Path> logs;
+                try (Stream<Path> stream = Files.list(logsDir)) {
+                    logs = stream
+                            .filter(path -> path.getFileName().toString().endsWith(".log"))
+                            .filter(path -> path.getFileName().toString().contains("login"))
+                            .sorted(Comparator.comparingLong(AgyNativeLogin::lastModified).reversed())
+                            .toList();
+                }
+                for (Path log : logs) {
+                    String email = emailIn(log);
+                    if (email != null) {
+                        String key = log.getFileName() + "@" + lastModified(log);
+                        return new LoginLogSnapshot(email, key);
+                    }
+                }
+            }
+        } catch (IOException unreadable) {
+            // Fall through to the legacy account file fallback.
+        }
+        String fallback = accounts(geminiDir.resolve("google_accounts.json")).active();
+        return fallback == null ? LoginLogSnapshot.EMPTY : new LoginLogSnapshot(fallback, "");
     }
 
     /** The Gemini home agy uses ({@code ~/.gemini}), overridable for tests and relocated homes. */
@@ -298,14 +565,19 @@ public final class AgyNativeLogin {
             reader.join(2000);
             int exit = process.exitValue();
             if (exit == 0) {
+                LOGIN_GENERATION.incrementAndGet();
                 // The account agy authenticated as is in this login's own log (its PID names the
                 // file); fall back to agy's current active account, then to the transcript.
-                String active = accountFromLogs(logDir(geminiDir()), process.pid(), startMillis);
+                Path dir = geminiDir();
+                String active = accountFromLogs(logDir(dir), process.pid(), startMillis);
                 if (active == null) {
                     active = emailInText(transcript);
                 }
                 if (active == null) {
                     active = activeAccount();
+                }
+                if (active != null && isDefaultHostGeminiDir(dir)) {
+                    observedStatus = LoginStatus.signedIn(active);
                 }
                 return new Result(0, active, active == null
                         ? "Signed in to agy." : "agy is now signed in as " + active + ".");

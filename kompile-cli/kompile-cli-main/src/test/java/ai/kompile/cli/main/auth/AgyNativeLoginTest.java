@@ -192,4 +192,64 @@ class AgyNativeLoginTest {
 
         assertEquals("only@example.test", AgyNativeLogin.activeAccount(gemini));
     }
+
+    @Test
+    void probeLoginStatusParsesSignedInSignedOutAndUnsupportedOutputs() throws Exception {
+        AgyNativeLogin.LoginStatus signedIn = AgyNativeLogin.probeLoginStatus(
+                script("echo 'Signed in as kompile75@gmail.com (Google OAuth).'\nexit 0\n"));
+        assertEquals(AgyNativeLogin.LoginStatusState.SIGNED_IN, signedIn.state());
+        assertEquals("kompile75@gmail.com", signedIn.email());
+
+        AgyNativeLogin.LoginStatus signedOut = AgyNativeLogin.probeLoginStatus(
+                script("echo 'Not signed in.' >&2\nexit 1\n"));
+        assertEquals(AgyNativeLogin.LoginStatusState.SIGNED_OUT, signedOut.state());
+        assertNull(signedOut.email());
+
+        AgyNativeLogin.LoginStatus unsupported = AgyNativeLogin.probeLoginStatus(
+                script("echo 'Error: unknown command \"login\" for \"agy\"' >&2\nexit 1\n"));
+        assertEquals(AgyNativeLogin.LoginStatusState.UNAVAILABLE, unsupported.state());
+    }
+
+    @Test
+    void ownLoginIdentityChangesOnAccountSwitchSameEmailReloginAndInProcessLogin() throws Exception {
+        Path gemini = tempDir.resolve("g-identity");
+        Path logDir = gemini.resolve("antigravity-cli").resolve("log");
+        Files.createDirectories(logDir);
+
+        Path firstLog = logDir.resolve("acp-login-20261211_200119-100.log");
+        Files.writeString(firstLog, "applyAuthResult: email=first@example.test, authMethod=consumer\n");
+        Files.setLastModifiedTime(firstLog, java.nio.file.attribute.FileTime.fromMillis(1_000_000L));
+        String firstId = AgyNativeLogin.ownLoginIdentity(gemini);
+        assertEquals(firstId, AgyNativeLogin.ownLoginIdentity(gemini), "stable while login is unchanged");
+
+        Path secondLog = logDir.resolve("acp-login-20261212_090733-200.log");
+        Files.writeString(secondLog, "applyAuthResult: email=second@example.test, authMethod=consumer\n");
+        Files.setLastModifiedTime(secondLog, java.nio.file.attribute.FileTime.fromMillis(2_000_000L));
+        String secondId = AgyNativeLogin.ownLoginIdentity(gemini);
+        assertFalse(firstId.equals(secondId), "switching account must change ownLoginIdentity");
+
+        Path reloginSameEmail = logDir.resolve("acp-login-20261212_091500-300.log");
+        Files.writeString(reloginSameEmail, "applyAuthResult: email=second@example.test, authMethod=consumer\n");
+        Files.setLastModifiedTime(reloginSameEmail, java.nio.file.attribute.FileTime.fromMillis(3_000_000L));
+        String reloginId = AgyNativeLogin.ownLoginIdentity(gemini);
+        assertFalse(secondId.equals(reloginId), "re-authenticating the same email must change ownLoginIdentity");
+
+        String body = "echo '  https://accounts.google.com/o/oauth2/auth?x=1'\nread -r code\n"
+                + "echo 'OAuth: authenticated successfully as second@example.test'\nexit 0\n";
+        String previous = System.getProperty("kompile.agy.geminiDir");
+        System.setProperty("kompile.agy.geminiDir", gemini.toString());
+        try {
+            AgyNativeLogin.Result result = AgyNativeLogin.login(script(body), new FakeInteraction("code"));
+            assertTrue(result.succeeded(), result.message());
+            String afterInProcessLogin = AgyNativeLogin.ownLoginIdentity(gemini);
+            assertFalse(reloginId.equals(afterInProcessLogin),
+                    "in-process AgyNativeLogin.login must bump identity even without a new log file");
+        } finally {
+            if (previous == null) {
+                System.clearProperty("kompile.agy.geminiDir");
+            } else {
+                System.setProperty("kompile.agy.geminiDir", previous);
+            }
+        }
+    }
 }

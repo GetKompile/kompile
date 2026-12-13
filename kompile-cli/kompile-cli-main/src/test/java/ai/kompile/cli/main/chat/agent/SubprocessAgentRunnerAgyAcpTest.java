@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
@@ -141,6 +142,43 @@ class SubprocessAgentRunnerAgyAcpTest {
             List<String> lines = FakeAcpServer.logLines(log);
             assertTrue(lines.stream().anyMatch(line -> line.startsWith("ARGS ")
                     && line.contains("--app-data-dir antigravity")), lines.toString());
+        } finally {
+            runner.cleanup();
+        }
+    }
+
+    @Test
+    void switchingAgysOwnAccountRestartsManagedPassthroughAcpServerAndResumes() throws Exception {
+        Path geminiHome = dir.resolve("gemini-home");
+        Path agyLogDir = geminiHome.resolve("antigravity-cli").resolve("log");
+        Files.createDirectories(agyLogDir);
+        Path firstLogin = agyLogDir.resolve("acp-login-20261211_200119-101.log");
+        Files.writeString(firstLogin,
+                "applyAuthResult: email=first@example.test, authMethod=consumer\n");
+        Files.setLastModifiedTime(firstLogin, java.nio.file.attribute.FileTime.fromMillis(1_000_000L));
+
+        SubprocessAgentRunner runner = runner();
+        runner.setExtraEnvironment(new HashMap<>(Map.of(
+                "FAKE_ACP_LOG", log.toString(),
+                "GEMINI_HOME", geminiHome.toString())));
+        try {
+            SubprocessAgentRunner.NativeResult first = runner.runHeadless("hi", 10_000, event -> { });
+            assertEquals(0, first.exitCode(), first.error());
+            assertEquals("S1", first.nativeSessionId());
+            assertEquals(1, FakeAcpServer.count(log, "ARGS"));
+
+            Path secondLogin = agyLogDir.resolve("acp-login-20261212_090733-202.log");
+            Files.writeString(secondLogin,
+                    "applyAuthResult: email=second@example.test, authMethod=consumer\n");
+            Files.setLastModifiedTime(secondLogin, java.nio.file.attribute.FileTime.fromMillis(2_000_000L));
+
+            SubprocessAgentRunner.NativeResult second = runner.runHeadless("after switch", 10_000, event -> { });
+            assertEquals(0, second.exitCode(), second.error());
+            assertEquals("S1", second.nativeSessionId());
+            assertEquals(2, FakeAcpServer.count(log, "ARGS"),
+                    "switching agy's own login must restart the managed passthrough ACP server");
+            assertEquals(1, FakeAcpServer.count(log, "METHOD session/resume"),
+                    "restarted passthrough ACP server must resume the same conversation");
         } finally {
             runner.cleanup();
         }

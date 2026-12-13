@@ -48,6 +48,12 @@ buildNumber.properties
 !docs/package-lock.json
 !docs/.vitepress/**/*.json
 
+# Eval tooling: the pinned Harbor venv and per-run job output stay local.
+evals/harbor/.venv/
+evals/harbor/.pytest_cache/
+evals/**/__pycache__/
+evals/runs/
+
 # Agent/editor tooling and scratch output that happen to be JSON at a repo or project root.
 .mcp.json
 opencode.json

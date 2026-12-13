@@ -6,12 +6,14 @@ package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpContent;
+import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.agent.acp.McpToolsReady;
 import ai.kompile.cli.common.chat.sources.adapters.AgyAdapter;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
+import ai.kompile.cli.main.auth.AgyNativeLogin;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
 import ai.kompile.cli.main.chat.TranscriptLogScope;
 import ai.kompile.cli.main.chat.agent.AgyAcpEvents;
@@ -372,10 +374,21 @@ final class AgyCliClient implements AutoCloseable {
 
     /**
      * Which login a server runs on, for reuse decisions only: the credential name plus a
-     * fingerprint of the key, so a changed key restarts the server. Never logged.
+     * fingerprint of the key, or agy's active own-login state, so a changed key or switched
+     * Google account restarts the server. Never logged.
      */
     static String loginIdentity(ChatConfig.AgyLogin login) {
-        if (login == null) return "agy-own-login";
+        return loginIdentity(login, null, null, false);
+    }
+
+    static String loginIdentity(ChatConfig.AgyLogin login, String binary, Path geminiDir,
+                                boolean allowLiveStatusProbe) {
+        if (login == null) {
+            Path resolvedDir = geminiDir != null ? geminiDir : AgyAccountPolicy.geminiDir(System.getenv());
+            return allowLiveStatusProbe
+                    ? AgyNativeLogin.resolveOwnLoginIdentity(binary, resolvedDir, true)
+                    : AgyNativeLogin.ownLoginIdentity(resolvedDir);
+        }
         return login.credentialName() + "#" + Integer.toHexString(("key:" + login.geminiApiKey()).hashCode());
     }
 
@@ -539,7 +552,13 @@ final class AgyCliClient implements AutoCloseable {
                 arguments.add(appDataDir);
             }
         }
-        String identity = String.join("\u0000", arguments) + "|" + loginIdentity(selected)
+        Map<String, String> effectiveGeminiEnv = new HashMap<>(System.getenv());
+        effectiveGeminiEnv.putAll(extraEnvironment);
+        Path geminiDir = AgyAccountPolicy.geminiDir(effectiveGeminiEnv);
+        boolean allowLiveStatusProbe = (binaryOverride == null || binaryOverride.isBlank())
+                && !extraEnvironment.containsKey("GEMINI_HOME");
+        String identity = String.join("\u0000", arguments) + "|"
+                + loginIdentity(selected, binary, geminiDir, allowLiveStatusProbe)
                 + "|toolFree=" + utilityToolFree
                 + "|parent=" + (parentSession == null ? "" : parentSession)
                 + "|depth=" + depth + "|" + new TreeMap<>(runEnvironment)

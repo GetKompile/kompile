@@ -42,10 +42,12 @@ import ai.kompile.cli.main.chat.terminal.ScriptPtyProvider;
 import ai.kompile.cli.main.chat.workflow.WorkflowSessionContext;
 import ai.kompile.core.agent.AgentProvider;
 import ai.kompile.core.agent.CliAgentRegistry;
+import ai.kompile.cli.common.agent.acp.AgyAccountPolicy;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.common.agent.acp.AgyAppDataDirSupport;
 import ai.kompile.cli.common.chat.sources.adapters.AgyAdapter;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
+import ai.kompile.cli.main.auth.AgyNativeLogin;
 import ai.kompile.cli.common.metrics.ModelUsageScope;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -2468,7 +2470,14 @@ public class SubprocessAgentRunner {
         if (systemPromptManager != null) environment.putAll(systemPromptManager.getExtraEnv(agent));
         environment.putAll(extraEnvironment);
         Path launchConfig = mcpLaunchConfig();
-        String identity = String.join("\u0000", arguments) + "|" + environment + "|" + launchConfig;
+        Map<String, String> effectiveEnv = new HashMap<>(System.getenv());
+        effectiveEnv.putAll(environment);
+        String ownLogin = AgyAccountPolicy.launchLogin(effectiveEnv) == AgyAccountPolicy.Login.OWN_SIGN_IN
+                ? "|" + AgyNativeLogin.resolveOwnLoginIdentity(
+                        binary, AgyAccountPolicy.geminiDir(effectiveEnv),
+                        !environment.containsKey("GEMINI_HOME"))
+                : "";
+        String identity = String.join("\u0000", arguments) + ownLogin + "|" + environment + "|" + launchConfig;
         AgyAcpSession.Launch launch = new AgyAcpSession.Launch(binary, arguments, Path.of(workingDir), env -> {
             env.put("GEMINI_CLI_TRUST_WORKSPACE", "true");
             env.putAll(environment);
