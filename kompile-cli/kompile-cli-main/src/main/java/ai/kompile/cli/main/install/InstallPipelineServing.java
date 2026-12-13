@@ -34,6 +34,10 @@ public class InstallPipelineServing implements Callable<Integer> {
     @CommandLine.Option(names = "--version", description = "Release version to install (default: latest)")
     private String version;
 
+    @CommandLine.Option(names = {"--backend", "--backend-profile"},
+            description = "Backend profile (default: match installed local-runtime backend if present)")
+    private String backendProfile;
+
     @CommandLine.Option(names = {"--url", "--base-url"}, description = "Custom release archive base URL")
     private String baseUrl;
 
@@ -85,6 +89,10 @@ public class InstallPipelineServing implements Callable<Integer> {
             if (version != null && !version.isBlank()) {
                 cmd.add("--version");
                 cmd.add(version.trim());
+            }
+            if (backendProfile != null && !backendProfile.isBlank()) {
+                cmd.add("--backend-profile");
+                cmd.add(backendProfile.trim());
             }
             if (baseUrl != null && !baseUrl.isBlank()) {
                 cmd.add("--url");

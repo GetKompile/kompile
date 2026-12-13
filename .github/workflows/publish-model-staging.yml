@@ -14,6 +14,10 @@ on:
         description: 'Comma-separated platform ids (default: linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64)'
         type: string
         default: 'linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64'
+      backend_profile:
+        description: 'Backend profile (e.g. cpu, cuda-12.9-compile, cuda-13.1-compile, vulkan-compile)'
+        type: string
+        default: ''
       create_release:
         description: Create the GitHub Release if it does not already exist
         type: boolean
@@ -55,6 +59,11 @@ on:
         required: false
         type: string
         default: 'linux-x86_64,linux-arm64,windows-x86_64,macosx-arm64'
+      backend_profile:
+        description: 'Backend profile (e.g. cpu, cuda-12.9-compile, cuda-13.1-compile, vulkan-compile)'
+        required: false
+        type: string
+        default: ''
       create_release:
         description: Create the GitHub Release if it does not already exist
         required: false
@@ -91,6 +100,7 @@ jobs:
       component: model-staging
       release_tag: ${{ inputs.release_tag }}
       platforms: ${{ inputs.platforms }}
+      backend_profile: ${{ inputs.backend_profile }}
       create_release: ${{ inputs.create_release }}
       prerelease: ${{ inputs.prerelease }}
       clobber: ${{ inputs.clobber }}

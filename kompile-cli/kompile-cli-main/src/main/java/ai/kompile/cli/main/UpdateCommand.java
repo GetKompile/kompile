@@ -343,26 +343,62 @@ public final class UpdateCommand implements Callable<Integer> {
             planned.add(new PlannedUpdate(installed, artifact, false, sameVersion, versionComparison, needsApply));
         }
 
+        InstalledDistribution activeLocalRuntime = installedOverlays.stream()
+                .filter(overlay -> "local-runtime".equals(overlay.variant()))
+                .findFirst()
+                .orElse(null);
+
         for (InstalledDistribution overlay : selectedOverlays) {
-            ReleaseArtifact overlayArtifact;
-            try {
-                overlayArtifact = releaseResolver.resolve(overlay, version, baseUrl, includePrerelease);
-            } catch (Exception e) {
-                if (!componentFilter.isEmpty()) {
-                    err.println("Could not resolve a compatible update for component "
-                            + overlay.variant() + " (" + overlay.distributionClassifier() + "): "
-                            + usefulMessage(e));
-                    err.println("No fallback variant or backend was selected; the installed lane was left unchanged.");
-                    return 1;
+            InstalledDistribution resolveTarget = overlay;
+            ReleaseArtifact overlayArtifact = null;
+            boolean backendUpgraded = false;
+            InstalledDistribution alignedTarget = alignOverlayWithLocalRuntime(overlay, activeLocalRuntime);
+            if (alignedTarget != null) {
+                try {
+                    overlayArtifact = releaseResolver.resolve(alignedTarget, version, baseUrl, includePrerelease);
+                    resolveTarget = alignedTarget;
+                    backendUpgraded = true;
+                } catch (Exception alignedError) {
+                    if ("pipeline-serving".equals(overlay.variant())) {
+                        String message = "no " + alignedTarget.backendProfile()
+                                + " archive was found; local-runtime (" + activeLocalRuntime.backendProfile()
+                                + ") already provides the matching lib/kompile-pipeline-serving.jar";
+                        if (!componentFilter.isEmpty()) {
+                            err.println("Could not resolve a compatible update for component "
+                                    + overlay.variant() + " (" + alignedTarget.distributionClassifier() + "): "
+                                    + message);
+                            err.println("Refusing to downgrade lib/kompile-pipeline-serving.jar to "
+                                    + overlay.backendProfile() + ".");
+                            return 1;
+                        }
+                        out.println("Skipping component " + overlay.variant()
+                                + " (" + overlay.backendProfile() + "): " + message + ".");
+                        continue;
+                    }
+                    // model-staging is not bundled in local-runtime; fall back to its recorded archive
+                    // while install.sh preserves local-runtime's backend metadata.
                 }
-                err.println("Skipping component " + overlay.variant()
-                        + " (" + overlay.distributionClassifier() + "): " + usefulMessage(e));
-                continue;
+            }
+            if (overlayArtifact == null) {
+                try {
+                    overlayArtifact = releaseResolver.resolve(resolveTarget, version, baseUrl, includePrerelease);
+                } catch (Exception e) {
+                    if (!componentFilter.isEmpty()) {
+                        err.println("Could not resolve a compatible update for component "
+                                + resolveTarget.variant() + " (" + resolveTarget.distributionClassifier() + "): "
+                                + usefulMessage(e));
+                        err.println("No fallback variant or backend was selected; the installed lane was left unchanged.");
+                        return 1;
+                    }
+                    err.println("Skipping component " + resolveTarget.variant()
+                            + " (" + resolveTarget.distributionClassifier() + "): " + usefulMessage(e));
+                    continue;
+                }
             }
             boolean sameVersion = overlay.version().equals(normalizeVersion(overlayArtifact.version()));
             int versionComparison = compareVersions(overlayArtifact.version(), overlay.version());
-            boolean needsApply = shouldApply(version, sameVersion, versionComparison, force);
-            planned.add(new PlannedUpdate(overlay, overlayArtifact, true, sameVersion, versionComparison, needsApply));
+            boolean needsApply = backendUpgraded || shouldApply(version, sameVersion, versionComparison, force);
+            planned.add(new PlannedUpdate(resolveTarget, overlayArtifact, true, sameVersion, versionComparison, needsApply));
         }
 
         for (PlannedUpdate entry : planned) {
@@ -460,6 +496,36 @@ public final class UpdateCommand implements Callable<Integer> {
             return versionComparison > 0 || (versionComparison == 0 && force);
         }
         return !sameVersion || force;
+    }
+
+    static InstalledDistribution alignOverlayWithLocalRuntime(
+            InstalledDistribution overlay, InstalledDistribution localRuntime) {
+        if (overlay == null || localRuntime == null) {
+            return null;
+        }
+        if (!"pipeline-serving".equals(overlay.variant()) && !"model-staging".equals(overlay.variant())) {
+            return null;
+        }
+        String activeBackend = localRuntime.backendProfile();
+        if (activeBackend == null || activeBackend.isBlank()
+                || "none".equals(activeBackend) || "cpu".equals(activeBackend)) {
+            return null;
+        }
+        if (activeBackend.equals(overlay.backendProfile())) {
+            return null;
+        }
+        String localClassifier = localRuntime.distributionClassifier();
+        if (localClassifier == null || !localClassifier.startsWith("local-runtime-")) {
+            return null;
+        }
+        String laneSuffix = localClassifier.substring("local-runtime-".length());
+        return new InstalledDistribution(
+                overlay.root(),
+                overlay.version(),
+                overlay.variant(),
+                localRuntime.platform(),
+                activeBackend,
+                overlay.variant() + "-" + laneSuffix);
     }
 
     private void printTargetStatus(

@@ -17,6 +17,8 @@ package ai.kompile.cli.main;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.install.InstallLocalRuntime;
+import ai.kompile.cli.main.util.OSResolver;
+import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -1183,6 +1185,186 @@ class UpdateCommandTest {
         assertEquals(1, refreshedOverlays.size());
         assertEquals("2.0.0", refreshedOverlays.get(0).version());
         assertEquals("cpu", refreshedOverlays.get(0).backendProfile());
+    }
+
+    @Test
+    void updateSkipsMismatchedCpuPipelineServingWhenLocalRuntimeIsCuda(@TempDir Path tempDir) throws Exception {
+        writeMetadata(tempDir, "0.1.0-rc.2", "cli-harness", "any", "none", "cli-harness-any");
+        writeOverlayMetadata(tempDir, "local-runtime", "0.1.0-rc.2", "linux-arm64",
+                "cuda-13.1-compile", "local-runtime-linux-arm64-cuda-13.1-compile");
+        writeOverlayMetadata(tempDir, "model-staging", "0.1.0-rc.2", "linux-arm64",
+                "cpu", "model-staging-linux-arm64");
+        writeOverlayMetadata(tempDir, "pipeline-serving", "0.1.0-rc.2", "linux-arm64",
+                "cpu", "pipeline-serving-linux-arm64");
+        Path installer = Files.writeString(tempDir.resolve("installer.sh"), "#!/bin/sh\n");
+
+        UpdateCommand.ReleaseResolver cpuOnlyServingResolver = (installed, version, baseUrl, includePrerelease) -> {
+            if ("pipeline-serving-linux-arm64-cuda-13.1-compile".equals(installed.distributionClassifier())
+                    || "model-staging-linux-arm64-cuda-13.1-compile".equals(installed.distributionClassifier())) {
+                throw new IOException("no checksummed " + installed.distributionClassifier() + " archive was found");
+            }
+            return artifact("0.1.0-rc.3", installed.distributionClassifier(), "zip");
+        };
+
+        List<List<String>> launched = new ArrayList<>();
+        StringWriter stdout = new StringWriter();
+        StringWriter stderr = new StringWriter();
+        UpdateCommand cmd = command(tempDir, "linux-arm64", Map.of(),
+                cpuOnlyServingResolver,
+                () -> installer,
+                (arguments, childEnvironment) -> {
+                    launched.add(arguments);
+                    return 0;
+                },
+                stdout, stderr);
+
+        assertEquals(0, new CommandLine(cmd).execute(), "stdout=" + stdout + "\nstderr=" + stderr);
+        // Base + local-runtime + model-staging (pipeline-serving CPU skipped so CUDA jar isn't clobbered).
+        assertEquals(3, launched.size(), "launched=" + launched);
+        assertContainsPair(launched.get(0), "--variant", "cli-harness");
+        assertContainsPair(launched.get(1), "--variant", "local-runtime");
+        assertContainsPair(launched.get(1), "--backend-profile", "cuda-13.1-compile");
+        assertContainsPair(launched.get(2), "--variant", "model-staging");
+        assertTrue(stdout.toString().contains("Skipping component pipeline-serving"),
+                "expected skip notice in stdout: " + stdout);
+
+        // Explicit --component pipeline-serving refuses to downgrade to CPU.
+        launched.clear();
+        StringWriter explicitOut = new StringWriter();
+        StringWriter explicitErr = new StringWriter();
+        UpdateCommand explicitCmd = command(tempDir, "linux-arm64", Map.of(),
+                cpuOnlyServingResolver,
+                () -> installer,
+                (arguments, childEnvironment) -> {
+                    launched.add(arguments);
+                    return 0;
+                },
+                explicitOut, explicitErr);
+        assertEquals(1, new CommandLine(explicitCmd).execute("--component", "pipeline-serving"));
+        assertTrue(launched.isEmpty(), "must not invoke installer when refusing CPU downgrade");
+        assertTrue(explicitErr.toString().contains("Refusing to downgrade"), explicitErr.toString());
+    }
+
+    @Test
+    void updateUpgradesServingOverlaysToMatchLocalRuntimeCudaWhenPublished(@TempDir Path tempDir) throws Exception {
+        writeMetadata(tempDir, "0.1.0-rc.3", "cli-harness", "any", "none", "cli-harness-any");
+        writeOverlayMetadata(tempDir, "local-runtime", "0.1.0-rc.3", "linux-arm64",
+                "cuda-13.1-compile", "local-runtime-linux-arm64-cuda-13.1-compile");
+        writeOverlayMetadata(tempDir, "model-staging", "0.1.0-rc.3", "linux-arm64",
+                "cpu", "model-staging-linux-arm64");
+        writeOverlayMetadata(tempDir, "pipeline-serving", "0.1.0-rc.3", "linux-arm64",
+                "cpu", "pipeline-serving-linux-arm64");
+        Path installer = Files.writeString(tempDir.resolve("installer.sh"), "#!/bin/sh\n");
+
+        List<List<String>> launched = new ArrayList<>();
+        StringWriter stdout = new StringWriter();
+        StringWriter stderr = new StringWriter();
+        UpdateCommand cmd = command(tempDir, "linux-arm64", Map.of(),
+                (installed, version, baseUrl, includePrerelease) ->
+                        artifact("0.1.0-rc.3", installed.distributionClassifier(), "zip"),
+                () -> installer,
+                (arguments, childEnvironment) -> {
+                    launched.add(arguments);
+                    return 0;
+                },
+                stdout, stderr);
+
+        assertEquals(0, new CommandLine(cmd).execute(), "stdout=" + stdout + "\nstderr=" + stderr);
+        assertEquals(2, launched.size(), "expected CUDA upgrades for model-staging and pipeline-serving: " + launched);
+        assertContainsPair(launched.get(0), "--variant", "model-staging");
+        assertContainsPair(launched.get(0), "--backend-profile", "cuda-13.1-compile");
+        assertContainsPair(launched.get(0), "--distribution-classifier", "model-staging-linux-arm64-cuda-13.1-compile");
+        assertContainsPair(launched.get(1), "--variant", "pipeline-serving");
+        assertContainsPair(launched.get(1), "--backend-profile", "cuda-13.1-compile");
+        assertContainsPair(launched.get(1), "--distribution-classifier", "pipeline-serving-linux-arm64-cuda-13.1-compile");
+    }
+
+    @Test
+    void installShPreservesLocalRuntimeBackendAndRefusesCpuPipelineServingDowngrade(@TempDir Path tempDir)
+            throws Exception {
+        Path installer = Path.of("../../install.sh").toAbsolutePath().normalize();
+        assertTrue(Files.isRegularFile(installer), "missing install.sh at " + installer);
+        String hostPlatform = OSResolver.javacppPlatform();
+
+        Path mirror = tempDir.resolve("mirror");
+        Files.createDirectories(mirror);
+        createHarnessArchive(tempDir.resolve("stage-harness"), mirror, "1.0.0", "cli-v1");
+
+        // Local-runtime CUDA archive including CUDA kompile-pipeline-serving.jar.
+        Path rtStage = tempDir.resolve("stage-rt");
+        Files.createDirectories(rtStage.resolve("lib/backends/cuda-13.1-compile"));
+        Files.writeString(rtStage.resolve("lib/kompile-local-runtime.jar"), "cuda-rt-v1");
+        Files.writeString(rtStage.resolve("lib/kompile-pipeline-serving.jar"), "cuda-pipeline-v1");
+        Files.writeString(rtStage.resolve("lib/backends/cuda-13.1-compile/nd4j-cuda.jar"), "cuda-backend-v1");
+        Files.writeString(rtStage.resolve(".version"), "1.0.0\n");
+        Files.writeString(rtStage.resolve(".variant"), "local-runtime\n");
+        String rtClassifier = "local-runtime-" + hostPlatform + "-cuda-13.1-compile";
+        writeMetadata(rtStage, "1.0.0", "local-runtime", hostPlatform, "cuda-13.1-compile", rtClassifier);
+        writeManifest(rtStage, rtStage.resolve("manifest.sha256"), List.of(
+                "lib/kompile-local-runtime.jar",
+                "lib/kompile-pipeline-serving.jar",
+                "lib/backends/cuda-13.1-compile/nd4j-cuda.jar",
+                ".version", ".variant", ".dist-info.json"));
+        zipStage(rtStage, mirror, "kompile-dist-1.0.0-" + rtClassifier);
+
+        // CPU-only model-staging and pipeline-serving archives in the mirror.
+        Path msStage = tempDir.resolve("stage-ms");
+        Files.createDirectories(msStage.resolve("lib"));
+        Files.writeString(msStage.resolve("lib/kompile-model-staging.jar"), "cpu-staging-v1");
+        Files.writeString(msStage.resolve(".version"), "1.0.0\n");
+        Files.writeString(msStage.resolve(".variant"), "model-staging\n");
+        String msClassifier = "model-staging-" + hostPlatform;
+        writeMetadata(msStage, "1.0.0", "model-staging", hostPlatform, "cpu", msClassifier);
+        writeManifest(msStage, msStage.resolve("manifest.sha256"), List.of(
+                "lib/kompile-model-staging.jar", ".version", ".variant", ".dist-info.json"));
+        zipStage(msStage, mirror, "kompile-dist-1.0.0-" + msClassifier);
+
+        Path psStage = tempDir.resolve("stage-ps");
+        Files.createDirectories(psStage.resolve("lib"));
+        Files.writeString(psStage.resolve("lib/kompile-pipeline-serving.jar"), "cpu-pipeline-v1");
+        Files.writeString(psStage.resolve(".version"), "1.0.0\n");
+        Files.writeString(psStage.resolve(".variant"), "pipeline-serving\n");
+        String psClassifier = "pipeline-serving-" + hostPlatform;
+        writeMetadata(psStage, "1.0.0", "pipeline-serving", hostPlatform, "cpu", psClassifier);
+        writeManifest(psStage, psStage.resolve("manifest.sha256"), List.of(
+                "lib/kompile-pipeline-serving.jar", ".version", ".variant", ".dist-info.json"));
+        zipStage(psStage, mirror, "kompile-dist-1.0.0-" + psClassifier);
+
+        Path install = tempDir.resolve("install");
+        ProcessResult baseRes = runScript("bash", installer.toString(),
+                "--no-modify-path", "--variant", "cli-harness", "--version", "1.0.0",
+                "--url", mirror.toUri().toString(), "--dir", install.toString());
+        assertEquals(0, baseRes.exitCode(), baseRes.output());
+
+        ProcessResult rtRes = runScript("bash", installer.toString(),
+                "--no-modify-path", "--variant", "local-runtime",
+                "--backend-profile", "cuda-13.1-compile", "--version", "1.0.0",
+                "--url", mirror.toUri().toString(), "--dir", install.toString());
+        assertEquals(0, rtRes.exitCode(), rtRes.output());
+
+        JsonNode distInfoAfterRt = JsonUtils.standardMapper().readTree(install.resolve(".dist-info.json").toFile());
+        assertEquals("cuda-13.1-compile", distInfoAfterRt.path("localRuntimeBackendProfile").asText());
+
+        // Overlaying CPU model-staging falls back cleanly AND preserves localRuntimeBackendProfile.
+        ProcessResult msRes = runScript("bash", installer.toString(),
+                "--no-modify-path", "--variant", "model-staging", "--version", "1.0.0",
+                "--url", mirror.toUri().toString(), "--dir", install.toString());
+        assertEquals(0, msRes.exitCode(), msRes.output());
+        assertEquals("cpu-staging-v1", Files.readString(install.resolve("lib/kompile-model-staging.jar")));
+        JsonNode distInfoAfterMs = JsonUtils.standardMapper().readTree(install.resolve(".dist-info.json").toFile());
+        assertEquals("cuda-13.1-compile", distInfoAfterMs.path("localRuntimeBackendProfile").asText(),
+                "model-staging overlay must not clobber localRuntimeBackendProfile");
+
+        // Overlaying pipeline-serving without a CUDA archive refuses to downgrade local-runtime's CUDA JAR.
+        ProcessResult psRes = runScript("bash", installer.toString(),
+                "--no-modify-path", "--variant", "pipeline-serving", "--version", "1.0.0",
+                "--url", mirror.toUri().toString(), "--dir", install.toString());
+        assertEquals(0, psRes.exitCode(), psRes.output());
+        assertTrue(psRes.output().contains("refusing to downgrade to cpu"), psRes.output());
+        assertEquals("cuda-pipeline-v1", Files.readString(install.resolve("lib/kompile-pipeline-serving.jar")),
+                "CUDA kompile-pipeline-serving.jar must not be overwritten by CPU archive");
+        JsonNode distInfoAfterPs = JsonUtils.standardMapper().readTree(install.resolve(".dist-info.json").toFile());
+        assertEquals("cuda-13.1-compile", distInfoAfterPs.path("localRuntimeBackendProfile").asText());
     }
 
     private static Path createLocalRuntimeArchive(

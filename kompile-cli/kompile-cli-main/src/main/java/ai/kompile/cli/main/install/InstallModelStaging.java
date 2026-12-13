@@ -60,6 +60,10 @@ public class InstallModelStaging implements Callable<Integer> {
             description = "Release version to install (default: latest release)")
     private String version;
 
+    @CommandLine.Option(names = {"--backend", "--backend-profile"},
+            description = "Backend profile (default: match installed local-runtime backend if present)")
+    private String backendProfile;
+
     @CommandLine.Option(names = {"--url", "--base-url"},
             description = "Custom download base URL (for overlay archive or --source=custom)")
     private String customUrl;
@@ -221,6 +225,10 @@ public class InstallModelStaging implements Callable<Integer> {
             if (version != null && !version.isBlank()) {
                 cmd.add("--version");
                 cmd.add(version.trim());
+            }
+            if (backendProfile != null && !backendProfile.isBlank()) {
+                cmd.add("--backend-profile");
+                cmd.add(backendProfile.trim());
             }
             if (customUrl != null && !customUrl.isBlank()) {
                 cmd.add("--url");

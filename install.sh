@@ -237,6 +237,39 @@ if [ -z "${BACKEND_PROFILE}" ] && [ "${VARIANT}" = "amd-zluda" ]; then
     BACKEND_PROFILE="zluda-rocm-7.2.4"
 fi
 
+# Read the active local-runtime backend profile installed in INSTALL_DIR (if any)
+# so backend-coupled serving overlays match the local runtime rather than silently
+# falling back to cpu.
+installed_local_runtime_backend() {
+    local value=""
+    if [ -f "${INSTALL_DIR}/.local-runtime-dist-info.json" ]; then
+        value="$(sed -n 's/.*"backendProfile"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "${INSTALL_DIR}/.local-runtime-dist-info.json" | sed -n '1p')"
+    fi
+    if [ -z "${value}" ] && [ -f "${INSTALL_DIR}/.dist-info.json" ]; then
+        value="$(sed -n 's/.*"localRuntimeBackendProfile"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "${INSTALL_DIR}/.dist-info.json" | sed -n '1p')"
+    fi
+    case "${value}" in
+        ""|none) return 0 ;;
+        *) printf '%s' "${value}" ;;
+    esac
+}
+
+INHERITED_LOCAL_RUNTIME_BACKEND=""
+if [ -z "${BACKEND_PROFILE}" ] && [ "${UPDATE_MODE}" != true ] && [ -z "${ARCHIVE_URL}" ]; then
+    case "${VARIANT}" in
+        pipeline-serving|model-staging)
+            _LOCAL_RT_BACKEND="$(installed_local_runtime_backend)"
+            if [ -n "${_LOCAL_RT_BACKEND}" ] && [ "${_LOCAL_RT_BACKEND}" != "cpu" ]; then
+                BACKEND_PROFILE="${_LOCAL_RT_BACKEND}"
+                INHERITED_LOCAL_RUNTIME_BACKEND="${_LOCAL_RT_BACKEND}"
+            fi
+            unset _LOCAL_RT_BACKEND
+            ;;
+    esac
+fi
+
 # The local-runtime overlay follows the host accelerator unless a profile is
 # named; the choice is made against the release once its version is known. An
 # update keeps the installed lane, and an explicit archive URL names its own.
@@ -910,8 +943,29 @@ else
     if [ -n "${AUTO_DOWNLOAD_SELECTION}" ]; then
         DOWNLOAD_SELECTION="${AUTO_DOWNLOAD_SELECTION}"
     elif ! DOWNLOAD_SELECTION=$(select_download_url "${VARIANT}"); then
-        echo "No ${VARIANT}-${RELEASE_PLATFORM} distribution archive was found for version ${VERSION}" >&2
-        exit 1
+        if [ -n "${INHERITED_LOCAL_RUNTIME_BACKEND}" ]; then
+            if [ "${VARIANT}" = "pipeline-serving" ] && [ -f "${INSTALL_DIR}/lib/kompile-pipeline-serving.jar" ]; then
+                info "No ${VARIANT}-${RELEASE_PLATFORM} archive was found for version ${VERSION}."
+                info "local-runtime (${INHERITED_LOCAL_RUNTIME_BACKEND}) already provides the matching lib/kompile-pipeline-serving.jar; refusing to downgrade to cpu."
+                info "Override explicitly with --backend-profile cpu if you really want the CPU archive."
+                exit 0
+            elif [ "${VARIANT}" = "model-staging" ]; then
+                info "No ${VARIANT}-${RELEASE_PLATFORM} archive was found for version ${VERSION}; installing default ${PLATFORM} ${VARIANT} (preserving local-runtime backend ${INHERITED_LOCAL_RUNTIME_BACKEND})."
+                BACKEND_PROFILE=""
+                RELEASE_PLATFORM="$(release_platform)"
+                DISTRIBUTION_CLASSIFIER="${VARIANT}-${RELEASE_PLATFORM}"
+                if ! DOWNLOAD_SELECTION=$(select_download_url "${VARIANT}"); then
+                    echo "No ${VARIANT}-${RELEASE_PLATFORM} distribution archive was found for version ${VERSION}" >&2
+                    exit 1
+                fi
+            else
+                echo "No ${VARIANT}-${RELEASE_PLATFORM} distribution archive was found for version ${VERSION}" >&2
+                exit 1
+            fi
+        else
+            echo "No ${VARIANT}-${RELEASE_PLATFORM} distribution archive was found for version ${VERSION}" >&2
+            exit 1
+        fi
     fi
     ARCHIVE_EXT="${DOWNLOAD_SELECTION%%|*}"
     _DL_REST="${DOWNLOAD_SELECTION#*|}"
@@ -1875,17 +1929,17 @@ else
             cp -p "${PRESERVED_VARIANT}" "${INSTALL_DIR}/.variant"
         fi
         if command -v python3 >/dev/null 2>&1 && [ -f "${OVERLAY_DIST_INFO}" ]; then
-            python3 - "${INSTALL_DIR}/.dist-info.json" "${OVERLAY_DIST_INFO}" <<'PY' 2>/dev/null || true
+            python3 - "${INSTALL_DIR}/.dist-info.json" "${OVERLAY_DIST_INFO}" "${VARIANT}" <<'PY' 2>/dev/null || true
 import json, sys
 from pathlib import Path
-base_p, ov_p = Path(sys.argv[1]), Path(sys.argv[2])
+base_p, ov_p, overlay_variant = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 base = json.loads(base_p.read_text(encoding="utf-8"))
 ov = json.loads(ov_p.read_text(encoding="utf-8"))
 comps = base.setdefault("components", {})
 for key, val in ov.get("components", {}).items():
     if isinstance(val, dict) and val.get("present"):
         comps[key] = val
-if ov.get("backendProfile") and ov.get("backendProfile") != "none":
+if overlay_variant == "local-runtime" and ov.get("backendProfile") and ov.get("backendProfile") != "none":
     base["localRuntimeBackendProfile"] = ov["backendProfile"]
 base_p.write_text(json.dumps(base, indent=2) + "\n", encoding="utf-8")
 PY
