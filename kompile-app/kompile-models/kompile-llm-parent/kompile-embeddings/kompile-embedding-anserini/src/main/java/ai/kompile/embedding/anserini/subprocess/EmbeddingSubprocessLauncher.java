@@ -66,7 +66,10 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.Deque;
+import org.nd4j.linalg.factory.Environment;
+import org.nd4j.linalg.factory.Nd4j;
 
 /**
  * Manages the lifecycle of the embedding subprocess.
@@ -1869,46 +1872,13 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable, RestartableSu
             boolean hasDeviceRouting = drMaxThreads != null || drCudaDevice != null || drMaxDeviceMemory != null;
             boolean subprocDebug = Boolean.getBoolean("kompile.embedding.subprocess.nd4j.debug");
 
-            try {
-                org.nd4j.linalg.factory.Environment env = org.nd4j.linalg.factory.Nd4j.getEnvironment();
-                if (env != null) {
-                    // ALWAYS force verbose=false and debug=false for the embedding subprocess.
-                    // The parent JVM (Nd4jStartup) unconditionally sets both to true, which
-                    // causes ~970k [DSP_DIAG] / KernelDispatch native trace lines per run and
-                    // adds ~10 seconds per single-text embed (string-format + IO per op).
-                    // Embedding never needs per-op native tracing — use an explicit opt-in
-                    // flag (kompile.embedding.subprocess.nd4j.debug=true) if you ever need it.
-                    command.add("-Dnd4j.environment.verbose=false");
-                    command.add("-Dnd4j.environment.debug=" + subprocDebug);
-                    command.add("-Dnd4j.environment.profiling=" + env.isProfiling());
-                    command.add("-Dnd4j.environment.detectingLeaks=" + env.isDetectingLeaks());
-                    command.add("-Dnd4j.environment.lifecycleTracking=" + env.isLifecycleTracking());
-                    command.add("-Dnd4j.environment.trackViews=" + env.isTrackViews());
-                    command.add("-Dnd4j.environment.trackDeletions=" + env.isTrackDeletions());
-                    command.add("-Dnd4j.environment.trackOperations=" + env.isTrackOperations());
-                    command.add("-Dnd4j.environment.ndArrayTracking=" + env.isNDArrayTracking());
-                    command.add("-Dnd4j.environment.dataBufferTracking=" + env.isDataBufferTracking());
-                    command.add("-Dnd4j.environment.tadCacheTracking=" + env.isTADCacheTracking());
-                    command.add("-Dnd4j.environment.shapeCacheTracking=" + env.isShapeCacheTracking());
-                    command.add("-Dnd4j.environment.opContextTracking=" + env.isOpContextTracking());
-
-                    // Use device routing overrides for threads if available
-                    long maxThreads = drMaxThreads != null ? drMaxThreads : env.maxThreads();
-                    long maxMasterThreads = drMaxMasterThreads != null ? drMaxMasterThreads : env.maxMasterThreads();
-                    command.add("-Dnd4j.environment.maxThreads=" + maxThreads);
-                    command.add("-Dnd4j.environment.maxMasterThreads=" + maxMasterThreads);
-
-                    // Device selection + per-device memory bound are delivered DEVICE-AGNOSTICALLY via
-                    // the shared base infra: placement.jvmFlags() adds backend/device flags and the
-                    // nd4j.environment.maxDeviceMemory carrier, while placement.applyEnv() adds the early
-                    // native SD_MAX_DEVICE_BYTES bridge. NEVER CUDA_VISIBLE_DEVICES.
-
-                    logger.info("Passed all ND4J environment config to subprocess (with device routing: {})",
-                            hasDeviceRouting ? "enabled" : "disabled");
-                }
-            } catch (Exception e) {
-                logger.warn("Could not get ND4J environment: {}", e.getMessage());
-            }
+            appendNd4jEnvironmentFlags(
+                    command,
+                    Nd4j::getEnvironment,
+                    drMaxThreads,
+                    drMaxMasterThreads,
+                    subprocDebug,
+                    hasDeviceRouting);
 
             // Also pass all org.nd4j.* and related system properties.
             // Backend classpath augmentation (the SAME shared resolver the serving lane uses):
@@ -1959,6 +1929,77 @@ public class EmbeddingSubprocessLauncher implements AutoCloseable, RestartableSu
         }
 
         return command;
+    }
+
+    /**
+     * Appends ND4J environment {@code -D} flags for the embedding subprocess.
+     *
+     * <p>Always suppresses verbose/debug native trace logging unless explicitly opted in, and
+     * guards parent {@link Nd4j#getEnvironment()} access against {@link LinkageError}
+     * ({@link NoClassDefFoundError}, {@link ExceptionInInitializerError}, {@link UnsatisfiedLinkError})
+     * so a failed parent ND4J initialization still degrades cleanly to subprocess execution.</p>
+     */
+    // visible for testing (EmbeddingSubprocessJvmCommandTest)
+    static void appendNd4jEnvironmentFlags(
+            List<String> command,
+            Supplier<Environment> envSupplier,
+            Integer drMaxThreads,
+            Integer drMaxMasterThreads,
+            boolean subprocDebug,
+            boolean hasDeviceRouting) {
+        // ALWAYS force verbose=false and debug=false for the embedding subprocess.
+        // The parent JVM (Nd4jStartup) unconditionally sets both to true, which
+        // causes ~970k [DSP_DIAG] / KernelDispatch native trace lines per run and
+        // adds ~10 seconds per single-text embed (string-format + IO per op).
+        // Embedding never needs per-op native tracing — use an explicit opt-in
+        // flag (kompile.embedding.subprocess.nd4j.debug=true) if you ever need it.
+        command.add("-Dnd4j.environment.verbose=false");
+        command.add("-Dnd4j.environment.debug=" + subprocDebug);
+
+        boolean threadsEmitted = false;
+        try {
+            Environment env = envSupplier.get();
+            if (env != null) {
+                command.add("-Dnd4j.environment.profiling=" + env.isProfiling());
+                command.add("-Dnd4j.environment.detectingLeaks=" + env.isDetectingLeaks());
+                command.add("-Dnd4j.environment.lifecycleTracking=" + env.isLifecycleTracking());
+                command.add("-Dnd4j.environment.trackViews=" + env.isTrackViews());
+                command.add("-Dnd4j.environment.trackDeletions=" + env.isTrackDeletions());
+                command.add("-Dnd4j.environment.trackOperations=" + env.isTrackOperations());
+                command.add("-Dnd4j.environment.ndArrayTracking=" + env.isNDArrayTracking());
+                command.add("-Dnd4j.environment.dataBufferTracking=" + env.isDataBufferTracking());
+                command.add("-Dnd4j.environment.tadCacheTracking=" + env.isTADCacheTracking());
+                command.add("-Dnd4j.environment.shapeCacheTracking=" + env.isShapeCacheTracking());
+                command.add("-Dnd4j.environment.opContextTracking=" + env.isOpContextTracking());
+
+                // Use device routing overrides for threads if available
+                long maxThreads = drMaxThreads != null ? drMaxThreads : env.maxThreads();
+                long maxMasterThreads = drMaxMasterThreads != null ? drMaxMasterThreads : env.maxMasterThreads();
+                command.add("-Dnd4j.environment.maxThreads=" + maxThreads);
+                command.add("-Dnd4j.environment.maxMasterThreads=" + maxMasterThreads);
+                threadsEmitted = true;
+
+                // Device selection + per-device memory bound are delivered DEVICE-AGNOSTICALLY via
+                // the shared base infra: placement.jvmFlags() adds backend/device flags and the
+                // nd4j.environment.maxDeviceMemory carrier, while placement.applyEnv() adds the early
+                // native SD_MAX_DEVICE_BYTES bridge. NEVER CUDA_VISIBLE_DEVICES.
+
+                logger.info("Passed all ND4J environment config to subprocess (with device routing: {})",
+                        hasDeviceRouting ? "enabled" : "disabled");
+            }
+        } catch (Exception | LinkageError e) {
+            logger.warn("Parent ND4J environment unavailable ({}: {}); launching embedding subprocess with default ND4J environment",
+                    e.getClass().getSimpleName(), e.getMessage());
+        }
+
+        if (!threadsEmitted) {
+            if (drMaxThreads != null) {
+                command.add("-Dnd4j.environment.maxThreads=" + drMaxThreads);
+            }
+            if (drMaxMasterThreads != null) {
+                command.add("-Dnd4j.environment.maxMasterThreads=" + drMaxMasterThreads);
+            }
+        }
     }
 
     /** Prefixes of the parent system properties a JVM child inherits. */

@@ -120,6 +120,72 @@ class NativeLibraryResolverTest {
     }
 
     @Test
+    void loaderPathEntriesIncludeCompanionJarsAndDirectoryJars() throws Exception {
+        Path appJar = Files.writeString(temporaryDirectory.resolve("kompile-contextual-intelligence.jar"), "app");
+        Path companionJar = Files.writeString(temporaryDirectory.resolve("kompile-local-runtime.jar"), "rt");
+        Path backendsDir = Files.createDirectories(temporaryDirectory.resolve("backends"));
+        Path backendJarA = Files.writeString(backendsDir.resolve("a-backend.jar"), "a");
+        Path backendJarB = Files.writeString(backendsDir.resolve("b-backend.jar"), "b");
+        Files.writeString(backendsDir.resolve("README.txt"), "ignored");
+
+        String loaderPath = "file:" + companionJar + "!/, " + backendsDir;
+        List<Path> entries = NativeLibraryResolver.collectClasspathAndLoaderEntries(
+                appJar.toString(), loaderPath);
+
+        assertEquals(
+                List.of(
+                        appJar.toAbsolutePath().normalize(),
+                        companionJar.toAbsolutePath().normalize(),
+                        backendsDir.toAbsolutePath().normalize(),
+                        backendJarA.toAbsolutePath().normalize(),
+                        backendJarB.toAbsolutePath().normalize()),
+                entries);
+    }
+
+    @Test
+    void resolveFromClasspathExtractsNativeLibsFromLoaderPathCompanionJar() throws Exception {
+        Path appJar = temporaryDirectory.resolve("kompile-contextual-intelligence.jar");
+        Path companionJar = temporaryDirectory.resolve("kompile-local-runtime.jar");
+        Path dataDir = Files.createDirectories(temporaryDirectory.resolve("data"));
+        String platform = NativeLibraryResolver.currentPlatform();
+        String libName = platform.startsWith("windows") ? "nd4jcuda.dll"
+                : platform.startsWith("macosx") ? "libnd4jcuda.dylib" : "libnd4jcuda.so";
+
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(appJar))) {
+            out.putNextEntry(new JarEntry("ai/kompile/app/ContextualIntelligenceApplication.class"));
+            out.write("pure-java".getBytes());
+            out.closeEntry();
+        }
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(companionJar))) {
+            out.putNextEntry(new JarEntry("org/nd4j/linalg/jcublas/bindings/" + platform + "/" + libName));
+            out.write("cuda-native-payload".getBytes());
+            out.closeEntry();
+        }
+
+        String previousCp = System.getProperty("java.class.path");
+        String previousLoaderPath = System.getProperty("loader.path");
+        String previousDataDir = System.getProperty("kompile.data.dir");
+        List<Path> resolved = List.of();
+        try {
+            System.setProperty("java.class.path", appJar.toString());
+            System.setProperty("loader.path", companionJar.toString());
+            System.setProperty("kompile.data.dir", dataDir.toString());
+
+            resolved = NativeLibraryResolver.resolveFromClasspath();
+
+            assertEquals(1, resolved.size());
+            assertEquals("cuda-native-payload", Files.readString(resolved.get(0).resolve(libName)));
+        } finally {
+            for (Path dir : resolved) {
+                NativeLibraryResolver.releaseCacheInUseLock(dir);
+            }
+            restoreProperty("java.class.path", previousCp);
+            restoreProperty("loader.path", previousLoaderPath);
+            restoreProperty("kompile.data.dir", previousDataDir);
+        }
+    }
+
+    @Test
     void classpathNativeCachePrunesOldFingerprintsToABoundedSetAndProtectsLockedCaches() throws Exception {
         Path cache = Files.createDirectories(temporaryDirectory.resolve("cache"));
         for (int index = 0; index < 10; index++) {

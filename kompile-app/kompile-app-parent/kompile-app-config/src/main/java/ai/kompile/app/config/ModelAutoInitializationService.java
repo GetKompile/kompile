@@ -103,7 +103,7 @@ public class ModelAutoInitializationService {
                 log.info("Model auto-initialization complete. Embedding: {}",
                         embeddingInitialized.get() ? "loaded" : "skipped/unavailable");
             }
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             log.warn("Model auto-initialization check encountered an error: {}", e.getMessage(), e);
         } finally {
             initInProgress.set(false);
@@ -133,7 +133,7 @@ public class ModelAutoInitializationService {
             } else {
                 log.debug("Embedding model auto-initialization not yet successful, will retry");
             }
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             log.warn("Embedding auto-init attempt failed: {}", e.getMessage(), e);
         }
     }

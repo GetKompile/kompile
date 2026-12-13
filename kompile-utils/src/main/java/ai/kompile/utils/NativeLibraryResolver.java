@@ -929,27 +929,27 @@ public class NativeLibraryResolver {
     // ======================== Classpath scanning ========================
 
     /**
-     * Scans every entry on java.class.path for native libraries matching
-     * the current platform.  For JARs, extracts matching native libs to
-     * the kompile cache.  For directories, adds them directly if they
-     * contain native libs.
+     * Scans every entry on {@code java.class.path} and Spring Boot {@code PropertiesLauncher}'s
+     * {@code -Dloader.path} / {@code LOADER_PATH} for native libraries matching the current
+     * platform. For JARs (including companion fat JARs like {@code kompile-local-runtime.jar}
+     * attached via {@code -Dloader.path}), extracts matching native libs to the kompile cache.
+     * For directories, adds them directly if they contain native libs and expands top-level
+     * {@code *.jar} files under {@code loader.path} directories.
      * <p>
      * This is the primary resolution path for dev/JVM mode — it's fully
      * dynamic, works with any set of dependencies, and requires zero
      * configuration.
      */
-    private static List<Path> resolveFromClasspath() {
-        String classpath = System.getProperty("java.class.path", "");
-        if (classpath.isEmpty()) return List.of();
+    static List<Path> resolveFromClasspath() {
+        List<Path> entries = collectClasspathAndLoaderEntries(
+                System.getProperty("java.class.path", ""), resolveLoaderPath());
+        if (entries.isEmpty()) return List.of();
 
         Path cacheRoot = getKompileNativeLibDir();
         Set<Path> resultDirs = new LinkedHashSet<>();
-        String[] entries = classpath.split(File.pathSeparator);
         List<Path> jarEntries = new ArrayList<>();
 
-        for (String entry : entries) {
-            if (entry == null || entry.isBlank()) continue;
-            Path entryPath = Path.of(entry);
+        for (Path entryPath : entries) {
             if (!Files.exists(entryPath)) continue;
 
             if (Files.isDirectory(entryPath)) {
@@ -957,7 +957,8 @@ public class NativeLibraryResolver {
                 // (e.g. target/classes with native libs in a platform subdir)
                 List<Path> nativeDirs = findPlatformNativeLibDirs(entryPath);
                 resultDirs.addAll(nativeDirs);
-            } else if (entry.endsWith(".jar")) {
+            } else if (entryPath.getFileName() != null
+                    && entryPath.getFileName().toString().endsWith(".jar")) {
                 jarEntries.add(entryPath);
             }
         }
@@ -974,12 +975,75 @@ public class NativeLibraryResolver {
             if (extractedCount > 0 && cacheDir != null) {
                 resultDirs.add(cacheDir);
                 logger.info("Resolved " + extractedCount + " native libs from "
-                        + nativeJars.size() + " native JAR(s) (" + entries.length
-                        + " classpath entries) in " + cacheDir);
+                        + nativeJars.size() + " native JAR(s) (" + entries.size()
+                        + " classpath/loader entries) in " + cacheDir);
             }
         }
 
         return new ArrayList<>(resultDirs);
+    }
+
+    private static String resolveLoaderPath() {
+        String loaderPath = System.getProperty("loader.path");
+        if (loaderPath == null || loaderPath.isBlank()) {
+            loaderPath = System.getenv("LOADER_PATH");
+        }
+        return loaderPath == null ? "" : loaderPath;
+    }
+
+    /**
+     * Collects filesystem paths from {@code java.class.path} and Spring Boot
+     * {@code PropertiesLauncher}'s comma-separated {@code loader.path}. Regular files are added
+     * directly; {@code loader.path} directories are added and their top-level {@code *.jar} files
+     * expanded (matching {@code PropertiesLauncher} semantics) so backend-agnostic overlays such
+     * as {@code kompile-contextual-intelligence} resolve native libraries from attached companion
+     * JARs ({@code lib/kompile-local-runtime.jar}, {@code lib/backends/*}).
+     */
+    static List<Path> collectClasspathAndLoaderEntries(String javaClassPath, String loaderPath) {
+        LinkedHashSet<Path> result = new LinkedHashSet<>();
+        if (javaClassPath != null && !javaClassPath.isBlank()) {
+            for (String raw : javaClassPath.split(File.pathSeparator)) {
+                if (raw == null || raw.isBlank()) continue;
+                try {
+                    result.add(Path.of(raw.trim()).toAbsolutePath().normalize());
+                } catch (InvalidPathException e) {
+                    logger.log(Level.FINE, "Skipping invalid java.class.path entry: " + raw, e);
+                }
+            }
+        }
+        if (loaderPath != null && !loaderPath.isBlank()) {
+            for (String raw : loaderPath.split(",")) {
+                String trimmed = raw == null ? "" : raw.trim();
+                if (trimmed.isEmpty()) continue;
+                if (trimmed.startsWith("file:")) {
+                    trimmed = trimmed.substring("file:".length());
+                }
+                if (trimmed.endsWith("!/")) {
+                    trimmed = trimmed.substring(0, trimmed.length() - 2);
+                }
+                if (trimmed.isEmpty()) continue;
+                try {
+                    Path path = Path.of(trimmed).toAbsolutePath().normalize();
+                    if (Files.isDirectory(path)) {
+                        result.add(path);
+                        try (Stream<Path> list = Files.list(path)) {
+                            list.filter(Files::isRegularFile)
+                                    .filter(p -> p.getFileName() != null
+                                            && p.getFileName().toString().endsWith(".jar"))
+                                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                                    .forEach(p -> result.add(p.toAbsolutePath().normalize()));
+                        } catch (IOException e) {
+                            logger.log(Level.FINE, "Could not list loader.path directory: " + path, e);
+                        }
+                    } else {
+                        result.add(path);
+                    }
+                } catch (InvalidPathException e) {
+                    logger.log(Level.FINE, "Skipping invalid loader.path entry: " + raw, e);
+                }
+            }
+        }
+        return new ArrayList<>(result);
     }
 
     /**
@@ -1629,8 +1693,14 @@ public class NativeLibraryResolver {
     }
 
     private static boolean hasClassifierJarsOnClasspath() {
-        String cp = System.getProperty("java.class.path", "");
-        return cp.contains(PLATFORM + ".jar") || cp.contains(PLATFORM + "-");
+        for (Path entry : collectClasspathAndLoaderEntries(
+                System.getProperty("java.class.path", ""), resolveLoaderPath())) {
+            String path = entry.toString();
+            if (path.contains(PLATFORM + ".jar") || path.contains(PLATFORM + "-")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Path getBinaryDirectory() {

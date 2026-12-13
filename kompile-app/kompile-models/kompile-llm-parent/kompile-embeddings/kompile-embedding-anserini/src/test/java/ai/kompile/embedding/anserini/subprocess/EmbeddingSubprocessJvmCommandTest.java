@@ -19,12 +19,15 @@ package ai.kompile.embedding.anserini.subprocess;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The parent system properties a JVM embedding child inherits. They follow the launcher's own
@@ -86,5 +89,25 @@ class EmbeddingSubprocessJvmCommandTest {
 
         assertEquals(List.of("-Dcuda.cache=x"),
                 EmbeddingSubprocessLauncher.forwardedParentProperties(parent, List.of("java")));
+    }
+
+    @Test
+    @DisplayName("a failed parent Nd4j.<clinit> (NoClassDefFoundError) does not break subprocess command construction")
+    void parentNd4jLinkageErrorFallsBackGracefully() {
+        List<String> command = new ArrayList<>();
+        assertDoesNotThrow(() -> EmbeddingSubprocessLauncher.appendNd4jEnvironmentFlags(
+                command,
+                () -> {
+                    throw new NoClassDefFoundError("Could not initialize class org.nd4j.linalg.factory.Nd4j");
+                },
+                8,
+                4,
+                false,
+                true));
+
+        assertTrue(command.contains("-Dnd4j.environment.verbose=false"), command::toString);
+        assertTrue(command.contains("-Dnd4j.environment.debug=false"), command::toString);
+        assertTrue(command.contains("-Dnd4j.environment.maxThreads=8"), command::toString);
+        assertTrue(command.contains("-Dnd4j.environment.maxMasterThreads=4"), command::toString);
     }
 }
