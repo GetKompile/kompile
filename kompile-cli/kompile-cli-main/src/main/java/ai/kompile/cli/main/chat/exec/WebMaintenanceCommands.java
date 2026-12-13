@@ -149,10 +149,21 @@ final class WebMaintenanceCommands {
         rows.put("Context window", AutoCompactSettings.tokens(config.getContextWindowTokens()));
         rows.put("Max output", AutoCompactSettings.tokens(config.getMaxOutputTokens()));
         rows.put("Reserve", AutoCompactSettings.tokens(config.getCompactionReserveTokens()));
+        rows.put("Local mode", config.getLocalCompactionMode());
         AsciiRenderer ascii = new AsciiRenderer(PLAIN, 120);
         String panel = ascii.panel(changed ? "Auto-compaction updated" : "Auto-compaction", ascii.keyValueList(rows));
         return ok("/auto-compact", panel + "\nThe next run applies these to its model's limits (auto = the model's own). "
                 + "Routes that compact on their own side, such as Claude Code, ignore them.", null);
+    }
+
+    /** {@code /local-runtime}: shows or updates local model prefill/KV/chunk sizing overrides. */
+    static WebCommandResolver.Resolution localRuntime(String arguments, ChatConfig shown, boolean manage) {
+        Path home = ai.kompile.cli.common.KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+        ai.kompile.cli.main.models.LocalRuntimeSettings.Outcome outcome =
+                ai.kompile.cli.main.models.LocalRuntimeSettings.execute(home, shown, arguments, manage);
+        return outcome.ok()
+                ? ok("/local-runtime", outcome.message(), null)
+                : invalid("/local-runtime", outcome.message());
     }
 
     /** {@code /mcp}: the configured servers; reconnecting a running route's servers stays terminal-side. */

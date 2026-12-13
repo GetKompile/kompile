@@ -464,8 +464,8 @@ public class ServingSubprocessLauncher implements RestartableSubprocess, Backend
                 nd4jConfig.optimizerEnabled(),
                 nd4jConfig.optimizerFp16(),
                 // No request-specific generation overrides in the managed web launcher:
-                // retain model-owned chat/KV/prefill/continuation and prefix-cache defaults.
-                null, null, null, null, null, null,
+                // enable hardware-aware auto-sizing (chunked fixed-buffer prefill) by default.
+                null, null, null, null, null, Boolean.TRUE, null, null,
                 null, null, null,
                 // Existing device limits continue through ND4J config and placement.
                 null

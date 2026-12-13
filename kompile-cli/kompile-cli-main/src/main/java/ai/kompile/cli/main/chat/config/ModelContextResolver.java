@@ -235,6 +235,12 @@ public class ModelContextResolver {
         return Optional.ofNullable(served != null ? served : lastServed.get(modelKey));
     }
 
+    /** Clear cached local status probes (e.g. after runtime sizing changes and server restart). */
+    public void invalidateCache() {
+        cache.clear();
+        lastServed.clear();
+    }
+
     /** The loaded model's status at the serving origin, or null when it can't answer for this model. */
     private ServedModel fetchServedModel(String baseUrl, String provider, String model) {
         try {
@@ -247,9 +253,23 @@ public class ModelContextResolver {
             }
             int output = status.path("maxOutputTokens").asInt(0);
             if (output <= 0) output = status.path("maxOutputLength").asInt(0);
+            int maxContext = Math.max(0, status.path("maxContextLength").asInt(0));
+            int maxPrefill = Math.max(0, status.path("maxPrefillLength").asInt(0));
+            int maxKv = Math.max(0, status.path("maxKvCacheLength").asInt(0));
+            int declared = Math.max(0, status.path("declaredContextLength").asInt(0));
+            int effectiveContext;
+            if (maxPrefill > 0) {
+                effectiveContext = maxContext > 0 ? Math.min(maxContext, maxPrefill) : maxPrefill;
+            } else if (maxContext > 0) {
+                effectiveContext = maxContext;
+            } else if (maxKv > 1) {
+                effectiveContext = maxKv - 1;
+            } else {
+                effectiveContext = declared;
+            }
             JsonNode imageInput = status.path("supportsImageInput");
             return new ServedModel(
-                    new ModelLimits(status.path("maxContextLength").asInt(0), output),
+                    new ModelLimits(effectiveContext, output),
                     imageInput.isBoolean() ? imageInput.booleanValue() : null);
         } catch (Exception ignored) {
             // Unreachable/foreign local server.

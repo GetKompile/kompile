@@ -224,6 +224,11 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localModels: LocalModelEntry[] = [];
   localModelsLoading = false;
   localModelBusyId = '';
+  localRuntimeConfigModel = '';
+  localRuntimePrefillInput = 'auto';
+  localRuntimeKvInput = 'auto';
+  localRuntimeChunkInput = 'auto';
+  localRuntimeSaving = false;
   hfQuery = 'Qwen2.5';
   hfGgufOnly = true;
   hfSearchLoading = false;
@@ -1179,6 +1184,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     this.api.getLocalModelsStatus(silent).subscribe({
       next: res => {
         this.localModelsStatus = res;
+        this.syncLocalRuntimeInputs();
       },
       error: err => {
         if (!silent) this.error = this.errMsg(err, 'Could not load local model runtime status.');
@@ -1240,6 +1246,44 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
         },
         error: err => this.error = this.errMsg(err, `Could not start model '${modelId}'.`)
       });
+  }
+
+  syncLocalRuntimeInputs(): void {
+    const cfg = this.localModelsStatus?.runtimeConfig;
+    const key = this.localRuntimeConfigModel.trim().toLowerCase();
+    const overrides = (key && cfg?.models?.[key]) ? cfg.models[key] : cfg?.defaults;
+    this.localRuntimePrefillInput = overrides?.maxPrefillLength == null ? 'auto' : String(overrides.maxPrefillLength);
+    this.localRuntimeKvInput = overrides?.maxKvCacheLength == null ? 'auto' : String(overrides.maxKvCacheLength);
+    this.localRuntimeChunkInput = overrides?.prefillChunkSize == null ? 'auto' : String(overrides.prefillChunkSize);
+  }
+
+  saveLocalRuntimeConfig(reset = false): void {
+    this.localRuntimeSaving = true;
+    this.error = '';
+    const modelId = this.localRuntimeConfigModel.trim() || undefined;
+    this.api.updateLocalModelsConfig(reset
+      ? { modelId, reset: true }
+      : {
+          modelId,
+          maxPrefillLength: this.localRuntimePrefillInput.trim() || 'auto',
+          maxKvCacheLength: this.localRuntimeKvInput.trim() || 'auto',
+          prefillChunkSize: this.localRuntimeChunkInput.trim() || 'auto',
+          reset: false
+        })
+      .pipe(finalize(() => this.localRuntimeSaving = false))
+      .subscribe({
+        next: res => {
+          this.notify(res.message || 'Updated local runtime sizing');
+          this.refreshLocalModels(true);
+        },
+        error: err => this.error = this.errMsg(err, 'Could not update local runtime sizing.')
+      });
+  }
+
+  formatTokenCount(tokens?: number | null): string {
+    if (!tokens || tokens <= 0) return 'auto';
+    if (tokens >= 1024 && tokens % 1024 === 0) return `${tokens / 1024}k`;
+    return tokens.toLocaleString();
   }
 
   stopLocalModel(modelId: string): void {

@@ -131,37 +131,46 @@ class LocalServingRuntimePoolTest {
                 Map.of("prefixCacheEnabled", true,
                         "prefixCacheMaxBytes",
                         LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES,
-                        "maxPrefillLength",
-                        LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH,
-                        "maxKvCacheLength",
-                        LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH),
+                        "autoSizeRuntimeEnvelope", true),
                 Map.of("prefixCacheEnabled", false,
-                        "maxPrefillLength",
-                        LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH,
-                        "maxKvCacheLength",
-                        LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH)), observedOptions);
+                        "autoSizeRuntimeEnvelope", true)), observedOptions);
         assertEquals(2, starts.get(),
                 "enabled and disabled prefix caches must not share a resident runtime");
     }
 
     @Test
-    void fixedBufferOptionsSupportOverridesHeadroomBumpAndZeroOptOut() {
+    void fixedBufferOptionsSupportAutoSizePersistedOverridesHeadroomBumpAndZeroOptOut(@TempDir Path tempDir)
+            throws Exception {
         String prevPrefill = System.getProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY);
         String prevKv = System.getProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY);
+        String prevChunk = System.getProperty(LocalServingRuntimePool.PREFILL_CHUNK_SIZE_PROPERTY);
+        Path fakeHome = tempDir.resolve("kompile-home");
         try {
-            // Default: fixed-buffer prefill + KV envelope
+            // Default: autoSizeRuntimeEnvelope=true with NO hardcoded 4096 wall
             Map<String, Object> defaults = new LinkedHashMap<>();
             System.clearProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY);
             System.clearProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY);
-            LocalServingRuntimePool.applyStandardFixedBufferOptions(defaults);
-            assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH, defaults.get("maxPrefillLength"));
-            assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH, defaults.get("maxKvCacheLength"));
+            System.clearProperty(LocalServingRuntimePool.PREFILL_CHUNK_SIZE_PROPERTY);
+            LocalServingRuntimePool.applyStandardFixedBufferOptions(defaults, "Qwen3.5-9B", fakeHome);
+            assertEquals(Boolean.TRUE, defaults.get("autoSizeRuntimeEnvelope"));
+            assertFalse(defaults.containsKey("maxPrefillLength"));
+            assertFalse(defaults.containsKey("maxKvCacheLength"));
+
+            // Persisted per-model overrides apply cleanly
+            ai.kompile.cli.main.models.LocalModelRuntimeConfig.updateModel(
+                    fakeHome, "Qwen3.5-9B", 16384, true, 24576, true, 2048, true);
+            Map<String, Object> persisted = new LinkedHashMap<>();
+            LocalServingRuntimePool.applyStandardFixedBufferOptions(persisted, "Qwen3.5-9B", fakeHome);
+            assertEquals(Boolean.TRUE, persisted.get("autoSizeRuntimeEnvelope"));
+            assertEquals(16384, persisted.get("maxPrefillLength"));
+            assertEquals(24576, persisted.get("maxKvCacheLength"));
+            assertEquals(2048, persisted.get("prefillChunkSize"));
 
             // If maxPrefillLength >= maxKvCacheLength, KV ceiling auto-bumps to preserve decode headroom
             Map<String, Object> bumped = new LinkedHashMap<>();
             System.setProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY, "8192");
             System.setProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY, "8192");
-            LocalServingRuntimePool.applyStandardFixedBufferOptions(bumped);
+            LocalServingRuntimePool.applyStandardFixedBufferOptions(bumped, "other-model", fakeHome);
             assertEquals(8192, bumped.get("maxPrefillLength"));
             assertEquals(12288, bumped.get("maxKvCacheLength"));
 
@@ -169,7 +178,8 @@ class LocalServingRuntimePoolTest {
             Map<String, Object> optOut = new LinkedHashMap<>();
             System.setProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY, "0");
             System.clearProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY);
-            LocalServingRuntimePool.applyStandardFixedBufferOptions(optOut);
+            LocalServingRuntimePool.applyStandardFixedBufferOptions(optOut, "other-model", fakeHome);
+            assertEquals(Boolean.FALSE, optOut.get("autoSizeRuntimeEnvelope"));
             assertFalse(optOut.containsKey("maxPrefillLength"));
             assertFalse(optOut.containsKey("maxKvCacheLength"));
         } finally {
@@ -177,6 +187,8 @@ class LocalServingRuntimePoolTest {
             else System.setProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY, prevPrefill);
             if (prevKv == null) System.clearProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY);
             else System.setProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY, prevKv);
+            if (prevChunk == null) System.clearProperty(LocalServingRuntimePool.PREFILL_CHUNK_SIZE_PROPERTY);
+            else System.setProperty(LocalServingRuntimePool.PREFILL_CHUNK_SIZE_PROPERTY, prevChunk);
         }
     }
 

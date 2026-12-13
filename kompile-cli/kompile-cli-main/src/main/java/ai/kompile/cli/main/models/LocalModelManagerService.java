@@ -98,7 +98,22 @@ public final class LocalModelManagerService {
             String startedAt,
             String logFile,
             String modelPath,
-            Boolean prefixCacheEnabled) {
+            Boolean prefixCacheEnabled,
+            String runtimeSignature) {
+        public RunningServer(
+                String modelId,
+                long pid,
+                String host,
+                int port,
+                String baseUrl,
+                String mode,
+                String startedAt,
+                String logFile,
+                String modelPath,
+                Boolean prefixCacheEnabled) {
+            this(modelId, pid, host, port, baseUrl, mode, startedAt, logFile, modelPath, prefixCacheEnabled, null);
+        }
+
         public RunningServer(
                 String modelId,
                 long pid,
@@ -108,7 +123,7 @@ public final class LocalModelManagerService {
                 String mode,
                 String startedAt,
                 String logFile) {
-            this(modelId, pid, host, port, baseUrl, mode, startedAt, logFile, "", null);
+            this(modelId, pid, host, port, baseUrl, mode, startedAt, logFile, "", null, null);
         }
     }
 
@@ -163,9 +178,12 @@ public final class LocalModelManagerService {
         out.put("stagingHealthy", stagingHealthy);
         out.put("installedCount", listResp.path("count").asInt(0));
         out.put("pipelinesCacheDir", defaultPipelinesCacheDir().toString());
+        out.set("runtimeConfig", LocalModelRuntimeConfig.load(normHome).toJson());
         ArrayNode serversNode = out.putArray("runningServers");
         for (RunningServer srv : activeServers) {
-            serversNode.add(serverToJson(srv));
+            ObjectNode srvNode = serverToJson(srv);
+            attachLiveRuntimeEnvelope(srvNode, srv.baseUrl());
+            serversNode.add(srvNode);
         }
         return out;
     }
@@ -262,6 +280,7 @@ public final class LocalModelManagerService {
         // Attach active local serving status and reconciled thinking/context metadata
         ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.KompileStatusMetadata stagingStatus =
                 ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.probeKompileStatus(stagingUrl).orElse(null);
+        LocalModelRuntimeConfig runtimeConfig = LocalModelRuntimeConfig.load(normHome);
         for (ObjectNode node : byIdLower.values()) {
             String modelId = node.path("id").asText("");
             String idLower = modelId.toLowerCase(Locale.ROOT);
@@ -271,15 +290,19 @@ public final class LocalModelManagerService {
                 node.put("servingUrl", srv.baseUrl());
                 node.put("servingPid", srv.pid());
                 node.put("servingMode", srv.mode());
+                attachLiveRuntimeEnvelope(node, srv.baseUrl());
             } else {
                 node.put("serving", false);
             }
+            LocalModelRuntimeConfig.RuntimeOverrides overrides = runtimeConfig.resolveForModel(modelId);
+            node.set("runtimeOverrides", overrides.toJson());
             attachModelMetadata(node, modelId, stagingStatus);
         }
 
         ObjectNode out = MAPPER.createObjectNode();
         out.put("ok", true);
         out.put("count", byIdLower.size());
+        out.set("runtimeConfig", runtimeConfig.toJson());
         ArrayNode arr = out.putArray("models");
         byIdLower.values().forEach(arr::add);
         return out;
@@ -342,6 +365,24 @@ public final class LocalModelManagerService {
                                          Integer port,
                                          boolean viaStaging,
                                          int timeoutSeconds) throws Exception {
+        return startServer(kompileHome, installRoot, modelId, host, port, viaStaging, timeoutSeconds,
+                null, null, null);
+    }
+
+    /**
+     * Starts a persistent local serving subprocess with optional explicit sizing overrides
+     * ({@code null} = inherit persisted config / auto-size).
+     */
+    public static ObjectNode startServer(Path kompileHome,
+                                         Path installRoot,
+                                         String modelId,
+                                         String host,
+                                         Integer port,
+                                         boolean viaStaging,
+                                         int timeoutSeconds,
+                                         Integer maxPrefillLength,
+                                         Integer maxKvCacheLength,
+                                         Integer prefillChunkSize) throws Exception {
         if (modelId == null || modelId.isBlank()) {
             throw new IllegalArgumentException("modelId is required.");
         }
@@ -394,10 +435,20 @@ public final class LocalModelManagerService {
             opts.put("detached", Boolean.TRUE);
             opts.put("prefixCacheEnabled", Boolean.TRUE);
             opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
-            LocalServingRuntimePool.applyStandardFixedBufferOptions(opts);
+            if (maxPrefillLength != null) {
+                opts.put("maxPrefillLength", maxPrefillLength);
+            }
+            if (maxKvCacheLength != null) {
+                opts.put("maxKvCacheLength", maxKvCacheLength);
+            }
+            if (prefillChunkSize != null) {
+                opts.put("prefillChunkSize", prefillChunkSize);
+            }
+            LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, cleanModel, normHome);
             if (port != null && port > 0) {
                 opts.put("port", port);
             }
+            String runtimeSig = signatureFromOptions(opts);
             ChatConfig cfg = new ChatConfig("kompile-local", null, cleanModel, null);
             KompileLocalServingBootstrap.StartupResult started =
                     detachedStarter.start(cfg, Math.max(30, timeoutSeconds), opts);
@@ -412,7 +463,8 @@ public final class LocalModelManagerService {
                     Instant.now().toString(),
                     started.logFile() != null ? started.logFile().toString() : "",
                     started.modelPath() != null ? started.modelPath().toString() : "",
-                    Boolean.TRUE);
+                    Boolean.TRUE,
+                    runtimeSig);
             servers.removeIf(s -> modelMatches(s, cleanModel) || modelMatches(s, started.modelId()));
             servers.add(srv);
             saveServers(normHome, servers);
@@ -465,8 +517,9 @@ public final class LocalModelManagerService {
         String requestedModel = normalizeRequestedModelId(config.getModel());
         boolean prefixCacheEnabled = config.promptCacheRetention()
                 != ProviderPromptCacheCapabilities.Retention.NONE;
+        String desiredSignature = LocalServingRuntimePool.runtimeSizingSignature(normHome, requestedModel);
 
-        // Lock-free fast path: already running and healthy.
+        // Lock-free fast path: already running, healthy, and matching current runtime sizing config.
         URI existing = resolveRunningEndpoint(normHome, requestedModel, prefixCacheEnabled);
         if (existing != null) {
             return existing;
@@ -475,12 +528,25 @@ public final class LocalModelManagerService {
         try {
             return withServersLock(normHome, () -> {
                 List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
+                List<RunningServer> staleMismatched = new ArrayList<>();
                 for (RunningServer srv : servers) {
                     if (modelMatches(srv, requestedModel)
                             && prefixCacheCompatible(srv, prefixCacheEnabled)
                             && probeServingEndpointHealthy(srv)) {
-                        return URI.create(srv.baseUrl());
+                        if (runtimeSignatureCompatible(srv, desiredSignature)) {
+                            return URI.create(srv.baseUrl());
+                        }
+                        if (MODE_AUTO_SERVING.equals(srv.mode())) {
+                            staleMismatched.add(srv);
+                        }
                     }
+                }
+                if (!staleMismatched.isEmpty()) {
+                    for (RunningServer victim : staleMismatched) {
+                        stopProcessHandle(victim.pid());
+                    }
+                    servers.removeAll(staleMismatched);
+                    saveServers(normHome, servers);
                 }
 
                 // Evict older auto-managed servers before loading a new model so we respect
@@ -520,7 +586,8 @@ public final class LocalModelManagerService {
                 if (prefixCacheEnabled) {
                     opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
                 }
-                LocalServingRuntimePool.applyStandardFixedBufferOptions(opts);
+                LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, requestedModel, normHome);
+                String runtimeSig = signatureFromOptions(opts);
                 long idleMs = configuredAutoIdleMs();
                 if (idleMs > 0) {
                     opts.put("idleShutdownMs", idleMs);
@@ -543,7 +610,8 @@ public final class LocalModelManagerService {
                         Instant.now().toString(),
                         started.logFile() != null ? started.logFile().toString() : "",
                         started.modelPath() != null ? started.modelPath().toString() : "",
-                        prefixCacheEnabled);
+                        prefixCacheEnabled,
+                        runtimeSig);
                 servers.removeIf(s -> MODE_AUTO_SERVING.equals(s.mode())
                         && (modelMatches(s, requestedModel) || modelMatches(s, started.modelId())));
                 servers.add(srv);
@@ -652,9 +720,12 @@ public final class LocalModelManagerService {
         }
         String requested = normalizeRequestedModelId(modelId);
         try {
-            for (RunningServer srv : loadAndPruneServers(SafePaths.resolveTrustedPrefix(kompileHome))) {
+            Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+            String desiredSignature = LocalServingRuntimePool.runtimeSizingSignature(normHome, requested);
+            for (RunningServer srv : loadAndPruneServers(normHome)) {
                 if (modelMatches(srv, requested)
                         && prefixCacheCompatible(srv, prefixCacheEnabled)
+                        && runtimeSignatureCompatible(srv, desiredSignature)
                         && probeServingEndpointHealthy(srv)) {
                     return URI.create(srv.baseUrl());
                 }
@@ -663,6 +734,39 @@ public final class LocalModelManagerService {
             return null;
         }
         return null;
+    }
+
+    /**
+     * Recycle any running local serving subprocess affected by a runtime sizing config update
+     * (either matching {@code modelId} or all running servers when {@code modelId} is null/blank)
+     * and evict resident in-JVM pooled runtimes so the next turn starts cleanly with the new envelope.
+     */
+    public static int recycleServersForConfigChange(Path kompileHome, String modelId) {
+        LocalServingRuntimePool.evictResidentRuntimes();
+        if (kompileHome == null) {
+            return 0;
+        }
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        String target = modelId == null ? "" : modelId.trim();
+        try {
+            return withServersLock(normHome, () -> {
+                List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
+                List<RunningServer> stopped = new ArrayList<>();
+                for (RunningServer srv : servers) {
+                    if (target.isEmpty() || modelMatches(srv, target)) {
+                        stopProcessHandle(srv.pid());
+                        stopped.add(srv);
+                    }
+                }
+                if (!stopped.isEmpty()) {
+                    servers.removeAll(stopped);
+                    saveServers(normHome, servers);
+                }
+                return stopped.size();
+            });
+        } catch (Exception ignored) {
+            return 0;
+        }
     }
 
     public static String formatStatusText(ObjectNode status) {
@@ -683,8 +787,20 @@ public final class LocalModelManagerService {
                 sb.append("    - ").append(s.path("modelId").asText())
                         .append(" @ ").append(s.path("baseUrl").asText())
                         .append(" (").append(s.path("mode").asText())
-                        .append(s.path("pid").asLong(-1) > 0 ? ", pid=" + s.path("pid").asLong() : "")
-                        .append(")\n");
+                        .append(s.path("pid").asLong(-1) > 0 ? ", pid=" + s.path("pid").asLong() : "");
+                int prefill = s.path("maxPrefillLength").asInt(0);
+                int kv = s.path("maxKvCacheLength").asInt(0);
+                int chunk = s.path("prefillChunkSize").asInt(0);
+                int declared = s.path("declaredContextLength").asInt(0);
+                String sizingMode = s.path("sizingMode").asText("");
+                if (prefill > 0 || kv > 0) {
+                    sb.append(", prefill=").append(prefill > 0 ? prefill : "auto");
+                    if (kv > 0) sb.append(", kv=").append(kv);
+                    if (chunk > 0) sb.append(", chunk=").append(chunk);
+                    if (declared > 0) sb.append(", declared=").append(declared);
+                    if (!sizingMode.isBlank()) sb.append(", sizing=").append(sizingMode);
+                }
+                sb.append(")\n");
             }
         }
         return sb.toString();
@@ -768,6 +884,10 @@ public final class LocalModelManagerService {
             Boolean prefixCacheEnabled = n.hasNonNull("prefixCacheEnabled") && n.get("prefixCacheEnabled").isBoolean()
                     ? n.get("prefixCacheEnabled").asBoolean()
                     : null;
+            String runtimeSignature = n.hasNonNull("runtimeSignature") ? n.get("runtimeSignature").asText("") : null;
+            if (runtimeSignature != null && runtimeSignature.isBlank()) {
+                runtimeSignature = null;
+            }
             if (modelId.isBlank() || baseUrl.isBlank()) {
                 pruned = true;
                 continue;
@@ -777,7 +897,7 @@ public final class LocalModelManagerService {
                     : probeHttpHealthy(baseUrl);
             if (isAlive) {
                 alive.add(new RunningServer(modelId, pid, host, port, baseUrl, mode, startedAt, logFile,
-                        modelPath, prefixCacheEnabled));
+                        modelPath, prefixCacheEnabled, runtimeSignature));
             } else {
                 pruned = true;
             }
@@ -849,7 +969,66 @@ public final class LocalModelManagerService {
         if (s.prefixCacheEnabled() != null) {
             n.put("prefixCacheEnabled", s.prefixCacheEnabled());
         }
+        if (s.runtimeSignature() != null && !s.runtimeSignature().isBlank()) {
+            n.put("runtimeSignature", s.runtimeSignature());
+        }
         return n;
+    }
+
+    private static void attachLiveRuntimeEnvelope(ObjectNode target, String baseUrl) {
+        if (target == null || baseUrl == null || baseUrl.isBlank()) {
+            return;
+        }
+        ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.probeKompileStatus(baseUrl)
+                .ifPresent(live -> {
+                    if (live.declaredContextLength() > 0) {
+                        target.put("declaredContextLength", live.declaredContextLength());
+                    }
+                    if (live.maxContextLength() > 0) {
+                        target.put("maxContextLength", live.maxContextLength());
+                    }
+                    if (live.maxPrefillLength() > 0) {
+                        target.put("maxPrefillLength", live.maxPrefillLength());
+                    }
+                    if (live.maxKvCacheLength() > 0) {
+                        target.put("maxKvCacheLength", live.maxKvCacheLength());
+                    }
+                    if (live.prefillChunkSize() > 0) {
+                        target.put("prefillChunkSize", live.prefillChunkSize());
+                    }
+                    if (!live.sizingMode().isBlank()) {
+                        target.put("sizingMode", live.sizingMode());
+                    }
+                    if (!live.runtimeSizingSummary().isBlank()) {
+                        target.put("runtimeSizingSummary", live.runtimeSizingSummary());
+                    }
+                    if (live.estimatedMemoryBytes() > 0) {
+                        target.put("estimatedMemoryBytes", live.estimatedMemoryBytes());
+                    }
+                    if (live.availableMemoryBytes() > 0) {
+                        target.put("availableMemoryBytes", live.availableMemoryBytes());
+                    }
+                });
+    }
+
+    private static String signatureFromOptions(Map<String, Object> opts) {
+        Object p = opts.get("maxPrefillLength");
+        Object k = opts.get("maxKvCacheLength");
+        Object c = opts.get("prefillChunkSize");
+        Object a = opts.get("autoSizeRuntimeEnvelope");
+        boolean auto = !(a instanceof Boolean b) || b;
+        return "p=" + (p == null ? "auto" : p)
+                + ",k=" + (k == null ? "auto" : k)
+                + ",c=" + (c == null ? "auto" : c)
+                + ",auto=" + auto;
+    }
+
+    static boolean runtimeSignatureCompatible(RunningServer srv, String desiredSignature) {
+        if (desiredSignature == null || desiredSignature.isBlank()
+                || srv == null || srv.runtimeSignature() == null || srv.runtimeSignature().isBlank()) {
+            return true;
+        }
+        return Objects.equals(srv.runtimeSignature(), desiredSignature);
     }
 
     private static void stopProcessHandle(long pid) {

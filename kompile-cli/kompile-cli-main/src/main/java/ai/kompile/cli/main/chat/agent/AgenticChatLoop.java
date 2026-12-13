@@ -2034,11 +2034,22 @@ public class AgenticChatLoop {
             }
             summary = new ConversationSummarizer.SummaryResult(
                     portableSummary, 0L, 0L);
+        } else if (isLocalProviderRoute() && isFastLocalCompactionMode()) {
+            progressRef.phase("Writing fast deterministic continuation digest");
+            String digest = compactionService.renderDigest(toSummarize);
+            strategy = "deterministic-fast-local";
+            summary = new ConversationSummarizer.SummaryResult(digest, 0L, 0L, !digest.isBlank());
         } else {
             progressRef.phase("Summarizing " + toSummarize.size() + " older entr"
                     + (toSummarize.size() == 1 ? "y" : "ies") + " with the model");
             ConversationSummarizer summarizer = new ConversationSummarizer(directLlmClient);
-            summary = summarizer.summarize(toSummarize, focusInstruction, modelOverride);
+            if (isLocalProviderRoute()) {
+                int localBudget = Math.max(1_024, (int) Math.floor(compactionService.getMaxTokens() * 0.55d));
+                summary = summarizer.summarizeWithinBudget(
+                        toSummarize, focusInstruction, modelOverride, localBudget);
+            } else {
+                summary = summarizer.summarize(toSummarize, focusInstruction, modelOverride);
+            }
         }
 
         if (isCancelled()) {
@@ -2215,6 +2226,16 @@ public class AgenticChatLoop {
                 ? Math.min(requestTailStart, normalPreserveIndex)
                 : requestTailStart;
         if (preserveIndex <= 0 || preserveIndex >= history.size()) {
+            if (isLocalProviderRoute()) {
+                int limit = compactionService.getMaxTokens();
+                long promptTok = compactionService.estimateTextTokens(currentMessage);
+                return ForceCompactResult.failed(
+                        "Local request exceeds the active prefill limit (~" + promptTok
+                                + " user tokens; active limit=" + limit
+                                + ") with no older completed exchange to compact. "
+                                + "Run `/local-runtime prefill <tokens|auto>` or "
+                                + "`kompile local-models config --max-prefill <tokens|auto>` to raise the limit.");
+            }
             return ForceCompactResult.failed(
                     "No completed older exchange can be compacted without changing the rejected request.");
         }
@@ -2226,13 +2247,26 @@ public class AgenticChatLoop {
         int tokensBefore = compactionService.estimateTokens(history);
 
         ConversationSummarizer.SummaryResult summary;
-        try {
-            summary = new ConversationSummarizer(directLlmClient)
-                    .summarize(prefix,
+        if (isLocalProviderRoute() && isFastLocalCompactionMode()) {
+            summary = new ConversationSummarizer.SummaryResult("", 0, 0, false);
+        } else {
+            try {
+                ConversationSummarizer summarizer = new ConversationSummarizer(directLlmClient);
+                if (isLocalProviderRoute()) {
+                    int localBudget = Math.max(1_024, (int) Math.floor(compactionService.getMaxTokens() * 0.55d));
+                    summary = summarizer.summarizeWithinBudget(
+                            prefix,
+                            "Recover from a provider context-window rejection",
+                            modelOverride,
+                            localBudget);
+                } else {
+                    summary = summarizer.summarize(prefix,
                             "Recover from a provider context-window rejection",
                             modelOverride);
-        } catch (RuntimeException failure) {
-            summary = new ConversationSummarizer.SummaryResult("", 0, 0, false);
+                }
+            } catch (RuntimeException failure) {
+                summary = new ConversationSummarizer.SummaryResult("", 0, 0, false);
+            }
         }
         if (isCancelled()) {
             return ForceCompactResult.failed("Context recovery was cancelled; history unchanged.");
@@ -2546,7 +2580,13 @@ public class AgenticChatLoop {
         // attempts compaction only past its own threshold, and Kompile's measure of
         // that session lags behind it (the session's tool output is not in the
         // ledger, and a request refused as too long reports no usage).
-        if (!claudeCodeFallback && !compactionService.needsCompaction(projectedInputTokens)) return;
+        // On kompile-local, run Tier 1 eager zero-LLM tool pruning at ~70% of the active ceiling
+        // before hitting the 85% LLM-compaction threshold so most turns never stall on summarization.
+        boolean localEagerPruneNeeded = !claudeCodeFallback
+                && isLocalProviderRoute()
+                && compactionService.isAutoCompactEnabled()
+                && projectedInputTokens >= (long) Math.floor(compactionService.getMaxTokens() * 0.70d);
+        if (!claudeCodeFallback && !localEagerPruneNeeded && !compactionService.needsCompaction(projectedInputTokens)) return;
 
         // Anthropic performs compaction inside the pending Messages request and
         // returns a portable compaction block that is committed below with the
@@ -2591,6 +2631,9 @@ public class AgenticChatLoop {
                 }
             }
         }
+        // If we entered only for Tier 1 eager local pruning and remain below the main compaction
+        // threshold, do not escalate to Tier 2 summarization yet.
+        if (!claudeCodeFallback && !compactionService.needsCompaction(projectedInputTokens)) return;
 
         ConversationLedger.Snapshot snapshot = conversationLedger.snapshot();
         List<CompactionService.ConversationEntry> conversationHistory = snapshot.activeEntries();
@@ -2793,6 +2836,84 @@ public class AgenticChatLoop {
         return directLlmClient != null
                 && directLlmClient.compactionCapabilities(modelOverride).nativeCompaction()
                         == ProviderCompactionCapabilities.NativeCompaction.CLAUDE_CODE_SESSION;
+    }
+
+    /** Invalidate cached local status and learned rejection ceilings after runtime sizing changes. */
+    public void invalidateLocalContextCache() {
+        contextResolver.invalidateCache();
+        if (directLlmClient != null) {
+            directLlmClient.clearLearnedContextWindow();
+        }
+    }
+
+    private boolean isLocalProviderRoute() {
+        if (directLlmClient == null) return false;
+        ChatConfig cfg = directLlmClient.getChatConfig();
+        String provider = cfg != null ? cfg.routeProvider() : directLlmClient.getConfiguredProvider();
+        return "kompile-local".equalsIgnoreCase(provider);
+    }
+
+    private boolean isFastLocalCompactionMode() {
+        if (directLlmClient == null || directLlmClient.getChatConfig() == null) return false;
+        return ChatConfig.LOCAL_COMPACTION_MODE_FAST.equalsIgnoreCase(
+                directLlmClient.getChatConfig().getLocalCompactionMode());
+    }
+
+    /**
+     * Adaptive prompt defense for tight local context windows ({@code <= 8192} tokens):
+     * when system prompt + tool definitions consume &gt;50% of the active ceiling, trim verbose
+     * prose descriptions inside a copy of {@code toolDefs} while preserving every tool name,
+     * parameter name, type, and required list so Turn-1 tool calling remains functional.
+     */
+    ArrayNode adaptToolDefinitionsForLocalWindow(ArrayNode toolDefs, String systemPrompt) {
+        int window = compactionService.getMaxTokens();
+        if (toolDefs == null || toolDefs.isEmpty() || window <= 0 || window > 8_192) {
+            return toolDefs;
+        }
+        long systemTokens = compactionService.estimateTextTokens(systemPrompt);
+        long toolTokens = compactionService.estimateTextTokens(toolDefs.toString());
+        if (systemTokens + toolTokens <= (long) Math.floor(window * 0.50d)) {
+            return toolDefs;
+        }
+        return compactToolDefinitionsForTightWindow(toolDefs, 120, 64);
+    }
+
+    public static ArrayNode compactToolDefinitionsForTightWindow(
+            ArrayNode toolDefs, int maxToolDescChars, int maxParamDescChars) {
+        if (toolDefs == null) return null;
+        ArrayNode copy = toolDefs.deepCopy();
+        for (JsonNode entry : copy) {
+            if (!(entry instanceof ObjectNode toolObj)) continue;
+            // Supports both Anthropic/direct shape {name, description, input_schema} and OpenAI {function: {...}}
+            ObjectNode target = toolObj.path("function").isObject()
+                    ? (ObjectNode) toolObj.get("function") : toolObj;
+            trimJsonStringField(target, "description", maxToolDescChars);
+            JsonNode schema = target.has("input_schema") ? target.get("input_schema") : target.get("parameters");
+            if (schema instanceof ObjectNode schemaObj) {
+                JsonNode props = schemaObj.get("properties");
+                if (props instanceof ObjectNode propsObj) {
+                    propsObj.fields().forEachRemaining(e -> {
+                        if (e.getValue() instanceof ObjectNode propObj) {
+                            trimJsonStringField(propObj, "description", maxParamDescChars);
+                        }
+                    });
+                }
+            }
+        }
+        return copy;
+    }
+
+    private static void trimJsonStringField(ObjectNode obj, String field, int maxChars) {
+        JsonNode node = obj.get(field);
+        if (node == null || !node.isTextual()) return;
+        String text = node.asText().replaceAll("\\s+", " ").trim();
+        if (text.length() <= maxChars) return;
+        int period = text.indexOf(". ");
+        if (period > 16 && period + 1 <= maxChars) {
+            obj.put(field, text.substring(0, period + 1));
+            return;
+        }
+        obj.put(field, text.substring(0, Math.max(16, maxChars - 3)).trim() + "...");
     }
 
     public String claudeCompactionPolicyDescription() {
@@ -3350,6 +3471,9 @@ public class AgenticChatLoop {
             toolDefs = iteration == 1
                     ? initialToolDefs
                     : toolDefinitions(agent, progressiveToolLoading);
+            if (isLocalProviderRoute() && toolDefs != null && !toolDefs.isEmpty()) {
+                toolDefs = adaptToolDefinitionsForLocalWindow(toolDefs, systemPrompt);
+            }
             if (pendingQueuedInput != null) {
                 if (!pendingQueuedInput.accept()) {
                     pendingQueuedInput.restore();

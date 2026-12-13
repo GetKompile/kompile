@@ -80,6 +80,8 @@ public record ServingSubprocessArgs(
         String kvCacheType,
         Integer maxKvCacheLength,
         Integer maxPrefillLength,
+        Integer prefillChunkSize,
+        Boolean autoSizeRuntimeEnvelope,
         Boolean continuationEnabled,
         Integer continuationChunkTokens,
         Boolean prefixCacheEnabled,
@@ -141,7 +143,7 @@ public record ServingSubprocessArgs(
                 85, 90, 95,
                 256, null, null,
                 null, null, null,
-                null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null,
                 null, null, null, null
         );
     }

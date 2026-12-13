@@ -55,6 +55,8 @@ class ServingSubprocessArgsRoundTripTest {
                 "STATIC",
                 4096,
                 1024,
+                512,
+                Boolean.TRUE,
                 Boolean.TRUE,
                 384,
                 Boolean.TRUE,

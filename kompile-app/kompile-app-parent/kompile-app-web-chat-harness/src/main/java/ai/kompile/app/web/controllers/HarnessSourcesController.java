@@ -140,7 +140,24 @@ public class HarnessSourcesController {
 
     public record LocalModelDownloadRequest(String repository, String revision) { }
 
-    public record LocalModelStartRequest(String modelId, Integer port, boolean viaStaging) { }
+    public record LocalModelStartRequest(
+            String modelId,
+            Integer port,
+            boolean viaStaging,
+            Integer maxPrefillLength,
+            Integer maxKvCacheLength,
+            Integer prefillChunkSize) {
+        public LocalModelStartRequest(String modelId, Integer port, boolean viaStaging) {
+            this(modelId, port, viaStaging, null, null, null);
+        }
+    }
+
+    public record LocalModelRuntimeConfigRequest(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset) { }
 
     public record LocalModelActionRequest(String modelId) { }
 
@@ -383,7 +400,22 @@ public class HarnessSourcesController {
     @PostMapping("/local-models/start")
     public ObjectNode startLocalModel(@RequestBody LocalModelStartRequest req) {
         if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
-        return invoke(() -> service.startLocalModel(req.modelId(), req.port(), req.viaStaging()));
+        return invoke(() -> service.startLocalModel(
+                req.modelId(), req.port(), req.viaStaging(),
+                req.maxPrefillLength(), req.maxKvCacheLength(), req.prefillChunkSize()));
+    }
+
+    @GetMapping("/local-models/config")
+    public ObjectNode localModelsConfig(@RequestParam(required = false) String modelId) {
+        return invoke(() -> service.getLocalModelRuntimeConfig(modelId));
+    }
+
+    @PostMapping("/local-models/config")
+    public ObjectNode updateLocalModelsConfig(@RequestBody LocalModelRuntimeConfigRequest req) {
+        if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
+        return invoke(() -> service.updateLocalModelRuntimeConfig(
+                req.modelId(), req.maxPrefillLength(), req.maxKvCacheLength(),
+                req.prefillChunkSize(), req.reset()));
     }
 
     @PostMapping("/local-models/stop")

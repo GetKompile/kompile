@@ -360,9 +360,20 @@ public class ChatConfig {
     private String promptCacheRetention =
             ProviderPromptCacheCapabilities.Retention.LONG.wireValue();
 
+    public static final String LOCAL_COMPACTION_MODE_TIERED = "tiered";
+    public static final String LOCAL_COMPACTION_MODE_FAST = "fast";
+
     /** Provider-neutral automatic context compaction policy. */
     @JsonProperty
     private boolean autoCompactEnabled = true;
+
+    /**
+     * Compaction mode for {@code kompile-local}: {@code "tiered"} (default: eager zero-LLM tool
+     * pruning at ~70%, then bounded-chunk LLM summarization <=55% of ceiling, then deterministic
+     * digest fallback) or {@code "fast"} (deterministic pruning + digest only, zero LLM stall).
+     */
+    @JsonProperty
+    private String localCompactionMode = LOCAL_COMPACTION_MODE_TIERED;
 
     /** Fraction of the active model context at which compaction may begin. */
     @JsonProperty
@@ -513,6 +524,7 @@ public class ChatConfig {
                 : new LinkedHashMap<>(observedSessionSelections);
         copy.promptCacheRetention = promptCacheRetention;
         copy.autoCompactEnabled = autoCompactEnabled;
+        copy.localCompactionMode = localCompactionMode;
         copy.autoCompactThreshold = autoCompactThreshold;
         copy.compactionReserveTokens = compactionReserveTokens;
         copy.contextWindowTokens = contextWindowTokens;
@@ -1120,6 +1132,23 @@ public class ChatConfig {
     public boolean isAutoCompactEnabled() { return autoCompactEnabled; }
     public void setAutoCompactEnabled(boolean autoCompactEnabled) {
         this.autoCompactEnabled = autoCompactEnabled;
+    }
+
+    public String getLocalCompactionMode() {
+        return sanitizeLocalCompactionMode(localCompactionMode);
+    }
+    public void setLocalCompactionMode(String mode) {
+        this.localCompactionMode = sanitizeLocalCompactionMode(mode);
+    }
+
+    public static String sanitizeLocalCompactionMode(String mode) {
+        if (mode == null || mode.isBlank()) {
+            return LOCAL_COMPACTION_MODE_TIERED;
+        }
+        String normalized = mode.trim().toLowerCase(java.util.Locale.ROOT);
+        return LOCAL_COMPACTION_MODE_FAST.equals(normalized)
+                ? LOCAL_COMPACTION_MODE_FAST
+                : LOCAL_COMPACTION_MODE_TIERED;
     }
 
     public double getAutoCompactThreshold() {

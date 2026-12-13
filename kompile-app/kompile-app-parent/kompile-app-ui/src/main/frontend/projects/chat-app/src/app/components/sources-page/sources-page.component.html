@@ -979,6 +979,48 @@
             <code>runtime</code> from a paired TLS peer (Tab 4). You can still browse/download from HuggingFace or
             chat against paired peers' models below.
           </p>
+
+          <details class="runtime-sizing-details" style="margin-top: 10px;">
+            <summary class="muted small" style="cursor: pointer;">
+              <strong>Runtime Context &amp; Prefill Sizing</strong> — Auto (hardware &amp; model aware) by default · click to override
+            </summary>
+            <div style="margin-top: 10px;">
+              <p class="muted small" style="margin-bottom: 8px;">
+                By default, Kompile automatically sizes KV cache and chunked prefill from the model's declared context and available memory.
+                Use <code>auto</code> for automatic sizing, <code>0</code> to disable, or a token count (e.g. <code>16384</code> or <code>16k</code>).
+                Saving recycles any matching running server so changes take effect immediately.
+              </p>
+              <div class="toolbar-row">
+                <mat-form-field appearance="outline" style="min-width: 180px;">
+                  <mat-label>Scope</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeConfigModel" (selectionChange)="syncLocalRuntimeInputs()">
+                    <mat-option value="">Global defaults</mat-option>
+                    <mat-option *ngFor="let m of localModels" [value]="m.id">{{ m.id }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 130px;">
+                  <mat-label>Max Prefill</mat-label>
+                  <input matInput [(ngModel)]="localRuntimePrefillInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 130px;">
+                  <mat-label>Max KV Cache</mat-label>
+                  <input matInput [(ngModel)]="localRuntimeKvInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 130px;">
+                  <mat-label>Prefill Chunk</mat-label>
+                  <input matInput [(ngModel)]="localRuntimeChunkInput" placeholder="auto">
+                </mat-form-field>
+                <button mat-flat-button color="primary" type="button" (click)="saveLocalRuntimeConfig(false)"
+                        [disabled]="localRuntimeSaving" data-testid="save-local-runtime-config-btn">
+                  {{ localRuntimeSaving ? 'Saving…' : 'Save' }}
+                </button>
+                <button mat-stroked-button type="button" (click)="saveLocalRuntimeConfig(true)"
+                        [disabled]="localRuntimeSaving">
+                  Reset Auto
+                </button>
+              </div>
+            </div>
+          </details>
         </mat-card>
 
         <!-- HuggingFace Search & Download -->
@@ -1060,6 +1102,14 @@
                   <span class="badge">{{ m.source }}</span>
                   <span class="badge ok-badge" *ngIf="m.serving">running</span>
                   <span class="badge muted-badge" *ngIf="m.staged">staged</span>
+                  <span class="badge muted-badge" *ngIf="m.declaredContextLength || m.contextWindow">
+                    ctx {{ formatTokenCount(m.declaredContextLength || m.contextWindow) }}
+                  </span>
+                  <span class="badge" *ngIf="m.serving && (m.maxPrefillLength || m.maxKvCacheLength)">
+                    prefill {{ formatTokenCount(m.maxPrefillLength) }} / kv {{ formatTokenCount(m.maxKvCacheLength) }}
+                    <ng-container *ngIf="m.prefillChunkSize"> · chunk {{ formatTokenCount(m.prefillChunkSize) }}</ng-container>
+                    <ng-container *ngIf="m.sizingMode"> · {{ m.sizingMode }}</ng-container>
+                  </span>
                 </div>
                 <div class="muted small">
                   <span *ngIf="m.sizeBytes > 0">{{ formatBytes(m.sizeBytes) }}</span>

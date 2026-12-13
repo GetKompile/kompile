@@ -57,11 +57,62 @@ public final class LocalRunnerMetadataProber {
             Map<String, String> thinkingLabels,
             String defaultThinking,
             String thinkingToggleArgument,
-            String thinkingEffortArgument) {
+            String thinkingEffortArgument,
+            int declaredContextLength,
+            int maxPrefillLength,
+            int maxKvCacheLength,
+            int prefillChunkSize,
+            String sizingMode,
+            String runtimeSizingSummary,
+            long estimatedMemoryBytes,
+            long availableMemoryBytes) {
+        public KompileStatusMetadata(
+                String modelId,
+                int maxContextLength,
+                int maxOutputTokens,
+                Boolean supportsImageInput,
+                List<String> thinkingVariants,
+                Map<String, String> thinkingLabels,
+                String defaultThinking,
+                String thinkingToggleArgument,
+                String thinkingEffortArgument) {
+            this(modelId, maxContextLength, maxOutputTokens, supportsImageInput,
+                    thinkingVariants, thinkingLabels, defaultThinking,
+                    thinkingToggleArgument, thinkingEffortArgument,
+                    0, 0, 0, 0, "", "", 0L, 0L);
+        }
+
         public KompileStatusMetadata {
             thinkingVariants = thinkingVariants == null ? List.of() : List.copyOf(thinkingVariants);
             thinkingLabels = thinkingLabels == null ? Map.of() : Map.copyOf(thinkingLabels);
             defaultThinking = defaultThinking == null ? "" : defaultThinking.trim();
+            sizingMode = sizingMode == null ? "" : sizingMode.trim();
+            runtimeSizingSummary = runtimeSizingSummary == null ? "" : runtimeSizingSummary.trim();
+            declaredContextLength = Math.max(0, declaredContextLength);
+            maxPrefillLength = Math.max(0, maxPrefillLength);
+            maxKvCacheLength = Math.max(0, maxKvCacheLength);
+            prefillChunkSize = Math.max(0, prefillChunkSize);
+            estimatedMemoryBytes = Math.max(0L, estimatedMemoryBytes);
+            availableMemoryBytes = Math.max(0L, availableMemoryBytes);
+        }
+
+        /**
+         * Effective prompt input ceiling enforced by the running server.
+         * Never exceeds {@code maxPrefillLength} when fixed-buffer prefill is active.
+         */
+        public int effectiveInputCeiling() {
+            if (maxPrefillLength > 0) {
+                return maxContextLength > 0
+                        ? Math.min(maxContextLength, maxPrefillLength)
+                        : maxPrefillLength;
+            }
+            if (maxContextLength > 0) {
+                return maxContextLength;
+            }
+            if (maxKvCacheLength > 1) {
+                return maxKvCacheLength - 1;
+            }
+            return declaredContextLength;
         }
     }
 
@@ -195,9 +246,19 @@ public final class LocalRunnerMetadataProber {
                 ? root.path("thinkingToggleArgument").asText() : null;
         String effortArg = root.path("thinkingEffortArgument").isTextual()
                 ? root.path("thinkingEffortArgument").asText() : null;
+        int declaredContext = Math.max(0, root.path("declaredContextLength").asInt(0));
+        int maxPrefill = Math.max(0, root.path("maxPrefillLength").asInt(0));
+        int maxKv = Math.max(0, root.path("maxKvCacheLength").asInt(0));
+        int prefillChunk = Math.max(0, root.path("prefillChunkSize").asInt(0));
+        String sizingMode = root.path("sizingMode").asText("").trim();
+        String sizingSummary = root.path("runtimeSizingSummary").asText("").trim();
+        long estMem = Math.max(0L, root.path("estimatedMemoryBytes").asLong(0L));
+        long availMem = Math.max(0L, root.path("availableMemoryBytes").asLong(0L));
         return Optional.of(new KompileStatusMetadata(
                 modelId, maxContext, maxOutput, supportsImage,
-                variants, labels, defaultThinking, toggleArg, effortArg));
+                variants, labels, defaultThinking, toggleArg, effortArg,
+                declaredContext, maxPrefill, maxKv, prefillChunk,
+                sizingMode, sizingSummary, estMem, availMem));
     }
 
     static LiveModelDiscovery.Model toLiveModel(KompileStatusMetadata status) {
@@ -208,7 +269,7 @@ public final class LocalRunnerMetadataProber {
                 status.defaultThinking(),
                 false,
                 status.thinkingVariants().isEmpty() ? "" : "local:kompile-status",
-                status.maxContextLength(),
+                status.effectiveInputCeiling(),
                 status.maxOutputTokens());
     }
 

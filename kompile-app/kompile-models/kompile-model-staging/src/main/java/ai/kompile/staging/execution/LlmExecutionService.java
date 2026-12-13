@@ -180,12 +180,17 @@ public class LlmExecutionService {
             // Build GenerationPipeline from model path with bucketed maxKvCacheLength and
             // fixed-buffer maxPrefillLength so DSP prefill+decode plans freeze once and reuse.
             SamplingConfig defaultConfig = SamplingConfig.defaultConfig();
+            int prefillChunkSize = (cacheStrategy == KvCacheStrategy.STATIC && kvBucket >= 8192 && maxPrefillLength > 2048)
+                    ? 2048
+                    : (cacheStrategy == KvCacheStrategy.STATIC && kvBucket >= 4096 && maxPrefillLength > 1024 ? 1024 : 0);
             GenerationPipelineConfig config = GenerationPipelineConfig.builder()
                     .decoderPath(modelPath)
                     .samplingConfig(defaultConfig)
                     .kvCacheStrategy(cacheStrategy)
                     .maxKvCacheLength(kvBucket)
                     .maxPrefillLength(maxPrefillLength)
+                    .prefillChunkSize(prefillChunkSize)
+                    .autoSizeRuntimeEnvelope(maxPrefillLength <= 0 && kvBucket <= 0)
                     .prefillLastPositionLogitsEnabled(true)
                     .build();
 

@@ -144,7 +144,117 @@ public class ConversationSummarizer {
         return sb.toString();
     }
 
+    /**
+     * Summarize {@code history} while guaranteeing every summarizer request stays strictly within
+     * {@code maxInputTokensBudget} tokens (e.g. {@code 55%} of a local model's {@code maxPrefillLength}).
+     *
+     * <p>When {@code maxInputTokensBudget <= 0}, delegates directly to {@link #summarize}.
+     * When the serialized history exceeds the budget, partitions it into bounded chunks and folds
+     * a running continuation state across up to 4 chunks so the local summarizer never self-overflows.</p>
+     */
+    public SummaryResult summarizeWithinBudget(
+            List<CompactionService.ConversationEntry> history,
+            String focusInstruction,
+            String modelOverride,
+            int maxInputTokensBudget) {
+        if (history == null || history.isEmpty()) {
+            return new SummaryResult("", 0, 0);
+        }
+        if (maxInputTokensBudget <= 0) {
+            return summarize(history, focusInstruction, modelOverride);
+        }
+        // Leave generous headroom for SUMMARY_SYSTEM_PROMPT + prompt instructions (~450 tokens).
+        int maxTranscriptChars = Math.max(1_200, (int) ((maxInputTokensBudget - 450) * 3.0d));
+        int maxOutputTokens = Math.min(2_048, Math.max(256, maxInputTokensBudget / 3));
+        String fullTranscript = serializeHistory(history, Math.min(4096, Math.max(512, maxTranscriptChars / 4)));
+        if (fullTranscript.length() <= maxTranscriptChars) {
+            return runOneShotSummary(fullTranscript, focusInstruction, modelOverride,
+                    Math.min(MAX_SUMMARY_CHARS, Math.max(512, maxTranscriptChars / 2)),
+                    maxOutputTokens);
+        }
+
+        // Partition transcript into bounded chunks (capped at 4 LLM passes so local latency stays tight).
+        int maxChunks = 4;
+        java.util.List<String> chunks = partitionTranscript(fullTranscript, maxTranscriptChars, maxChunks);
+        String runningSummary = "";
+        long totalIn = 0L;
+        long totalOut = 0L;
+        int targetSummaryChars = Math.min(4_000, Math.max(512, maxTranscriptChars / 3));
+        for (int i = 0; i < chunks.size(); i++) {
+            String chunkBody = runningSummary.isEmpty()
+                    ? chunks.get(i)
+                    : "[PRIOR CONTINUATION SUMMARY]\n" + runningSummary + "\n\n[NEXT TRANSCRIPT CHUNK]\n" + chunks.get(i);
+            if (chunkBody.length() > maxTranscriptChars) {
+                chunkBody = chunkBody.substring(0, maxTranscriptChars);
+            }
+            SummaryResult part = runOneShotSummary(
+                    chunkBody, focusInstruction, modelOverride, targetSummaryChars, maxOutputTokens);
+            totalIn += part.getInputTokens();
+            totalOut += part.getOutputTokens();
+            if (!part.isSuccessful() || part.isEmpty()) {
+                return new SummaryResult("", totalIn, totalOut, false);
+            }
+            runningSummary = part.getSummary();
+        }
+        return new SummaryResult(runningSummary, totalIn, totalOut, !runningSummary.isBlank());
+    }
+
+    public static java.util.List<String> partitionTranscript(String transcript, int maxChunkChars, int maxChunks) {
+        java.util.List<String> chunks = new java.util.ArrayList<>();
+        if (transcript == null || transcript.isEmpty() || maxChunkChars <= 0) {
+            return chunks;
+        }
+        int step = Math.max(400, maxChunkChars);
+        int pos = 0;
+        while (pos < transcript.length() && chunks.size() < maxChunks) {
+            int end = Math.min(transcript.length(), pos + step);
+            if (end < transcript.length()) {
+                int split = transcript.lastIndexOf("\n\n", end);
+                if (split > pos + step / 2) {
+                    end = split + 2;
+                }
+            }
+            chunks.add(transcript.substring(pos, end));
+            pos = end;
+        }
+        // If history exceeded maxChunks * step, keep the tail inside the final chunk so recent
+        // constraints/decisions are never dropped silently.
+        if (pos < transcript.length() && !chunks.isEmpty()) {
+            int lastIdx = chunks.size() - 1;
+            String tail = transcript.substring(Math.max(pos, transcript.length() - step));
+            chunks.set(lastIdx, tail);
+        }
+        return chunks;
+    }
+
+    private SummaryResult runOneShotSummary(
+            String transcript, String focusInstruction, String modelOverride,
+            int summaryChars, int outputTokens) {
+        String prompt = buildPrompt(transcript, focusInstruction, summaryChars);
+        Consumer<String> previousOutput = directLlmClient.getOutputConsumer();
+        Consumer<String> previousThinking = directLlmClient.getThinkingConsumer();
+        DirectLlmClient.StreamResult result;
+        directLlmClient.setOutputConsumer(ignored -> { });
+        directLlmClient.setThinkingConsumer(null);
+        try {
+            result = directLlmClient.streamOneShot(
+                    prompt, SUMMARY_SYSTEM_PROMPT, modelOverride, outputTokens);
+        } finally {
+            directLlmClient.setThinkingConsumer(previousThinking);
+            directLlmClient.setOutputConsumer(previousOutput);
+        }
+        return new SummaryResult(
+                result.text, result.inputTokens, result.outputTokens,
+                !result.failed && !result.cancelled && !result.isTruncatedDetected()
+                        && !result.isRefusalDetected() && result.toolCalls.isEmpty()
+                        && result.text != null && result.text.length() <= summaryChars);
+    }
+
     private String serializeHistory(List<CompactionService.ConversationEntry> history) {
+        return serializeHistory(history, 4096);
+    }
+
+    private String serializeHistory(List<CompactionService.ConversationEntry> history, int maxToolResultChars) {
         StringBuilder sb = new StringBuilder();
         for (CompactionService.ConversationEntry entry : history) {
             boolean attached = entry.type == CompactionService.EntryType.USER
@@ -168,20 +278,21 @@ public class ConversationSummarizer {
                     break;
                 case TOOL_RESULT:
                     sb.append("[TOOL_RESULT ").append(entry.toolName != null ? entry.toolName : "?")
-                            .append("]\n").append(truncateForSummary(entry.content)).append("\n\n");
+                            .append("]\n").append(truncateForSummary(entry.content, maxToolResultChars)).append("\n\n");
                     break;
             }
         }
         return sb.toString();
     }
 
-    private String truncateForSummary(String content) {
-        // Tool results can be huge; cap each at 4KB in the transcript so the
+    private String truncateForSummary(String content, int maxChars) {
+        // Tool results can be huge; cap each in the transcript so the
         // summary request itself does not blow the context window.
-        if (content.length() <= 4096) return content;
+        int cap = Math.max(256, maxChars);
+        if (content.length() <= cap) return content;
         int savedIndex = content.lastIndexOf("\n[saved to: ");
         String reference = savedIndex >= 0 ? content.substring(savedIndex) : "";
-        int bodyEnd = savedIndex >= 0 ? Math.min(savedIndex, 4096) : 4096;
+        int bodyEnd = savedIndex >= 0 ? Math.min(savedIndex, cap) : cap;
         return content.substring(0, bodyEnd) + "\n... (tool result truncated for summarization)"
                 + reference;
     }

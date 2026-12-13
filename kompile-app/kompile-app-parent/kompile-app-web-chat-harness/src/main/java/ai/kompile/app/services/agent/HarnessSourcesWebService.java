@@ -587,6 +587,16 @@ public class HarnessSourcesWebService {
     }
 
     public ObjectNode startLocalModel(String modelId, Integer port, boolean viaStaging) throws IOException {
+        return startLocalModel(modelId, port, viaStaging, null, null, null);
+    }
+
+    public ObjectNode startLocalModel(
+            String modelId,
+            Integer port,
+            boolean viaStaging,
+            Integer maxPrefillLength,
+            Integer maxKvCacheLength,
+            Integer prefillChunkSize) throws IOException {
         String cleanModel = cleanValue(modelId, "modelId");
         List<String> args = new ArrayList<>(List.of("local-models", "start", cleanModel));
         if (port != null && port > 0) {
@@ -597,8 +607,70 @@ public class HarnessSourcesWebService {
         if (viaStaging) {
             args.add("--via-staging");
         }
+        if (maxPrefillLength != null) {
+            if (maxPrefillLength < 0) throw new IllegalArgumentException("maxPrefillLength must be >= 0");
+            args.add("--max-prefill");
+            args.add(Integer.toString(maxPrefillLength));
+        }
+        if (maxKvCacheLength != null) {
+            if (maxKvCacheLength < 0) throw new IllegalArgumentException("maxKvCacheLength must be >= 0");
+            args.add("--max-kv-cache");
+            args.add(Integer.toString(maxKvCacheLength));
+        }
+        if (prefillChunkSize != null) {
+            if (prefillChunkSize < 0) throw new IllegalArgumentException("prefillChunkSize must be >= 0");
+            args.add("--prefill-chunk");
+            args.add(Integer.toString(prefillChunkSize));
+        }
         args.add("--json");
         return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+    }
+
+    public ObjectNode getLocalModelRuntimeConfig(String modelId) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "config"));
+        if (modelId != null && !modelId.isBlank()) {
+            args.add(cleanValue(modelId, "modelId"));
+        }
+        args.add("--json");
+        return runJson(args);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "config"));
+        if (modelId != null && !modelId.isBlank()) {
+            args.add(cleanValue(modelId, "modelId"));
+        }
+        if (reset) {
+            args.add("--reset");
+        } else {
+            if (maxPrefillLength != null && !maxPrefillLength.isBlank()) {
+                args.add("--max-prefill");
+                args.add(cleanTokenLimit(maxPrefillLength, "maxPrefillLength"));
+            }
+            if (maxKvCacheLength != null && !maxKvCacheLength.isBlank()) {
+                args.add("--max-kv-cache");
+                args.add(cleanTokenLimit(maxKvCacheLength, "maxKvCacheLength"));
+            }
+            if (prefillChunkSize != null && !prefillChunkSize.isBlank()) {
+                args.add("--prefill-chunk");
+                args.add(cleanTokenLimit(prefillChunkSize, "prefillChunkSize"));
+            }
+        }
+        args.add("--json");
+        return runJson(args);
+    }
+
+    private static String cleanTokenLimit(String raw, String field) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!trimmed.matches("(?i)(auto|default|off|none|0|[0-9]{1,8}k?)")) {
+            throw new IllegalArgumentException(field + " must be 'auto', 0, or a positive token count (e.g. 16384 or 16k)");
+        }
+        return trimmed;
     }
 
     public ObjectNode stopLocalModel(String modelId) throws IOException {

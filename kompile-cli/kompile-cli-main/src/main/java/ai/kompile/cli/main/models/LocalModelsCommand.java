@@ -10,6 +10,7 @@
 package ai.kompile.cli.main.models;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.sync.PeerModelClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -32,11 +33,11 @@ import java.util.concurrent.Callable;
 public final class LocalModelsCommand implements Callable<Integer> {
 
     @CommandLine.Parameters(index = "0", arity = "0..1", defaultValue = "status",
-            description = "Action: status | list | search | download | start | stop | remove | peers")
+            description = "Action: status | list | search | download | start | stop | remove | config | peers")
     private String action;
 
     @CommandLine.Parameters(index = "1", arity = "0..1",
-            description = "Query (for search), HuggingFace repo id (for download), model id (for start/stop/remove), or peer name (for peers).")
+            description = "Query (for search), HuggingFace repo id (for download), model id (for start/stop/remove/config), or peer name (for peers).")
     private String target;
 
     @CommandLine.Option(names = "--gguf-only", negatable = true, defaultValue = "true",
@@ -62,6 +63,22 @@ public final class LocalModelsCommand implements Callable<Integer> {
     @CommandLine.Option(names = "--via-staging",
             description = "For start: delegate serving to kompile-model-staging on :8090 instead of standalone ServingSubprocessMain.")
     private boolean viaStaging;
+
+    @CommandLine.Option(names = "--max-prefill",
+            description = "For start/config: maxPrefillLength token limit (e.g. 16384, 16k, 0, or 'auto').")
+    private String maxPrefill;
+
+    @CommandLine.Option(names = "--max-kv-cache",
+            description = "For start/config: maxKvCacheLength token limit (e.g. 32768, 32k, 0, or 'auto').")
+    private String maxKvCache;
+
+    @CommandLine.Option(names = "--prefill-chunk",
+            description = "For start/config: prefillChunkSize token limit (e.g. 2048, 1024, 0 for monolithic, or 'auto').")
+    private String prefillChunk;
+
+    @CommandLine.Option(names = "--reset",
+            description = "For config: reset runtime sizing overrides back to hardware+model auto-sizing.")
+    private boolean resetConfig;
 
     @CommandLine.Option(names = "--timeout", defaultValue = "180",
             description = "For start: startup readiness timeout in seconds. Default: ${DEFAULT-VALUE}")
@@ -94,11 +111,16 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 }
                 case "start", "serve" -> {
                     if (target == null || target.isBlank()) {
-                        throw new IllegalArgumentException("Usage: kompile local-models start <model-id> [--port N]");
+                        throw new IllegalArgumentException("Usage: kompile local-models start <model-id> [--port N] [--max-prefill N] [--max-kv-cache N] [--prefill-chunk N]");
                     }
+                    Integer reqPrefill = maxPrefill != null ? LocalModelRuntimeConfig.parseTokenSetting(maxPrefill) : null;
+                    Integer reqKv = maxKvCache != null ? LocalModelRuntimeConfig.parseTokenSetting(maxKvCache) : null;
+                    Integer reqChunk = prefillChunk != null ? LocalModelRuntimeConfig.parseTokenSetting(prefillChunk) : null;
                     yield LocalModelManagerService.startServer(
-                            home, installRoot, target, host, port, viaStaging, timeoutSeconds);
+                            home, installRoot, target, host, port, viaStaging, timeoutSeconds,
+                            reqPrefill, reqKv, reqChunk);
                 }
+                case "config", "sizing" -> handleConfig(home);
                 case "stop" -> {
                     if (target == null || target.isBlank()) {
                         throw new IllegalArgumentException("Usage: kompile local-models stop <model-id>");
@@ -119,7 +141,7 @@ public final class LocalModelsCommand implements Callable<Integer> {
                         : PeerModelClient.discoverAllPeerModels(home);
                 default -> throw new IllegalArgumentException(
                         "Unknown local-models action: " + action
-                                + " (expected: status, list, search, download, start, stop, remove, peers)");
+                                + " (expected: status, list, search, download, start, stop, remove, config, peers)");
             };
 
             if (json) {
@@ -158,6 +180,50 @@ public final class LocalModelsCommand implements Callable<Integer> {
             }
             default -> System.out.println(result.path("message").asText(result.toPrettyString()));
         }
+    }
+
+    private ObjectNode handleConfig(Path home) throws Exception {
+        String modelTarget = (target == null || target.isBlank() || "global".equalsIgnoreCase(target.trim()))
+                ? null : target.trim();
+        boolean hasMutation = resetConfig || maxPrefill != null || maxKvCache != null || prefillChunk != null;
+        int recycled = 0;
+        LocalModelRuntimeConfig updated;
+        if (resetConfig) {
+            updated = LocalModelRuntimeConfig.reset(home, modelTarget);
+            recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
+        } else if (hasMutation) {
+            Integer reqPrefill = maxPrefill != null ? LocalModelRuntimeConfig.parseTokenSetting(maxPrefill) : null;
+            Integer reqKv = maxKvCache != null ? LocalModelRuntimeConfig.parseTokenSetting(maxKvCache) : null;
+            Integer reqChunk = prefillChunk != null ? LocalModelRuntimeConfig.parseTokenSetting(prefillChunk) : null;
+            if (modelTarget == null) {
+                updated = LocalModelRuntimeConfig.updateGlobal(
+                        home, reqPrefill, maxPrefill != null, reqKv, maxKvCache != null, reqChunk, prefillChunk != null);
+            } else {
+                updated = LocalModelRuntimeConfig.updateModel(
+                        home, modelTarget, reqPrefill, maxPrefill != null, reqKv, maxKvCache != null, reqChunk, prefillChunk != null);
+            }
+            recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
+        } else {
+            updated = LocalModelRuntimeConfig.load(home);
+        }
+
+        ObjectNode out = JsonUtils.standardMapper().createObjectNode();
+        out.put("ok", true);
+        out.put("changed", hasMutation);
+        out.put("recycledServers", recycled);
+        out.put("configFile", LocalModelRuntimeConfig.configFile(home).toString());
+        if (modelTarget != null) {
+            out.put("modelId", modelTarget);
+            out.set("effective", updated.resolveForModel(modelTarget).toJson());
+        } else {
+            out.set("effective", updated.defaults().toJson());
+        }
+        out.set("config", updated.toJson());
+        String scope = modelTarget == null ? "global defaults" : "model '" + modelTarget + "'";
+        out.put("message", (hasMutation ? "Updated local runtime sizing for " + scope
+                + (recycled > 0 ? " (recycled " + recycled + " running server(s))." : ".")
+                : "Local runtime sizing (" + scope + "): " + updated.resolveForModel(modelTarget).signature()));
+        return out;
     }
 
     private static String quoteJson(String s) {

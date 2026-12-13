@@ -740,6 +740,12 @@ public class ServingSubprocessMain {
         if (args.maxPrefillLength() != null) {
             opts.put("maxPrefillLength", args.maxPrefillLength());
         }
+        if (args.prefillChunkSize() != null) {
+            opts.put("prefillChunkSize", args.prefillChunkSize());
+        }
+        if (args.autoSizeRuntimeEnvelope() != null) {
+            opts.put("autoSizeRuntimeEnvelope", args.autoSizeRuntimeEnvelope());
+        }
         if (args.continuationEnabled() != null) {
             opts.put("continuationEnabled", args.continuationEnabled());
         }

@@ -103,10 +103,8 @@ class LocalModelManagerServiceTest {
         assertEquals(Boolean.TRUE, launchOptions.get(0).get("prefixCacheEnabled"));
         assertEquals(LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES,
                 launchOptions.get(0).get("prefixCacheMaxBytes"));
-        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH,
-                launchOptions.get(0).get("maxPrefillLength"));
-        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH,
-                launchOptions.get(0).get("maxKvCacheLength"));
+        assertEquals(Boolean.TRUE, launchOptions.get(0).get("autoSizeRuntimeEnvelope"));
+        assertFalse(launchOptions.get(0).containsKey("maxPrefillLength"));
         assertTrue(((Number) launchOptions.get(0).get("idleShutdownMs")).longValue() > 0L);
 
         // Turn 2 (simulating a brand-new web harness CLI process) reuses the exact same warm server.
@@ -115,15 +113,24 @@ class LocalModelManagerServiceTest {
         assertEquals(first, second);
         assertEquals(1, launches.get(), "second turn must reuse the warm serving subprocess");
 
+        // Persisting a sizing override for this model automatically restarts the warm server!
+        LocalModelRuntimeConfig.updateModel(home, "Qwen2.5-0.5B-Instruct", 16384, true, 24576, true, 2048, true);
+        URI resized = LocalModelManagerService.ensureWarmServer(home, turn2, 60);
+        assertNotEquals(first, resized);
+        assertEquals(2, launches.get(), "config override change must recycle warm server");
+        assertEquals(16384, launchOptions.get(1).get("maxPrefillLength"));
+        assertEquals(24576, launchOptions.get(1).get("maxKvCacheLength"));
+        assertEquals(2048, launchOptions.get(1).get("prefillChunkSize"));
+
         // Null/blank model defaults to DEFAULT_MODEL and also resolves the warm server.
         URI defaultResolved = LocalModelManagerService.resolveRunningEndpoint(home, (String) null);
-        assertEquals(first, defaultResolved);
+        assertEquals(resized, defaultResolved);
 
         // Switching to a different model launches a replacement and updates servers.json.
         ChatConfig modelB = new ChatConfig("kompile-local", null, "Qwen2.5-1.5B-Instruct", null);
         URI third = LocalModelManagerService.ensureWarmServer(home, modelB, 60);
-        assertNotEquals(first, third);
-        assertEquals(2, launches.get());
+        assertNotEquals(resized, third);
+        assertEquals(3, launches.get());
         List<LocalModelManagerService.RunningServer> recorded = LocalModelManagerService.loadAndPruneServers(home);
         assertEquals(1, recorded.size(), "auto-managed capacity=1 must evict prior auto model entry");
         assertEquals("Qwen2.5-1.5B-Instruct", recorded.get(0).modelId());
@@ -157,10 +164,8 @@ class LocalModelManagerServiceTest {
         assertFalse(first.path("alreadyRunning").asBoolean(false));
         assertEquals(1, launches.get());
         assertEquals(Boolean.TRUE, launchOptions.get(0).get("prefixCacheEnabled"));
-        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH,
-                launchOptions.get(0).get("maxPrefillLength"));
-        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH,
-                launchOptions.get(0).get("maxKvCacheLength"));
+        assertEquals(Boolean.TRUE, launchOptions.get(0).get("autoSizeRuntimeEnvelope"));
+        assertFalse(launchOptions.get(0).containsKey("maxPrefillLength"));
 
         var second = LocalModelManagerService.startServer(
                 home, tempDir, "Qwen2.5-0.5B-Instruct", "127.0.0.1", null, false, 60);

@@ -394,6 +394,10 @@ public class ChatCommandRouter {
                 handleAutoCompact(rest);
                 return true;
 
+            case "/local-runtime":
+                handleLocalRuntime(rest);
+                return true;
+
             case "/rag":
                 if (localMode) {
                     System.out.println(renderer.dim("RAG is not available in local mode. "
@@ -4231,7 +4235,23 @@ public class ChatCommandRouter {
         ChatCompleter.printAbove(renderer.dim("  overrides: context="
                 + tokenSetting(config.getContextWindowTokens()) + ", output="
                 + tokenSetting(config.getMaxOutputTokens()) + ", reserve="
-                + tokenSetting(config.getCompactionReserveTokens())));
+                + tokenSetting(config.getCompactionReserveTokens()) + ", local-mode="
+                + config.getLocalCompactionMode()));
+    }
+
+    private void handleLocalRuntime(String arguments) {
+        ChatConfig config = repl.getChatConfig();
+        Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+        ai.kompile.cli.main.models.LocalRuntimeSettings.Outcome outcome =
+                ai.kompile.cli.main.models.LocalRuntimeSettings.execute(home, config, arguments, true);
+        if (outcome.changed() && agenticLoop != null) {
+            agenticLoop.invalidateLocalContextCache();
+            agenticLoop.refreshCompactionPolicy();
+        }
+        String text = outcome.message();
+        for (String line : text.split("\n", -1)) {
+            ChatCompleter.printAbove(outcome.ok() ? renderer.dim("  " + line) : renderer.red("  " + line));
+        }
     }
 
     private String tokenSetting(int value) {

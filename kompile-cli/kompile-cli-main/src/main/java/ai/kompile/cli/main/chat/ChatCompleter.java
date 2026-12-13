@@ -90,6 +90,7 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/recover", "Recover conversation journal: reload from disk, fork to new session, or status");
         COMMANDS.put("/compact", "Summarize context; /compact reviewed prepares explicit scope retirement");
         COMMANDS.put("/auto-compact", "Configure automatic model-aware compaction");
+        COMMANDS.put("/local-runtime", "Show or override local model prefill/KV/chunk sizing (auto by default)");
         COMMANDS.put("/memory", "Show, search or compact memory");
         COMMANDS.put("/gc", "Garbage-collect stores: report/run/chats/purge/memory/pin/unpin/restore");
         COMMANDS.put("/blob-store", "Configure, sync, search, read, restore, or serve remote archive/transcript blob stores");
@@ -488,7 +489,15 @@ public class ChatCompleter implements Completer {
                 new String[]{"threshold", "Set trigger percentage"},
                 new String[]{"reserve", "Set reserved input headroom"},
                 new String[]{"context", "Override context window"},
-                new String[]{"output", "Override max output tokens"}
+                new String[]{"output", "Override max output tokens"},
+                new String[]{"local-mode", "Set local compaction mode: tiered (default) or fast"}
+        ));
+        SUB_ARGS.put("/local-runtime", List.of(
+                new String[]{"status", "Show declared context and active/configured prefill, KV, and chunk limits"},
+                new String[]{"prefill", "Override maxPrefillLength (<tokens|auto|0> [global])"},
+                new String[]{"kv", "Override maxKvCacheLength (<tokens|auto|0> [global])"},
+                new String[]{"chunk", "Override prefillChunkSize (<tokens|auto|0> [global])"},
+                new String[]{"reset", "Reset overrides back to hardware+model auto-sizing ([global])"}
         ));
         SUB_ARGS.put("/model", List.of(
                 new String[]{"status", "Show the active model and failover state"},

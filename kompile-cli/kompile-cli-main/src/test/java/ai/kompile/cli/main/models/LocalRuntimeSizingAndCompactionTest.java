@@ -1,0 +1,179 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ */
+package ai.kompile.cli.main.models;
+
+import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.agent.AgenticChatLoop;
+import ai.kompile.cli.main.chat.config.AutoCompactSettings;
+import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.DirectLlmClient;
+import ai.kompile.cli.main.chat.config.ModelContextResolver;
+import ai.kompile.cli.main.chat.render.ConversationSummarizer;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Unit tests for persisted local runtime sizing config, {@code /local-runtime} command handling,
+ * serving-truth context window resolution, rejection ceiling learning, local compaction modes,
+ * bounded-chunk transcript partitioning, and adaptive tight-window tool trimming.
+ */
+class LocalRuntimeSizingAndCompactionTest {
+
+    private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+
+    @Test
+    void runtimeConfigPersistsGlobalAndPerModelOverridesWithPrecedence(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("kompile-home");
+
+        assertTrue(LocalModelRuntimeConfig.load(home).defaults().isAllAuto());
+        assertNull(LocalModelRuntimeConfig.parseTokenSetting("auto"));
+        assertEquals(0, LocalModelRuntimeConfig.parseTokenSetting("0"));
+        assertEquals(16384, LocalModelRuntimeConfig.parseTokenSetting("16k"));
+        assertEquals(12288, LocalModelRuntimeConfig.parseTokenSetting("12288"));
+        assertThrows(IllegalArgumentException.class, () -> LocalModelRuntimeConfig.parseTokenSetting("-5"));
+
+        LocalModelRuntimeConfig.updateGlobal(home, 8192, true, 16384, true, 2048, true);
+        LocalModelRuntimeConfig.updateModel(home, "Qwen/Qwen3.5-9B", 24576, true, null, false, null, false);
+
+        LocalModelRuntimeConfig loaded = LocalModelRuntimeConfig.load(home);
+        var modelEff = loaded.resolveForModel("Qwen/Qwen3.5-9B");
+        assertEquals(24576, modelEff.maxPrefillLength(), "per-model prefill wins over global");
+        assertEquals(16384, modelEff.maxKvCacheLength(), "unset per-model kv inherits global");
+        assertEquals(2048, modelEff.prefillChunkSize(), "unset per-model chunk inherits global");
+
+        var otherEff = loaded.resolveForModel("other-model");
+        assertEquals(8192, otherEff.maxPrefillLength());
+        assertEquals(16384, otherEff.maxKvCacheLength());
+
+        LocalModelRuntimeConfig.reset(home, "Qwen/Qwen3.5-9B");
+        assertEquals(8192, LocalModelRuntimeConfig.load(home).resolveForModel("Qwen/Qwen3.5-9B").maxPrefillLength());
+    }
+
+    @Test
+    void localRuntimeSettingsCommandHandlesStatusMutationsResetAndPermissions(@TempDir Path tempDir) {
+        Path home = tempDir.resolve("kompile-home");
+        ChatConfig cfg = new ChatConfig("kompile-local", null, "Qwen3.5-9B", null);
+
+        var status = LocalRuntimeSettings.execute(home, cfg, "", false);
+        assertTrue(status.ok());
+        assertFalse(status.changed());
+        assertTrue(status.message().contains("prefill=auto"));
+
+        var denied = LocalRuntimeSettings.execute(home, cfg, "prefill 16k", false);
+        assertFalse(denied.ok());
+        assertFalse(denied.changed());
+
+        var updated = LocalRuntimeSettings.execute(home, cfg, "prefill 16k", true);
+        assertTrue(updated.ok());
+        assertTrue(updated.changed());
+        assertEquals(16384, LocalModelRuntimeConfig.load(home).resolveForModel("Qwen3.5-9B").maxPrefillLength());
+
+        var chunked = LocalRuntimeSettings.execute(home, cfg, "chunk 2048", true);
+        assertTrue(chunked.ok());
+        assertEquals(2048, LocalModelRuntimeConfig.load(home).resolveForModel("Qwen3.5-9B").prefillChunkSize());
+
+        var reset = LocalRuntimeSettings.execute(home, cfg, "reset", true);
+        assertTrue(reset.ok());
+        assertTrue(LocalModelRuntimeConfig.load(home).resolveForModel("Qwen3.5-9B").isAllAuto());
+    }
+
+    @Test
+    void modelContextResolverEnforcesMaxPrefillCeilingOverDeclaredContext() {
+        ObjectNode statusJson = MAPPER.createObjectNode()
+                .put("loaded", true)
+                .put("modelId", "Qwen3.5-9B")
+                .put("declaredContextLength", 262144)
+                .put("maxContextLength", 32768)
+                .put("maxPrefillLength", 28672)
+                .put("maxKvCacheLength", 32768)
+                .put("prefillChunkSize", 2048)
+                .put("sizingMode", "auto");
+        ModelContextResolver resolver = new ModelContextResolver(uri -> Optional.of(statusJson));
+        ChatConfig cfg = new ChatConfig("kompile-local", null, "Qwen3.5-9B", "http://127.0.0.1:18091");
+
+        int resolved = resolver.resolveContextWindow(cfg, null);
+        assertEquals(28672, resolved,
+                "Compaction must budget against enforced maxPrefillLength, never raw 262K declared context");
+    }
+
+    @Test
+    void directLlmClientParsesReportedRejectionCeilings() {
+        assertEquals(4096L, DirectLlmClient.parseReportedContextCeiling(
+                "[Error: error: Prompt length 7952 exceeds maxPrefillLength=4096; fixed-buffer prefill cannot truncate input]"));
+        assertEquals(8192L, DirectLlmClient.parseReportedContextCeiling(
+                "Prompt length 9001 exhausts the model context window 8192"));
+        assertEquals(16383L, DirectLlmClient.parseReportedContextCeiling(
+                "Prompt token count 16500 leaves no room for generation within maxKvCacheLength=16384"));
+        assertEquals(0L, DirectLlmClient.parseReportedContextCeiling("connection refused"));
+    }
+
+    @Test
+    void autoCompactSettingsSupportsLocalCompactionModes() {
+        ChatConfig cfg = new ChatConfig("kompile-local", null, "Qwen3.5-9B", null);
+        assertEquals(ChatConfig.LOCAL_COMPACTION_MODE_TIERED, cfg.getLocalCompactionMode());
+
+        assertTrue(AutoCompactSettings.apply(cfg, "local-mode fast"));
+        assertEquals(ChatConfig.LOCAL_COMPACTION_MODE_FAST, cfg.getLocalCompactionMode());
+
+        assertTrue(AutoCompactSettings.apply(cfg, "local-mode tiered"));
+        assertEquals(ChatConfig.LOCAL_COMPACTION_MODE_TIERED, cfg.getLocalCompactionMode());
+
+        assertThrows(IllegalArgumentException.class, () -> AutoCompactSettings.apply(cfg, "local-mode bogus"));
+    }
+
+    @Test
+    void conversationSummarizerPartitionsOversizedTranscriptWithinBudget() {
+        StringBuilder big = new StringBuilder();
+        for (int i = 0; i < 60; i++) {
+            big.append("[USER]\nMessage #").append(i).append(" ").append("x".repeat(250)).append("\n\n");
+        }
+        List<String> chunks = ConversationSummarizer.partitionTranscript(big.toString(), 2000, 4);
+        assertFalse(chunks.isEmpty());
+        assertTrue(chunks.size() <= 4, "Chunk count must stay bounded");
+        for (String chunk : chunks) {
+            assertTrue(chunk.length() <= 2000, "Every chunk must fit within maxChunkChars, got " + chunk.length());
+        }
+        assertTrue(chunks.get(chunks.size() - 1).contains("Message #59"),
+                "Final chunk must retain the most recent transcript tail");
+    }
+
+    @Test
+    void tightLocalWindowCompactsVerboseToolDescriptionsWhilePreservingSchema() {
+        ArrayNode tools = MAPPER.createArrayNode();
+        ObjectNode tool = tools.addObject();
+        tool.put("name", "read_file");
+        tool.put("description", "Read file contents from disk with full line numbers and byte limits. "
+                + "This extra verbose documentation sentence explains many secondary details that bloat small local prompts.");
+        ObjectNode schema = tool.putObject("input_schema");
+        schema.put("type", "object");
+        schema.putArray("required").add("file_path");
+        ObjectNode props = schema.putObject("properties");
+        ObjectNode fp = props.putObject("file_path");
+        fp.put("type", "string");
+        fp.put("description", "Absolute path to the file to read from disk, including all parent directories and extension.");
+
+        ArrayNode compacted = AgenticChatLoop.compactToolDefinitionsForTightWindow(tools, 100, 50);
+        assertEquals("read_file", compacted.get(0).path("name").asText());
+        assertTrue(compacted.get(0).path("description").asText().length() <= 100);
+        assertEquals("string", compacted.get(0).path("input_schema").path("properties").path("file_path").path("type").asText());
+        assertEquals("file_path", compacted.get(0).path("input_schema").path("required").get(0).asText());
+        assertTrue(compacted.get(0).path("input_schema").path("properties").path("file_path").path("description").asText().length() <= 50);
+    }
+}

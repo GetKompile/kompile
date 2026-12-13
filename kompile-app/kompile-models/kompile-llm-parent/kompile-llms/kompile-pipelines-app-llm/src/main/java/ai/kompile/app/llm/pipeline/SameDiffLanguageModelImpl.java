@@ -33,7 +33,9 @@ import org.eclipse.deeplearning4j.llm.generation.ChatGenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.GenerationRuntimeBudget;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.nd4j.ggml.format.GGMLMetadata;
 import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults;
 import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults.GenerationMode;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
@@ -331,6 +333,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     public int getMaxContextLength() {
         LoadedModel current = this.loaded;
         return current == null ? 0 : current.backend.contextWindow();
+    }
+
+    /**
+     * Resolved hardware- and model-aware runtime sizing envelope for the loaded model, or
+     * {@code null} when nothing is loaded or the backend does not expose an envelope.
+     */
+    public GenerationRuntimeBudget.RuntimeEnvelope getRuntimeEnvelope() {
+        LoadedModel current = this.loaded;
+        return current == null ? null : current.backend.runtimeEnvelope();
     }
 
     /**
@@ -1199,8 +1210,14 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                     Path.of(path).toFile(),
                                     ConversionOptions.forInference(),
                                     Nd4j.getAffinityManager().getDeviceDescriptor(executionDevice));
+                    long modelBytes = 0L;
+                    try {
+                        modelBytes = Files.size(Path.of(path));
+                    } catch (IOException ignored) {
+                        // optional size metadata
+                    }
                     metadataByPath.put(path, generationMetadata(
-                            imported.getMetadata().getTokenizerInfo()));
+                            imported.getMetadata(), modelBytes));
                     return imported.getModel();
                 } catch (Exception failure) {
                     throw new IOException("Failed to import GGUF decoder: " + path, failure);
@@ -1216,7 +1233,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     }
 
     static GenerationPipeline.ModelMetadata generationMetadata(
-            org.nd4j.ggml.format.GGMLMetadata.TokenizerInfo tokenizerInfo) {
+            GGMLMetadata.TokenizerInfo tokenizerInfo) {
         if (tokenizerInfo == null) {
             return GenerationPipeline.ModelMetadata.empty();
         }
@@ -1230,6 +1247,59 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 tokenizerInfo.getChatTemplate(),
                 stopTokenIds,
                 Set.of());
+    }
+
+    static GenerationPipeline.ModelMetadata generationMetadata(
+            GGMLMetadata metadata, long modelBytes) {
+        if (metadata == null) {
+            return GenerationPipeline.ModelMetadata.empty();
+        }
+        GenerationPipeline.ModelMetadata base = generationMetadata(metadata.getTokenizerInfo());
+        int headDim = metadata.getAttentionKeyLength() > 0
+                ? metadata.getAttentionKeyLength()
+                : (metadata.getAttentionValueLength() > 0
+                        ? metadata.getAttentionValueLength()
+                        : (metadata.getNumAttentionHeads() > 0 && metadata.getHiddenSize() > 0
+                                ? metadata.getHiddenSize() / metadata.getNumAttentionHeads()
+                                : 0));
+        int attentionLayers = countAttentionLayers(metadata);
+        return base.withGeometry(
+                metadata.getContextLength(),
+                metadata.getNumLayers(),
+                attentionLayers,
+                metadata.getHiddenSize(),
+                metadata.getNumKVHeads(),
+                headDim,
+                modelBytes,
+                0);
+    }
+
+    private static int countAttentionLayers(GGMLMetadata metadata) {
+        if (metadata == null) {
+            return 0;
+        }
+        List<Integer> kvPerLayer = metadata.getKvHeadsPerLayer();
+        if (kvPerLayer != null && !kvPerLayer.isEmpty()) {
+            int count = 0;
+            for (Integer h : kvPerLayer) {
+                if (h != null && h > 0) count++;
+            }
+            if (count > 0) return count;
+        }
+        List<String> layerTypes = metadata.getLayerTypes();
+        if (layerTypes != null && !layerTypes.isEmpty()) {
+            int count = 0;
+            for (String t : layerTypes) {
+                if (t != null && t.toLowerCase(java.util.Locale.ROOT).contains("full_attention")) {
+                    count++;
+                }
+            }
+            if (count > 0) return count;
+        }
+        if (metadata.getFullAttentionInterval() > 1 && metadata.getNumLayers() > 0) {
+            return Math.max(1, metadata.getNumLayers() / metadata.getFullAttentionInterval());
+        }
+        return metadata.getNumLayers();
     }
 
     static int validateContinuationChunkTokens(int chunkTokens) {
@@ -1282,27 +1352,52 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 CONTINUATION_CHUNK_TOKENS_DEFAULT));
                 KvCacheStrategy kvCacheStrategy = kvCacheStrategyOpt(opts);
                 PrefixCacheOptions prefixCache = prefixCacheOptions(opts, kvCacheStrategy);
-                GenerationPipelineConfig pipelineConfig = GenerationPipelineConfig.builder()
-                        .decoderPath(modelFile.toString())
-                        .tokenizer(tokenizer)
-                        .samplingConfig(samplingBuilder.build())
-                        .additionalStopTokenIds(additionalStopTokenIdsOpt(opts))
-                        .maxNewTokens(maxNewTokens)
-                        .maxPrefillLength(maxPrefillLength)
-                        .maxKvCacheLength(intOpt(opts, "maxKvCacheLength", 0))
-                        .kvCacheStrategy(kvCacheStrategy)
-                        .prefixCacheEnabled(prefixCache.enabled())
-                        .prefixCacheMaxBytes(prefixCache.maxBytes())
-                        .prefixCacheBlockSize(prefixCache.blockSize())
-                        .graphOptimizerEnabled(booleanOpt(opts, "graphOptimizerEnabled", true))
-                        .dspEnabled(booleanOpt(opts, "dspEnabled", true))
-                        .prefillLastPositionLogitsEnabled(prefillLastPositionLogitsEnabled(opts))
-                        .modelLoader(directGgufModelLoader(modelFile, executionDevice))
-                        .chatTemplate(effectiveChatTemplate)
-                        .toolDefinitionFormat(toolDefinitionFormatOpt(opts))
-                        .toolCallFormat(toolCallFormatOpt(opts))
-                        .build();
+                int maxKvCacheLength = intOpt(opts, "maxKvCacheLength", 0);
+                int prefillChunkSize = intOpt(opts, "prefillChunkSize", 0);
+                boolean autoSizeRuntimeEnvelope = booleanOpt(
+                        opts, "autoSizeRuntimeEnvelope", false);
+                int declaredContextHint = LocalModelMetadata.readContextLength(modelFile);
+                long fileBytesHint = 0L;
+                try {
+                    if (Files.isRegularFile(modelFile)) {
+                        fileBytesHint = Files.size(modelFile);
+                    }
+                } catch (IOException ignored) {
+                    // best effort
+                }
+                GenerationPipelineConfig.GenerationPipelineConfigBuilder pipelineConfigBuilder =
+                        GenerationPipelineConfig.builder()
+                                .decoderPath(modelFile.toString())
+                                .tokenizer(tokenizer)
+                                .samplingConfig(samplingBuilder.build())
+                                .additionalStopTokenIds(additionalStopTokenIdsOpt(opts))
+                                .maxNewTokens(maxNewTokens)
+                                .maxPrefillLength(maxPrefillLength)
+                                .maxKvCacheLength(maxKvCacheLength)
+                                .prefillChunkSize(prefillChunkSize)
+                                .autoSizeRuntimeEnvelope(autoSizeRuntimeEnvelope)
+                                .kvCacheStrategy(kvCacheStrategy)
+                                .prefixCacheEnabled(prefixCache.enabled())
+                                .prefixCacheMaxBytes(prefixCache.maxBytes())
+                                .prefixCacheBlockSize(prefixCache.blockSize())
+                                .graphOptimizerEnabled(booleanOpt(opts, "graphOptimizerEnabled", true))
+                                .dspEnabled(booleanOpt(opts, "dspEnabled", true))
+                                .prefillLastPositionLogitsEnabled(prefillLastPositionLogitsEnabled(opts))
+                                .modelLoader(directGgufModelLoader(modelFile, executionDevice))
+                                .chatTemplate(effectiveChatTemplate)
+                                .toolDefinitionFormat(toolDefinitionFormatOpt(opts))
+                                .toolCallFormat(toolCallFormatOpt(opts));
+                if (declaredContextHint > 0 || fileBytesHint > 0) {
+                    pipelineConfigBuilder.modelMetadata(
+                            GenerationPipeline.ModelMetadata.empty().withGeometry(
+                                    declaredContextHint, 0, 0, 0L, 0, 0, fileBytesHint, 0));
+                }
+                GenerationPipelineConfig pipelineConfig = pipelineConfigBuilder.build();
                 GenerationPipeline pipeline = GenerationPipeline.create(pipelineConfig);
+                GenerationRuntimeBudget.RuntimeEnvelope resolvedEnvelope = pipeline.getRuntimeEnvelope();
+                int effectiveMaxPrefill = pipeline.getEffectiveMaxPrefillLength();
+                int effectiveMaxKv = pipeline.getEffectiveMaxKvCacheLength();
+                int effectivePrefillChunk = pipeline.getEffectivePrefillChunkSize();
                 logger.info(
                         "Loaded model '{}' with GenerationPipeline "
                                 + "(KV={}, DSP={}, maxNewTokens={}, chatTemplate={}, "
@@ -1341,12 +1436,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 // one decode plan, frozen at the configured length and reused in place (LRU-of-one
                 // in cachedFixedBufferState). Multi-call harnesses and serving loops almost always
                 // want the latter.
-                if (pipelineConfig.getMaxPrefillLength() > 0) {
-                    logger.info("Plan reuse for '{}': FIXED-BUFFER path active (maxPrefillLength={}, "
-                                    + "maxKvLen={}) — prefill+decode DSP plans are frozen once and reused "
-                                    + "in place across calls (LRU-of-one retained state)",
-                            modelId, pipelineConfig.getMaxPrefillLength(),
-                            pipelineConfig.getMaxKvCacheLength());
+                if (effectiveMaxPrefill > 0) {
+                    logger.info("Plan reuse for '{}': {}FIXED-BUFFER path active (maxPrefillLength={}, "
+                                    + "maxKvLen={}, prefillChunkSize={}, envelope={})",
+                            modelId,
+                            effectivePrefillChunk > 0 ? "CHUNKED " : "",
+                            effectiveMaxPrefill,
+                            effectiveMaxKv,
+                            effectivePrefillChunk,
+                            resolvedEnvelope != null ? resolvedEnvelope.getSummary() : "n/a");
                 } else {
                     logger.warn("Plan reuse for '{}': DISABLED (maxPrefillLength=0) — every call with a "
                                     + "different prompt length tears down and rebuilds/re-warms the DSP "
@@ -1891,6 +1989,11 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             return 0;
         }
 
+        /** Resolved hardware- and model-aware runtime sizing envelope, or null if unsupported. */
+        default GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope() {
+            return null;
+        }
+
         void close() throws Exception;
     }
 
@@ -1918,6 +2021,23 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         Map<String, Object> prefixCacheStats() {
             var pool = pipeline != null ? pipeline.getPrefixBlockPool() : null;
             return pool != null ? pool.toStatsMap() : Map.of("enabled", false);
+        }
+
+        @Override
+        public int contextWindow() {
+            if (pipeline == null) {
+                return 0;
+            }
+            GenerationRuntimeBudget.RuntimeEnvelope env = pipeline.getRuntimeEnvelope();
+            if (env != null && env.effectiveInputCeiling() > 0) {
+                return env.effectiveInputCeiling();
+            }
+            return pipeline.getDeclaredContextLength();
+        }
+
+        @Override
+        public GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope() {
+            return pipeline == null ? null : pipeline.getRuntimeEnvelope();
         }
         private final int continuationChunkTokens;
         private final SamplingConfig thinkingSampling;

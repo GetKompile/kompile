@@ -20,7 +20,7 @@ public final class ChatCommandCatalog {
             "dashboard-summary", "dashboard-tools", "dashboard-judge", "dashboard-tests", "dashboard-disk",
             "dashboard-messages", "dashboard-crawl",
             "dashboard-graph", "dashboard-tokens", "dashboard-tasks", "dashboard-processes", "dashboard-timeline", "timeline",
-            "restart", "reset", "reset-all", "recover", "compact", "auto-compact", "rag", "agents", "local-agents",
+            "restart", "reset", "reset-all", "recover", "compact", "auto-compact", "local-runtime", "rag", "agents", "local-agents",
             "agent", "local-agent", "config", "sessions", "ask", "agent-chat", "crawl", "conversations",
             "transcript", "copy", "memory", "recall", "reminder", "reminder-global", "gc", "blob-store",
             "sources", "source", "migrate", "integrations", "integration", "extension", "extensions", "plugin", "plugins",
@@ -46,7 +46,7 @@ public final class ChatCommandCatalog {
      * title, memory, saved auto-compaction settings, gc, the configured MCP servers, the run's agent,
      * planning mode, and the judge grammar under its /enforce and /enforcer names.
      */
-    private static final Set<String> MAINTENANCE = Set.of("title", "memory", "auto-compact", "gc", "blob-store",
+    private static final Set<String> MAINTENANCE = Set.of("title", "memory", "auto-compact", "local-runtime", "gc", "blob-store",
             "sources", "source", "integrations", "integration", "extension", "extensions", "plugin", "plugins", "mcp",
             "agent", "local-agent", "mode", "enforce", "enforcer");
     /**

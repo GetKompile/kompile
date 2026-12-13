@@ -1200,6 +1200,8 @@ public final class KompileLocalServingBootstrap {
         putOptionalString(root, options, "kvCacheType");
         putOptionalInteger(root, options, "maxKvCacheLength");
         putOptionalInteger(root, options, "maxPrefillLength");
+        putOptionalInteger(root, options, "prefillChunkSize");
+        putOptionalBoolean(root, options, "autoSizeRuntimeEnvelope");
         putOptionalBoolean(root, options, "continuationEnabled");
         putOptionalInteger(root, options, "continuationChunkTokens");
         putOptionalBoolean(root, options, "prefixCacheEnabled");

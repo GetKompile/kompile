@@ -12,7 +12,8 @@ public final class AutoCompactSettings {
     public static final String USAGE = """
             Usage: /auto-compact status|on|off
                    /auto-compact threshold <50%-95%>
-                   /auto-compact reserve|context|output <tokens|auto>""";
+                   /auto-compact reserve|context|output <tokens|auto>
+                   /auto-compact local-mode tiered|fast""";
 
     /** Whether {@code arguments} only reads the settings (blank or {@code status}). */
     public static boolean isStatus(String arguments) {
@@ -34,9 +35,23 @@ public final class AutoCompactSettings {
             case "reserve" -> config.setCompactionReserveTokens(parseTokens(value));
             case "context" -> config.setContextWindowTokens(parseTokens(value));
             case "output" -> config.setMaxOutputTokens(parseTokens(value));
+            case "local-mode", "localmode", "mode" -> config.setLocalCompactionMode(parseLocalMode(value));
             default -> { return false; }
         }
         return true;
+    }
+
+    /** Parse {@code tiered} (default) or {@code fast} local compaction mode. */
+    public static String parseLocalMode(String value) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("local-mode must be 'tiered' or 'fast'");
+        }
+        String normalized = value.strip().toLowerCase(Locale.ROOT);
+        if (ChatConfig.LOCAL_COMPACTION_MODE_TIERED.equals(normalized)
+                || ChatConfig.LOCAL_COMPACTION_MODE_FAST.equals(normalized)) {
+            return normalized;
+        }
+        throw new IllegalArgumentException("local-mode must be 'tiered' or 'fast'");
     }
 
     /** A threshold as a fraction: "80%", "80" and "0.8" are the same; 50%-95% only. */

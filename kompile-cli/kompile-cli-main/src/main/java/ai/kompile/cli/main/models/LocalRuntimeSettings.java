@@ -1,0 +1,202 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ */
+package ai.kompile.cli.main.models;
+
+import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.KompileLocalModels;
+import ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+
+/**
+ * Shared {@code /local-runtime} grammar and status formatter used by both the terminal chat
+ * router and the web chat maintenance commands.
+ */
+public final class LocalRuntimeSettings {
+
+    public static final String USAGE = """
+            Usage: /local-runtime [status]
+                   /local-runtime prefill <tokens|auto|0> [global]
+                   /local-runtime kv <tokens|auto|0> [global]
+                   /local-runtime chunk <tokens|auto|0> [global]
+                   /local-runtime reset [global]""";
+
+    public record Outcome(boolean ok, boolean changed, String message, int recycledServers) { }
+
+    private LocalRuntimeSettings() {
+    }
+
+    public static boolean isStatus(String arguments) {
+        String trimmed = arguments == null ? "" : arguments.strip();
+        return trimmed.isEmpty() || "status".equalsIgnoreCase(trimmed);
+    }
+
+    /**
+     * Execute a {@code /local-runtime} command against {@code kompileHome}.
+     *
+     * @param kompileHome   Kompile home directory holding {@code local-models/config.json}
+     * @param config        active chat config (may be null)
+     * @param arguments     arguments after {@code /local-runtime}
+     * @param allowMutate   whether mutations are permitted (web management permission)
+     */
+    public static Outcome execute(
+            Path kompileHome, ChatConfig config, String arguments, boolean allowMutate) {
+        String modelId = activeLocalModel(config);
+        String baseUrl = activeLocalBaseUrl(kompileHome, config, modelId);
+
+        if (isStatus(arguments)) {
+            return new Outcome(true, false, formatStatus(kompileHome, modelId, baseUrl, config), 0);
+        }
+        if (!allowMutate) {
+            return new Outcome(false, false,
+                    "Changing local runtime sizing needs management permission in this chat; "
+                            + "bare /local-runtime shows the active limits. Nothing was changed.", 0);
+        }
+
+        String[] parts = arguments.strip().split("\\s+");
+        String verb = parts[0].toLowerCase(Locale.ROOT);
+        try {
+            if ("reset".equals(verb)) {
+                boolean isGlobal = parts.length > 1 && "global".equalsIgnoreCase(parts[1]);
+                String targetModel = (isGlobal || modelId == null || modelId.isBlank()) ? null : modelId;
+                LocalModelRuntimeConfig.reset(kompileHome, targetModel);
+                int recycled = LocalModelManagerService.recycleServersForConfigChange(kompileHome, targetModel);
+                String scope = targetModel == null ? "global defaults" : "model '" + targetModel + "'";
+                String note = "Reset local runtime sizing for " + scope + " to auto."
+                        + (recycled > 0 ? " Recycled " + recycled + " running local server(s); next turn will start with auto-sizing." : "");
+                return new Outcome(true, true, note + "\n\n" + formatStatus(kompileHome, modelId, null, config), recycled);
+            }
+
+            if (parts.length < 2) {
+                return new Outcome(false, false, USAGE, 0);
+            }
+            Integer parsed = LocalModelRuntimeConfig.parseTokenSetting(parts[1]);
+            boolean isGlobal = (parts.length >= 3 && "global".equalsIgnoreCase(parts[2]))
+                    || modelId == null || modelId.isBlank();
+            String targetModel = isGlobal ? null : modelId;
+
+            switch (verb) {
+                case "prefill", "max-prefill" -> {
+                    if (isGlobal) {
+                        LocalModelRuntimeConfig.updateGlobal(kompileHome, parsed, true, null, false, null, false);
+                    } else {
+                        LocalModelRuntimeConfig.updateModel(kompileHome, targetModel, parsed, true, null, false, null, false);
+                    }
+                }
+                case "kv", "max-kv", "max-kv-cache" -> {
+                    if (isGlobal) {
+                        LocalModelRuntimeConfig.updateGlobal(kompileHome, null, false, parsed, true, null, false);
+                    } else {
+                        LocalModelRuntimeConfig.updateModel(kompileHome, targetModel, null, false, parsed, true, null, false);
+                    }
+                }
+                case "chunk", "prefill-chunk" -> {
+                    if (isGlobal) {
+                        LocalModelRuntimeConfig.updateGlobal(kompileHome, null, false, null, false, parsed, true);
+                    } else {
+                        LocalModelRuntimeConfig.updateModel(kompileHome, targetModel, null, false, null, false, parsed, true);
+                    }
+                }
+                default -> {
+                    return new Outcome(false, false, USAGE, 0);
+                }
+            }
+            int recycled = LocalModelManagerService.recycleServersForConfigChange(kompileHome, targetModel);
+            String scope = targetModel == null ? "global defaults" : "model '" + targetModel + "'";
+            String valueLabel = formatTokenSetting(parsed);
+            String note = "Updated local runtime " + verb + "=" + valueLabel + " for " + scope + "."
+                    + (recycled > 0 ? " Recycled " + recycled + " running local server(s); next turn will start with the updated limits." : "");
+            return new Outcome(true, true, note + "\n\n" + formatStatus(kompileHome, modelId, null, config), recycled);
+        } catch (IllegalArgumentException | IOException e) {
+            return new Outcome(false, false, "Could not update local runtime settings: " + e.getMessage() + "\n" + USAGE, 0);
+        }
+    }
+
+    public static String formatStatus(Path kompileHome, String modelId, String baseUrl, ChatConfig config) {
+        LocalModelRuntimeConfig persisted = LocalModelRuntimeConfig.load(kompileHome);
+        LocalModelRuntimeConfig.RuntimeOverrides effective = persisted.resolveForModel(modelId);
+        Optional<LocalRunnerMetadataProber.KompileStatusMetadata> live =
+                (baseUrl != null && !baseUrl.isBlank())
+                        ? LocalRunnerMetadataProber.probeKompileStatus(baseUrl)
+                        : Optional.empty();
+        int declaredCtx = live.map(LocalRunnerMetadataProber.KompileStatusMetadata::declaredContextLength).orElse(0);
+        if (declaredCtx <= 0 && modelId != null && !modelId.isBlank()) {
+            declaredCtx = KompileLocalModels.localContextLength(modelId);
+        }
+
+        Map<String, String> rows = new LinkedHashMap<>();
+        rows.put("Active model", modelId == null || modelId.isBlank() ? "(none — global defaults)" : modelId);
+        rows.put("Declared context", declaredCtx > 0 ? String.format(Locale.ROOT, "%,d tokens", declaredCtx) : "unknown");
+        if (live.isPresent()) {
+            LocalRunnerMetadataProber.KompileStatusMetadata st = live.get();
+            rows.put("Serving status", "running @ " + baseUrl + (st.sizingMode().isBlank() ? "" : " (" + st.sizingMode() + ")"));
+            rows.put("Active max prefill", st.maxPrefillLength() > 0 ? String.format(Locale.ROOT, "%,d tokens", st.maxPrefillLength()) : "variable");
+            rows.put("Active max KV cache", st.maxKvCacheLength() > 0 ? String.format(Locale.ROOT, "%,d tokens", st.maxKvCacheLength()) : "variable");
+            rows.put("Active prefill chunk", st.prefillChunkSize() > 0 ? String.format(Locale.ROOT, "%,d tokens", st.prefillChunkSize()) : "monolithic");
+            if (!st.runtimeSizingSummary().isBlank()) {
+                rows.put("Sizing summary", st.runtimeSizingSummary());
+            }
+        } else {
+            rows.put("Serving status", "not currently running (will auto-size on next local turn)");
+        }
+        rows.put("Configured overrides",
+                "prefill=" + formatTokenSetting(effective.maxPrefillLength())
+                        + ", kv=" + formatTokenSetting(effective.maxKvCacheLength())
+                        + ", chunk=" + formatTokenSetting(effective.prefillChunkSize()));
+        if (config != null) {
+            rows.put("Local compaction", config.getLocalCompactionMode()
+                    + " (change with /auto-compact local-mode tiered|fast)");
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("Local Runtime Sizing:\n");
+        for (Map.Entry<String, String> entry : rows.entrySet()) {
+            sb.append(String.format(Locale.ROOT, "  %-20s %s%n", entry.getKey() + ":", entry.getValue()));
+        }
+        sb.append("  Config file:         ").append(LocalModelRuntimeConfig.configFile(kompileHome));
+        return sb.toString();
+    }
+
+    public static String formatTokenSetting(Integer value) {
+        if (value == null) return "auto";
+        if (value == 0) return "0 (disabled)";
+        return String.format(Locale.ROOT, "%,d", value);
+    }
+
+    private static String activeLocalModel(ChatConfig config) {
+        if (config == null) return null;
+        if ("kompile-local".equalsIgnoreCase(config.routeProvider())) {
+            return config.getModel();
+        }
+        return null;
+    }
+
+    private static String activeLocalBaseUrl(Path kompileHome, ChatConfig config, String modelId) {
+        if (config != null && "kompile-local".equalsIgnoreCase(config.routeProvider())) {
+            String base = config.resolveBaseUrl();
+            if (base != null && !base.isBlank()) {
+                return base;
+            }
+        }
+        if (kompileHome != null) {
+            List<LocalModelManagerService.RunningServer> servers =
+                    LocalModelManagerService.activeRunningServers(kompileHome);
+            for (LocalModelManagerService.RunningServer srv : servers) {
+                if (modelId == null || modelId.isBlank() || LocalModelManagerService.modelMatches(srv, modelId)) {
+                    return srv.baseUrl();
+                }
+            }
+        }
+        return null;
+    }
+}

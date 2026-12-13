@@ -20,6 +20,7 @@ import ai.kompile.cli.common.routing.ServiceEndpointsConfigManager;
 import ai.kompile.utils.LocalModelMetadata;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.eclipse.deeplearning4j.llm.generation.GenerationRuntimeBudget;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -294,6 +295,39 @@ public class LlmModelController {
         if (maxContextLength > 0) {
             // Omitted when unknown, so a client falls back to its own default window.
             response.put("maxContextLength", maxContextLength);
+        }
+        GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope = languageModel.getRuntimeEnvelope();
+        if (runtimeEnvelope != null) {
+            if (runtimeEnvelope.getDeclaredContextLength() > 0) {
+                response.put("declaredContextLength", runtimeEnvelope.getDeclaredContextLength());
+            }
+            if (runtimeEnvelope.getMaxPrefillLength() > 0) {
+                response.put("maxPrefillLength", runtimeEnvelope.getMaxPrefillLength());
+            }
+            if (runtimeEnvelope.getMaxKvCacheLength() > 0) {
+                response.put("maxKvCacheLength", runtimeEnvelope.getMaxKvCacheLength());
+            }
+            if (runtimeEnvelope.getPrefillChunkSize() > 0) {
+                response.put("prefillChunkSize", runtimeEnvelope.getPrefillChunkSize());
+            }
+            if (runtimeEnvelope.getSizingMode() != null) {
+                response.put("sizingMode", runtimeEnvelope.getSizingMode().name().toLowerCase());
+            }
+            if (runtimeEnvelope.getSummary() != null && !runtimeEnvelope.getSummary().isBlank()) {
+                response.put("runtimeSizingSummary", runtimeEnvelope.getSummary());
+            }
+            if (runtimeEnvelope.estimatedTotalMemoryBytes() > 0) {
+                response.put("estimatedMemoryBytes", runtimeEnvelope.estimatedTotalMemoryBytes());
+            }
+            if (runtimeEnvelope.getEstimatedKvBytes() > 0) {
+                response.put("estimatedKvBytes", runtimeEnvelope.getEstimatedKvBytes());
+            }
+            if (runtimeEnvelope.getEstimatedPrefillActivationBytes() > 0) {
+                response.put("estimatedPrefillActivationBytes", runtimeEnvelope.getEstimatedPrefillActivationBytes());
+            }
+            if (runtimeEnvelope.getAvailableMemoryBytes() > 0) {
+                response.put("availableMemoryBytes", runtimeEnvelope.getAvailableMemoryBytes());
+            }
         }
         LocalModelMetadata.ThinkingControls thinking = languageModel.getThinkingControls();
         if (thinking != null && thinking.supported()) {

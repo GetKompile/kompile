@@ -365,6 +365,17 @@ export interface StartPeerListenerRequest {
   broadcast?: boolean;
 }
 
+export interface LocalModelRuntimeOverrides {
+  maxPrefillLength?: number | null;
+  maxKvCacheLength?: number | null;
+  prefillChunkSize?: number | null;
+}
+
+export interface LocalModelRuntimeConfigPayload {
+  defaults?: LocalModelRuntimeOverrides;
+  models?: Record<string, LocalModelRuntimeOverrides>;
+}
+
 export interface LocalModelServerInfo {
   modelId: string;
   pid: number;
@@ -374,6 +385,13 @@ export interface LocalModelServerInfo {
   mode: string;
   startedAt?: string;
   logFile?: string;
+  declaredContextLength?: number;
+  maxContextLength?: number;
+  maxPrefillLength?: number;
+  maxKvCacheLength?: number;
+  prefillChunkSize?: number;
+  sizingMode?: string;
+  runtimeSizingSummary?: string;
 }
 
 export interface LocalModelsStatusResponse {
@@ -389,6 +407,7 @@ export interface LocalModelsStatusResponse {
   stagingHealthy: boolean;
   installedCount: number;
   pipelinesCacheDir?: string;
+  runtimeConfig?: LocalModelRuntimeConfigPayload;
   runningServers: LocalModelServerInfo[];
 }
 
@@ -404,11 +423,20 @@ export interface LocalModelEntry {
   servingUrl?: string;
   servingPid?: number;
   servingMode?: string;
+  contextWindow?: number;
+  declaredContextLength?: number;
+  maxPrefillLength?: number;
+  maxKvCacheLength?: number;
+  prefillChunkSize?: number;
+  sizingMode?: string;
+  runtimeSizingSummary?: string;
+  runtimeOverrides?: LocalModelRuntimeOverrides;
 }
 
 export interface LocalModelsListResponse {
   ok: boolean;
   count: number;
+  runtimeConfig?: LocalModelRuntimeConfigPayload;
   models: LocalModelEntry[];
 }
 
@@ -675,6 +703,22 @@ export class HarnessSourcesService {
       port: port || undefined,
       viaStaging
     });
+  }
+
+  getLocalModelsConfig(modelId?: string, silent = false): Observable<any> {
+    let params = new HttpParams();
+    if (modelId?.trim()) params = params.set('modelId', modelId.trim());
+    return this.http.get(`${this.base}/local-models/config`, { ...this.opts(silent), params });
+  }
+
+  updateLocalModelsConfig(body: {
+    modelId?: string;
+    maxPrefillLength?: string;
+    maxKvCacheLength?: string;
+    prefillChunkSize?: string;
+    reset?: boolean;
+  }): Observable<any> {
+    return this.http.post(`${this.base}/local-models/config`, body);
   }
 
   stopLocalModel(modelId: string): Observable<any> {

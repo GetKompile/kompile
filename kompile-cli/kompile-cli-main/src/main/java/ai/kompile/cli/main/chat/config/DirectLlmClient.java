@@ -69,6 +69,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Direct LLM client that calls provider APIs without requiring a kompile-app server.
@@ -8090,6 +8092,57 @@ public class DirectLlmClient implements AutoCloseable {
                 ? zaiRejectedEstimateTokens : 0;
     }
 
+    /** Clear any learned rejection ceiling (e.g. after resizing a local serving prefill limit). */
+    public void clearLearnedContextWindow() {
+        zaiRejectedEstimateTokens = 0;
+        zaiRejectedModel = null;
+    }
+
+    private static final Pattern REPORTED_MAX_PREFILL_PATTERN =
+            Pattern.compile("maxPrefillLength\\s*=\\s*([0-9]{2,9})", Pattern.CASE_INSENSITIVE);
+    private static final Pattern REPORTED_CONTEXT_WINDOW_PATTERN =
+            Pattern.compile("context\\s+window\\s+([0-9]{2,9})", Pattern.CASE_INSENSITIVE);
+    private static final Pattern REPORTED_MAX_KV_PATTERN =
+            Pattern.compile("maxKvCacheLength\\s*=\\s*([0-9]{2,9})", Pattern.CASE_INSENSITIVE);
+
+    /**
+     * Extract an exact enforced input token ceiling reported in a provider/local rejection error
+     * (e.g. {@code "Prompt length 7952 exceeds maxPrefillLength=4096"} -> {@code 4096}), or 0 if absent.
+     */
+    public static long parseReportedContextCeiling(String detail) {
+        if (detail == null || detail.isBlank()) {
+            return 0L;
+        }
+        Matcher prefill = REPORTED_MAX_PREFILL_PATTERN.matcher(detail);
+        if (prefill.find()) {
+            try {
+                long v = Long.parseLong(prefill.group(1));
+                if (v > 0) return v;
+            } catch (NumberFormatException ignored) {
+                // fall through
+            }
+        }
+        Matcher ctx = REPORTED_CONTEXT_WINDOW_PATTERN.matcher(detail);
+        if (ctx.find()) {
+            try {
+                long v = Long.parseLong(ctx.group(1));
+                if (v > 0) return v;
+            } catch (NumberFormatException ignored) {
+                // fall through
+            }
+        }
+        Matcher kv = REPORTED_MAX_KV_PATTERN.matcher(detail);
+        if (kv.find()) {
+            try {
+                long v = Long.parseLong(kv.group(1));
+                if (v > 1) return v - 1;
+            } catch (NumberFormatException ignored) {
+                // fall through
+            }
+        }
+        return 0L;
+    }
+
     /** Estimate behind the last chat-completions request (recovery messaging, dumps). */
     public long lastRequestEstimateTokens() {
         return zaiLastRequestEstimateTokens;
@@ -8142,6 +8195,15 @@ public class DirectLlmClient implements AutoCloseable {
         result.failureStatusCode = statusCode;
         result.failureMessage = finalMessage;
         result.failureKind = kind;
+        if (kind == FailureKind.CONTEXT_OVERFLOW) {
+            long reportedCeiling = parseReportedContextCeiling(classificationDetail);
+            if (reportedCeiling <= 0) {
+                reportedCeiling = parseReportedContextCeiling(finalMessage);
+            }
+            if (reportedCeiling > 0) {
+                recordZaiContextRejection(reportedCeiling);
+            }
+        }
         if (!result.text.isEmpty()) result.text += "\n";
         result.text += finalMessage;
         // Keep a replay-safe context rejection off the terminal. AgenticChatLoop

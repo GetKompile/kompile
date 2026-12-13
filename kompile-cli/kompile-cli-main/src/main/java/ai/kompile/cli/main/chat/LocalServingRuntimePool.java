@@ -5,9 +5,11 @@
  */
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.ProviderPromptCacheCapabilities;
 import ai.kompile.cli.main.coordination.ReusableResourcePool;
+import ai.kompile.cli.main.models.LocalModelRuntimeConfig;
 
 import java.net.URI;
 import java.nio.file.Files;
@@ -37,23 +39,12 @@ public final class LocalServingRuntimePool {
     static final String MAX_RUNTIMES_PROPERTY = "kompile.model.pool.maxRuntimes";
     public static final String MAX_PREFILL_LENGTH_PROPERTY = "kompile.local.serving.maxPrefillLength";
     public static final String MAX_KV_CACHE_LENGTH_PROPERTY = "kompile.local.serving.maxKvCacheLength";
+    public static final String PREFILL_CHUNK_SIZE_PROPERTY = "kompile.local.serving.prefillChunkSize";
+    public static final String AUTO_SIZE_PROPERTY = "kompile.local.serving.autoSize";
 
     private static final long DEFAULT_IDLE_MILLIS = 120_000L;
     private static final int DEFAULT_MAX_RUNTIMES = 1;
     public static final long STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES = 128L * 1024L * 1024L;
-    /**
-     * Default fixed-buffer prefill envelope for standard local chat serving.
-     * Keeping {@code maxPrefillLength > 0} (together with a fixed {@code maxKvCacheLength})
-     * freezes the prefill+decode DSP plans once per model load and reuses them in place across
-     * turns of varying prompt/output length instead of tearing down and recompiling every call.
-     * Override with {@code -Dkompile.local.serving.maxPrefillLength=N} ({@code 0} opts out).
-     */
-    public static final int STANDARD_CHAT_MAX_PREFILL_LENGTH = 4096;
-    /**
-     * Default fixed KV-cache envelope paired with {@link #STANDARD_CHAT_MAX_PREFILL_LENGTH}
-     * so per-request {@code maxNewTokens} variations reuse the exact same frozen DSP plan.
-     */
-    public static final int STANDARD_CHAT_MAX_KV_CACHE_LENGTH = 8192;
 
     @FunctionalInterface
     interface RuntimeStarter {
@@ -258,7 +249,7 @@ public final class LocalServingRuntimePool {
         if (prefixCacheEnabled) {
             cacheOptions.put("prefixCacheMaxBytes", STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
         }
-        applyStandardFixedBufferOptions(cacheOptions);
+        applyStandardFixedBufferOptions(cacheOptions, requestedModel, KompileHome.homeDirectory().toPath());
         if (progress != null) {
             cacheOptions.put(KompileLocalServingBootstrap.PROGRESS_LISTENER_OPTION, progress);
         }
@@ -266,54 +257,150 @@ public final class LocalServingRuntimePool {
     }
 
     /**
-     * Populate fixed-buffer prefill and KV-cache lengths on a local serving options map so
-     * {@code GenerationPipeline} freezes and reuses its prefill+decode DSP plans across turns.
-     *
-     * <p>Respects explicit caller overrides already present in {@code options} and system property
-     * overrides ({@link #MAX_PREFILL_LENGTH_PROPERTY}, {@link #MAX_KV_CACHE_LENGTH_PROPERTY}).
-     * Setting {@code -Dkompile.local.serving.maxPrefillLength=0} opts out to variable-shape mode.</p>
+     * Populate hardware- and model-aware runtime sizing options (auto-sizing + persisted
+     * overrides from {@code ~/.kompile/local-models/config.json} + system property overrides)
+     * on a local serving options map so {@code GenerationPipeline} uses chunked fixed-buffer
+     * prefill with zero DSP recompilation across turns without imposing a hardcoded 4096 wall.
      */
     public static void applyStandardFixedBufferOptions(Map<String, Object> options) {
+        applyStandardFixedBufferOptions(options, null, KompileHome.homeDirectory().toPath());
+    }
+
+    /**
+     * Model- and home-scoped overload of {@link #applyStandardFixedBufferOptions(Map)}.
+     *
+     * <p>Precedence (highest to lowest): explicit entries already in {@code options} &gt;
+     * system properties &gt; persisted per-model override &gt; persisted global default &gt;
+     * automatic hardware+model sizing ({@code autoSizeRuntimeEnvelope=true}).
+     * Setting {@code maxPrefillLength=0} explicitly opts out to variable-shape mode.</p>
+     */
+    public static void applyStandardFixedBufferOptions(
+            Map<String, Object> options, String modelId, Path kompileHome) {
         if (options == null) {
             return;
         }
-        int maxPrefill = options.containsKey("maxPrefillLength")
-                ? parseNonNegativeInt(options.get("maxPrefillLength"), STANDARD_CHAT_MAX_PREFILL_LENGTH)
-                : parseNonNegativeInt(System.getProperty(MAX_PREFILL_LENGTH_PROPERTY),
-                        STANDARD_CHAT_MAX_PREFILL_LENGTH);
-        int maxKv = options.containsKey("maxKvCacheLength")
-                ? parseNonNegativeInt(options.get("maxKvCacheLength"), STANDARD_CHAT_MAX_KV_CACHE_LENGTH)
-                : parseNonNegativeInt(System.getProperty(MAX_KV_CACHE_LENGTH_PROPERTY),
-                        STANDARD_CHAT_MAX_KV_CACHE_LENGTH);
-        if (maxPrefill > 0) {
-            int effectiveKv = maxKv > maxPrefill
-                    ? maxKv
-                    : maxPrefill + Math.max(1024, maxPrefill / 2);
+        LocalModelRuntimeConfig.RuntimeOverrides effective =
+                resolveEffectiveOverrides(options, modelId, kompileHome);
+
+        Integer maxPrefill = effective.maxPrefillLength();
+        Integer maxKv = effective.maxKvCacheLength();
+        Integer prefillChunk = effective.prefillChunkSize();
+
+        // Explicit maxPrefillLength=0 opts out of fixed-buffer & auto-sizing.
+        boolean explicitOptOut = maxPrefill != null && maxPrefill == 0;
+        boolean autoSize = resolveAutoSizeFlag(options, !explicitOptOut);
+
+        options.put("autoSizeRuntimeEnvelope", autoSize);
+        if (explicitOptOut) {
+            options.remove("maxPrefillLength");
+            if (maxKv != null && maxKv > 0) {
+                options.put("maxKvCacheLength", maxKv);
+            } else {
+                options.remove("maxKvCacheLength");
+            }
+            options.remove("prefillChunkSize");
+            return;
+        }
+
+        if (maxPrefill != null && maxPrefill > 0) {
             options.put("maxPrefillLength", maxPrefill);
-            options.put("maxKvCacheLength", effectiveKv);
-        } else if (maxKv > 0 && (options.containsKey("maxKvCacheLength")
-                || System.getProperty(MAX_KV_CACHE_LENGTH_PROPERTY) != null)) {
+            if (maxKv != null && maxKv > 0) {
+                int effectiveKv = maxKv > maxPrefill
+                        ? maxKv
+                        : maxPrefill + Math.max(1024, maxPrefill / 2);
+                options.put("maxKvCacheLength", effectiveKv);
+            }
+        } else if (maxKv != null && maxKv > 0) {
             options.put("maxKvCacheLength", maxKv);
+        }
+
+        if (prefillChunk != null) {
+            options.put("prefillChunkSize", prefillChunk);
         }
     }
 
-    private static int parseNonNegativeInt(Object raw, int defaultValue) {
+    /**
+     * Resolve effective sizing overrides (explicit map > sysprop > persisted per-model > persisted global).
+     * Used by both runtime option injection and warm-server compatibility checks.
+     */
+    public static LocalModelRuntimeConfig.RuntimeOverrides resolveEffectiveOverrides(
+            Map<String, Object> options, String modelId, Path kompileHome) {
+        LocalModelRuntimeConfig.RuntimeOverrides persisted =
+                LocalModelRuntimeConfig.resolveForModel(kompileHome, modelId);
+
+        Integer maxPrefill = resolveNullableNonNegativeInt(
+                options, "maxPrefillLength", MAX_PREFILL_LENGTH_PROPERTY, persisted.maxPrefillLength());
+        Integer maxKv = resolveNullableNonNegativeInt(
+                options, "maxKvCacheLength", MAX_KV_CACHE_LENGTH_PROPERTY, persisted.maxKvCacheLength());
+        Integer prefillChunk = resolveNullableNonNegativeInt(
+                options, "prefillChunkSize", PREFILL_CHUNK_SIZE_PROPERTY, persisted.prefillChunkSize());
+        return new LocalModelRuntimeConfig.RuntimeOverrides(maxPrefill, maxKv, prefillChunk);
+    }
+
+    /** Deterministic signature of effective sizing overrides for warm-server reuse matching. */
+    public static String runtimeSizingSignature(Path kompileHome, String modelId) {
+        LocalModelRuntimeConfig.RuntimeOverrides eff =
+                resolveEffectiveOverrides(Map.of(), modelId, kompileHome);
+        boolean autoSize = resolveAutoSizeFlag(Map.of(), !(eff.maxPrefillLength() != null && eff.maxPrefillLength() == 0));
+        return eff.signature() + ",auto=" + autoSize;
+    }
+
+    /** Evict all resident pooled runtimes (e.g. after runtime sizing config changes). */
+    public static void evictResidentRuntimes() {
+        POOL.close();
+    }
+
+    private static boolean resolveAutoSizeFlag(Map<String, Object> options, boolean defaultValue) {
+        if (options != null && options.containsKey("autoSizeRuntimeEnvelope")
+                && options.get("autoSizeRuntimeEnvelope") != null) {
+            Object raw = options.get("autoSizeRuntimeEnvelope");
+            if (raw instanceof Boolean b) {
+                return b;
+            }
+            return Boolean.parseBoolean(raw.toString().trim());
+        }
+        String prop = System.getProperty(AUTO_SIZE_PROPERTY);
+        if (prop != null && !prop.isBlank()) {
+            return Boolean.parseBoolean(prop.trim());
+        }
+        return defaultValue;
+    }
+
+    private static Integer resolveNullableNonNegativeInt(
+            Map<String, Object> options, String key, String sysProp, Integer persistedDefault) {
+        if (options != null && options.containsKey(key)) {
+            Object raw = options.get(key);
+            if (raw == null) {
+                return null;
+            }
+            return parseNullableNonNegativeInt(raw, persistedDefault);
+        }
+        String prop = System.getProperty(sysProp);
+        if (prop != null) {
+            if (prop.isBlank() || "auto".equalsIgnoreCase(prop.trim())) {
+                return null;
+            }
+            return parseNullableNonNegativeInt(prop, persistedDefault);
+        }
+        return persistedDefault;
+    }
+
+    private static Integer parseNullableNonNegativeInt(Object raw, Integer fallback) {
         if (raw == null) {
-            return defaultValue;
+            return null;
         }
         if (raw instanceof Number number) {
             int value = number.intValue();
-            return value >= 0 ? value : defaultValue;
+            return value >= 0 ? value : fallback;
         }
         String text = raw.toString().trim();
-        if (text.isEmpty()) {
-            return defaultValue;
+        if (text.isEmpty() || "auto".equalsIgnoreCase(text)) {
+            return null;
         }
         try {
-            int parsed = Integer.parseInt(text);
-            return parsed >= 0 ? parsed : defaultValue;
-        } catch (NumberFormatException ignored) {
-            return defaultValue;
+            return LocalModelRuntimeConfig.parseTokenSetting(text);
+        } catch (IllegalArgumentException ignored) {
+            return fallback;
         }
     }
 

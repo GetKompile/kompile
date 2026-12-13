@@ -326,6 +326,12 @@ public final class WebCommandResolver {
                     return WebMaintenanceCommands.autoCompact(rest, shown, () -> savedConfig(input.sessionId(), directory),
                             managementAllowed(directory, permissions, configOverride));
                 }
+                case "local-runtime" -> {
+                    ChatConfig shown = directory == null ? null
+                            : configOverride != null ? configOverride.get() : ChatConfig.loadOrFromEnv(directory);
+                    return WebMaintenanceCommands.localRuntime(rest, shown,
+                            managementAllowed(directory, permissions, configOverride));
+                }
                 case "mcp" -> { return WebMaintenanceCommands.mcp(rest, directory); }
                 case "gc" -> { return gc(command, rest, input, permissions, stateStore, directory, configOverride); }
                 case "blob-store" -> { return blobStore(command, rest, input, permissions, stateStore, directory, configOverride); }
