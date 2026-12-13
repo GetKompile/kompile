@@ -20,15 +20,15 @@ import { RouterTestingModule } from '@angular/router/testing';
 import { NO_ERRORS_SCHEMA } from '@angular/core';
 import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
-import { of, Subject } from 'rxjs';
-import { AppShellComponent } from './app-shell.component';
+import { BehaviorSubject, of, Subject } from 'rxjs';
+import { AppShellComponent, ShellNavItem, ShellPersona } from './app-shell.component';
 import { ConfigService } from '../../services/config.service';
 import { FactSheetService } from '../../services/fact-sheet.service';
 import { DocumentService } from '../../services/document.service';
 import { WebSocketService } from '../../services/websocket.service';
 import { MainPanelNavigationService } from '../../services/main-panel-navigation.service';
 import { ThemeService } from '../../services/theme.service';
-import { AppInteropService } from '../../services/app-interop.service';
+import { AppInteropService, InteropTopology } from '../../services/app-interop.service';
 
 /**
  * Ported from the monolith's app.component.spec.ts. The behaviour it covered — legacy-key
@@ -40,6 +40,7 @@ import { AppInteropService } from '../../services/app-interop.service';
 describe('AppShellComponent', () => {
   let router: Router;
   let focusMainPanelSubject: Subject<void>;
+  let topologySubject: BehaviorSubject<InteropTopology | null>;
 
   // The full map the admin console passes; the end-user apps pass narrower ones.
   const ADMIN_KEY_MAP: Record<string, string> = {
@@ -73,6 +74,7 @@ describe('AppShellComponent', () => {
 
   beforeEach(async () => {
     focusMainPanelSubject = new Subject<void>();
+    topologySubject = new BehaviorSubject<InteropTopology | null>(null);
     const mainPanelNavigationServiceStub = {
       focusMainPanel$: focusMainPanelSubject.asObservable()
     };
@@ -91,7 +93,7 @@ describe('AppShellComponent', () => {
         { provide: ThemeService, useValue: themeServiceStub },
         // The shell subscribes to interop topology on init; the real service polls
         // /api/interop/topology, an XHR a fakeAsync spec cannot make.
-        { provide: AppInteropService, useValue: { topology$: of(null) } }
+        { provide: AppInteropService, useValue: { topology$: topologySubject.asObservable() } }
       ],
       schemas: [NO_ERRORS_SCHEMA]
     })
@@ -118,10 +120,13 @@ describe('AppShellComponent', () => {
   /** Create the shell already configured the way a persona app would configure it. */
   function shellWith(
     legacyKeyMap: Record<string, string>,
-    stagingRoute: string | null = null
+    stagingRoute: string | null = null,
+    navItems: ShellNavItem[] = [],
+    persona: ShellPersona = 'admin'
   ): ComponentFixture<AppShellComponent> {
     const fixture = TestBed.createComponent(AppShellComponent);
-    fixture.componentInstance.navItems = [];
+    fixture.componentInstance.persona = persona;
+    fixture.componentInstance.navItems = navItems;
     fixture.componentInstance.legacyKeyMap = legacyKeyMap;
     fixture.componentInstance.stagingRoute = stagingRoute;
     fixture.componentInstance.ngOnInit();
@@ -208,5 +213,171 @@ describe('AppShellComponent', () => {
       tick();
       expect(router.navigate).not.toHaveBeenCalled();
     }));
+  });
+
+  describe('navItems interop deduplication', () => {
+    it('does not duplicate Contextual Intelligence or Coding Tools when base nav has bare URLs and topology provides deep links', () => {
+      const chatNav: ShellNavItem[] = [
+        { label: 'Chat', shortLabel: 'Chat', icon: 'chat_bubble_outline', route: '/chat', exact: true },
+        { label: 'Coding Tools', shortLabel: 'Code', icon: 'difference', route: '', externalUrl: 'http://localhost:8084' },
+        { label: 'Contextual Intelligence', shortLabel: 'Graphs', icon: 'hub', route: '', externalUrl: 'http://localhost:8083' }
+      ];
+      const shell = shellWith({ unifiedChat: '/chat' }, null, chatNav, 'chat').componentInstance;
+
+      topologySubject.next({
+        selfAppId: 'chat-harness',
+        harnessMcpAvailable: true,
+        routes: {},
+        peers: [
+          {
+            appId: 'chat-harness',
+            displayName: 'Web Harness',
+            shortLabel: 'Chat',
+            icon: 'chat_bubble_outline',
+            installed: true,
+            running: true,
+            self: true,
+            launchable: false,
+            url: 'http://localhost:8081',
+            source: 'SELF',
+            deepLinks: { home: 'http://localhost:8081/#/chat', chat: 'http://localhost:8081/#/chat' },
+            installHint: ''
+          },
+          {
+            appId: 'contextual-intelligence',
+            displayName: 'Contextual Intelligence',
+            shortLabel: 'Graphs',
+            icon: 'hub',
+            installed: true,
+            running: true,
+            self: false,
+            launchable: false,
+            url: 'http://localhost:8083',
+            source: 'LIVE',
+            deepLinks: { home: 'http://localhost:8083/#/kgraph' },
+            installHint: ''
+          },
+          {
+            appId: 'coding-tools',
+            displayName: 'Coding Tools',
+            shortLabel: 'Code',
+            icon: 'difference',
+            installed: true,
+            running: true,
+            self: false,
+            launchable: false,
+            url: 'http://localhost:8084',
+            source: 'LIVE',
+            deepLinks: { home: 'http://localhost:8084/#/diffs' },
+            installHint: ''
+          }
+        ]
+      });
+
+      const ciItems = shell.navItems.filter(item => item.label === 'Contextual Intelligence');
+      const ctItems = shell.navItems.filter(item => item.label === 'Coding Tools');
+      expect(ciItems.length).toBe(1);
+      expect(ciItems[0].externalUrl).toBe('http://localhost:8083/#/kgraph');
+      expect(ctItems.length).toBe(1);
+      expect(ctItems[0].externalUrl).toBe('http://localhost:8084/#/diffs');
+      expect(shell.navItems.map(item => item.label)).toEqual([
+        'Chat',
+        'Coding Tools',
+        'Contextual Intelligence'
+      ]);
+    });
+
+    it('deduplicates by label and prefers browser-rewritten peer URL when host differs from base localhost URL', () => {
+      const chatNav: ShellNavItem[] = [
+        { label: 'Chat', shortLabel: 'Chat', icon: 'chat_bubble_outline', route: '/chat', exact: true },
+        { label: 'Contextual Intelligence', shortLabel: 'Graphs', icon: 'hub', route: '', externalUrl: 'http://localhost:8083' }
+      ];
+      const shell = shellWith({ unifiedChat: '/chat' }, null, chatNav, 'chat').componentInstance;
+
+      topologySubject.next({
+        selfAppId: 'chat-harness',
+        harnessMcpAvailable: true,
+        routes: {},
+        peers: [
+          {
+            appId: 'contextual-intelligence',
+            displayName: 'Contextual Intelligence',
+            shortLabel: 'Graphs',
+            icon: 'hub',
+            installed: true,
+            running: true,
+            self: false,
+            launchable: false,
+            url: 'http://192.168.1.10:8083',
+            source: 'LIVE',
+            deepLinks: { home: 'http://192.168.1.10:8083/#/kgraph' },
+            installHint: ''
+          }
+        ]
+      });
+
+      const ciItems = shell.navItems.filter(item => item.label === 'Contextual Intelligence');
+      expect(ciItems.length).toBe(1);
+      expect(ciItems[0].externalUrl).toBe('http://192.168.1.10:8083/#/kgraph');
+    });
+
+    it('deduplicates repeated peer entries and excludes self peer by persona', () => {
+      const ciNav: ShellNavItem[] = [
+        { label: 'Explore', shortLabel: 'Explore', icon: 'hub', route: '/explore' }
+      ];
+      const shell = shellWith({}, null, ciNav, 'contextual-intelligence').componentInstance;
+
+      topologySubject.next({
+        selfAppId: 'unknown',
+        harnessMcpAvailable: false,
+        routes: {},
+        peers: [
+          {
+            appId: 'contextual-intelligence',
+            displayName: 'Contextual Intelligence',
+            shortLabel: 'Graphs',
+            icon: 'hub',
+            installed: true,
+            running: true,
+            self: false,
+            launchable: false,
+            url: 'http://localhost:8083',
+            source: 'CONFIG_FALLBACK',
+            deepLinks: { home: 'http://localhost:8083/#/kgraph' },
+            installHint: ''
+          },
+          {
+            appId: 'coding-tools',
+            displayName: 'Coding Tools',
+            shortLabel: 'Code',
+            icon: 'difference',
+            installed: true,
+            running: true,
+            self: false,
+            launchable: false,
+            url: 'http://localhost:8084',
+            source: 'LIVE',
+            deepLinks: { home: 'http://localhost:8084/#/diffs' },
+            installHint: ''
+          },
+          {
+            appId: 'coding-tools',
+            displayName: 'Coding Tools',
+            shortLabel: 'Code',
+            icon: 'difference',
+            installed: true,
+            running: true,
+            self: false,
+            launchable: false,
+            url: 'http://localhost:8084/',
+            source: 'CONFIG_FALLBACK',
+            deepLinks: { home: 'http://localhost:8084/#/builds' },
+            installHint: ''
+          }
+        ]
+      });
+
+      expect(shell.navItems.map(item => item.label)).toEqual(['Explore', 'Coding Tools']);
+    });
   });
 });

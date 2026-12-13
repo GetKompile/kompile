@@ -541,4 +541,59 @@ describe('Browser conversation lifecycle', () => {
     expect(component.messages.map(m => m.content)).toEqual(['second try', 'it works']);
     expect(component.messages.some(m => m.error)).toBeFalse();
   });
+
+  it('preserves local error diagnostics when disk only persisted a partial streamed prefix', () => {
+    openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
+    component.messages = [
+      { id: 'u1', role: 'user', content: 'generate code', timestamp: new Date() },
+      {
+        id: 'e1',
+        role: 'assistant',
+        content: 'Here is the start...\n\nLocal model crashed (CUDA OOM)',
+        timestamp: new Date(),
+        error: true,
+        errorDiagnostics: { message: 'Local model crashed (CUDA OOM)', summary: 'Local model crashed (CUDA OOM)' }
+      }
+    ];
+
+    (component as any).applyTranscriptSnapshot({
+      sessionId: workspaceId,
+      turns: [
+        { role: 'user', content: 'generate code' },
+        { role: 'assistant', content: 'Here is the start...' }
+      ],
+      totalTurns: 2
+    }, workspaceId);
+
+    expect(component.messages.length).toBe(2);
+    expect(component.messages[1].error).toBeTrue();
+    expect(component.messages[1].errorDiagnostics?.summary).toBe('Local model crashed (CUDA OOM)');
+    expect(component.messages[1].content).toContain('Local model crashed (CUDA OOM)');
+  });
+
+  it('marks the live cloned tail message errored if sendAgentMessage rejects after liveMessagesSub fires', async () => {
+    const liveMessages = new Subject<any[]>();
+    spyOn(service, 'getLiveMessages').and.returnValue(liveMessages.asObservable());
+    spyOn(service, 'sendMessage').and.callFake(async () => {
+      liveMessages.next([
+        { id: 'live-u1', sessionId: 's1', role: 'USER', content: 'hello', timestamp: new Date().toISOString(), streaming: false },
+        { id: 'live-a1', sessionId: 's1', role: 'ASSISTANT', content: '', timestamp: new Date().toISOString(), streaming: true }
+      ]);
+      service.lastErrorDiagnostics = { message: 'Stream aborted', summary: 'Stream aborted' };
+      throw new Error('Stream aborted');
+    });
+
+    component.userInput = 'hello';
+    component.sendMessage();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(component.isStreaming).toBeFalse();
+    expect(component.messages.length).toBe(2);
+    expect(component.messages[1].id).toBe('live-a1');
+    expect(component.messages[1].error).toBeTrue();
+    expect(component.messages[1].isStreaming).toBeFalse();
+    expect(component.messages[1].errorDiagnostics?.summary).toBe('Stream aborted');
+    expect(component.messages[1].content).toBe('Stream aborted');
+  });
 });

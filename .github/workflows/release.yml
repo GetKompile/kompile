@@ -246,6 +246,15 @@ jobs:
                 elif [ "${INPUT_DISTRIBUTION}" = "cli-harness" ] && [ "${INPUT_EXECUTION}" = "both" ]; then
                   # Portable cli-harness-any.zip coexists with platform native cli-harness-<os>-<arch>.zip
                   JAVA_PLATFORMS="any"
+                elif [ "${INPUT_DISTRIBUTION}" = "cli-harness" ] && [ "${INPUT_EXECUTION}" = "java" ]; then
+                  # install.sh and `kompile update` default to cli-harness-any.zip; always include `any`
+                  # when publishing JVM cli-harness so the portable archive never silently goes stale.
+                  JAVA_PLATFORMS="${INPUT_PLATFORMS//[[:space:]]/}"
+                  if [ -z "${JAVA_PLATFORMS}" ]; then
+                    JAVA_PLATFORMS="any"
+                  elif [[ ",${JAVA_PLATFORMS}," != *",any,"* ]]; then
+                    JAVA_PLATFORMS="any,${JAVA_PLATFORMS}"
+                  fi
                 else
                   JAVA_PLATFORMS="${INPUT_PLATFORMS//[[:space:]]/}"
                 fi

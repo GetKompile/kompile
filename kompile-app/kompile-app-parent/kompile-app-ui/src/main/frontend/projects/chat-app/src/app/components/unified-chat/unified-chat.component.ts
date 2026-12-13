@@ -1549,15 +1549,18 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
 
     // If disk wrote an empty/partial assistant placeholder at the same length as our local error,
-    // keep the richer local error + diagnostics instead of wiping it on the 3s transcript poll.
+    // keep the richer local error + diagnostics instead of wiping it on the transcript poll.
     const lastLocal = localMessages[localMessages.length - 1];
     if (mapped.length === localMessages.length
         && lastLocal
         && (lastLocal.error || lastLocal.stopped)
         && lastMapped.role === 'assistant'
-        && !lastMapped.error
-        && (!lastMapped.content?.trim() || lastMapped.content.trim() === lastLocal.content.trim())) {
-      return [...mapped.slice(0, -1), { ...lastLocal, isStreaming: false }];
+        && !lastMapped.error) {
+      const mappedText = (lastMapped.content || '').trim();
+      const localText = (lastLocal.content || '').trim();
+      if (!mappedText || mappedText === localText || localText.startsWith(mappedText)) {
+        return [...mapped.slice(0, -1), { ...lastLocal, isStreaming: false }];
+      }
     }
 
     return mapped;
@@ -3581,10 +3584,26 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
       const diagnostics = this.agentChatService.lastErrorDiagnostics || undefined;
       this.agentChatService.lastErrorDiagnostics = null;
-      assistantMessage.error = true;
-      assistantMessage.errorDiagnostics = diagnostics ?? assistantMessage.errorDiagnostics;
-      assistantMessage.content = diagnostics?.summary || (error instanceof Error ? error.message : 'Agent request failed');
-      assistantMessage.isStreaming = false;
+      const displayError = diagnostics?.summary || (error instanceof Error ? error.message : 'Agent request failed');
+      // liveMessagesSub clones messages on turn_started, so mutate the live tail rather than the initial placeholder.
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant'
+          && (lastMsg.isStreaming || lastMsg.error || !lastMsg.content?.trim())) {
+        lastMsg.error = true;
+        lastMsg.errorDiagnostics = diagnostics ?? lastMsg.errorDiagnostics;
+        lastMsg.content = (lastMsg.content ? lastMsg.content + '\n\n' : '') + displayError;
+        lastMsg.isStreaming = false;
+      } else {
+        this.messages.push({
+          id: this.generateId(),
+          role: 'system',
+          kind: 'notice',
+          content: displayError,
+          timestamp: new Date(),
+          error: true,
+          errorDiagnostics: diagnostics
+        });
+      }
       this.isStreaming = false;
       this.lastLocalTurnEndedAt = Date.now();
       this.updateCurrentSession();

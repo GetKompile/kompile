@@ -3375,6 +3375,20 @@ esac
             outputs,
         )
 
+        # cli-harness with execution=java always includes portable `any` so cli-harness-any.zip never goes stale.
+        completed, outputs, count = plan(
+            INPUT_EXECUTION="java", INPUT_DISTRIBUTION="cli-harness",
+            INPUT_PLATFORMS="linux-x86_64,macosx-arm64", INPUT_PUBLISH="true",
+        )
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertEqual(
+            {"version": "1.2.3", "native_variant": "cli-harness",
+             "build_desktop_native": "false", "build_mobile_android": "false",
+             "java_distribution": "cli-harness",
+             "java_platforms": "any,linux-x86_64,macosx-arm64", "java_variants": ""},
+            outputs,
+        )
+
         # mobile-harness-android dispatches only the Android ARM64 AOT C library SDK.
         completed, outputs, count = plan(
             INPUT_EXECUTION="native", INPUT_DISTRIBUTION="mobile-harness-android",

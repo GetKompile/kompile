@@ -126,17 +126,99 @@ export class AppShellComponent implements OnInit, OnDestroy {
     this.recomputeNavItems();
   }
 
+  private static normalizeNavLabel(label?: string): string {
+    return (label || '').trim().toLowerCase();
+  }
+
+  private static normalizeExternalOrigin(url?: string): string {
+    const raw = (url || '').trim();
+    if (!raw) {
+      return '';
+    }
+    try {
+      const parsed = new URL(raw);
+      return `${parsed.protocol}//${parsed.host}`.toLowerCase();
+    } catch {
+      return raw.split('#')[0].split('?')[0].replace(/\/+$/, '').toLowerCase();
+    }
+  }
+
+  private isSelfPeerAppId(appId?: string): boolean {
+    if (!appId) {
+      return false;
+    }
+    switch (this.persona) {
+      case 'chat':
+        return appId === 'chat-harness';
+      case 'contextual-intelligence':
+        return appId === 'contextual-intelligence';
+      case 'coding-tools':
+        return appId === 'coding-tools';
+      case 'crawl':
+        return appId === 'crawl-manager';
+      default:
+        return false;
+    }
+  }
+
   private recomputeNavItems(): void {
     const base = this._baseNavItems;
-    if (!this.enableInterop || this._peerNavItems.length === 0) {
-      this.applyMergedNavItems(base);
-      return;
+    const peers = this.enableInterop ? this._peerNavItems : [];
+    const consumedPeers = new Set<number>();
+    const seenLabels = new Set<string>();
+    const seenExternalOrigins = new Set<string>();
+    const merged: ShellNavItem[] = [];
+
+    const recordAndPush = (item: ShellNavItem): void => {
+      const labelKey = AppShellComponent.normalizeNavLabel(item.label);
+      const originKey = item.externalUrl ? AppShellComponent.normalizeExternalOrigin(item.externalUrl) : '';
+      if (labelKey && seenLabels.has(labelKey)) {
+        return;
+      }
+      if (originKey && seenExternalOrigins.has(originKey)) {
+        return;
+      }
+      if (labelKey) {
+        seenLabels.add(labelKey);
+      }
+      if (originKey) {
+        seenExternalOrigins.add(originKey);
+      }
+      merged.push(item);
+    };
+
+    for (const item of base) {
+      if (item.externalUrl && peers.length > 0) {
+        const labelKey = AppShellComponent.normalizeNavLabel(item.label);
+        const originKey = AppShellComponent.normalizeExternalOrigin(item.externalUrl);
+        const matchingPeerIndex = peers.findIndex((peer, idx) => {
+          if (consumedPeers.has(idx)) {
+            return false;
+          }
+          const peerLabelKey = AppShellComponent.normalizeNavLabel(peer.label);
+          const peerOriginKey = AppShellComponent.normalizeExternalOrigin(peer.externalUrl);
+          return (Boolean(labelKey) && labelKey === peerLabelKey)
+            || (Boolean(originKey) && originKey === peerOriginKey);
+        });
+        if (matchingPeerIndex >= 0) {
+          consumedPeers.add(matchingPeerIndex);
+          // Prefer the live interop peer entry, which carries deepLinks['home']
+          // (e.g. '/#/kgraph') and browser-host rewriting via siblingUrlForBrowser.
+          recordAndPush(peers[matchingPeerIndex]);
+          continue;
+        }
+      }
+      recordAndPush(item);
     }
-    const existingUrls = new Set(
-      base.filter(i => i.externalUrl).map(i => (i.externalUrl || '').replace(/\/+$/, ''))
-    );
-    const extras = this._peerNavItems.filter(p => !existingUrls.has((p.externalUrl || '').replace(/\/+$/, '')));
-    this.applyMergedNavItems(extras.length > 0 ? [...base, ...extras] : base);
+
+    for (let i = 0; i < peers.length; i++) {
+      if (consumedPeers.has(i)) {
+        continue;
+      }
+      recordAndPush(peers[i]);
+    }
+
+    this.applyMergedNavItems(merged);
   }
 
   private applyMergedNavItems(next: ShellNavItem[]): void {
@@ -252,7 +334,7 @@ export class AppShellComponent implements OnInit, OnDestroy {
             this._peerNavItems = [];
           } else {
             this._peerNavItems = topo.peers
-              .filter(p => !p.self && p.running && p.url)
+              .filter(p => !p.self && !this.isSelfPeerAppId(p.appId) && p.running && p.url)
               .map(p => ({
                 label: p.displayName,
                 shortLabel: p.shortLabel,
