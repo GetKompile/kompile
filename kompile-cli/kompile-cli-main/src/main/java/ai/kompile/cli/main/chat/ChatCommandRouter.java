@@ -499,6 +499,10 @@ public class ChatCommandRouter {
                 handleSources(rest);
                 return true;
 
+            case "/migrate":
+                handleMigrate(rest);
+                return true;
+
             case "/integrations":
             case "/integration":
                 handleIntegrations(rest);
@@ -1475,6 +1479,7 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/onboard")).append("            Guided onboarding wizard (harnesses, subagents, imports, peers)\n");
             body.append("  ").append(renderer.cyan("/explain [section]")).append("  Overview of everything installed and configured\n");
             body.append("  ").append(renderer.cyan("/sources [cmd]")).append("      Manage unified harness sources (peers, blob stores, local dirs, harnesses)\n");
+            body.append("  ").append(renderer.cyan("/migrate [args]")).append("     Migrate memories, transcripts & components between peers (wizard when bare)\n");
             body.append("  ").append(renderer.cyan("/clear")).append("              Start a new conversation in this process\n");
             body.append("  ").append(renderer.cyan("/reset")).append("              Restart this session in a new process\n");
             body.append("  ").append(renderer.cyan("/reset-all")).append("          Restart every active CLI chat session\n");
@@ -1622,6 +1627,7 @@ public class ChatCommandRouter {
             body.append("  ").append(renderer.cyan("/onboard")).append("            Guided onboarding wizard (harnesses, subagents, imports, peers)\n");
             body.append("  ").append(renderer.cyan("/explain [section]")).append("  Overview of everything installed and configured\n");
             body.append("  ").append(renderer.cyan("/sources [cmd]")).append("      Manage unified harness sources (peers, blob stores, local dirs, harnesses)\n");
+            body.append("  ").append(renderer.cyan("/migrate [args]")).append("     Migrate memories, transcripts & components between peers (wizard when bare)\n");
             body.append("  ").append(renderer.cyan("/title [text]")).append("       Show or change the session title\n");
             body.append("  ").append(renderer.cyan("/dashboard [cmd|topic]")).append("   Session summary + report discovery; refresh/show/hide/status\n");
             body.append("  ").append(renderer.cyan("/dashboard <topic>")).append("   summary/tools/judge/tests/disk/messages/crawl/graph/tokens/tasks/processes\n");
@@ -4626,6 +4632,39 @@ public class ChatCommandRouter {
             System.out.println(result.getOutput() == null ? "" : result.getOutput());
         } catch (ToolExecutionException e) {
             System.out.println(renderer.yellow("  sources failed: " + e.getMessage()));
+        }
+    }
+
+    private void handleMigrate(String rest) {
+        String trimmed = rest == null ? "" : rest.trim();
+        if (trimmed.isEmpty() || "wizard".equalsIgnoreCase(trimmed)
+                || "--wizard".equals(trimmed) || "-w".equals(trimmed)) {
+            if (repl.openMigrateWizard()) {
+                return;
+            }
+            System.out.println(renderer.yellow("  Interactive /migrate wizard requires a terminal reader. Use CLI parameters:"));
+            System.out.println("  /migrate --list-peers");
+            System.out.println("  /migrate --from <peer|local> --to <peer|local> [--components memories,transcripts,skills,roles] [--dry-run] [--yes]");
+            return;
+        }
+        String[] args = tokenizeShellLike(trimmed);
+        java.io.StringWriter outBuf = new java.io.StringWriter();
+        java.io.StringWriter errBuf = new java.io.StringWriter();
+        picocli.CommandLine cmd = new picocli.CommandLine(
+                new ai.kompile.cli.main.sync.MigrateCommand(repl.getWorkingDirectory()));
+        cmd.setOut(new java.io.PrintWriter(outBuf, true));
+        cmd.setErr(new java.io.PrintWriter(errBuf, true));
+        int rc = cmd.execute(args);
+        String outText = outBuf.toString().trim();
+        String errText = errBuf.toString().trim();
+        if (!outText.isEmpty()) {
+            System.out.println(outText);
+        }
+        if (!errText.isEmpty()) {
+            System.out.println(renderer.yellow(errText));
+        }
+        if (rc != 0 && errText.isEmpty() && outText.isEmpty()) {
+            System.out.println(renderer.yellow("  /migrate exited with code " + rc));
         }
     }
 

@@ -2903,7 +2903,12 @@ public class ChatRepl implements AutoCloseable {
      * /queue, /jobs …) still run immediately.
      */
     private static boolean replRequiresExclusiveTurn(String command) {
-        String name = command.split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+        String[] parts = command.split("\\s+", 2);
+        String name = parts[0].toLowerCase(Locale.ROOT);
+        if ("/migrate".equals(name)) {
+            String rest = parts.length > 1 ? parts[1].trim() : "";
+            return rest.isEmpty() || "wizard".equalsIgnoreCase(rest) || "--wizard".equals(rest) || "-w".equals(rest);
+        }
         return switch (name) {
             case "/auth", "/provider", "/setup", "/model", "/thinking", "/install", "/resume" -> true;
             default -> false;
@@ -3345,6 +3350,34 @@ public class ChatRepl implements AutoCloseable {
             return true;
         } catch (RuntimeException e) {
             ChatCompleter.showNotice("Enforcer menu failed: " + e.getMessage());
+            return true;
+        } finally {
+            endPickerHistory(reader, history);
+            ChatCompleter.setTemporaryWindowActive(false);
+            tui.closeTemporaryWindow();
+        }
+    }
+
+    /**
+     * Bare {@code /migrate}: opens the numbered peer-migration wizard using the active chat reader
+     * and TUI temporary window. Returns {@code false} when no interactive reader is attached.
+     */
+    boolean openMigrateWizard() {
+        LineReader reader = activeReader;
+        if (reader == null) {
+            return false;
+        }
+        PickerHistoryState history = beginPickerHistory(reader);
+        ChatCompleter.setTemporaryWindowActive(true);
+        try {
+            String summary = ai.kompile.cli.main.sync.MigrateWizard.runInChat(
+                    reader, null, workingDirectory, tui::updateTemporaryWindow, tui::closeTemporaryWindow);
+            if (summary != null && !summary.isBlank()) {
+                ChatCompleter.printAbove(summary);
+            }
+            return true;
+        } catch (RuntimeException e) {
+            ChatCompleter.showNotice("Migrate wizard failed: " + e.getMessage());
             return true;
         } finally {
             endPickerHistory(reader, history);

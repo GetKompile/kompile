@@ -23,7 +23,7 @@ public final class ChatCommandCatalog {
             "restart", "reset", "reset-all", "recover", "compact", "auto-compact", "rag", "agents", "local-agents",
             "agent", "local-agent", "config", "sessions", "ask", "agent-chat", "crawl", "conversations",
             "transcript", "copy", "memory", "recall", "reminder", "reminder-global", "gc", "blob-store",
-            "sources", "source", "integrations", "integration", "extension", "extensions", "plugin", "plugins",
+            "sources", "source", "migrate", "integrations", "integration", "extension", "extensions", "plugin", "plugins",
             "policy-enforce", "policy-enforce-global", "continue",
             "continue-trigger", "hooks",
             "permissions", "todos", "todos-ongoing", "todos-completed", "todos-canceled", "progress-reports", "progress-reports-subagents", "test-milestones",
@@ -36,7 +36,7 @@ public final class ChatCommandCatalog {
             "direction", "deflection", "forward", "image", "file", "attach", "attachments");
     // /workflow runs the interactive team wizard; web gate approvals use their own workflowApprove input.
     private static final Set<String> TERMINAL = Set.of("quit", "exit", "setup", "install", "menu", "copy", "statusbar",
-            "resource-monitor", "redraw", "btw", "ui", "workflow", "acp",
+            "resource-monitor", "redraw", "btw", "ui", "workflow", "acp", "migrate",
             // They restart, relaunch, hand over or browse the terminal itself, or fill its pending-attachment
             // list; the web reply names the web counterpart (new chat, agent menu, chat list, attach button).
             "restart", "reset", "reset-all", "passthrough", "resume", "resume-all", "forward",

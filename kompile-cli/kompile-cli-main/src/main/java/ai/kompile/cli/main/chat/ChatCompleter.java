@@ -95,6 +95,7 @@ public class ChatCompleter implements Completer {
         COMMANDS.put("/blob-store", "Configure, sync, search, read, restore, or serve remote archive/transcript blob stores");
         COMMANDS.put("/sources", "Unified harness sources (peers + blob stores + local dirs + harnesses) for memories, transcripts, skills, roles & configs");
         COMMANDS.put("/source", "Alias for /sources");
+        COMMANDS.put("/migrate", "Migrate memories, transcripts, and other components between peers (wizard or CLI flags)");
         COMMANDS.put("/recall", "Recall from memory");
         COMMANDS.put("/transcript", "Show transcript");
         COMMANDS.put("/copy", "Copy the latest assistant response");
@@ -466,6 +467,20 @@ public class ChatCompleter implements Completer {
                 new String[]{"pull", "Pull/import components from a source into local Kompile home (--yes)"},
                 new String[]{"push", "Push/export local components to a writable source (--yes)"},
                 new String[]{"help", "Show /sources usage"}));
+        SUB_ARGS.put("/migrate", List.of(
+                new String[]{"--from", "Source peer (local, local:/path, registered peer, or user@host)"},
+                new String[]{"--to", "Destination peer (local, local:/path, registered peer, or user@host)"},
+                new String[]{"--components", "Components or presets: memories,transcripts,skills,roles,portable-all,all"},
+                new String[]{"--exclude", "Exclude specific components after expanding --components"},
+                new String[]{"--scope", "Scope: global or project:<absolute-path>"},
+                new String[]{"--on-conflict", "Conflict policy: skip | overwrite | abort (default: skip)"},
+                new String[]{"--dry-run", "Preview the migration plan without writing"},
+                new String[]{"--move", "Delete migrated files from source after verified write (--yes)"},
+                new String[]{"--yes", "Authorize migration without interactive confirmation"},
+                new String[]{"--list-peers", "List available local and registered peers"},
+                new String[]{"--list-components", "List available components and presets"},
+                new String[]{"--wizard", "Open the interactive numbered migration wizard"},
+                new String[]{"--help", "Show /migrate usage"}));
         SUB_ARGS.put("/auto-compact", List.of(
                 new String[]{"status", "Show active model limits and trigger"},
                 new String[]{"on", "Enable automatic compaction"},

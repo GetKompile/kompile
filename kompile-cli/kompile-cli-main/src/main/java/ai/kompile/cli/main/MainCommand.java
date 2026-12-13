@@ -67,6 +67,7 @@ import ai.kompile.cli.main.sdk.SdkMain;
 import ai.kompile.cli.main.serve.DaemonCommand;
 import ai.kompile.cli.main.serve.ServeCommand;
 import ai.kompile.cli.main.status.StatusCommand;
+import ai.kompile.cli.main.sync.MigrateCommand;
 import ai.kompile.cli.main.sync.SyncCommand;
 import ai.kompile.cli.main.telemetry.TelemetryCommand;
 import ai.kompile.cli.main.usage.UsageCommand;
@@ -143,6 +144,7 @@ import java.util.concurrent.Callable;
                 CloudCommand.class,
                 StatusCommand.class,
                 SyncCommand.class,
+                MigrateCommand.class,
                 ai.kompile.cli.main.sync.PeerCommand.class,
                 BlobStoreCommand.class,
                 TelemetryCommand.class,

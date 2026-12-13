@@ -226,6 +226,44 @@ public final class SyncSession implements AutoCloseable {
         return plan;
     }
 
+    /** Fetches a single remote entry's bytes and verifies its SHA-256 against {@code entry.sha256()}. */
+    byte[] fetchEntry(SyncEntry entry) throws IOException {
+        ObjectNode fetchOp = SyncProtocol.request(nextRequestId++, SyncProtocol.OP_FETCH);
+        fetchOp.set("entry", entryNode(entry));
+        var response = SyncProtocol.exchange(reader(), writer(), fetchOp);
+        byte[] bytes = Base64.getDecoder().decode(response.path("dataBase64").asText());
+        String expected = entry.sha256();
+        if (expected == null || expected.length() != 64) {
+            throw new IOException("peer returned no usable hash for " + entry.packagePath());
+        }
+        String actual = sha256(bytes);
+        if (!expected.equals(actual)) {
+            throw new IOException("hash mismatch on fetch for " + entry.packagePath());
+        }
+        return bytes;
+    }
+
+    /** Writes a single entry to the remote endpoint with SHA-256 verification. */
+    void writeEntry(SyncEntry entry, byte[] bytes) throws IOException {
+        String actual = sha256(bytes);
+        SyncEntry verified = entry.sha256() != null && entry.sha256().equals(actual)
+                ? entry
+                : SyncEntry.file(entry.component(), entry.relativePath(), actual, bytes.length, entry.unitId(), entry.executable());
+        ObjectNode apply = SyncProtocol.request(nextRequestId++, SyncProtocol.OP_APPLY);
+        apply.put("action", "write");
+        apply.set("entry", entryNode(verified));
+        apply.put("dataBase64", Base64.getEncoder().encodeToString(bytes));
+        SyncProtocol.exchange(reader(), writer(), apply);
+    }
+
+    /** Deletes a single entry on the remote endpoint (subject to remote --allow-delete). */
+    void deleteEntry(SyncEntry entry) throws IOException {
+        ObjectNode apply = SyncProtocol.request(nextRequestId++, SyncProtocol.OP_APPLY);
+        apply.put("action", "delete");
+        apply.set("entry", entryNode(SyncEntry.deletion(entry.component(), entry.relativePath(), entry.unitId())));
+        SyncProtocol.exchange(reader(), writer(), apply);
+    }
+
     private static ObjectNode entryNode(SyncEntry entry) {
         ObjectNode node = SyncProtocol.mapper().createObjectNode();
         node.put("component", entry.component());
