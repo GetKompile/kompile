@@ -20,6 +20,7 @@ import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.GitHubCredentials;
+import ai.kompile.cli.main.install.DistributionArchiveInstaller;
 import ai.kompile.cli.main.util.OSResolver;
 import ai.kompile.utils.NativeImageInfo;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -144,7 +145,7 @@ public final class UpdateCommand implements Callable<Integer> {
     }
 
     @FunctionalInterface
-    interface Transport {
+    public interface Transport {
         String get(URI uri) throws IOException, InterruptedException;
 
         default boolean exists(URI uri) throws IOException, InterruptedException {
@@ -155,7 +156,14 @@ public final class UpdateCommand implements Callable<Integer> {
         }
     }
 
-    record InstalledDistribution(
+    @FunctionalInterface
+    interface UpdateApplier {
+        int apply(InstalledDistribution target, ReleaseArtifact artifact, boolean overlay,
+                  boolean force, boolean verbose, PrintWriter out, PrintWriter err)
+                throws IOException, InterruptedException;
+    }
+
+    public record InstalledDistribution(
             Path root,
             String version,
             String variant,
@@ -164,7 +172,7 @@ public final class UpdateCommand implements Callable<Integer> {
             String distributionClassifier) {
     }
 
-    record ReleaseArtifact(String version, String archiveName, URI archiveUri, URI checksumUri) {
+    public record ReleaseArtifact(String version, String archiveName, URI archiveUri, URI checksumUri) {
     }
 
     private final Supplier<Path> installRoot;
@@ -174,6 +182,7 @@ public final class UpdateCommand implements Callable<Integer> {
     private final ReleaseResolver releaseResolver;
     private final InstallerMaterializer installerMaterializer;
     private final InstallerLauncher installerLauncher;
+    private final UpdateApplier updateApplier;
     private final ObjectMapper objectMapper;
     private final PrintWriter out;
     private final PrintWriter err;
@@ -186,8 +195,9 @@ public final class UpdateCommand implements Callable<Integer> {
                 UpdateCommand::currentRuntimeIsManaged,
                 System.getenv(),
                 new DefaultReleaseResolver(new JdkTransport(System.getenv()), JsonUtils.standardMapper()),
-                UpdateCommand::materializeBundledInstaller,
-                UpdateCommand::launchInstaller,
+                null,
+                null,
+                UpdateCommand::applyWithJavaInstaller,
                 JsonUtils.standardMapper(),
                 new PrintWriter(System.out, true),
                 new PrintWriter(System.err, true),
@@ -206,7 +216,7 @@ public final class UpdateCommand implements Callable<Integer> {
                   PrintWriter out,
                   PrintWriter err) {
         this(installRoot, platform, managedRuntime, environment, releaseResolver,
-                installerMaterializer, installerLauncher, objectMapper, out, err, null, null);
+                installerMaterializer, installerLauncher, null, objectMapper, out, err, null, null);
     }
 
     UpdateCommand(Supplier<Path> installRoot,
@@ -221,6 +231,23 @@ public final class UpdateCommand implements Callable<Integer> {
                   PrintWriter err,
                   Path configPath,
                   Path cachePath) {
+        this(installRoot, platform, managedRuntime, environment, releaseResolver,
+                installerMaterializer, installerLauncher, null, objectMapper, out, err, configPath, cachePath);
+    }
+
+    UpdateCommand(Supplier<Path> installRoot,
+                  Supplier<String> platform,
+                  Supplier<Boolean> managedRuntime,
+                  Map<String, String> environment,
+                  ReleaseResolver releaseResolver,
+                  InstallerMaterializer installerMaterializer,
+                  InstallerLauncher installerLauncher,
+                  UpdateApplier updateApplier,
+                  ObjectMapper objectMapper,
+                  PrintWriter out,
+                  PrintWriter err,
+                  Path configPath,
+                  Path cachePath) {
         this.installRoot = installRoot;
         this.platform = platform;
         this.managedRuntime = managedRuntime;
@@ -228,6 +255,7 @@ public final class UpdateCommand implements Callable<Integer> {
         this.releaseResolver = releaseResolver;
         this.installerMaterializer = installerMaterializer;
         this.installerLauncher = installerLauncher;
+        this.updateApplier = updateApplier;
         this.objectMapper = objectMapper;
         this.out = out;
         this.err = err;
@@ -419,8 +447,12 @@ public final class UpdateCommand implements Callable<Integer> {
 
         for (PlannedUpdate entry : toApply) {
             InstalledDistribution target = entry.target();
-            if (target.platform().startsWith("windows-")
-                    || ("any".equals(target.platform()) && "windows".equalsIgnoreCase(OSResolver.os()))) {
+            // On Windows, overlay updates (pipeline-serving, local-runtime, model-staging, etc.)
+            // run natively in Java without bash/curl; only replacing the active base CLI binary
+            // in-process is blocked to avoid file-lock corruption.
+            boolean isWindowsTarget = target.platform().startsWith("windows-")
+                    || ("any".equals(target.platform()) && "windows".equalsIgnoreCase(OSResolver.os()));
+            if (isWindowsTarget && (!entry.overlay() || updateApplier == null)) {
                 err.println("Windows can check for updates, but in-process replacement is not yet supported safely.");
                 err.println("Close Kompile and run the installer for " + entry.artifact().version()
                         + " with variant " + target.variant() + " at " + target.root() + ".");
@@ -428,40 +460,68 @@ public final class UpdateCommand implements Callable<Integer> {
             }
         }
 
-        Path installer = null;
-        try {
-            installer = installerMaterializer.materialize();
-            Map<String, String> childEnvironment = installerEnvironment(environment, installed.root());
-            String configuredBash = environment.get("KOMPILE_BASH");
-            for (PlannedUpdate entry : toApply) {
-                List<String> command = entry.overlay()
-                        ? overlayInstallerCommand(installer, entry.target(), entry.artifact(),
-                                force, verbose, configuredBash)
-                        : installerCommand(installer, entry.target(), entry.artifact(),
-                                force, verbose, configuredBash);
-                int launchCode = installerLauncher.launch(command, childEnvironment);
-                if (launchCode != 0) {
-                    if (entry.overlay()) {
-                        err.println("Kompile component updater failed for " + entry.target().variant()
-                                + " (exit code " + launchCode + ").");
-                    } else {
-                        err.println("Kompile updater failed (exit code " + launchCode + ").");
+        if (updateApplier != null) {
+            try {
+                for (PlannedUpdate entry : toApply) {
+                    int rc = updateApplier.apply(entry.target(), entry.artifact(), entry.overlay(),
+                            force, verbose, out, err);
+                    if (rc != 0) {
+                        if (entry.overlay()) {
+                            err.println("Kompile component updater failed for " + entry.target().variant()
+                                    + " (exit code " + rc + ").");
+                        } else {
+                            err.println("Kompile updater failed (exit code " + rc + ").");
+                        }
+                        return rc;
                     }
-                    return launchCode;
+                    if (entry.overlay()) {
+                        clearBootInfExtracted(entry.target().root());
+                    }
                 }
-                if (entry.overlay()) {
-                    clearBootInfExtracted(entry.target().root());
-                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                err.println("Kompile update was interrupted.");
+                return 1;
+            } catch (IOException | RuntimeException e) {
+                err.println("Kompile update failed: " + usefulMessage(e));
+                return 1;
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            err.println("Kompile update launch was interrupted.");
-            return 1;
-        } catch (IOException | RuntimeException e) {
-            err.println("Could not start the Kompile updater: " + usefulMessage(e));
-            return 1;
-        } finally {
-            deleteQuietly(installer);
+        } else {
+            Path installer = null;
+            try {
+                installer = installerMaterializer.materialize();
+                Map<String, String> childEnvironment = installerEnvironment(environment, installed.root());
+                String configuredBash = environment.get("KOMPILE_BASH");
+                for (PlannedUpdate entry : toApply) {
+                    List<String> command = entry.overlay()
+                            ? overlayInstallerCommand(installer, entry.target(), entry.artifact(),
+                                    force, verbose, configuredBash)
+                            : installerCommand(installer, entry.target(), entry.artifact(),
+                                    force, verbose, configuredBash);
+                    int launchCode = installerLauncher.launch(command, childEnvironment);
+                    if (launchCode != 0) {
+                        if (entry.overlay()) {
+                            err.println("Kompile component updater failed for " + entry.target().variant()
+                                    + " (exit code " + launchCode + ").");
+                        } else {
+                            err.println("Kompile updater failed (exit code " + launchCode + ").");
+                        }
+                        return launchCode;
+                    }
+                    if (entry.overlay()) {
+                        clearBootInfExtracted(entry.target().root());
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                err.println("Kompile update launch was interrupted.");
+                return 1;
+            } catch (IOException | RuntimeException e) {
+                err.println("Could not start the Kompile updater: " + usefulMessage(e));
+                return 1;
+            } finally {
+                deleteQuietly(installer);
+            }
         }
 
         UpdateCheckNotifier.invalidateCache(cachePath);
@@ -899,6 +959,35 @@ public final class UpdateCommand implements Callable<Integer> {
         }
     }
 
+    private static int applyWithJavaInstaller(
+            InstalledDistribution target,
+            ReleaseArtifact artifact,
+            boolean overlay,
+            boolean force,
+            boolean verbose,
+            PrintWriter out,
+            PrintWriter err) throws IOException, InterruptedException {
+        DistributionArchiveInstaller installer = new DistributionArchiveInstaller();
+        DistributionArchiveInstaller.InstallRequest req = new DistributionArchiveInstaller.InstallRequest(
+                target.root(),
+                artifact.version(),
+                target.variant(),
+                target.platform(),
+                target.backendProfile(),
+                target.distributionClassifier(),
+                artifact.archiveName(),
+                artifact.archiveUri(),
+                artifact.checksumUri(),
+                !overlay,
+                overlay,
+                force,
+                verbose,
+                0
+        );
+        installer.install(req, out, err);
+        return 0;
+    }
+
     private static int launchInstaller(
             List<String> command, Map<String, String> environment)
             throws IOException, InterruptedException {
@@ -1002,11 +1091,11 @@ public final class UpdateCommand implements Callable<Integer> {
         }
     }
 
-    static final class DefaultReleaseResolver implements ReleaseResolver {
+    public static final class DefaultReleaseResolver implements ReleaseResolver {
         private final Transport transport;
         private final ObjectMapper objectMapper;
 
-        DefaultReleaseResolver(Transport transport, ObjectMapper objectMapper) {
+        public DefaultReleaseResolver(Transport transport, ObjectMapper objectMapper) {
             this.transport = transport;
             this.objectMapper = objectMapper;
         }
@@ -1154,7 +1243,7 @@ public final class UpdateCommand implements Callable<Integer> {
         }
     }
 
-    static final class JdkTransport implements Transport {
+    public static final class JdkTransport implements Transport {
         private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(15);
         private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(30);
 
@@ -1164,11 +1253,11 @@ public final class UpdateCommand implements Callable<Integer> {
         private String githubToken;
         private boolean githubTokenResolved;
 
-        JdkTransport() {
+        public JdkTransport() {
             this(System.getenv());
         }
 
-        JdkTransport(Map<String, String> environment) {
+        public JdkTransport(Map<String, String> environment) {
             this(environment, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT);
         }
 

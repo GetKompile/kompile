@@ -90,6 +90,16 @@
                 <exclusion><groupId>com.google.errorprone</groupId><artifactId>error_prone_annotations</artifactId></exclusion>
             </exclusions>
         </dependency>
+        <!-- Pure-Java DL4J common utilities (ResumableDownloader for cross-platform updates/installs;
+             no ND4J native/backend classes or JavaCPP). -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>nd4j-common</artifactId>
+            <version>${nd4j.version}</version>
+            <exclusions>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
         <dependency><groupId>commons-io</groupId><artifactId>commons-io</artifactId></dependency>
         <dependency>
             <groupId>org.jline</groupId>

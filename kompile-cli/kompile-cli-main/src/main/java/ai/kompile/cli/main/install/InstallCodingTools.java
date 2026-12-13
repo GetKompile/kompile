@@ -21,6 +21,7 @@ import picocli.CommandLine;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -211,48 +212,18 @@ public class InstallCodingTools implements Callable<Integer> {
     }
 
     private int installFromRelease(Path targetRoot) throws Exception {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        String bashBin = System.getenv("KOMPILE_BASH");
-        if (bashBin == null || bashBin.isBlank()) {
-            bashBin = "bash";
-        }
-        Path installer = UpdateCommand.materializeBundledInstaller();
-        try {
-            List<String> cmd = new ArrayList<>();
-            cmd.add(bashBin);
-            cmd.add(installer.toString());
-            cmd.add("--variant");
-            cmd.add("coding-tools");
-            cmd.add("--dir");
-            cmd.add(targetRoot.toString());
-            if (version != null && !version.isBlank()) {
-                cmd.add("--version");
-                cmd.add(version.trim());
-            }
-            if (baseUrl != null && !baseUrl.isBlank()) {
-                cmd.add("--url");
-                cmd.add(baseUrl.trim());
-            }
-            if (force) {
-                cmd.add("--force");
-            }
-            if (verbose) {
-                cmd.add("--verbose");
-            }
-            System.out.println("Installing coding-tools overlay into " + targetRoot + "...");
-            Process proc = new ProcessBuilder(cmd).inheritIO().start();
-            return proc.waitFor();
-        } catch (IOException e) {
-            if (os.contains("win")) {
-                System.err.println("bash is required for automated release downloads on Windows.");
-                System.err.println("Download kompile-dist-<version>-coding-tools-any.zip and run:");
-                System.err.println("  kompile install coding-tools --local <path-to-zip>");
-                return 3;
-            }
-            throw e;
-        } finally {
-            Files.deleteIfExists(installer);
-        }
+        System.out.println("Installing coding-tools overlay into " + targetRoot + "...");
+        DistributionArchiveInstaller installer = new DistributionArchiveInstaller();
+        return installer.installFromRelease(
+                "coding-tools",
+                targetRoot,
+                version,
+                null,
+                baseUrl,
+                force,
+                verbose,
+                new PrintWriter(System.out, true),
+                new PrintWriter(System.err, true));
     }
 
     /**

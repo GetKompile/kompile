@@ -1506,6 +1506,8 @@ RESOLVE_SECONDS=$((SECONDS - RESOLVE_STARTED))
 DOWNLOAD_STARTED=${SECONDS}
 
 # Fetch one URL into a file (or '-' for stdout), with the progress output the verbosity asks for.
+# Uses HTTP/1.1 + retries (+ byte-range resume when writing to a file) so multi-GB CDN transfers
+# survive HTTP/2 stream resets (curl exit 92) and transient network drops.
 download_url() {
     local url="$1" dest="$2"
     case "${url}" in
@@ -1522,16 +1524,24 @@ download_url() {
             ;;
     esac
     if command -v curl &>/dev/null; then
+        local -a curl_opts=(-fSL --http1.1 --connect-timeout 30 --speed-limit 1024 --speed-time 60 --retry 5 --retry-delay 2 --retry-all-errors)
+        if [ "${dest}" != "-" ]; then
+            curl_opts+=(-C -)
+        fi
         if [ "${VERBOSE}" = true ]; then
-            curl -fSL -o "${dest}" "${url}"
+            curl "${curl_opts[@]}" -o "${dest}" "${url}"
         else
-            curl -fsSL -o "${dest}" --progress-bar "${url}"
+            curl -s "${curl_opts[@]}" --progress-bar -o "${dest}" "${url}"
         fi
     elif command -v wget &>/dev/null; then
+        local -a wget_opts=(--tries=5 --waitretry=2 --timeout=60)
+        if [ "${dest}" != "-" ]; then
+            wget_opts+=(--continue)
+        fi
         if [ "${VERBOSE}" = true ]; then
-            wget -O "${dest}" "${url}"
+            wget "${wget_opts[@]}" -O "${dest}" "${url}"
         else
-            wget -q --show-progress -O "${dest}" "${url}"
+            wget -q --show-progress "${wget_opts[@]}" -O "${dest}" "${url}"
         fi
     else
         error "Neither curl nor wget found. Install one and retry."
@@ -1556,9 +1566,17 @@ download_url_quiet() {
             ;;
     esac
     if command -v curl &>/dev/null; then
-        curl -fsSL -o "${dest}" "${url}"
+        local -a curl_opts=(-fsSL --http1.1 --connect-timeout 30 --speed-limit 1024 --speed-time 60 --retry 5 --retry-delay 2 --retry-all-errors)
+        if [ "${dest}" != "-" ]; then
+            curl_opts+=(-C -)
+        fi
+        curl "${curl_opts[@]}" -o "${dest}" "${url}"
     elif command -v wget &>/dev/null; then
-        wget -q -O "${dest}" "${url}"
+        local -a wget_opts=(-q --tries=5 --waitretry=2 --timeout=60)
+        if [ "${dest}" != "-" ]; then
+            wget_opts+=(--continue)
+        fi
+        wget "${wget_opts[@]}" -O "${dest}" "${url}"
     else
         error "Neither curl nor wget found. Install one and retry."
         exit 1

@@ -17,6 +17,7 @@ import picocli.CommandLine;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -78,41 +79,17 @@ public class InstallCrawlManager implements Callable<Integer> {
     }
 
     private int installFromRelease(Path targetRoot) throws Exception {
-        String bashBin = System.getenv("KOMPILE_BASH");
-        if (bashBin == null || bashBin.isBlank()) {
-            bashBin = "bash";
-        }
-        Path installer = UpdateCommand.materializeBundledInstaller();
-        try {
-            List<String> cmd = new ArrayList<>();
-            cmd.add(bashBin);
-            cmd.add(installer.toString());
-            cmd.add("--variant");
-            cmd.add("crawl-manager");
-            cmd.add("--dir");
-            cmd.add(targetRoot.toString());
-            if (version != null && !version.isBlank()) {
-                cmd.add("--version");
-                cmd.add(version.trim());
-            }
-            if (baseUrl != null && !baseUrl.isBlank()) {
-                cmd.add("--url");
-                cmd.add(baseUrl.trim());
-            }
-            if (force) {
-                cmd.add("--force");
-            }
-            if (verbose) {
-                cmd.add("--verbose");
-            }
-            System.out.println("Installing crawl-manager overlay into " + targetRoot + "...");
-            Process proc = new ProcessBuilder(cmd).inheritIO().start();
-            return proc.waitFor();
-        } catch (IOException e) {
-            System.err.println("Could not launch bundled install.sh: " + e.getMessage());
-            return 3;
-        } finally {
-            Files.deleteIfExists(installer);
-        }
+        System.out.println("Installing crawl-manager overlay into " + targetRoot + "...");
+        DistributionArchiveInstaller installer = new DistributionArchiveInstaller();
+        return installer.installFromRelease(
+                "crawl-manager",
+                targetRoot,
+                version,
+                null,
+                baseUrl,
+                force,
+                verbose,
+                new PrintWriter(System.out, true),
+                new PrintWriter(System.err, true));
     }
 }

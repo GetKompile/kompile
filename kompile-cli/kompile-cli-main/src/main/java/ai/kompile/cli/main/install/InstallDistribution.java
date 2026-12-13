@@ -15,6 +15,7 @@ import picocli.CommandLine;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -85,57 +86,25 @@ public class InstallDistribution implements Callable<Integer> {
         }
         Path targetRoot = (installDir != null ? installDir : KompileHome.installDirectory())
                 .toPath().toAbsolutePath().normalize();
-        String bashBin = System.getenv("KOMPILE_BASH");
-        if (bashBin == null || bashBin.isBlank()) {
-            bashBin = "bash";
-        }
-
-        Path installer = null;
         try {
-            installer = UpdateCommand.materializeBundledInstaller();
-            List<String> cmd = new ArrayList<>();
-            cmd.add(bashBin);
-            cmd.add(installer.toString());
-            cmd.add("--variant");
-            cmd.add(selectedVariant);
-            cmd.add("--dir");
-            cmd.add(targetRoot.toString());
-            if (backend != null && !backend.isBlank()) {
-                cmd.add("--backend-profile");
-                cmd.add(backend.trim());
-            }
+            DistributionArchiveInstaller installer = new DistributionArchiveInstaller();
+            PrintWriter out = new PrintWriter(System.out, true);
+            PrintWriter err = new PrintWriter(System.err, true);
             String effectiveVersion = version;
             if ((effectiveVersion == null || effectiveVersion.isBlank()) && localArchive != null) {
                 effectiveVersion = inferVersionFromArchiveName(localArchive.getName(), selectedVariant);
             }
-            if (effectiveVersion != null && !effectiveVersion.isBlank()) {
-                cmd.add("--version");
-                cmd.add(effectiveVersion.trim());
-            }
-            if (baseUrl != null && !baseUrl.isBlank()) {
-                cmd.add("--url");
-                cmd.add(baseUrl.trim());
-            }
-            if (localArchive != null) {
-                Path archivePath = localArchive.toPath().toAbsolutePath().normalize();
-                if (!Files.isRegularFile(archivePath)) {
-                    System.err.println("Local archive not found: " + archivePath);
-                    return 1;
-                }
-                cmd.add("--archive-url");
-                cmd.add(archivePath.toUri().toString());
-            }
-            if (force) {
-                cmd.add("--force");
-            }
-            if (verbose) {
-                cmd.add("--verbose");
-            }
             System.out.println("Installing Kompile '" + selectedVariant + "' distribution into " + targetRoot + "...");
-            Process proc = new ProcessBuilder(cmd).inheritIO().start();
-            return proc.waitFor();
+            if (localArchive != null) {
+                return installer.installFromLocalArchive(
+                        selectedVariant, localArchive.toPath(), targetRoot,
+                        effectiveVersion, backend, force, verbose, out, err);
+            }
+            return installer.installFromRelease(
+                    selectedVariant, targetRoot, effectiveVersion,
+                    backend, baseUrl, force, verbose, out, err);
         } catch (IOException e) {
-            System.err.println("Could not launch distribution installer: " + e.getMessage());
+            System.err.println("Distribution installation failed: " + e.getMessage());
             if (verbose) {
                 e.printStackTrace(System.err);
             }
@@ -144,13 +113,6 @@ public class InstallDistribution implements Callable<Integer> {
             Thread.currentThread().interrupt();
             System.err.println("Distribution installation was interrupted.");
             return 130;
-        } finally {
-            if (installer != null) {
-                try {
-                    Files.deleteIfExists(installer);
-                } catch (IOException ignored) {
-                }
-            }
         }
     }
 
