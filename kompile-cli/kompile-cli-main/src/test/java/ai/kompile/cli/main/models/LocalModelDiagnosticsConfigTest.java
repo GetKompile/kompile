@@ -8,6 +8,7 @@ package ai.kompile.cli.main.models;
 
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.LocalServingRuntimePool;
+import ai.kompile.cli.main.chat.tools.ProcessLogBrowser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -17,7 +18,9 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -84,21 +87,46 @@ class LocalModelDiagnosticsConfigTest {
     @Test
     void discoversNewestServingAndRuntimeLogReferences(@TempDir Path home) throws Exception {
         Path subDir = home.resolve("logs").resolve("subprocesses");
-        Files.createDirectories(subDir);
-        Path older = subDir.resolve("model-serving-8091.log");
-        Path newer = subDir.resolve("model-serving-8095.log");
-        Files.writeString(older, "old\n");
-        Files.writeString(newer, "DSP_DIAG failure\n");
-        Files.setLastModifiedTime(older, FileTime.fromMillis(1_000_000L));
-        Files.setLastModifiedTime(newer, FileTime.fromMillis(2_000_000L));
+        Path nestedServingDir = subDir.resolve("model-serving");
+        Files.createDirectories(nestedServingDir);
+        Path flatOlder = subDir.resolve("model-serving-8091.log");
+        Path nestedNewer = nestedServingDir.resolve("run-abc123.log");
+        Files.writeString(flatOlder, "old\n");
+        Files.writeString(nestedNewer, "DSP_DIAG pooled failure\n");
+        Files.setLastModifiedTime(flatOlder, FileTime.fromMillis(1_000_000L));
+        Files.setLastModifiedTime(nestedNewer, FileTime.fromMillis(2_000_000L));
 
         Path runtimeLog = home.resolve("logs").resolve("kompile-harness.log");
         Files.writeString(runtimeLog, "harness\n");
+        Path cliDir = home.resolve("logs").resolve("cli");
+        Files.createDirectories(cliDir);
+        Path cliLog = cliDir.resolve("kompile-agent-2026-12-13.log");
+        Files.writeString(cliLog, "cli\n");
 
         ArrayNode refs = LocalModelDiagnosticsConfig.recentLogReferences(home);
-        assertEquals(2, refs.size());
-        assertEquals("subprocess:model-serving-8095.log", refs.get(0).path("logId").asText());
-        assertEquals("runtime:kompile-harness.log", refs.get(1).path("logId").asText());
+        assertEquals(4, refs.size());
+        assertEquals("subprocess:model-serving/run-abc123.log", refs.get(0).path("logId").asText());
+        assertEquals("subprocess:model-serving-8091.log", refs.get(1).path("logId").asText());
+        assertEquals("runtime:kompile-harness.log", refs.get(2).path("logId").asText());
+        assertEquals("runtime:cli/kompile-agent-2026-12-13.log", refs.get(3).path("logId").asText());
+
+        // Verify ProcessLogBrowser can BOTH list AND read the nested subprocess and cli log IDs.
+        var listed = ProcessLogBrowser.listLogs(home, home, "all", "", 0, 50, null);
+        assertTrue(listed.path("ok").asBoolean());
+        Set<String> ids = new HashSet<>();
+        listed.path("logs").forEach(n -> ids.add(n.path("logId").asText()));
+        assertTrue(ids.contains("subprocess:model-serving/run-abc123.log"), "Expected nested subprocess log in " + ids);
+        assertTrue(ids.contains("runtime:cli/kompile-agent-2026-12-13.log"), "Expected cli log in " + ids);
+
+        var readNested = ProcessLogBrowser.readLog(
+                home, home, "subprocess:model-serving/run-abc123.log", "tail", 0L, 0, 50, null, null, null, 0, 0, null, null);
+        assertTrue(readNested.path("ok").asBoolean());
+        assertTrue(readNested.path("output").asText().contains("DSP_DIAG pooled failure"));
+
+        var readCli = ProcessLogBrowser.readLog(
+                home, home, "runtime:cli/kompile-agent-2026-12-13.log", "tail", 0L, 0, 50, null, null, null, 0, 0, null, null);
+        assertTrue(readCli.path("ok").asBoolean());
+        assertTrue(readCli.path("output").asText().contains("cli"));
     }
 
     @Test

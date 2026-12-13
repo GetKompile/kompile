@@ -156,9 +156,11 @@ public final class ProcessLogBrowser {
         }
         if (SCOPE_ALL.equals(scope) || SCOPE_RUNTIME.equals(scope)) {
             scanFlatLogDir(normHome.resolve("logs"), SCOPE_RUNTIME, "runtime:", coordByFile, byId);
+            scanFlatLogDir(normHome.resolve("logs/cli"), SCOPE_RUNTIME, "runtime:cli/", coordByFile, byId);
         }
         if (SCOPE_ALL.equals(scope) || SCOPE_SUBPROCESS.equals(scope)) {
             scanFlatLogDir(normHome.resolve("logs/subprocesses"), SCOPE_SUBPROCESS, "subprocess:", coordByFile, byId);
+            scanSessionLogTree(normHome.resolve("logs/subprocesses"), SCOPE_SUBPROCESS, "subprocess:", coordByFile, byId);
         }
         if (SCOPE_ALL.equals(scope) || SCOPE_LSP.equals(scope)) {
             scanFlatLogDir(normHome.resolve("logs/lsp"), SCOPE_LSP, "lsp:", coordByFile, byId);
@@ -607,32 +609,36 @@ public final class ProcessLogBrowser {
         }
         Path root;
         String scope;
-        boolean nestedSession;
+        boolean nestedOnly;
+        boolean allowOptionalSubdir;
         switch (prefix) {
-            case "project" -> { root = normWork.resolve(".kompile/process-output"); scope = SCOPE_PROJECT; nestedSession = true; }
-            case "global" -> { root = normHome.resolve("process-output"); scope = SCOPE_GLOBAL; nestedSession = true; }
-            case "runtime" -> { root = normHome.resolve("logs"); scope = SCOPE_RUNTIME; nestedSession = false; }
-            case "subprocess" -> { root = normHome.resolve("logs/subprocesses"); scope = SCOPE_SUBPROCESS; nestedSession = false; }
-            case "transcript" -> { root = normHome.resolve("logs/transcripts"); scope = "transcript"; nestedSession = true; }
-            case "lsp" -> { root = normHome.resolve("logs/lsp"); scope = SCOPE_LSP; nestedSession = false; }
+            case "project" -> { root = normWork.resolve(".kompile/process-output"); scope = SCOPE_PROJECT; nestedOnly = true; allowOptionalSubdir = false; }
+            case "global" -> { root = normHome.resolve("process-output"); scope = SCOPE_GLOBAL; nestedOnly = true; allowOptionalSubdir = false; }
+            case "runtime" -> { root = normHome.resolve("logs"); scope = SCOPE_RUNTIME; nestedOnly = false; allowOptionalSubdir = true; }
+            case "subprocess" -> { root = normHome.resolve("logs/subprocesses"); scope = SCOPE_SUBPROCESS; nestedOnly = false; allowOptionalSubdir = true; }
+            case "transcript" -> { root = normHome.resolve("logs/transcripts"); scope = "transcript"; nestedOnly = true; allowOptionalSubdir = false; }
+            case "lsp" -> { root = normHome.resolve("logs/lsp"); scope = SCOPE_LSP; nestedOnly = false; allowOptionalSubdir = false; }
             default -> throw new IllegalArgumentException("Unknown log scope prefix: " + prefix);
         }
         Path canonicalRoot = SafePaths.resolveTrustedPrefix(root);
         String sessionId = "";
         String fileName;
         Path candidate;
-        if (nestedSession) {
+        if (nestedOnly || (allowOptionalSubdir && remainder.contains("/"))) {
             String[] parts = remainder.split("/");
             if (parts.length != 2 || !SAFE_SEGMENT.matcher(parts[0]).matches() || !isLogFileName(parts[1])) {
-                throw new IllegalArgumentException("Invalid session log ID: " + prefix + ":" + remainder);
+                throw new IllegalArgumentException("Invalid nested log ID: " + prefix + ":" + remainder);
+            }
+            if ("runtime".equals(prefix) && !"cli".equals(parts[0])) {
+                throw new IllegalArgumentException("Invalid runtime log subdirectory: " + prefix + ":" + remainder);
             }
             sessionId = parts[0];
             fileName = parts[1];
-            Path sessionDir = canonicalRoot.resolve(sessionId);
-            if (Files.isSymbolicLink(sessionDir)) {
+            Path subDir = canonicalRoot.resolve(sessionId);
+            if (Files.isSymbolicLink(subDir)) {
                 throw new IOException("Refusing to traverse symlink log directory.");
             }
-            candidate = sessionDir.resolve(fileName).normalize();
+            candidate = subDir.resolve(fileName).normalize();
         } else {
             if (remainder.contains("/") || !isLogFileName(remainder)) {
                 throw new IllegalArgumentException("Invalid runtime log ID: " + prefix + ":" + remainder);
@@ -691,8 +697,15 @@ public final class ProcessLogBrowser {
             return "global:" + globalRoot.relativize(norm).toString().replace('\\', '/');
         }
         Path subRoot = normHome.resolve("logs/subprocesses").normalize();
-        if (norm.startsWith(subRoot) && subRoot.relativize(norm).getNameCount() == 1) {
-            return "subprocess:" + norm.getFileName().toString();
+        if (norm.startsWith(subRoot)) {
+            Path rel = subRoot.relativize(norm);
+            if (rel.getNameCount() == 1 || rel.getNameCount() == 2) {
+                return "subprocess:" + rel.toString().replace('\\', '/');
+            }
+        }
+        Path cliLogsRoot = normHome.resolve("logs/cli").normalize();
+        if (norm.startsWith(cliLogsRoot) && cliLogsRoot.relativize(norm).getNameCount() == 1) {
+            return "runtime:cli/" + norm.getFileName().toString();
         }
         Path lspRoot = normHome.resolve("logs/lsp").normalize();
         if (norm.startsWith(lspRoot) && lspRoot.relativize(norm).getNameCount() == 1) {

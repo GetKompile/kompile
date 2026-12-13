@@ -275,7 +275,12 @@ public final class ChatFailureDiagnostics {
             return null;
         }
         Path subDir = normHome.resolve("logs").resolve("subprocesses");
-        return findNewestLogFile(subDir, "model-serving-", Instant.now().minus(RECENT_SERVING_LOG_WINDOW));
+        Instant cutoff = Instant.now().minus(RECENT_SERVING_LOG_WINDOW);
+        Path nested = findNewestLogFile(subDir.resolve("model-serving"), null, cutoff);
+        Path flat = findNewestLogFile(subDir, "model-serving-", cutoff);
+        if (nested == null) return flat;
+        if (flat == null) return nested;
+        return lastModifiedMillis(nested) >= lastModifiedMillis(flat) ? nested : flat;
     }
 
     private static Path findNewestLogFile(Path dir, String prefix, Instant minModified) {
@@ -348,8 +353,15 @@ public final class ChatFailureDiagnostics {
 
     static String scopedLogId(Path normFile, Path normHome) {
         Path subRoot = normHome.resolve("logs").resolve("subprocesses").normalize();
-        if (normFile.startsWith(subRoot) && subRoot.relativize(normFile).getNameCount() == 1) {
-            return "subprocess:" + normFile.getFileName().toString();
+        if (normFile.startsWith(subRoot)) {
+            Path rel = subRoot.relativize(normFile);
+            if (rel.getNameCount() == 1 || rel.getNameCount() == 2) {
+                return "subprocess:" + rel.toString().replace('\\', '/');
+            }
+        }
+        Path cliRoot = normHome.resolve("logs").resolve("cli").normalize();
+        if (normFile.startsWith(cliRoot) && cliRoot.relativize(normFile).getNameCount() == 1) {
+            return "runtime:cli/" + normFile.getFileName().toString();
         }
         Path transcriptRoot = normHome.resolve("logs").resolve("transcripts").normalize();
         if (normFile.startsWith(transcriptRoot) && transcriptRoot.relativize(normFile).getNameCount() == 2) {

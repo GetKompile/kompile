@@ -1304,6 +1304,19 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     return `/api/agents/chat/processes/logs/raw?${params.toString()}`;
   }
 
+  localModelLogId(model: LocalModelEntry): string | null {
+    if (model?.logId && model.logId.trim()) {
+      return model.logId.trim();
+    }
+    if (model?.serving) {
+      const servingRef = this.localDiagRecentLogs.find(ref => ref.logId?.startsWith('subprocess:'));
+      if (servingRef?.logId) {
+        return servingRef.logId;
+      }
+    }
+    return null;
+  }
+
   searchHuggingFace(): void {
     this.hfSearchLoading = true;
     this.error = '';

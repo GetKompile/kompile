@@ -956,9 +956,15 @@
                 and optionally share it with paired mTLS peers.
               </p>
             </div>
-            <button mat-stroked-button type="button" (click)="refreshLocalModels()" [disabled]="localModelsLoading">
-              <mat-icon>refresh</mat-icon> Refresh
-            </button>
+            <div class="row-actions">
+              <a mat-stroked-button href="/processes" data-testid="local-runtime-all-logs-link"
+                 title="Open Process & Subprocess Logs browser">
+                <mat-icon>article</mat-icon> All Logs
+              </a>
+              <button mat-stroked-button type="button" (click)="refreshLocalModels()" [disabled]="localModelsLoading">
+                <mat-icon>refresh</mat-icon> Refresh
+              </button>
+            </div>
           </div>
 
           <div *ngIf="localModelsStatus as st" class="row-title" style="margin-bottom: 12px;">
@@ -972,6 +978,37 @@
             <span class="badge" [class.ok-badge]="st.stagingHealthy" [class.muted-badge]="!st.stagingHealthy">
               {{ st.stagingHealthy ? 'staging healthy (' + st.stagingUrl + ')' : 'staging offline (' + st.stagingUrl + ')' }}
             </span>
+          </div>
+
+          <!-- Always-visible direct raw log links for local model serving & harness logs -->
+          <div class="runtime-logs-strip" style="margin: 10px 0 12px; padding: 10px 12px; border: 1px solid rgba(128,128,128,0.22); border-radius: 6px;"
+               data-testid="local-runtime-logs-panel">
+            <div class="row-title" style="justify-content: space-between; margin-bottom: 6px;">
+              <strong class="small">Runtime &amp; Model-Serving Logs</strong>
+              <span class="muted small" data-testid="local-diagnostics-badge">
+                Logging: {{ localDiagnosticsSummary }}
+              </span>
+            </div>
+            <div *ngIf="localDiagRecentLogs.length > 0" data-testid="local-diag-recent-logs">
+              <div *ngFor="let logRef of localDiagRecentLogs" class="row-title" style="gap: 8px; margin-bottom: 4px; flex-wrap: wrap;">
+                <span class="small">{{ logRef.label }}</span>
+                <a mat-stroked-button [href]="rawLogUrl(logRef.logId, false)" target="_blank" rel="noopener noreferrer"
+                   style="min-width: auto; line-height: 26px; height: 26px; padding: 0 10px; font-size: 12px;"
+                   data-testid="local-diag-open-log-link">
+                  <mat-icon style="font-size: 15px; width: 15px; height: 15px; margin-right: 4px;">open_in_new</mat-icon>
+                  Open log
+                </a>
+                <a mat-button [href]="rawLogUrl(logRef.logId, true)" target="_blank" rel="noopener noreferrer"
+                   style="min-width: auto; line-height: 26px; height: 26px; padding: 0 8px; font-size: 12px;"
+                   data-testid="local-diag-download-log-link">
+                  Download
+                </a>
+              </div>
+            </div>
+            <div *ngIf="localDiagRecentLogs.length === 0" class="muted small" data-testid="local-diag-no-logs">
+              No local model-serving or harness logs found yet under <code>~/.kompile/logs/</code>.
+              Start a local model or open <a href="/processes">Processes &amp; Logs</a> to browse all managed logs.
+            </div>
           </div>
 
           <p *ngIf="localModelsStatus && !localModelsStatus.modelServingInstalled" class="muted small">
@@ -1071,7 +1108,7 @@
                 <mat-checkbox [(ngModel)]="localDiagJavacppDebug" data-testid="local-diag-javacpp-debug">JavaCPP debug</mat-checkbox>
               </div>
 
-              <div class="toolbar-row" style="margin-bottom: 10px;">
+              <div class="toolbar-row" style="margin-bottom: 6px;">
                 <button mat-flat-button color="primary" type="button" (click)="saveLocalDiagnostics(false)"
                         [disabled]="localDiagSaving" data-testid="save-local-diagnostics-btn">
                   {{ localDiagSaving ? 'Saving…' : 'Save & Apply' }}
@@ -1080,24 +1117,6 @@
                         [disabled]="localDiagSaving" data-testid="reset-local-diagnostics-btn">
                   Reset Off
                 </button>
-              </div>
-
-              <div *ngIf="localDiagRecentLogs.length > 0" style="margin-top: 8px;" data-testid="local-diag-recent-logs">
-                <div class="muted small" style="margin-bottom: 4px;"><strong>Direct Raw Logs:</strong></div>
-                <div *ngFor="let logRef of localDiagRecentLogs" class="row-title" style="gap: 8px; margin-bottom: 4px; flex-wrap: wrap;">
-                  <span class="small">{{ logRef.label }}</span>
-                  <a mat-stroked-button [href]="rawLogUrl(logRef.logId, false)" target="_blank" rel="noopener noreferrer"
-                     style="min-width: auto; line-height: 26px; height: 26px; padding: 0 10px; font-size: 12px;"
-                     data-testid="local-diag-open-log-link">
-                    <mat-icon style="font-size: 15px; width: 15px; height: 15px; margin-right: 4px;">open_in_new</mat-icon>
-                    Open log
-                  </a>
-                  <a mat-button [href]="rawLogUrl(logRef.logId, true)" target="_blank" rel="noopener noreferrer"
-                     style="min-width: auto; line-height: 26px; height: 26px; padding: 0 8px; font-size: 12px;"
-                     data-testid="local-diag-download-log-link">
-                    Download
-                  </a>
-                </div>
               </div>
             </div>
           </details>
@@ -1207,6 +1226,13 @@
                         (click)="startLocalModel(m.id, true)" [disabled]="!!localModelBusyId">
                   Start via Staging
                 </button>
+                <a *ngIf="m.serving && localModelLogId(m) as modelLogId"
+                   mat-stroked-button [href]="rawLogUrl(modelLogId, false)"
+                   target="_blank" rel="noopener noreferrer"
+                   data-testid="local-model-open-log-link"
+                   title="Open raw server log in a new browser tab">
+                  <mat-icon>open_in_new</mat-icon> Log
+                </a>
                 <button *ngIf="m.serving" mat-stroked-button color="warn" type="button"
                         (click)="stopLocalModel(m.id)" [disabled]="!!localModelBusyId">
                   <mat-icon>stop</mat-icon> Stop

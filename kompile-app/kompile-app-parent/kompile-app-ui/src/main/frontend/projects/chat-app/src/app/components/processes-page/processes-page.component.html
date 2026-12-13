@@ -595,6 +595,10 @@
                     </div>
                   </div>
                   <div class="row-actions">
+                    <a mat-stroked-button [href]="rawBrowserLogUrl(selectedBrowserLogId, false)"
+                      target="_blank" rel="noopener noreferrer" data-testid="browser-open-raw-log-link">
+                      <mat-icon>open_in_new</mat-icon> Open raw
+                    </a>
                     <button mat-stroked-button type="button" (click)="loadSelectedBrowserLog()" [disabled]="loadingBrowserLog">
                       <mat-icon>refresh</mat-icon> Reload
                     </button>

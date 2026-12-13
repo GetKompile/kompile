@@ -450,6 +450,12 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
     URL.revokeObjectURL(url);
   }
 
+  rawBrowserLogUrl(logId: string, download = false): string {
+    const params = new URLSearchParams({ logId, tail: '2000' });
+    if (download) params.set('download', 'true');
+    return `/api/agents/chat/processes/logs/raw?${params.toString()}`;
+  }
+
   trackBrowserLog(_idx: number, entry: ProcessLogEntry): string {
     return entry.logId;
   }

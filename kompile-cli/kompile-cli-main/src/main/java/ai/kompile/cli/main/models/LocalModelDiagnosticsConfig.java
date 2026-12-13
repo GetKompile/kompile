@@ -270,23 +270,103 @@ public record LocalModelDiagnosticsConfig(
 
     /**
      * Collects clickable managed log references for the newest local model-serving subprocess
-     * log and the newest top-level runtime/harness log so the diagnostics card links straight to them.
+     * log (both pooled {@code logs/subprocesses/model-serving/<runId>.log} and detached
+     * {@code logs/subprocesses/model-serving-*.log}) and the newest harness / CLI log so the
+     * diagnostics card and Local Model Runtime panel always link straight to them.
      */
     public static ArrayNode recentLogReferences(Path kompileHome) {
         ArrayNode logs = MAPPER.createArrayNode();
         Path normHome = kompileHome.toAbsolutePath().normalize();
+        Path subRoot = normHome.resolve("logs").resolve("subprocesses");
 
-        Path servingLog = findNewestFile(normHome.resolve("logs").resolve("subprocesses"), "model-serving-", ".log");
+        // 1. Newest model-serving log (check both nested SubprocessLogWriter dir and flat detached logs).
+        Path nestedServingLog = findNewestFile(subRoot.resolve("model-serving"), null, ".log");
+        Path flatServingLog = findNewestFile(subRoot, "model-serving-", ".log");
+        Path servingLog = pickNewer(nestedServingLog, flatServingLog);
         if (servingLog != null) {
-            logs.add(toLogRef("Local model server (" + servingLog.getFileName() + ")",
-                    "subprocess:" + servingLog.getFileName(), servingLog));
+            String logId = scopedLogId(servingLog, normHome);
+            if (!logId.isBlank()) {
+                logs.add(toLogRef("Local model server (" + servingLog.getFileName() + ")", logId, servingLog));
+            }
         }
+
+        // 2. If there is another distinct model-serving log (e.g. both detached and pooled), surface it too.
+        Path secondaryServing = servingLog != null && servingLog.equals(nestedServingLog)
+                ? flatServingLog : nestedServingLog;
+        if (secondaryServing != null && !secondaryServing.equals(servingLog)) {
+            String logId = scopedLogId(secondaryServing, normHome);
+            if (!logId.isBlank()) {
+                logs.add(toLogRef("Model server (" + secondaryServing.getFileName() + ")", logId, secondaryServing));
+            }
+        }
+
+        // 3. Newest top-level harness/runtime log under ~/.kompile/logs/.
         Path runtimeLog = findNewestFile(normHome.resolve("logs"), null, ".log");
         if (runtimeLog != null) {
-            logs.add(toLogRef("Harness log (" + runtimeLog.getFileName() + ")",
-                    "runtime:" + runtimeLog.getFileName(), runtimeLog));
+            String logId = scopedLogId(runtimeLog, normHome);
+            if (!logId.isBlank()) {
+                logs.add(toLogRef("Harness log (" + runtimeLog.getFileName() + ")", logId, runtimeLog));
+            }
+        }
+
+        // 4. Newest rolled CLI log under ~/.kompile/logs/cli/.
+        Path cliLog = findNewestFile(normHome.resolve("logs").resolve("cli"), null, ".log");
+        if (cliLog != null) {
+            String logId = scopedLogId(cliLog, normHome);
+            if (!logId.isBlank()) {
+                logs.add(toLogRef("CLI log (" + cliLog.getFileName() + ")", logId, cliLog));
+            }
         }
         return logs;
+    }
+
+    /**
+     * Converts a file path under {@code ~/.kompile/logs/...} into the scoped {@code logId}
+     * accepted by {@code ProcessLogBrowser} and {@code /api/agents/chat/processes/logs/raw}.
+     */
+    public static String scopedLogId(Path file, Path kompileHome) {
+        if (file == null || kompileHome == null) {
+            return "";
+        }
+        Path norm = file.toAbsolutePath().normalize();
+        Path normHome = kompileHome.toAbsolutePath().normalize();
+
+        Path subRoot = normHome.resolve("logs").resolve("subprocesses").normalize();
+        if (norm.startsWith(subRoot)) {
+            Path rel = subRoot.relativize(norm);
+            if (rel.getNameCount() == 1 || rel.getNameCount() == 2) {
+                return "subprocess:" + rel.toString().replace('\\', '/');
+            }
+        }
+        Path cliRoot = normHome.resolve("logs").resolve("cli").normalize();
+        if (norm.startsWith(cliRoot) && cliRoot.relativize(norm).getNameCount() == 1) {
+            return "runtime:cli/" + norm.getFileName().toString();
+        }
+        Path transcriptRoot = normHome.resolve("logs").resolve("transcripts").normalize();
+        if (norm.startsWith(transcriptRoot) && transcriptRoot.relativize(norm).getNameCount() == 2) {
+            return "transcript:" + transcriptRoot.relativize(norm).toString().replace('\\', '/');
+        }
+        Path lspRoot = normHome.resolve("logs").resolve("lsp").normalize();
+        if (norm.startsWith(lspRoot) && lspRoot.relativize(norm).getNameCount() == 1) {
+            return "lsp:" + norm.getFileName().toString();
+        }
+        Path logsRoot = normHome.resolve("logs").normalize();
+        if (norm.startsWith(logsRoot) && logsRoot.relativize(norm).getNameCount() == 1) {
+            return "runtime:" + norm.getFileName().toString();
+        }
+        return "";
+    }
+
+    private static Path pickNewer(Path a, Path b) {
+        if (a == null) return b;
+        if (b == null) return a;
+        try {
+            Instant ta = Files.getLastModifiedTime(a).toInstant();
+            Instant tb = Files.getLastModifiedTime(b).toInstant();
+            return tb.isAfter(ta) ? b : a;
+        } catch (IOException ignored) {
+            return a;
+        }
     }
 
     private static ObjectNode toLogRef(String label, String logId, Path file) {

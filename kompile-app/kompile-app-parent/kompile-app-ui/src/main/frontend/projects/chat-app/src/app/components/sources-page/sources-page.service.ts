@@ -423,6 +423,8 @@ export interface LocalModelEntry {
   servingUrl?: string;
   servingPid?: number;
   servingMode?: string;
+  logFile?: string;
+  logId?: string;
   contextWindow?: number;
   declaredContextLength?: number;
   maxPrefillLength?: number;

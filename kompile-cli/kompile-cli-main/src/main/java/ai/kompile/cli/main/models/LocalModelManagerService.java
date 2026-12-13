@@ -290,6 +290,13 @@ public final class LocalModelManagerService {
                 node.put("servingUrl", srv.baseUrl());
                 node.put("servingPid", srv.pid());
                 node.put("servingMode", srv.mode());
+                if (srv.logFile() != null && !srv.logFile().isBlank()) {
+                    node.put("logFile", srv.logFile());
+                    String logId = LocalModelDiagnosticsConfig.scopedLogId(Path.of(srv.logFile()), normHome);
+                    if (!logId.isBlank()) {
+                        node.put("logId", logId);
+                    }
+                }
                 attachLiveRuntimeEnvelope(node, srv.baseUrl());
             } else {
                 node.put("serving", false);
