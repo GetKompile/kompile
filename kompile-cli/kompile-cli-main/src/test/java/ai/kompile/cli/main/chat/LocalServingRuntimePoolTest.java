@@ -13,9 +13,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Map;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -129,10 +130,54 @@ class LocalServingRuntimePoolTest {
         assertEquals(List.of(
                 Map.of("prefixCacheEnabled", true,
                         "prefixCacheMaxBytes",
-                        LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES),
-                Map.of("prefixCacheEnabled", false)), observedOptions);
+                        LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES,
+                        "maxPrefillLength",
+                        LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH,
+                        "maxKvCacheLength",
+                        LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH),
+                Map.of("prefixCacheEnabled", false,
+                        "maxPrefillLength",
+                        LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH,
+                        "maxKvCacheLength",
+                        LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH)), observedOptions);
         assertEquals(2, starts.get(),
                 "enabled and disabled prefix caches must not share a resident runtime");
+    }
+
+    @Test
+    void fixedBufferOptionsSupportOverridesHeadroomBumpAndZeroOptOut() {
+        String prevPrefill = System.getProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY);
+        String prevKv = System.getProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY);
+        try {
+            // Default: fixed-buffer prefill + KV envelope
+            Map<String, Object> defaults = new LinkedHashMap<>();
+            System.clearProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY);
+            System.clearProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY);
+            LocalServingRuntimePool.applyStandardFixedBufferOptions(defaults);
+            assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH, defaults.get("maxPrefillLength"));
+            assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH, defaults.get("maxKvCacheLength"));
+
+            // If maxPrefillLength >= maxKvCacheLength, KV ceiling auto-bumps to preserve decode headroom
+            Map<String, Object> bumped = new LinkedHashMap<>();
+            System.setProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY, "8192");
+            System.setProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY, "8192");
+            LocalServingRuntimePool.applyStandardFixedBufferOptions(bumped);
+            assertEquals(8192, bumped.get("maxPrefillLength"));
+            assertEquals(12288, bumped.get("maxKvCacheLength"));
+
+            // Explicit 0 opts out to variable-shape mode
+            Map<String, Object> optOut = new LinkedHashMap<>();
+            System.setProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY, "0");
+            System.clearProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY);
+            LocalServingRuntimePool.applyStandardFixedBufferOptions(optOut);
+            assertFalse(optOut.containsKey("maxPrefillLength"));
+            assertFalse(optOut.containsKey("maxKvCacheLength"));
+        } finally {
+            if (prevPrefill == null) System.clearProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY);
+            else System.setProperty(LocalServingRuntimePool.MAX_PREFILL_LENGTH_PROPERTY, prevPrefill);
+            if (prevKv == null) System.clearProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY);
+            else System.setProperty(LocalServingRuntimePool.MAX_KV_CACHE_LENGTH_PROPERTY, prevKv);
+        }
     }
 
     @Test

@@ -91,6 +91,11 @@ public class LlmExecutionService {
     private static final String SEQ_BUCKETS_PROP = "kompile.llm.seqBuckets";
     private static final String SEQ_BUCKETS_DEFAULT = "256,512,1024,2048,4096";
 
+    // Fixed-buffer prefill envelope for DSP plan reuse across calls of varying prompt length.
+    // Unset derives a headroom-preserving value from kvBucket; 0 opts out to variable-shape.
+    static final String MAX_PREFILL_LENGTH_PROP = "kompile.llm.maxPrefillLength";
+    private static final int MIN_FIXED_BUFFER_KV_BUCKET = 512;
+
     // Decode chunk size for retained-KV continuation on in-graph-KV GGUF models.
     // maxTokens remains the total per-request output ceiling.
     static final String CONTINUATION_CHUNK_TOKENS_PROP =
@@ -170,14 +175,17 @@ public class LlmExecutionService {
                 modelContextWindow = Math.min(modelContextWindow, decoderConfig.getMaxContextLength());
             }
             int kvBucket = computeKvBucket(modelContextWindow, hiddenSize);
+            int maxPrefillLength = resolveMaxPrefillLength(kvBucket);
 
-            // Build GenerationPipeline from model path with the bucketed maxKvCacheLength.
+            // Build GenerationPipeline from model path with bucketed maxKvCacheLength and
+            // fixed-buffer maxPrefillLength so DSP prefill+decode plans freeze once and reuse.
             SamplingConfig defaultConfig = SamplingConfig.defaultConfig();
             GenerationPipelineConfig config = GenerationPipelineConfig.builder()
                     .decoderPath(modelPath)
                     .samplingConfig(defaultConfig)
                     .kvCacheStrategy(cacheStrategy)
                     .maxKvCacheLength(kvBucket)
+                    .maxPrefillLength(maxPrefillLength)
                     .prefillLastPositionLogitsEnabled(true)
                     .build();
 
@@ -194,8 +202,8 @@ public class LlmExecutionService {
 
             long memoryUsage = estimateMemoryUsageMb(null);
 
-            log.info("LLM model loaded successfully: {} (memory ~{}MB, kvBucket={}, contextWindow={})",
-                    modelId, memoryUsage, kvBucket, modelContextWindow);
+            log.info("LLM model loaded successfully: {} (memory ~{}MB, kvBucket={}, maxPrefillLength={}, contextWindow={})",
+                    modelId, memoryUsage, kvBucket, maxPrefillLength, modelContextWindow);
 
             return LlmModelStatusResponse.builder()
                     .modelId(modelId)
@@ -1064,6 +1072,38 @@ public class LlmExecutionService {
         log.info("LLM KV bucket selected: {} (declaredContext={}, configuredCeiling={}, hiddenSize={}, seqBuckets={})",
                 memoryClamped, modelContextWindow, configuredCeiling, hiddenSize, Arrays.toString(seqBuckets));
         return memoryClamped;
+    }
+
+    /**
+     * Derive the fixed-buffer {@code maxPrefillLength} for a loaded KV bucket so DSP prefill+decode
+     * plans freeze once and reuse in place across varying prompt lengths.
+     *
+     * <p>Always returns a value strictly smaller than {@code kvBucket} (leaving decode headroom)
+     * or {@code 0} when explicitly disabled via {@code -Dkompile.llm.maxPrefillLength=0} or when
+     * the bucket is smaller than {@link #MIN_FIXED_BUFFER_KV_BUCKET}.</p>
+     */
+    static int resolveMaxPrefillLength(int kvBucket) {
+        if (kvBucket <= 1) {
+            return 0;
+        }
+        String override = System.getProperty(MAX_PREFILL_LENGTH_PROP);
+        if (override != null && !override.isBlank()) {
+            try {
+                int parsed = Integer.parseInt(override.trim());
+                if (parsed <= 0) {
+                    return 0;
+                }
+                return Math.min(parsed, kvBucket - 1);
+            } catch (NumberFormatException ignored) {
+                log.warn("Invalid {}='{}', falling back to derived fixed-buffer prefill length",
+                        MAX_PREFILL_LENGTH_PROP, override);
+            }
+        }
+        if (kvBucket < MIN_FIXED_BUFFER_KV_BUCKET) {
+            return 0;
+        }
+        int decodeReserve = Math.min(2048, Math.max(256, kvBucket / 4));
+        return Math.max(1, kvBucket - decodeReserve);
     }
 
     /**

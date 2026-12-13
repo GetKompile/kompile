@@ -101,6 +101,32 @@ class LlmExecutionServiceTest {
     }
 
     @Test
+    void fixedBufferMaxPrefillLengthLeavesDecodeHeadroomAndHonorsOverride() {
+        String previous = System.getProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP);
+        try {
+            System.clearProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP);
+            assertEquals(0, LlmExecutionService.resolveMaxPrefillLength(256));
+            assertEquals(256, LlmExecutionService.resolveMaxPrefillLength(512));
+            assertEquals(1536, LlmExecutionService.resolveMaxPrefillLength(2048));
+            assertEquals(3072, LlmExecutionService.resolveMaxPrefillLength(4096));
+            assertEquals(6144, LlmExecutionService.resolveMaxPrefillLength(8192));
+
+            System.setProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP, "4096");
+            assertEquals(4095, LlmExecutionService.resolveMaxPrefillLength(4096));
+            assertEquals(4096, LlmExecutionService.resolveMaxPrefillLength(8192));
+
+            System.setProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP, "0");
+            assertEquals(0, LlmExecutionService.resolveMaxPrefillLength(4096));
+        } finally {
+            if (previous == null) {
+                System.clearProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP);
+            } else {
+                System.setProperty(LlmExecutionService.MAX_PREFILL_LENGTH_PROP, previous);
+            }
+        }
+    }
+
+    @Test
     void continuationChunkIsBoundedByTotalRequestCapacity() {
         assertEquals(384,
                 LlmExecutionService.validateContinuationChunkTokens(384, 768));

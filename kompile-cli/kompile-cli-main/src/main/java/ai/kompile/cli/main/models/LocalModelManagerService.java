@@ -394,6 +394,7 @@ public final class LocalModelManagerService {
             opts.put("detached", Boolean.TRUE);
             opts.put("prefixCacheEnabled", Boolean.TRUE);
             opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
+            LocalServingRuntimePool.applyStandardFixedBufferOptions(opts);
             if (port != null && port > 0) {
                 opts.put("port", port);
             }
@@ -519,6 +520,7 @@ public final class LocalModelManagerService {
                 if (prefixCacheEnabled) {
                     opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
                 }
+                LocalServingRuntimePool.applyStandardFixedBufferOptions(opts);
                 long idleMs = configuredAutoIdleMs();
                 if (idleMs > 0) {
                     opts.put("idleShutdownMs", idleMs);

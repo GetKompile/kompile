@@ -103,6 +103,10 @@ class LocalModelManagerServiceTest {
         assertEquals(Boolean.TRUE, launchOptions.get(0).get("prefixCacheEnabled"));
         assertEquals(LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES,
                 launchOptions.get(0).get("prefixCacheMaxBytes"));
+        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH,
+                launchOptions.get(0).get("maxPrefillLength"));
+        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH,
+                launchOptions.get(0).get("maxKvCacheLength"));
         assertTrue(((Number) launchOptions.get(0).get("idleShutdownMs")).longValue() > 0L);
 
         // Turn 2 (simulating a brand-new web harness CLI process) reuses the exact same warm server.
@@ -153,6 +157,10 @@ class LocalModelManagerServiceTest {
         assertFalse(first.path("alreadyRunning").asBoolean(false));
         assertEquals(1, launches.get());
         assertEquals(Boolean.TRUE, launchOptions.get(0).get("prefixCacheEnabled"));
+        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_PREFILL_LENGTH,
+                launchOptions.get(0).get("maxPrefillLength"));
+        assertEquals(LocalServingRuntimePool.STANDARD_CHAT_MAX_KV_CACHE_LENGTH,
+                launchOptions.get(0).get("maxKvCacheLength"));
 
         var second = LocalModelManagerService.startServer(
                 home, tempDir, "Qwen2.5-0.5B-Instruct", "127.0.0.1", null, false, 60);
