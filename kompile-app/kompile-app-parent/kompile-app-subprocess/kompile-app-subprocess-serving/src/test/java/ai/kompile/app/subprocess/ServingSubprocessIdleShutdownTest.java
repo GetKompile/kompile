@@ -93,4 +93,33 @@ class ServingSubprocessIdleShutdownTest {
             }
         }
     }
+
+    @Test
+    void preloadTrackerExposesLoadingStatusAndGuardsChatUntilComplete() throws Exception {
+        try (ServingSubprocessMain.ServingComponents components =
+                     ServingSubprocessMain.createServingComponents(
+                             "http://127.0.0.1:19090/", "/tmp/managed-llm-cache")) {
+            var tracker = new ServingSubprocessMain.PreloadTracker("qwen-local-test");
+            var api = ServingSubprocessMain.servingApiWithWatchdog(components, null, tracker);
+
+            var loadingStatus = api.status().getBody();
+            assertFalse(Boolean.TRUE.equals(loadingStatus.get("loaded")));
+            assertTrue(Boolean.TRUE.equals(loadingStatus.get("loading")));
+            assertEquals("qwen-local-test", loadingStatus.get("loadingModelId"));
+            assertEquals(ServingSubprocessMain.PreloadTracker.DEFAULT_PRELOAD_PHASE,
+                    loadingStatus.get("loadingPhase"));
+
+            var chatWhileLoading = api.chat(java.util.Map.of("maxTokens", 16)).getBody();
+            assertTrue(String.valueOf(chatWhileLoading.get("finishReason")).contains("still loading"));
+
+            tracker.markComplete();
+            var settledStatus = api.status().getBody();
+            assertFalse(Boolean.TRUE.equals(settledStatus.get("loading")));
+
+            var failedTracker = new ServingSubprocessMain.PreloadTracker("broken-model");
+            failedTracker.markFailed(new IllegalStateException("corrupt weights"));
+            var failedApi = ServingSubprocessMain.servingApiWithWatchdog(components, null, failedTracker);
+            assertEquals("corrupt weights", failedApi.status().getBody().get("preloadError"));
+        }
+    }
 }

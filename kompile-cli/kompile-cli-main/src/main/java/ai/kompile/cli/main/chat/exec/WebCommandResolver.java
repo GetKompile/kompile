@@ -921,14 +921,29 @@ public final class WebCommandResolver {
         // Switchable vendors and native frameworks — the web mirror of the interactive
         // picker's vendor page. Selection uses /model <vendor>:<model>.
         WebModelCatalog.putVendors(data, config);
-        if (listing.note() != null && !listing.note().isBlank()) {
-            data.put("note", listing.note());
+        List<ai.kompile.cli.main.models.LocalModelManagerService.RunningServer> warmLocalServers =
+                "kompile-local".equalsIgnoreCase(listing.provider())
+                        ? ai.kompile.cli.main.models.LocalModelManagerService.activeRunningServers(
+                                ai.kompile.cli.common.KompileHome.homeDirectory().toPath())
+                        : List.of();
+        String note = listing.note();
+        if ((note == null || note.isBlank()) && "kompile-local".equalsIgnoreCase(listing.provider())
+                && !listing.entries().isEmpty()) {
+            note = localModelRuntimeNote(current, warmLocalServers);
+        }
+        if (note != null && !note.isBlank()) {
+            data.put("note", note);
         }
         ArrayNode models = data.putArray("models");
         for (WebModelCatalog.Entry entry : listing.entries()) {
             ObjectNode model = models.addObject();
             model.put("id", entry.id());
-            if (entry.display() != null && !entry.display().equals(entry.id())) {
+            boolean warm = isWarmLocalModel(entry.id(), warmLocalServers);
+            String baseDisplay = entry.display() != null && !entry.display().equals(entry.id())
+                    ? entry.display() : entry.id();
+            if (warm) {
+                model.put("display", baseDisplay + " (loaded)");
+            } else if (entry.display() != null && !entry.display().equals(entry.id())) {
                 model.put("display", entry.display());
             }
             if (entry.contextLimit() != null && entry.contextLimit() > 0) {
@@ -1206,16 +1221,59 @@ public final class WebCommandResolver {
         WebModelCatalog.Listing listing = WebModelCatalog.listing(
                 WebModelCatalog.vendorCandidate(config, wireProvider, null), null);
         data.put("liveListingAvailable", listing.liveListingAvailable());
-        if (listing.note() != null && !listing.note().isBlank()) data.put("note", listing.note());
+        List<ai.kompile.cli.main.models.LocalModelManagerService.RunningServer> warmLocalServers =
+                "kompile-local".equalsIgnoreCase(wireProvider)
+                        ? ai.kompile.cli.main.models.LocalModelManagerService.activeRunningServers(
+                                ai.kompile.cli.common.KompileHome.homeDirectory().toPath())
+                        : List.of();
+        String note = listing.note();
+        if ((note == null || note.isBlank()) && "kompile-local".equalsIgnoreCase(wireProvider)
+                && !listing.entries().isEmpty()) {
+            note = localModelRuntimeNote(config == null ? null : config.getModel(), warmLocalServers);
+        }
+        if (note != null && !note.isBlank()) data.put("note", note);
         ArrayNode models = data.putArray("models");
         for (WebModelCatalog.Entry entry : listing.entries()) {
             ObjectNode model = models.addObject();
             model.put("id", entry.id());
+            if (isWarmLocalModel(entry.id(), warmLocalServers)) {
+                model.put("display", entry.id() + " (loaded)");
+            }
             if (entry.contextLimit() != null && entry.contextLimit() > 0) model.put("contextLimit", entry.contextLimit());
         }
         // Vendor chips ride along so the dialog can switch scope in place.
         WebModelCatalog.putVendors(data, config);
         return data;
+    }
+
+    static boolean isWarmLocalModel(
+            String modelId,
+            List<ai.kompile.cli.main.models.LocalModelManagerService.RunningServer> servers) {
+        if (modelId == null || modelId.isBlank() || servers == null || servers.isEmpty()) {
+            return false;
+        }
+        for (var server : servers) {
+            if (server != null && server.modelId() != null
+                    && server.modelId().equalsIgnoreCase(modelId.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static String localModelRuntimeNote(
+            String currentModel,
+            List<ai.kompile.cli.main.models.LocalModelManagerService.RunningServer> servers) {
+        if (servers != null && !servers.isEmpty()) {
+            if (isWarmLocalModel(currentModel, servers)) {
+                return "Loaded in memory — ready for fast replies";
+            }
+            String loadedId = servers.get(0).modelId();
+            if (loadedId != null && !loadedId.isBlank()) {
+                return "On disk (" + loadedId + " currently loaded) — switches on first message";
+            }
+        }
+        return "On disk — loads into memory on first message";
     }
 
     private static Resolution model(String prompt, WebChatInput input) {

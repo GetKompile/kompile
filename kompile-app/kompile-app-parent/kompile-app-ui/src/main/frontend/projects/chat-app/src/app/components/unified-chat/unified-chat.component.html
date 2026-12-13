@@ -1173,7 +1173,7 @@
               <span *ngIf="message.role === 'system'">{{ message.kind === 'monitor' ? 'Monitor' : 'System' }}</span>
             </strong>
             <div class="message-header-actions">
-              <span *ngIf="message.isStreaming" class="streaming-indicator">typing...</span>
+              <span *ngIf="message.isStreaming" class="streaming-indicator" data-testid="streaming-indicator">{{ streamingHeaderLabel(message) }}</span>
               <!-- Message Actions (visible on hover, hidden during streaming) -->
               <div class="message-actions" *ngIf="!message.isStreaming">
                 <!-- Copy button -->
@@ -1323,7 +1323,19 @@
             <!-- CLI command outcomes render as plain status text; the interactive
                  pickers live in the Session Configuration modal (settings sidebar). -->
 
-            <span class="streaming-cursor" *ngIf="message.isStreaming" data-testid="streaming-cursor">▌</span>
+            <!-- Live runtime status while a local model is loading from disk, staging, or compiling -->
+            <div *ngIf="showInlineRunStatus(message) && currentRunStatus as status"
+              class="model-loading-status" role="status" aria-live="polite" data-testid="model-loading-status"
+              [attr.data-phase]="status.phase">
+              <div class="model-loading-status-row">
+                <span class="model-loading-spinner" aria-hidden="true"></span>
+                <span class="model-loading-message">{{ status.message }}</span>
+                <span *ngIf="runStatusElapsedText as elapsed" class="model-loading-elapsed" data-testid="model-loading-elapsed">{{ elapsed }}</span>
+              </div>
+              <div *ngIf="runStatusHint as hint" class="model-loading-detail" data-testid="model-loading-detail">{{ hint }}</div>
+            </div>
+
+            <span class="streaming-cursor" *ngIf="message.isStreaming && !showInlineRunStatus(message)" data-testid="streaming-cursor">▌</span>
           </div>
 
           <!-- Performance Metrics -->
@@ -1733,7 +1745,7 @@
       <div class="streaming-bar" *ngIf="isStreaming" data-testid="streaming-bar">
         <div class="streaming-indicator-bar">
           <span class="pulse-dot"></span>
-          <span>Agent is responding...</span>
+          <span data-testid="streaming-bar-label">{{ streamingBarLabel }}</span>
         </div>
         <button mat-stroked-button color="warn" type="button" class="stop-btn-inline" (click)="cancelStreaming()"
           title="Stop agent execution (Esc)">

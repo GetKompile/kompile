@@ -383,6 +383,32 @@ class KompileCliHarnessClientTest {
     }
 
     @Test
+    void forwardsStatusEventsBeforeAndDuringTurn() {
+        FakeProcess fake = new FakeProcess(String.join("\n", List.of(
+                "{\"seq\":1,\"type\":\"status\",\"session_id\":\"browser-session\",\"data\":{\"phase\":\"loading_model\",\"message\":\"Loading Qwen3-4B from disk...\",\"model\":\"Qwen3-4B\",\"detail\":\"Loading weights\",\"elapsedMs\":1500}}",
+                "{\"seq\":2,\"type\":\"status\",\"session_id\":\"browser-session\",\"data\":{\"phase\":\"ready\",\"message\":\"Model Qwen3-4B loaded\",\"model\":\"Qwen3-4B\"}}",
+                "{\"seq\":3,\"type\":\"session\",\"session_id\":\"browser-session\"}",
+                "{\"seq\":4,\"type\":\"text\",\"text\":\"hello\"}",
+                "{\"seq\":5,\"type\":\"result\",\"text\":\"hello\",\"exit\":0}"
+        )) + "\n", "", 0);
+        client = clientWith(fake);
+        RecordingSink sink = new RecordingSink();
+        AgentChatRequest request = request("hi");
+        request.setSessionId("browser-session");
+
+        client.runTurn("status-run", request, sink);
+
+        assertEquals(List.of("start", "status", "status", "harness_session", "chunk", "complete"), sink.names());
+        JsonNode loading = (JsonNode) sink.events.get(1).data;
+        assertEquals("loading_model", loading.path("phase").asText());
+        assertEquals("Loading Qwen3-4B from disk...", loading.path("message").asText());
+        assertEquals("Loading weights", loading.path("detail").asText());
+        assertEquals(1500L, loading.path("elapsedMs").asLong());
+        JsonNode ready = (JsonNode) sink.events.get(2).data;
+        assertEquals("ready", ready.path("phase").asText());
+    }
+
+    @Test
     void rejectsNonMonotonicHarnessEventsAsProtocolFailure() {
         FakeProcess fake = new FakeProcess(String.join("\n", List.of(
                 "{\"seq\":1,\"type\":\"session\",\"session_id\":\"s\"}",

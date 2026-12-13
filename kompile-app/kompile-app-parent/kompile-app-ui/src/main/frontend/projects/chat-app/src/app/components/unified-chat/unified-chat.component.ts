@@ -29,7 +29,7 @@ import { CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult, CliAuth
 import { ChatModelSelectorComponent, ChatSessionMetadata } from '../chat-model-selector/chat-model-selector.component';
 import { isCostCommand } from '../cost-report/cost-report.component';
 import { isDashboardCommand } from '../dashboard-report/dashboard-report.component';
-import { ChatActivity, chatActivity, IDLE_CHAT_ACTIVITY } from '../chat-activity-indicator/chat-activity-indicator.component';
+import { ChatActivity, chatActivity, IDLE_CHAT_ACTIVITY, runStatusShortLabel } from '../chat-activity-indicator/chat-activity-indicator.component';
 import { groupHarnessProcesses, HarnessProcessGroup, HarnessProcessView, harnessAgentIdentity, harnessAgentUsage, harnessAgentDetails, isHarnessAgent } from './harness-processes';
 import { ChatHostContext, ChatHostEvent, ChatHostEventDetail, snapshotChatHostContext } from './chat-host-context';
 import { progressReportPosted } from './progress-report-notice';
@@ -39,7 +39,7 @@ export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
 import { isHarnessBackendMode } from '@shared/services/config.service';
 import { ServiceEndpointRouter } from '@shared/services/service-endpoint-routing';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
-import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessRunClosedError, WorkflowTeam } from '@shared/services/local-agent-chat.service';
+import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessRunClosedError, HarnessRunStatus, WorkflowTeam } from '@shared/services/local-agent-chat.service';
 import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
 import { ChatHistoryService, ChatMessageDto } from '@shared/services/chat-history.service';
@@ -2630,9 +2630,94 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.cdr.detectChanges();
   }
   get harnessActivity() { return this.agentChatService.harnessActivity; }
+  currentRunStatus: HarnessRunStatus | null = null;
+  private runStatusPhaseStartedAt = 0;
+  private runStatusLastPhase = '';
+
+  private updateRunStatus(status: HarnessRunStatus | null): void {
+    if (!status || !status.message) {
+      this.currentRunStatus = null;
+      this.runStatusLastPhase = '';
+      this.runStatusPhaseStartedAt = 0;
+      return;
+    }
+    const now = Date.now();
+    if (typeof status.elapsedMs === 'number' && Number.isFinite(status.elapsedMs) && status.elapsedMs >= 0) {
+      this.runStatusPhaseStartedAt = now - status.elapsedMs;
+      this.runStatusLastPhase = status.phase;
+    } else if (status.phase !== this.runStatusLastPhase || !this.runStatusPhaseStartedAt) {
+      this.runStatusLastPhase = status.phase;
+      this.runStatusPhaseStartedAt = now;
+    }
+    this.currentRunStatus = status;
+  }
+
+  get runStatusElapsedText(): string {
+    if (!this.currentRunStatus || !this.runStatusPhaseStartedAt) return '';
+    const elapsedSec = Math.floor(Math.max(0, Date.now() - this.runStatusPhaseStartedAt) / 1000);
+    if (elapsedSec < 1) return '';
+    if (elapsedSec < 60) return `${elapsedSec}s`;
+    const mins = Math.floor(elapsedSec / 60);
+    const secs = elapsedSec % 60;
+    return `${mins}m ${secs}s`;
+  }
+
+  get runStatusHint(): string {
+    const status = this.currentRunStatus;
+    if (!status) return '';
+    if (status.detail && status.detail.trim()) return status.detail.trim();
+    if (status.phase === 'loading_model' || status.phase === 'starting_server') {
+      return 'First load reads model weights into memory — subsequent turns reuse the warm model.';
+    }
+    if (status.phase === 'converting') {
+      return 'One-time conversion to SameDiff format — cached on disk for future chats.';
+    }
+    return '';
+  }
+
+  showInlineRunStatus(message: UnifiedMessage): boolean {
+    return Boolean(
+      message.role === 'assistant'
+      && message.isStreaming
+      && this.currentRunStatus?.message
+      && !message.content
+      && !(message.toolUses && message.toolUses.length > 0)
+    );
+  }
+
+  streamingHeaderLabel(message: UnifiedMessage): string {
+    if (this.currentRunStatus?.message) {
+      const label = runStatusShortLabel(this.currentRunStatus);
+      return label ? `${label.toLowerCase()}...` : 'loading...';
+    }
+    const runningTool = message.toolUses?.filter(call => call.status === 'started').slice(-1)[0];
+    if (runningTool) return `running ${runningTool.tool}...`;
+    if (message.content?.startsWith('<thinking>') && !message.content.includes('</thinking>')) {
+      return 'thinking...';
+    }
+    return 'typing...';
+  }
+
+  get streamingBarLabel(): string {
+    if (this.currentRunStatus?.message) {
+      const elapsed = this.runStatusElapsedText;
+      return elapsed ? `${this.currentRunStatus.message} (${elapsed})` : this.currentRunStatus.message;
+    }
+    const last = this.messages[this.messages.length - 1];
+    if (last?.isStreaming) {
+      const runningTool = last.toolUses?.filter(call => call.status === 'started').slice(-1)[0];
+      if (runningTool) return `Running ${runningTool.tool}...`;
+      if (last.content?.startsWith('<thinking>') && !last.content.includes('</thinking>')) {
+        return 'Thinking...';
+      }
+    }
+    return 'Agent is responding...';
+  }
+
   get activityIndicator(): ChatActivity {
     return chatActivity({ streaming: this.isStreaming, loading: this.isLoading || this.discoveringRun, compacting: this.isCompacting,
       transcriptLoading: this.workspaceTranscriptLoading, harness: this.harnessActivity,
+      runStatus: this.currentRunStatus,
       message: this.messages[this.messages.length - 1],
       externalLabel: this.externalUpdateLabel });
   }
@@ -3006,6 +3091,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
     const revision = this.invalidateLifecycle();
     this.closeLiveTranscriptStream();
+    this.updateRunStatus(null);
     this.isStreaming = true;
 
     // Create a session for agent chat if needed
@@ -3099,6 +3185,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const titleSub = this.agentChatService.getSessionTitle?.().subscribe(event => {
       if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
       this.applyGeneratedSessionTitle(event);
+    });
+
+    // Live runtime status updates (e.g. local model loading from disk, staging, DSP compilation).
+    const runStatusSub = this.agentChatService.getRunStatus?.().subscribe(status => {
+      if (!this.streamIsCurrent(revision)) return;
+      this.updateRunStatus(status);
+      if (status) this.shouldScrollToBottom = true;
     });
 
     // Subscribe to chat stats (token metrics)
@@ -3228,6 +3321,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (liveMessagesSub) this.activeStreamingSubs.push(liveMessagesSub);
     if (toolCallsSub) this.activeStreamingSubs.push(toolCallsSub);
     if (reasoningTrailsSub) this.activeStreamingSubs.push(reasoningTrailsSub);
+    if (runStatusSub) this.activeStreamingSubs.push(runStatusSub);
 
     // Add placeholder assistant message
     const assistantMessage: UnifiedMessage = {
@@ -3309,6 +3403,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   private cleanupStreaming(): void {
+    this.updateRunStatus(null);
+
     // Clear streaming interval
     if (this.streamingUpdateInterval) {
       clearInterval(this.streamingUpdateInterval);

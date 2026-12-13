@@ -450,6 +450,15 @@ public final class LocalModelManagerService {
                                        ChatConfig config,
                                        int timeoutSeconds)
             throws KompileLocalServingBootstrap.BootstrapException {
+        return ensureWarmServer(kompileHome, config, timeoutSeconds, null);
+    }
+
+    public static URI ensureWarmServer(
+            Path kompileHome,
+            ChatConfig config,
+            int timeoutSeconds,
+            java.util.function.Consumer<KompileLocalServingBootstrap.StartupProgress> progress)
+            throws KompileLocalServingBootstrap.BootstrapException {
         Objects.requireNonNull(config, "config");
         Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
         String requestedModel = normalizeRequestedModelId(config.getModel());
@@ -485,6 +494,17 @@ public final class LocalModelManagerService {
                     Set<RunningServer> evicted = new LinkedHashSet<>();
                     for (int i = 0; i < toEvict && i < autoServers.size(); i++) {
                         RunningServer victim = autoServers.get(i);
+                        if (progress != null) {
+                            try {
+                                progress.accept(new KompileLocalServingBootstrap.StartupProgress(
+                                        "evicting",
+                                        "Unloading " + victim.modelId() + " to free memory...",
+                                        requestedModel,
+                                        "Switching local model to " + requestedModel,
+                                        0L));
+                            } catch (RuntimeException ignored) {
+                            }
+                        }
                         stopProcessHandle(victim.pid());
                         evicted.add(victim);
                     }
@@ -502,6 +522,9 @@ public final class LocalModelManagerService {
                 long idleMs = configuredAutoIdleMs();
                 if (idleMs > 0) {
                     opts.put("idleShutdownMs", idleMs);
+                }
+                if (progress != null) {
+                    opts.put(KompileLocalServingBootstrap.PROGRESS_LISTENER_OPTION, progress);
                 }
 
                 ChatConfig launchConfig = new ChatConfig("kompile-local", null, requestedModel, null);
@@ -704,6 +727,18 @@ public final class LocalModelManagerService {
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────
+
+    /**
+     * Returns live local model servers recorded in {@code servers.json} whose OS process is
+     * currently alive. Fast local check with no network probes, suitable for UI model pickers.
+     */
+    public static List<RunningServer> activeRunningServers(Path kompileHome) {
+        try {
+            return List.copyOf(loadAndPruneServers(SafePaths.resolveTrustedPrefix(kompileHome)));
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
 
     static List<RunningServer> loadAndPruneServers(Path kompileHome) throws IOException {
         Path file = serversFile(kompileHome);

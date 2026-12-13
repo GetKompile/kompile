@@ -462,6 +462,17 @@ public final class HeadlessAgentRunner {
         // First-party local model mode in the web/headless harness: reuse a running persistent
         // local server for this model or start a detached auto-managed one (with prefix caching
         // and idle auto-shutdown) so subsequent web/CLI turns do not reload the model from disk.
+        final java.util.function.Consumer<ai.kompile.cli.main.chat.KompileLocalServingBootstrap.StartupProgress> localStartupProgress =
+                progress -> {
+                    if (events.isClosed() || progress == null) return;
+                    events.publish(HeadlessRunEvent.status(
+                            opts.sessionId(),
+                            progress.phase(),
+                            progress.message(),
+                            progress.modelId(),
+                            progress.detail(),
+                            progress.elapsedMs()));
+                };
         if (!serverMode && !durableResume && config.isKompileLocalServing()
                 && config.getLocalServingBinding() == null
                 && (config.getBaseUrl() == null || config.getBaseUrl().isBlank())) {
@@ -472,7 +483,7 @@ public final class HeadlessAgentRunner {
             if (ai.kompile.cli.main.models.LocalModelManagerService.isPersistentServingEnabled()) {
                 try {
                     java.net.URI endpoint = ai.kompile.cli.main.models.LocalModelManagerService
-                            .ensureWarmServer(kompileHome, config, startupTimeoutSeconds);
+                            .ensureWarmServer(kompileHome, config, startupTimeoutSeconds, localStartupProgress);
                     config.setManagedLocalServingUrl(endpoint.toString());
                 } catch (ai.kompile.cli.main.chat.KompileLocalServingBootstrap.BootstrapException e) {
                     String msg = "Could not start Kompile local serving for model '"
@@ -489,7 +500,7 @@ public final class HeadlessAgentRunner {
                 } else {
                     try (ai.kompile.cli.main.chat.LocalServingRuntimePool.Lease runtime =
                                  ai.kompile.cli.main.chat.LocalServingRuntimePool.acquire(
-                                         config, startupTimeoutSeconds)) {
+                                         config, startupTimeoutSeconds, localStartupProgress)) {
                         runtime.applyTo(config);
                     } catch (ai.kompile.cli.main.chat.KompileLocalServingBootstrap.BootstrapException e) {
                         String msg = "Could not start Kompile local serving for model '"
@@ -600,6 +611,18 @@ public final class HeadlessAgentRunner {
         final CapturingLlmClient directClient = serverMode || durableResume
                 ? null : new CapturingLlmClient(
                 config, mapper, textSink, thinkingSink, opts.workingDirectory());
+        if (directClient != null) {
+            directClient.setStatusConsumer(update -> {
+                if (events.isClosed() || update == null) return;
+                events.publish(HeadlessRunEvent.status(
+                        opts.sessionId(),
+                        update.phase(),
+                        update.message(),
+                        update.model(),
+                        update.detail(),
+                        update.elapsedMs()));
+            });
+        }
 
         // ── Build the agent harness (auto-approve: non-interactive) ─────────
         PermissionService permissionService = new PermissionService();

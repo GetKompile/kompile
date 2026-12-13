@@ -18,6 +18,30 @@ describe('CLI-style chat activity indicator', () => {
     expect(chatActivity({ streaming: false, loading: true }).label).toBe('Working');
   });
 
+  it('surfaces local model loading, conversion, compilation, and generation phases', () => {
+    expect(chatActivity({
+      streaming: true,
+      runStatus: { phase: 'loading_model', message: 'Loading Qwen3-4B from disk...' }
+    }).label).toBe('Loading model');
+    expect(chatActivity({
+      streaming: true,
+      runStatus: { phase: 'converting', message: 'Converting Qwen3-4B to SameDiff format...' }
+    }).label).toBe('Converting model');
+    expect(chatActivity({
+      streaming: true,
+      runStatus: { phase: 'compiling', message: 'Compiling inference plan...' }
+    }).label).toBe('Compiling plan');
+    expect(chatActivity({
+      streaming: true,
+      runStatus: { phase: 'generating', message: 'Generating response...' }
+    }).label).toBe('Generating');
+    expect(chatActivity({
+      streaming: true,
+      runStatus: { phase: 'loading_model', message: 'Loading...' },
+      message: { content: '', isStreaming: true, toolUses: [{ tool: 'read', status: 'started' }] }
+    }).label).toBe('Running read');
+  });
+
   it('ignores tool history rather than treating an old invocation as live', () => {
     const message = { content: 'Old response', toolUses: [{ tool: 'bash', status: 'started' }] };
     expect(chatActivity({ streaming: false, message }).active).toBeFalse();

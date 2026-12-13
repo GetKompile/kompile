@@ -1060,6 +1060,35 @@ describe('LocalAgentChatService harness transport', () => {
       await finish('done');
     });
 
+    it('emits live runtime status updates and clears them when ready or output begins', async () => {
+      const session = service.createSession('local-status');
+      const observed: Array<string | null> = [];
+      const sub = service.getRunStatus().subscribe(status => observed.push(status ? `${status.phase}:${status.message}` : null));
+      const { emit, finish } = openRun(session, 'hello');
+      emit('start', { processId: 'harness-local-1' });
+      emit('status', { phase: 'loading_model', message: 'Loading Qwen3-4B from disk...', model: 'Qwen3-4B', detail: 'Loading weights', elapsedMs: 1200 });
+      await settle();
+      expect(service.runStatus?.phase).toBe('loading_model');
+      expect(service.runStatus?.detail).toBe('Loading weights');
+      expect(service.runStatus?.elapsedMs).toBe(1200);
+
+      emit('status', { phase: 'ready', message: 'Model Qwen3-4B loaded' });
+      await settle();
+      expect(service.runStatus).toBeNull();
+
+      emit('status', { phase: 'generating', message: 'Generating response...' });
+      await settle();
+      expect(service.runStatus?.phase).toBe('generating');
+
+      emit('chunk', 'Hello!');
+      await settle();
+      expect(service.runStatus).toBeNull();
+      expect(observed).toContain('loading_model:Loading Qwen3-4B from disk...');
+      expect(observed).toContain('generating:Generating response...');
+      await finish('Hello!');
+      sub.unsubscribe();
+    });
+
     it('restores only a well-formed team from the tab storage', () => {
       const store = (sessionId: string, value: string) => sessionStorage.setItem('kompile-workflow-team:' + sessionId, value);
       store('kept', JSON.stringify(team));

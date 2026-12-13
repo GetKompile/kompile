@@ -126,6 +126,7 @@ public class DirectLlmClient implements AutoCloseable {
     private volatile java.util.function.BooleanSupplier cancellationCheck;
     private volatile java.util.function.Consumer<String> outputConsumer;
     private volatile java.util.function.Consumer<String> thinkingConsumer;
+    private volatile java.util.function.Consumer<StatusUpdate> statusConsumer;
     private volatile java.util.function.Consumer<ConnectivityEvent> connectivityEventConsumer;
     private volatile ProviderActivityListener providerActivityListener;
     private volatile RadiusGatewayConfig radiusGatewayConfig;
@@ -601,6 +602,46 @@ public class DirectLlmClient implements AutoCloseable {
                 System.out.flush();
             }
         }
+    }
+
+    /**
+     * Structured runtime status update emitted while waiting on a local model
+     * (loading weights from disk, converting, compiling inference plans, or generating).
+     */
+    public record StatusUpdate(
+            String phase,
+            String message,
+            String model,
+            String detail,
+            long elapsedMs) {}
+
+    public void setStatusConsumer(java.util.function.Consumer<StatusUpdate> consumer) {
+        this.statusConsumer = consumer;
+    }
+
+    public java.util.function.Consumer<StatusUpdate> getStatusConsumer() {
+        return statusConsumer;
+    }
+
+    protected void emitStatus(String phase, String message, String model, String detail, long elapsedMs) {
+        java.util.function.Consumer<StatusUpdate> consumer = this.statusConsumer;
+        if (consumer == null) {
+            return;
+        }
+        try {
+            consumer.accept(new StatusUpdate(
+                    phase == null ? "" : phase,
+                    message == null ? "" : message,
+                    model,
+                    detail == null || detail.isBlank() ? null : detail.trim(),
+                    Math.max(0L, elapsedMs)));
+        } catch (RuntimeException ignored) {
+            // Never let a UI/status observer disrupt model inference.
+        }
+    }
+
+    protected void clearStatus() {
+        emitStatus("ready", "", config != null ? config.getModel() : null, null, 0L);
     }
 
     /**
@@ -5580,6 +5621,10 @@ public class DirectLlmClient implements AutoCloseable {
     }
 
     private HttpResponse<String> sendKompileServing(ObjectNode request) throws Exception {
+        java.util.function.Consumer<ai.kompile.cli.main.chat.KompileLocalServingBootstrap.StartupProgress> startupProgress =
+                this.statusConsumer == null ? null : progress -> emitStatus(
+                        progress.phase(), progress.message(), progress.modelId(),
+                        progress.detail(), progress.elapsedMs());
         LocalServingRuntimePool.Binding binding = config.getLocalServingBinding();
         if (binding == null) {
             String explicitUrl = config.getBaseUrl();
@@ -5594,7 +5639,7 @@ public class DirectLlmClient implements AutoCloseable {
                         throw disconnected;
                     }
                     URI fresh = ai.kompile.cli.main.models.LocalModelManagerService.ensureWarmServer(
-                            KompileHome.homeDirectory().toPath(), config, 180);
+                            KompileHome.homeDirectory().toPath(), config, 180, startupProgress);
                     config.setManagedLocalServingUrl(fresh.toString());
                     return sendKompileServing(fresh.toString(), request);
                 }
@@ -5605,7 +5650,7 @@ public class DirectLlmClient implements AutoCloseable {
             Path kompileHome = KompileHome.homeDirectory().toPath();
             if (ai.kompile.cli.main.models.LocalModelManagerService.isPersistentServingEnabled()) {
                 URI endpoint = ai.kompile.cli.main.models.LocalModelManagerService.ensureWarmServer(
-                        kompileHome, config, 180);
+                        kompileHome, config, 180, startupProgress);
                 config.setManagedLocalServingUrl(endpoint.toString());
                 return sendKompileServing(endpoint.toString(), request);
             }
@@ -5616,7 +5661,7 @@ public class DirectLlmClient implements AutoCloseable {
                 return sendKompileServing(running.toString(), request);
             }
             try (LocalServingRuntimePool.Lease runtime =
-                         LocalServingRuntimePool.acquire(config, 180)) {
+                         LocalServingRuntimePool.acquire(config, 180, startupProgress)) {
                 runtime.applyTo(config);
                 synchronized (runtime.coordinationLock()) {
                     return sendKompileServing(runtime.baseUrl().toString(), request);
@@ -5650,7 +5695,80 @@ public class DirectLlmClient implements AutoCloseable {
                 .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(request)))
                 .timeout(connectivityPolicy().requestTimeout())
                 .build();
-        return httpClient().send(httpRequest, HttpResponse.BodyHandlers.ofString());
+        if (this.statusConsumer == null) {
+            return httpClient().send(httpRequest, HttpResponse.BodyHandlers.ofString());
+        }
+        String modelName = config != null && config.getModel() != null && !config.getModel().isBlank()
+                ? config.getModel()
+                : ai.kompile.cli.main.chat.KompileLocalServingBootstrap.DEFAULT_MODEL;
+        long startedMs = System.currentTimeMillis();
+        emitStatus("evaluating", "Generating response with " + modelName + "...",
+                modelName, "Evaluating prompt on local model", 0L);
+        java.util.concurrent.ScheduledExecutorService statusPoller =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "kompile-local-status-poller");
+                    t.setDaemon(true);
+                    return t;
+                });
+        try {
+            statusPoller.scheduleAtFixedRate(() -> {
+                if (isCancelled()) return;
+                pollLocalServingInferenceStatus(baseUrl, modelName, startedMs);
+            }, 1_500L, 1_500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            return httpClient().send(httpRequest, HttpResponse.BodyHandlers.ofString());
+        } finally {
+            statusPoller.shutdownNow();
+            clearStatus();
+        }
+    }
+
+    private void pollLocalServingInferenceStatus(String baseUrl, String modelName, long startedMs) {
+        long elapsedMs = System.currentTimeMillis() - startedMs;
+        try {
+            HttpRequest statusReq = HttpRequest.newBuilder()
+                    .uri(URI.create(appendPath(baseUrl, "/api/llm/status")))
+                    .timeout(Duration.ofSeconds(1))
+                    .GET()
+                    .build();
+            HttpResponse<String> statusRes = httpClient().send(statusReq, HttpResponse.BodyHandlers.ofString());
+            if (statusRes.statusCode() == 200) {
+                JsonNode status = objectMapper.readTree(statusRes.body());
+                boolean loading = status.path("loading").asBoolean(false);
+                String loadingPhase = status.path("loadingPhase").asText("").trim();
+                String dspPhase = status.path("dspPlanPhase").asText("").trim();
+                if (loading) {
+                    emitStatus("loading_model", "Loading " + modelName + " from disk...",
+                            modelName, loadingPhase.isBlank() ? "Loading model weights from disk" : loadingPhase, elapsedMs);
+                    return;
+                }
+                if (isDspWarmupPhase(dspPhase)) {
+                    emitStatus("compiling", "Compiling inference plan for " + modelName + "...",
+                            modelName, "DSP: " + dspPhase + " (first generation warmup)", elapsedMs);
+                    return;
+                }
+                String detail = dspPhase.isBlank() ? null : "Inference (" + dspPhase + ")";
+                emitStatus("generating", "Generating response with " + modelName + "...",
+                        modelName, detail, elapsedMs);
+                return;
+            }
+        } catch (Exception ignored) {
+            // Fall through to generic elapsed heartbeat below.
+        }
+        emitStatus("generating", "Generating response with " + modelName + "...",
+                modelName, null, elapsedMs);
+    }
+
+    static boolean isDspWarmupPhase(String dspPhase) {
+        if (dspPhase == null || dspPhase.isBlank()) {
+            return false;
+        }
+        String upper = dspPhase.toUpperCase(Locale.ROOT);
+        if (upper.contains("REPLAY") || upper.contains("READY") || upper.contains("STEADY")) {
+            return false;
+        }
+        return upper.contains("COMPIL") || upper.contains("RECORD") || upper.contains("FREEZ")
+                || upper.contains("WARM") || upper.contains("BUILD") || upper.contains("OPT")
+                || upper.contains("CAPT") || upper.contains("TRITON");
     }
 
     /**

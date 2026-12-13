@@ -156,4 +156,45 @@ describe('UnifiedChat streaming render cache', () => {
       expect(next[1].content).toBe('AB');
     });
   });
+
+  describe('local model loading status presentation', () => {
+    it('replaces typing with live loading indicators until output arrives', () => {
+      const emptyStreaming = message('', true);
+      component.messages = [emptyStreaming];
+      (component as any).updateRunStatus({
+        phase: 'loading_model',
+        message: 'Loading Qwen2.5-7B-Instruct from disk...',
+        model: 'Qwen2.5-7B-Instruct',
+        detail: 'Loading tokenizer and lifecycle-managed SameDiff generation pipeline',
+        elapsedMs: 12_000
+      });
+
+      expect(component.showInlineRunStatus(emptyStreaming)).toBeTrue();
+      expect(component.streamingHeaderLabel(emptyStreaming)).toBe('loading model...');
+      expect(component.streamingBarLabel).toContain('Loading Qwen2.5-7B-Instruct from disk...');
+      expect(component.streamingBarLabel).toContain('12s');
+      expect(component.runStatusHint).toBe('Loading tokenizer and lifecycle-managed SameDiff generation pipeline');
+
+      // Once output arrives and runStatus clears, it falls back cleanly to typing/responding.
+      (component as any).updateRunStatus(null);
+      emptyStreaming.content = 'Hello!';
+      expect(component.showInlineRunStatus(emptyStreaming)).toBeFalse();
+      expect(component.streamingHeaderLabel(emptyStreaming)).toBe('typing...');
+      expect(component.streamingBarLabel).toBe('Agent is responding...');
+    });
+
+    it('provides a helpful default hint for first-time local model disk load and conversion', () => {
+      (component as any).updateRunStatus({
+        phase: 'loading_model',
+        message: 'Loading local model from disk...'
+      });
+      expect(component.runStatusHint).toContain('First load');
+
+      (component as any).updateRunStatus({
+        phase: 'converting',
+        message: 'Converting model...'
+      });
+      expect(component.runStatusHint).toContain('One-time conversion');
+    });
+  });
 });

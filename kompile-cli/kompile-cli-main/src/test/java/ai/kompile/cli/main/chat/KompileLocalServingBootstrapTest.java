@@ -525,6 +525,97 @@ class KompileLocalServingBootstrapTest {
                         install, componentDir, new Properties(), Map.of()));
     }
 
+    @Test
+    void waitForReadyEmitsLiveLoadingPhasesAndReadyProgress() throws Exception {
+        var polls = new java.util.concurrent.atomic.AtomicInteger();
+        var server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/llm/status", exchange -> {
+            int n = polls.incrementAndGet();
+            String body = switch (n) {
+                case 1 -> "{\"loaded\":false,\"loading\":true,\"loadingModelId\":\"qwen-test\",\"loadingPhase\":\"Loading tokenizer\",\"loadElapsedMs\":400}";
+                case 2 -> "{\"loaded\":false,\"loading\":true,\"loadingModelId\":\"qwen-test\",\"loadingPhase\":\"Loading pipeline\",\"dspPlanPhase\":\"COMPILING\",\"loadElapsedMs\":1200}";
+                default -> "{\"loaded\":true,\"modelId\":\"qwen-test\"}";
+            };
+            byte[] bytes = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        server.start();
+        Process alive = new ProcessBuilder("sleep", "10").start();
+        try {
+            List<KompileLocalServingBootstrap.StartupProgress> updates = new java.util.ArrayList<>();
+            KompileLocalServingBootstrap.waitForReady(
+                    alive,
+                    URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+                    "qwen-test",
+                    10,
+                    List.of(),
+                    updates::add);
+
+            assertTrue(updates.stream().anyMatch(u -> "loading_model".equals(u.phase())
+                    && "Loading tokenizer".equals(u.detail())), updates.toString());
+            assertTrue(updates.stream().anyMatch(u -> "loading_model".equals(u.phase())
+                    && "Loading pipeline (DSP: COMPILING)".equals(u.detail())), updates.toString());
+            assertTrue(updates.stream().anyMatch(u -> "ready".equals(u.phase())
+                    && "qwen-test".equals(u.modelId())), updates.toString());
+        } finally {
+            alive.destroyForcibly();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void waitForReadyFailsFastWhenStatusReportsPreloadError() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/llm/status", exchange -> {
+            byte[] bytes = "{\"loaded\":false,\"loading\":false,\"preloadError\":\"out of VRAM\"}"
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var out = exchange.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+        server.start();
+        Process alive = new ProcessBuilder("sleep", "10").start();
+        try {
+            IOException error = assertThrows(IOException.class, () ->
+                    KompileLocalServingBootstrap.waitForReady(
+                            alive,
+                            URI.create("http://127.0.0.1:" + server.getAddress().getPort()),
+                            "qwen-test",
+                            5,
+                            List.of(),
+                            null));
+            assertTrue(error.getMessage().contains("out of VRAM"), error.getMessage());
+        } finally {
+            alive.destroyForcibly();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void headlessStatusEventSerializesStructuredPayload() throws Exception {
+        var event = ai.kompile.cli.main.chat.exec.HeadlessRunEvent.status(
+                "web-1", "loading_model", "Loading Qwen3-4B from disk...",
+                "Qwen3-4B", "Loading weights", 2500L).withSequence(1);
+        var mapper = ai.kompile.cli.common.util.JsonUtils.standardMapper();
+        String line = ai.kompile.cli.main.chat.exec.ExecJsonEvents.event(mapper, event);
+        var json = mapper.readTree(line);
+        assertEquals("status", json.path("type").asText());
+        assertEquals("web-1", json.path("session_id").asText());
+        assertEquals("loading_model", json.path("data").path("phase").asText());
+        assertEquals("Loading Qwen3-4B from disk...", json.path("data").path("message").asText());
+        assertEquals("Qwen3-4B", json.path("data").path("model").asText());
+        assertEquals("Loading weights", json.path("data").path("detail").asText());
+        assertEquals(2500L, json.path("data").path("elapsedMs").asLong());
+    }
+
     /** A SmolDocling-shaped ONNX package: vision encoder, merged decoder, embed tokens, tokenizer. */
     private static Path visionPackage(Path directory) throws Exception {
         Files.createDirectories(directory);

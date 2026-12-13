@@ -61,6 +61,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -75,6 +76,8 @@ import java.util.regex.Pattern;
 public final class KompileLocalServingBootstrap {
 
     public static final String DEFAULT_MODEL = "Qwen2.5-0.5B-Instruct";
+    /** Optional {@code Consumer<StartupProgress>} runtime option for live loading progress. */
+    public static final String PROGRESS_LISTENER_OPTION = "progressListener";
     static final String SERVING_EXECUTABLE_PROPERTY = "kompile.model.serving.executable";
     static final String SERVING_EXECUTABLE_ENV = "KOMPILE_MODEL_SERVING_EXECUTABLE";
     static final String SERVING_JAR_PROPERTY = "kompile.model.serving.jar";
@@ -107,6 +110,45 @@ public final class KompileLocalServingBootstrap {
     }
 
     public record ResolvedModel(String modelId, Path modelPath, Path tokenizerPath) {
+    }
+
+    /**
+     * Structured progress update emitted while a local model is resolved, staged/converted,
+     * started, and loaded from disk into RAM/GPU.
+     */
+    public record StartupProgress(
+            String phase,
+            String message,
+            String modelId,
+            String detail,
+            long elapsedMs) {
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Consumer<StartupProgress> progressListener(Map<String, Object> options) {
+        if (options == null) return null;
+        Object raw = options.get(PROGRESS_LISTENER_OPTION);
+        return raw instanceof Consumer<?> consumer ? (Consumer<StartupProgress>) consumer : null;
+    }
+
+    static void emitProgress(
+            Consumer<StartupProgress> listener,
+            String phase,
+            String message,
+            String modelId,
+            String detail,
+            long elapsedMs) {
+        if (listener == null) return;
+        try {
+            listener.accept(new StartupProgress(
+                    phase == null ? "" : phase,
+                    message == null ? "" : message,
+                    modelId,
+                    detail == null || detail.isBlank() ? null : detail.trim(),
+                    Math.max(0L, elapsedMs)));
+        } catch (RuntimeException ignored) {
+            // Never let a UI/event listener abort local model startup.
+        }
     }
 
     public record LauncherArtifact(
@@ -211,6 +253,10 @@ public final class KompileLocalServingBootstrap {
         Map<String, Object> options = runtimeOptions == null ? Map.of() : runtimeOptions;
         Path componentDirectory = componentDirectory();
         Path installHome = resolveInstallHome(componentDirectory);
+        Consumer<StartupProgress> progress = progressListener(options);
+        String requested = firstNonBlank(config.getModel(), DEFAULT_MODEL);
+        emitProgress(progress, "resolving",
+                "Locating local model " + requested + "...", requested, null, 0L);
         try {
             ResolvedModel model = resolveModel(
                     config.getModel(), installHome, KompileHome.homeDirectory().toPath(),
@@ -403,9 +449,15 @@ public final class KompileLocalServingBootstrap {
         System.err.println("  Converting to staged SameDiff archive (once, backend="
                 + stringOption(runtimeOptions, "conversionBackend", "cpu") + "): "
                 + staged.getFileName());
+        Consumer<StartupProgress> progress = progressListener(runtimeOptions);
         long start = System.currentTimeMillis();
-        runOnceConversion(modelPath, staged, weightDtype, installHome, componentDirectory,
-                properties, environment, runtimeOptions);
+        emitProgress(progress, "converting",
+                "Converting " + model.modelId() + " to SameDiff format (one-time)...",
+                model.modelId(),
+                "Cached on disk after first load (" + modelPath.getFileName() + ")",
+                0L);
+        runOnceConversion(model.modelId(), modelPath, staged, weightDtype, installHome, componentDirectory,
+                properties, environment, runtimeOptions, progress, start);
         System.err.printf("  Conversion completed in %ds; converter process exited%n",
                 (System.currentTimeMillis() - start) / 1000);
         return new ResolvedModel(model.modelId(), staged, model.tokenizerPath());
@@ -418,6 +470,7 @@ public final class KompileLocalServingBootstrap {
      * configured serving JAR so conversion uses the same runtime contract as serving.
      */
     private static void runOnceConversion(
+            String modelId,
             Path gguf,
             Path outputSdz,
             String weightDtype,
@@ -425,7 +478,9 @@ public final class KompileLocalServingBootstrap {
             Path componentDirectory,
             Properties properties,
             Map<String, String> environment,
-            Map<String, Object> runtimeOptions) throws BootstrapException {
+            Map<String, Object> runtimeOptions,
+            Consumer<StartupProgress> progress,
+            long conversionStartMs) throws BootstrapException {
         String conversionClasspath = resolveConversionClasspath(
                 installHome, componentDirectory, properties, environment);
         List<String> command = new ArrayList<>();
@@ -465,12 +520,24 @@ public final class KompileLocalServingBootstrap {
                     watchdogId, process, "model-convert",
                     "one-shot model staging for " + gguf.getFileName());
             List<String> tail = new ArrayList<>();
+            long lastEmitMs = conversionStartMs;
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     tail.add(line);
                     if (tail.size() > 40) tail.remove(0);
+                    long now = System.currentTimeMillis();
+                    if (progress != null && now - lastEmitMs >= 2_000L) {
+                        lastEmitMs = now;
+                        String trimmed = line.trim();
+                        String detail = trimmed.length() > 140 ? trimmed.substring(0, 140) + "…" : trimmed;
+                        emitProgress(progress, "converting",
+                                "Converting " + modelId + " to SameDiff format (one-time)...",
+                                modelId,
+                                detail.isBlank() ? "Cached on disk after first load" : detail,
+                                now - conversionStartMs);
+                    }
                 }
             }
             if (!process.waitFor(120, TimeUnit.MINUTES)) {
@@ -664,6 +731,12 @@ public final class KompileLocalServingBootstrap {
                 processBuilder.redirectInput(ProcessBuilder.Redirect.from(nullDevice()));
                 processBuilder.redirectOutput(ProcessBuilder.Redirect.appendTo(detachedLogFile.toFile()));
             }
+            Consumer<StartupProgress> progress = progressListener(runtimeOptions);
+            emitProgress(progress, "starting_server",
+                    "Starting local model server for " + servingModel.modelId() + "...",
+                    servingModel.modelId(),
+                    servingModel.modelPath().getFileName().toString(),
+                    0L);
             process = processBuilder.start();
             String projectRoot = stringOption(runtimeOptions, "projectRoot", null);
             if (!detached) {
@@ -683,7 +756,7 @@ public final class KompileLocalServingBootstrap {
             }
 
             waitForReady(
-                    process, baseUrl, servingModel.modelId(), Math.max(1, timeoutSeconds), outputTail);
+                    process, baseUrl, servingModel.modelId(), Math.max(1, timeoutSeconds), outputTail, progress);
 
             System.err.println("Using Kompile's standalone model-serving subprocess:");
             System.err.println("  Runtime: " + launcher.path());
@@ -1283,12 +1356,30 @@ public final class KompileLocalServingBootstrap {
             String requestedModelId,
             int timeoutSeconds,
             List<String> outputTail) throws IOException, InterruptedException {
+        waitForReady(process, baseUrl, requestedModelId, timeoutSeconds, outputTail, null);
+    }
+
+    static void waitForReady(
+            Process process,
+            URI baseUrl,
+            String requestedModelId,
+            int timeoutSeconds,
+            List<String> outputTail,
+            Consumer<StartupProgress> progress) throws IOException, InterruptedException {
         HttpClient client = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(2))
                 .build();
+        long waitStartedMs = System.currentTimeMillis();
         long deadline = System.nanoTime()
                 + TimeUnit.SECONDS.toNanos(Math.max(1, timeoutSeconds));
         IOException lastError = null;
+        String lastReportedDetail = "Initializing local inference runtime...";
+        long lastEmitMs = waitStartedMs;
+        emitProgress(progress, "loading_model",
+                "Loading " + requestedModelId + " from disk...",
+                requestedModelId,
+                lastReportedDetail,
+                0L);
 
         while (System.nanoTime() < deadline) {
             if (!process.isAlive()) {
@@ -1296,6 +1387,7 @@ public final class KompileLocalServingBootstrap {
                         "Kompile serving subprocess exited with " + process.exitValue()
                                 + formatOutputTail(outputTail));
             }
+            long elapsedMs = System.currentTimeMillis() - waitStartedMs;
             try {
                 HttpRequest request = HttpRequest.newBuilder(
                                 baseUrl.resolve("/api/llm/status"))
@@ -1309,6 +1401,11 @@ public final class KompileLocalServingBootstrap {
                     boolean loaded = status.path("loaded").asBoolean(false);
                     String modelId = status.path("modelId").asText(null);
                     if (loaded && requestedModelId.equals(modelId)) {
+                        emitProgress(progress, "ready",
+                                "Model " + requestedModelId + " loaded",
+                                requestedModelId,
+                                null,
+                                elapsedMs);
                         return;
                     }
                     if (loaded) {
@@ -1316,9 +1413,37 @@ public final class KompileLocalServingBootstrap {
                                 "Kompile serving subprocess loaded '" + modelId
                                         + "' instead of '" + requestedModelId + "'");
                     }
+                    String preloadError = status.path("preloadError").asText("");
+                    if (!preloadError.isBlank()) {
+                        throw new IOException(
+                                "Kompile serving subprocess failed to load '" + requestedModelId
+                                        + "': " + preloadError);
+                    }
+                    String detail = formatLoadingDetail(status);
+                    long serverElapsed = status.path("loadElapsedMs").asLong(-1L);
+                    long displayElapsed = serverElapsed >= 0 ? serverElapsed : elapsedMs;
+                    long now = System.currentTimeMillis();
+                    if (!detail.equals(lastReportedDetail) || now - lastEmitMs >= 1_500L) {
+                        lastReportedDetail = detail;
+                        lastEmitMs = now;
+                        emitProgress(progress, "loading_model",
+                                "Loading " + requestedModelId + " from disk...",
+                                requestedModelId,
+                                detail,
+                                displayElapsed);
+                    }
                 }
             } catch (IOException e) {
                 lastError = e;
+                long now = System.currentTimeMillis();
+                if (now - lastEmitMs >= 1_500L) {
+                    lastEmitMs = now;
+                    emitProgress(progress, "loading_model",
+                            "Loading " + requestedModelId + " from disk...",
+                            requestedModelId,
+                            lastReportedDetail,
+                            elapsedMs);
+                }
             }
             Thread.sleep(250);
         }
@@ -1328,6 +1453,24 @@ public final class KompileLocalServingBootstrap {
                 "Timed out after " + timeoutSeconds
                         + "s waiting for Kompile's serving subprocess" + detail
                         + formatOutputTail(outputTail));
+    }
+
+    static String formatLoadingDetail(JsonNode status) {
+        if (status == null || !status.isObject()) {
+            return "Loading model weights from disk";
+        }
+        String loadingPhase = status.path("loadingPhase").asText("").trim();
+        String dspPhase = status.path("dspPlanPhase").asText("").trim();
+        if (!loadingPhase.isBlank() && !dspPhase.isBlank()) {
+            return loadingPhase + " (DSP: " + dspPhase + ")";
+        }
+        if (!loadingPhase.isBlank()) {
+            return loadingPhase;
+        }
+        if (!dspPhase.isBlank()) {
+            return "Compiling inference plan (DSP: " + dspPhase + ")";
+        }
+        return "Loading model weights from disk";
     }
 
     private static Thread drainOutput(

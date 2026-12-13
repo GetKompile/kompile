@@ -6,7 +6,9 @@
  */
 package ai.kompile.cli.main.chat.exec;
 
+import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -49,6 +51,7 @@ public record HeadlessRunEvent(
         COMMAND_OUTCOME,
         CONTROL,
         ACTIVITY,
+        STATUS,
         TURN_STARTED,
         TURN_COMPLETE,
         SESSION_READY,
@@ -198,6 +201,24 @@ public record HeadlessRunEvent(
                 result.text(), result.exitCode() == 0, 0, result.exitCode(), "", Map.of(
                 "command", result.command(), "status", result.status().name(),
                 "protocol_version", Integer.toString(WebChatInput.VERSION)), result.data());
+    }
+
+    public static HeadlessRunEvent status(String sessionId, String phase, String message,
+                                          String model, String detail, long elapsedMs) {
+        ObjectNode payload = JsonUtils.standardMapper().createObjectNode();
+        payload.put("phase", phase == null ? "" : phase);
+        payload.put("message", message == null ? "" : message);
+        if (model != null && !model.isBlank()) {
+            payload.put("model", model);
+        }
+        if (detail != null && !detail.isBlank()) {
+            payload.put("detail", detail);
+        }
+        if (elapsedMs > 0) {
+            payload.put("elapsedMs", elapsedMs);
+        }
+        return new HeadlessRunEvent(0, Type.STATUS, sessionId, "", "", "",
+                "", true, Math.max(0L, elapsedMs), 0, "", Map.of(), payload);
     }
 
     public static HeadlessRunEvent completed(String sessionId, String text,

@@ -343,6 +343,15 @@ export interface HarnessActivity {
   tasks: HarnessActivityEntry[];
   subagents?: HarnessSubagent[];
 }
+/** Live runtime status emitted while a local model loads from disk, converts, compiles, or generates. */
+export interface HarnessRunStatus {
+  phase: string;
+  message: string;
+  model?: string;
+  detail?: string;
+  elapsedMs?: number;
+  receivedAt?: number;
+}
 /** The run stopped taking live input before it took this control; nothing of it ran. */
 export class HarnessRunClosedError extends Error {
   constructor(message: string) {
@@ -508,6 +517,7 @@ export class LocalAgentChatService extends BaseService {
   private chatStats$ = new Subject<ChatStats>();
   private sessionTitle$ = new Subject<{ sessionId: string; title: string }>();
   private compaction$ = new Subject<CompactionEvent>();
+  private runStatus$ = new Subject<HarnessRunStatus | null>();
 
   // Array buffer for efficient string accumulation
   private contentChunks: string[] = [];
@@ -527,6 +537,7 @@ export class LocalAgentChatService extends BaseService {
   private currentProcessId: string | null = null;
 
   harnessActivity: HarnessActivity | null = null;
+  runStatus: HarnessRunStatus | null = null;
   liveControlsReady = false;
   liveInputHistory: string[] = [];
   private liveTurnTexts: string[] = []; // compatibility with pre-turn_started harnesses
@@ -637,8 +648,14 @@ export class LocalAgentChatService extends BaseService {
       && Array.isArray(team.gates?.approved) ? team as WorkflowTeam : null;
   }
 
+  private setRunStatus(status: HarnessRunStatus | null): void {
+    this.runStatus = status;
+    this.runStatus$.next(status);
+  }
+
   private readonly finishedRuns = new Map<string, string>();
   private markRunFinished(): void {
+    this.setRunStatus(null);
     if (!this.currentProcessId) return;
     this.finishedRuns.set(this.browserSessionId, this.currentProcessId);
     try { localStorage.setItem('kompile-finished-run:' + this.browserSessionId, this.currentProcessId); } catch { }
@@ -1236,6 +1253,7 @@ export class LocalAgentChatService extends BaseService {
       this.reconnectSeed = session;
       this.closeHarnessControls();
       this.harnessActivity = null;
+      this.setRunStatus(null);
       this.liveTurnTexts = [];
       this.thinkingBuffer = '';
       this.liveInputHistory = [];
@@ -1422,6 +1440,26 @@ export class LocalAgentChatService extends BaseService {
                 }
                 break;
 
+              case 'status':
+                if (parsed && typeof parsed === 'object') {
+                  const phase = typeof parsed.phase === 'string' ? parsed.phase : '';
+                  const message = typeof parsed.message === 'string' ? parsed.message.trim() : '';
+                  if (phase === 'ready' || !message) {
+                    this.setRunStatus(null);
+                  } else {
+                    this.setRunStatus({
+                      phase,
+                      message,
+                      model: typeof parsed.model === 'string' ? parsed.model : undefined,
+                      detail: typeof parsed.detail === 'string' ? parsed.detail : undefined,
+                      elapsedMs: typeof parsed.elapsedMs === 'number' && Number.isFinite(parsed.elapsedMs)
+                        ? parsed.elapsedMs : undefined,
+                      receivedAt: Date.now()
+                    });
+                  }
+                }
+                break;
+
               case 'control': {
                 const pending = this.pendingControls.get(parsed.requestId);
                 if (pending) {
@@ -1464,6 +1502,7 @@ export class LocalAgentChatService extends BaseService {
 
               case 'chunk':
                 if (typeof parsed === 'string') {
+                  if (this.runStatus) this.setRunStatus(null);
                   this.accumulateContent(parsed);
                   emitContentUpdate();
                 }
@@ -1474,6 +1513,7 @@ export class LocalAgentChatService extends BaseService {
                 // <thinking> block prepended to the message content so the shared
                 // renderer shows the same collapsible thinking UI as the CLI REPL.
                 if (typeof parsed === 'string' && parsed.length > 0) {
+                  if (this.runStatus) this.setRunStatus(null);
                   this.thinkingBuffer += parsed;
                   if (this.currentStreamingMessage) emitContentUpdate();
                 }
@@ -1481,6 +1521,7 @@ export class LocalAgentChatService extends BaseService {
 
               case 'superseded':
                 sawTerminalEvent = true;
+                this.setRunStatus(null);
                 this.reconnectable = false; // don't fight the replacement subscriber with automatic reconnects
                 this.handleStreamError(session, 'Run connected in another view. Work continues there.');
                 break;
@@ -1499,6 +1540,7 @@ export class LocalAgentChatService extends BaseService {
 
               case 'tool_use': {
                 console.debug('[LocalAgentChat] Tool use:', parsed);
+                if (this.runStatus) this.setRunStatus(null);
                 const call = this.toToolCall(parsed);
                 this.toolUse$.next(call);
                 this.recordToolCall(call);
@@ -2260,6 +2302,11 @@ export class LocalAgentChatService extends BaseService {
 
   getCompaction(): Observable<CompactionEvent> {
     return this.compaction$.asObservable();
+  }
+
+  /** Live runtime status updates (e.g. local model loading from disk, staging, DSP compilation). */
+  getRunStatus(): Observable<HarnessRunStatus | null> {
+    return this.runStatus$.asObservable();
   }
 
   // ═══════════════════════════════════════════════════════════════════════════════

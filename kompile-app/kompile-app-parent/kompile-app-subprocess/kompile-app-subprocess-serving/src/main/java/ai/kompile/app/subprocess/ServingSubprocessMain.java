@@ -191,13 +191,6 @@ public class ServingSubprocessMain {
             Runtime.getRuntime().addShutdownHook(new Thread(
                     shutdownOnce, "serving-subprocess-shutdown"));
 
-            // Finish optional initialization before accepting requests. This prevents
-            // concurrent load/generate calls from racing startup model construction.
-            if (servingArgs.modelId() != null && servingArgs.modelPath() != null) {
-                preloadModel(components.languageModel(), servingArgs, nd4jConfig);
-                trimGpuMemoryPools("post-model-preload");
-            }
-
             long idleShutdownMs = configuredIdleShutdownMs();
             IdleActivityTracker idleTracker = idleShutdownMs > 0
                     ? new IdleActivityTracker(idleShutdownMs, shutdownOnce)
@@ -206,11 +199,19 @@ public class ServingSubprocessMain {
                 idleTrackerRef.set(idleTracker);
             }
 
+            boolean shouldPreload = servingArgs.modelId() != null && servingArgs.modelPath() != null;
+            PreloadTracker preloadTracker = shouldPreload
+                    ? new PreloadTracker(servingArgs.modelId())
+                    : null;
+
+            // Start the HTTP server before preloading so callers polling /api/llm/status observe
+            // live loading phases and elapsed time while weights load from disk. Load/unload/chat
+            // calls remain gated by preloadTracker until preload completes.
             ServingSubprocessHttpServer httpServer = ServingSubprocessHttpServer.start(
                     host,
                     port,
                     components.objectMapper(),
-                    servingApiWithWatchdog(components, idleTracker),
+                    servingApiWithWatchdog(components, idleTracker, preloadTracker),
                     // Keep the transport defaults identical to the controller-based overload.
                     defaultPositive("kompile.serving.subprocess.max-request-bytes",
                             ServingSubprocessHttpServer.DEFAULT_MAX_REQUEST_BYTES),
@@ -221,6 +222,23 @@ public class ServingSubprocessMain {
                     defaultPositive("kompile.serving.subprocess.http-queue-capacity",
                             ServingSubprocessHttpServer.DEFAULT_HTTP_QUEUE_CAPACITY));
             httpServerRef.set(httpServer);
+
+            logger.info("LLM serving subprocess listening on port {}", port);
+
+            if (shouldPreload) {
+                if (idleTracker != null) idleTracker.onRequestStart();
+                try {
+                    preloadModel(components.languageModel(), servingArgs, nd4jConfig);
+                    trimGpuMemoryPools("post-model-preload");
+                    preloadTracker.markComplete();
+                } catch (Exception failure) {
+                    preloadTracker.markFailed(failure);
+                    shutdownOnce.run();
+                    throw failure;
+                } finally {
+                    if (idleTracker != null) idleTracker.onRequestEnd();
+                }
+            }
 
             if (idleTracker != null) {
                 long checkIntervalMs = Math.max(1_000L, Math.min(idleShutdownMs / 4L, 15_000L));
@@ -432,8 +450,74 @@ public class ServingSubprocessMain {
         }
     }
 
+    /**
+     * Tracks startup model preload progress so {@code GET /api/llm/status} can report
+     * live loading phases while weights load from disk, and mutating endpoints wait for
+     * startup preload to settle instead of racing it.
+     */
+    static final class PreloadTracker {
+        static final String DEFAULT_PRELOAD_PHASE = "Loading model weights from disk";
+
+        private final String modelId;
+        private final long startedAtMs;
+        private final CountDownLatch done = new CountDownLatch(1);
+        private final AtomicBoolean active = new AtomicBoolean(true);
+        private final AtomicReference<String> error = new AtomicReference<>();
+
+        PreloadTracker(String modelId) {
+            this.modelId = modelId;
+            this.startedAtMs = System.currentTimeMillis();
+        }
+
+        boolean isActive() {
+            return active.get();
+        }
+
+        String modelId() {
+            return modelId;
+        }
+
+        long elapsedMs() {
+            return Math.max(0L, System.currentTimeMillis() - startedAtMs);
+        }
+
+        String error() {
+            return error.get();
+        }
+
+        void markComplete() {
+            active.set(false);
+            done.countDown();
+        }
+
+        void markFailed(Throwable failure) {
+            String message = failure == null || failure.getMessage() == null || failure.getMessage().isBlank()
+                    ? (failure == null ? "Model preload failed" : failure.getClass().getSimpleName())
+                    : failure.getMessage();
+            error.compareAndSet(null, message);
+            active.set(false);
+            done.countDown();
+        }
+
+        void awaitDone() {
+            if (!active.get()) {
+                return;
+            }
+            try {
+                done.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     private static ServingSubprocessHttpServer.Api servingApiWithWatchdog(ServingComponents components) {
-        return servingApiWithWatchdog(components, null);
+        return servingApiWithWatchdog(components, null, null);
+    }
+
+    static ServingSubprocessHttpServer.Api servingApiWithWatchdog(
+            ServingComponents components, IdleActivityTracker idleTracker) {
+        return servingApiWithWatchdog(components, idleTracker, null);
     }
 
     /**
@@ -450,12 +534,15 @@ public class ServingSubprocessMain {
      * for controlled concurrency testing.</p>
      */
     static ServingSubprocessHttpServer.Api servingApiWithWatchdog(
-            ServingComponents components, IdleActivityTracker idleTracker) {
+            ServingComponents components,
+            IdleActivityTracker idleTracker,
+            PreloadTracker preloadTracker) {
         boolean serializeGenerations = defaultPositive(
                 "kompile.serving.subprocess.generate-serialization", 1) == 1;
         return new ServingSubprocessHttpServer.Api() {
             @Override
             public synchronized ResponseEntity<Map<String, Object>> load(LoadRequest request) {
+                if (preloadTracker != null) preloadTracker.awaitDone();
                 if (idleTracker != null) idleTracker.onRequestStart();
                 try {
                     return components.modelController().load(request);
@@ -468,12 +555,32 @@ public class ServingSubprocessMain {
             public ResponseEntity<Map<String, Object>> status() {
                 ResponseEntity<Map<String, Object>> response =
                         components.modelController().status();
-                Map<String, Object> watchdog = watchdogStatus();
-                if (response.getBody() != null) {
-                    if (watchdog != null) response.getBody().put("memoryWatchdog", watchdog);
-                    response.getBody().put("deviceMemory", SubprocessMemoryWatchdog.deviceMemoryStatus());
+                Map<String, Object> body = response.getBody();
+                if (body != null) {
+                    if (preloadTracker != null && preloadTracker.isActive()
+                            && !Boolean.TRUE.equals(body.get("loaded"))) {
+                        body.put("loading", true);
+                        Object existingLoadingId = body.get("loadingModelId");
+                        if (existingLoadingId == null || String.valueOf(existingLoadingId).isBlank()) {
+                            body.put("loadingModelId", preloadTracker.modelId());
+                        }
+                        Object existingPhase = body.get("loadingPhase");
+                        if (existingPhase == null || String.valueOf(existingPhase).isBlank()) {
+                            body.put("loadingPhase", PreloadTracker.DEFAULT_PRELOAD_PHASE);
+                        }
+                        Object existingElapsed = body.get("loadElapsedMs");
+                        if (!(existingElapsed instanceof Number n) || n.longValue() < 0) {
+                            body.put("loadElapsedMs", preloadTracker.elapsedMs());
+                        }
+                    } else if (preloadTracker != null && preloadTracker.error() != null
+                            && !Boolean.TRUE.equals(body.get("loaded"))) {
+                        body.put("preloadError", preloadTracker.error());
+                    }
+                    Map<String, Object> watchdog = watchdogStatus();
+                    if (watchdog != null) body.put("memoryWatchdog", watchdog);
+                    body.put("deviceMemory", SubprocessMemoryWatchdog.deviceMemoryStatus());
                     if (idleTracker != null) {
-                        response.getBody().put("idleShutdownMs", idleTracker.idleTimeoutMs());
+                        body.put("idleShutdownMs", idleTracker.idleTimeoutMs());
                     }
                 }
                 return response;
@@ -482,6 +589,11 @@ public class ServingSubprocessMain {
             @Override
             public ResponseEntity<Map<String, Object>> generate(
                     Map<String, Object> request) {
+                if (preloadTracker != null && preloadTracker.isActive()) {
+                    return ResponseEntity.ok(Map.of(
+                            "generatedText", "",
+                            "finishReason", "error: model '" + preloadTracker.modelId() + "' is still loading"));
+                }
                 if (idleTracker != null) idleTracker.onRequestStart();
                 try {
                     if (serializeGenerations) {
@@ -498,6 +610,16 @@ public class ServingSubprocessMain {
             @Override
             public ResponseEntity<Map<String, Object>> chat(
                     Map<String, Object> request) {
+                if (preloadTracker != null && preloadTracker.isActive()) {
+                    return ResponseEntity.ok(Map.of(
+                            "rawText", "",
+                            "content", "",
+                            "reasoningContent", "",
+                            "outputBlocks", List.of(),
+                            "toolCalls", List.of(),
+                            "parseErrors", List.of(),
+                            "finishReason", "error: model '" + preloadTracker.modelId() + "' is still loading"));
+                }
                 if (idleTracker != null) idleTracker.onRequestStart();
                 try {
                     if (serializeGenerations) {
@@ -513,6 +635,7 @@ public class ServingSubprocessMain {
 
             @Override
             public synchronized ResponseEntity<Map<String, Object>> unload() {
+                if (preloadTracker != null) preloadTracker.awaitDone();
                 if (idleTracker != null) idleTracker.onRequestStart();
                 try {
                     return components.modelController().unload();

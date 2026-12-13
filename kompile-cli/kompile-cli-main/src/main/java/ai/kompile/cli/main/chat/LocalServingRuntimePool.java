@@ -210,24 +210,42 @@ public final class LocalServingRuntimePool {
 
     public static Lease acquire(ChatConfig config, int timeoutSeconds)
             throws KompileLocalServingBootstrap.BootstrapException {
-        return acquire(chatRequest(config, timeoutSeconds));
+        return acquire(config, timeoutSeconds, null);
+    }
+
+    public static Lease acquire(
+            ChatConfig config,
+            int timeoutSeconds,
+            java.util.function.Consumer<KompileLocalServingBootstrap.StartupProgress> progress)
+            throws KompileLocalServingBootstrap.BootstrapException {
+        return acquire(chatRequest(config, timeoutSeconds, progress));
     }
 
     /** A binding that starts nothing now; the runtime launches on the first request. */
     public static Binding bindingFor(ChatConfig config, int timeoutSeconds) {
-        return new Binding(chatRequest(config, timeoutSeconds));
+        return new Binding(chatRequest(config, timeoutSeconds, null));
     }
 
     private static RuntimeRequest chatRequest(ChatConfig config, int timeoutSeconds) {
+        return chatRequest(config, timeoutSeconds, null);
+    }
+
+    private static RuntimeRequest chatRequest(
+            ChatConfig config,
+            int timeoutSeconds,
+            java.util.function.Consumer<KompileLocalServingBootstrap.StartupProgress> progress) {
         Objects.requireNonNull(config, "config");
         String requestedModel = normalizeModelId(config.getModel());
         boolean prefixCacheEnabled = config.promptCacheRetention()
                 != ProviderPromptCacheCapabilities.Retention.NONE;
-        Map<String, Object> cacheOptions = prefixCacheEnabled
-                ? Map.of(
-                        "prefixCacheEnabled", true,
-                        "prefixCacheMaxBytes", STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES)
-                : Map.of("prefixCacheEnabled", false);
+        Map<String, Object> cacheOptions = new LinkedHashMap<>();
+        cacheOptions.put("prefixCacheEnabled", prefixCacheEnabled);
+        if (prefixCacheEnabled) {
+            cacheOptions.put("prefixCacheMaxBytes", STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
+        }
+        if (progress != null) {
+            cacheOptions.put(KompileLocalServingBootstrap.PROGRESS_LISTENER_OPTION, progress);
+        }
         return request(requestedModel, null, null, cacheOptions, timeoutSeconds);
     }
 
@@ -288,10 +306,11 @@ public final class LocalServingRuntimePool {
     private static Map<String, Object> runtimeIdentityOptions(Map<String, Object> options) {
         if (options == null || options.isEmpty()) return Map.of();
         Map<String, Object> identity = new LinkedHashMap<>(options);
-        // Correlation changes per lease/request and must never force a duplicate resident model.
+        // Correlation and progress callbacks change per lease/request and must never force a duplicate resident model.
         identity.remove("crawlJobId");
         identity.remove("knowledgeBaseId");
         identity.remove("projectRoot");
+        identity.remove(KompileLocalServingBootstrap.PROGRESS_LISTENER_OPTION);
         return identity;
     }
 

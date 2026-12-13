@@ -1,6 +1,6 @@
 import { ChangeDetectionStrategy, Component, Input } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { HarnessActivity, HarnessActivityEntry } from '@shared/services/local-agent-chat.service';
+import { HarnessActivity, HarnessActivityEntry, HarnessRunStatus } from '@shared/services/local-agent-chat.service';
 
 export interface ChatActivity {
   active: boolean;
@@ -9,6 +9,22 @@ export interface ChatActivity {
 }
 export const IDLE_CHAT_ACTIVITY: ChatActivity = { active: false, label: 'Idle', tone: 'work' };
 
+/** Concise phase label for a live runtime status (e.g. local model disk load, GGUF staging, DSP compile). */
+export function runStatusShortLabel(status: HarnessRunStatus | null | undefined): string {
+  if (!status || !status.message) return '';
+  switch (status.phase) {
+    case 'resolving': return 'Locating model';
+    case 'converting': return 'Converting model';
+    case 'evicting': return 'Switching model';
+    case 'starting_server': return 'Starting local server';
+    case 'loading_model': return 'Loading model';
+    case 'compiling': return 'Compiling plan';
+    case 'evaluating': return 'Processing prompt';
+    case 'generating': return 'Generating';
+    default: return status.message;
+  }
+}
+
 /** Live pane state only: saved transcript/tool history is not evidence of running work. */
 export function chatActivity(state: {
   streaming: boolean;
@@ -16,6 +32,7 @@ export function chatActivity(state: {
   compacting?: boolean;
   transcriptLoading?: boolean;
   harness?: HarnessActivity | null;
+  runStatus?: HarnessRunStatus | null;
   message?: { content: string; isStreaming?: boolean; toolUses?: { tool: string; status?: string }[] };
   externalLabel?: string | null;
 }): ChatActivity {
@@ -41,7 +58,9 @@ export function chatActivity(state: {
   else if (state.streaming && harness?.turnActive !== false) {
     const message = state.message?.isStreaming ? state.message : undefined;
     const tool = message?.toolUses?.filter(call => call.status === 'started').slice(-1)[0];
+    const statusLabel = runStatusShortLabel(state.runStatus);
     if (tool) phase = `Running ${tool.tool}`;
+    else if (statusLabel) phase = statusLabel;
     else if (message?.content && (!message.content.startsWith('<thinking>') || message.content.includes('</thinking>'))) phase = 'Responding';
     else phase = 'Thinking';
   } else if (state.loading && harness?.turnActive !== false) phase = 'Working';
