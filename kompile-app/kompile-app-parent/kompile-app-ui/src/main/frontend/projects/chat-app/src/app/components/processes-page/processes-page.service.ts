@@ -102,6 +102,9 @@ export interface ProcessOutputResponse {
 
 export interface ProcessLogEntry {
   logId: string;
+  peer?: string;
+  hostname?: string;
+  remoteLogId?: string;
   scope: 'project-process' | 'global-process' | 'runtime' | 'subprocess' | 'lsp' | string;
   sessionId?: string;
   processId?: string;
@@ -117,6 +120,9 @@ export interface ProcessLogEntry {
 
 export interface ProcessLogsListResponse {
   ok: boolean;
+  peer?: string;
+  peers?: string[];
+  peerErrors?: Record<string, string>;
   workingDirectory?: string;
   scope: string;
   query?: string;
@@ -133,6 +139,9 @@ export interface ProcessLogsListResponse {
 export interface ProcessLogReadResponse {
   ok: boolean;
   logId: string;
+  peer?: string;
+  hostname?: string;
+  remoteLogId?: string;
   scope?: string;
   sessionId?: string;
   processId?: string;
@@ -361,6 +370,7 @@ export class HarnessProcessesService {
   listLogs(options?: {
     workingDirectory?: string;
     scope?: string;
+    peer?: string;
     query?: string;
     offset?: number;
     limit?: number;
@@ -368,6 +378,7 @@ export class HarnessProcessesService {
     let params = new HttpParams();
     if (options?.workingDirectory) params = params.set('workingDirectory', options.workingDirectory);
     if (options?.scope) params = params.set('scope', options.scope);
+    if (options?.peer && options.peer.trim()) params = params.set('peer', options.peer.trim());
     if (options?.query && options.query.trim()) params = params.set('query', options.query.trim());
     if (options?.offset != null) params = params.set('offset', String(Math.max(0, options.offset)));
     if (options?.limit != null) params = params.set('limit', String(options.limit));
@@ -377,6 +388,7 @@ export class HarnessProcessesService {
   readLog(options: {
     logId: string;
     mode: 'tail' | 'read' | 'search' | 'grep';
+    peer?: string;
     offset?: number;
     limit?: number;
     tail?: number;
@@ -390,6 +402,7 @@ export class HarnessProcessesService {
     let params = new HttpParams()
       .set('logId', options.logId)
       .set('mode', options.mode);
+    if (options.peer && options.peer.trim()) params = params.set('peer', options.peer.trim());
     if (options.offset != null) params = params.set('offset', String(Math.max(1, options.offset)));
     if (options.limit != null) params = params.set('limit', String(options.limit));
     if (options.tail != null) params = params.set('tail', String(options.tail));

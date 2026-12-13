@@ -30,6 +30,7 @@ import ai.kompile.cli.main.chat.exec.WebHarnessSettings;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.ProcessLimitsConfig;
 import ai.kompile.cli.main.chat.tools.ProcessLogBrowser;
+import ai.kompile.cli.main.sync.PeerLogClient;
 import ai.kompile.cli.main.coordination.AgentEntry;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.coordination.ProcessCoordEntry;
@@ -986,6 +987,10 @@ public class ProcessesCommand implements Callable<Integer> {
                 description = "Log scope: all|project-process|global-process|runtime|subprocess|lsp")
         String scope;
 
+        @CommandLine.Option(names = "--peer", defaultValue = "local",
+                description = "Host target: local | all | peers | <registered-peer-name>")
+        String peer;
+
         @CommandLine.Option(names = "--query", description = "Filter by log ID, filename, session, or description")
         String query;
 
@@ -1004,14 +1009,15 @@ public class ProcessesCommand implements Callable<Integer> {
             Path kompileHome = resolveKompileHome(home);
             CoordinationStateManager coordinator = CoordinationStateManager.forCli(workDir);
             try {
-                ObjectNode listed = ProcessLogBrowser.listLogs(workDir, kompileHome, scope, query, offset, limit, coordinator);
+                ObjectNode listed = PeerLogClient.listFederatedLogs(
+                        kompileHome, workDir, peer, scope, query, offset, limit, coordinator);
                 if (json) {
                     printJson(listed);
                 } else {
                     System.out.println(ProcessLogBrowser.formatLogList(listed));
                 }
                 return 0;
-            } catch (IllegalArgumentException e) {
+            } catch (IllegalArgumentException | IOException e) {
                 return failJson(json, e.getMessage());
             } finally {
                 coordinator.shutdown();
@@ -1057,6 +1063,9 @@ public class ProcessesCommand implements Callable<Integer> {
         @CommandLine.Option(names = "--working-dir", description = "Project working directory")
         String workingDir;
 
+        @CommandLine.Option(names = "--peer", description = "Optional paired peer name (or pass peer:<name>/<logId>)")
+        String peer;
+
         @CommandLine.Option(names = "--home", description = "Kompile home override")
         String home;
 
@@ -1069,9 +1078,20 @@ public class ProcessesCommand implements Callable<Integer> {
             Path kompileHome = resolveKompileHome(home);
             CoordinationStateManager coordinator = CoordinationStateManager.forCli(workDir);
             try {
-                ObjectNode res = ProcessLogBrowser.readLog(
-                        workDir, kompileHome, logId, mode, offset, limit, tailLines,
-                        query, pattern, caseInsensitive, contextLines, maxMatches, coordinator, null);
+                String targetPeer = peer == null ? "" : peer.trim();
+                String targetLogId = logId;
+                var parsedPeerRef = PeerLogClient.parsePeerLogId(logId);
+                if (parsedPeerRef.isPresent()) {
+                    targetPeer = parsedPeerRef.get().peer();
+                    targetLogId = parsedPeerRef.get().remoteLogId();
+                }
+                ObjectNode res = (!targetPeer.isEmpty() && !"local".equalsIgnoreCase(targetPeer))
+                        ? PeerLogClient.readPeerLog(
+                                kompileHome, targetPeer, targetLogId, mode, offset, limit, tailLines,
+                                query, pattern, caseInsensitive, contextLines, maxMatches)
+                        : ProcessLogBrowser.readLog(
+                                workDir, kompileHome, targetLogId, mode, offset, limit, tailLines,
+                                query, pattern, caseInsensitive, contextLines, maxMatches, coordinator, null);
                 if (json) {
                     printJson(res);
                 } else {

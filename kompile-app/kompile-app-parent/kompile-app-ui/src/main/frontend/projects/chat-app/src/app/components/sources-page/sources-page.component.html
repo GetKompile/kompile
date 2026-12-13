@@ -651,6 +651,10 @@
                 <div *ngIf="isInvalidPeer(p)" class="muted small">{{ peerInvalidReason(p) }}</div>
               </div>
               <div class="row-actions">
+                <a *ngIf="!isInvalidPeer(p)" mat-stroked-button [href]="peerLogsUrl(peerKey(p))"
+                   data-testid="peer-logs-link" title="Browse this peer host's process and model-serving logs">
+                  <mat-icon>article</mat-icon> Logs
+                </a>
                 <button *ngIf="!isInvalidPeer(p)" mat-stroked-button color="primary" type="button"
                         (click)="openPeerDistribution(peerKey(p))" [disabled]="busy"
                         data-testid="peer-distribution-btn">
@@ -957,8 +961,8 @@
               </p>
             </div>
             <div class="row-actions">
-              <a mat-stroked-button href="/processes" data-testid="local-runtime-all-logs-link"
-                 title="Open Process & Subprocess Logs browser">
+              <a mat-stroked-button href="/processes?tab=logs" data-testid="local-runtime-all-logs-link"
+                 title="Open Process & Subprocess Logs browser (local and paired peers)">
                 <mat-icon>article</mat-icon> All Logs
               </a>
               <button mat-stroked-button type="button" (click)="refreshLocalModels()" [disabled]="localModelsLoading">
@@ -1281,6 +1285,10 @@
                 </div>
               </div>
               <div class="row-actions">
+                <a mat-stroked-button [href]="peerLogsUrl(pm.peer)"
+                   data-testid="peer-model-logs-link" title="Browse model-serving and process logs on this peer">
+                  <mat-icon>article</mat-icon> Peer Logs
+                </a>
                 <button mat-stroked-button type="button"
                         (click)="copyText('kompile chat --provider kompile-peer --model ' + pm.qualifiedId, 'peer chat command')">
                   <mat-icon>content_copy</mat-icon> Copy CLI

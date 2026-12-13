@@ -274,4 +274,57 @@ describe('ProcessesPageComponent', () => {
     expect(comp.selectedTabIndex).toBe(4);
     expect(comp.selectedBrowserLogId).toBe('sess-1/proc-001');
   });
+
+  it('switches log browser host to a paired peer and builds direct raw peer log URL', () => {
+    const fixture = TestBed.createComponent(ProcessesPageComponent);
+    const comp = fixture.componentInstance;
+    comp.autoRefresh = false;
+    fixture.detectChanges();
+
+    serviceSpy.listLogs.and.returnValue(of({
+      ok: true,
+      peer: 'spark',
+      peers: ['spark', 'gpu-box'],
+      scope: 'all',
+      totalCount: 1,
+      offset: 0,
+      limit: 50,
+      count: 1,
+      hasMore: false,
+      logs: [{
+        logId: 'peer:spark/subprocess:model-serving/run-77.log',
+        peer: 'spark',
+        scope: 'subprocess',
+        fileName: 'run-77.log',
+        sizeBytes: 4096
+      }]
+    }));
+    serviceSpy.readLog.and.returnValue(of({
+      ok: true,
+      logId: 'peer:spark/subprocess:model-serving/run-77.log',
+      peer: 'spark',
+      scope: 'subprocess',
+      fileName: 'run-77.log',
+      mode: 'tail',
+      fileBytes: 4096,
+      totalLines: 40,
+      returnedLines: 2,
+      startLine: 39,
+      endLine: 40,
+      hasMore: false,
+      truncated: false,
+      output: 'DSP_DIAG KERNEL_FAILURE (50)'
+    }));
+
+    comp.setLogPeer('spark');
+    expect(serviceSpy.listLogs).toHaveBeenCalledWith(jasmine.objectContaining({
+      peer: 'spark',
+      scope: 'all'
+    }));
+    expect(comp.availableLogPeers).toEqual(['spark', 'gpu-box']);
+    expect(comp.selectedBrowserLogId).toBe('peer:spark/subprocess:model-serving/run-77.log');
+    expect(comp.browserLogContent?.output).toContain('KERNEL_FAILURE (50)');
+    expect(comp.rawBrowserLogUrl(comp.selectedBrowserLogId, false))
+      .toContain('/api/agents/chat/processes/logs/raw?logId=peer%3Aspark%2Fsubprocess%3Amodel-serving%2Frun-77.log');
+  });
 });

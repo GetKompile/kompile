@@ -516,6 +516,15 @@
       <div class="tab-body">
         <mat-card class="section-card">
           <div class="toolbar-row">
+            <mat-form-field appearance="outline" style="min-width: 210px;" data-testid="log-host-select-field">
+              <mat-label>Host</mat-label>
+              <mat-select [ngModel]="logPeer" (ngModelChange)="setLogPeer($event)" data-testid="log-host-select">
+                <mat-option value="local">This host (local)</mat-option>
+                <mat-option value="all">All hosts (local + peers)</mat-option>
+                <mat-option value="peers">All paired peers</mat-option>
+                <mat-option *ngFor="let p of selectableLogPeers" [value]="p">Peer: {{ p }}</mat-option>
+              </mat-select>
+            </mat-form-field>
             <div class="filter-pills" role="group" aria-label="Filter log scope">
               <button *ngFor="let sc of logScopeOptions" type="button" class="pill-btn"
                 [class.active]="logScope === sc.value" (click)="setLogScope(sc.value)">
@@ -525,11 +534,17 @@
             <mat-form-field appearance="outline" class="grow-field">
               <mat-label>Filter logs (filename, session, proc-NNN, command)</mat-label>
               <input matInput [(ngModel)]="logListQuery" (keyup.enter)="loadBrowserLogs(true)"
-                placeholder="e.g. proc-034, peer-listener, build">
+                placeholder="e.g. model-serving, proc-034, peer-listener">
             </mat-form-field>
             <button mat-flat-button color="primary" type="button" (click)="loadBrowserLogs(true)" [disabled]="loadingLogsList">
               <mat-icon>search</mat-icon> Search Logs
             </button>
+          </div>
+
+          <div *ngIf="logPeerErrors.length > 0" class="muted small" style="margin-bottom: 8px;" data-testid="log-peer-errors">
+            <span *ngFor="let pe of logPeerErrors" style="display: inline-block; margin-right: 12px;">
+              <strong>{{ pe.peer }}:</strong> {{ pe.error }}
+            </span>
           </div>
 
           <div class="log-pager-bar">
@@ -555,6 +570,7 @@
                 (click)="selectBrowserLog(entry)">
                 <div class="row-title">
                   <strong class="mono">{{ entry.fileName }}</strong>
+                  <span *ngIf="entry.peer && entry.peer !== 'local'" class="badge sub-badge">peer: {{ entry.peer }}</span>
                   <span class="badge muted-badge">{{ entry.scope }}</span>
                   <span *ngIf="entry.state" class="badge"
                     [class.ok-badge]="entry.state === 'COMPLETED' || entry.state === 'RUNNING'"
@@ -581,6 +597,9 @@
                   <div>
                     <div class="row-title">
                       <strong class="mono">{{ browserLogContent?.logId || selectedBrowserLogId }}</strong>
+                      <span *ngIf="browserLogContent?.peer && browserLogContent?.peer !== 'local'" class="badge sub-badge">
+                        peer: {{ browserLogContent?.peer }}
+                      </span>
                       <span *ngIf="browserLogContent?.scope" class="badge muted-badge">{{ browserLogContent?.scope }}</span>
                       <span *ngIf="browserLogContent?.state" class="badge">{{ browserLogContent?.state }}</span>
                     </div>

@@ -94,26 +94,30 @@ class HarnessProcessesControllerTest {
         });
         HarnessProcessesController controller = new HarnessProcessesController(service);
 
-        ObjectNode listed = controller.listLogs(null, "project-process", "proc-001", 0, 25);
+        ObjectNode listed = controller.listLogs(null, "project-process", "proc-001", 0, 25, "spark");
         assertTrue(listed.path("ok").asBoolean());
         assertEquals(1, listed.path("totalCount").asInt());
         assertEquals("logs", captured.get(0).get(1));
         assertTrue(captured.get(0).contains("project-process"));
+        assertTrue(captured.get(0).contains("--peer"));
+        assertTrue(captured.get(0).contains("spark"));
 
-        ObjectNode read = controller.readLog("project:sess-1/proc-001.log", "grep", 1L, 200, 150,
-                null, "ERROR", true, 2, 100, null);
+        ObjectNode read = controller.readLog("peer:spark/subprocess:model-serving/run-1.log", "grep", 1L, 200, 150,
+                null, "ERROR", true, 2, 100, null, "spark");
         assertTrue(read.path("ok").asBoolean());
         assertEquals(2, read.path("totalMatches").asInt());
         assertEquals("log", captured.get(1).get(1));
-        assertEquals("project:sess-1/proc-001.log", captured.get(1).get(2));
+        assertEquals("peer:spark/subprocess:model-serving/run-1.log", captured.get(1).get(2));
         assertTrue(captured.get(1).contains("--pattern"));
         assertTrue(captured.get(1).contains("ERROR"));
+        assertTrue(captured.get(1).contains("--peer"));
 
-        // Validation guards reject traversal logId, unknown mode/scope, and missing pattern for grep.
-        assertThrows(ResponseStatusException.class, () -> controller.listLogs(null, "bogus", null, 0, 50));
-        assertThrows(ResponseStatusException.class, () -> controller.readLog("../secret.log", "tail", null, null, 100, null, null, null, null, null, null));
-        assertThrows(ResponseStatusException.class, () -> controller.readLog("runtime:peer-listener.log", "delete", null, null, 100, null, null, null, null, null, null));
-        assertThrows(ResponseStatusException.class, () -> controller.readLog("runtime:peer-listener.log", "grep", null, null, 100, null, "", null, null, null, null));
+        // Validation guards reject traversal logId, unknown mode/scope, invalid peer, and missing pattern for grep.
+        assertThrows(ResponseStatusException.class, () -> controller.listLogs(null, "bogus", null, 0, 50, null));
+        assertThrows(ResponseStatusException.class, () -> controller.listLogs(null, "all", null, 0, 50, "../evil"));
+        assertThrows(ResponseStatusException.class, () -> controller.readLog("../secret.log", "tail", null, null, 100, null, null, null, null, null, null, null));
+        assertThrows(ResponseStatusException.class, () -> controller.readLog("runtime:peer-listener.log", "delete", null, null, 100, null, null, null, null, null, null, null));
+        assertThrows(ResponseStatusException.class, () -> controller.readLog("runtime:peer-listener.log", "grep", null, null, 100, null, "", null, null, null, null, null));
     }
 
     @Test
@@ -122,22 +126,24 @@ class HarnessProcessesControllerTest {
         HarnessProcessesWebService service = new HarnessProcessesWebService((args, timeout) -> {
             captured.add(List.copyOf(args));
             return new HarnessProcessesWebService.CommandOutcome(0,
-                    "{\"ok\":true,\"logId\":\"subprocess:model-serving-8095.log\",\"fileName\":\"model-serving-8095.log\",\"path\":\"/tmp/model-serving-8095.log\",\"output\":\"DSP_DIAG line 1\\nKERNEL_FAILURE (50)\"}", "");
+                    "{\"ok\":true,\"logId\":\"peer:spark/subprocess:model-serving-8095.log\",\"fileName\":\"model-serving-8095.log\",\"path\":\"/tmp/model-serving-8095.log\",\"output\":\"DSP_DIAG line 1\\nKERNEL_FAILURE (50)\"}", "");
         });
         HarnessProcessesController controller = new HarnessProcessesController(service);
 
-        var inline = controller.readRawLog("subprocess:model-serving-8095.log", 1500, null, false);
+        var inline = controller.readRawLog("peer:spark/subprocess:model-serving-8095.log", 1500, null, false, "spark");
         assertEquals(200, inline.getStatusCode().value());
         assertEquals("DSP_DIAG line 1\nKERNEL_FAILURE (50)", inline.getBody());
         assertEquals("inline; filename=\"model-serving-8095.log\"", inline.getHeaders().getFirst("Content-Disposition"));
         assertTrue(captured.get(0).contains("--tail"));
         assertTrue(captured.get(0).contains("1500"));
+        assertTrue(captured.get(0).contains("--peer"));
+        assertTrue(captured.get(0).contains("spark"));
 
-        var download = controller.readRawLog("subprocess:model-serving-8095.log", null, null, true);
+        var download = controller.readRawLog("subprocess:model-serving-8095.log", null, null, true, null);
         assertEquals(200, download.getStatusCode().value());
         assertEquals("attachment; filename=\"model-serving-8095.log\"", download.getHeaders().getFirst("Content-Disposition"));
 
         assertThrows(ResponseStatusException.class,
-                () -> controller.readRawLog("../etc/passwd", 200, null, false));
+                () -> controller.readRawLog("../etc/passwd", 200, null, false, null));
     }
 }

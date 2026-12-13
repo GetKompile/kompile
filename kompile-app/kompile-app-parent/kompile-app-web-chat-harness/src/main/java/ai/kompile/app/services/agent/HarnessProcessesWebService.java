@@ -124,6 +124,11 @@ public class HarnessProcessesWebService {
 
     public ObjectNode listLogs(String workingDirectory, String scope, String query,
                                Integer offset, Integer limit) throws IOException {
+        return listLogs(workingDirectory, scope, query, offset, limit, null);
+    }
+
+    public ObjectNode listLogs(String workingDirectory, String scope, String query,
+                               Integer offset, Integer limit, String peer) throws IOException {
         Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
         String validScope = normalizeEnum(scope, VALID_LOG_SCOPES, "all", "scope");
         int safeOffset = offset == null ? 0 : Math.max(0, offset);
@@ -135,6 +140,10 @@ public class HarnessProcessesWebService {
                 "--offset", Integer.toString(safeOffset),
                 "--limit", Integer.toString(safeLimit),
                 "--json"));
+        if (peer != null && !peer.isBlank()) {
+            args.add("--peer");
+            args.add(validatePeerTarget(peer));
+        }
         if (query != null && !query.isBlank()) {
             args.add("--query");
             args.add(cleanFreeText(query, "query", 200));
@@ -146,6 +155,14 @@ public class HarnessProcessesWebService {
                               Integer tailLines, String query, String pattern,
                               Boolean caseInsensitive, Integer contextLines,
                               Integer maxMatches, String workingDirectory) throws IOException {
+        return readLog(logId, mode, offset, limit, tailLines, query, pattern,
+                caseInsensitive, contextLines, maxMatches, workingDirectory, null);
+    }
+
+    public ObjectNode readLog(String logId, String mode, Long offset, Integer limit,
+                              Integer tailLines, String query, String pattern,
+                              Boolean caseInsensitive, Integer contextLines,
+                              Integer maxMatches, String workingDirectory, String peer) throws IOException {
         String validLogId = validateLogId(logId);
         String validMode = normalizeEnum(mode, VALID_LOG_MODES, "tail", "mode");
         Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
@@ -154,6 +171,10 @@ public class HarnessProcessesWebService {
                 "--mode", validMode,
                 "--working-dir", dir.toString(),
                 "--json"));
+        if (peer != null && !peer.isBlank()) {
+            args.add("--peer");
+            args.add(validatePeerTarget(peer));
+        }
         if (offset != null && offset > 0) {
             args.add("--offset");
             args.add(Long.toString(offset));
@@ -196,10 +217,14 @@ public class HarnessProcessesWebService {
     public record RawLogResponse(String fileName, String path, String content) { }
 
     public RawLogResponse readRawLog(String logId, Integer tailLines, String workingDirectory) throws IOException {
+        return readRawLog(logId, tailLines, workingDirectory, null);
+    }
+
+    public RawLogResponse readRawLog(String logId, Integer tailLines, String workingDirectory, String peer) throws IOException {
         int boundedTail = tailLines == null || tailLines <= 0 ? 2000 : Math.min(tailLines, 2000);
         ObjectNode result = readLog(
                 logId, "tail", null, null, boundedTail, null, null,
-                null, null, null, workingDirectory);
+                null, null, null, workingDirectory, peer);
         if (result.has("ok") && !result.path("ok").asBoolean(true)) {
             String err = result.path("error").asText(result.path("message").asText("Log not found"));
             if (err.toLowerCase(Locale.ROOT).contains("not found")) {
@@ -479,6 +504,17 @@ public class HarnessProcessesWebService {
             throw new IllegalArgumentException("Invalid " + field + ": " + value);
         }
         return value.trim();
+    }
+
+    private static String validatePeerTarget(String value) {
+        if (value == null || value.isBlank()) {
+            return "local";
+        }
+        String trimmed = value.trim();
+        if (trimmed.contains("..") || !trimmed.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,119}")) {
+            throw new IllegalArgumentException("Invalid peer target: " + value);
+        }
+        return trimmed;
     }
 
     private static String validateDurableChildId(String value) {

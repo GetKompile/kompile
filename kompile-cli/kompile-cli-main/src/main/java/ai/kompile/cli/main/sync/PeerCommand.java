@@ -14,8 +14,9 @@ import java.util.concurrent.Callable;
 @Command(name = "peer", mixinStandardHelpOptions = true,
         description = "Pair encrypted CLI peers, sync selected state, exchange agent messages and request advisory judgements.")
 public final class PeerCommand implements Callable<Integer> {
-    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|discover|add|list|remove|status|local_status|artifacts|models|agents|sync|search|read|send|inbox|ack|judge|serve-install") String action;
+    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|discover|add|list|remove|status|local_status|artifacts|models|logs|log|agents|sync|search|read|send|inbox|ack|judge|serve-install") String action;
     @Parameters(index = "1", arity = "0..1", description = "Registered peer name (or search query for 'search' when --query is omitted)") String peer;
+    @Parameters(index = "2", arity = "0..1", description = "Optional logId for 'log' action (e.g. subprocess:model-serving/run-1.log)") String logTarget;
     @Option(names = "--address", description = "tls://host:port (optional when peer is discoverable by name on LAN)") String address;
     @Option(names = "--fingerprint", description = "Optional trusted peer SHA-256 certificate fingerprint (auto-pulled over TLS if omitted)") String fingerprint;
     @Option(names = "--token-file", description = "Optional private local copy of the peer's pairing token; chmod 600 (auto-pulled over TLS if omitted)") Path tokenFile;
@@ -28,6 +29,11 @@ public final class PeerCommand implements Callable<Integer> {
     @Option(names = "--only", split = ",", description = "Explicit sync/listener/search families; all includes secrets") List<String> components;
     @Option(names = "--search-only", split = ",", description = "For listen: additional read-only searchable families (e.g. transcripts,memories) without sync write access") List<String> searchComponents;
     @Option(names = "--no-search", description = "For listen: disable remote server-side search/read") boolean noSearch;
+    @Option(names = "--no-logs", description = "For listen: disable remote read-only log browsing") boolean noLogs;
+    @Option(names = "--log-id", description = "For log: remote log ID (e.g. subprocess:model-serving/run-1.log)") String logId;
+    @Option(names = "--mode", description = "For log: tail|read|search|grep") String logMode;
+    @Option(names = "--tail", description = "For log: trailing lines for tail mode") Integer tailLines;
+    @Option(names = "--pattern", description = "For log: regex pattern for grep mode") String logPattern;
     @Option(names = "--query", description = "For search: search query") String query;
     @Option(names = "--no-local", description = "For search: skip local search and query peer(s) only") boolean noLocal;
     @Option(names = "--component", description = "For read: component family (transcripts, memories, skills, roles, ...)") String component;
@@ -131,10 +137,15 @@ public final class PeerCommand implements Callable<Integer> {
                 .put("bind", effectiveBind).put("port", effectivePort).put("dryRun", !apply).put("direction", direction).put("conflict", conflict)
                 .put("allowDelete", allowDelete).put("allowJudge", allowJudge).put("allowArtifacts", allowArtifacts)
                 .put("allowModels", allowModels)
-                .put("allowSearch", !noSearch).put("includeLocal", !noLocal)
+                .put("allowSearch", !noSearch).put("allowLogs", !noLogs).put("includeLocal", !noLocal)
                 .put("broadcast", !noBroadcast)
                 .put("artifactsOnly", artifactsOnly).put("backend", backend)
                 .put("scope", scope).put("offset", offset).put("regex", regex).put("caseSensitive", caseSensitive);
+        String effectiveLogId = (logId != null && !logId.isBlank()) ? logId : logTarget;
+        if (effectiveLogId != null && !effectiveLogId.isBlank()) args.put("logId", effectiveLogId);
+        if (logMode != null && !logMode.isBlank()) args.put("mode", logMode);
+        if (tailLines != null && tailLines > 0) args.put("tail", tailLines);
+        if (logPattern != null && !logPattern.isBlank()) args.put("pattern", logPattern);
         if (discoveryPort != null) args.put("discoveryPort", discoveryPort);
         if (timeoutMs != null) args.put("timeoutMs", timeoutMs);
         if (effectivePeer != null) args.put("peer", effectivePeer);

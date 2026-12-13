@@ -114,6 +114,9 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
     { value: 'lsp', label: 'LSP' }
   ];
   logScope = 'all';
+  logPeer = 'local';
+  availableLogPeers: string[] = [];
+  logPeerErrors: Array<{ peer: string; error: string }> = [];
   logListQuery = '';
   logListOffset = 0;
   readonly logListPageSize = 50;
@@ -174,8 +177,28 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
   ) {}
 
   ngOnInit(): void {
+    this.applyInitialUrlQuery();
     this.refreshAll();
     this.configurePolling();
+    if (this.selectedTabIndex === 4) {
+      this.loadBrowserLogs(true);
+    }
+  }
+
+  private applyInitialUrlQuery(): void {
+    try {
+      const params = new URLSearchParams(window.location.search || '');
+      const tab = (params.get('tab') || '').trim().toLowerCase();
+      const peer = (params.get('peer') || '').trim();
+      if (peer) {
+        this.logPeer = peer;
+        this.selectedTabIndex = 4;
+      } else if (tab === 'logs') {
+        this.selectedTabIndex = 4;
+      }
+    } catch {
+      // Ignore query parsing failures in non-browser test runners.
+    }
   }
 
   ngOnDestroy(): void {
@@ -318,8 +341,10 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
   loadBrowserLogs(resetOffset = false): void {
     if (resetOffset) this.logListOffset = 0;
     this.loadingLogsList = true;
+    this.logPeerErrors = [];
     this.service.listLogs({
       scope: this.logScope,
+      ...(this.logPeer && this.logPeer !== 'local' ? { peer: this.logPeer } : {}),
       query: this.logListQuery,
       offset: this.logListOffset,
       limit: this.logListPageSize
@@ -328,6 +353,12 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
         if (res.ok === false) {
           this.error = res.error || 'Failed to list process logs.';
           return;
+        }
+        if (Array.isArray(res.peers)) {
+          this.availableLogPeers = res.peers;
+        }
+        if (res.peerErrors && typeof res.peerErrors === 'object') {
+          this.logPeerErrors = Object.entries(res.peerErrors).map(([peer, error]) => ({ peer, error }));
         }
         this.browserLogs = res.logs || [];
         this.logListTotal = res.totalCount || 0;
@@ -340,6 +371,23 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
         this.error = this.errMsg(err, 'Failed to list process logs.');
       }
     });
+  }
+
+  setLogPeer(peer: string): void {
+    this.logPeer = peer || 'local';
+    this.selectedBrowserLog = null;
+    this.selectedBrowserLogId = '';
+    this.browserLogContent = null;
+    this.loadBrowserLogs(true);
+  }
+
+  get selectableLogPeers(): string[] {
+    const out = [...this.availableLogPeers];
+    if (this.logPeer && this.logPeer !== 'local' && this.logPeer !== 'all' && this.logPeer !== 'peers'
+        && !out.includes(this.logPeer)) {
+      out.unshift(this.logPeer);
+    }
+    return out;
   }
 
   setLogScope(scope: string): void {

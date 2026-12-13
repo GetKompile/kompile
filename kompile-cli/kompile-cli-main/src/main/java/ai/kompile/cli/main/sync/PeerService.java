@@ -6,6 +6,7 @@ import ai.kompile.cli.common.registry.InstanceRegistry;
 import ai.kompile.cli.common.registry.KompileHomeIdentity;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.chat.harness.HarnessConfig;
+import ai.kompile.cli.main.chat.tools.ProcessLogBrowser;
 import ai.kompile.cli.main.chat.harness.JudgeLlmEvaluator;
 import ai.kompile.cli.main.chat.harness.TurnMetrics;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -94,6 +95,8 @@ public final class PeerService {
             case "discover" -> discover(args);
             case "artifacts" -> peerArtifacts(args);
             case "models" -> peerModels(args);
+            case "logs" -> peerLogs(args);
+            case "log" -> peerLogRead(args);
             case "inbox" -> {
                 var result = ok().put("coordinationSessionId", coordination.getSessionId());
                 result.set("messages", ai.kompile.cli.common.util.JsonUtils.standardMapper().valueToTree(coordination.readMessages(args.path("limit").asInt(20))));
@@ -113,6 +116,60 @@ public final class PeerService {
             return PeerModelClient.listPeerModels(home, peerName);
         }
         return PeerModelClient.discoverAllPeerModels(home);
+    }
+
+    private ObjectNode peerLogs(JsonNode args) throws IOException {
+        String peerTarget = args.path("peer").asText("").trim();
+        if (peerTarget.isEmpty()) {
+            peerTarget = "all";
+        }
+        String scope = args.path("scope").asText("all");
+        if ("global".equalsIgnoreCase(scope)) {
+            scope = "all";
+        }
+        String query = args.path("query").asText("");
+        int offset = Math.max(0, args.path("offset").asInt(0));
+        int limit = args.path("limit").asInt(50);
+        return PeerLogClient.listFederatedLogs(home, workDir, peerTarget, scope, query, offset, limit, coordination);
+    }
+
+    private ObjectNode peerLogRead(JsonNode args) throws IOException {
+        String rawLogId = args.path("logId").asText(args.path("path").asText("")).trim();
+        if (rawLogId.isEmpty()) {
+            throw new IllegalArgumentException("logId (or path) is required for peer log read.");
+        }
+        String peerName = args.path("peer").asText("").trim();
+        String remoteLogId = rawLogId;
+        var parsed = PeerLogClient.parsePeerLogId(rawLogId);
+        if (parsed.isPresent()) {
+            peerName = parsed.get().peer();
+            remoteLogId = parsed.get().remoteLogId();
+        }
+        if (peerName.isEmpty() || "local".equalsIgnoreCase(peerName)) {
+            return ProcessLogBrowser.readLog(
+                    workDir, home, remoteLogId,
+                    args.path("mode").asText("tail"),
+                    args.path("offset").asLong(0L),
+                    args.path("limit").asInt(0),
+                    args.path("tail").asInt(150),
+                    args.hasNonNull("query") ? args.get("query").asText() : null,
+                    args.hasNonNull("pattern") ? args.get("pattern").asText() : null,
+                    args.hasNonNull("caseInsensitive") ? args.get("caseInsensitive").asBoolean() : null,
+                    args.path("context").asInt(0),
+                    args.path("maxMatches").asInt(0),
+                    coordination, null);
+        }
+        return PeerLogClient.readPeerLog(
+                home, peerName, remoteLogId,
+                args.path("mode").asText("tail"),
+                args.path("offset").asLong(0L),
+                args.path("limit").asInt(0),
+                args.path("tail").asInt(150),
+                args.hasNonNull("query") ? args.get("query").asText() : null,
+                args.hasNonNull("pattern") ? args.get("pattern").asText() : null,
+                args.hasNonNull("caseInsensitive") ? args.get("caseInsensitive").asBoolean() : null,
+                args.path("context").asInt(0),
+                args.path("maxMatches").asInt(0));
     }
 
     private ObjectNode discover(JsonNode args) throws Exception {
@@ -248,6 +305,7 @@ public final class PeerService {
                 allowArtifacts = args.path("allowArtifacts").asBoolean(false),
                 allowModels = args.path("allowModels").asBoolean(false),
                 allowSearch = args.path("allowSearch").asBoolean(true),
+                allowLogs = args.path("allowLogs").asBoolean(true),
                 broadcast = args.path("broadcast").asBoolean(true);
         int discoveryPort = args.path("discoveryPort").asInt(PeerDiscovery.DEFAULT_UDP_PORT);
         List<String> searchableComponents = searchableComponents(args, components);
@@ -280,6 +338,7 @@ public final class PeerService {
                         .put("token", tokenSecret)
                         .put("port", boundPort.get())
                         .put("allowSearch", allowSearch)
+                        .put("allowLogs", allowLogs)
                         .put("allowArtifacts", allowArtifacts)
                         .put("allowModels", allowModels)
                         .put("allowDelete", delete)
@@ -299,7 +358,7 @@ public final class PeerService {
                         PeerTls.serverContext(identity.resolve("identity.p12"), identity.resolve("password")),
                         tokenSecret,
                         () -> handler(mounts, components, coordination, judge, delete, allowArtifacts,
-                                allowModels, allowSearch, searchableComponents, writeLock, null, null, workDir),
+                                allowModels, allowSearch, allowLogs, searchableComponents, writeLock, null, null, workDir),
                         discoverySupplier);
             } catch (BindException bindErr) {
                 throw new IOException("Port " + requestedPort + " is already in use (another peer listener or process is already bound to it). Stop the existing process or choose another port.", bindErr);
@@ -758,6 +817,16 @@ public final class PeerService {
             Function<JsonNode, ObjectNode> advisoryJudge,
             PeerModelHandler.ChatExecutor modelExecutor,
             Path fallbackProjectDir) {
+        return handler(mounts, components, coordination, allowJudge, allowDelete, allowArtifacts,
+                allowModels, allowSearch, true, searchableComponents, writeLock, advisoryJudge, modelExecutor, fallbackProjectDir);
+    }
+    static Function<JsonNode, ObjectNode> handler(SyncPaths mounts, List<String> components,
+            CoordinationStateManager coordination, boolean allowJudge, boolean allowDelete, boolean allowArtifacts,
+            boolean allowModels, boolean allowSearch, boolean allowLogs, List<String> searchableComponents,
+            ReentrantLock writeLock,
+            Function<JsonNode, ObjectNode> advisoryJudge,
+            PeerModelHandler.ChatExecutor modelExecutor,
+            Path fallbackProjectDir) {
         List<String> effectiveSearchable = searchableComponents == null ? components : List.copyOf(searchableComponents);
         ReentrantLock effectiveLock = writeLock != null ? writeLock : new ReentrantLock();
         Path projectDir = coordination != null ? coordination.getProjectRoot() : fallbackProjectDir;
@@ -770,6 +839,7 @@ public final class PeerService {
             private PeerArtifactHandler artifacts;
             private PeerSearchHandler search;
             private PeerModelHandler models;
+            private PeerLogHandler logs;
             @Override public ObjectNode apply(JsonNode request) {
                 int id = request.path("id").asInt();
                 String op = request.path("op").asText();
@@ -793,12 +863,17 @@ public final class PeerService {
                                 mounts, projectDir, effectiveSearchable, allowSearch);
                         return search.handle(request);
                     }
+                    if (PeerLogHandler.isLogOp(op)) {
+                        if (logs == null) logs = new PeerLogHandler(
+                                mounts.scopeRoot(), projectDir, coordination, allowLogs);
+                        return logs.handle(request);
+                    }
                     switch (op) {
                         case "status": {
                             var result = SyncProtocol.ok(id).put("protocol", "kompile-peer").put("version", 1)
                                     .put("allowJudge", allowJudge).put("allowDelete", allowDelete)
                                     .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
-                                    .put("allowSearch", allowSearch)
+                                    .put("allowSearch", allowSearch).put("allowLogs", allowLogs)
                                     .put("hostname", KompileHomeIdentity.localHostname())
                                     .put("mountIdentity", mounts.mountIdentity());
                             try {
@@ -847,7 +922,8 @@ public final class PeerService {
                         default: return SyncProtocol.error(id, "Unsupported peer operation.");
                     }
                 } catch (Exception e) {
-                    if ((PeerArtifactHandler.isArtifactOp(op) || PeerSearchHandler.isSearchOp(op) || PeerModelHandler.isModelOp(op))
+                    if ((PeerArtifactHandler.isArtifactOp(op) || PeerSearchHandler.isSearchOp(op)
+                            || PeerModelHandler.isModelOp(op) || PeerLogHandler.isLogOp(op))
                             && e.getMessage() != null && !e.getMessage().isBlank()) {
                         return SyncProtocol.error(id, e.getMessage());
                     }

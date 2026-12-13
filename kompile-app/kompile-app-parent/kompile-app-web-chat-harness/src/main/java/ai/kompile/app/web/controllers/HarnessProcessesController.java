@@ -64,8 +64,9 @@ public class HarnessProcessesController {
                                @RequestParam(defaultValue = "all") String scope,
                                @RequestParam(required = false) String query,
                                @RequestParam(defaultValue = "0") Integer offset,
-                               @RequestParam(defaultValue = "50") Integer limit) {
-        return invoke(() -> service.listLogs(workingDirectory, scope, query, offset, limit));
+                               @RequestParam(defaultValue = "50") Integer limit,
+                               @RequestParam(required = false) String peer) {
+        return invoke(() -> service.listLogs(workingDirectory, scope, query, offset, limit, peer));
     }
 
     @GetMapping("/logs/read")
@@ -79,19 +80,21 @@ public class HarnessProcessesController {
                               @RequestParam(required = false) Boolean caseInsensitive,
                               @RequestParam(required = false) Integer context,
                               @RequestParam(required = false) Integer maxMatches,
-                              @RequestParam(required = false) String workingDirectory) {
+                              @RequestParam(required = false) String workingDirectory,
+                              @RequestParam(required = false) String peer) {
         return invoke(() -> service.readLog(
                 logId, mode, offset, limit, tail, query, pattern,
-                caseInsensitive, context, maxMatches, workingDirectory));
+                caseInsensitive, context, maxMatches, workingDirectory, peer));
     }
 
     @GetMapping(value = "/logs/raw", produces = MediaType.TEXT_PLAIN_VALUE)
     public ResponseEntity<String> readRawLog(@RequestParam String logId,
                                              @RequestParam(required = false) Integer tail,
                                              @RequestParam(required = false) String workingDirectory,
-                                             @RequestParam(defaultValue = "false") boolean download) {
+                                             @RequestParam(defaultValue = "false") boolean download,
+                                             @RequestParam(required = false) String peer) {
         try {
-            HarnessProcessesWebService.RawLogResponse raw = service.readRawLog(logId, tail, workingDirectory);
+            HarnessProcessesWebService.RawLogResponse raw = service.readRawLog(logId, tail, workingDirectory, peer);
             String disposition = (download ? "attachment" : "inline")
                     + "; filename=\"" + raw.fileName() + "\"";
             return ResponseEntity.ok()

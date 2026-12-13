@@ -1317,6 +1317,11 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     return null;
   }
 
+  peerLogsUrl(peerName?: string | null): string {
+    const clean = (peerName || '').trim();
+    return clean ? `/processes?tab=logs&peer=${encodeURIComponent(clean)}` : '/processes?tab=logs';
+  }
+
   searchHuggingFace(): void {
     this.hfSearchLoading = true;
     this.error = '';
