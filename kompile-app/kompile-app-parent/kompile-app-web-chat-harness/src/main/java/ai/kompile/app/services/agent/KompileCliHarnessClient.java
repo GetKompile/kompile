@@ -1591,7 +1591,18 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
                 yield true;
             }
             case "error" -> {
-                emitTerminal(run, "error", event.path("message").asText("Harness error"));
+                String message = event.path("message").asText("Harness error");
+                JsonNode diagnostics = event.path("diagnostics");
+                if (diagnostics != null && diagnostics.isObject()) {
+                    ObjectNode payload = mapper.createObjectNode();
+                    payload.put("message", message);
+                    payload.put("runId", run.runId);
+                    payload.put("sessionId", run.sessionId);
+                    payload.set("diagnostics", diagnostics);
+                    emitTerminal(run, "error", payload);
+                } else {
+                    emitTerminal(run, "error", message);
+                }
                 yield true;
             }
             case "detached" -> {

@@ -3142,6 +3142,38 @@ export interface TokenMetrics {
   model?: string;
 }
 
+export interface ErrorLogReference {
+  label: string;
+  logId?: string;
+  path?: string;
+  scope?: string;
+  tail?: string;
+}
+
+export interface ChatErrorDiagnostics {
+  message: string;
+  summary?: string;
+  detail?: string;
+  errorClass?: string;
+  failureKind?: string;
+  statusCode?: number;
+  runId?: string;
+  sessionId?: string;
+  workingDirectory?: string;
+  provider?: string;
+  model?: string;
+  baseUrl?: string;
+  runtime?: {
+    pid?: number;
+    mode?: string;
+    modelPath?: string;
+    maxPrefillLength?: number;
+    maxKvCacheLength?: number;
+    prefillChunkSize?: number;
+  };
+  logs?: ErrorLogReference[];
+}
+
 export interface LocalAgentMessage extends CommandMessageMetadata {
   /** The server acknowledged an explicit Stop, including one replayed after an absence. */
   stopped?: boolean;
@@ -3180,6 +3212,9 @@ export interface LocalAgentMessage extends CommandMessageMetadata {
 
   /** Error message */
   errorMessage?: string;
+
+  /** Structured error diagnostics and log references when available */
+  errorDiagnostics?: ChatErrorDiagnostics;
 
   /** Files modified by this message (for agent responses) */
   modifiedFiles?: string[];

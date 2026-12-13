@@ -4174,18 +4174,152 @@
 /* ── Task 4a: Retry button / error bar ───────────────────────────────────── */
 .error-retry-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   margin-top: 8px;
 }
 
 .error-label {
   font-size: 0.82em;
+  font-weight: 600;
   color: var(--status-error-text);
+}
+
+.error-context-chip {
+  font-size: 0.75em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-body, rgba(128, 128, 128, 0.14));
+  color: var(--text-secondary, #666);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.error-diag-btn {
+  font-size: 0.82em;
 }
 
 .retry-btn:not(:disabled) {
   color: var(--status-error-text);
+}
+
+.error-diagnostics-panel {
+  margin-top: 10px;
+  border: 1px solid var(--border-color, #d0d7de);
+  border-radius: 8px;
+  background: var(--bg-body, #f6f8fa);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.error-diagnostics-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 0.78em;
+  color: var(--text-secondary, #57606a);
+}
+
+.error-diagnostics-meta code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.95em;
+}
+
+.error-log-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.error-log-tab {
+  border: 1px solid var(--border-color, #d0d7de);
+  background: transparent;
+  color: var(--text-secondary, #57606a);
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 0.76em;
+  cursor: pointer;
+}
+
+.error-log-tab.active {
+  background: var(--primary-color, #1976d2);
+  border-color: var(--primary-color, #1976d2);
+  color: #fff;
+  font-weight: 500;
+}
+
+.error-log-tab-browse {
+  margin-left: auto;
+  border-style: dashed;
+}
+
+.error-log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.76em;
+  color: var(--text-secondary, #57606a);
+}
+
+.error-log-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.error-log-path code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.error-copy-path-btn {
+  width: 24px;
+  height: 24px;
+  line-height: 24px;
+  padding: 0;
+}
+
+.error-copy-path-btn mat-icon {
+  font-size: 15px;
+  width: 15px;
+  height: 15px;
+}
+
+.error-log-toolbar-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 4px;
+}
+
+.error-log-status {
+  font-size: 0.78em;
+  color: var(--text-secondary, #57606a);
+}
+
+.error-log-error {
+  font-size: 0.78em;
+  color: var(--status-error-text);
+}
+
+.error-log-output {
+  margin: 0;
+  max-height: 360px;
+  overflow: auto;
+  padding: 10px;
+  border-radius: 6px;
+  background: #0d1117;
+  color: #e6edf3;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75em;
+  line-height: 1.45;
+  white-space: pre;
 }
 
 /* ── Task 4c: Collapsible tool-use ──────────────────────────────────────── */

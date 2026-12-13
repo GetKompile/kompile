@@ -409,6 +409,33 @@ class KompileCliHarnessClientTest {
     }
 
     @Test
+    void forwardsStructuredErrorDiagnosticsPayloadToSseSink() {
+        FakeProcess fake = new FakeProcess(String.join("\n", List.of(
+                "{\"seq\":1,\"type\":\"session\",\"session_id\":\"s-diag\"}",
+                "{\"seq\":2,\"type\":\"error\",\"message\":\"DSP execution failed\",\"exit\":1,"
+                        + "\"diagnostics\":{\"summary\":\"DSP execution failed\",\"model\":\"qwen3.5-4b\","
+                        + "\"logs\":[{\"label\":\"Local model server\",\"logId\":\"subprocess:model-serving-1.log\","
+                        + "\"path\":\"/tmp/model-serving-1.log\",\"tail\":\"KERNEL_FAILURE (50)\"}]}}"
+        )) + "\n", "", 1);
+        client = clientWith(fake);
+        RecordingSink sink = new RecordingSink();
+
+        client.runTurn("harness-diag", request("hello"), sink);
+
+        var terminal = sink.events.get(sink.events.size() - 1);
+        assertEquals("error", terminal.name);
+        assertTrue(terminal.data instanceof JsonNode, "expected structured JSON error payload");
+        JsonNode payload = (JsonNode) terminal.data;
+        assertEquals("DSP execution failed", payload.path("message").asText());
+        assertEquals("harness-diag", payload.path("runId").asText());
+        assertEquals("subprocess:model-serving-1.log",
+                payload.path("diagnostics").path("logs").get(0).path("logId").asText());
+        assertEquals("KERNEL_FAILURE (50)",
+                payload.path("diagnostics").path("logs").get(0).path("tail").asText());
+        assertTrue(sink.completed);
+    }
+
+    @Test
     void rejectsNonMonotonicHarnessEventsAsProtocolFailure() {
         FakeProcess fake = new FakeProcess(String.join("\n", List.of(
                 "{\"seq\":1,\"type\":\"session\",\"session_id\":\"s\"}",

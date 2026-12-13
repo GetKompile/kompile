@@ -206,6 +206,9 @@ public final class ExecJsonEvents {
                 n.put("type", "error");
                 n.put("message", event.message());
                 n.put("exit", event.exitCode());
+                if (event.data() != null && event.data().isObject()) {
+                    n.set("diagnostics", event.data());
+                }
             }
             case RUN_DETACHED -> {
                 n.put("type", "detached");

@@ -68,6 +68,8 @@ import {
   RerankerTypeInfo,
   AgentProvider,
   ApiAgentConfigRequest,
+  ChatErrorDiagnostics,
+  ErrorLogReference,
   LocalAgentSession,
   CommandMessageMetadata,
   CommandEventData,
@@ -132,6 +134,15 @@ interface UnifiedMessage extends CommandMessageMetadata {
   timestamp: Date;
   isStreaming?: boolean;
   error?: boolean;
+  errorDiagnostics?: ChatErrorDiagnostics;
+  diagnosticsExpanded?: boolean;
+  activeErrorLogIndex?: number;
+  liveErrorLogOutput?: string;
+  liveErrorLogPath?: string;
+  liveErrorLogMeta?: string;
+  liveErrorLogLoading?: boolean;
+  liveErrorLogError?: string;
+  liveErrorLogTail?: number;
 
   // System-message flavor: monitor wake-ups keep their "Monitor" label, compaction
   // notices render as an in-flow divider banner instead of a chat bubble.
@@ -3294,14 +3305,18 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const errorSub = this.agentChatService.getStreamingError().subscribe((errorMsg: string) => {
       if (!this.streamIsCurrent(revision)) return;
       if (this.hostRunId) this.emitHostEvent({ type: 'stream', runId: this.hostRunId, status: 'error' });
+      const diagnostics = this.agentChatService.lastErrorDiagnostics || undefined;
+      this.agentChatService.lastErrorDiagnostics = null;
+      const displayError = diagnostics?.summary || errorMsg || 'Agent request failed';
       const lastMsg = this.messages[this.messages.length - 1];
       if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
         lastMsg.error = true;
-        lastMsg.content = (lastMsg.content ? lastMsg.content + '\n\n' : '') + (errorMsg || 'Agent request failed');
+        lastMsg.errorDiagnostics = diagnostics;
+        lastMsg.content = (lastMsg.content ? lastMsg.content + '\n\n' : '') + displayError;
         lastMsg.isStreaming = false;
       } else {
         this.messages.push({ id: this.generateId(), role: 'system', kind: 'notice',
-          content: errorMsg || 'Agent request failed', timestamp: new Date(), error: true });
+          content: displayError, timestamp: new Date(), error: true, errorDiagnostics: diagnostics });
       }
       this.updateCurrentSession();
       this.isStreaming = false;
@@ -3438,6 +3453,214 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.messages.push(errorMsg);
     this.updateCurrentSession();
     this.shouldScrollToBottom = true;
+  }
+
+  /**
+   * Toggle the inline error diagnostics & log viewer panel on a failed message.
+   * Shows attached log tails immediately and discovers recent subprocess/runtime logs
+   * from `/api/agents/chat/processes/logs` when none were attached.
+   */
+  toggleErrorDiagnostics(message: UnifiedMessage): void {
+    message.diagnosticsExpanded = !message.diagnosticsExpanded;
+    if (!message.diagnosticsExpanded) {
+      this.cdr.markForCheck();
+      return;
+    }
+    const existingLogs = message.errorDiagnostics?.logs || [];
+    if (existingLogs.length > 0) {
+      const idx = message.activeErrorLogIndex ?? 0;
+      this.selectErrorLog(message, idx, false);
+    } else {
+      this.discoverRelevantLogsForError(message);
+    }
+    this.cdr.markForCheck();
+  }
+
+  selectErrorLog(message: UnifiedMessage, index: number, forceFetch = true): void {
+    const logs = message.errorDiagnostics?.logs || [];
+    if (index < 0 || index >= logs.length) return;
+    message.activeErrorLogIndex = index;
+    const entry = logs[index];
+    message.liveErrorLogPath = entry.path || '';
+    message.liveErrorLogError = '';
+    if (!forceFetch && entry.tail) {
+      message.liveErrorLogOutput = entry.tail;
+      message.liveErrorLogMeta = 'Captured tail at failure';
+      message.liveErrorLogLoading = false;
+      this.cdr.markForCheck();
+      return;
+    }
+    if (entry.logId && typeof this.agentChatService.readProcessLog === 'function') {
+      const tail = message.liveErrorLogTail || 200;
+      this.fetchErrorLogTail(message, entry, tail);
+    } else if (entry.tail) {
+      message.liveErrorLogOutput = entry.tail;
+      message.liveErrorLogMeta = 'Captured tail at failure';
+    } else {
+      message.liveErrorLogOutput = '';
+      message.liveErrorLogError = 'No managed log ID available for this file.';
+    }
+    this.cdr.markForCheck();
+  }
+
+  refreshErrorLog(message: UnifiedMessage, tailLines = 200): void {
+    const logs = message.errorDiagnostics?.logs || [];
+    const idx = message.activeErrorLogIndex ?? 0;
+    const entry = logs[idx];
+    message.liveErrorLogTail = tailLines;
+    if (!entry) {
+      this.discoverRelevantLogsForError(message);
+      return;
+    }
+    if (entry.logId && typeof this.agentChatService.readProcessLog === 'function') {
+      this.fetchErrorLogTail(message, entry, tailLines);
+    }
+  }
+
+  private fetchErrorLogTail(message: UnifiedMessage, entry: ErrorLogReference, tailLines: number): void {
+    if (!entry.logId) return;
+    message.liveErrorLogLoading = true;
+    message.liveErrorLogError = '';
+    this.cdr.markForCheck();
+    const workDir = message.errorDiagnostics?.workingDirectory || this.agentWorkingDirectory();
+    this.agentChatService.readProcessLog(entry.logId, tailLines, undefined, workDir).subscribe({
+      next: res => {
+        message.liveErrorLogLoading = false;
+        const body = res?.output ?? res?.text ?? res?.content ?? '';
+        message.liveErrorLogOutput = body || entry.tail || '(log file is empty)';
+        if (res?.path) {
+          message.liveErrorLogPath = res.path;
+        }
+        if (res?.totalLines !== undefined) {
+          const start = res.startLine ?? 1;
+          const end = res.endLine ?? res.totalLines;
+          message.liveErrorLogMeta = `Lines ${start}–${end} of ${res.totalLines}`;
+        } else {
+          message.liveErrorLogMeta = `Last ${tailLines} lines`;
+        }
+        this.cdr.markForCheck();
+      },
+      error: err => {
+        message.liveErrorLogLoading = false;
+        message.liveErrorLogError = err?.error?.error || err?.message || 'Could not load log tail from web harness.';
+        if (!message.liveErrorLogOutput && entry.tail) {
+          message.liveErrorLogOutput = entry.tail;
+        }
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  discoverRelevantLogsForError(message: UnifiedMessage): void {
+    if (typeof this.agentChatService.listProcessLogs !== 'function') {
+      message.liveErrorLogError = 'Log browser endpoint is unavailable.';
+      this.cdr.markForCheck();
+      return;
+    }
+    message.liveErrorLogLoading = true;
+    message.liveErrorLogError = '';
+    this.cdr.markForCheck();
+    const workDir = message.errorDiagnostics?.workingDirectory || this.agentWorkingDirectory();
+    this.agentChatService.listProcessLogs('all', undefined, workDir, 20).subscribe({
+      next: res => {
+        message.liveErrorLogLoading = false;
+        const items = (res?.logs || []).filter(item =>
+          item.scope === 'subprocess' || item.scope === 'runtime' || item.logId?.startsWith('subprocess:') || item.logId?.startsWith('runtime:'));
+        const prioritized = [...items].sort((a, b) => {
+          const aServing = (a.fileName || a.logId || '').includes('model-serving') ? 1 : 0;
+          const bServing = (b.fileName || b.logId || '').includes('model-serving') ? 1 : 0;
+          if (aServing !== bServing) return bServing - aServing;
+          return (b.modifiedAt || '').localeCompare(a.modifiedAt || '');
+        }).slice(0, 6);
+        if (prioritized.length === 0) {
+          message.liveErrorLogError = 'No subprocess or runtime logs found under ~/.kompile/logs.';
+          this.cdr.markForCheck();
+          return;
+        }
+        const refs: ErrorLogReference[] = prioritized.map(item => ({
+          label: item.fileName || item.logId,
+          logId: item.logId,
+          path: item.path,
+          scope: item.scope
+        }));
+        message.errorDiagnostics = {
+          ...(message.errorDiagnostics || { message: message.content }),
+          logs: refs
+        };
+        this.selectErrorLog(message, 0, true);
+      },
+      error: err => {
+        message.liveErrorLogLoading = false;
+        message.liveErrorLogError = err?.error?.error || err?.message || 'Could not list harness logs.';
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  copyErrorDiagnostics(message: UnifiedMessage): void {
+    const diag = message.errorDiagnostics;
+    const lines: string[] = [];
+    lines.push('### Kompile Web Harness Error Diagnostics');
+    lines.push(`- Error: ${diag?.summary || message.content}`);
+    if (diag?.detail && diag.detail !== diag.summary) lines.push(`- Detail: ${diag.detail}`);
+    if (diag?.failureKind) lines.push(`- Failure kind: ${diag.failureKind}${diag.statusCode ? ` (HTTP ${diag.statusCode})` : ''}`);
+    if (diag?.provider) lines.push(`- Provider: ${diag.provider}`);
+    if (diag?.model) lines.push(`- Model: ${diag.model}`);
+    if (diag?.baseUrl) lines.push(`- Endpoint: ${diag.baseUrl}`);
+    if (diag?.sessionId) lines.push(`- Session: ${diag.sessionId}`);
+    if (diag?.runId) lines.push(`- Run ID: ${diag.runId}`);
+    if (diag?.runtime) {
+      const rt = diag.runtime;
+      const parts: string[] = [];
+      if (rt.pid) parts.push(`pid=${rt.pid}`);
+      if (rt.mode) parts.push(`mode=${rt.mode}`);
+      if (rt.maxPrefillLength) parts.push(`maxPrefill=${rt.maxPrefillLength}`);
+      if (rt.maxKvCacheLength) parts.push(`maxKvCache=${rt.maxKvCacheLength}`);
+      if (rt.prefillChunkSize !== undefined) parts.push(`prefillChunk=${rt.prefillChunkSize}`);
+      if (parts.length > 0) lines.push(`- Runtime: ${parts.join(', ')}`);
+      if (rt.modelPath) lines.push(`- Model path: ${rt.modelPath}`);
+    }
+    const logs = diag?.logs || [];
+    if (logs.length > 0) {
+      lines.push('- Logs:');
+      for (const l of logs) {
+        lines.push(`  - ${l.label}: ${l.path || l.logId || ''}`);
+      }
+    }
+    const activeLog = logs[message.activeErrorLogIndex ?? 0];
+    const logBody = message.liveErrorLogOutput || activeLog?.tail;
+    if (logBody) {
+      lines.push('');
+      lines.push(`#### Log tail (${activeLog?.label || 'active log'})`);
+      lines.push('```text');
+      lines.push(logBody);
+      lines.push('```');
+    }
+    navigator.clipboard?.writeText(lines.join('\n')).then(
+      () => this.snackBar.open('Error diagnostics copied', 'Dismiss', { duration: INFO_SNACKBAR_DURATION_MS }),
+      () => this.snackBar.open('Could not copy diagnostics', 'Dismiss', { duration: INFO_SNACKBAR_DURATION_MS })
+    );
+  }
+
+  copyLogPath(path: string): void {
+    if (!path) return;
+    navigator.clipboard?.writeText(path).then(
+      () => this.snackBar.open('Log path copied', 'Dismiss', { duration: INFO_SNACKBAR_DURATION_MS }),
+      () => this.snackBar.open('Could not copy log path', 'Dismiss', { duration: INFO_SNACKBAR_DURATION_MS })
+    );
+  }
+
+  formatErrorRuntimeSummary(diag?: ChatErrorDiagnostics): string {
+    const rt = diag?.runtime;
+    if (!rt) return '';
+    const parts: string[] = [];
+    if (rt.maxPrefillLength) parts.push(`prefill ${rt.maxPrefillLength}`);
+    if (rt.maxKvCacheLength) parts.push(`kv ${rt.maxKvCacheLength}`);
+    if (rt.prefillChunkSize !== undefined) {
+      parts.push(rt.prefillChunkSize === 0 ? 'chunk full' : `chunk ${rt.prefillChunkSize}`);
+    }
+    if (rt.pid) parts.push(`pid ${rt.pid}`);
+    return parts.join(' · ');
   }
 
   /**

@@ -1284,14 +1284,82 @@
               <!-- Stopped badge: shown outside the markdown content when user cancelled -->
               <span class="stopped-badge" *ngIf="message.stopped" data-testid="stopped-badge">Stopped</span>
 
-              <!-- Retry button for errored messages -->
-              <div class="error-retry-bar" *ngIf="message.error && !isStreaming">
+              <!-- Retry + diagnostics / log viewer bar for errored messages -->
+              <div class="error-retry-bar" *ngIf="message.error && !isStreaming" data-testid="error-retry-bar">
                 <span class="error-label">Response failed</span>
+                <span class="error-context-chip" *ngIf="message.errorDiagnostics?.model">
+                  {{ message.errorDiagnostics?.model }}
+                </span>
+                <span class="error-context-chip" *ngIf="message.errorDiagnostics?.failureKind">
+                  {{ message.errorDiagnostics?.failureKind }}
+                </span>
+                <button mat-stroked-button type="button" class="error-diag-btn" data-testid="error-view-logs-btn"
+                  (click)="toggleErrorDiagnostics(message)"
+                  title="Inspect runtime context and relevant server/subprocess logs">
+                  <mat-icon>{{ message.diagnosticsExpanded ? 'expand_less' : 'article' }}</mat-icon>
+                  {{ message.diagnosticsExpanded ? 'Hide logs' : 'View logs' }}
+                </button>
+                <button mat-stroked-button type="button" class="error-diag-btn" data-testid="error-copy-diag-btn"
+                  (click)="copyErrorDiagnostics(message)"
+                  title="Copy error details, runtime info, and log tail">
+                  <mat-icon>content_copy</mat-icon>
+                  Copy diagnostics
+                </button>
                 <button mat-stroked-button type="button" class="retry-btn" (click)="retryMessage(i)" [disabled]="isLoading"
                   title="Send the preceding message again">
                   <mat-icon>replay</mat-icon>
                   Retry
                 </button>
+              </div>
+
+              <!-- Expandable error diagnostics and live log tail panel -->
+              <div class="error-diagnostics-panel" *ngIf="message.error && message.diagnosticsExpanded"
+                data-testid="error-diagnostics-panel">
+                <div class="error-diagnostics-meta" *ngIf="message.errorDiagnostics as diag">
+                  <span *ngIf="diag.provider"><strong>Provider:</strong> {{ diag.provider }}</span>
+                  <span *ngIf="diag.model"><strong>Model:</strong> {{ diag.model }}</span>
+                  <span *ngIf="diag.baseUrl"><strong>Endpoint:</strong> <code>{{ diag.baseUrl }}</code></span>
+                  <span *ngIf="formatErrorRuntimeSummary(diag)"><strong>Runtime:</strong> {{ formatErrorRuntimeSummary(diag) }}</span>
+                  <span *ngIf="diag.sessionId"><strong>Session:</strong> <code>{{ diag.sessionId }}</code></span>
+                  <span *ngIf="diag.runId"><strong>Run:</strong> <code>{{ diag.runId }}</code></span>
+                </div>
+
+                <div class="error-log-tabs" *ngIf="message.errorDiagnostics?.logs?.length">
+                  <button type="button" class="error-log-tab"
+                    *ngFor="let logRef of message.errorDiagnostics?.logs; let li = index"
+                    [class.active]="(message.activeErrorLogIndex ?? 0) === li"
+                    (click)="selectErrorLog(message, li, false)">
+                    {{ logRef.label }}
+                  </button>
+                  <button type="button" class="error-log-tab error-log-tab-browse"
+                    (click)="discoverRelevantLogsForError(message)"
+                    title="Scan ~/.kompile/logs for recent subprocess and runtime logs">
+                    Browse all logs
+                  </button>
+                </div>
+
+                <div class="error-log-toolbar">
+                  <span class="error-log-path" *ngIf="message.liveErrorLogPath" [title]="message.liveErrorLogPath">
+                    <code>{{ message.liveErrorLogPath }}</code>
+                    <button mat-icon-button type="button" class="error-copy-path-btn"
+                      (click)="copyLogPath(message.liveErrorLogPath!)" title="Copy log file path">
+                      <mat-icon>content_copy</mat-icon>
+                    </button>
+                  </span>
+                  <span class="error-log-meta-text" *ngIf="message.liveErrorLogMeta">{{ message.liveErrorLogMeta }}</span>
+                  <span class="error-log-toolbar-actions">
+                    <button mat-button type="button" (click)="refreshErrorLog(message, 200)" [disabled]="message.liveErrorLogLoading">
+                      Refresh (200)
+                    </button>
+                    <button mat-button type="button" (click)="refreshErrorLog(message, 500)" [disabled]="message.liveErrorLogLoading">
+                      More (500)
+                    </button>
+                  </span>
+                </div>
+
+                <div class="error-log-status" *ngIf="message.liveErrorLogLoading">Loading log tail…</div>
+                <div class="error-log-error" *ngIf="message.liveErrorLogError">{{ message.liveErrorLogError }}</div>
+                <pre class="error-log-output" *ngIf="message.liveErrorLogOutput" data-testid="error-log-output">{{ message.liveErrorLogOutput }}</pre>
               </div>
             </ng-container>
 

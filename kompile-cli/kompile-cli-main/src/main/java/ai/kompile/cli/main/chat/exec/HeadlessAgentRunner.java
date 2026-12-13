@@ -905,6 +905,7 @@ public final class HeadlessAgentRunner {
         int exitCode = 0;
         String response = "";
         String failureMessage = null;
+        com.fasterxml.jackson.databind.node.ObjectNode failureDiagnostics = null;
         long start = System.currentTimeMillis();
         McpBundleToolLoader mcpBundleTools = null;
         SharedProcessMirror sharedMirror = null;
@@ -1032,6 +1033,8 @@ public final class HeadlessAgentRunner {
             response = streamedText.captured();
             exitCode = 1;
             failureMessage = AgenticChatLoop.describeThrowable(e);
+            failureDiagnostics = ChatFailureDiagnostics.build(
+                    mapper, e, failureMessage, opts.sessionId(), opts.workingDirectory(), config);
             if (opts.outputMode() != OutputMode.JSON) {
                 realErr.println("Error: " + failureMessage);
             }
@@ -1089,7 +1092,7 @@ public final class HeadlessAgentRunner {
         coordinationManager.shutdown();
 
         HeadlessRunEvent terminalEvent = exitCode == 1
-                ? HeadlessRunEvent.failed(opts.sessionId(), failureMessage, exitCode)
+                ? HeadlessRunEvent.failed(opts.sessionId(), failureMessage, exitCode, failureDiagnostics)
                 : HeadlessRunEvent.completed(
                 opts.sessionId(), response, exitCode, toolCounter.count());
         events.publishTerminal(terminalEvent);

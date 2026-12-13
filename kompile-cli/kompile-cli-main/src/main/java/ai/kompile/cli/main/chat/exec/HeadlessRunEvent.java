@@ -228,8 +228,12 @@ public record HeadlessRunEvent(
     }
 
     public static HeadlessRunEvent failed(String sessionId, String message, int exitCode) {
+        return failed(sessionId, message, exitCode, null);
+    }
+
+    public static HeadlessRunEvent failed(String sessionId, String message, int exitCode, JsonNode diagnostics) {
         return new HeadlessRunEvent(0, Type.RUN_FAILED, sessionId, "", "", "",
-                "", false, 0, exitCode, message, Map.of());
+                "", false, 0, exitCode, message, Map.of(), diagnostics);
     }
 
     public static HeadlessRunEvent detached(String sessionId, String message) {

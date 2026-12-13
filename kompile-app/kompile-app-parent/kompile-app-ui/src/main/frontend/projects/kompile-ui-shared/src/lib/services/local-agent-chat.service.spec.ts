@@ -840,6 +840,34 @@ describe('LocalAgentChatService harness transport', () => {
     expect(session.messages[1].content).toBe('partial');
   });
 
+  it('parses structured error diagnostics from SSE error events and exposes logs', async () => {
+    const session = service.createSession('error-diag');
+    const sse = [
+      'event: start',
+      'data: {"processId":"run-99"}',
+      '',
+      'event: error',
+      'data: {"message":"ProviderChatFailure: DSP failed","runId":"run-99","sessionId":"s-99","diagnostics":{"summary":"DSP execution failed","model":"qwen3.5-4b","provider":"kompile-local","logs":[{"label":"Local model server","logId":"subprocess:model-serving-1.log","path":"/home/u/.kompile/logs/subprocesses/model-serving-1.log","tail":"KERNEL_FAILURE (50)"}]}}',
+      ''
+    ].join('\n');
+    spyOn(window, 'fetch').and.resolveTo(new Response(sse, { status: 200 }));
+
+    const errors: string[] = [];
+    const details: any[] = [];
+    service.getStreamingError().subscribe(err => errors.push(err));
+    service.getStreamingErrorDetail().subscribe(detail => details.push(detail));
+
+    await service.sendMessage(session, 'hi', { name: 'coder', displayName: 'Coder' } as AgentProvider);
+
+    expect(errors).toEqual(['DSP execution failed']);
+    expect(details.length).toBe(1);
+    expect(details[0].model).toBe('qwen3.5-4b');
+    expect(details[0].runId).toBe('run-99');
+    expect(details[0].logs?.[0]?.logId).toBe('subprocess:model-serving-1.log');
+    expect(session.messages[1].error).toBeTrue();
+    expect(session.messages[1].errorDiagnostics?.logs?.[0]?.tail).toContain('KERNEL_FAILURE (50)');
+  });
+
   /** A harness run whose SSE events the test emits one at a time. */
   const openRun = (session: LocalAgentSession, text: string) => {
     let stream!: ReadableStreamDefaultController<Uint8Array>;

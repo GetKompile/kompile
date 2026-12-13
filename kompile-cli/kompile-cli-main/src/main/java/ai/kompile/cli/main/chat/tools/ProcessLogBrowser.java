@@ -613,6 +613,7 @@ public final class ProcessLogBrowser {
             case "global" -> { root = normHome.resolve("process-output"); scope = SCOPE_GLOBAL; nestedSession = true; }
             case "runtime" -> { root = normHome.resolve("logs"); scope = SCOPE_RUNTIME; nestedSession = false; }
             case "subprocess" -> { root = normHome.resolve("logs/subprocesses"); scope = SCOPE_SUBPROCESS; nestedSession = false; }
+            case "transcript" -> { root = normHome.resolve("logs/transcripts"); scope = "transcript"; nestedSession = true; }
             case "lsp" -> { root = normHome.resolve("logs/lsp"); scope = SCOPE_LSP; nestedSession = false; }
             default -> throw new IllegalArgumentException("Unknown log scope prefix: " + prefix);
         }

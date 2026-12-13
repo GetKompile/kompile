@@ -26,6 +26,8 @@ import { ToolPresentationContext, validateToolPresentation } from './markdown-re
 import { ServiceEndpointRouter } from './service-endpoint-routing';
 import {
   AgentProvider,
+  ChatErrorDiagnostics,
+  ErrorLogReference,
   LocalAgentSession,
   LocalAgentMessage,
   CommandEventData,
@@ -505,6 +507,8 @@ export class LocalAgentChatService extends BaseService {
   private streamingContent$ = new BehaviorSubject<string>('');
   private streamingComplete$ = new Subject<LocalAgentMessage>();
   private streamingError$ = new Subject<string>();
+  private streamingErrorDetail$ = new Subject<ChatErrorDiagnostics>();
+  lastErrorDiagnostics: ChatErrorDiagnostics | null = null;
   private isStreaming$ = new BehaviorSubject<boolean>(false);
 
   // Event streams (following build-orchestrator pattern)
@@ -1650,7 +1654,10 @@ export class LocalAgentChatService extends BaseService {
                 this.markRunFinished();
                 this.forgetReconnectBookmark();
                 console.error('[LocalAgentChat] Error event:', parsed);
-                this.handleStreamError(session, typeof parsed === 'string' ? parsed : JSON.stringify(parsed));
+                {
+                  const { message, diagnostics } = this.parseErrorPayload(parsed);
+                  this.handleStreamError(session, message, diagnostics);
+                }
                 break;
 
               default:
@@ -1826,14 +1833,51 @@ export class LocalAgentChatService extends BaseService {
     this.storageService.updateSession(session);
   }
 
+  private parseErrorPayload(parsed: any): { message: string; diagnostics?: ChatErrorDiagnostics } {
+    if (typeof parsed === 'string') {
+      return { message: parsed };
+    }
+    if (parsed && typeof parsed === 'object') {
+      const diag = parsed.diagnostics && typeof parsed.diagnostics === 'object' ? parsed.diagnostics : null;
+      const rawMessage = typeof parsed.message === 'string' && parsed.message.trim()
+        ? parsed.message.trim()
+        : (typeof diag?.summary === 'string' && diag.summary.trim()
+            ? diag.summary.trim()
+            : JSON.stringify(parsed));
+      const summary = typeof diag?.summary === 'string' && diag.summary.trim() ? diag.summary.trim() : rawMessage;
+      const diagnostics: ChatErrorDiagnostics | undefined = diag
+        ? {
+            ...diag,
+            message: rawMessage,
+            summary,
+            runId: typeof parsed.runId === 'string' ? parsed.runId : diag.runId,
+            sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : diag.sessionId
+          }
+        : (typeof parsed.message === 'string'
+            ? {
+                message: rawMessage,
+                summary,
+                runId: typeof parsed.runId === 'string' ? parsed.runId : undefined,
+                sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : undefined
+              }
+            : undefined);
+      return { message: summary, diagnostics };
+    }
+    return { message: 'Agent request failed' };
+  }
+
   /**
    * Handle stream error.
    */
-  private handleStreamError(session: LocalAgentSession, errorMessage: string): void {
+  private handleStreamError(session: LocalAgentSession, errorMessage: string, diagnostics?: ChatErrorDiagnostics): void {
+    this.lastErrorDiagnostics = diagnostics ?? null;
     if (this.currentStreamingMessage) {
       this.currentStreamingMessage.streaming = false;
       this.currentStreamingMessage.error = true;
       this.currentStreamingMessage.errorMessage = errorMessage;
+      if (diagnostics) {
+        this.currentStreamingMessage.errorDiagnostics = diagnostics;
+      }
       this.currentStreamingMessage.content = this.getCurrentContent() || `Error: ${errorMessage}`;
       this.currentStreamingMessage.latencyMs = Date.now() - this.streamStartTime;
 
@@ -1842,6 +1886,9 @@ export class LocalAgentChatService extends BaseService {
 
     this.finalizeStreaming();
     this.streamingError$.next(errorMessage);
+    if (diagnostics) {
+      this.streamingErrorDetail$.next(diagnostics);
+    }
   }
 
   /** Clear request-scoped transport state after a terminal event or handled failure. */
@@ -2262,6 +2309,10 @@ export class LocalAgentChatService extends BaseService {
     return this.streamingError$.asObservable();
   }
 
+  getStreamingErrorDetail(): Observable<ChatErrorDiagnostics> {
+    return this.streamingErrorDetail$.asObservable();
+  }
+
   getIsStreaming(): Observable<boolean> {
     return this.isStreaming$.asObservable();
   }
@@ -2468,6 +2519,58 @@ export class LocalAgentChatService extends BaseService {
     return this.http.get<HarnessReportCommandResult>(
       `${this.backendUrl}/agents/chat/insights/dashboard`,
       { params, context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) });
+  }
+
+  /** Lists available process/subprocess/runtime logs from the web harness log browser. */
+  listProcessLogs(scope = 'subprocess', query?: string, workingDirectory?: string, limit = 25): Observable<{
+    logs?: Array<{ logId: string; scope?: string; fileName?: string; path?: string; processId?: string; sizeBytes?: number; modifiedAt?: string }>;
+  }> {
+    const params: { [key: string]: string } = { scope, limit: String(limit) };
+    if (query) params['query'] = query;
+    if (workingDirectory) params['workingDirectory'] = workingDirectory;
+    return this.http.get<{
+      logs?: Array<{ logId: string; scope?: string; fileName?: string; path?: string; processId?: string; sizeBytes?: number; modifiedAt?: string }>;
+    }>(`${this.backendUrl}/agents/chat/processes/logs`, {
+      params,
+      context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+    });
+  }
+
+  /** Reads a bounded tail or search slice of a managed log by its scoped logId. */
+  readProcessLog(logId: string, tail = 200, query?: string, workingDirectory?: string): Observable<{
+    logId?: string;
+    fileName?: string;
+    path?: string;
+    output?: string;
+    text?: string;
+    content?: string;
+    startLine?: number;
+    endLine?: number;
+    totalLines?: number;
+    truncated?: boolean;
+  }> {
+    const params: { [key: string]: string } = {
+      logId,
+      mode: query ? 'search' : 'tail',
+      tail: String(tail)
+    };
+    if (query) params['query'] = query;
+    if (workingDirectory) params['workingDirectory'] = workingDirectory;
+    return this.http.get<{
+      logId?: string;
+      fileName?: string;
+      path?: string;
+      output?: string;
+      text?: string;
+      content?: string;
+      startLine?: number;
+      endLine?: number;
+      totalLines?: number;
+      truncated?: boolean;
+    }>(`${this.backendUrl}/agents/chat/processes/logs/read`, {
+      params,
+      context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+    });
   }
 
   // Synchronous getters
