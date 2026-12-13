@@ -1021,6 +1021,86 @@
               </div>
             </div>
           </details>
+
+          <details class="runtime-sizing-details" style="margin-top: 10px;" data-testid="local-diagnostics-details">
+            <summary class="muted small" style="cursor: pointer;">
+              <strong>DSP &amp; Native Diagnostics Logging</strong> —
+              <span data-testid="local-diagnostics-summary">{{ localDiagnosticsSummary }}</span>
+              · click to configure
+            </summary>
+            <div style="margin-top: 10px;">
+              <p class="muted small" style="margin-bottom: 8px;">
+                Writes directly to <code>{{ localDiagConfigFile || '~/.kompile/config/nd4j-environment-config.json' }}</code>
+                (preserving all other ND4J settings) and recycles warm local model servers so DSP / Triton / native logs
+                activate on the next turn. Keep <code>DSP Level = full</code> when capturing <code>DSP_DIAG</code> lines in log files.
+              </p>
+
+              <div class="row-title" style="flex-wrap: wrap; gap: 6px; margin-bottom: 10px;">
+                <span class="muted small">DSP presets:</span>
+                <button mat-stroked-button type="button" *ngFor="let preset of dspDiagnosticPresets"
+                        (click)="applyDspDiagnosticPreset(preset.value)"
+                        [color]="localDiagDspInput === preset.value ? 'primary' : undefined"
+                        [attr.data-testid]="'dsp-preset-' + (preset.value || 'off')"
+                        style="min-width: auto; line-height: 28px; height: 28px; padding: 0 10px; font-size: 12px;">
+                  {{ preset.label }}
+                </button>
+              </div>
+
+              <div class="toolbar-row">
+                <mat-form-field appearance="outline" class="grow-field" style="min-width: 220px;">
+                  <mat-label>DSP Diagnostics Categories</mat-label>
+                  <input matInput [(ngModel)]="localDiagDspInput"
+                         placeholder="Off (empty), ALL, or GRAPH_REPLAY,SEGMENT"
+                         data-testid="local-diag-dsp-input">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 170px;">
+                  <mat-label>DSP Level</mat-label>
+                  <mat-select [(ngModel)]="localDiagDspLevel" data-testid="local-diag-dsp-level">
+                    <mat-option value="full">full (live log output)</mat-option>
+                    <mat-option value="detailed">detailed</mat-option>
+                    <mat-option value="summary">summary</mat-option>
+                  </mat-select>
+                </mat-form-field>
+              </div>
+
+              <div class="row-title" style="flex-wrap: wrap; gap: 14px; margin: 6px 0 12px;">
+                <mat-checkbox [(ngModel)]="localDiagTritonVerbose" data-testid="local-diag-triton-verbose">Triton verbose</mat-checkbox>
+                <mat-checkbox [(ngModel)]="localDiagOpTiming" data-testid="local-diag-op-timing">Op timing</mat-checkbox>
+                <mat-checkbox [(ngModel)]="localDiagVerbose" data-testid="local-diag-verbose">ND4J verbose</mat-checkbox>
+                <mat-checkbox [(ngModel)]="localDiagDebug" data-testid="local-diag-debug">ND4J debug</mat-checkbox>
+                <mat-checkbox [(ngModel)]="localDiagJavacppDebug" data-testid="local-diag-javacpp-debug">JavaCPP debug</mat-checkbox>
+              </div>
+
+              <div class="toolbar-row" style="margin-bottom: 10px;">
+                <button mat-flat-button color="primary" type="button" (click)="saveLocalDiagnostics(false)"
+                        [disabled]="localDiagSaving" data-testid="save-local-diagnostics-btn">
+                  {{ localDiagSaving ? 'Saving…' : 'Save & Apply' }}
+                </button>
+                <button mat-stroked-button type="button" (click)="saveLocalDiagnostics(true)"
+                        [disabled]="localDiagSaving" data-testid="reset-local-diagnostics-btn">
+                  Reset Off
+                </button>
+              </div>
+
+              <div *ngIf="localDiagRecentLogs.length > 0" style="margin-top: 8px;" data-testid="local-diag-recent-logs">
+                <div class="muted small" style="margin-bottom: 4px;"><strong>Direct Raw Logs:</strong></div>
+                <div *ngFor="let logRef of localDiagRecentLogs" class="row-title" style="gap: 8px; margin-bottom: 4px; flex-wrap: wrap;">
+                  <span class="small">{{ logRef.label }}</span>
+                  <a mat-stroked-button [href]="rawLogUrl(logRef.logId, false)" target="_blank" rel="noopener noreferrer"
+                     style="min-width: auto; line-height: 26px; height: 26px; padding: 0 10px; font-size: 12px;"
+                     data-testid="local-diag-open-log-link">
+                    <mat-icon style="font-size: 15px; width: 15px; height: 15px; margin-right: 4px;">open_in_new</mat-icon>
+                    Open log
+                  </a>
+                  <a mat-button [href]="rawLogUrl(logRef.logId, true)" target="_blank" rel="noopener noreferrer"
+                     style="min-width: auto; line-height: 26px; height: 26px; padding: 0 8px; font-size: 12px;"
+                     data-testid="local-diag-download-log-link">
+                    Download
+                  </a>
+                </div>
+              </div>
+            </div>
+          </details>
         </mat-card>
 
         <!-- HuggingFace Search & Download -->

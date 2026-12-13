@@ -21,12 +21,16 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.NoSuchFileException;
 
 /**
  * Web harness REST surface for inspecting and managing background processes, live logs,
@@ -79,6 +83,31 @@ public class HarnessProcessesController {
         return invoke(() -> service.readLog(
                 logId, mode, offset, limit, tail, query, pattern,
                 caseInsensitive, context, maxMatches, workingDirectory));
+    }
+
+    @GetMapping(value = "/logs/raw", produces = MediaType.TEXT_PLAIN_VALUE)
+    public ResponseEntity<String> readRawLog(@RequestParam String logId,
+                                             @RequestParam(required = false) Integer tail,
+                                             @RequestParam(required = false) String workingDirectory,
+                                             @RequestParam(defaultValue = "false") boolean download) {
+        try {
+            HarnessProcessesWebService.RawLogResponse raw = service.readRawLog(logId, tail, workingDirectory);
+            String disposition = (download ? "attachment" : "inline")
+                    + "; filename=\"" + raw.fileName() + "\"";
+            return ResponseEntity.ok()
+                    .contentType(new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8))
+                    .header(HttpHeaders.CONTENT_DISPOSITION, disposition)
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(raw.content());
+        } catch (IllegalArgumentException badReq) {
+            log.warn("Processes raw log validation error (400): {}", badReq.getMessage());
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, badReq.getMessage(), badReq);
+        } catch (NoSuchFileException missing) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, missing.getMessage(), missing);
+        } catch (IOException io) {
+            log.warn("Processes raw log backend error (502): {}", io.getMessage(), io);
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, io.getMessage(), io);
+        }
     }
 
     @GetMapping("/{id}/output")

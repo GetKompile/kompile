@@ -33,6 +33,8 @@ import {
   HarnessSourceEntry,
   HarnessSourcesService,
   HuggingFaceModelEntry,
+  LocalModelDiagnosticsLogRef,
+  LocalModelDiagnosticsResponse,
   LocalModelEntry,
   LocalModelsStatusResponse,
   PeerArtifactsResponse,
@@ -229,6 +231,24 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localRuntimeKvInput = 'auto';
   localRuntimeChunkInput = 'auto';
   localRuntimeSaving = false;
+  localDiagDspInput = '';
+  localDiagDspLevel = 'full';
+  localDiagOpTiming = false;
+  localDiagTritonVerbose = false;
+  localDiagDebug = false;
+  localDiagVerbose = false;
+  localDiagJavacppDebug = false;
+  localDiagConfigFile = '';
+  localDiagRecentLogs: LocalModelDiagnosticsLogRef[] = [];
+  localDiagSaving = false;
+  readonly dspDiagnosticPresets: Array<{ label: string; value: string }> = [
+    { label: 'Off', value: '' },
+    { label: 'ALL', value: 'ALL' },
+    { label: 'GRAPH_REPLAY,SEGMENT', value: 'GRAPH_REPLAY,SEGMENT' },
+    { label: 'EXECUTE,TIMING', value: 'EXECUTE,TIMING' },
+    { label: 'MEMORY,BACKEND', value: 'MEMORY,BACKEND' },
+    { label: 'COMPILE,JIT', value: 'COMPILE,JIT' }
+  ];
   hfQuery = 'Qwen2.5';
   hfGgufOnly = true;
   hfSearchLoading = false;
@@ -1200,6 +1220,88 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
           if (!silent) this.error = this.errMsg(err, 'Could not list local models.');
         }
       });
+    this.refreshLocalDiagnostics(true);
+  }
+
+  refreshLocalDiagnostics(silent = false): void {
+    if (typeof this.api.getLocalModelsDiagnostics !== 'function') return;
+    this.api.getLocalModelsDiagnostics(silent).subscribe({
+      next: res => this.applyLocalDiagnosticsResponse(res),
+      error: err => {
+        if (!silent) this.error = this.errMsg(err, 'Could not load ND4J/DSP diagnostics config.');
+      }
+    });
+  }
+
+  private applyLocalDiagnosticsResponse(res: LocalModelDiagnosticsResponse): void {
+    const diag = res?.diagnostics;
+    if (diag) {
+      this.localDiagDspInput = diag.dspDiagnostics || '';
+      this.localDiagDspLevel = diag.dspDiagnosticsLevel || 'full';
+      this.localDiagOpTiming = Boolean(diag.opTiming);
+      this.localDiagTritonVerbose = Boolean(diag.tritonVerbose);
+      this.localDiagDebug = Boolean(diag.debug);
+      this.localDiagVerbose = Boolean(diag.verbose);
+      this.localDiagJavacppDebug = Boolean(diag.javacppLoggerDebug);
+    }
+    this.localDiagConfigFile = res?.configFile || this.localDiagConfigFile;
+    this.localDiagRecentLogs = Array.isArray(res?.recentLogs) ? res.recentLogs : [];
+  }
+
+  get localDiagnosticsSummary(): string {
+    const parts: string[] = [];
+    if (this.localDiagDspInput.trim()) {
+      parts.push(`DSP=${this.localDiagDspInput.trim()} (${this.localDiagDspLevel || 'full'})`);
+    }
+    if (this.localDiagTritonVerbose) parts.push('Triton verbose');
+    if (this.localDiagOpTiming) parts.push('Op timing');
+    if (this.localDiagVerbose) parts.push('ND4J verbose');
+    if (this.localDiagDebug) parts.push('ND4J debug');
+    if (this.localDiagJavacppDebug) parts.push('JavaCPP debug');
+    return parts.length > 0 ? parts.join(' · ') : 'Off (default)';
+  }
+
+  applyDspDiagnosticPreset(value: string): void {
+    this.localDiagDspInput = value;
+    if (value && !this.localDiagDspLevel) {
+      this.localDiagDspLevel = 'full';
+    }
+  }
+
+  saveLocalDiagnostics(reset = false): void {
+    this.localDiagSaving = true;
+    this.error = '';
+    const payload = reset
+      ? { reset: true }
+      : {
+          dspDiagnostics: this.localDiagDspInput.trim(),
+          dspDiagnosticsLevel: this.localDiagDspLevel || 'full',
+          opTiming: this.localDiagOpTiming,
+          tritonVerbose: this.localDiagTritonVerbose,
+          debug: this.localDiagDebug,
+          verbose: this.localDiagVerbose,
+          javacppLoggerDebug: this.localDiagJavacppDebug,
+          reset: false
+        };
+    this.api.updateLocalModelsDiagnostics(payload)
+      .pipe(finalize(() => this.localDiagSaving = false))
+      .subscribe({
+        next: res => {
+          this.applyLocalDiagnosticsResponse(res);
+          this.notify(res.message || (reset ? 'Reset ND4J/DSP diagnostics to Off' : 'Saved ND4J/DSP diagnostics'));
+          this.refreshLocalModels(true);
+        },
+        error: err => this.error = this.errMsg(err, 'Could not update ND4J/DSP diagnostics.')
+      });
+  }
+
+  rawLogUrl(logId: string, download = false): string {
+    if (typeof this.api.buildRawLogUrl === 'function') {
+      return this.api.buildRawLogUrl(logId, download, 2000);
+    }
+    const params = new URLSearchParams({ logId, tail: '2000' });
+    if (download) params.set('download', 'true');
+    return `/api/agents/chat/processes/logs/raw?${params.toString()}`;
   }
 
   searchHuggingFace(): void {

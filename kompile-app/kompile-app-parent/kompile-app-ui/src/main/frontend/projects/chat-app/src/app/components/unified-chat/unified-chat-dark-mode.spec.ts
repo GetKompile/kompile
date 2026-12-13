@@ -151,9 +151,13 @@ describe('UnifiedChatComponent Material buttons and dark mode', () => {
   let component: UnifiedChatComponent;
   let host: HTMLElement;
   let savedStorage: string | null;
+  let savedActive: string | null;
 
   beforeEach(async () => {
     savedStorage = localStorage.getItem('unified_chat_sessions');
+    savedActive = localStorage.getItem('unified_chat_sessions:active');
+    localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
     await TestBed.configureTestingModule({
       // MatButtonModule renders the mat-*-button attributes as Material and makes disabledInteractive
       // a real input; the other unified-chat specs leave these buttons native.
@@ -174,6 +178,8 @@ describe('UnifiedChatComponent Material buttons and dark mode', () => {
     document.body.style.removeProperty('--color-primary-dark');
     if (savedStorage === null) localStorage.removeItem('unified_chat_sessions');
     else localStorage.setItem('unified_chat_sessions', savedStorage);
+    if (savedActive === null) localStorage.removeItem('unified_chat_sessions:active');
+    else localStorage.setItem('unified_chat_sessions:active', savedActive);
   });
 
   function rerender(): void {

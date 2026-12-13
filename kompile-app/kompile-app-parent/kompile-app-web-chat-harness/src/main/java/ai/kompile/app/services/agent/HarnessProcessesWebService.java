@@ -28,6 +28,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
@@ -190,6 +191,40 @@ public class HarnessProcessesWebService {
             args.add(Integer.toString(Math.min(maxMatches, 1000)));
         }
         return runJson(args);
+    }
+
+    public record RawLogResponse(String fileName, String path, String content) { }
+
+    public RawLogResponse readRawLog(String logId, Integer tailLines, String workingDirectory) throws IOException {
+        int boundedTail = tailLines == null || tailLines <= 0 ? 2000 : Math.min(tailLines, 2000);
+        ObjectNode result = readLog(
+                logId, "tail", null, null, boundedTail, null, null,
+                null, null, null, workingDirectory);
+        if (result.has("ok") && !result.path("ok").asBoolean(true)) {
+            String err = result.path("error").asText(result.path("message").asText("Log not found"));
+            if (err.toLowerCase(Locale.ROOT).contains("not found")) {
+                throw new NoSuchFileException(err);
+            }
+            throw new IOException(err);
+        }
+        String fileName = sanitizeDownloadFileName(result.path("fileName").asText(""), logId);
+        String path = result.path("path").asText("");
+        String content = result.path("output").asText("");
+        return new RawLogResponse(fileName, path, content);
+    }
+
+    private static String sanitizeDownloadFileName(String candidate, String fallbackLogId) {
+        String raw = candidate != null && !candidate.isBlank() ? candidate.trim() : fallbackLogId;
+        if (raw == null || raw.isBlank()) {
+            return "kompile.log";
+        }
+        int slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf(':'));
+        String base = slash >= 0 && slash + 1 < raw.length() ? raw.substring(slash + 1) : raw;
+        String safe = base.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safe.isBlank() || safe.equals(".") || safe.equals("..")) {
+            return "kompile.log";
+        }
+        return safe.length() > 120 ? safe.substring(0, 120) : safe;
     }
 
     public ObjectNode kill(String processId, String sessionId, String workingDirectory, boolean force) throws IOException {

@@ -673,6 +673,68 @@ public class HarnessSourcesWebService {
         return trimmed;
     }
 
+    public ObjectNode getLocalModelDiagnostics() throws IOException {
+        return runJson(List.of("local-models", "diagnostics", "--json"));
+    }
+
+    public ObjectNode updateLocalModelDiagnostics(
+            String dspDiagnostics,
+            String dspDiagnosticsLevel,
+            Boolean opTiming,
+            Boolean tritonVerbose,
+            Boolean debug,
+            Boolean verbose,
+            Boolean javacppLoggerDebug,
+            boolean reset) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "diagnostics"));
+        if (reset) {
+            args.add("--reset");
+        } else {
+            if (dspDiagnostics != null) {
+                args.add("--dsp-diagnostics=" + cleanDspDiagnostics(dspDiagnostics));
+            }
+            if (dspDiagnosticsLevel != null && !dspDiagnosticsLevel.isBlank()) {
+                args.add("--dsp-level=" + cleanDspLevel(dspDiagnosticsLevel));
+            }
+            if (opTiming != null) {
+                args.add("--op-timing=" + opTiming);
+            }
+            if (tritonVerbose != null) {
+                args.add("--triton-verbose=" + tritonVerbose);
+            }
+            if (debug != null) {
+                args.add("--debug=" + debug);
+            }
+            if (verbose != null) {
+                args.add("--verbose=" + verbose);
+            }
+            if (javacppLoggerDebug != null) {
+                args.add("--javacpp-debug=" + javacppLoggerDebug);
+            }
+        }
+        args.add("--json");
+        return runJson(args);
+    }
+
+    private static String cleanDspDiagnostics(String raw) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (trimmed.isEmpty() || "off".equalsIgnoreCase(trimmed) || "none".equalsIgnoreCase(trimmed)) {
+            return "off";
+        }
+        if (!trimmed.matches("[A-Za-z0-9_, -]{1,200}")) {
+            throw new IllegalArgumentException("Invalid dspDiagnostics categories: " + raw);
+        }
+        return trimmed;
+    }
+
+    private static String cleanDspLevel(String raw) {
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        if (!Set.of("summary", "detailed", "full").contains(lower)) {
+            throw new IllegalArgumentException("dspDiagnosticsLevel must be summary, detailed, or full");
+        }
+        return lower;
+    }
+
     public ObjectNode stopLocalModel(String modelId) throws IOException {
         String cleanModel = cleanValue(modelId, "modelId");
         return runJson(List.of("local-models", "stop", cleanModel, "--json"));

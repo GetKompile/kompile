@@ -186,4 +186,52 @@ class ServingSubprocessArgsRoundTripTest {
             Files.deleteIfExists(malformed);
         }
     }
+
+    @Test
+    void preInitDiagnosticsAppliesDspAndOpTimingPropertiesFromNd4jConfigJson() throws Exception {
+        String json = """
+                {
+                  "dspDiagnostics": "GRAPH_REPLAY,SEGMENT",
+                  "dspDiagnosticsLevel": "full",
+                  "opTiming": true,
+                  "tritonVerbose": true,
+                  "javacppLoggerDebug": true
+                }
+                """;
+        var config = ServingSubprocessMain.readNd4jEnvironmentConfig(json);
+        assertEquals("GRAPH_REPLAY,SEGMENT", config.dspDiagnostics());
+        assertEquals(Boolean.TRUE, config.opTiming());
+        assertEquals(Boolean.TRUE, config.tritonVerbose());
+        assertEquals(Boolean.TRUE, config.javacppLoggerDebug());
+
+        String prevDsp = System.getProperty("nd4j.dsp.diagnostics");
+        String prevLevel = System.getProperty("nd4j.dsp.diagnostics.level");
+        String prevOpTiming = System.getProperty("nd4j.op.timing");
+        String prevJavacpp = System.getProperty("org.bytedeco.javacpp.logger.debug");
+        try {
+            System.clearProperty("nd4j.dsp.diagnostics");
+            System.clearProperty("nd4j.dsp.diagnostics.level");
+            System.clearProperty("nd4j.op.timing");
+            System.clearProperty("org.bytedeco.javacpp.logger.debug");
+
+            ServingSubprocessMain.applyPreInitDiagnosticsProperties(json, config);
+            assertEquals("GRAPH_REPLAY,SEGMENT", System.getProperty("nd4j.dsp.diagnostics"));
+            assertEquals("full", System.getProperty("nd4j.dsp.diagnostics.level"));
+            assertEquals("true", System.getProperty("nd4j.op.timing"));
+            assertEquals("true", System.getProperty("org.bytedeco.javacpp.logger.debug"));
+        } finally {
+            restoreProperty("nd4j.dsp.diagnostics", prevDsp);
+            restoreProperty("nd4j.dsp.diagnostics.level", prevLevel);
+            restoreProperty("nd4j.op.timing", prevOpTiming);
+            restoreProperty("org.bytedeco.javacpp.logger.debug", prevJavacpp);
+        }
+    }
+
+    private static void restoreProperty(String key, String value) {
+        if (value == null) {
+            System.clearProperty(key);
+        } else {
+            System.setProperty(key, value);
+        }
+    }
 }

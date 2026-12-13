@@ -212,6 +212,8 @@ describe('UnifiedChatComponent - RAG End-to-End', () => {
   let spies: ReturnType<typeof createTestBed>;
 
   beforeEach(async () => {
+    localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
     spies = createTestBed();
 
     await TestBed.configureTestingModule({
@@ -223,6 +225,11 @@ describe('UnifiedChatComponent - RAG End-to-End', () => {
 
     fixture = TestBed.createComponent(UnifiedChatComponent);
     component = fixture.componentInstance;
+  });
+
+  afterEach(() => {
+    localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
   });
 
   // ─────────────────────────────────────────────────────────────────────────────

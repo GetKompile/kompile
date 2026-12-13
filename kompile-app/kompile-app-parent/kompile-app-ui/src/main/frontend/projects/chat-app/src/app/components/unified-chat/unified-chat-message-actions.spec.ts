@@ -201,6 +201,8 @@ describe('UnifiedChatComponent — In-Place Message Actions', () => {
   let toolUseSubject: Subject<any>;
 
   beforeEach(async () => {
+    localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
     spies = createTestBed();
 
     // Create fresh subjects
@@ -228,6 +230,11 @@ describe('UnifiedChatComponent — In-Place Message Actions', () => {
     fixture.detectChanges(); // ngOnInit
 
     component.selectedAgent = mockAgent();
+  });
+
+  afterEach(() => {
+    localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
   });
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -844,5 +851,78 @@ describe('UnifiedChatComponent — In-Place Message Actions', () => {
       expect(component.messages[1].content).toBe('Finally worked!');
       expect(component.messages[1].isStreaming).toBeFalse();
     }));
+  });
+
+  describe('Error persistence and direct raw log links', () => {
+    it('preserves failed turn errors when disk advances by +1 for the persisted user prompt', () => {
+      const diag = {
+        message: 'dot_product_attention_v2 KERNEL_FAILURE (50)',
+        summary: 'dot_product_attention_v2 KERNEL_FAILURE (50)',
+        model: 'Qwen/Qwen3-30B-A3B',
+        logs: [{
+          label: 'Local model server (Qwen/Qwen3-30B-A3B)',
+          logId: 'subprocess:model-serving-8095.log',
+          path: '/home/user/.kompile/logs/subprocesses/model-serving-8095.log',
+          tail: 'KERNEL_FAILURE (50)'
+        }]
+      };
+      const localMessages = [
+        { id: 'u1', role: 'user' as const, content: 'hi', timestamp: new Date() },
+        { id: 'a1', role: 'assistant' as const, content: diag.summary, timestamp: new Date(), error: true, errorDiagnostics: diag }
+      ];
+      const diskMapped = [
+        { id: 'd1', role: 'user' as const, content: 'hi', timestamp: new Date() }
+      ];
+
+      // Reload path (fromCachedStorage = true) where cachedDiskTotalTurns=0 and diskTotalTurns=1
+      const mergedReload = (component as any).mergeTranscriptWithLocalErrors(
+        diskMapped, localMessages, true, 1, 0
+      );
+      expect(mergedReload.length).toBe(2);
+      expect(mergedReload[0].role).toBe('user');
+      expect(mergedReload[1].error).toBeTrue();
+      expect(mergedReload[1].errorDiagnostics?.logs?.[0]?.logId).toBe('subprocess:model-serving-8095.log');
+
+      // Live poll path (fromCachedStorage = false) where disk wrote an empty assistant placeholder
+      const diskWithEmptyAssistant = [
+        { id: 'd1', role: 'user' as const, content: 'hi', timestamp: new Date() },
+        { id: 'd2', role: 'assistant' as const, content: '', timestamp: new Date() }
+      ];
+      const mergedPoll = (component as any).mergeTranscriptWithLocalErrors(
+        diskWithEmptyAssistant, localMessages, false, 2, 0
+      );
+      expect(mergedPoll.length).toBe(2);
+      expect(mergedPoll[1].error).toBeTrue();
+      expect(mergedPoll[1].content).toContain('KERNEL_FAILURE');
+    });
+
+    it('renders error retry bar and direct raw log link on both assistant and system error messages', () => {
+      const diag = {
+        message: 'Local model crashed',
+        summary: 'Local model crashed',
+        model: 'Qwen/Qwen3-30B',
+        logs: [{
+          label: 'Local model server',
+          logId: 'subprocess:model-serving-8095.log',
+          path: '/tmp/model-serving-8095.log',
+          tail: 'boom'
+        }]
+      };
+      component.messages = [
+        { id: 'u1', role: 'user', content: 'hi', timestamp: new Date() },
+        { id: 's1', role: 'system', kind: 'notice', content: 'Local model crashed', timestamp: new Date(), error: true, errorDiagnostics: diag }
+      ];
+      component.isStreaming = false;
+      fixture.detectChanges();
+
+      const retryBar = fixture.nativeElement.querySelector('[data-testid="error-retry-bar"]');
+      expect(retryBar).withContext('system error notice must render error-retry-bar').toBeTruthy();
+
+      const directLink: HTMLAnchorElement | null = fixture.nativeElement.querySelector('[data-testid="error-open-raw-log-link"]');
+      expect(directLink).withContext('direct clickable raw log link must render on error bar').toBeTruthy();
+      expect(directLink?.getAttribute('href')).toContain('/agents/chat/processes/logs/raw?');
+      expect(directLink?.getAttribute('href')).toContain('logId=subprocess%3Amodel-serving-8095.log');
+      expect(directLink?.getAttribute('target')).toBe('_blank');
+    });
   });
 });

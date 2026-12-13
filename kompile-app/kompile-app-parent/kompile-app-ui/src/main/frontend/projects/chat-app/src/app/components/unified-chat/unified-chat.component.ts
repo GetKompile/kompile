@@ -1477,8 +1477,124 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   private transcriptPollTimer?: ReturnType<typeof setTimeout>;
   private transcriptPollInFlight = false;
   private lastTranscriptFingerprint: string | null = null;
+  private lastLocalTurnEndedAt = 0;
   private liveTranscriptSource?: EventSource;
   private liveTranscriptSessionId: string | null = null;
+
+  /**
+   * Preserves uncommitted local failed/stopped turns (and very recently finished local turns
+   * whose disk flush may still be catching up) when a workspace transcript snapshot arrives
+   * from disk without them. Prevents rendered errors & diagnostics from vanishing seconds later.
+   */
+  private mergeTranscriptWithLocalErrors(
+    mapped: UnifiedMessage[],
+    localMessages: UnifiedMessage[],
+    fromCachedStorage = false,
+    diskTotalTurns = mapped.length,
+    cachedDiskTotalTurns = 0
+  ): UnifiedMessage[] {
+    if (!localMessages || localMessages.length === 0) {
+      return mapped;
+    }
+    const normalize = (msgs: UnifiedMessage[]): UnifiedMessage[] =>
+      msgs.map(m => (m.isStreaming ? { ...m, isStreaming: false } : m));
+
+    if (mapped.length === 0) {
+      const hasLocalErrorOrStop = localMessages.some(m => Boolean(m.error || m.stopped));
+      const justFinishedLocally = !fromCachedStorage && (Date.now() - this.lastLocalTurnEndedAt) < 15_000;
+      if (hasLocalErrorOrStop || justFinishedLocally) {
+        return normalize(localMessages);
+      }
+      return mapped;
+    }
+
+    const trailingErrors = this.extractPersistableWorkspaceMessages(localMessages);
+    if (trailingErrors.length === 0) {
+      return mapped;
+    }
+
+    const lastMapped = mapped[mapped.length - 1];
+    const appendDedupedTrailing = (base: UnifiedMessage[], tail: UnifiedMessage[]): UnifiedMessage[] => {
+      const normalizedTail = normalize(tail);
+      const deduped = normalizedTail.length > 0
+        && base.length > 0
+        && base[base.length - 1].role === 'user'
+        && normalizedTail[0].role === 'user'
+        && base[base.length - 1].content === normalizedTail[0].content
+        ? normalizedTail.slice(1)
+        : normalizedTail;
+      return deduped.length > 0 ? [...base, ...deduped] : base;
+    };
+
+    // If the CLI persisted the failed user prompt on disk without an assistant reply yet,
+    // the transcript ends on a 'user' turn (diskTotalTurns may have advanced by +1 for that prompt).
+    // Always preserve the trailing local error/stopped message(s) in both live polls and reloads.
+    if (lastMapped.role === 'user') {
+      return appendDedupedTrailing(mapped, trailingErrors);
+    }
+
+    if (fromCachedStorage) {
+      // Cached workspace messages only hold uncommitted trailing error/stopped turns.
+      // Drop them only once a newer healthy assistant turn has been persisted past our baseline.
+      if (lastMapped.role === 'assistant' && diskTotalTurns > cachedDiskTotalTurns) {
+        return mapped;
+      }
+      return appendDedupedTrailing(mapped, trailingErrors);
+    }
+
+    // Live transcript snapshot while staying in the same chat:
+    // If disk has fewer turns than local, preserve the uncommitted error/stopped tail.
+    if (mapped.length < localMessages.length) {
+      return appendDedupedTrailing(mapped, trailingErrors);
+    }
+
+    // If disk wrote an empty/partial assistant placeholder at the same length as our local error,
+    // keep the richer local error + diagnostics instead of wiping it on the 3s transcript poll.
+    const lastLocal = localMessages[localMessages.length - 1];
+    if (mapped.length === localMessages.length
+        && lastLocal
+        && (lastLocal.error || lastLocal.stopped)
+        && lastMapped.role === 'assistant'
+        && !lastMapped.error
+        && (!lastMapped.content?.trim() || lastMapped.content.trim() === lastLocal.content.trim())) {
+      return [...mapped.slice(0, -1), { ...lastLocal, isStreaming: false }];
+    }
+
+    return mapped;
+  }
+
+  /**
+   * In workspace mode the CLI transcript owns normal history, so browser storage only caches
+   * trailing uncommitted failed/stopped turns (after the last healthy assistant reply) so
+   * errors survive tab switches and page reloads without bloating localStorage.
+   */
+  private extractPersistableWorkspaceMessages(messages?: UnifiedMessage[]): UnifiedMessage[] {
+    if (!messages || messages.length === 0) return [];
+    if (!messages.some(m => Boolean(m.error || m.stopped))) return [];
+    let lastCommittedIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role === 'assistant' && !m.error && !m.stopped && !m.isStreaming) {
+        lastCommittedIdx = i;
+        break;
+      }
+    }
+    const tail = messages.slice(lastCommittedIdx + 1);
+    if (!tail.some(m => Boolean(m.error || m.stopped))) return [];
+    return tail.map(m => (m.isStreaming ? { ...m, isStreaming: false } : m));
+  }
+
+  private normalizeLoadedSession(session: ChatSession): ChatSession {
+    const rawMessages = Array.isArray(session?.messages) ? session.messages : [];
+    return {
+      ...session,
+      messages: rawMessages.map(msg => ({
+        ...msg,
+        isStreaming: false,
+        timestamp: msg.timestamp instanceof Date ? msg.timestamp : new Date(msg.timestamp || Date.now())
+      }))
+    };
+  }
 
   private closeLiveTranscriptStream(): void {
     if (this.liveTranscriptSource) {
@@ -1642,7 +1758,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           this.scheduleTranscriptPoll(sessionId, 4_000);
           return;
         }
-        const nextLabel = status.externallyActive ? (status.activeReason || 'Updating') : null;
+        const recentLocalTurn = this.lastLocalTurnEndedAt > 0
+          && (Date.now() - this.lastLocalTurnEndedAt) < 12_000;
+        const effectiveExternallyActive = status.externallyActive && !recentLocalTurn;
+        const nextLabel = effectiveExternallyActive ? (status.activeReason || 'Updating') : null;
         if (nextLabel !== this.externalUpdateLabel) {
           this.externalUpdateLabel = nextLabel;
           this.cdr.markForCheck();
@@ -1650,14 +1769,14 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         const changed = this.lastTranscriptFingerprint !== null
           && status.fingerprint !== this.lastTranscriptFingerprint;
         this.lastTranscriptFingerprint = status.fingerprint;
-        if (status.externallyActive && !this.isStreaming && typeof EventSource !== 'undefined') {
+        if (effectiveExternallyActive && !this.isStreaming && typeof EventSource !== 'undefined') {
           this.attachLiveTranscriptStream(sessionId, dir, revision);
           return;
         }
-        if (changed && !this.isStreaming) {
-          this.refreshTranscriptSilently(sessionId, dir, revision, status.externallyActive);
+        if (changed && !this.isStreaming && !recentLocalTurn) {
+          this.refreshTranscriptSilently(sessionId, dir, revision, effectiveExternallyActive);
         } else {
-          const nextDelay = status.externallyActive ? 2_500 : (this.viewActive === false ? 12_000 : 6_000);
+          const nextDelay = effectiveExternallyActive ? 2_500 : (this.viewActive === false ? 12_000 : 6_000);
           this.scheduleTranscriptPoll(sessionId, nextDelay);
         }
       },
@@ -1719,9 +1838,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         mapped[i] = { ...next, id: prev.id };
       }
     }
-    this.messages = mapped;
     const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : mapped.length;
     const startIndex = typeof transcript.startIndex === 'number' ? transcript.startIndex : 0;
+    this.messages = this.mergeTranscriptWithLocalErrors(mapped, this.messages, false, totalTurns);
     this.workspaceTranscriptTotalTurns = totalTurns;
     this.workspaceTranscriptStartIndex = startIndex;
     this.hasMoreAbove = Boolean(transcript.hasMore) && startIndex > 0;
@@ -1840,7 +1959,10 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const stored = localStorage.getItem(this.sessionStorageKey);
     if (stored) {
       try {
-        this.sessions = JSON.parse(stored);
+        const parsed = JSON.parse(stored);
+        this.sessions = Array.isArray(parsed)
+          ? parsed.map((session: ChatSession) => this.normalizeLoadedSession(session))
+          : [];
       } catch (e) {
         this.sessions = [];
       }
@@ -1854,6 +1976,27 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.refreshWorkspaceTranscript();
       return;
     }
+
+    // Restore the last active ad-hoc local chat when still present in browser storage so
+    // reloading or navigating back to /single-chat keeps fresh and failed chats intact.
+    let activeId: string | null = null;
+    try {
+      activeId = localStorage.getItem(this.sessionStorageKey + ':active');
+    } catch { /* ignore storage errors */ }
+    const activeSession = activeId
+      ? this.sessions.find(session => session.id === activeId && !session.archived)
+      : undefined;
+    if (activeSession) {
+      this.currentSession = activeSession;
+      this.messages = [...activeSession.messages];
+      this.currentConversationId = activeSession.conversationId || null;
+      if (activeSession.agentName) {
+        this.selectedAgent = this.agents.find(a => a.name === activeSession.agentName) || this.selectedAgent;
+      }
+      this.shouldScrollToBottom = true;
+      this.resumeSavedRun();
+    }
+
     // Also load synced sessions from backend (full server only)
     if (!isHarnessBackendMode()) {
       this.loadSyncedSessions();
@@ -1870,6 +2013,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const revision = this.invalidateLifecycle();
     const sameSession = this.currentSession?.id === chat.id;
     const cached = this.sessions.find(session => session.id === chat.id);
+    const fromInMemory = sameSession && this.messages.length > 0;
+    const previousMessages = fromInMemory
+      ? [...this.messages]
+      : (Array.isArray(cached?.messages) ? [...cached!.messages] : []);
+    const cachedDiskCount = typeof cached?.messageCount === 'number' ? cached.messageCount : 0;
     const session: ChatSession = {
       ...cached,
       id: chat.id,
@@ -1885,7 +2033,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.resetWorkspaceTranscriptPagination();
     this.currentSession = session;
     this.sessions = [session, ...this.sessions.filter(item => item.id !== chat.id)];
-    this.messages = [];
+    this.messages = fromInMemory && !this.managedEmbedding ? previousMessages : [];
     this.currentConversationId = session.conversationId || null;
     this.agentSession = null;
     if (!sameSession) {
@@ -1940,8 +2088,11 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         if (transcript.sessionId !== chat.id) { failed(); return; }
         this.workspaceTranscriptLoading = false;
         this.transcriptMetadata = transcript.metadata ?? null;
-        this.messages = this.mapTranscriptTurns(transcript.turns);
-        const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : this.messages.length;
+        const mapped = this.mapTranscriptTurns(transcript.turns);
+        const totalTurns = typeof transcript.totalTurns === 'number' ? transcript.totalTurns : mapped.length;
+        this.messages = this.managedEmbedding
+          ? mapped
+          : this.mergeTranscriptWithLocalErrors(mapped, previousMessages, !fromInMemory, totalTurns, cachedDiskCount);
         const startIndex = typeof transcript.startIndex === 'number' ? transcript.startIndex : 0;
         this.workspaceTranscriptTotalTurns = totalTurns;
         this.workspaceTranscriptStartIndex = startIndex;
@@ -1950,7 +2101,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         if (typeof transcript.fingerprint === 'string' && transcript.fingerprint) {
           this.lastTranscriptFingerprint = transcript.fingerprint;
         }
-        if (transcript.externallyActive) {
+        const recentLocalTurn = this.lastLocalTurnEndedAt > 0
+          && (Date.now() - this.lastLocalTurnEndedAt) < 12_000;
+        if (transcript.externallyActive && !recentLocalTurn) {
           this.externalUpdateLabel = transcript.activeReason || 'Updating';
         }
         session.messages = [...this.messages];
@@ -1963,7 +2116,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
           this.resumeSavedRun();
           if (!this.managedEmbedding) {
             const dir = this.agentWorkingDirectory();
-            if (transcript.externallyActive && dir && !this.isStreaming && typeof EventSource !== 'undefined') {
+            if (transcript.externallyActive && !recentLocalTurn && dir && !this.isStreaming && typeof EventSource !== 'undefined') {
               this.attachLiveTranscriptStream(chat.id, dir, revision);
             } else {
               this.scheduleTranscriptPoll(chat.id, 3_000);
@@ -2310,22 +2463,50 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
   private saveSessions(): void {
     if (this.managedEmbedding || this.oneOffMode) return; // The host and CLI own identity/history; never share the generic browser list.
-    // Attachment payloads stay in this page's memory: base64 images soon exhaust the
-    // storage quota, and a failed write must never stop a message from sending.
+    // Attachment payloads and live log tails stay bounded in storage: large blobs soon exhaust
+    // the quota, and a failed write must never stop a message from sending.
     try {
-      if (this.sessionChat && this.currentSession)
+      if (this.currentSession) {
         localStorage.setItem(this.sessionStorageKey + ':active', this.currentSession.id);
-      // In workspace mode the canonical transcript lives on disk in the CLI and is always
-      // rehydrated from /workspace/transcript; skip serializing message bodies to localStorage
-      // so large transcripts never block the main thread or exhaust storage quota.
+      } else {
+        localStorage.removeItem(this.sessionStorageKey + ':active');
+      }
+      // In workspace mode the canonical transcript lives on disk in the CLI and is rehydrated
+      // from /workspace/transcript; skip serializing normal message bodies so large transcripts
+      // never block the main thread or exhaust storage quota, while still keeping trailing
+      // uncommitted error/stopped turns so failed fresh chats survive reloads and tab switches.
       const toPersist = this.sessionChat
-        ? this.sessions.map(session => ({ ...session, messages: [] }))
+        ? this.sessions.map(session => ({
+            ...session,
+            messages: this.extractPersistableWorkspaceMessages(session.messages)
+          }))
         : this.sessions;
       localStorage.setItem(this.sessionStorageKey, JSON.stringify(toPersist,
-        (key, value) => key === 'attachments' && Array.isArray(value)
-          ? value.map((attachment: MessageAttachment) => ({
-              ...attachment, base64Data: undefined, previewUrl: undefined, textContent: undefined }))
-          : value));
+        (key, value) => {
+          if (key === 'liveErrorLogOutput') {
+            return undefined;
+          }
+          if (key === 'attachments' && Array.isArray(value)) {
+            return value.map((attachment: MessageAttachment) => ({
+              ...attachment, base64Data: undefined, previewUrl: undefined, textContent: undefined
+            }));
+          }
+          if (key === 'errorDiagnostics' && value && typeof value === 'object') {
+            const diag = value as ChatErrorDiagnostics;
+            return {
+              ...diag,
+              logs: Array.isArray(diag.logs)
+                ? diag.logs.map(log => ({
+                    ...log,
+                    tail: typeof log.tail === 'string' && log.tail.length > 4000
+                      ? log.tail.slice(-4000)
+                      : log.tail
+                  }))
+                : diag.logs
+            };
+          }
+          return value;
+        }));
     } catch (err) {
       console.warn('Could not persist chat sessions:', err);
     }
@@ -2371,7 +2552,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.resetHarnessDisplay();
     this.resetWorkspaceTranscriptPagination();
     this.currentSession = session;
-    if (this.sessionChat) this.saveSessions();
+    this.saveSessions();
     this.messages = [...session.messages];
     this.currentConversationId = session.conversationId || null;
     this.pendingAttachments = [];
@@ -3280,6 +3461,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         }
       }
       this.isStreaming = false;
+      this.lastLocalTurnEndedAt = Date.now();
 
       // Clean up and reattach change detection
       this.cleanupStreaming();
@@ -3309,17 +3491,19 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.agentChatService.lastErrorDiagnostics = null;
       const displayError = diagnostics?.summary || errorMsg || 'Agent request failed';
       const lastMsg = this.messages[this.messages.length - 1];
-      if (lastMsg && lastMsg.role === 'assistant' && lastMsg.isStreaming) {
+      if (lastMsg && lastMsg.role === 'assistant'
+          && (lastMsg.isStreaming || lastMsg.error || !lastMsg.content?.trim())) {
         lastMsg.error = true;
-        lastMsg.errorDiagnostics = diagnostics;
+        lastMsg.errorDiagnostics = diagnostics ?? lastMsg.errorDiagnostics;
         lastMsg.content = (lastMsg.content ? lastMsg.content + '\n\n' : '') + displayError;
         lastMsg.isStreaming = false;
       } else {
         this.messages.push({ id: this.generateId(), role: 'system', kind: 'notice',
           content: displayError, timestamp: new Date(), error: true, errorDiagnostics: diagnostics });
       }
-      this.updateCurrentSession();
       this.isStreaming = false;
+      this.lastLocalTurnEndedAt = Date.now();
+      this.updateCurrentSession();
 
       // Clean up and reattach change detection
       this.cleanupStreaming();
@@ -3395,10 +3579,15 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       }
     } catch (error: unknown) {
       if (revision !== this.lifecycleRevision || this.harnessViewDestroyed) return;
+      const diagnostics = this.agentChatService.lastErrorDiagnostics || undefined;
+      this.agentChatService.lastErrorDiagnostics = null;
       assistantMessage.error = true;
-      assistantMessage.content = error instanceof Error ? error.message : 'Agent request failed';
+      assistantMessage.errorDiagnostics = diagnostics ?? assistantMessage.errorDiagnostics;
+      assistantMessage.content = diagnostics?.summary || (error instanceof Error ? error.message : 'Agent request failed');
       assistantMessage.isStreaming = false;
       this.isStreaming = false;
+      this.lastLocalTurnEndedAt = Date.now();
+      this.updateCurrentSession();
 
       // Clean up and reattach change detection
       this.cleanupStreaming();
@@ -3515,6 +3704,34 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (entry.logId && typeof this.agentChatService.readProcessLog === 'function') {
       this.fetchErrorLogTail(message, entry, tailLines);
     }
+  }
+
+  /**
+   * Direct clickable plain-text URL for the currently selected (or primary) error log.
+   * Opens straight in a browser tab or triggers a download via `/api/agents/chat/processes/logs/raw`.
+   */
+  getDirectLogUrl(message: UnifiedMessage, download = false): string | null {
+    const logs = message.errorDiagnostics?.logs || [];
+    if (logs.length === 0) {
+      return null;
+    }
+    const idx = message.activeErrorLogIndex ?? 0;
+    const entry = logs[idx]?.logId ? logs[idx] : logs.find(item => Boolean(item.logId));
+    if (!entry?.logId) {
+      return null;
+    }
+    const workDir = message.errorDiagnostics?.workingDirectory || this.agentWorkingDirectory();
+    if (typeof this.agentChatService.buildRawLogUrl === 'function') {
+      return this.agentChatService.buildRawLogUrl(entry.logId, {
+        tail: 2000,
+        download,
+        workingDirectory: workDir
+      });
+    }
+    const params = new URLSearchParams({ logId: entry.logId, tail: '2000' });
+    if (download) params.set('download', 'true');
+    if (workDir) params.set('workingDirectory', workDir);
+    return `${this.agentChatService.backendUrl}/agents/chat/processes/logs/raw?${params.toString()}`;
   }
 
   private fetchErrorLogTail(message: UnifiedMessage, entry: ErrorLogReference, tailLines: number): void {
@@ -3800,6 +4017,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
     this.isStreaming = false;
     this.isLoading = false;
+    this.lastLocalTurnEndedAt = Date.now();
 
     // Mark the last message as stopped — do NOT mutate .content
     // (the template renders a small badge outside the markdown area instead)

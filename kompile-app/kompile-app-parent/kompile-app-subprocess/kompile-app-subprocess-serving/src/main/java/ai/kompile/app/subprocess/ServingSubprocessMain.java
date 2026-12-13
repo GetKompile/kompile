@@ -27,6 +27,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.pipelines.framework.core.context.NoOpMetrics;
 import ai.kompile.pipelines.framework.core.context.NoOpProfiler;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
@@ -827,6 +828,10 @@ public class ServingSubprocessMain {
         // Explicit malformed configuration is fatal; never replace requested limits with defaults.
         Nd4jEnvironmentConfig config = readNd4jEnvironmentConfig(servingArgs.nd4jConfigJson());
 
+        // Apply pre-init diagnostics properties (DSP diagnostics, op timing, JavaCPP logger debug)
+        // BEFORE Nd4j/libnd4j initializes so native DSP/JavaCPP logging actually activates.
+        applyPreInitDiagnosticsProperties(servingArgs.nd4jConfigJson(), config);
+
         // Complete Nd4j/backend/native initialization before scanning and constructing
         // DifferentialFunction implementations. Op constructors access Nd4j; initializing
         // the registry first causes re-entrant, partial Nd4j initialization.
@@ -848,6 +853,10 @@ public class ServingSubprocessMain {
             logger.info("Triton not available — applying basic LLM config");
             Nd4j.getEnvironment().applyBasicLLMConfig();
         }
+
+        // Re-apply explicit troubleshooting toggles AFTER backend LLM presets so user-enabled
+        // verbose/debug/tritonVerbose/DSP diagnostics are never silently cleared by presets.
+        applyPostInitDiagnosticsOverrides(Nd4j.getEnvironment(), config);
 
         // Apply DSP / optimizer flags from args
         if (servingArgs.dspEnabled() != null && !servingArgs.dspEnabled()) {
@@ -900,6 +909,64 @@ public class ServingSubprocessMain {
         }
     }
 
+    static void applyPreInitDiagnosticsProperties(String rawNd4jConfigJson, Nd4jEnvironmentConfig config) {
+        String dspDiag = config != null && config.dspDiagnostics() != null
+                ? config.dspDiagnostics().trim() : "";
+        if (!dspDiag.isEmpty()) {
+            setPropertyIfAbsent(ND4JSystemProperties.DSP_DIAGNOSTICS, dspDiag);
+            String dspLevel = extractDspDiagnosticsLevel(rawNd4jConfigJson);
+            setPropertyIfAbsent(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, dspLevel);
+        }
+        if (config != null && Boolean.TRUE.equals(config.opTiming())) {
+            setPropertyIfAbsent(ND4JSystemProperties.OP_TIMING, "true");
+        }
+        if (config != null && Boolean.TRUE.equals(config.javacppLoggerDebug())) {
+            setPropertyIfAbsent("org.bytedeco.javacpp.logger.debug", "true");
+        }
+    }
+
+    private static String extractDspDiagnosticsLevel(String rawNd4jConfigJson) {
+        if (rawNd4jConfigJson == null || rawNd4jConfigJson.isBlank()) {
+            return "full";
+        }
+        try {
+            JsonNode root = OBJECT_MAPPER.readTree(rawNd4jConfigJson);
+            if (root != null && root.has("dspDiagnosticsLevel") && !root.get("dspDiagnosticsLevel").isNull()) {
+                String raw = root.get("dspDiagnosticsLevel").asText("").trim().toLowerCase();
+                if ("summary".equals(raw) || "detailed".equals(raw) || "full".equals(raw)) {
+                    return raw;
+                }
+            }
+        } catch (IOException ignored) {
+            // Fall back to full level so enabled DSP diagnostics emit to logs.
+        }
+        return "full";
+    }
+
+    static void applyPostInitDiagnosticsOverrides(Environment environment, Nd4jEnvironmentConfig config) {
+        if (environment == null || config == null) {
+            return;
+        }
+        if (config.debug() != null) environment.setDebug(config.debug());
+        if (config.verbose() != null) environment.setVerbose(config.verbose());
+        if (config.tritonVerbose() != null) environment.setTritonVerbose(config.tritonVerbose());
+        if (config.logNDArrayEvents() != null) environment.setLogNDArrayEvents(config.logNDArrayEvents());
+        if (config.dspDiagnostics() != null && !config.dspDiagnostics().isBlank()) {
+            try {
+                Nd4j.framework.execution().environment().get().setDspDiagnostics(config.dspDiagnostics().trim());
+            } catch (Exception e) {
+                logger.debug("Could not apply DSP diagnostics via framework API: {}", e.getMessage());
+            }
+        }
+        if (Boolean.TRUE.equals(config.opTiming())) {
+            try {
+                Nd4j.framework.profiling().enableOpTiming(false);
+            } catch (Exception e) {
+                logger.debug("Could not enable op timing via framework API: {}", e.getMessage());
+            }
+        }
+    }
+
     static void applyNd4jEnvironmentConfig(Environment environment, Nd4jEnvironmentConfig config) {
         if (config == null) return;
         // Configuration errors, especially rejected memory ceilings, must abort startup.
@@ -909,6 +976,8 @@ public class ServingSubprocessMain {
         if (config.maxMasterThreads() != null) environment.setMaxMasterThreads(config.maxMasterThreads());
         if (config.debug() != null) environment.setDebug(config.debug());
         if (config.verbose() != null) environment.setVerbose(config.verbose());
+        if (config.tritonVerbose() != null) environment.setTritonVerbose(config.tritonVerbose());
+        if (config.logNDArrayEvents() != null) environment.setLogNDArrayEvents(config.logNDArrayEvents());
         if (config.maxPrimaryMemory() != null && config.maxPrimaryMemory() > 0)
             environment.setMaxPrimaryMemory(config.maxPrimaryMemory());
         if (config.maxSpecialMemory() != null && config.maxSpecialMemory() > 0)

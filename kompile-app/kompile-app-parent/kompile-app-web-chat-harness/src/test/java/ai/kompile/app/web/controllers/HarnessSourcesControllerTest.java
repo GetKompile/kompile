@@ -413,6 +413,51 @@ class HarnessSourcesControllerTest {
     }
 
     @Test
+    void localModelsDiagnosticsEndpointsForwardFlagsAndValidateInputs() {
+        List<List<String>> captured = new ArrayList<>();
+        HarnessSourcesWebService service = new HarnessSourcesWebService(
+                (args, timeout) -> {
+                    captured.add(List.copyOf(args));
+                    return new HarnessSourcesWebService.CommandOutcome(0,
+                            "{\"ok\":true,\"diagnostics\":{\"dspDiagnostics\":\"ALL\",\"dspDiagnosticsLevel\":\"full\",\"tritonVerbose\":true}}", "");
+                },
+                temp);
+        HarnessSourcesController controller = new HarnessSourcesController(service);
+
+        assertTrue(controller.localModelsDiagnostics().path("ok").asBoolean());
+        assertEquals(List.of("local-models", "diagnostics", "--json"), captured.get(0));
+
+        ObjectNode updated = controller.updateLocalModelsDiagnostics(
+                new HarnessSourcesController.LocalModelDiagnosticsRequest(
+                        "GRAPH_REPLAY,SEGMENT", "full", true, true, false, true, true, false));
+        assertTrue(updated.path("ok").asBoolean());
+        assertEquals(List.of(
+                "local-models", "diagnostics",
+                "--dsp-diagnostics=GRAPH_REPLAY,SEGMENT",
+                "--dsp-level=full",
+                "--op-timing=true",
+                "--triton-verbose=true",
+                "--debug=false",
+                "--verbose=true",
+                "--javacpp-debug=true",
+                "--json"), captured.get(1));
+
+        ObjectNode reset = controller.updateLocalModelsDiagnostics(
+                new HarnessSourcesController.LocalModelDiagnosticsRequest(
+                        null, null, null, null, null, null, null, true));
+        assertTrue(reset.path("ok").asBoolean());
+        assertEquals(List.of("local-models", "diagnostics", "--reset", "--json"), captured.get(2));
+
+        // Validation guards
+        assertThrows(ResponseStatusException.class, () -> controller.updateLocalModelsDiagnostics(
+                new HarnessSourcesController.LocalModelDiagnosticsRequest(
+                        "ALL;evil", "full", null, null, null, null, null, false)));
+        assertThrows(ResponseStatusException.class, () -> controller.updateLocalModelsDiagnostics(
+                new HarnessSourcesController.LocalModelDiagnosticsRequest(
+                        "ALL", "bogus", null, null, null, null, null, false)));
+    }
+
+    @Test
     void forwardsDefaultWriteForOnAddAndConfigureSourceAndClearsWithNone() {
         List<List<String>> captured = new ArrayList<>();
         HarnessSourcesWebService service = new HarnessSourcesWebService(

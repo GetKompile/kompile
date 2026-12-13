@@ -2573,6 +2573,24 @@ export class LocalAgentChatService extends BaseService {
     });
   }
 
+  /** Builds a direct plain-text browser URL for viewing or downloading a managed log file. */
+  buildRawLogUrl(
+    logId: string,
+    options?: { tail?: number; download?: boolean; workingDirectory?: string }
+  ): string {
+    const params = new URLSearchParams({ logId });
+    if (options?.tail && options.tail > 0) {
+      params.set('tail', String(options.tail));
+    }
+    if (options?.download) {
+      params.set('download', 'true');
+    }
+    if (options?.workingDirectory) {
+      params.set('workingDirectory', options.workingDirectory);
+    }
+    return this.resolveEndpoint(`${this.backendUrl}/agents/chat/processes/logs/raw?${params.toString()}`);
+  }
+
   // Synchronous getters
   isCurrentlyStreaming(): boolean {
     return this.isStreaming$.value;

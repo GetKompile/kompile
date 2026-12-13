@@ -33,7 +33,7 @@ import java.util.concurrent.Callable;
 public final class LocalModelsCommand implements Callable<Integer> {
 
     @CommandLine.Parameters(index = "0", arity = "0..1", defaultValue = "status",
-            description = "Action: status | list | search | download | start | stop | remove | config | peers")
+            description = "Action: status | list | search | download | start | stop | remove | config | diagnostics | peers")
     private String action;
 
     @CommandLine.Parameters(index = "1", arity = "0..1",
@@ -77,8 +77,36 @@ public final class LocalModelsCommand implements Callable<Integer> {
     private String prefillChunk;
 
     @CommandLine.Option(names = "--reset",
-            description = "For config: reset runtime sizing overrides back to hardware+model auto-sizing.")
+            description = "For config/diagnostics: reset overrides back to defaults.")
     private boolean resetConfig;
+
+    @CommandLine.Option(names = "--dsp-diagnostics",
+            description = "For diagnostics: ND4J DSP diagnostic categories (e.g. ALL, GRAPH_REPLAY,SEGMENT, EXECUTE,TIMING, or empty/'off').")
+    private String dspDiagnostics;
+
+    @CommandLine.Option(names = "--dsp-level",
+            description = "For diagnostics: DSP diagnostic verbosity level (summary | detailed | full).")
+    private String dspLevel;
+
+    @CommandLine.Option(names = "--op-timing",
+            description = "For diagnostics: enable/disable ND4J op timing (true/false).")
+    private Boolean opTiming;
+
+    @CommandLine.Option(names = "--triton-verbose",
+            description = "For diagnostics: enable/disable Triton verbose compiler/execution logs (true/false).")
+    private Boolean tritonVerbose;
+
+    @CommandLine.Option(names = "--debug",
+            description = "For diagnostics: enable/disable ND4J debug mode (true/false).")
+    private Boolean nd4jDebug;
+
+    @CommandLine.Option(names = "--verbose",
+            description = "For diagnostics: enable/disable ND4J verbose mode (true/false).")
+    private Boolean nd4jVerbose;
+
+    @CommandLine.Option(names = "--javacpp-debug",
+            description = "For diagnostics: enable/disable JavaCPP native loader debug logging (true/false).")
+    private Boolean javacppDebug;
 
     @CommandLine.Option(names = "--timeout", defaultValue = "180",
             description = "For start: startup readiness timeout in seconds. Default: ${DEFAULT-VALUE}")
@@ -121,6 +149,7 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             reqPrefill, reqKv, reqChunk);
                 }
                 case "config", "sizing" -> handleConfig(home);
+                case "diagnostics", "diag" -> handleDiagnostics(home);
                 case "stop" -> {
                     if (target == null || target.isBlank()) {
                         throw new IllegalArgumentException("Usage: kompile local-models stop <model-id>");
@@ -141,7 +170,7 @@ public final class LocalModelsCommand implements Callable<Integer> {
                         : PeerModelClient.discoverAllPeerModels(home);
                 default -> throw new IllegalArgumentException(
                         "Unknown local-models action: " + action
-                                + " (expected: status, list, search, download, start, stop, remove, config, peers)");
+                                + " (expected: status, list, search, download, start, stop, remove, config, diagnostics, peers)");
             };
 
             if (json) {
@@ -223,6 +252,45 @@ public final class LocalModelsCommand implements Callable<Integer> {
         out.put("message", (hasMutation ? "Updated local runtime sizing for " + scope
                 + (recycled > 0 ? " (recycled " + recycled + " running server(s))." : ".")
                 : "Local runtime sizing (" + scope + "): " + updated.resolveForModel(modelTarget).signature()));
+        return out;
+    }
+
+    private ObjectNode handleDiagnostics(Path home) throws Exception {
+        boolean hasMutation = resetConfig
+                || dspDiagnostics != null
+                || dspLevel != null
+                || opTiming != null
+                || tritonVerbose != null
+                || nd4jDebug != null
+                || nd4jVerbose != null
+                || javacppDebug != null;
+        int recycled = 0;
+        LocalModelDiagnosticsConfig updated;
+        if (resetConfig) {
+            updated = LocalModelDiagnosticsConfig.reset(home);
+            recycled = LocalModelManagerService.recycleServersForConfigChange(home, null);
+        } else if (hasMutation) {
+            updated = LocalModelDiagnosticsConfig.update(
+                    home,
+                    dspDiagnostics, dspDiagnostics != null,
+                    dspLevel, dspLevel != null,
+                    opTiming, tritonVerbose, nd4jDebug, nd4jVerbose, javacppDebug);
+            recycled = LocalModelManagerService.recycleServersForConfigChange(home, null);
+        } else {
+            updated = LocalModelDiagnosticsConfig.load(home);
+        }
+
+        ObjectNode out = JsonUtils.standardMapper().createObjectNode();
+        out.put("ok", true);
+        out.put("changed", hasMutation);
+        out.put("recycledServers", recycled);
+        out.put("configFile", LocalModelDiagnosticsConfig.configFile(home).toString());
+        out.set("diagnostics", updated.toJson());
+        out.set("recentLogs", LocalModelDiagnosticsConfig.recentLogReferences(home));
+        out.put("message", hasMutation
+                ? "Updated ND4J/DSP diagnostics (" + updated.signature() + ")"
+                        + (recycled > 0 ? " and recycled " + recycled + " running server(s)." : ".")
+                : "ND4J/DSP diagnostics: " + updated.signature());
         return out;
     }
 

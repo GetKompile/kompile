@@ -427,6 +427,25 @@ describe('SourcesPageComponent', () => {
         serving: false
       }]
     });
+    const diagReq = http.expectOne('/api/agents/chat/sources/local-models/diagnostics');
+    diagReq.flush({
+      ok: true,
+      configFile: '/home/test/.kompile/config/nd4j-environment-config.json',
+      diagnostics: {
+        dspDiagnostics: '',
+        dspDiagnosticsLevel: 'full',
+        opTiming: false,
+        tritonVerbose: false,
+        debug: false,
+        verbose: false,
+        javacppLoggerDebug: false
+      },
+      recentLogs: [{
+        label: 'Local model server (model-serving-8095.log)',
+        logId: 'subprocess:model-serving-8095.log',
+        path: '/home/test/.kompile/logs/subprocesses/model-serving-8095.log'
+      }]
+    });
     const pmReq = http.expectOne('/api/agents/chat/sources/peers/models');
     pmReq.flush({
       ok: true,
@@ -509,5 +528,83 @@ describe('SourcesPageComponent', () => {
     http.expectOne('/api/agents/chat/sources/peers/listener').flush({ ok: true, listening: false, localIdentityInitialized: true });
     http.expectOne('/api/agents/chat/sources/blob-stores').flush({ ok: true, count: 0, stores: [] });
     expect(component.offlineStorageNotice).toBe('');
+  });
+
+  it('loads, saves, and resets slim ND4J/DSP diagnostics config and links to raw logs', () => {
+    fixture.detectChanges();
+    flushInitialLoad();
+
+    component.refreshLocalDiagnostics(false);
+    const getReq = http.expectOne('/api/agents/chat/sources/local-models/diagnostics');
+    getReq.flush({
+      ok: true,
+      configFile: '/home/test/.kompile/config/nd4j-environment-config.json',
+      diagnostics: {
+        dspDiagnostics: '',
+        dspDiagnosticsLevel: 'full',
+        opTiming: false,
+        tritonVerbose: false,
+        debug: false,
+        verbose: false,
+        javacppLoggerDebug: false
+      },
+      recentLogs: [{
+        label: 'Local model server (model-serving-8095.log)',
+        logId: 'subprocess:model-serving-8095.log',
+        path: '/home/test/.kompile/logs/subprocesses/model-serving-8095.log'
+      }]
+    });
+
+    expect(component.localDiagnosticsSummary).toBe('Off (default)');
+    expect(component.rawLogUrl('subprocess:model-serving-8095.log', false))
+      .toContain('/api/agents/chat/processes/logs/raw?logId=subprocess%3Amodel-serving-8095.log');
+
+    component.applyDspDiagnosticPreset('GRAPH_REPLAY,SEGMENT');
+    component.localDiagTritonVerbose = true;
+    component.saveLocalDiagnostics(false);
+
+    const postReq = http.expectOne('/api/agents/chat/sources/local-models/diagnostics');
+    expect(postReq.request.method).toBe('POST');
+    expect(postReq.request.body).toEqual(jasmine.objectContaining({
+      dspDiagnostics: 'GRAPH_REPLAY,SEGMENT',
+      dspDiagnosticsLevel: 'full',
+      tritonVerbose: true,
+      reset: false
+    }));
+    postReq.flush({
+      ok: true,
+      recycledServers: 1,
+      message: 'Updated ND4J/DSP diagnostics and recycled 1 running server(s).',
+      diagnostics: {
+        dspDiagnostics: 'GRAPH_REPLAY,SEGMENT',
+        dspDiagnosticsLevel: 'full',
+        opTiming: false,
+        tritonVerbose: true,
+        debug: false,
+        verbose: false,
+        javacppLoggerDebug: false
+      },
+      recentLogs: []
+    });
+
+    // saveLocalDiagnostics refreshes local models status/list/diagnostics
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({ ok: true, runningServers: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: 'GRAPH_REPLAY,SEGMENT',
+        dspDiagnosticsLevel: 'full',
+        opTiming: false,
+        tritonVerbose: true,
+        debug: false,
+        verbose: false,
+        javacppLoggerDebug: false
+      },
+      recentLogs: []
+    });
+
+    expect(component.localDiagnosticsSummary).toContain('DSP=GRAPH_REPLAY,SEGMENT (full)');
+    expect(component.localDiagnosticsSummary).toContain('Triton verbose');
   });
 });

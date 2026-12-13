@@ -115,4 +115,29 @@ class HarnessProcessesControllerTest {
         assertThrows(ResponseStatusException.class, () -> controller.readLog("runtime:peer-listener.log", "delete", null, null, 100, null, null, null, null, null, null));
         assertThrows(ResponseStatusException.class, () -> controller.readLog("runtime:peer-listener.log", "grep", null, null, 100, null, "", null, null, null, null));
     }
+
+    @Test
+    void servesRawPlainTextLogsInlineAndAsDownload() {
+        List<List<String>> captured = new ArrayList<>();
+        HarnessProcessesWebService service = new HarnessProcessesWebService((args, timeout) -> {
+            captured.add(List.copyOf(args));
+            return new HarnessProcessesWebService.CommandOutcome(0,
+                    "{\"ok\":true,\"logId\":\"subprocess:model-serving-8095.log\",\"fileName\":\"model-serving-8095.log\",\"path\":\"/tmp/model-serving-8095.log\",\"output\":\"DSP_DIAG line 1\\nKERNEL_FAILURE (50)\"}", "");
+        });
+        HarnessProcessesController controller = new HarnessProcessesController(service);
+
+        var inline = controller.readRawLog("subprocess:model-serving-8095.log", 1500, null, false);
+        assertEquals(200, inline.getStatusCode().value());
+        assertEquals("DSP_DIAG line 1\nKERNEL_FAILURE (50)", inline.getBody());
+        assertEquals("inline; filename=\"model-serving-8095.log\"", inline.getHeaders().getFirst("Content-Disposition"));
+        assertTrue(captured.get(0).contains("--tail"));
+        assertTrue(captured.get(0).contains("1500"));
+
+        var download = controller.readRawLog("subprocess:model-serving-8095.log", null, null, true);
+        assertEquals(200, download.getStatusCode().value());
+        assertEquals("attachment; filename=\"model-serving-8095.log\"", download.getHeaders().getFirst("Content-Disposition"));
+
+        assertThrows(ResponseStatusException.class,
+                () -> controller.readRawLog("../etc/passwd", 200, null, false));
+    }
 }

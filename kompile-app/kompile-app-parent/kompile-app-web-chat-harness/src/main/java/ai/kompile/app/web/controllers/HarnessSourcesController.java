@@ -159,6 +159,16 @@ public class HarnessSourcesController {
             String prefillChunkSize,
             boolean reset) { }
 
+    public record LocalModelDiagnosticsRequest(
+            String dspDiagnostics,
+            String dspDiagnosticsLevel,
+            Boolean opTiming,
+            Boolean tritonVerbose,
+            Boolean debug,
+            Boolean verbose,
+            Boolean javacppLoggerDebug,
+            boolean reset) { }
+
     public record LocalModelActionRequest(String modelId) { }
 
     public record AddBlobStoreRequest(
@@ -416,6 +426,21 @@ public class HarnessSourcesController {
         return invoke(() -> service.updateLocalModelRuntimeConfig(
                 req.modelId(), req.maxPrefillLength(), req.maxKvCacheLength(),
                 req.prefillChunkSize(), req.reset()));
+    }
+
+    @GetMapping("/local-models/diagnostics")
+    public ObjectNode localModelsDiagnostics() {
+        return invoke(service::getLocalModelDiagnostics);
+    }
+
+    @PostMapping("/local-models/diagnostics")
+    public ObjectNode updateLocalModelsDiagnostics(@RequestBody LocalModelDiagnosticsRequest req) {
+        if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
+        return invoke(() -> service.updateLocalModelDiagnostics(
+                req.dspDiagnostics(), req.dspDiagnosticsLevel(),
+                req.opTiming(), req.tritonVerbose(),
+                req.debug(), req.verbose(),
+                req.javacppLoggerDebug(), req.reset()));
     }
 
     @PostMapping("/local-models/stop")

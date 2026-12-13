@@ -16,10 +16,12 @@ describe('Browser conversation lifecycle', () => {
   let history: jasmine.SpyObj<any>;
   let confirmation: Subject<boolean>;
   let saved: string | null;
+  let savedActive: string | null;
   const transcript = (id: string) => ({ id, name: id, messages: [], synced: true,
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
   beforeEach(() => {
     saved = localStorage.getItem('unified_chat_sessions');
+    savedActive = localStorage.getItem('unified_chat_sessions:active');
     TestBed.configureTestingModule({ imports: [HttpClientTestingModule], providers: [LocalAgentChatService,
       { provide: ChatStorageService, useValue: jasmine.createSpyObj('storage', ['updateSession', 'updateTab']) }] });
     service = TestBed.inject(LocalAgentChatService);
@@ -44,12 +46,15 @@ describe('Browser conversation lifecycle', () => {
     for (const store of [localStorage, sessionStorage]) store.removeItem('kompile-live-run:' + workspaceId);
     (component as any).cleanupStreaming();
     (component as any).unsubscribeStreamingSubs();
+    (component as any).stopTranscriptPoll();
     http.verify();
     localStorage.removeItem(workspaceKey);
     localStorage.removeItem(workspaceKey + ':active');
     localStorage.removeItem('unified_chat_draft:' + workspaceId);
     if (saved === null) localStorage.removeItem('unified_chat_sessions');
     else localStorage.setItem('unified_chat_sessions', saved);
+    if (savedActive === null) localStorage.removeItem('unified_chat_sessions:active');
+    else localStorage.setItem('unified_chat_sessions:active', savedActive);
   });
   const openWorkspace = () => {
     component.workspaceChat = { id: workspaceId, name: 'CLI chat' };
@@ -392,5 +397,148 @@ describe('Browser conversation lifecycle', () => {
     expect(component.messages.map(m => m.content)).toEqual(['turn-0', 'turn-1', 'turn-8', 'turn-9']);
     expect(component.hasMoreAbove).toBeFalse();
     expect(component.remainingOlderTurns).toBe(0);
+  });
+
+  it('persists active ad-hoc local chats (including failed turns and bounded diagnostics) across reloads', () => {
+    const adhoc = component.currentSession!;
+    expect(localStorage.getItem('unified_chat_sessions:active')).toBe(adhoc.id);
+
+    const longTail = 'L'.repeat(5000);
+    component.messages = [
+      { id: 'u1', role: 'user', content: 'run local model', timestamp: new Date() },
+      {
+        id: 'e1',
+        role: 'assistant',
+        content: 'Model load failed: OOM',
+        timestamp: new Date(),
+        error: true,
+        isStreaming: true,
+        liveErrorLogOutput: 'HUGE_LIVE_LOG',
+        errorDiagnostics: {
+          message: 'Model load failed: OOM',
+          summary: 'Model load failed: OOM',
+          logs: [{ label: 'serving.log', logId: 'serving', tail: longTail }]
+        }
+      }
+    ];
+    (component as any).updateCurrentSession();
+
+    const rawStored = localStorage.getItem('unified_chat_sessions') || '';
+    expect(rawStored).not.toContain('HUGE_LIVE_LOG');
+    const persisted = JSON.parse(rawStored);
+    const savedErr = persisted[0].messages[1];
+    expect(savedErr.errorDiagnostics.logs[0].tail.length).toBe(4000);
+
+    // Simulate page reload on /single-chat: clear in-memory state and re-run loadSessions().
+    spyOn<any>(component, 'loadSyncedSessions');
+    component.sessions = [];
+    component.currentSession = null;
+    component.messages = [];
+    (component as any).loadSessions();
+
+    const restored = component.currentSession as { id: string } | null;
+    expect(restored?.id).toBe(adhoc.id);
+    expect(component.messages.length).toBe(2);
+    expect(component.messages[0].content).toBe('run local model');
+    expect(component.messages[1].error).toBeTrue();
+    expect(component.messages[1].isStreaming).toBeFalse();
+    expect(component.messages[1].errorDiagnostics?.summary).toBe('Model load failed: OOM');
+  });
+
+  it('preserves rendered local error diagnostics when an empty or shorter workspace transcript snapshot arrives', () => {
+    openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
+    component.messages = [
+      { id: 'u1', role: 'user', content: 'hello local model', timestamp: new Date() },
+      {
+        id: 'e1',
+        role: 'assistant',
+        content: 'CUDA OOM',
+        timestamp: new Date(),
+        error: true,
+        errorDiagnostics: { message: 'CUDA OOM', summary: 'CUDA OOM' }
+      }
+    ];
+
+    // Empty disk snapshot (e.g. from /transcript/live initial frame on a fresh failed chat) must not wipe the error.
+    (component as any).applyTranscriptSnapshot({ sessionId: workspaceId, turns: [], totalTurns: 0 }, workspaceId);
+    expect(component.messages.length).toBe(2);
+    expect(component.messages[1].error).toBeTrue();
+    expect(component.messages[1].errorDiagnostics?.summary).toBe('CUDA OOM');
+
+    // Existing completed history on disk + trailing failed local turn must retain the trailing error too.
+    component.messages = [
+      { id: 'u0', role: 'user', content: 'prior question', timestamp: new Date() },
+      { id: 'a0', role: 'assistant', content: 'prior answer', timestamp: new Date() },
+      { id: 'u1', role: 'user', content: 'failed retry', timestamp: new Date() },
+      { id: 'e1', role: 'assistant', content: 'Model crashed', timestamp: new Date(), error: true }
+    ];
+    (component as any).applyTranscriptSnapshot({
+      sessionId: workspaceId,
+      turns: [
+        { role: 'user', content: 'prior question' },
+        { role: 'assistant', content: 'prior answer' }
+      ],
+      totalTurns: 2
+    }, workspaceId);
+    expect(component.messages.map(m => m.content)).toEqual([
+      'prior question',
+      'prior answer',
+      'failed retry',
+      'Model crashed'
+    ]);
+    expect(component.messages[3].error).toBeTrue();
+  });
+
+  it('does not attach external live transcript stream for our own recently-ended local web turn', () => {
+    openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
+    const attachSpy = spyOn<any>(component, 'attachLiveTranscriptStream');
+    const silentSpy = spyOn<any>(component, 'refreshTranscriptSilently');
+    (component as any).lastLocalTurnEndedAt = Date.now();
+    (component as any).lastTranscriptFingerprint = 'k:missing';
+
+    (component as any).pollTranscriptStatus(workspaceId);
+    const statusReq = http.expectOne(request => request.url.endsWith('/agents/chat/workspace/transcript/status'));
+    statusReq.flush({
+      sessionId: workspaceId,
+      source: 'kompile',
+      fingerprint: 'k:123:0',
+      lastModifiedMillis: Date.now(),
+      externallyActive: true,
+      activeReason: 'CLI active'
+    });
+
+    expect(attachSpy).not.toHaveBeenCalled();
+    expect(silentSpy).not.toHaveBeenCalled();
+    expect(component.externalUpdateLabel).toBeNull();
+    expect((component as any).lastTranscriptFingerprint).toBe('k:123:0');
+  });
+
+  it('preserves cached workspace error turns across reload until disk history advances', () => {
+    openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
+    component.messages = [
+      { id: 'u1', role: 'user', content: 'first try', timestamp: new Date() },
+      { id: 'e1', role: 'assistant', content: 'Model failed to load', timestamp: new Date(), error: true }
+    ];
+    (component as any).updateCurrentSession();
+
+    // Simulate reload: reset in-memory state and reopen workspace while disk still has 0 turns.
+    component.sessions = [];
+    component.currentSession = null;
+    component.messages = [];
+    openWorkspace().flush({ sessionId: workspaceId, turns: [], totalTurns: 0 });
+    expect(component.messages.map(m => m.content)).toEqual(['first try', 'Model failed to load']);
+    expect(component.messages[1].error).toBeTrue();
+
+    // Once disk advances with a new committed conversation, reload drops the stale cached error.
+    component.sessions = [];
+    component.currentSession = null;
+    component.messages = [];
+    openWorkspace().flush({
+      sessionId: workspaceId,
+      turns: [{ role: 'user', content: 'second try' }, { role: 'assistant', content: 'it works' }],
+      totalTurns: 2
+    });
+    expect(component.messages.map(m => m.content)).toEqual(['second try', 'it works']);
+    expect(component.messages.some(m => m.error)).toBeFalse();
   });
 });

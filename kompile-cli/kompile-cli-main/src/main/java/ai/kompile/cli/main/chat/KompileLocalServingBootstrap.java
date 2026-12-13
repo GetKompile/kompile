@@ -26,6 +26,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.KompileLocalModels;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
+import ai.kompile.cli.main.models.LocalModelDiagnosticsConfig;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import ai.kompile.cli.main.project.LocalSubprocessWatchdog;
 import ai.kompile.cli.main.util.OSResolver;
@@ -960,6 +961,7 @@ public final class KompileLocalServingBootstrap {
         if (launcher.nativeExecutable()) {
             command.add(launcher.path().toString());
             command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+            appendManagedDiagnosticsJvmFlags(command, runtimeOptions);
             appendPlacementJvmFlags(command, properties, runtimeOptions);
             appendIdleShutdownFlag(command, runtimeOptions);
         } else {
@@ -986,6 +988,7 @@ public final class KompileLocalServingBootstrap {
             command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
             command.add("-Dorg.bytedeco.javacpp.pathsFirst=true");
             command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
+            appendManagedDiagnosticsJvmFlags(command, runtimeOptions);
             appendForwardedNd4jProperties(command);
             appendPlacementJvmFlags(command, properties, runtimeOptions);
             appendIdleShutdownFlag(command, runtimeOptions);
@@ -1032,6 +1035,28 @@ public final class KompileLocalServingBootstrap {
                     command.add("-D" + key + "=" + value);
                 }
             }
+        }
+    }
+
+    static void appendManagedDiagnosticsJvmFlags(
+            List<String> command,
+            Map<String, Object> runtimeOptions) {
+        String configJson = managedNd4jConfigJson(runtimeOptions);
+        if (configJson == null || configJson.isBlank()) {
+            return;
+        }
+        try {
+            JsonNode parsed = MAPPER.readTree(configJson);
+            LocalModelDiagnosticsConfig diag = LocalModelDiagnosticsConfig.fromJsonNode(parsed);
+            Properties sysProps = System.getProperties();
+            for (Map.Entry<String, String> entry : diag.toJvmProperties().entrySet()) {
+                String existing = sysProps.getProperty(entry.getKey());
+                if (existing == null || existing.isBlank()) {
+                    command.add("-D" + entry.getKey() + "=" + entry.getValue());
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Invalid config JSON will be reported cleanly by ServingSubprocessMain.
         }
     }
 

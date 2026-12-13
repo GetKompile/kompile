@@ -9,6 +9,7 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.ProviderPromptCacheCapabilities;
 import ai.kompile.cli.main.coordination.ReusableResourcePool;
+import ai.kompile.cli.main.models.LocalModelDiagnosticsConfig;
 import ai.kompile.cli.main.models.LocalModelRuntimeConfig;
 
 import java.net.URI;
@@ -337,12 +338,13 @@ public final class LocalServingRuntimePool {
         return new LocalModelRuntimeConfig.RuntimeOverrides(maxPrefill, maxKv, prefillChunk);
     }
 
-    /** Deterministic signature of effective sizing overrides for warm-server reuse matching. */
+    /** Deterministic signature of effective sizing + diagnostics overrides for warm-server reuse matching. */
     public static String runtimeSizingSignature(Path kompileHome, String modelId) {
         LocalModelRuntimeConfig.RuntimeOverrides eff =
                 resolveEffectiveOverrides(Map.of(), modelId, kompileHome);
         boolean autoSize = resolveAutoSizeFlag(Map.of(), !(eff.maxPrefillLength() != null && eff.maxPrefillLength() == 0));
-        return eff.signature() + ",auto=" + autoSize;
+        LocalModelDiagnosticsConfig diag = LocalModelDiagnosticsConfig.load(kompileHome);
+        return eff.signature() + ",auto=" + autoSize + ";" + diag.signature();
     }
 
     /** Evict all resident pooled runtimes (e.g. after runtime sizing config changes). */

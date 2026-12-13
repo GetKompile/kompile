@@ -478,6 +478,35 @@ export interface PeerModelsResponse {
   models: PeerModelEntry[];
 }
 
+export interface LocalModelDiagnosticsState {
+  dspDiagnostics: string;
+  dspDiagnosticsLevel: 'summary' | 'detailed' | 'full' | string;
+  opTiming: boolean;
+  tritonVerbose: boolean;
+  debug: boolean;
+  verbose: boolean;
+  javacppLoggerDebug: boolean;
+  anyEnabled?: boolean;
+}
+
+export interface LocalModelDiagnosticsLogRef {
+  label: string;
+  logId: string;
+  path: string;
+  sizeBytes?: number;
+  modifiedAt?: string;
+}
+
+export interface LocalModelDiagnosticsResponse {
+  ok: boolean;
+  changed?: boolean;
+  recycledServers?: number;
+  configFile?: string;
+  message?: string;
+  diagnostics: LocalModelDiagnosticsState;
+  recentLogs?: LocalModelDiagnosticsLogRef[];
+}
+
 @Injectable({ providedIn: 'root' })
 export class HarnessSourcesService {
   private readonly base = '/api/agents/chat/sources';
@@ -719,6 +748,34 @@ export class HarnessSourcesService {
     reset?: boolean;
   }): Observable<any> {
     return this.http.post(`${this.base}/local-models/config`, body);
+  }
+
+  getLocalModelsDiagnostics(silent = false): Observable<LocalModelDiagnosticsResponse> {
+    return this.http.get<LocalModelDiagnosticsResponse>(
+      `${this.base}/local-models/diagnostics`,
+      this.opts(silent)
+    );
+  }
+
+  updateLocalModelsDiagnostics(body: {
+    dspDiagnostics?: string;
+    dspDiagnosticsLevel?: string;
+    opTiming?: boolean;
+    tritonVerbose?: boolean;
+    debug?: boolean;
+    verbose?: boolean;
+    javacppLoggerDebug?: boolean;
+    reset?: boolean;
+  }): Observable<LocalModelDiagnosticsResponse> {
+    return this.http.post<LocalModelDiagnosticsResponse>(`${this.base}/local-models/diagnostics`, body);
+  }
+
+  buildRawLogUrl(logId: string, download = false, tail = 2000): string {
+    const params = new URLSearchParams({ logId, tail: String(tail) });
+    if (download) {
+      params.set('download', 'true');
+    }
+    return `/api/agents/chat/processes/logs/raw?${params.toString()}`;
   }
 
   stopLocalModel(modelId: string): Observable<any> {

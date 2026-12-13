@@ -122,6 +122,7 @@ describe('UnifiedChat command outcomes', () => {
   let send: jasmine.Spy;
   let fetchSpy: jasmine.Spy;
   let savedStorage: string | null;
+  let savedActive: string | null;
   const agent = { name: 'coder', displayName: 'Coder' } as AgentProvider;
   const event = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
   const response = (events: string) => new Response(new ReadableStream<Uint8Array>({
@@ -135,6 +136,9 @@ describe('UnifiedChat command outcomes', () => {
 
   beforeEach(() => {
     savedStorage = localStorage.getItem('unified_chat_sessions');
+    savedActive = localStorage.getItem('unified_chat_sessions:active');
+    localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
     TestBed.configureTestingModule({
       imports: [HttpClientTestingModule],
       providers: [LocalAgentChatService, {
@@ -168,6 +172,8 @@ describe('UnifiedChat command outcomes', () => {
     (component as any).unsubscribeStreamingSubs();
     if (savedStorage === null) localStorage.removeItem('unified_chat_sessions');
     else localStorage.setItem('unified_chat_sessions', savedStorage);
+    if (savedActive === null) localStorage.removeItem('unified_chat_sessions:active');
+    else localStorage.setItem('unified_chat_sessions:active', savedActive);
   });
 
   it('renders and persists each live turn separately without duplicating terminal text', async () => {
@@ -543,9 +549,13 @@ describe('UnifiedChat session configuration modal', () => {
   let component: UnifiedChatComponent;
   let spies: ReturnType<typeof createMenuTestBed>;
   let savedStorage: string | null;
+  let savedActive: string | null;
 
   beforeEach(async () => {
     savedStorage = localStorage.getItem('unified_chat_sessions');
+    savedActive = localStorage.getItem('unified_chat_sessions:active');
+    localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
     spies = createMenuTestBed();
     await TestBed.configureTestingModule({
       imports: [FormsModule, NoopAnimationsModule, HttpClientTestingModule, MatMenuModule, ChatModelSelectorComponent,
@@ -564,6 +574,8 @@ describe('UnifiedChat session configuration modal', () => {
   afterEach(() => {
     if (savedStorage === null) localStorage.removeItem('unified_chat_sessions');
     else localStorage.setItem('unified_chat_sessions', savedStorage);
+    if (savedActive === null) localStorage.removeItem('unified_chat_sessions:active');
+    else localStorage.setItem('unified_chat_sessions:active', savedActive);
   });
 
   it('places model/vendor dropdowns below the composer and reuses CLI dispatch without consuming a draft', async () => {

@@ -141,6 +141,8 @@ describe('UnifiedChatComponent - Compaction indicator', () => {
   let compactionSubject: Subject<CompactionEvent>;
 
   beforeEach(async () => {
+    localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
     compactionSubject = new Subject<CompactionEvent>();
     const spies = createTestBed(compactionSubject);
 
@@ -154,6 +156,11 @@ describe('UnifiedChatComponent - Compaction indicator', () => {
     fixture = TestBed.createComponent(UnifiedChatComponent);
     component = fixture.componentInstance;
     fixture.detectChanges();
+  });
+
+  afterEach(() => {
+    localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
   });
 
   function pushCompactionMessage(): void {

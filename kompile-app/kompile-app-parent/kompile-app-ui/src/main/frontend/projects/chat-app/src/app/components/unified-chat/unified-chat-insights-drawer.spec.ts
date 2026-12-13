@@ -135,10 +135,13 @@ describe('UnifiedChat session insights drawer', () => {
   /** One pending answer per read, in the order the drawer asked for them. */
   let answers: Subject<SessionInsightsSnapshot>[];
   let savedSessions: string | null;
+  let savedActive: string | null;
 
   beforeEach(async () => {
     savedSessions = localStorage.getItem('unified_chat_sessions');
+    savedActive = localStorage.getItem('unified_chat_sessions:active');
     localStorage.removeItem('unified_chat_sessions');
+    localStorage.removeItem('unified_chat_sessions:active');
     // The drawer opens as it was left; these tests leave it open.
     localStorage.setItem(INSIGHTS_DRAWER_OPEN_KEY, 'true');
     const bed = createInsightsTestBed();
@@ -166,6 +169,8 @@ describe('UnifiedChat session insights drawer', () => {
     localStorage.removeItem(INSIGHTS_DRAWER_OPEN_KEY);
     if (savedSessions === null) localStorage.removeItem('unified_chat_sessions');
     else localStorage.setItem('unified_chat_sessions', savedSessions);
+    if (savedActive === null) localStorage.removeItem('unified_chat_sessions:active');
+    else localStorage.setItem('unified_chat_sessions:active', savedActive);
   });
 
   const text = (element: Element | null | undefined): string => (element?.textContent || '').replace(/\s+/g, ' ').trim();
