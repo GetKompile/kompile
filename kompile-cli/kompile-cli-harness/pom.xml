@@ -255,6 +255,12 @@
                                 <exclude>META-INF/*.RSA</exclude>
                             </excludes>
                         </filter>
+                        <filter>
+                            <artifact>org.eclipse.deeplearning4j:nd4j-common</artifact>
+                            <includes>
+                                <include>org/nd4j/common/io/ResumableDownloader*.class</include>
+                            </includes>
+                        </filter>
                     </filters>
                 </configuration>
                 <executions>

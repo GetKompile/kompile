@@ -90,10 +90,78 @@ def build_cli(name: str, with_chat_jar: bool) -> None:
 
 build_cli("cli", True)
 build_cli("cli-missing-chat", False)
+
+def build_cli_harness(name: str, cli_entries: list[str]) -> None:
+    dist = root / name
+    (dist / "lib").mkdir(parents=True)
+    (dist / "bin").mkdir(parents=True)
+    with zipfile.ZipFile(dist / "lib" / "kompile-chat-harness.jar", "w") as archive:
+        archive.writestr(
+            "META-INF/MANIFEST.MF",
+            "Manifest-Version: 1.0\nStart-Class: ai.kompile.app.chat.harness.HarnessChatApplication\n\n",
+        )
+        archive.writestr("BOOT-INF/classes/example.class", b"class")
+        archive.writestr("BOOT-INF/lib/kompile-app-web-chat-harness-1.jar", b"jar")
+        archive.writestr("BOOT-INF/lib/kompile-app-ui-1-chat.jar", b"jar")
+    with zipfile.ZipFile(dist / "lib" / "kompile-cli.jar", "w") as archive:
+        archive.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nMain-Class: ai.kompile.cli.main.MainCommand\n\n")
+        for entry in cli_entries:
+            archive.writestr(entry, b"" if entry.endswith("/") else b"class")
+    manifest_files = [
+        ".dist-info.json",
+        "lib/kompile-chat-harness.jar",
+        "lib/kompile-cli.jar",
+    ]
+    (dist / ".dist-info.json").write_text(json.dumps({
+        "variant": "cli-harness",
+        "components": {
+            "cli": {"jar": True, "native": False},
+            "chat-harness": {"jar": True, "native": False},
+        },
+    }), encoding="utf-8")
+    (dist / "manifest.sha256").write_text(
+        "".join(f"0  {relative}\n" for relative in manifest_files), encoding="utf-8")
+
+build_cli_harness(
+    "cli-harness-ok",
+    [
+        "org/nd4j/",
+        "org/nd4j/common/",
+        "org/nd4j/common/io/",
+        "org/nd4j/common/io/ResumableDownloader.class",
+        "org/nd4j/common/io/ResumableDownloader$DownloadRequest.class",
+    ],
+)
+build_cli_harness(
+    "cli-harness-heavy-nd4j",
+    [
+        "org/nd4j/",
+        "org/nd4j/common/io/ResumableDownloader.class",
+        "org/nd4j/linalg/factory/Nd4j.class",
+    ],
+)
+build_cli_harness(
+    "cli-harness-other-nd4j-common",
+    [
+        "org/nd4j/",
+        "org/nd4j/common/primitives/Pair.class",
+    ],
+)
 PY
 
 python3 "${VERIFIER}" --dist-root "${TMP_DIR}/full" --variant full --platform linux-x86_64
 python3 "${VERIFIER}" --dist-root "${TMP_DIR}/cli" --variant cli-only --platform linux-x86_64
+python3 "${VERIFIER}" --dist-root "${TMP_DIR}/cli-harness-ok" --variant cli-harness --platform any
+
+if python3 "${VERIFIER}" --dist-root "${TMP_DIR}/cli-harness-heavy-nd4j" --variant cli-harness --platform any; then
+    echo "ERROR: cli-harness dist with Nd4j.class was accepted" >&2
+    exit 1
+fi
+
+if python3 "${VERIFIER}" --dist-root "${TMP_DIR}/cli-harness-other-nd4j-common" --variant cli-harness --platform any; then
+    echo "ERROR: cli-harness dist with non-allowlisted nd4j-common class was accepted" >&2
+    exit 1
+fi
 
 if python3 "${VERIFIER}" --dist-root "${TMP_DIR}/cli-missing-chat" --variant cli-only --platform linux-x86_64; then
     echo "ERROR: cli-only dist without the chat handoff JAR was accepted" >&2

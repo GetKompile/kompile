@@ -82,6 +82,24 @@ CHAT_HARNESS_CONTRACT = {
     "binary": "kompile-chat-harness",
 }
 
+# Pure-JDK resumable HTTP downloader shaded from nd4j-common (zero native/ND4J/JavaCPP
+# classes; maven-shade-plugin includes only ResumableDownloader*.class). Every other
+# org/nd4j/ entry remains forbidden in the slim CLI harness JAR.
+SLIM_CLI_ALLOWED_ND4J_DIRS = frozenset({
+    "org/nd4j/",
+    "org/nd4j/common/",
+    "org/nd4j/common/io/",
+})
+SLIM_CLI_ALLOWED_ND4J_CLASS_PREFIX = "org/nd4j/common/io/ResumableDownloader"
+
+
+def is_allowed_slim_cli_entry(entry: str) -> bool:
+    return (
+        entry in SLIM_CLI_ALLOWED_ND4J_DIRS
+        or entry == f"{SLIM_CLI_ALLOWED_ND4J_CLASS_PREFIX}.class"
+        or entry.startswith(f"{SLIM_CLI_ALLOWED_ND4J_CLASS_PREFIX}$")
+    )
+
 
 def fail(message: str) -> None:
     raise AssertionError(message)
@@ -219,6 +237,8 @@ def verify_dist(dist_root: Path, variant: str, platform: str, require_native: bo
             with zipfile.ZipFile(cli_jar) as archive:
                 for entry in archive.namelist():
                     if entry.startswith(("org/nd4j/", "org/hibernate/", "io/anserini/")):
+                        if is_allowed_slim_cli_entry(entry):
+                            continue
                         fail(f"{cli_jar}: slim CLI harness must not contain heavy entry {entry}")
             required_files.append("lib/kompile-cli.jar")
         if variant in CHAT_JAR_VARIANTS:
