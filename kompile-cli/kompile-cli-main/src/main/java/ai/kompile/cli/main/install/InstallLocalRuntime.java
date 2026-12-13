@@ -23,13 +23,17 @@ import picocli.CommandLine;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
@@ -258,9 +262,9 @@ public class InstallLocalRuntime implements Callable<Integer> {
             System.err.println("Built shaded JAR not found under " + targetDir);
             return 1;
         }
-        Path dest = stageLocalRuntimeJar(shadedJar, targetRoot);
-        recordLocalRuntimeMetadata(targetRoot, effectiveBackend, shadedJar.getFileName().toString(), 1);
-        System.out.println("Built and installed local-runtime companion (" + effectiveBackend + "): " + dest);
+        StagedRuntimeJar staged = stageLocalRuntimeJarWithDigest(shadedJar, targetRoot);
+        recordLocalRuntimeMetadata(targetRoot, effectiveBackend, shadedJar.getFileName().toString(), 1, staged.sha256());
+        System.out.println("Built and installed local-runtime companion (" + effectiveBackend + "): " + staged.path());
         System.out.println("bin/kompile detects it automatically on the next invocation.");
         return 0;
     }
@@ -324,11 +328,15 @@ public class InstallLocalRuntime implements Callable<Integer> {
         NativeBinaryVerifier.verifyArchiveNativeEntries(source, hostPlatform);
 
         int stagedCount;
+        String runtimeJarSha256;
         if (name.endsWith(".jar")) {
-            stageLocalRuntimeJar(source, targetRoot);
+            StagedRuntimeJar staged = stageLocalRuntimeJarWithDigest(source, targetRoot);
             stagedCount = 1;
+            runtimeJarSha256 = staged.sha256();
         } else {
-            stagedCount = extractOverlayZip(source, targetRoot, hostPlatform);
+            OverlayExtractResult extracted = extractOverlayZip(source, targetRoot, hostPlatform);
+            stagedCount = extracted.stagedCount();
+            runtimeJarSha256 = extracted.runtimeJarSha256();
             if (stagedCount == 0) {
                 throw new IOException("Archive did not contain lib/kompile-local-runtime.jar: " + source);
             }
@@ -337,24 +345,35 @@ public class InstallLocalRuntime implements Callable<Integer> {
                 || "auto".equalsIgnoreCase(backendProfile.trim()))
                 ? RemoteInstallProbe.probeLocal(targetRoot).effectiveBackend()
                 : backendProfile.trim();
-        recordLocalRuntimeMetadata(targetRoot, effectiveBackend, source.getFileName().toString(), stagedCount);
+        recordLocalRuntimeMetadata(targetRoot, effectiveBackend, source.getFileName().toString(), stagedCount, runtimeJarSha256);
         return stagedCount;
     }
 
+    private static final int STREAM_COPY_BUFFER_BYTES = 1 << 20;
+
+    private record StagedRuntimeJar(Path path, String sha256) {}
+
+    private record OverlayExtractResult(int stagedCount, String runtimeJarSha256) {}
+
     static Path stageLocalRuntimeJar(Path sourceJar, Path targetRoot) throws IOException {
+        return stageLocalRuntimeJarWithDigest(sourceJar, targetRoot).path();
+    }
+
+    private static StagedRuntimeJar stageLocalRuntimeJarWithDigest(Path sourceJar, Path targetRoot) throws IOException {
         validateJar(sourceJar);
         Path libDir = targetRoot.resolve("lib");
         Files.createDirectories(libDir);
         Path targetJar = libDir.resolve("kompile-local-runtime.jar");
-        atomicCopy(sourceJar, targetJar);
+        String sha256 = atomicCopyWithSha256(sourceJar, targetJar);
         clearBootInfExtracted(libDir);
-        return targetJar;
+        return new StagedRuntimeJar(targetJar, sha256);
     }
 
-    private static int extractOverlayZip(Path zipPath, Path targetRoot, String hostPlatform) throws IOException {
+    private static OverlayExtractResult extractOverlayZip(Path zipPath, Path targetRoot, String hostPlatform) throws IOException {
         Path libDir = targetRoot.resolve("lib");
         Files.createDirectories(libDir);
         int staged = 0;
+        String runtimeJarSha256 = null;
         try (ZipFile zip = new ZipFile(zipPath.toFile())) {
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
@@ -372,10 +391,12 @@ public class InstallLocalRuntime implements Callable<Integer> {
                 }
                 Files.createDirectories(dest.getParent());
                 String destName = dest.getFileName().toString().toLowerCase(Locale.ROOT);
+                boolean isMainRuntimeJar = "kompile-local-runtime.jar".equals(destName);
                 Path tmp = Files.createTempFile(dest.getParent(), dest.getFileName().toString() + ".staging-", ".tmp");
                 try {
+                    String digest;
                     try (InputStream in = zip.getInputStream(entry)) {
-                        Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+                        digest = copyStream(in, tmp, isMainRuntimeJar);
                     }
                     if (destName.endsWith(".jar")) {
                         validateJar(tmp);
@@ -384,6 +405,9 @@ public class InstallLocalRuntime implements Callable<Integer> {
                         NativeBinaryVerifier.verifyNativeFile(tmp, hostPlatform);
                     }
                     atomicMove(tmp, dest);
+                    if (isMainRuntimeJar && digest != null) {
+                        runtimeJarSha256 = digest;
+                    }
                     staged++;
                 } finally {
                     Files.deleteIfExists(tmp);
@@ -393,7 +417,7 @@ public class InstallLocalRuntime implements Callable<Integer> {
         if (staged > 0) {
             clearBootInfExtracted(libDir);
         }
-        return staged;
+        return new OverlayExtractResult(staged, runtimeJarSha256);
     }
 
     private static Path resolveOverlayDestination(String entryName, Path libDir) throws IOException {
@@ -428,6 +452,12 @@ public class InstallLocalRuntime implements Callable<Integer> {
 
     public static void recordLocalRuntimeMetadata(Path targetRoot, String backendProfile,
                                                   String sourceFile, int stagedFiles) {
+        recordLocalRuntimeMetadata(targetRoot, backendProfile, sourceFile, stagedFiles, null);
+    }
+
+    public static void recordLocalRuntimeMetadata(Path targetRoot, String backendProfile,
+                                                  String sourceFile, int stagedFiles,
+                                                  String precomputedSha256) {
         try {
             ObjectNode info = MAPPER.createObjectNode();
             info.put("schemaVersion", 1);
@@ -439,7 +469,9 @@ public class InstallLocalRuntime implements Callable<Integer> {
             }
             info.put("stagedFiles", stagedFiles);
             Path jar = targetRoot.resolve("lib").resolve("kompile-local-runtime.jar");
-            if (Files.isRegularFile(jar)) {
+            if (precomputedSha256 != null && !precomputedSha256.isBlank()) {
+                info.put("sha256", precomputedSha256);
+            } else if (Files.isRegularFile(jar)) {
                 info.put("sha256", ArchiveBlobStore.sha256File(jar));
             }
             Path infoPath = targetRoot.resolve(LOCAL_RUNTIME_INFO_FILE);
@@ -513,14 +545,42 @@ public class InstallLocalRuntime implements Callable<Integer> {
         }
     }
 
-    private static void atomicCopy(Path src, Path dest) throws IOException {
+    private static String atomicCopyWithSha256(Path src, Path dest) throws IOException {
         Path tmp = Files.createTempFile(dest.getParent(), dest.getFileName().toString() + ".staging-", ".jar");
         try {
-            Files.copy(src, tmp, StandardCopyOption.REPLACE_EXISTING);
+            String sha256;
+            try (InputStream in = Files.newInputStream(src)) {
+                sha256 = copyStream(in, tmp, true);
+            }
             atomicMove(tmp, dest);
+            return sha256;
         } finally {
             Files.deleteIfExists(tmp);
         }
+    }
+
+    private static String copyStream(InputStream in, Path dest, boolean computeSha256) throws IOException {
+        MessageDigest digest = null;
+        if (computeSha256) {
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException("SHA-256 unavailable", e);
+            }
+        }
+        byte[] buffer = new byte[STREAM_COPY_BUFFER_BYTES];
+        try (OutputStream out = Files.newOutputStream(dest)) {
+            int read;
+            while ((read = in.read(buffer)) >= 0) {
+                if (read > 0) {
+                    out.write(buffer, 0, read);
+                    if (digest != null) {
+                        digest.update(buffer, 0, read);
+                    }
+                }
+            }
+        }
+        return digest == null ? null : HexFormat.of().formatHex(digest.digest());
     }
 
     private static void atomicMove(Path tmp, Path dest) throws IOException {

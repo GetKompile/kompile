@@ -28,6 +28,7 @@
 #   KOMPILE_ALLOW_SUDO     Set to 1 to allow installing under sudo into root's home
 #   KOMPILE_RUN_DOCTOR     Set to 1 to run 'kompile doctor' after install
 #   KOMPILE_DEV            Set to 1 to enable --dev developer mode
+#   KOMPILE_INSTALL_JOBS   Concurrent part downloads for split archives (default: 4)
 # ──────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -53,11 +54,16 @@ VERBOSE=false
 MODIFY_PATH="${KOMPILE_MODIFY_PATH:-1}"
 RUN_DOCTOR="${KOMPILE_RUN_DOCTOR:-0}"
 DEV_MODE="${KOMPILE_DEV:-0}"
+DOWNLOAD_JOBS="${KOMPILE_INSTALL_JOBS:-4}"
 UPDATE_MODE=false
 FORCE=false
 ARCHIVE_URL=""
 CHECKSUM_URL=""
 TEMP_DIR=""
+RELEASE_ASSETS_CACHE_FILE=""
+RELEASE_ASSET_NAMES=""
+RELEASE_ASSET_NAMES_LOADED=false
+RESOLVE_STARTED=${SECONDS}
 UPDATE_WORK_DIR=""
 UPDATE_MUTATION_STARTED=false
 UPDATE_COMMITTED=false
@@ -83,6 +89,9 @@ cleanup() {
             error "Rollback was incomplete; recovery files were retained at ${UPDATE_WORK_DIR}"
             status=1
         fi
+    fi
+    if [ -n "${RELEASE_ASSETS_CACHE_FILE}" ] && [ -f "${RELEASE_ASSETS_CACHE_FILE}" ]; then
+        rm -f -- "${RELEASE_ASSETS_CACHE_FILE}" 2>/dev/null || true
     fi
     if [ -n "${TEMP_DIR}" ] && [ -d "${TEMP_DIR}" ]; then
         if ! rm -rf -- "${TEMP_DIR}"; then
@@ -491,6 +500,7 @@ resolve_version() {
         latest=$(printf '%s' "${response}" | python3 -c '
 import json, re, sys
 channel = sys.argv[1]
+cache_file = sys.argv[2] if len(sys.argv) > 2 else ""
 try:
     releases = json.load(sys.stdin)
 except Exception:
@@ -509,9 +519,21 @@ for release in releases:
     is_pre = bool(release.get("prerelease")) or ("-" in ver)
     if channel == "stable" and is_pre:
         continue
+    if cache_file:
+        try:
+            assets = [
+                str(a.get("name") or "")
+                for a in (release.get("assets") or [])
+                if isinstance(a, dict) and a.get("name")
+            ]
+            if assets:
+                with open(cache_file, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(assets) + "\n")
+        except Exception:
+            pass
     print(ver)
     sys.exit(0)
-' "${CHANNEL}" 2>/dev/null || true)
+' "${CHANNEL}" "${RELEASE_ASSETS_CACHE_FILE:-}" 2>/dev/null || true)
     else
         latest=$(printf '%s\n' "${response}" | awk -v channel="${CHANNEL}" '
             /"tag_name"[[:space:]]*:/ {
@@ -551,20 +573,116 @@ for release in releases:
     echo "${latest}"
 }
 
+if [ -z "${VERSION}" ] && [ -z "${BASE_URL}" ] && [ -z "${ARCHIVE_URL}" ]; then
+    RELEASE_ASSETS_CACHE_FILE="$(mktemp "${TMPDIR:-/tmp}/kompile-release-assets.XXXXXX" 2>/dev/null || true)"
+fi
 VERSION="$(resolve_version)"
 validate_token "version" "${VERSION}"
 
+# Cache the release asset list from one GitHub API response so candidate probing
+# (auto-backend, -compile vs plain, .zip vs .tar.gz, single vs .parts) runs in
+# memory instead of firing dozens of sequential HTTPS HEAD requests.
+load_release_assets() {
+    [ -z "${BASE_URL}" ] && [ -z "${ARCHIVE_URL}" ] || return 0
+    if [ -n "${RELEASE_ASSETS_CACHE_FILE}" ] && [ -s "${RELEASE_ASSETS_CACHE_FILE}" ]; then
+        RELEASE_ASSET_NAMES="$(cat "${RELEASE_ASSETS_CACHE_FILE}")"
+        RELEASE_ASSET_NAMES_LOADED=true
+        return 0
+    fi
+    local response gh_token api_url names=""
+    gh_token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+    api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/tags/v${VERSION}"
+    if command -v curl &>/dev/null; then
+        if [ -n "${gh_token}" ]; then
+            response=$(curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${gh_token}" \
+                "${api_url}" 2>/dev/null || true)
+        else
+            response=$(curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                "${api_url}" 2>/dev/null || true)
+        fi
+    elif command -v wget &>/dev/null; then
+        if [ -n "${gh_token}" ]; then
+            response=$(wget -qO- \
+                --header="Accept: application/vnd.github+json" \
+                --header="Authorization: Bearer ${gh_token}" \
+                "${api_url}" 2>/dev/null || true)
+        else
+            response=$(wget -qO- \
+                --header="Accept: application/vnd.github+json" \
+                "${api_url}" 2>/dev/null || true)
+        fi
+    else
+        return 0
+    fi
+    [ -n "${response}" ] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+        names=$(printf '%s' "${response}" | python3 -c '
+import json, sys
+try:
+    rel = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if isinstance(rel, dict):
+    for a in rel.get("assets") or []:
+        if isinstance(a, dict) and a.get("name"):
+            print(a["name"])
+' 2>/dev/null || true)
+    else
+        names=$(printf '%s\n' "${response}" | awk '
+            /"assets"[[:space:]]*:/ { in_assets = 1 }
+            in_assets && /"name"[[:space:]]*:/ {
+                line = $0
+                sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", line)
+                sub(/".*/, "", line)
+                if (line != "") print line
+            }
+        ')
+    fi
+    if [ -n "${names}" ]; then
+        RELEASE_ASSET_NAMES="${names}"
+        RELEASE_ASSET_NAMES_LOADED=true
+    fi
+}
+load_release_assets
+
 # ── Download URL ─────────────────────────────────────────────────────────────
 
-# Check whether a URL is reachable (HEAD request, or direct stat for file://).
+# Decode a file:// URI into a local filesystem path (handles %20 and other %XX escapes).
+file_url_to_path() {
+    local raw="${1#file://}"
+    if [[ "${raw}" == *%* ]]; then
+        raw="${raw//\\/\\\\}"
+        printf '%b' "${raw//%/\\x}"
+    else
+        printf '%s' "${raw}"
+    fi
+}
+
+# Check whether a URL is reachable (cached GitHub release asset lookup,
+# direct stat for file://, or HEAD request fallback).
 url_exists() {
     local url="$1"
     case "${url}" in
         file://*)
-            [ -f "${url#file://}" ]
+            [ -f "$(file_url_to_path "${url}")" ]
             return $?
             ;;
     esac
+    if [ "${RELEASE_ASSET_NAMES_LOADED}" = true ]; then
+        local gh_prefix="https://github.com/${GITHUB_REPO}/releases/download/v${VERSION}/"
+        case "${url}" in
+            "${gh_prefix}"*)
+                local asset_name="${url#"${gh_prefix}"}"
+                case $'\n'"${RELEASE_ASSET_NAMES}"$'\n' in
+                    *$'\n'"${asset_name}"$'\n'*) return 0 ;;
+                    *) return 1 ;;
+                esac
+                ;;
+        esac
+    fi
     if command -v curl &>/dev/null; then
         curl -fsSL --head -o /dev/null "${url}" 2>/dev/null
     elif command -v wget &>/dev/null; then
@@ -620,8 +738,11 @@ select_download_url() {
         for extension in "${extensions[@]}"; do
             candidate=$(resolve_download_url "${variant}" "${extension}" "${lane}")
             # An archive of 2 GiB or more is published as <archive>.parts plus pieces.
-            if url_exists "${candidate}" || url_exists "${candidate}.parts"; then
-                printf '%s|%s|%s\n' "${extension}" "${lane}" "${candidate}"
+            if url_exists "${candidate}"; then
+                printf '%s|%s|single|%s\n' "${extension}" "${lane}" "${candidate}"
+                return 0
+            elif url_exists "${candidate}.parts"; then
+                printf '%s|%s|parts|%s\n' "${extension}" "${lane}" "${candidate}"
                 return 0
             fi
         done
@@ -752,11 +873,12 @@ fi
 if [ -z "${VARIANT}" ]; then
     # Auto: install cli-harness by default (fast native binary or portable JVM);
     # fall back to full or cli-only on older releases without cli-harness.
-    if select_download_url cli-harness >/dev/null; then
+    if AUTO_DOWNLOAD_SELECTION=$(select_download_url cli-harness); then
         VARIANT="cli-harness"
-    elif select_download_url full >/dev/null; then
+    elif AUTO_DOWNLOAD_SELECTION=$(select_download_url full); then
         VARIANT="full"
     else
+        AUTO_DOWNLOAD_SELECTION=""
         echo "  (cli-harness/full distribution not published for ${PLATFORM} — installing cli-only;"
         echo "   chat runs from the bundled handoff JAR; server personas unavailable)"
         VARIANT="cli-only"
@@ -774,6 +896,7 @@ if [ -z "${DISTRIBUTION_CLASSIFIER}" ]; then
     fi
 fi
 
+DOWNLOAD_MODE=""
 if [ -n "${ARCHIVE_URL}" ]; then
     DOWNLOAD_URL="${ARCHIVE_URL}"
     ARCHIVE_PATH="${ARCHIVE_URL%%\?*}"
@@ -793,6 +916,8 @@ else
     ARCHIVE_EXT="${DOWNLOAD_SELECTION%%|*}"
     _DL_REST="${DOWNLOAD_SELECTION#*|}"
     SELECTED_LANE="${_DL_REST%%|*}"
+    _DL_REST="${_DL_REST#*|}"
+    DOWNLOAD_MODE="${_DL_REST%%|*}"
     DOWNLOAD_URL="${_DL_REST#*|}"
     ARCHIVE_NAME="kompile-dist-${VERSION}-${VARIANT}-${SELECTED_LANE}.${ARCHIVE_EXT}"
     DISTRIBUTION_CLASSIFIER="${VARIANT}-${SELECTED_LANE}"
@@ -909,22 +1034,58 @@ manifest_path() {
     printf '%s' "${path}"
 }
 
+same_filesystem() {
+    local dev_a="" dev_b=""
+    if stat -c '%d' "$1" >/dev/null 2>&1; then
+        dev_a=$(stat -c '%d' "$1" 2>/dev/null || true)
+        dev_b=$(stat -c '%d' "$2" 2>/dev/null || true)
+    elif stat -f '%d' "$1" >/dev/null 2>&1; then
+        dev_a=$(stat -f '%d' "$1" 2>/dev/null || true)
+        dev_b=$(stat -f '%d' "$2" 2>/dev/null || true)
+    fi
+    [ -n "${dev_a}" ] && [ "${dev_a}" = "${dev_b}" ]
+}
+
+tar_list_gzip() {
+    if command -v pigz &>/dev/null; then
+        pigz -dc "$1" | tar -tf -
+    else
+        tar -tzf "$1"
+    fi
+}
+
+tar_extract_gzip() {
+    local archive="$1" dest="$2"
+    shift 2
+    if command -v pigz &>/dev/null; then
+        pigz -dc "${archive}" | tar -xf - -C "${dest}" "$@"
+    else
+        tar -xzf "${archive}" -C "${dest}" "$@"
+    fi
+}
+
 verify_manifest() {
     local root="$1" manifest="$2" ignore_state="$3"
     local line expected path checked_manifest
     [ -f "${manifest}" ] || { error "Missing internal manifest: ${manifest}"; return 1; }
     checked_manifest=$(mktemp "${TEMP_DIR}/verify-manifest.XXXXXX") || return 1
-    while IFS= read -r line || [ -n "${line}" ]; do
-        expected="${line%% *}"
-        path=$(manifest_path "${line}") || { error "Malformed manifest line: ${line}"; return 1; }
-        safe_relative_path "${path}" || { error "Unsafe manifest path: ${path}"; return 1; }
-        reserved_update_path "${path}" \
-            && { error "Manifest uses an updater-reserved path: ${path}"; return 1; }
-        if [ "${ignore_state}" = true ] && state_owned_path "${path}"; then continue; fi
-        [[ "${expected}" =~ ^[0-9A-Fa-f]{64}$ ]] \
-            || { error "Invalid manifest checksum for ${path}"; rm -f "${checked_manifest}"; return 1; }
-        printf '%s\n' "${line}" >> "${checked_manifest}" || return 1
-    done < "${manifest}"
+    {
+        while IFS= read -r line || [ -n "${line}" ]; do
+            expected="${line%% *}"
+            path="${line#*  }"
+            if [ "${path}" = "${line}" ]; then
+                error "Malformed manifest line: ${line}"
+                return 1
+            fi
+            safe_relative_path "${path}" || { error "Unsafe manifest path: ${path}"; return 1; }
+            reserved_update_path "${path}" \
+                && { error "Manifest uses an updater-reserved path: ${path}"; return 1; }
+            if [ "${ignore_state}" = true ] && state_owned_path "${path}"; then continue; fi
+            [[ "${expected}" =~ ^[0-9A-Fa-f]{64}$ ]] \
+                || { error "Invalid manifest checksum for ${path}"; return 1; }
+            printf '%s\n' "${line}"
+        done < "${manifest}"
+    } > "${checked_manifest}" || { rm -f "${checked_manifest}"; return 1; }
     if command -v sha256sum &>/dev/null; then
         (cd "${root}" && sha256sum -c "${checked_manifest}" >/dev/null) \
             || { error "Manifest checksum validation failed"; rm -f "${checked_manifest}"; return 1; }
@@ -939,23 +1100,45 @@ verify_manifest() {
     rm -f "${checked_manifest}"
 }
 
+verify_promoted_manifest_presence() {
+    local root="$1" manifest="$2" line path target
+    [ -f "${manifest}" ] || { error "Missing internal manifest: ${manifest}"; return 1; }
+    while IFS= read -r line || [ -n "${line}" ]; do
+        path="${line#*  }"
+        if [ "${path}" = "${line}" ]; then
+            error "Malformed manifest line: ${line}"
+            return 1
+        fi
+        target="${root}/${path}"
+        if [ -L "${target}" ] || [ ! -f "${target}" ]; then
+            error "Promoted file missing or invalid after move: ${path}"
+            return 1
+        fi
+    done < "${manifest}"
+}
+
 collect_manifest_paths() {
     local manifest="$1" output="$2" ignore_state="$3" line path
-    : > "${output}"
-    while IFS= read -r line || [ -n "${line}" ]; do
-        path=$(manifest_path "${line}") || { error "Malformed manifest line: ${line}"; return 1; }
-        safe_relative_path "${path}" || { error "Unsafe manifest path: ${path}"; return 1; }
-        reserved_update_path "${path}" \
-            && { error "Manifest uses an updater-reserved path: ${path}"; return 1; }
-        if [ "${ignore_state}" = true ] && state_owned_path "${path}"; then continue; fi
-        printf '%s\n' "${path}" >> "${output}"
-    done < "${manifest}"
+    {
+        while IFS= read -r line || [ -n "${line}" ]; do
+            path="${line#*  }"
+            if [ "${path}" = "${line}" ]; then
+                error "Malformed manifest line: ${line}"
+                return 1
+            fi
+            safe_relative_path "${path}" || { error "Unsafe manifest path: ${path}"; return 1; }
+            reserved_update_path "${path}" \
+                && { error "Manifest uses an updater-reserved path: ${path}"; return 1; }
+            if [ "${ignore_state}" = true ] && state_owned_path "${path}"; then continue; fi
+            printf '%s\n' "${path}"
+        done < "${manifest}"
+    } > "${output}"
 }
 
 validate_archive_entries() {
     local entries_file="${TEMP_DIR}/archive.entries" entry first top=""
     if [ "${ARCHIVE_EXT}" = "tar.gz" ]; then
-        tar -tzf "${TEMP_ARCHIVE}" > "${entries_file}"
+        tar_list_gzip "${TEMP_ARCHIVE}" > "${entries_file}"
     else
         command -v unzip &>/dev/null || { error "unzip is required but not found"; return 1; }
         if [ "${UPDATE_MODE}" = true ]; then
@@ -1026,10 +1209,11 @@ stage_update_archive() {
     stage_dir="${UPDATE_WORK_DIR}/stage"
     mkdir -p "${stage_dir}"
     if [ "${ARCHIVE_EXT}" = "tar.gz" ]; then
-        tar -xzf "${TEMP_ARCHIVE}" -C "${stage_dir}"
+        tar_extract_gzip "${TEMP_ARCHIVE}" "${stage_dir}"
     else
         unzip -q "${TEMP_ARCHIVE}" -d "${stage_dir}"
     fi
+    rm -f -- "${TEMP_ARCHIVE}" 2>/dev/null || true
     STAGED_ROOT="${stage_dir}/${ARCHIVE_TOP_DIR}"
     [ -d "${STAGED_ROOT}" ] || { error "Archive top-level directory is missing"; return 1; }
     validate_staged_distribution "${STAGED_ROOT}"
@@ -1100,7 +1284,8 @@ promote_update_payload() {
         validate_install_target_parent "${path}" || return 1
     done < "${old_paths}"
     while IFS= read -r line || [ -n "${line}" ]; do
-        path=$(manifest_path "${line}") || return 1
+        path="${line#*  }"
+        [ "${path}" != "${line}" ] || return 1
         validate_install_target_parent "${path}" || return 1
     done < "${new_manifest}"
 
@@ -1125,7 +1310,7 @@ promote_update_payload() {
         target="${INSTALL_DIR}/${path}"
         backup="${backup_root}/${path}"
         if [ -e "${target}" ] || [ -L "${target}" ]; then
-            mkdir -p "$(dirname "${backup}")" || return 1
+            mkdir -p "${backup%/*}" || return 1
             printf '%s\n' "${path}" >> "${backed_paths}" || return 1
             mv -- "${target}" "${backup}" || return 1
         fi
@@ -1136,7 +1321,7 @@ promote_update_payload() {
         backup="${backup_root}/${path}"
         if { [ -e "${target}" ] || [ -L "${target}" ]; } \
                 && [ ! -e "${backup}" ] && [ ! -L "${backup}" ]; then
-            mkdir -p "$(dirname "${backup}")" || return 1
+            mkdir -p "${backup%/*}" || return 1
             printf '%s\n' "${path}" >> "${backed_paths}" || return 1
             mv -- "${target}" "${backup}" || return 1
         fi
@@ -1158,7 +1343,7 @@ promote_update_payload() {
             [ "${is_metadata}" = "${metadata_pass}" ] || continue
             source="${STAGED_ROOT}/${path}"
             target="${INSTALL_DIR}/${path}"
-            mkdir -p "$(dirname "${target}")" || return 1
+            mkdir -p "${target%/*}" || return 1
             printf '%s\n' "${path}" >> "${installed_paths}" || return 1
             mv -- "${source}" "${target}" || return 1
             installed_count=$((installed_count + 1))
@@ -1173,12 +1358,13 @@ promote_update_payload() {
     # State-owned files are seeds, not distribution payload. Preserve existing
     # state and install a seed only when the destination is absent.
     while IFS= read -r line || [ -n "${line}" ]; do
-        path=$(manifest_path "${line}") || return 1
+        path="${line#*  }"
+        [ "${path}" != "${line}" ] || return 1
         state_owned_path "${path}" || continue
         source="${STAGED_ROOT}/${path}"
         target="${INSTALL_DIR}/${path}"
         if [ ! -e "${target}" ] && [ ! -L "${target}" ]; then
-            mkdir -p "$(dirname "${target}")" || return 1
+            mkdir -p "${target%/*}" || return 1
             printf '%s\n' "${path}" >> "${installed_paths}" || return 1
             cp -a -- "${source}" "${target}" || return 1
         fi
@@ -1186,15 +1372,24 @@ promote_update_payload() {
 
     # The installed manifest deliberately excludes mutable state seeds.
     local installed_manifest="${INSTALL_DIR}/.manifest.sha256.update.$$"
-    : > "${installed_manifest}" || return 1
-    while IFS= read -r line || [ -n "${line}" ]; do
-        path=$(manifest_path "${line}") || return 1
-        state_owned_path "${path}" || printf '%s\n' "${line}" >> "${installed_manifest}"
-    done < "${new_manifest}"
+    {
+        while IFS= read -r line || [ -n "${line}" ]; do
+            path="${line#*  }"
+            [ "${path}" != "${line}" ] || return 1
+            state_owned_path "${path}" || printf '%s\n' "${line}"
+        done < "${new_manifest}"
+    } > "${installed_manifest}" || return 1
     printf '%s\n' "manifest.sha256" >> "${installed_paths}" || return 1
     mv -- "${installed_manifest}" "${INSTALL_DIR}/manifest.sha256" || return 1
 
-    if ! verify_manifest "${INSTALL_DIR}" "${INSTALL_DIR}/manifest.sha256" false; then
+    # Staged files were already SHA-256 verified before promotion. When STAGED_ROOT
+    # and INSTALL_DIR share a filesystem, every mv above is an atomic inode rename,
+    # so verify regular-file presence without re-hashing gigabytes of payload.
+    if same_filesystem "${STAGED_ROOT}" "${INSTALL_DIR}"; then
+        if ! verify_promoted_manifest_presence "${INSTALL_DIR}" "${INSTALL_DIR}/manifest.sha256"; then
+            return 1
+        fi
+    elif ! verify_manifest "${INSTALL_DIR}" "${INSTALL_DIR}/manifest.sha256" false; then
         return 1
     fi
     if [ -e "${INSTALL_DIR}/lib/.boot-inf-extracted" ]; then
@@ -1253,11 +1448,25 @@ step "Downloading ${ARCHIVE_NAME}"
 # location is not writable.
 TEMP_DIR="$(mktemp -d "${INSTALL_DIR%/}.install.XXXXXX" 2>/dev/null || mktemp -d)"
 TEMP_ARCHIVE="${TEMP_DIR}/${ARCHIVE_NAME}"
+RESOLVE_SECONDS=$((SECONDS - RESOLVE_STARTED))
 DOWNLOAD_STARTED=${SECONDS}
 
-# Fetch one URL into a file, with the progress output the verbosity asks for.
+# Fetch one URL into a file (or '-' for stdout), with the progress output the verbosity asks for.
 download_url() {
     local url="$1" dest="$2"
+    case "${url}" in
+        file://*)
+            local src
+            src="$(file_url_to_path "${url}")"
+            [ -f "${src}" ] || { error "File not found: ${src}"; return 1; }
+            if [ "${dest}" = "-" ]; then
+                cat "${src}"
+            else
+                cp -- "${src}" "${dest}"
+            fi
+            return $?
+            ;;
+    esac
     if command -v curl &>/dev/null; then
         if [ "${VERBOSE}" = true ]; then
             curl -fSL -o "${dest}" "${url}"
@@ -1276,17 +1485,59 @@ download_url() {
     fi
 }
 
+# Quiet fetch used by concurrent part workers so progress bars do not interleave.
+download_url_quiet() {
+    local url="$1" dest="$2"
+    case "${url}" in
+        file://*)
+            local src
+            src="$(file_url_to_path "${url}")"
+            [ -f "${src}" ] || { error "File not found: ${src}"; return 1; }
+            if [ "${dest}" = "-" ]; then
+                cat "${src}"
+            else
+                cp -- "${src}" "${dest}"
+            fi
+            return $?
+            ;;
+    esac
+    if command -v curl &>/dev/null; then
+        curl -fsSL -o "${dest}" "${url}"
+    elif command -v wget &>/dev/null; then
+        wget -q -O "${dest}" "${url}"
+    else
+        error "Neither curl nor wget found. Install one and retry."
+        exit 1
+    fi
+}
+
+HAS_SHA256=false
+if command -v sha256sum &>/dev/null || command -v shasum &>/dev/null; then
+    HAS_SHA256=true
+fi
+DOWNLOADED_SHA256=""
+
 # GitHub rejects a release asset of 2 GiB or more, so an archive that large is
 # published in pieces: <archive>.parts lists "<sha256>  <archive>.part-NNN" in
-# order. Each piece is streamed straight into the archive and hashed on the way,
-# so it is written once and never read back; the joined archive is then checked
-# against <archive>.sha256 below, like any other.
+# order. Remote pieces download concurrently (bounded by KOMPILE_INSTALL_JOBS),
+# each hashed inline as it arrives, and stream in order into TEMP_ARCHIVE while
+# computing the full-archive SHA-256 in the same pass so verification needs no
+# second multi-gigabyte read from disk.
 PARTS_URL="${DOWNLOAD_URL}.parts"
-if ! url_exists "${DOWNLOAD_URL}" && url_exists "${PARTS_URL}"; then
+USE_PARTS=false
+if [ "${DOWNLOAD_MODE:-}" = "parts" ]; then
+    USE_PARTS=true
+elif [ "${DOWNLOAD_MODE:-}" = "single" ]; then
+    USE_PARTS=false
+elif ! url_exists "${DOWNLOAD_URL}" && url_exists "${PARTS_URL}"; then
+    USE_PARTS=true
+fi
+
+if [ "${USE_PARTS}" = true ]; then
     PARTS_FILE="${TEMP_DIR}/${ARCHIVE_NAME}.parts"
     download_url "${PARTS_URL}" "${PARTS_FILE}"
-    : > "${TEMP_ARCHIVE}"
-    PART_COUNT=0
+    PART_SHAS=()
+    PART_NAMES=()
     while read -r PART_SHA PART_NAME; do
         [ -n "${PART_SHA}" ] || continue
         PART_NAME="${PART_NAME#\*}"
@@ -1295,25 +1546,186 @@ if ! url_exists "${DOWNLOAD_URL}" && url_exists "${PARTS_URL}"; then
             error "Invalid entry in ${PARTS_URL}: ${PART_SHA} ${PART_NAME}"
             exit 1
         fi
-        PART_URL="${DOWNLOAD_URL%/*}/${PART_NAME}"
-        info "Downloading ${PART_NAME}"
-        if command -v sha256sum &>/dev/null || command -v shasum &>/dev/null; then
-            PART_ACTUAL=$(download_url "${PART_URL}" - | tee -a "${TEMP_ARCHIVE}" | sha256_stream)
-            if [ "${PART_ACTUAL}" != "${PART_SHA}" ]; then
-                error "Checksum mismatch for ${PART_NAME}! Expected ${PART_SHA}, got ${PART_ACTUAL}"
-                exit 1
-            fi
-        else
-            download_url "${PART_URL}" - >> "${TEMP_ARCHIVE}"
-        fi
-        PART_COUNT=$((PART_COUNT + 1))
+        PART_SHAS+=("${PART_SHA}")
+        PART_NAMES+=("${PART_NAME}")
     done < "${PARTS_FILE}"
+    PART_COUNT=${#PART_NAMES[@]}
     if [ "${PART_COUNT}" -eq 0 ]; then
         error "No parts listed in ${PARTS_URL}"
         exit 1
     fi
+
+    if [[ ! "${DOWNLOAD_JOBS}" =~ ^[0-9]+$ ]] || [ "${DOWNLOAD_JOBS}" -lt 1 ]; then
+        DOWNLOAD_JOBS=4
+    fi
+    USE_PARALLEL_PARTS=false
+    if [ "${PART_COUNT}" -gt 1 ] && [ "${DOWNLOAD_JOBS}" -gt 1 ]; then
+        case "${DOWNLOAD_URL}" in
+            http://*|https://*) USE_PARALLEL_PARTS=true ;;
+            *) [ "${KOMPILE_INSTALL_PARALLEL:-0}" = "1" ] && USE_PARALLEL_PARTS=true ;;
+        esac
+    fi
+
+    PART_BASE_URL="${DOWNLOAD_URL%/*}"
+    ARCHIVE_SHA_FILE="${TEMP_DIR}/${ARCHIVE_NAME}.actual.sha256"
+
+    if [ "${USE_PARALLEL_PARTS}" = true ]; then
+        CONCURRENCY="${DOWNLOAD_JOBS}"
+        if [ "${CONCURRENCY}" -gt "${PART_COUNT}" ]; then
+            CONCURRENCY="${PART_COUNT}"
+        fi
+        info "Downloading ${PART_COUNT} parts in parallel (${CONCURRENCY} concurrent streams)"
+
+        stream_parallel_parts() {
+            local -a worker_pids=()
+            local next_idx=0 idx p_name p_url p_file p_sha_file p_err p_actual pid
+            cleanup_part_workers() {
+                local wpid
+                for wpid in "${worker_pids[@]:-}"; do
+                    [ -n "${wpid}" ] && kill "${wpid}" 2>/dev/null || true
+                done
+            }
+            trap cleanup_part_workers INT TERM
+            launch_part_worker() {
+                local i="$1"
+                local name="${PART_NAMES[$i]}"
+                local url="${PART_BASE_URL}/${name}"
+                local file="${TEMP_DIR}/${name}"
+                local sha_f="${TEMP_DIR}/${name}.sha256"
+                local err_f="${TEMP_DIR}/${name}.err"
+                info "Downloading ${name}" >&4
+                if [ "${HAS_SHA256}" = true ]; then
+                    ( set -o pipefail; download_url_quiet "${url}" - 2>"${err_f}" | tee "${file}" | sha256_stream > "${sha_f}" ) </dev/null >/dev/null &
+                else
+                    download_url_quiet "${url}" "${file}" 2>"${err_f}" </dev/null >/dev/null &
+                fi
+                worker_pids[$i]=$!
+            }
+            while [ "${next_idx}" -lt "${CONCURRENCY}" ]; do
+                launch_part_worker "${next_idx}"
+                next_idx=$((next_idx + 1))
+            done
+            idx=0
+            while [ "${idx}" -lt "${PART_COUNT}" ]; do
+                p_name="${PART_NAMES[$idx]}"
+                p_file="${TEMP_DIR}/${p_name}"
+                p_sha_file="${TEMP_DIR}/${p_name}.sha256"
+                p_err="${TEMP_DIR}/${p_name}.err"
+                pid="${worker_pids[$idx]}"
+                if ! wait "${pid}"; then
+                    worker_pids[$idx]=""
+                    [ -s "${p_err}" ] && cat "${p_err}" >&2 || true
+                    error "Failed to download ${p_name}"
+                    cleanup_part_workers
+                    return 1
+                fi
+                worker_pids[$idx]=""
+                if [ "${HAS_SHA256}" = true ]; then
+                    p_actual="$(cat "${p_sha_file}" 2>/dev/null || true)"
+                    if [ "${p_actual}" != "${PART_SHAS[$idx]}" ]; then
+                        error "Checksum mismatch for ${p_name}! Expected ${PART_SHAS[$idx]}, got ${p_actual}"
+                        cleanup_part_workers
+                        return 1
+                    fi
+                fi
+                if [ "${next_idx}" -lt "${PART_COUNT}" ]; then
+                    launch_part_worker "${next_idx}"
+                    next_idx=$((next_idx + 1))
+                fi
+                cat "${p_file}"
+                rm -f -- "${p_file}" "${p_sha_file}" "${p_err}"
+                idx=$((idx + 1))
+            done
+        }
+
+        exec 4>&1
+        if [ "${HAS_SHA256}" = true ]; then
+            stream_parallel_parts | tee "${TEMP_ARCHIVE}" | sha256_stream > "${ARCHIVE_SHA_FILE}"
+            DOWNLOADED_SHA256="$(cat "${ARCHIVE_SHA_FILE}")"
+            rm -f -- "${ARCHIVE_SHA_FILE}"
+        else
+            stream_parallel_parts > "${TEMP_ARCHIVE}"
+        fi
+        exec 4>&-
+    elif [ "${PART_COUNT}" -eq 1 ]; then
+        PART_NAME="${PART_NAMES[0]}"
+        PART_SHA="${PART_SHAS[0]}"
+        PART_URL="${PART_BASE_URL}/${PART_NAME}"
+        info "Downloading ${PART_NAME}"
+        if [ "${HAS_SHA256}" = true ]; then
+            download_url "${PART_URL}" - | tee "${TEMP_ARCHIVE}" | sha256_stream > "${ARCHIVE_SHA_FILE}"
+            PART_ACTUAL="$(cat "${ARCHIVE_SHA_FILE}")"
+            rm -f -- "${ARCHIVE_SHA_FILE}"
+            if [ "${PART_ACTUAL}" != "${PART_SHA}" ]; then
+                error "Checksum mismatch for ${PART_NAME}! Expected ${PART_SHA}, got ${PART_ACTUAL}"
+                exit 1
+            fi
+            DOWNLOADED_SHA256="${PART_ACTUAL}"
+        else
+            download_url "${PART_URL}" "${TEMP_ARCHIVE}"
+        fi
+    else
+        stream_sequential_parts() {
+            local idx=0 p_name p_sha p_url p_src p_file p_actual
+            while [ "${idx}" -lt "${PART_COUNT}" ]; do
+                p_name="${PART_NAMES[$idx]}"
+                p_sha="${PART_SHAS[$idx]}"
+                p_url="${PART_BASE_URL}/${p_name}"
+                info "Downloading ${p_name}" >&4
+                case "${p_url}" in
+                    file://*)
+                        p_src="$(file_url_to_path "${p_url}")"
+                        if [ ! -f "${p_src}" ]; then
+                            error "Missing part file: ${p_src}"
+                            return 1
+                        fi
+                        if [ "${HAS_SHA256}" = true ]; then
+                            p_actual="$(sha256_file "${p_src}")"
+                            if [ "${p_actual}" != "${p_sha}" ]; then
+                                error "Checksum mismatch for ${p_name}! Expected ${p_sha}, got ${p_actual}"
+                                return 1
+                            fi
+                        fi
+                        cat "${p_src}"
+                        ;;
+                    *)
+                        p_file="${TEMP_DIR}/${p_name}"
+                        if [ "${HAS_SHA256}" = true ]; then
+                            p_actual="$(download_url "${p_url}" - | tee "${p_file}" | sha256_stream)"
+                            if [ "${p_actual}" != "${p_sha}" ]; then
+                                error "Checksum mismatch for ${p_name}! Expected ${p_sha}, got ${p_actual}"
+                                return 1
+                            fi
+                        else
+                            download_url "${p_url}" "${p_file}"
+                        fi
+                        cat "${p_file}"
+                        rm -f -- "${p_file}"
+                        ;;
+                esac
+                idx=$((idx + 1))
+            done
+        }
+
+        exec 4>&1
+        if [ "${HAS_SHA256}" = true ]; then
+            stream_sequential_parts | tee "${TEMP_ARCHIVE}" | sha256_stream > "${ARCHIVE_SHA_FILE}"
+            DOWNLOADED_SHA256="$(cat "${ARCHIVE_SHA_FILE}")"
+            rm -f -- "${ARCHIVE_SHA_FILE}"
+        else
+            stream_sequential_parts > "${TEMP_ARCHIVE}"
+        fi
+        exec 4>&-
+    fi
 else
-    download_url "${DOWNLOAD_URL}" "${TEMP_ARCHIVE}"
+    if [ "${HAS_SHA256}" = true ]; then
+        ARCHIVE_SHA_FILE="${TEMP_DIR}/${ARCHIVE_NAME}.actual.sha256"
+        download_url "${DOWNLOAD_URL}" - | tee "${TEMP_ARCHIVE}" | sha256_stream > "${ARCHIVE_SHA_FILE}"
+        DOWNLOADED_SHA256="$(cat "${ARCHIVE_SHA_FILE}")"
+        rm -f -- "${ARCHIVE_SHA_FILE}"
+    else
+        download_url "${DOWNLOAD_URL}" "${TEMP_ARCHIVE}"
+    fi
 fi
 
 info "Downloaded $(du -h "${TEMP_ARCHIVE}" | cut -f1) to ${TEMP_ARCHIVE}"
@@ -1340,7 +1752,14 @@ if [ -s "${CHECKSUM_FILE}" ]; then
     [[ "${EXPECTED}" =~ ^[0-9A-Fa-f]{64}$ ]] \
         || { error "Invalid checksum sidecar: ${CHECKSUM_URL}"; exit 1; }
     EXPECTED=$(printf '%s' "${EXPECTED}" | tr '[:upper:]' '[:lower:]')
-    if ACTUAL=$(sha256_file "${TEMP_ARCHIVE}"); then
+    if [[ "${DOWNLOADED_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+        ACTUAL="${DOWNLOADED_SHA256}"
+        if [ "${EXPECTED}" != "${ACTUAL}" ]; then
+            error "Checksum mismatch! Expected ${EXPECTED}, got ${ACTUAL}"
+            exit 1
+        fi
+        info "Checksum OK"
+    elif ACTUAL=$(sha256_file "${TEMP_ARCHIVE}"); then
         if [ "${EXPECTED}" != "${ACTUAL}" ]; then
             error "Checksum mismatch! Expected ${EXPECTED}, got ${ACTUAL}"
             exit 1
@@ -1429,11 +1848,13 @@ else
     VERIFY_SECONDS=$((SECONDS - VERIFY_STARTED))
     EXTRACT_STARTED=${SECONDS}
     if [ "${ARCHIVE_EXT}" = "tar.gz" ]; then
-        tar -xzf "${TEMP_ARCHIVE}" -C "${INSTALL_DIR}" --strip-components=1
+        tar_extract_gzip "${TEMP_ARCHIVE}" "${INSTALL_DIR}" --strip-components=1
+        rm -f -- "${TEMP_ARCHIVE}" 2>/dev/null || true
     else
         UNZIP_TEMP="${TEMP_DIR}/unzip"
         mkdir -p "${UNZIP_TEMP}"
         unzip -o -q "${TEMP_ARCHIVE}" -d "${UNZIP_TEMP}"
+        rm -f -- "${TEMP_ARCHIVE}" 2>/dev/null || true
         merge_tree "${UNZIP_TEMP}/${ARCHIVE_TOP_DIR}" "${INSTALL_DIR}"
     fi
     EXTRACT_SECONDS=$((SECONDS - EXTRACT_STARTED))
@@ -1494,12 +1915,13 @@ PY
     fi
     if [ -f "${INSTALL_DIR}/manifest.sha256" ]; then
         FILTERED_MANIFEST="${TEMP_DIR}/installed-manifest.sha256"
-        : > "${FILTERED_MANIFEST}"
-        while IFS= read -r manifest_line || [ -n "${manifest_line}" ]; do
-            managed_path=$(manifest_path "${manifest_line}") || continue
-            state_owned_path "${managed_path}" \
-                || printf '%s\n' "${manifest_line}" >> "${FILTERED_MANIFEST}"
-        done < "${INSTALL_DIR}/manifest.sha256"
+        {
+            while IFS= read -r manifest_line || [ -n "${manifest_line}" ]; do
+                managed_path="${manifest_line#*  }"
+                [ "${managed_path}" != "${manifest_line}" ] || continue
+                state_owned_path "${managed_path}" || printf '%s\n' "${manifest_line}"
+            done < "${INSTALL_DIR}/manifest.sha256"
+        } > "${FILTERED_MANIFEST}"
         mv -- "${FILTERED_MANIFEST}" "${INSTALL_DIR}/manifest.sha256"
     fi
 fi
@@ -1541,7 +1963,7 @@ fi
 step "Installation complete!"
 echo ""
 info "Installed to: ${INSTALL_DIR}"
-info "Time:         download ${DOWNLOAD_SECONDS}s, verify ${VERIFY_SECONDS}s, extract ${EXTRACT_SECONDS}s"
+info "Time:         download ${DOWNLOAD_SECONDS}s, verify ${VERIFY_SECONDS}s, extract ${EXTRACT_SECONDS}s (resolve ${RESOLVE_SECONDS}s)"
 if [ -d "${INSTALL_DIR}/bin" ]; then
     info "Binaries:     ${INSTALL_DIR}/bin/"
     ls "${INSTALL_DIR}/bin/" 2>/dev/null | while read -r f; do

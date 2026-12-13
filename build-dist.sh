@@ -2420,6 +2420,13 @@ from pathlib import Path
 
 root, name, output = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
 source = root / name
+# Store already-compressed archives/JARs without re-deflating them: avoids
+# burning minutes of single-threaded zlib CPU during packaging and 30-60s of
+# single-threaded inflate during `kompile install` with virtually identical size.
+stored_suffixes = {
+    ".jar", ".zip", ".gz", ".tgz", ".xz", ".bz2", ".zst", ".7z",
+    ".png", ".jpg", ".jpeg", ".webp", ".woff2",
+}
 with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
     for current, directories, files in os.walk(source):
         directories.sort()
@@ -2429,7 +2436,12 @@ with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=T
             archive.writestr(relative.as_posix().rstrip("/") + "/", b"")
         for file_name in files:
             path = Path(current) / file_name
-            archive.write(path, path.relative_to(root).as_posix())
+            compress_type = (
+                zipfile.ZIP_STORED
+                if path.suffix.lower() in stored_suffixes
+                else zipfile.ZIP_DEFLATED
+            )
+            archive.write(path, path.relative_to(root).as_posix(), compress_type=compress_type)
 PY
     printf '%s  %s\n' "$(checksum_value "${ZIP_ARCHIVE}")" "$(basename "${ZIP_ARCHIVE}")" > "${ZIP_ARCHIVE}.sha256"
 fi
@@ -2439,7 +2451,11 @@ if [ "${ARCHIVE_FORMAT}" != zip ]; then
         # passing a C:\\... archive path directly makes tar treat the drive colon
         # as a remote-host separator ("Cannot connect to C").
         cd "${OUTPUT_DIR}"
-        tar -czf "$(basename "${TAR_ARCHIVE}")" "${DIST_NAME}/"
+        if command -v pigz >/dev/null 2>&1; then
+            tar --use-compress-program=pigz -cf "$(basename "${TAR_ARCHIVE}")" "${DIST_NAME}/"
+        else
+            tar -czf "$(basename "${TAR_ARCHIVE}")" "${DIST_NAME}/"
+        fi
     )
     printf '%s  %s\n' "$(checksum_value "${TAR_ARCHIVE}")" "$(basename "${TAR_ARCHIVE}")" > "${TAR_ARCHIVE}.sha256"
 fi

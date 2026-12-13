@@ -4341,6 +4341,16 @@ class CliHarnessDistributionTest(unittest.TestCase):
                 prefix = "kompile-dist-0.1.0-SNAPSHOT-local-runtime-linux-x86_64/"
                 self.assertIn(prefix + "lib/kompile-local-runtime.jar", names)
                 self.assertNotIn(prefix + "bin/kompile", names)
+                # Pre-compressed JARs must be stored uncompressed inside the outer ZIP
+                # so packaging and extraction avoid redundant single-threaded deflate/inflate.
+                self.assertEqual(
+                    zipfile.ZIP_STORED,
+                    zf.getinfo(prefix + "lib/kompile-local-runtime.jar").compress_type,
+                )
+                self.assertEqual(
+                    zipfile.ZIP_DEFLATED,
+                    zf.getinfo(prefix + ".dist-info.json").compress_type,
+                )
 
             # 3. An archive of 2 GiB or more is released as <archive>.parts plus
             # pieces, which install.sh joins and checks. Split the overlay the way
@@ -4365,10 +4375,12 @@ class CliHarnessDistributionTest(unittest.TestCase):
             home = pathlib.Path(tmp) / "home"
             home.mkdir()
 
-            def run_installer(*arguments, path_prefix=None, typed=None):
+            def run_installer(*arguments, path_prefix=None, typed=None, extra_env=None):
                 env = dict(os.environ, HOME=str(home))
                 if path_prefix is not None:
                     env["PATH"] = f"{path_prefix}{os.pathsep}{env['PATH']}"
+                if extra_env:
+                    env.update(extra_env)
                 command = [
                     "bash", str(REPOSITORY / "install.sh"), *arguments,
                     "--version", "0.1.0-SNAPSHOT",
@@ -4451,13 +4463,89 @@ class CliHarnessDistributionTest(unittest.TestCase):
                 path_prefix=amd_bin, typed=b"2\n")
             self.assertIn("Selected backend: vulkan", asked.stdout)
 
-            # A piece that does not match its listed digest stops the install.
+            # Parallel .parts download path streams all parts concurrently, verifies
+            # per-part and full-archive digests inline, and leaves no workspace behind.
+            parallel_overlay = run_installer(
+                "--variant", "local-runtime", "--backend-profile", "cpu", "--url", mirror.as_uri(),
+                extra_env={"KOMPILE_INSTALL_PARALLEL": "1", "KOMPILE_INSTALL_JOBS": "3"})
+            parallel_output = parallel_overlay.stdout + parallel_overlay.stderr
+            self.assertEqual(0, parallel_overlay.returncode, parallel_output)
+            self.assertIn("in parallel", parallel_output)
+            self.assertIn(f"{rt_zip.name}.part-002", parallel_output)
+            self.assertEqual([], sorted(p.name for p in install.parent.glob("install.install.*")))
+
+            # Cached GitHub Releases API asset lookup resolves auto-backend lanes in
+            # memory without firing any curl --head probes.
+            gh_bin = pathlib.Path(tmp) / "gh-bin"
+            gh_bin.mkdir()
+            curl_log = pathlib.Path(tmp) / "curl.log"
+            fake_curl = gh_bin / "curl"
+            fake_curl.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> '{curl_log}'\n"
+                "out=\"\"\n"
+                "url=\"\"\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  case \"$1\" in\n"
+                "    -o) out=\"$2\"; shift 2 ;;\n"
+                "    -H) shift 2 ;;\n"
+                "    --head) exit 99 ;;\n"
+                "    -*) shift ;;\n"
+                "    *) url=\"$1\"; shift ;;\n"
+                "  esac\n"
+                "done\n"
+                "case \"${url}\" in\n"
+                "  https://api.github.com/repos/*/releases/tags/v0.1.0-SNAPSHOT)\n"
+                f"    printf '{{\"tag_name\":\"v0.1.0-SNAPSHOT\",\"assets\":[{{\"name\":\"{rt_zip.name}.parts\"}},{{\"name\":\"{rt_zip.name}.sha256\"}}]}}'\n"
+                "    exit 0 ;;\n"
+                "  https://github.com/*/releases/download/v0.1.0-SNAPSHOT/*)\n"
+                "    asset=\"${url##*/}\"\n"
+                f"    src='{mirror}'/\"${{asset}}\"\n"
+                "    if [ \"${out}\" = \"-\" ] || [ -z \"${out}\" ]; then cat \"${src}\"; else cp \"${src}\" \"${out}\"; fi\n"
+                "    exit 0 ;;\n"
+                "esac\n"
+                "exit 22\n",
+                encoding="utf-8",
+            )
+            fake_curl.chmod(0o755)
+            # Reuse the NVIDIA stub so auto-backend checks cuda-12.9, cuda-12.6, vulkan, cpu.
+            shutil.copy2(stub, gh_bin / "nvidia-smi")
+            gh_install = pathlib.Path(tmp) / "gh-install"
+            gh_res = subprocess.run(
+                [
+                    "bash", str(REPOSITORY / "install.sh"),
+                    "--variant", "local-runtime",
+                    "--version", "0.1.0-SNAPSHOT",
+                    "--dir", str(gh_install),
+                    "--no-modify-path",
+                ],
+                capture_output=True,
+                text=True,
+                env=dict(os.environ, HOME=str(home), PATH=f"{gh_bin}{os.pathsep}{os.environ['PATH']}"),
+            )
+            gh_out = gh_res.stdout + gh_res.stderr
+            self.assertEqual(0, gh_res.returncode, gh_out)
+            self.assertIn("Selected backend: cpu", gh_out)
+            self.assertIn("in parallel", gh_out)
+            logged_calls = curl_log.read_text(encoding="utf-8")
+            self.assertNotIn("--head", logged_calls)
+            self.assertIn("/releases/tags/v0.1.0-SNAPSHOT", logged_calls)
+            self.assertTrue((gh_install / "lib" / "kompile-local-runtime.jar").is_file())
+
+            # A piece that does not match its listed digest stops the install (both sequential and parallel).
             (mirror / f"{rt_zip.name}.part-001").write_bytes(b"corrupt")
             broken = run_installer(
                 "--variant", "local-runtime", "--backend-profile", "cpu", "--url", mirror.as_uri())
             self.assertNotEqual(0, broken.returncode, broken.stdout + broken.stderr)
             self.assertIn(
                 f"Checksum mismatch for {rt_zip.name}.part-001", broken.stdout + broken.stderr)
+            broken_parallel = run_installer(
+                "--variant", "local-runtime", "--backend-profile", "cpu", "--url", mirror.as_uri(),
+                extra_env={"KOMPILE_INSTALL_PARALLEL": "1", "KOMPILE_INSTALL_JOBS": "3"})
+            self.assertNotEqual(0, broken_parallel.returncode, broken_parallel.stdout + broken_parallel.stderr)
+            self.assertIn(
+                f"Checksum mismatch for {rt_zip.name}.part-001",
+                broken_parallel.stdout + broken_parallel.stderr)
 
     def test_release_workflows_and_install_sh_expose_cli_harness(self):
         java_wf = (REPOSITORY / ".github" / "workflows" / "build-java-distributions.yml").read_text(encoding="utf-8")
