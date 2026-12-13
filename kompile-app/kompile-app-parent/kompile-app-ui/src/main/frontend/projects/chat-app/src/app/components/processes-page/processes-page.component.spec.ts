@@ -6,7 +6,8 @@
  */
 import { TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
-import { of } from 'rxjs';
+import { ActivatedRoute, convertToParamMap } from '@angular/router';
+import { BehaviorSubject, of } from 'rxjs';
 import { ProcessesPageComponent } from './processes-page.component';
 import { HarnessProcessesService } from './processes-page.service';
 
@@ -326,5 +327,32 @@ describe('ProcessesPageComponent', () => {
     expect(comp.browserLogContent?.output).toContain('KERNEL_FAILURE (50)');
     expect(comp.rawBrowserLogUrl(comp.selectedBrowserLogId, false))
       .toContain('/api/agents/chat/processes/logs/raw?logId=peer%3Aspark%2Fsubprocess%3Amodel-serving%2Frun-77.log');
+  });
+
+  it('opens directly on Process Logs tab when routed via /logs or queryParamMap peer/tab', async () => {
+    const queryParams$ = new BehaviorSubject(convertToParamMap({ peer: 'spark' }));
+    TestBed.overrideProvider(ActivatedRoute, {
+      useValue: {
+        snapshot: { data: { initialTab: 'logs' } },
+        queryParamMap: queryParams$.asObservable()
+      }
+    });
+
+    const fixture = TestBed.createComponent(ProcessesPageComponent);
+    const comp = fixture.componentInstance;
+    comp.autoRefresh = false;
+    fixture.detectChanges();
+
+    expect(comp.selectedTabIndex).toBe(4);
+    expect(comp.logPeer).toBe('spark');
+    expect(serviceSpy.listLogs).toHaveBeenCalledWith(jasmine.objectContaining({
+      peer: 'spark'
+    }));
+
+    queryParams$.next(convertToParamMap({ peer: 'gpu-box' }));
+    expect(comp.logPeer).toBe('gpu-box');
+    expect(serviceSpy.listLogs).toHaveBeenCalledWith(jasmine.objectContaining({
+      peer: 'gpu-box'
+    }));
   });
 });

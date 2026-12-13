@@ -52,6 +52,7 @@ export const routes: Routes = [
   { path: 'project',     component: ProjectPageComponent,  canActivate: [productChatRouteGuard], title: 'Kompile Chat — Project' },
   { path: 'insights',    component: InsightsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Insights' },
   { path: 'processes',   component: ProcessesPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Processes & Subagents' },
+  { path: 'logs',        component: ProcessesPageComponent, canActivate: [productChatRouteGuard], data: { initialTab: 'logs' }, title: 'Kompile Chat — Logs' },
   { path: 'sources',      component: SourcesPageComponent,      canActivate: [productChatRouteGuard], title: 'Kompile Chat — Sources & Peers' },
   { path: 'integrations', component: IntegrationsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Integrations' },
   { path: 'channels',     component: ChannelsPageComponent,     canActivate: [productChatRouteGuard], title: 'Kompile Chat — Channels' },

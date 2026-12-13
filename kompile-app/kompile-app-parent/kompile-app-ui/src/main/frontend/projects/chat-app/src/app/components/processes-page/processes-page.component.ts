@@ -8,8 +8,10 @@
  * http://www.apache.org/licenses/LICENSE-2.0
  */
 import { CommonModule } from '@angular/common';
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { ActivatedRoute } from '@angular/router';
+import { Subscription } from 'rxjs';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatCheckboxModule } from '@angular/material/checkbox';
@@ -171,37 +173,76 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
   subWorkerResumeGraceSeconds = 0;
   subRoutesError = '';
 
+  private routeQuerySub?: Subscription;
+
   constructor(
     private readonly service: HarnessProcessesService,
-    private readonly snackBar: MatSnackBar
+    private readonly snackBar: MatSnackBar,
+    @Optional() private readonly route?: ActivatedRoute
   ) {}
 
   ngOnInit(): void {
     this.applyInitialUrlQuery();
     this.refreshAll();
     this.configurePolling();
-    if (this.selectedTabIndex === 4) {
+    if (this.route?.queryParamMap) {
+      let initialEmission = true;
+      this.routeQuerySub = this.route.queryParamMap.subscribe(q => {
+        const shouldReloadLogs = this.applyQueryParams(
+          q.get('tab'),
+          q.get('peer'),
+          this.route?.snapshot?.data?.['initialTab']
+        );
+        if (shouldReloadLogs && (!initialEmission || this.selectedTabIndex === 4)) {
+          this.loadBrowserLogs(true);
+        } else if (initialEmission && this.selectedTabIndex === 4) {
+          this.loadBrowserLogs(true);
+        }
+        initialEmission = false;
+      });
+    } else if (this.selectedTabIndex === 4) {
       this.loadBrowserLogs(true);
     }
   }
 
   private applyInitialUrlQuery(): void {
     try {
-      const params = new URLSearchParams(window.location.search || '');
-      const tab = (params.get('tab') || '').trim().toLowerCase();
-      const peer = (params.get('peer') || '').trim();
-      if (peer) {
-        this.logPeer = peer;
-        this.selectedTabIndex = 4;
-      } else if (tab === 'logs') {
-        this.selectedTabIndex = 4;
-      }
+      const hash = window.location.hash || '';
+      const hashQueryIdx = hash.indexOf('?');
+      const hashParams = hashQueryIdx >= 0 ? new URLSearchParams(hash.slice(hashQueryIdx + 1)) : null;
+      const searchParams = new URLSearchParams(window.location.search || '');
+      const hashRoute = (hashQueryIdx >= 0 ? hash.slice(0, hashQueryIdx) : hash).replace(/^#\/?/, '').toLowerCase();
+      const tab = hashParams?.get('tab') || searchParams.get('tab') || (hashRoute === 'logs' ? 'logs' : '');
+      const peer = hashParams?.get('peer') || searchParams.get('peer') || '';
+      this.applyQueryParams(tab, peer, this.route?.snapshot?.data?.['initialTab']);
     } catch {
       // Ignore query parsing failures in non-browser test runners.
     }
   }
 
+  private applyQueryParams(
+    rawTab: string | null | undefined,
+    rawPeer: string | null | undefined,
+    initialTabData?: string | null
+  ): boolean {
+    const tab = (rawTab || initialTabData || '').trim().toLowerCase();
+    const peer = (rawPeer || '').trim();
+    if (peer) {
+      const changed = this.logPeer !== peer || this.selectedTabIndex !== 4;
+      this.logPeer = peer;
+      this.selectedTabIndex = 4;
+      return changed;
+    }
+    if (tab === 'logs') {
+      const changed = this.selectedTabIndex !== 4;
+      this.selectedTabIndex = 4;
+      return changed;
+    }
+    return false;
+  }
+
   ngOnDestroy(): void {
+    this.routeQuerySub?.unsubscribe();
     this.stopPolling();
   }
 

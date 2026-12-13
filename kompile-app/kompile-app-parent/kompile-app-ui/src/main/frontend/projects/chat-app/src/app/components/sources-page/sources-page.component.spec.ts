@@ -558,6 +558,8 @@ describe('SourcesPageComponent', () => {
     expect(component.localDiagnosticsSummary).toBe('Off (default)');
     expect(component.rawLogUrl('subprocess:model-serving-8095.log', false))
       .toContain('/api/agents/chat/processes/logs/raw?logId=subprocess%3Amodel-serving-8095.log');
+    expect(component.peerLogsUrl()).toBe('#/logs');
+    expect(component.peerLogsUrl('spark')).toBe('#/logs?peer=spark');
 
     component.applyDspDiagnosticPreset('GRAPH_REPLAY,SEGMENT');
     component.localDiagTritonVerbose = true;

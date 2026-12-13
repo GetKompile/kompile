@@ -961,7 +961,7 @@
               </p>
             </div>
             <div class="row-actions">
-              <a mat-stroked-button href="/processes?tab=logs" data-testid="local-runtime-all-logs-link"
+              <a mat-stroked-button href="#/logs" data-testid="local-runtime-all-logs-link"
                  title="Open Process & Subprocess Logs browser (local and paired peers)">
                 <mat-icon>article</mat-icon> All Logs
               </a>
@@ -1011,7 +1011,7 @@
             </div>
             <div *ngIf="localDiagRecentLogs.length === 0" class="muted small" data-testid="local-diag-no-logs">
               No local model-serving or harness logs found yet under <code>~/.kompile/logs/</code>.
-              Start a local model or open <a href="/processes">Processes &amp; Logs</a> to browse all managed logs.
+              Start a local model or open <a href="#/logs">Logs</a> to browse all managed logs.
             </div>
           </div>
 
