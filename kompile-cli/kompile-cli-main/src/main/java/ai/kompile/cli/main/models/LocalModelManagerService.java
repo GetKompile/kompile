@@ -179,12 +179,23 @@ public final class LocalModelManagerService {
         out.put("installedCount", listResp.path("count").asInt(0));
         out.put("pipelinesCacheDir", defaultPipelinesCacheDir().toString());
         out.set("runtimeConfig", LocalModelRuntimeConfig.load(normHome).toJson());
+        String configuredDiagSig = LocalModelDiagnosticsConfig.load(normHome).signature();
+        out.put("configuredDiagnosticsSignature", configuredDiagSig);
+        boolean anyDiagDrift = false;
         ArrayNode serversNode = out.putArray("runningServers");
         for (RunningServer srv : activeServers) {
             ObjectNode srvNode = serverToJson(srv);
+            String activeDiagSig = extractDiagnosticsSignature(srv.runtimeSignature());
+            boolean diagDrift = !configuredDiagSig.equals(activeDiagSig);
+            if (diagDrift) {
+                anyDiagDrift = true;
+            }
+            srvNode.put("activeDiagnosticsSignature", activeDiagSig);
+            srvNode.put("diagnosticsDrift", diagDrift);
             attachLiveRuntimeEnvelope(srvNode, srv.baseUrl());
             serversNode.add(srvNode);
         }
+        out.put("hasDiagnosticsDrift", anyDiagDrift);
         return out;
     }
 
@@ -281,6 +292,7 @@ public final class LocalModelManagerService {
         ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.KompileStatusMetadata stagingStatus =
                 ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.probeKompileStatus(stagingUrl).orElse(null);
         LocalModelRuntimeConfig runtimeConfig = LocalModelRuntimeConfig.load(normHome);
+        String configuredDiagSig = LocalModelDiagnosticsConfig.load(normHome).signature();
         for (ObjectNode node : byIdLower.values()) {
             String modelId = node.path("id").asText("");
             String idLower = modelId.toLowerCase(Locale.ROOT);
@@ -290,6 +302,9 @@ public final class LocalModelManagerService {
                 node.put("servingUrl", srv.baseUrl());
                 node.put("servingPid", srv.pid());
                 node.put("servingMode", srv.mode());
+                String activeDiagSig = extractDiagnosticsSignature(srv.runtimeSignature());
+                node.put("activeDiagnosticsSignature", activeDiagSig);
+                node.put("diagnosticsDrift", !configuredDiagSig.equals(activeDiagSig));
                 if (srv.logFile() != null && !srv.logFile().isBlank()) {
                     node.put("logFile", srv.logFile());
                     String logId = LocalModelDiagnosticsConfig.scopedLogId(Path.of(srv.logFile()), normHome);
@@ -300,6 +315,7 @@ public final class LocalModelManagerService {
                 attachLiveRuntimeEnvelope(node, srv.baseUrl());
             } else {
                 node.put("serving", false);
+                node.put("diagnosticsDrift", false);
             }
             LocalModelRuntimeConfig.RuntimeOverrides overrides = runtimeConfig.resolveForModel(modelId);
             node.set("runtimeOverrides", overrides.toJson());
@@ -671,6 +687,69 @@ public final class LocalModelManagerService {
         } catch (Exception e) {
             throw new IOException("Failed to stop local model server: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Extracts the diagnostics signature segment (e.g. {@code diag=off}) from a stored
+     * {@link RunningServer#runtimeSignature()}, stripping any trailing artifact stamp ({@code ,rt=...}).
+     */
+    public static String extractDiagnosticsSignature(String runtimeSignature) {
+        if (runtimeSignature == null || runtimeSignature.isBlank()) {
+            return "";
+        }
+        int semi = runtimeSignature.indexOf(';');
+        if (semi < 0 || semi + 1 >= runtimeSignature.length()) {
+            return "";
+        }
+        String rest = runtimeSignature.substring(semi + 1);
+        int rtIdx = rest.indexOf(",rt=");
+        return (rtIdx >= 0 ? rest.substring(0, rtIdx) : rest).trim();
+    }
+
+    /**
+     * Restarts one running local model server (when {@code modelId} is provided) or all running
+     * local model servers (when {@code modelId} is null/blank) so they pick up the current
+     * diagnostics/logging and runtime configuration immediately.
+     */
+    public static ObjectNode restartServers(Path kompileHome,
+                                            Path installRoot,
+                                            String modelId,
+                                            int timeoutSeconds) throws Exception {
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        Path normInstall = SafePaths.resolveTrustedPrefix(installRoot);
+        String target = modelId == null ? "" : modelId.trim();
+        List<RunningServer> active = loadAndPruneServers(normHome);
+        List<RunningServer> toRestart = new ArrayList<>();
+        for (RunningServer srv : active) {
+            if (target.isEmpty() || modelMatches(srv, target)) {
+                toRestart.add(srv);
+            }
+        }
+        LocalServingRuntimePool.evictResidentRuntimes();
+        ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
+        ArrayNode restartedNode = out.putArray("restarted");
+        if (toRestart.isEmpty()) {
+            out.put("restartedCount", 0);
+            out.put("message", target.isEmpty()
+                    ? "No running local model servers to restart."
+                    : "No running local model server found for '" + target + "'.");
+            return out;
+        }
+        for (RunningServer srv : toRestart) {
+            stopServer(normHome, srv.modelId());
+            boolean viaStaging = "staging".equalsIgnoreCase(srv.mode());
+            Integer port = srv.port() > 0 ? srv.port() : null;
+            ObjectNode started = startServer(
+                    normHome, normInstall, srv.modelId(), srv.host(), port, viaStaging,
+                    Math.max(30, timeoutSeconds), null, null, null);
+            restartedNode.add(started.path("server"));
+        }
+        out.put("restartedCount", restartedNode.size());
+        out.put("message", restartedNode.size() == 1
+                ? "Restarted local model server '" + toRestart.get(0).modelId() + "' with current logging & runtime settings."
+                : "Restarted " + restartedNode.size() + " local model server(s) with current logging & runtime settings.");
+        return out;
     }
 
     /** Deletes a cached HuggingFace model directory from {@code ~/.cache/kompile/models/pipelines}. */

@@ -154,6 +154,7 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 }
                 case "config", "sizing" -> handleConfig(home);
                 case "diagnostics", "diag" -> handleDiagnostics(home);
+                case "restart" -> LocalModelManagerService.restartServers(home, installRoot, target, timeoutSeconds);
                 case "stop" -> {
                     if (target == null || target.isBlank()) {
                         throw new IllegalArgumentException("Usage: kompile local-models stop <model-id>");
@@ -293,6 +294,20 @@ public final class LocalModelsCommand implements Callable<Integer> {
         out.put("configFile", LocalModelDiagnosticsConfig.configFile(home).toString());
         out.set("diagnostics", updated.toJson());
         out.set("recentLogs", LocalModelDiagnosticsConfig.recentLogReferences(home));
+        String configuredSig = updated.signature();
+        out.put("configuredDiagnosticsSignature", configuredSig);
+        var staleServers = out.putArray("staleRunningServers");
+        for (LocalModelManagerService.RunningServer srv : LocalModelManagerService.activeRunningServers(home)) {
+            String activeSig = LocalModelManagerService.extractDiagnosticsSignature(srv.runtimeSignature());
+            if (!configuredSig.equals(activeSig)) {
+                var item = staleServers.addObject();
+                item.put("modelId", srv.modelId());
+                item.put("pid", srv.pid());
+                item.put("baseUrl", srv.baseUrl());
+                item.put("activeDiagnosticsSignature", activeSig);
+            }
+        }
+        out.put("hasDiagnosticsDrift", !staleServers.isEmpty());
         out.put("message", hasMutation
                 ? "Updated ND4J/DSP diagnostics (" + updated.signature() + ")"
                         + (recycled > 0 ? " and recycled " + recycled + " running server(s)." : ".")

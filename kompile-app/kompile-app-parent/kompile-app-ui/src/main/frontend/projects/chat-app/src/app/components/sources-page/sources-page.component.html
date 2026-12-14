@@ -993,6 +993,25 @@
                 Logging: {{ localDiagnosticsSummary }}
               </span>
             </div>
+            <div *ngIf="staleLoggingServers.length > 0"
+                 class="row-title"
+                 style="justify-content: space-between; gap: 8px; margin: 6px 0 8px; padding: 6px 10px; border-radius: 4px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45);"
+                 data-testid="local-diagnostics-drift-banner">
+              <span class="small">
+                <strong>Restart required:</strong>
+                {{ staleLoggingServers.length === 1
+                    ? 'Running server ' + staleLoggingServers[0].modelId + ' is using older logging settings.'
+                    : staleLoggingServers.length + ' running servers are using older logging settings.' }}
+              </span>
+              <button mat-flat-button color="warn" type="button"
+                      (click)="restartLocalModels()"
+                      [disabled]="!!localModelBusyId"
+                      data-testid="restart-stale-local-models-btn"
+                      style="min-width: auto; line-height: 26px; height: 26px; padding: 0 10px; font-size: 12px;">
+                <mat-icon style="font-size: 15px; width: 15px; height: 15px; margin-right: 4px;">restart_alt</mat-icon>
+                {{ localModelBusyId === '__all__' ? 'Restarting…' : 'Restart Server(s)' }}
+              </button>
+            </div>
             <div *ngIf="localDiagRecentLogs.length > 0" data-testid="local-diag-recent-logs">
               <div *ngFor="let logRef of localDiagRecentLogs" class="row-title" style="gap: 8px; margin-bottom: 4px; flex-wrap: wrap;">
                 <span class="small">{{ logRef.label }}</span>
@@ -1213,6 +1232,11 @@
                   <strong>{{ m.id }}</strong>
                   <span class="badge">{{ m.source }}</span>
                   <span class="badge ok-badge" *ngIf="m.serving">running</span>
+                  <span class="badge warn-badge" *ngIf="m.serving && m.diagnosticsDrift"
+                        data-testid="local-model-logging-stale-badge"
+                        title="This running server was launched with different diagnostics/logging settings than currently saved">
+                    logging stale
+                  </span>
                   <span class="badge muted-badge" *ngIf="m.staged">staged</span>
                   <span class="badge muted-badge" *ngIf="m.declaredContextLength || m.contextWindow">
                     ctx {{ formatTokenCount(m.declaredContextLength || m.contextWindow) }}
@@ -1246,6 +1270,12 @@
                    title="Open raw server log in a new browser tab">
                   <mat-icon>open_in_new</mat-icon> Log
                 </a>
+                <button *ngIf="m.serving" mat-stroked-button color="primary" type="button"
+                        (click)="restartLocalModels(m.id)" [disabled]="!!localModelBusyId"
+                        data-testid="restart-local-model-btn"
+                        title="Restart server to apply current logging and runtime settings">
+                  <mat-icon>restart_alt</mat-icon> {{ localModelBusyId === m.id ? 'Restarting…' : 'Restart' }}
+                </button>
                 <button *ngIf="m.serving" mat-stroked-button color="warn" type="button"
                         (click)="stopLocalModel(m.id)" [disabled]="!!localModelBusyId">
                   <mat-icon>stop</mat-icon> Stop

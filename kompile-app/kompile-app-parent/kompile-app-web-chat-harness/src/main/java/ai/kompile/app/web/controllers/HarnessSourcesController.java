@@ -463,6 +463,12 @@ public class HarnessSourcesController {
         return invoke(() -> service.stopLocalModel(req.modelId()));
     }
 
+    @PostMapping("/local-models/restart")
+    public ObjectNode restartLocalModels(@RequestBody(required = false) LocalModelActionRequest req) {
+        String modelId = req == null ? null : req.modelId();
+        return invoke(() -> service.restartLocalModels(modelId));
+    }
+
     @PostMapping("/local-models/remove")
     public ObjectNode removeLocalModel(@RequestBody LocalModelActionRequest req) {
         if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");

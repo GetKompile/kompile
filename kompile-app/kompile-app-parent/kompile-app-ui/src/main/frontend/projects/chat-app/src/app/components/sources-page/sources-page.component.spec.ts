@@ -614,4 +614,66 @@ describe('SourcesPageComponent', () => {
     expect(component.localDiagnosticsSummary).toContain('Serving=INFO');
     expect(component.localDiagnosticsSummary).toContain('Triton verbose');
   });
+
+  it('shows logging drift banner and triggers restart for stale running local servers', () => {
+    fixture.detectChanges();
+    flushInitialLoad();
+    component.activeTab = 4;
+    component.localModelsStatus = {
+      ok: true,
+      hostPlatform: 'linux-arm64',
+      detectedBackend: 'cuda-13.1',
+      effectiveBackend: 'cuda-13.1',
+      localRuntimeInstalled: true,
+      modelServingInstalled: true,
+      stagingUrl: 'http://127.0.0.1:8090',
+      stagingHealthy: false,
+      installedCount: 1,
+      hasDiagnosticsDrift: true,
+      runningServers: [{
+        modelId: 'LiquidAI/LFM2.5-1.2B-Instruct-GGUF',
+        pid: 4242,
+        host: '127.0.0.1',
+        port: 8095,
+        baseUrl: 'http://127.0.0.1:8095',
+        mode: 'local-serving',
+        activeDiagnosticsSignature: 'diag=off',
+        diagnosticsDrift: true
+      }]
+    };
+    fixture.detectChanges();
+
+    const banner = fixture.nativeElement.querySelector('[data-testid="local-diagnostics-drift-banner"]');
+    expect(banner).toBeTruthy();
+    expect(banner.textContent).toContain('Restart required');
+    expect(banner.textContent).toContain('LiquidAI/LFM2.5-1.2B-Instruct-GGUF');
+
+    component.restartLocalModels();
+    const restartReq = http.expectOne('/api/agents/chat/sources/local-models/restart');
+    expect(restartReq.request.method).toBe('POST');
+    expect(restartReq.request.body).toEqual({});
+    restartReq.flush({ ok: true, restartedCount: 1, message: 'Restarted 1 server.' });
+
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({
+      ok: true,
+      hasDiagnosticsDrift: false,
+      runningServers: []
+    });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: '',
+        dspDiagnosticsLevel: 'full',
+        servingLogLevel: 'WARN',
+        opTiming: false,
+        tritonVerbose: false,
+        debug: false,
+        verbose: false,
+        javacppLoggerDebug: false
+      },
+      recentLogs: []
+    });
+    expect(component.staleLoggingServers.length).toBe(0);
+  });
 });

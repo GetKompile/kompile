@@ -392,6 +392,8 @@ export interface LocalModelServerInfo {
   prefillChunkSize?: number;
   sizingMode?: string;
   runtimeSizingSummary?: string;
+  activeDiagnosticsSignature?: string;
+  diagnosticsDrift?: boolean;
 }
 
 export interface LocalModelsStatusResponse {
@@ -408,6 +410,8 @@ export interface LocalModelsStatusResponse {
   installedCount: number;
   pipelinesCacheDir?: string;
   runtimeConfig?: LocalModelRuntimeConfigPayload;
+  configuredDiagnosticsSignature?: string;
+  hasDiagnosticsDrift?: boolean;
   runningServers: LocalModelServerInfo[];
 }
 
@@ -433,6 +437,8 @@ export interface LocalModelEntry {
   sizingMode?: string;
   runtimeSizingSummary?: string;
   runtimeOverrides?: LocalModelRuntimeOverrides;
+  activeDiagnosticsSignature?: string;
+  diagnosticsDrift?: boolean;
 }
 
 export interface LocalModelsListResponse {
@@ -784,6 +790,10 @@ export class HarnessSourcesService {
 
   stopLocalModel(modelId: string): Observable<any> {
     return this.http.post(`${this.base}/local-models/stop`, { modelId });
+  }
+
+  restartLocalModels(modelId?: string): Observable<any> {
+    return this.http.post(`${this.base}/local-models/restart`, modelId?.trim() ? { modelId: modelId.trim() } : {});
   }
 
   removeLocalModel(modelId: string): Observable<any> {

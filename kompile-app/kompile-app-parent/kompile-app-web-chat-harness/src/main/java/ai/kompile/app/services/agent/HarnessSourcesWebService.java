@@ -766,6 +766,15 @@ public class HarnessSourcesWebService {
         return runJson(List.of("local-models", "stop", cleanModel, "--json"));
     }
 
+    public ObjectNode restartLocalModels(String modelId) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "restart"));
+        if (modelId != null && !modelId.isBlank()) {
+            args.add(cleanValue(modelId, "modelId"));
+        }
+        args.add("--json");
+        return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+    }
+
     public ObjectNode removeLocalModel(String modelId) throws IOException {
         String cleanModel = cleanValue(modelId, "modelId");
         return runJson(List.of("local-models", "remove", cleanModel, "--yes", "--json"));

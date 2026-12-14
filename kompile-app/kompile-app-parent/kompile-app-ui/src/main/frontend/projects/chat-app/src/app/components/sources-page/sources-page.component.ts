@@ -1427,6 +1427,40 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       });
   }
 
+  get staleLoggingServers(): Array<{ modelId: string; activeDiagnosticsSignature?: string }> {
+    const running = this.localModelsStatus?.runningServers || [];
+    const fromStatus = running.filter(s => Boolean(s.diagnosticsDrift));
+    if (fromStatus.length > 0) {
+      return fromStatus.map(s => ({
+        modelId: s.modelId,
+        activeDiagnosticsSignature: s.activeDiagnosticsSignature
+      }));
+    }
+    return (this.localModels || [])
+      .filter(m => m.serving && Boolean(m.diagnosticsDrift))
+      .map(m => ({
+        modelId: m.id,
+        activeDiagnosticsSignature: m.activeDiagnosticsSignature
+      }));
+  }
+
+  restartLocalModels(modelId?: string): void {
+    const busyKey = modelId?.trim() || '__all__';
+    this.localModelBusyId = busyKey;
+    this.error = '';
+    this.api.restartLocalModels(modelId)
+      .pipe(finalize(() => this.localModelBusyId = ''))
+      .subscribe({
+        next: res => {
+          this.notify(res.message || (modelId ? `Restarted local model ${modelId}` : 'Restarted running local model server(s)'));
+          this.refreshLocalModels(true);
+        },
+        error: err => this.error = this.errMsg(err, modelId
+          ? `Could not restart model '${modelId}'.`
+          : 'Could not restart running local model server(s).')
+      });
+  }
+
   removeLocalModel(modelId: string): void {
     this.localModelBusyId = modelId;
     this.error = '';
