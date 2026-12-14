@@ -22,8 +22,6 @@ import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipFile;
 import org.nd4j.common.io.ResumableDownloader;
 
-import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -72,9 +70,12 @@ import java.util.stream.Stream;
  */
 public final class DistributionArchiveInstaller {
 
-    private static final int BUFFER_SIZE = 64 * 1024;
+    private static final int BUFFER_SIZE = 1024 * 1024;
     private static final int DEFAULT_MAX_ATTEMPTS = 6;
-    private static final int DEFAULT_PART_CONCURRENCY = 4;
+    private static final int DEFAULT_PART_CONCURRENCY = 3;
+    private static final int DEFAULT_PARALLEL_CONNECTIONS = 6;
+    private static final long DEFAULT_MIN_PARALLEL_BYTES = 8L * 1024L * 1024L;
+    private static final long DEFAULT_PARALLEL_CHUNK_BYTES = 8L * 1024L * 1024L;
     private static final int UNIX_SYMLINK_TYPE = 0120000;
     private static final int UNIX_FILE_TYPE_MASK = 0170000;
     private static final Pattern SHA256_HEX = Pattern.compile("^[0-9a-fA-F]{64}$");
@@ -126,6 +127,9 @@ public final class DistributionArchiveInstaller {
                 .maxRetryAfter(Duration.ofMinutes(2))
                 .progressInterval(Duration.ofMillis(750))
                 .maxRedirects(10)
+                .parallelConnections(DEFAULT_PARALLEL_CONNECTIONS)
+                .minParallelBytes(DEFAULT_MIN_PARALLEL_BYTES)
+                .parallelChunkBytes(DEFAULT_PARALLEL_CHUNK_BYTES)
                 .build();
     }
 
@@ -600,10 +604,16 @@ public final class DistributionArchiveInstaller {
         if (isFileUri(partsUri) || parts.size() == 1) {
             for (int i = 0; i < parts.size(); i++) {
                 downloadSinglePart(parts.get(i), URI.create(basePartUri + parts.get(i).name()),
-                        partPaths.get(i), out, request.verbose());
+                        partPaths.get(i), policy, out, request.verbose());
             }
         } else {
             int concurrency = Math.min(DEFAULT_PART_CONCURRENCY, parts.size());
+            int perPartConnections = policy.getParallelConnections() <= 1
+                    ? 1
+                    : Math.max(2, policy.getParallelConnections() / concurrency);
+            ResumableDownloader.DownloadPolicy partPolicy = policy.toBuilder()
+                    .parallelConnections(perPartConnections)
+                    .build();
             ExecutorService pool = Executors.newFixedThreadPool(concurrency);
             try {
                 List<Future<?>> futures = new ArrayList<>(parts.size());
@@ -612,7 +622,7 @@ public final class DistributionArchiveInstaller {
                     final URI partUri = URI.create(basePartUri + part.name());
                     final Path partPath = partPaths.get(i);
                     futures.add(pool.submit(() -> {
-                        downloadSinglePart(part, partUri, partPath, out, request.verbose());
+                        downloadSinglePart(part, partUri, partPath, partPolicy, out, request.verbose());
                         return null;
                     }));
                 }
@@ -634,10 +644,10 @@ public final class DistributionArchiveInstaller {
         Path assembled = downloadCacheDir.resolve(request.archiveName());
         MessageDigest digest = sha256Digest();
         byte[] buf = new byte[BUFFER_SIZE];
-        try (OutputStream outStream = new BufferedOutputStream(Files.newOutputStream(
-                assembled, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE))) {
+        try (OutputStream outStream = Files.newOutputStream(
+                assembled, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
             for (Path partPath : partPaths) {
-                try (InputStream in = new BufferedInputStream(Files.newInputStream(partPath))) {
+                try (InputStream in = Files.newInputStream(partPath)) {
                     int n;
                     while ((n = in.read(buf)) >= 0) {
                         if (n > 0) {
@@ -664,7 +674,9 @@ public final class DistributionArchiveInstaller {
         return assembled;
     }
 
-    private void downloadSinglePart(PartSpec part, URI partUri, Path partDest, PrintWriter out, boolean verbose)
+    private void downloadSinglePart(PartSpec part, URI partUri, Path partDest,
+                                    ResumableDownloader.DownloadPolicy partPolicy,
+                                    PrintWriter out, boolean verbose)
             throws IOException {
         if (Files.isRegularFile(partDest)) {
             if (part.sha256().equals(sha256File(partDest))) {
@@ -692,7 +704,7 @@ public final class DistributionArchiveInstaller {
                 .build();
         ResumableDownloader.DownloadResult res = downloader.download(
                 partReq,
-                policy,
+                partPolicy,
                 createProgressListener(part.name(), out, verbose),
                 new ResumableDownloader.CancellationHandle());
         out.println("  Verified part " + part.name() + " (" + formatBytes(res.getBytes()) + ")");
@@ -761,6 +773,7 @@ public final class DistributionArchiveInstaller {
 
     private static String extractAndValidateZip(Path archiveFile, Path stageDir) throws IOException {
         String topDir = null;
+        byte[] copyBuf = new byte[BUFFER_SIZE];
         try (ZipFile zip = ZipFile.builder().setPath(archiveFile).get()) {
             Enumeration<ZipArchiveEntry> entries = zip.getEntries();
             while (entries.hasMoreElements()) {
@@ -810,8 +823,16 @@ public final class DistributionArchiveInstaller {
                     if (target.getParent() != null) {
                         Files.createDirectories(target.getParent());
                     }
-                    try (InputStream in = zip.getInputStream(entry)) {
-                        Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
+                    try (InputStream in = zip.getInputStream(entry);
+                         OutputStream outStream = Files.newOutputStream(target,
+                                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+                                 StandardOpenOption.WRITE)) {
+                        int n;
+                        while ((n = in.read(copyBuf)) >= 0) {
+                            if (n > 0) {
+                                outStream.write(copyBuf, 0, n);
+                            }
+                        }
                     }
                 }
             }
@@ -1357,7 +1378,7 @@ public final class DistributionArchiveInstaller {
     static String sha256File(Path path) throws IOException {
         MessageDigest digest = sha256Digest();
         byte[] buf = new byte[BUFFER_SIZE];
-        try (InputStream in = new BufferedInputStream(Files.newInputStream(path))) {
+        try (InputStream in = Files.newInputStream(path)) {
             int n;
             while ((n = in.read(buf)) >= 0) {
                 if (n > 0) digest.update(buf, 0, n);
