@@ -393,8 +393,9 @@ public record LocalModelDiagnosticsConfig(
             }
         }
 
-        // 3. Newest top-level harness/runtime log under ~/.kompile/logs/.
-        Path runtimeLog = findNewestFile(normHome.resolve("logs"), null, ".log");
+        // 3. Newest top-level chat/web harness log under ~/.kompile/logs/ (exclude unrelated
+        //    companion logs such as contextual-intelligence-launch.log or coding-tools-launch.log).
+        Path runtimeLog = findNewestHarnessLog(normHome.resolve("logs"));
         if (runtimeLog != null) {
             String logId = scopedLogId(runtimeLog, normHome);
             if (!logId.isBlank()) {
@@ -474,6 +475,59 @@ public record LocalModelDiagnosticsConfig(
             // Best-effort metadata only.
         }
         return node;
+    }
+
+    /**
+     * Returns true when a top-level file under {@code ~/.kompile/logs/} belongs to the web/chat
+     * harness itself rather than an unrelated companion app (e.g. {@code contextual-intelligence-launch.log},
+     * {@code coding-tools-launch.log}, {@code process-watchdog.log}, {@code peer-listener.log}).
+     */
+    public static boolean isHarnessLogFileName(String fileName) {
+        if (fileName == null || fileName.isBlank()) {
+            return false;
+        }
+        String lower = fileName.toLowerCase(Locale.ROOT);
+        if (!(lower.endsWith(".log") || lower.endsWith(".out") || lower.endsWith(".txt"))) {
+            return false;
+        }
+        return lower.startsWith("kompile-chat-")
+                || lower.startsWith("kompile-web")
+                || lower.startsWith("kompile-harness")
+                || lower.startsWith("web-harness")
+                || lower.startsWith("chat-harness");
+    }
+
+    /**
+     * Finds the newest chat/web harness log under {@code dir}, preferring non-empty logs over
+     * empty 0-byte {@code .err.log} files created alongside populated {@code .out.log} files.
+     */
+    public static Path findNewestHarnessLog(Path dir) {
+        if (dir == null || !Files.isDirectory(dir)) {
+            return null;
+        }
+        try (Stream<Path> stream = Files.list(dir)) {
+            return stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> isHarnessLogFileName(p.getFileName().toString()))
+                    .max(Comparator
+                            .comparing((Path p) -> {
+                                try {
+                                    return Files.size(p) > 0L;
+                                } catch (IOException e) {
+                                    return false;
+                                }
+                            })
+                            .thenComparing(p -> {
+                                try {
+                                    return Files.getLastModifiedTime(p).toInstant();
+                                } catch (IOException e) {
+                                    return Instant.EPOCH;
+                                }
+                            }))
+                    .orElse(null);
+        } catch (IOException ignored) {
+            return null;
+        }
     }
 
     private static Path findNewestFile(Path dir, String prefix, String suffix) {

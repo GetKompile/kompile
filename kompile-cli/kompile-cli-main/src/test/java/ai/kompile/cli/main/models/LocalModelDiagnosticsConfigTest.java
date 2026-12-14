@@ -98,6 +98,14 @@ class LocalModelDiagnosticsConfigTest {
 
         Path runtimeLog = home.resolve("logs").resolve("kompile-harness.log");
         Files.writeString(runtimeLog, "harness\n");
+        Files.setLastModifiedTime(runtimeLog, FileTime.fromMillis(1_500_000L));
+        // Newer unrelated companion/background logs must NOT be mislabeled as "Harness log".
+        Path companionLog = home.resolve("logs").resolve("contextual-intelligence-launch.log");
+        Files.writeString(companionLog, "contextual intelligence\n");
+        Files.setLastModifiedTime(companionLog, FileTime.fromMillis(9_000_000L));
+        Path emptyErrLog = home.resolve("logs").resolve("kompile-chat-web-8081.err.log");
+        Files.writeString(emptyErrLog, "");
+        Files.setLastModifiedTime(emptyErrLog, FileTime.fromMillis(8_000_000L));
         Path cliDir = home.resolve("logs").resolve("cli");
         Files.createDirectories(cliDir);
         Path cliLog = cliDir.resolve("kompile-agent-2026-12-13.log");

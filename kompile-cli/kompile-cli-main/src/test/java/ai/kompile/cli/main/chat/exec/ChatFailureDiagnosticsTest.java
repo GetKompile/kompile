@@ -26,6 +26,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -51,6 +52,10 @@ class ChatFailureDiagnosticsTest {
         Files.writeString(cliLog, "WARN provider request failed with HTTP 500\n");
         Path harnessLog = home.resolve("logs/kompile-web.log");
         Files.writeString(harnessLog, "INFO web harness started\n");
+        // Newer unrelated companion log must not displace the actual harness log.
+        Path companionLog = home.resolve("logs/contextual-intelligence-launch.log");
+        Files.writeString(companionLog, "INFO contextual intelligence\n");
+        Files.setLastModifiedTime(companionLog, FileTime.fromMillis(System.currentTimeMillis() + 60_000L));
 
         ChatConfig config = new ChatConfig("kompile-local", null, "qwen3.5-4b", "http://127.0.0.1:8091");
         String rawMsg = "ai.kompile.cli.main.chat.agent.AgenticChatLoop$ProviderChatFailure: "

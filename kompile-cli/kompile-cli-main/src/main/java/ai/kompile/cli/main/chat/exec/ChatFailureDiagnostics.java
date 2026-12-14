@@ -19,6 +19,7 @@ import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.chat.LocalServingRuntimePool;
 import ai.kompile.cli.main.chat.agent.AgenticChatLoop;
 import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.models.LocalModelDiagnosticsConfig;
 import ai.kompile.cli.main.models.LocalModelManagerService;
 import ai.kompile.cli.main.models.LocalModelRuntimeConfig;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -165,8 +166,8 @@ public final class ChatFailureDiagnostics {
             }
         }
 
-        // 3. Most recent top-level runtime/harness log under ~/.kompile/logs/ (clickable on demand).
-        Path runtimeLog = findNewestLogFile(normHome.resolve("logs"), null, null);
+        // 3. Most recent chat/web harness log under ~/.kompile/logs/ (never unrelated companion logs).
+        Path runtimeLog = LocalModelDiagnosticsConfig.findNewestHarnessLog(normHome.resolve("logs"));
         if (runtimeLog != null && seenLogPaths.add(runtimeLog.toAbsolutePath().normalize())) {
             addLogEntry(logs, mapper, "Harness log (" + runtimeLog.getFileName() + ")", runtimeLog, normHome, 0, 0);
         }
