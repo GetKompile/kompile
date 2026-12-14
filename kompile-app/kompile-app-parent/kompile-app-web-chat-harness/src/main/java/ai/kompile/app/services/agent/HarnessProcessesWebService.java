@@ -52,7 +52,7 @@ public class HarnessProcessesWebService {
     private static final Set<String> VALID_KINDS = Set.of("all", "command", "subagent", "watcher");
     private static final Set<String> VALID_LOG_SCOPES = Set.of(
             "all", "project", "project-process", "global", "global-process",
-            "runtime", "subprocess", "subprocesses", "lsp");
+            "runtime", "subprocess", "subprocesses", "transcript", "transcripts", "lsp");
     private static final Set<String> VALID_LOG_MODES = Set.of("tail", "read", "search", "grep");
     private static final int DEFAULT_TIMEOUT_SECONDS = 30;
     private static final long READ_CACHE_TTL_MS = 4_000L;

@@ -113,6 +113,7 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
     { value: 'global-process', label: 'Global' },
     { value: 'runtime', label: 'Runtime' },
     { value: 'subprocess', label: 'Subprocess' },
+    { value: 'transcript', label: 'Transcripts' },
     { value: 'lsp', label: 'LSP' }
   ];
   logScope = 'all';

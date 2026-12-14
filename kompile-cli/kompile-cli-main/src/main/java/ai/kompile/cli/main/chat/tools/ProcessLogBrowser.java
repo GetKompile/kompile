@@ -59,10 +59,11 @@ public final class ProcessLogBrowser {
     public static final String SCOPE_GLOBAL = "global-process";
     public static final String SCOPE_RUNTIME = "runtime";
     public static final String SCOPE_SUBPROCESS = "subprocess";
+    public static final String SCOPE_TRANSCRIPT = "transcript";
     public static final String SCOPE_LSP = "lsp";
 
     public static final List<String> SCOPES = List.of(
-            SCOPE_PROJECT, SCOPE_GLOBAL, SCOPE_RUNTIME, SCOPE_SUBPROCESS, SCOPE_LSP);
+            SCOPE_PROJECT, SCOPE_GLOBAL, SCOPE_RUNTIME, SCOPE_SUBPROCESS, SCOPE_TRANSCRIPT, SCOPE_LSP);
 
     public static final String MODE_TAIL = "tail";
     public static final String MODE_READ = "read";
@@ -113,9 +114,10 @@ public final class ProcessLogBrowser {
             case "global", "global-process", "global-processes" -> SCOPE_GLOBAL;
             case "runtime", "logs", "app" -> SCOPE_RUNTIME;
             case "subprocess", "subprocesses" -> SCOPE_SUBPROCESS;
+            case "transcript", "transcripts" -> SCOPE_TRANSCRIPT;
             case "lsp" -> SCOPE_LSP;
             default -> throw new IllegalArgumentException(
-                    "Invalid log scope: " + raw + " (expected: all, project-process, global-process, runtime, subprocess, lsp)");
+                    "Invalid log scope: " + raw + " (expected: all, project-process, global-process, runtime, subprocess, transcript, lsp)");
         };
     }
 
@@ -155,15 +157,19 @@ public final class ProcessLogBrowser {
             scanSessionLogTree(normHome.resolve("process-output"), SCOPE_GLOBAL, "global:", coordByFile, byId);
         }
         if (SCOPE_ALL.equals(scope) || SCOPE_RUNTIME.equals(scope)) {
-            scanFlatLogDir(normHome.resolve("logs"), SCOPE_RUNTIME, "runtime:", coordByFile, byId);
-            scanFlatLogDir(normHome.resolve("logs/cli"), SCOPE_RUNTIME, "runtime:cli/", coordByFile, byId);
+            scanFlatLogDir(normHome.resolve("logs"), SCOPE_RUNTIME, "runtime:", false, coordByFile, byId);
+            scanFlatLogDir(normHome.resolve("logs/cli"), SCOPE_RUNTIME, "runtime:cli/", false, coordByFile, byId);
+            scanFlatLogDir(normHome.resolve("logs/llm-failures"), SCOPE_RUNTIME, "runtime:llm-failures/", true, coordByFile, byId);
         }
         if (SCOPE_ALL.equals(scope) || SCOPE_SUBPROCESS.equals(scope)) {
-            scanFlatLogDir(normHome.resolve("logs/subprocesses"), SCOPE_SUBPROCESS, "subprocess:", coordByFile, byId);
+            scanFlatLogDir(normHome.resolve("logs/subprocesses"), SCOPE_SUBPROCESS, "subprocess:", false, coordByFile, byId);
             scanSessionLogTree(normHome.resolve("logs/subprocesses"), SCOPE_SUBPROCESS, "subprocess:", coordByFile, byId);
         }
+        if (SCOPE_ALL.equals(scope) || SCOPE_TRANSCRIPT.equals(scope)) {
+            scanSessionLogTree(normHome.resolve("logs/transcripts"), SCOPE_TRANSCRIPT, "transcript:", coordByFile, byId);
+        }
         if (SCOPE_ALL.equals(scope) || SCOPE_LSP.equals(scope)) {
-            scanFlatLogDir(normHome.resolve("logs/lsp"), SCOPE_LSP, "lsp:", coordByFile, byId);
+            scanFlatLogDir(normHome.resolve("logs/lsp"), SCOPE_LSP, "lsp:", false, coordByFile, byId);
         }
 
         List<LogEntry> filtered = new ArrayList<>();
@@ -443,8 +449,8 @@ public final class ProcessLogBrowser {
                   /process-logs read <id> [offset] [limit]     Read a line-numbered page starting at offset
                   /process-logs search <id> <text> [--context N]   Case-insensitive literal search
                   /process-logs grep <id> <regex> [--context N]    Regex search with optional context
-                Scopes: all, project, global, runtime, subprocess, lsp
-                IDs: proc-NNN, <session>/proc-NNN, project:<session>/<file>, runtime:<file>, subprocess:<file>, lsp:<file>""";
+                Scopes: all, project, global, runtime, subprocess, transcript, lsp
+                IDs: proc-NNN, <session>/proc-NNN, project:<session>/<file>, runtime:<file>, subprocess:<file>, transcript:<session>/<file>, lsp:<file>""";
     }
 
     public static String formatLogList(ObjectNode listed) {
@@ -536,6 +542,7 @@ public final class ProcessLogBrowser {
     private static void scanFlatLogDir(Path baseDir,
                                        String scope,
                                        String idPrefix,
+                                       boolean allowJson,
                                        Map<Path, ProcessCoordEntry> coordByFile,
                                        Map<String, LogEntry> out) {
         if (!Files.isDirectory(baseDir, LinkOption.NOFOLLOW_LINKS)) return;
@@ -546,7 +553,7 @@ public final class ProcessLogBrowser {
                 if (added >= MAX_SCANNED_FILES_PER_ROOT) return;
                 if (Files.isSymbolicLink(file) || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
                 String fileName = file.getFileName().toString();
-                if (!isLogFileName(fileName)) continue;
+                if (!isLogFileName(fileName, allowJson)) continue;
                 String logId = idPrefix + fileName;
                 out.putIfAbsent(logId, toLogEntry(logId, scope, "", stripLogSuffix(fileName), file, coordByFile));
                 added++;
@@ -616,7 +623,7 @@ public final class ProcessLogBrowser {
             case "global" -> { root = normHome.resolve("process-output"); scope = SCOPE_GLOBAL; nestedOnly = true; allowOptionalSubdir = false; }
             case "runtime" -> { root = normHome.resolve("logs"); scope = SCOPE_RUNTIME; nestedOnly = false; allowOptionalSubdir = true; }
             case "subprocess" -> { root = normHome.resolve("logs/subprocesses"); scope = SCOPE_SUBPROCESS; nestedOnly = false; allowOptionalSubdir = true; }
-            case "transcript" -> { root = normHome.resolve("logs/transcripts"); scope = "transcript"; nestedOnly = true; allowOptionalSubdir = false; }
+            case "transcript" -> { root = normHome.resolve("logs/transcripts"); scope = SCOPE_TRANSCRIPT; nestedOnly = true; allowOptionalSubdir = false; }
             case "lsp" -> { root = normHome.resolve("logs/lsp"); scope = SCOPE_LSP; nestedOnly = false; allowOptionalSubdir = false; }
             default -> throw new IllegalArgumentException("Unknown log scope prefix: " + prefix);
         }
@@ -626,10 +633,11 @@ public final class ProcessLogBrowser {
         Path candidate;
         if (nestedOnly || (allowOptionalSubdir && remainder.contains("/"))) {
             String[] parts = remainder.split("/");
-            if (parts.length != 2 || !SAFE_SEGMENT.matcher(parts[0]).matches() || !isLogFileName(parts[1])) {
+            boolean allowJson = "runtime".equals(prefix) && parts.length == 2 && "llm-failures".equals(parts[0]);
+            if (parts.length != 2 || !SAFE_SEGMENT.matcher(parts[0]).matches() || !isLogFileName(parts[1], allowJson)) {
                 throw new IllegalArgumentException("Invalid nested log ID: " + prefix + ":" + remainder);
             }
-            if ("runtime".equals(prefix) && !"cli".equals(parts[0])) {
+            if ("runtime".equals(prefix) && !"cli".equals(parts[0]) && !"llm-failures".equals(parts[0])) {
                 throw new IllegalArgumentException("Invalid runtime log subdirectory: " + prefix + ":" + remainder);
             }
             sessionId = parts[0];
@@ -993,12 +1001,17 @@ public final class ProcessLogBrowser {
     }
 
     private static boolean isLogFileName(String fileName) {
+        return isLogFileName(fileName, false);
+    }
+
+    private static boolean isLogFileName(String fileName, boolean allowJson) {
         if (fileName == null || !SAFE_SEGMENT.matcher(fileName).matches()) return false;
         String lower = fileName.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".stamp") || lower.endsWith(".lock") || lower.endsWith(".tmp")) return false;
         return lower.endsWith(".log")
                 || lower.endsWith(".out")
                 || lower.endsWith(".err")
+                || (allowJson && lower.endsWith(".json"))
                 || lower.matches(".*\\.log\\.[0-9]+$");
     }
 
@@ -1012,7 +1025,7 @@ public final class ProcessLogBrowser {
         if (token == null) return false;
         String lower = token.trim().toLowerCase(Locale.ROOT);
         return List.of("all", "project", "project-process", "global", "global-process",
-                "runtime", "subprocess", "subprocesses", "lsp").contains(lower);
+                "runtime", "subprocess", "subprocesses", "transcript", "transcripts", "lsp").contains(lower);
     }
 
     private static List<String> tokenize(String raw) {

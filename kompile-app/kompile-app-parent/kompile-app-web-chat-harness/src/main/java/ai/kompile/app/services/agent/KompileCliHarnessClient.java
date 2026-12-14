@@ -13,6 +13,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
@@ -61,6 +63,8 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 @Service
 public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(KompileCliHarnessClient.class);
 
     private static final int DEFAULT_MAX_CONCURRENT_RUNS = 1;
     private static final int MAX_ALLOWED_CONCURRENT_RUNS = 8;
@@ -536,18 +540,23 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             try (var stdin = child.getOutputStream()) { stdin.write(input); stdin.write('\n'); }
             if (!child.waitFor(90, TimeUnit.SECONDS)) {
                 terminate(child);
+                log.warn("CLI chat --web-setup timed out after 90s in {}", directory);
                 return mapper.createObjectNode().put("available", false).put("ok", false)
                         .put("status", "Chat setup timed out");
             }
             join(reader, 2000L); join(errors, 2000L);
             JsonNode result = parseJsonObjectStdout(stdout.toString());
             if (result != null) return result;
+            int exitCode = child.exitValue();
+            log.warn("CLI chat --web-setup exited {} without a valid JSON response (stdoutChars={}, stderrChars={})",
+                    exitCode, stdout.length(), discarded.length());
             return mapper.createObjectNode().put("available", false).put("ok", false)
-                    .put("status", "Chat setup failed (CLI exited " + child.exitValue()
+                    .put("status", "Chat setup failed (CLI exited " + exitCode
                             + " without a valid JSON response)");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             if (child != null) terminate(child);
+            log.warn("CLI chat --web-setup interrupted");
             return mapper.createObjectNode().put("available", false).put("ok", false)
                     .put("status", "Chat setup interrupted");
         } catch (Exception unavailable) {
@@ -556,6 +565,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             String reason = !launched && unavailable.getMessage() != null && !unavailable.getMessage().isBlank()
                     ? bounded(unavailable.getMessage(), 300)
                     : unavailable.getClass().getSimpleName();
+            log.warn("CLI chat --web-setup failed (launched={}): {}", launched, reason);
             return mapper.createObjectNode().put("available", false).put("ok", false)
                     .put("status", "Chat setup failed: " + reason);
         } finally { join(reader, 500L); join(errors, 500L); }
@@ -1838,21 +1848,32 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             errReader = drain(process.getErrorStream(), stderr, "web-chat-capabilities-stderr");
             if (!process.waitFor(20, TimeUnit.SECONDS)) {
                 terminate(process);
+                log.warn("CLI chat --capabilities timed out after 20s in {}", workDir);
                 return unavailableCapabilities("Kompile CLI capability probe timed out");
             }
             join(outReader, 2_000L);
             join(errReader, 2_000L);
-            if (process.exitValue() != 0) return unavailableCapabilities(lastDiagnostic(stderr));
+            if (process.exitValue() != 0) {
+                String diag = lastDiagnostic(stderr);
+                log.warn("CLI chat --capabilities exited {} in {}: {}", process.exitValue(), workDir, bounded(diag, 300));
+                return unavailableCapabilities(diag);
+            }
             JsonNode result = parseJsonObjectStdout(stdout.toString());
             if (result == null) {
+                String firstLine = stdout.toString().trim().split("\\R", 2)[0];
+                log.warn("CLI chat --capabilities returned non-JSON stdout in {} (firstLine={})",
+                        workDir, bounded(firstLine, 200));
                 return unavailableCapabilities("Kompile CLI returned an invalid capability document");
             }
             if (!"kompile-cli-main".equals(result.path("engine").asText())) {
+                log.warn("CLI chat --capabilities returned unexpected engine '{}' in {}",
+                        result.path("engine").asText(""), workDir);
                 return unavailableCapabilities("Resolved executable is not a compatible kompile-cli-main harness");
             }
             return result;
         } catch (Exception failure) {
             if (process != null) terminate(process);
+            log.warn("CLI chat --capabilities failed in {}: {}", workDir, failure.getMessage());
             return unavailableCapabilities(failure.getMessage());
         } finally {
             join(outReader, 500L);

@@ -163,6 +163,33 @@ class ProcessLogBrowserTest {
         }
     }
 
+    @Test
+    void listsAndReadsTranscriptCliLogsAndLlmFailureDumps() throws Exception {
+        Path workDir = temp.resolve("diag-proj");
+        Path kompileHome = temp.resolve("diag-home");
+        write(kompileHome.resolve("logs/kompile-chat-web-8081.out.log"), "web harness started\n");
+        write(kompileHome.resolve("logs/transcripts/sess-42/cli.log"), "21:16:00 WARN cli diagnostic\n");
+        write(kompileHome.resolve("logs/llm-failures/20261214-err.json"), "{\"status\":500}\n");
+
+        ObjectNode all = ProcessLogBrowser.listLogs(workDir, kompileHome, "all", "", 0, 50, null);
+        assertEquals(3, all.path("totalCount").asInt(), all.toPrettyString());
+        assertTrue(all.toString().contains("runtime:kompile-chat-web-8081.out.log"));
+        assertTrue(all.toString().contains("transcript:sess-42/cli.log"));
+        assertTrue(all.toString().contains("runtime:llm-failures/20261214-err.json"));
+
+        ObjectNode transcripts = ProcessLogBrowser.listLogs(workDir, kompileHome, "transcript", "", 0, 50, null);
+        assertEquals(1, transcripts.path("totalCount").asInt());
+        assertEquals("transcript:sess-42/cli.log", transcripts.path("logs").get(0).path("logId").asText());
+
+        ObjectNode cliLog = ProcessLogBrowser.readLog(workDir, kompileHome, "transcript:sess-42/cli.log",
+                "tail", 1, 100, 50, null, null, null, 0, 100, null, null);
+        assertTrue(cliLog.path("output").asText().contains("WARN cli diagnostic"));
+
+        ObjectNode llmFail = ProcessLogBrowser.readLog(workDir, kompileHome, "runtime:llm-failures/20261214-err.json",
+                "tail", 1, 100, 50, null, null, null, 0, 100, null, null);
+        assertTrue(llmFail.path("output").asText().contains("\"status\":500"));
+    }
+
     private static void write(Path path, String content) throws IOException {
         Files.createDirectories(path.getParent());
         Files.writeString(path, content, StandardCharsets.UTF_8);
