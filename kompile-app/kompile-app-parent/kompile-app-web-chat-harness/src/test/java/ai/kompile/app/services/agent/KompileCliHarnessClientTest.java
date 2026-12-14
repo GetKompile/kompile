@@ -938,6 +938,33 @@ class KompileCliHarnessClientTest {
     }
 
     @Test
+    void stopAutoLocalModelServersCleansUpOnlyAutoManagedEntries() throws Exception {
+        Path fakeHome = Files.createTempDirectory("kompile-web-chat-auto-stop-");
+        try {
+            Path serversFile = fakeHome.resolve("local-models").resolve("servers.json");
+            Files.createDirectories(serversFile.getParent());
+            Files.writeString(serversFile, """
+                    {
+                      "servers": [
+                        {"modelId": "auto-model", "pid": -1, "mode": "local-serving-auto", "baseUrl": "http://127.0.0.1:41001"},
+                        {"modelId": "explicit-model", "pid": -1, "mode": "local-serving", "baseUrl": "http://127.0.0.1:41002"}
+                      ]
+                    }
+                    """);
+            int stopped = KompileCliHarnessClient.stopAutoLocalModelServers(fakeHome);
+            assertEquals(1, stopped);
+            var remaining = new ObjectMapper().readTree(serversFile.toFile()).path("servers");
+            assertEquals(1, remaining.size());
+            assertEquals("explicit-model", remaining.get(0).path("modelId").asText());
+            assertEquals("local-serving", remaining.get(0).path("mode").asText());
+        } finally {
+            Files.deleteIfExists(fakeHome.resolve("local-models").resolve("servers.json"));
+            Files.deleteIfExists(fakeHome.resolve("local-models"));
+            Files.deleteIfExists(fakeHome);
+        }
+    }
+
+    @Test
     void browserDisconnectDoesNotCancelAndReconnectDoesNotStartAnotherProcess() throws Exception {
         var starts = new AtomicInteger();
         var fake = new FakeProcess("{\"seq\":1,\"type\":\"text\",\"text\":\"ok\"}\n"

@@ -315,6 +315,8 @@ public class InstallLocalRuntime implements Callable<Integer> {
                 ? RemoteInstallProbe.probeLocal(targetRoot).effectiveBackend()
                 : backendProfile.trim();
         recordLocalRuntimeMetadata(targetRoot, effectiveBackend, source.getFileName().toString(), stagedCount, runtimeJarSha256);
+        // Stop any warm local serving subprocesses holding the previous runtime JARs/native libs.
+        ai.kompile.cli.main.models.LocalModelManagerService.recycleServersForConfigChange(targetRoot, null);
         return stagedCount;
     }
 

@@ -283,6 +283,76 @@ class LocalModelManagerServiceTest {
         assertTrue(config.isLocalServingManagedUrl());
     }
 
+    @Test
+    void stopAutoServersStopsOnlyAutoManagedServersAndPreservesExplicit(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("kompile-home");
+        LocalModelManagerService.setDetachedStarterForTests((config, timeoutSeconds, opts) -> {
+            HttpServer server;
+            try {
+                server = startFakeServingServer(config.getModel(), new AtomicBoolean(true), false);
+            } catch (IOException e) {
+                throw new KompileLocalServingBootstrap.BootstrapException(e.getMessage(), e);
+            }
+            URI baseUrl = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), tempDir.resolve(config.getModel() + ".sdz"), null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(tempDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        // Start one explicit server and one auto-managed warm server for a different model.
+        var explicit = LocalModelManagerService.startServer(
+                home, tempDir, "explicit-model", "127.0.0.1", null, false, 60);
+        assertTrue(explicit.path("ok").asBoolean());
+        ChatConfig autoCfg = new ChatConfig("kompile-local", null, "auto-model", null);
+        LocalModelManagerService.ensureWarmServer(home, autoCfg, 60);
+
+        assertEquals(2, LocalModelManagerService.loadAndPruneServers(home).size());
+
+        int stopped = LocalModelManagerService.stopAutoServers(home);
+        assertEquals(1, stopped, "only the auto-managed server should be stopped");
+        List<LocalModelManagerService.RunningServer> remaining = LocalModelManagerService.loadAndPruneServers(home);
+        assertEquals(1, remaining.size());
+        assertEquals("explicit-model", remaining.get(0).modelId());
+        assertEquals(LocalModelManagerService.MODE_LOCAL_SERVING, remaining.get(0).mode());
+    }
+
+    @Test
+    void runtimeArtifactUpdateRecyclesWarmAutoServer(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("kompile-home");
+        Files.createDirectories(home.resolve("lib"));
+        Path runtimeInfo = home.resolve(".local-runtime-info.json");
+        Files.writeString(runtimeInfo, "{\"sha256\":\"v1\",\"installedAt\":\"2026-12-14T00:00:00Z\"}");
+
+        AtomicInteger launches = new AtomicInteger();
+        LocalModelManagerService.setDetachedStarterForTests((config, timeoutSeconds, opts) -> {
+            launches.incrementAndGet();
+            HttpServer server;
+            try {
+                server = startFakeServingServer(config.getModel(), new AtomicBoolean(true), false);
+            } catch (IOException e) {
+                throw new KompileLocalServingBootstrap.BootstrapException(e.getMessage(), e);
+            }
+            URI baseUrl = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), tempDir.resolve("m.sdz"), null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(tempDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        ChatConfig cfg = new ChatConfig("kompile-local", null, "LFM2.5-1.2B-Instruct", null);
+        URI first = LocalModelManagerService.ensureWarmServer(home, cfg, 60);
+        assertEquals(1, launches.get());
+        assertEquals(first, LocalModelManagerService.ensureWarmServer(home, cfg, 60));
+        assertEquals(1, launches.get());
+
+        // Simulate `kompile install local-runtime` updating the runtime metadata on disk.
+        Files.writeString(runtimeInfo, "{\"sha256\":\"v2-fixed-efbc5850d4\",\"installedAt\":\"2026-12-14T08:00:00Z\"}");
+        URI second = LocalModelManagerService.ensureWarmServer(home, cfg, 60);
+        assertEquals(2, launches.get(), "reinstalled local-runtime must recycle stale warm server");
+        assertNotEquals(first, second);
+    }
+
     private HttpServer startFakeServingServer(String modelId, AtomicBoolean loaded, boolean healthOnly)
             throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);

@@ -305,6 +305,9 @@ public final class ArtifactSourceCatalog {
                 case KIND_LOCAL_RUNTIME -> {
                     String targetBackend = !isBlankOrAny(chosen.backend()) ? chosen.backend() : effectiveBackend;
                     int stagedCount = InstallLocalRuntime.installLocalArtifact(downloaded, normInstall, targetBackend);
+                    if (!normHome.equals(normInstall)) {
+                        ai.kompile.cli.main.models.LocalModelManagerService.recycleServersForConfigChange(normHome, null);
+                    }
                     out.put("installedJars", stagedCount);
                     out.put("message", "Installed local-runtime (" + targetBackend + ", " + stagedCount
                             + " JAR(s)) from source '" + resolved.name() + "'. bin/kompile activates it on the next run.");
@@ -326,6 +329,10 @@ public final class ArtifactSourceCatalog {
                 case KIND_BACKEND_LIBS -> {
                     String targetBackend = !isBlankOrAny(chosen.backend()) ? chosen.backend() : effectiveBackend;
                     int stagedCount = installBackendLibsArtifact(downloaded, normInstall, targetBackend);
+                    ai.kompile.cli.main.models.LocalModelManagerService.recycleServersForConfigChange(normInstall, null);
+                    if (!normHome.equals(normInstall)) {
+                        ai.kompile.cli.main.models.LocalModelManagerService.recycleServersForConfigChange(normHome, null);
+                    }
                     out.put("installedFiles", stagedCount);
                     out.put("message", "Installed " + stagedCount + " backend library file(s) into lib/backends/"
                             + targetBackend + " from source '" + resolved.name() + "'.");

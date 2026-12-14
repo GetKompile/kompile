@@ -2315,6 +2315,68 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         synchronized (activeRuns) { pendingCancellations.clear(); }
         scheduler.shutdownNow();
         runExecutor.shutdownNow();
+        stopAutoLocalModelServers(KompileHome.homeDirectory().toPath());
+    }
+
+    /**
+     * Stops auto-managed ({@code local-serving-auto}) local model serving subprocesses when the
+     * web chat server shuts down, leaving explicitly started {@code local-serving} servers running.
+     */
+    static int stopAutoLocalModelServers(Path kompileHome) {
+        if (kompileHome == null) {
+            return 0;
+        }
+        Path serversFile = kompileHome.toAbsolutePath().normalize()
+                .resolve("local-models").resolve("servers.json");
+        if (!Files.isRegularFile(serversFile)) {
+            return 0;
+        }
+        int stopped = 0;
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            JsonNode root = mapper.readTree(serversFile.toFile());
+            JsonNode servers = root.path("servers");
+            if (!servers.isArray()) {
+                return 0;
+            }
+            com.fasterxml.jackson.databind.node.ArrayNode remaining = mapper.createArrayNode();
+            for (JsonNode entry : servers) {
+                String mode = entry.path("mode").asText("");
+                if ("local-serving-auto".equals(mode)) {
+                    long pid = entry.path("pid").asLong(-1L);
+                    if (pid > 0) {
+                        ProcessHandle.of(pid).ifPresent(ph -> {
+                            if (ph.isAlive()) {
+                                ph.destroy();
+                                try {
+                                    ph.onExit().get(5, TimeUnit.SECONDS);
+                                } catch (Exception ignored) {
+                                    if (ph.isAlive()) {
+                                        ph.destroyForcibly();
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    stopped++;
+                } else {
+                    remaining.add(entry);
+                }
+            }
+            if (stopped > 0 && root instanceof ObjectNode obj) {
+                obj.set("servers", remaining);
+                Path tmp = Files.createTempFile(serversFile.getParent(), ".servers-", ".tmp");
+                try {
+                    mapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), obj);
+                    Files.move(tmp, serversFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } finally {
+                    Files.deleteIfExists(tmp);
+                }
+            }
+        } catch (Exception ignored) {
+            // Best-effort cleanup during web chat shutdown.
+        }
+        return stopped;
     }
 
     @FunctionalInterface

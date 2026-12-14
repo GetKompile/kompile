@@ -455,7 +455,7 @@ public final class LocalModelManagerService {
             if (port != null && port > 0) {
                 opts.put("port", port);
             }
-            String runtimeSig = signatureFromOptions(opts);
+            String runtimeSig = signatureFromOptions(opts, normHome);
             ChatConfig cfg = new ChatConfig("kompile-local", null, cleanModel, null);
             KompileLocalServingBootstrap.StartupResult started =
                     detachedStarter.start(cfg, Math.max(30, timeoutSeconds), opts);
@@ -524,7 +524,7 @@ public final class LocalModelManagerService {
         String requestedModel = normalizeRequestedModelId(config.getModel());
         boolean prefixCacheEnabled = config.promptCacheRetention()
                 != ProviderPromptCacheCapabilities.Retention.NONE;
-        String desiredSignature = LocalServingRuntimePool.runtimeSizingSignature(normHome, requestedModel);
+        String desiredSignature = desiredRuntimeSignature(normHome, requestedModel);
 
         // Lock-free fast path: already running, healthy, and matching current runtime sizing config.
         URI existing = resolveRunningEndpoint(normHome, requestedModel, prefixCacheEnabled);
@@ -594,7 +594,7 @@ public final class LocalModelManagerService {
                     opts.put("prefixCacheMaxBytes", LocalServingRuntimePool.STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES);
                 }
                 LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, requestedModel, normHome);
-                String runtimeSig = signatureFromOptions(opts);
+                String runtimeSig = desiredSignature;
                 long idleMs = configuredAutoIdleMs();
                 if (idleMs > 0) {
                     opts.put("idleShutdownMs", idleMs);
@@ -728,7 +728,7 @@ public final class LocalModelManagerService {
         String requested = normalizeRequestedModelId(modelId);
         try {
             Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
-            String desiredSignature = LocalServingRuntimePool.runtimeSizingSignature(normHome, requested);
+            String desiredSignature = desiredRuntimeSignature(normHome, requested);
             for (RunningServer srv : loadAndPruneServers(normHome)) {
                 if (modelMatches(srv, requested)
                         && prefixCacheCompatible(srv, prefixCacheEnabled)
@@ -741,6 +741,40 @@ public final class LocalModelManagerService {
             return null;
         }
         return null;
+    }
+
+    /**
+     * Stops all auto-managed ({@link #MODE_AUTO_SERVING}) local serving subprocesses and evicts
+     * in-JVM pooled runtimes when the owning chat session or chat server shuts down.
+     *
+     * <p>Servers explicitly started by the user via {@code kompile local-models start}
+     * ({@link #MODE_LOCAL_SERVING}) are left untouched.</p>
+     */
+    public static int stopAutoServers(Path kompileHome) {
+        LocalServingRuntimePool.evictResidentRuntimes();
+        if (kompileHome == null) {
+            return 0;
+        }
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        try {
+            return withServersLock(normHome, () -> {
+                List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
+                List<RunningServer> stopped = new ArrayList<>();
+                for (RunningServer srv : servers) {
+                    if (MODE_AUTO_SERVING.equals(srv.mode())) {
+                        stopProcessHandle(srv.pid());
+                        stopped.add(srv);
+                    }
+                }
+                if (!stopped.isEmpty()) {
+                    servers.removeAll(stopped);
+                    saveServers(normHome, servers);
+                }
+                return stopped.size();
+            });
+        } catch (Exception ignored) {
+            return 0;
+        }
     }
 
     /**
@@ -1018,16 +1052,81 @@ public final class LocalModelManagerService {
                 });
     }
 
-    private static String signatureFromOptions(Map<String, Object> opts) {
+    private static String desiredRuntimeSignature(Path kompileHome, String modelId) {
+        String sizing = LocalServingRuntimePool.runtimeSizingSignature(kompileHome, modelId);
+        return appendArtifactStamp(sizing, runtimeArtifactStamp(kompileHome));
+    }
+
+    private static String signatureFromOptions(Map<String, Object> opts, Path kompileHome) {
         Object p = opts.get("maxPrefillLength");
         Object k = opts.get("maxKvCacheLength");
         Object c = opts.get("prefillChunkSize");
         Object a = opts.get("autoSizeRuntimeEnvelope");
         boolean auto = !(a instanceof Boolean b) || b;
-        return "p=" + (p == null ? "auto" : p)
+        String sizing = "p=" + (p == null ? "auto" : p)
                 + ",k=" + (k == null ? "auto" : k)
                 + ",c=" + (c == null ? "auto" : c)
-                + ",auto=" + auto;
+                + ",auto=" + auto
+                + ";" + LocalModelDiagnosticsConfig.load(kompileHome).signature();
+        return appendArtifactStamp(sizing, runtimeArtifactStamp(kompileHome));
+    }
+
+    private static String appendArtifactStamp(String sizing, String stamp) {
+        if (stamp == null || stamp.isBlank()) {
+            return sizing;
+        }
+        return sizing + ",rt=" + stamp;
+    }
+
+    /**
+     * Fingerprint of installed local-runtime / model-serving artifacts under {@code kompileHome}
+     * (and {@code kompile.dist.home} when running against the user's real home). When an overlay
+     * is reinstalled or upgraded on disk, this stamp changes immediately so warm auto-managed
+     * serving daemons from the prior build are never reused.
+     */
+    static String runtimeArtifactStamp(Path kompileHome) {
+        if (kompileHome == null) {
+            return "";
+        }
+        List<Path> roots = new ArrayList<>();
+        Path normHome = kompileHome.toAbsolutePath().normalize();
+        roots.add(normHome);
+        Path defaultHome = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+        if (normHome.equals(defaultHome)) {
+            String distProp = System.getProperty("kompile.dist.home");
+            if (distProp == null || distProp.isBlank()) {
+                distProp = System.getenv("KOMPILE_DIST_HOME");
+            }
+            if (distProp != null && !distProp.isBlank()) {
+                Path distRoot = Path.of(distProp.trim()).toAbsolutePath().normalize();
+                if (!distRoot.equals(normHome)) {
+                    roots.add(distRoot);
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Path root : roots) {
+            for (String rel : List.of(
+                    ".local-runtime-info.json",
+                    "lib/kompile-local-runtime.jar",
+                    "lib/kompile-model-serving.jar",
+                    "bin/kompile-model-serving",
+                    "bin/kompile-model-serving.exe")) {
+                Path p = root.resolve(rel);
+                if (!Files.isRegularFile(p)) {
+                    continue;
+                }
+                try {
+                    long size = Files.size(p);
+                    long mtime = Files.getLastModifiedTime(p).toMillis();
+                    if (sb.length() > 0) sb.append(';');
+                    sb.append(rel).append(':').append(size).append(':').append(mtime);
+                } catch (IOException ignored) {
+                    // best effort
+                }
+            }
+        }
+        return sb.toString();
     }
 
     static boolean runtimeSignatureCompatible(RunningServer srv, String desiredSignature) {

@@ -1923,6 +1923,17 @@ public class ChatCommand implements Callable<Integer> {
      */
     private int runLocalLlmMode(ChatConfig config, boolean isResume, String assignedRole) {
         AtomicReference<ChatConfig> currentConfig = new AtomicReference<>(config);
+        Path kompileHome = ai.kompile.cli.common.KompileHome.homeDirectory().toPath();
+        Thread autoServingShutdownHook = new Thread(
+                () -> ai.kompile.cli.main.models.LocalModelManagerService.stopAutoServers(kompileHome),
+                "kompile-chat-local-serving-shutdown");
+        boolean hookRegistered = false;
+        try {
+            Runtime.getRuntime().addShutdownHook(autoServingShutdownHook);
+            hookRegistered = true;
+        } catch (IllegalStateException ignored) {
+            // JVM already shutting down
+        }
         try {
             sessionId = runStandardSessionLoopWithTransitions(sessionId, isResume,
                     (currentTranscriptUuid, resumeCurrentTranscript) -> {
@@ -1973,6 +1984,15 @@ public class ChatCommand implements Callable<Integer> {
             if (System.getenv("KOMPILE_CHAT_DEBUG") != null) e.printStackTrace(System.err);
             System.err.println("Error: " + e.getMessage());
             return 1;
+        } finally {
+            if (hookRegistered) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(autoServingShutdownHook);
+                } catch (IllegalStateException ignored) {
+                    // JVM already shutting down
+                }
+            }
+            ai.kompile.cli.main.models.LocalModelManagerService.stopAutoServers(kompileHome);
         }
     }
 
