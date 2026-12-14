@@ -488,6 +488,7 @@ export interface LocalModelDiagnosticsState {
   debug: boolean;
   verbose: boolean;
   javacppLoggerDebug: boolean;
+  servingLogLevel?: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | string;
   anyEnabled?: boolean;
 }
 
@@ -767,6 +768,7 @@ export class HarnessSourcesService {
     debug?: boolean;
     verbose?: boolean;
     javacppLoggerDebug?: boolean;
+    servingLogLevel?: string;
     reset?: boolean;
   }): Observable<LocalModelDiagnosticsResponse> {
     return this.http.post<LocalModelDiagnosticsResponse>(`${this.base}/local-models/diagnostics`, body);

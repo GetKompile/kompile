@@ -686,6 +686,21 @@ public class HarnessSourcesWebService {
             Boolean verbose,
             Boolean javacppLoggerDebug,
             boolean reset) throws IOException {
+        return updateLocalModelDiagnostics(
+                dspDiagnostics, dspDiagnosticsLevel, opTiming, tritonVerbose,
+                debug, verbose, javacppLoggerDebug, null, reset);
+    }
+
+    public ObjectNode updateLocalModelDiagnostics(
+            String dspDiagnostics,
+            String dspDiagnosticsLevel,
+            Boolean opTiming,
+            Boolean tritonVerbose,
+            Boolean debug,
+            Boolean verbose,
+            Boolean javacppLoggerDebug,
+            String servingLogLevel,
+            boolean reset) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "diagnostics"));
         if (reset) {
             args.add("--reset");
@@ -711,9 +726,20 @@ public class HarnessSourcesWebService {
             if (javacppLoggerDebug != null) {
                 args.add("--javacpp-debug=" + javacppLoggerDebug);
             }
+            if (servingLogLevel != null && !servingLogLevel.isBlank()) {
+                args.add("--log-level=" + cleanServingLogLevel(servingLogLevel));
+            }
         }
         args.add("--json");
         return runJson(args);
+    }
+
+    private static String cleanServingLogLevel(String raw) {
+        String upper = raw.trim().toUpperCase(Locale.ROOT);
+        if (!Set.of("ERROR", "WARN", "INFO", "DEBUG").contains(upper)) {
+            throw new IllegalArgumentException("servingLogLevel must be ERROR, WARN, INFO, or DEBUG");
+        }
+        return upper;
     }
 
     private static String cleanDspDiagnostics(String raw) {

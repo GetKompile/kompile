@@ -442,11 +442,27 @@ class HarnessSourcesControllerTest {
                 "--javacpp-debug=true",
                 "--json"), captured.get(1));
 
+        ObjectNode withLogLevel = controller.updateLocalModelsDiagnostics(
+                new HarnessSourcesController.LocalModelDiagnosticsRequest(
+                        "COMPILE,TIMING,PHASE", "full", false, false, false, false, false, false, "info"));
+        assertTrue(withLogLevel.path("ok").asBoolean());
+        assertEquals(List.of(
+                "local-models", "diagnostics",
+                "--dsp-diagnostics=COMPILE,TIMING,PHASE",
+                "--dsp-level=full",
+                "--op-timing=false",
+                "--triton-verbose=false",
+                "--debug=false",
+                "--verbose=false",
+                "--javacpp-debug=false",
+                "--log-level=INFO",
+                "--json"), captured.get(2));
+
         ObjectNode reset = controller.updateLocalModelsDiagnostics(
                 new HarnessSourcesController.LocalModelDiagnosticsRequest(
                         null, null, null, null, null, null, null, true));
         assertTrue(reset.path("ok").asBoolean());
-        assertEquals(List.of("local-models", "diagnostics", "--reset", "--json"), captured.get(2));
+        assertEquals(List.of("local-models", "diagnostics", "--reset", "--json"), captured.get(3));
 
         // Validation guards
         assertThrows(ResponseStatusException.class, () -> controller.updateLocalModelsDiagnostics(
@@ -455,6 +471,9 @@ class HarnessSourcesControllerTest {
         assertThrows(ResponseStatusException.class, () -> controller.updateLocalModelsDiagnostics(
                 new HarnessSourcesController.LocalModelDiagnosticsRequest(
                         "ALL", "bogus", null, null, null, null, null, false)));
+        assertThrows(ResponseStatusException.class, () -> controller.updateLocalModelsDiagnostics(
+                new HarnessSourcesController.LocalModelDiagnosticsRequest(
+                        "ALL", "full", null, null, null, null, null, false, "TRACE")));
     }
 
     @Test

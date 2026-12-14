@@ -1102,6 +1102,15 @@
                     <mat-option value="summary">summary</mat-option>
                   </mat-select>
                 </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 195px;">
+                  <mat-label>Serving Log Level</mat-label>
+                  <mat-select [(ngModel)]="localDiagServingLogLevel" data-testid="local-diag-serving-log-level">
+                    <mat-option value="WARN">WARN (default)</mat-option>
+                    <mat-option value="INFO">INFO (prefill/decode timings)</mat-option>
+                    <mat-option value="DEBUG">DEBUG</mat-option>
+                    <mat-option value="ERROR">ERROR</mat-option>
+                  </mat-select>
+                </mat-form-field>
               </div>
 
               <div class="row-title" style="flex-wrap: wrap; gap: 14px; margin: 6px 0 12px;">

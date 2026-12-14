@@ -135,5 +135,53 @@ class LocalModelDiagnosticsConfigTest {
                 LocalModelDiagnosticsConfig.update(home, "ALL;rm -rf /", true, null, false, null, null, null, null, null));
         assertThrows(IllegalArgumentException.class, () ->
                 LocalModelDiagnosticsConfig.update(home, "ALL", true, "bogus", true, null, null, null, null, null));
+        assertThrows(IllegalArgumentException.class, () ->
+                LocalModelDiagnosticsConfig.update(home, null, false, null, false, null, null, null, null, null, "TRACE", true));
+    }
+
+    @Test
+    void persistsServingLogLevelAndExportsNativeDspEnvironmentVariables(@TempDir Path home) throws Exception {
+        String sigBefore = LocalServingRuntimePool.runtimeSizingSignature(home, "lfm/test");
+
+        LocalModelDiagnosticsConfig updated = LocalModelDiagnosticsConfig.update(
+                home,
+                "compile, timing, phase", true,
+                "full", true,
+                true, false, false, false, false,
+                "info", true);
+
+        assertEquals("COMPILE,TIMING,PHASE", updated.dspDiagnostics());
+        assertEquals("full", updated.dspDiagnosticsLevel());
+        assertEquals("INFO", updated.servingLogLevel());
+        assertTrue(updated.anyEnabled());
+
+        Map<String, String> jvmProps = updated.toJvmProperties();
+        assertEquals("INFO", jvmProps.get(LocalModelDiagnosticsConfig.SERVING_LOG_LEVEL_PROP));
+        assertEquals("COMPILE,TIMING,PHASE", jvmProps.get(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_PROP));
+        assertEquals("full", jvmProps.get(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_LEVEL_PROP));
+
+        Map<String, String> envVars = updated.toEnvironmentVariables();
+        assertEquals("COMPILE,TIMING,PHASE", envVars.get(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_ENV));
+        assertEquals("full", envVars.get(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_LEVEL_ENV));
+        assertEquals("true", envVars.get(LocalModelDiagnosticsConfig.OP_TIMING_ENV));
+
+        String sigAfter = LocalServingRuntimePool.runtimeSizingSignature(home, "lfm/test");
+        assertNotEquals(sigBefore, sigAfter);
+        assertTrue(updated.signature().contains("logLevel=INFO"));
+
+        // Verify KompileLocalServingBootstrap exports native DSP env vars without overriding explicit ones.
+        Map<String, String> childEnv = new java.util.LinkedHashMap<>();
+        childEnv.put(LocalModelDiagnosticsConfig.OP_TIMING_ENV, "false");
+        String rawJson = Files.readString(LocalModelDiagnosticsConfig.configFile(home));
+        ai.kompile.cli.main.chat.KompileLocalServingBootstrap.applyManagedDiagnosticsEnvironment(
+                childEnv, Map.of("nd4jConfigJson", rawJson));
+        assertEquals("COMPILE,TIMING,PHASE", childEnv.get(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_ENV));
+        assertEquals("full", childEnv.get(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_LEVEL_ENV));
+        assertEquals("false", childEnv.get(LocalModelDiagnosticsConfig.OP_TIMING_ENV));
+
+        LocalModelDiagnosticsConfig reset = LocalModelDiagnosticsConfig.reset(home);
+        assertEquals("WARN", reset.servingLogLevel());
+        assertFalse(reset.anyEnabled());
+        assertTrue(reset.toEnvironmentVariables().isEmpty());
     }
 }

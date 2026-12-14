@@ -1100,12 +1100,34 @@ public final class KompileLocalServingBootstrap {
         }
     }
 
+    public static void applyManagedDiagnosticsEnvironment(
+            Map<String, String> env,
+            Map<String, Object> runtimeOptions) {
+        String configJson = managedNd4jConfigJson(runtimeOptions);
+        if (configJson == null || configJson.isBlank()) {
+            return;
+        }
+        try {
+            JsonNode parsed = MAPPER.readTree(configJson);
+            LocalModelDiagnosticsConfig diag = LocalModelDiagnosticsConfig.fromJsonNode(parsed);
+            for (Map.Entry<String, String> entry : diag.toEnvironmentVariables().entrySet()) {
+                String existing = env.get(entry.getKey());
+                if (existing == null || existing.isBlank()) {
+                    env.put(entry.getKey(), entry.getValue());
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Invalid config JSON will be reported cleanly by ServingSubprocessMain.
+        }
+    }
+
     private static void propagateBackendEnvironment(
             Map<String, String> env,
             Map<String, Object> runtimeOptions) {
         for (String blocked : BLOCKED_VENDOR_SELECTION_VARS) {
             env.remove(blocked);
         }
+        applyManagedDiagnosticsEnvironment(env, runtimeOptions);
         String placement = resolvePlacementSpec(System.getProperties(), runtimeOptions);
         if (placement != null && placement.startsWith("gpu:")) {
             String[] parts = placement.split(":");

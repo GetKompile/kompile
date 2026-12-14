@@ -108,6 +108,10 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For diagnostics: enable/disable JavaCPP native loader debug logging (true/false).")
     private Boolean javacppDebug;
 
+    @CommandLine.Option(names = "--log-level",
+            description = "For diagnostics: serving subprocess Java/SLF4J log level (WARN | INFO | DEBUG | ERROR).")
+    private String servingLogLevel;
+
     @CommandLine.Option(names = "--timeout", defaultValue = "180",
             description = "For start: startup readiness timeout in seconds. Default: ${DEFAULT-VALUE}")
     private int timeoutSeconds = 180;
@@ -263,7 +267,8 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 || tritonVerbose != null
                 || nd4jDebug != null
                 || nd4jVerbose != null
-                || javacppDebug != null;
+                || javacppDebug != null
+                || servingLogLevel != null;
         int recycled = 0;
         LocalModelDiagnosticsConfig updated;
         if (resetConfig) {
@@ -274,7 +279,8 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     home,
                     dspDiagnostics, dspDiagnostics != null,
                     dspLevel, dspLevel != null,
-                    opTiming, tritonVerbose, nd4jDebug, nd4jVerbose, javacppDebug);
+                    opTiming, tritonVerbose, nd4jDebug, nd4jVerbose, javacppDebug,
+                    servingLogLevel, servingLogLevel != null);
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, null);
         } else {
             updated = LocalModelDiagnosticsConfig.load(home);

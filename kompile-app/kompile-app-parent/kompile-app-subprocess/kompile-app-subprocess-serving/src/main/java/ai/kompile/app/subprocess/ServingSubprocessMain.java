@@ -115,6 +115,7 @@ public class ServingSubprocessMain {
         final ServingSubprocessArgs servingArgs;
         try {
             servingArgs = requireArgs(args);
+            applyServingLogLevel(servingArgs.nd4jConfigJson());
             logger.info("Loaded serving args from: {}", args[0]);
         } catch (Exception e) {
             logger.error("Serving subprocess requires exactly one valid args JSON file", e);
@@ -943,6 +944,48 @@ public class ServingSubprocessMain {
         return "full";
     }
 
+    static void applyServingLogLevel(String rawNd4jConfigJson) {
+        String levelName = extractServingLogLevel(rawNd4jConfigJson);
+        if (levelName == null || levelName.isBlank()) {
+            levelName = System.getProperty("kompile.serving.logLevel", "").trim();
+        }
+        if (levelName.isBlank()) {
+            return;
+        }
+        String upper = levelName.toUpperCase(java.util.Locale.ROOT);
+        if (!java.util.Set.of("ERROR", "WARN", "INFO", "DEBUG").contains(upper)) {
+            return;
+        }
+        System.setProperty("kompile.serving.logLevel", upper);
+        org.slf4j.ILoggerFactory factory = LoggerFactory.getILoggerFactory();
+        if (factory instanceof ch.qos.logback.classic.LoggerContext ctx) {
+            ch.qos.logback.classic.Level target = ch.qos.logback.classic.Level.toLevel(upper, ch.qos.logback.classic.Level.WARN);
+            for (String loggerName : List.of(
+                    "org.eclipse.deeplearning4j",
+                    "ai.kompile.app.llm",
+                    "ai.kompile.app.subprocess",
+                    "ai.kompile.modelmanager")) {
+                ctx.getLogger(loggerName).setLevel(target);
+            }
+        }
+    }
+
+    private static String extractServingLogLevel(String rawNd4jConfigJson) {
+        if (rawNd4jConfigJson == null || rawNd4jConfigJson.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode root = OBJECT_MAPPER.readTree(rawNd4jConfigJson);
+            if (root != null && root.has("servingLogLevel") && !root.get("servingLogLevel").isNull()) {
+                String raw = root.get("servingLogLevel").asText("").trim();
+                return raw.isEmpty() ? null : raw;
+            }
+        } catch (IOException ignored) {
+            // Invalid config JSON will fail cleanly during ND4J init.
+        }
+        return null;
+    }
+
     static void applyPostInitDiagnosticsOverrides(Environment environment, Nd4jEnvironmentConfig config) {
         if (environment == null || config == null) {
             return;
@@ -954,8 +997,11 @@ public class ServingSubprocessMain {
         if (config.dspDiagnostics() != null && !config.dspDiagnostics().isBlank()) {
             try {
                 Nd4j.framework.execution().environment().get().setDspDiagnostics(config.dspDiagnostics().trim());
+                String dspLevel = System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL, "full");
+                Nd4j.framework.execution().environment().get().setDspDiagnosticsLevel(dspLevel);
+                org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics.initialize();
             } catch (Exception e) {
-                logger.debug("Could not apply DSP diagnostics via framework API: {}", e.getMessage());
+                logger.warn("Could not initialize native DSP diagnostics bridge: {}", e.getMessage());
             }
         }
         if (Boolean.TRUE.equals(config.opTiming())) {

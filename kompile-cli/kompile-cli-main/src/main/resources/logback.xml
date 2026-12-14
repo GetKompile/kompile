@@ -25,7 +25,10 @@
         </encoder>
     </appender>
 
-    <logger name="org.eclipse.deeplearning4j" level="WARN"/>
+    <logger name="org.eclipse.deeplearning4j" level="${kompile.serving.logLevel:-WARN}"/>
+    <logger name="ai.kompile.app.llm" level="${kompile.serving.logLevel:-WARN}"/>
+    <logger name="ai.kompile.app.subprocess" level="${kompile.serving.logLevel:-WARN}"/>
+    <logger name="ai.kompile.modelmanager" level="${kompile.serving.logLevel:-WARN}"/>
     <logger name="ai.konduit.serving" level="WARN"/>
     <logger name="io.micrometer" level="WARN"/>
     <logger name="io.prometheus" level="WARN"/>

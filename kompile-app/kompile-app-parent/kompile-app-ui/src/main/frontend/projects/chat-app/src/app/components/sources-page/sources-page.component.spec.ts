@@ -562,6 +562,7 @@ describe('SourcesPageComponent', () => {
     expect(component.peerLogsUrl('spark')).toBe('#/logs?peer=spark');
 
     component.applyDspDiagnosticPreset('GRAPH_REPLAY,SEGMENT');
+    component.localDiagServingLogLevel = 'INFO';
     component.localDiagTritonVerbose = true;
     component.saveLocalDiagnostics(false);
 
@@ -570,6 +571,7 @@ describe('SourcesPageComponent', () => {
     expect(postReq.request.body).toEqual(jasmine.objectContaining({
       dspDiagnostics: 'GRAPH_REPLAY,SEGMENT',
       dspDiagnosticsLevel: 'full',
+      servingLogLevel: 'INFO',
       tritonVerbose: true,
       reset: false
     }));
@@ -580,6 +582,7 @@ describe('SourcesPageComponent', () => {
       diagnostics: {
         dspDiagnostics: 'GRAPH_REPLAY,SEGMENT',
         dspDiagnosticsLevel: 'full',
+        servingLogLevel: 'INFO',
         opTiming: false,
         tritonVerbose: true,
         debug: false,
@@ -597,6 +600,7 @@ describe('SourcesPageComponent', () => {
       diagnostics: {
         dspDiagnostics: 'GRAPH_REPLAY,SEGMENT',
         dspDiagnosticsLevel: 'full',
+        servingLogLevel: 'INFO',
         opTiming: false,
         tritonVerbose: true,
         debug: false,
@@ -607,6 +611,7 @@ describe('SourcesPageComponent', () => {
     });
 
     expect(component.localDiagnosticsSummary).toContain('DSP=GRAPH_REPLAY,SEGMENT (full)');
+    expect(component.localDiagnosticsSummary).toContain('Serving=INFO');
     expect(component.localDiagnosticsSummary).toContain('Triton verbose');
   });
 });

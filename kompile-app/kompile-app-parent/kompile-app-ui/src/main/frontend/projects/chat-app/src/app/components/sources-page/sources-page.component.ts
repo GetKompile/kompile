@@ -233,6 +233,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localRuntimeSaving = false;
   localDiagDspInput = '';
   localDiagDspLevel = 'full';
+  localDiagServingLogLevel = 'WARN';
   localDiagOpTiming = false;
   localDiagTritonVerbose = false;
   localDiagDebug = false;
@@ -244,6 +245,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   readonly dspDiagnosticPresets: Array<{ label: string; value: string }> = [
     { label: 'Off', value: '' },
     { label: 'ALL', value: 'ALL' },
+    { label: 'COMPILE,TIMING,PHASE', value: 'COMPILE,TIMING,PHASE' },
     { label: 'GRAPH_REPLAY,SEGMENT', value: 'GRAPH_REPLAY,SEGMENT' },
     { label: 'EXECUTE,TIMING', value: 'EXECUTE,TIMING' },
     { label: 'MEMORY,BACKEND', value: 'MEMORY,BACKEND' },
@@ -1238,6 +1240,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     if (diag) {
       this.localDiagDspInput = diag.dspDiagnostics || '';
       this.localDiagDspLevel = diag.dspDiagnosticsLevel || 'full';
+      this.localDiagServingLogLevel = (diag.servingLogLevel || 'WARN').toUpperCase();
       this.localDiagOpTiming = Boolean(diag.opTiming);
       this.localDiagTritonVerbose = Boolean(diag.tritonVerbose);
       this.localDiagDebug = Boolean(diag.debug);
@@ -1252,6 +1255,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     const parts: string[] = [];
     if (this.localDiagDspInput.trim()) {
       parts.push(`DSP=${this.localDiagDspInput.trim()} (${this.localDiagDspLevel || 'full'})`);
+    }
+    if (this.localDiagServingLogLevel && this.localDiagServingLogLevel !== 'WARN') {
+      parts.push(`Serving=${this.localDiagServingLogLevel}`);
     }
     if (this.localDiagTritonVerbose) parts.push('Triton verbose');
     if (this.localDiagOpTiming) parts.push('Op timing');
@@ -1281,6 +1287,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
           debug: this.localDiagDebug,
           verbose: this.localDiagVerbose,
           javacppLoggerDebug: this.localDiagJavacppDebug,
+          servingLogLevel: this.localDiagServingLogLevel || 'WARN',
           reset: false
         };
     this.api.updateLocalModelsDiagnostics(payload)

@@ -167,7 +167,21 @@ public class HarnessSourcesController {
             Boolean debug,
             Boolean verbose,
             Boolean javacppLoggerDebug,
-            boolean reset) { }
+            boolean reset,
+            String servingLogLevel) {
+        public LocalModelDiagnosticsRequest(
+                String dspDiagnostics,
+                String dspDiagnosticsLevel,
+                Boolean opTiming,
+                Boolean tritonVerbose,
+                Boolean debug,
+                Boolean verbose,
+                Boolean javacppLoggerDebug,
+                boolean reset) {
+            this(dspDiagnostics, dspDiagnosticsLevel, opTiming, tritonVerbose,
+                    debug, verbose, javacppLoggerDebug, reset, null);
+        }
+    }
 
     public record LocalModelActionRequest(String modelId) { }
 
@@ -440,7 +454,7 @@ public class HarnessSourcesController {
                 req.dspDiagnostics(), req.dspDiagnosticsLevel(),
                 req.opTiming(), req.tritonVerbose(),
                 req.debug(), req.verbose(),
-                req.javacppLoggerDebug(), req.reset()));
+                req.javacppLoggerDebug(), req.servingLogLevel(), req.reset()));
     }
 
     @PostMapping("/local-models/stop")

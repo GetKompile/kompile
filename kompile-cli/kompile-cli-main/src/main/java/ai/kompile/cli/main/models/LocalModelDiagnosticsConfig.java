@@ -41,8 +41,8 @@ import java.util.stream.Stream;
  * Slim read/merge view of the ND4J / DSP troubleshooting flags inside the shared
  * {@code ~/.kompile/config/nd4j-environment-config.json} managed by Kompile.
  *
- * <p>Only mutates the seven diagnostic keys ({@code dspDiagnostics}, {@code dspDiagnosticsLevel},
- * {@code opTiming}, {@code tritonVerbose}, {@code debug}, {@code verbose},
+ * <p>Only mutates the eight diagnostic keys ({@code dspDiagnostics}, {@code dspDiagnosticsLevel},
+ * {@code servingLogLevel}, {@code opTiming}, {@code tritonVerbose}, {@code debug}, {@code verbose},
  * {@code javacppLoggerDebug}) while preserving every other field written by
  * {@code kompile-app-main} untouched.</p>
  */
@@ -53,32 +53,53 @@ public record LocalModelDiagnosticsConfig(
         boolean tritonVerbose,
         boolean debug,
         boolean verbose,
-        boolean javacppLoggerDebug) {
+        boolean javacppLoggerDebug,
+        String servingLogLevel) {
 
     public static final String DSP_DIAGNOSTICS_PROP = "nd4j.dsp.diagnostics";
     public static final String DSP_DIAGNOSTICS_LEVEL_PROP = "nd4j.dsp.diagnostics.level";
     public static final String OP_TIMING_PROP = "nd4j.op.timing";
     public static final String JAVACPP_DEBUG_PROP = "org.bytedeco.javacpp.logger.debug";
+    public static final String SERVING_LOG_LEVEL_PROP = "kompile.serving.logLevel";
+    public static final String DSP_DIAGNOSTICS_ENV = "ND4J_DSP_DIAGNOSTICS";
+    public static final String DSP_DIAGNOSTICS_LEVEL_ENV = "ND4J_DSP_DIAGNOSTICS_LEVEL";
+    public static final String OP_TIMING_ENV = "ND4J_OP_TIMING";
+    public static final String DEFAULT_SERVING_LOG_LEVEL = "WARN";
 
     public static final List<String> RECOMMENDED_DSP_PRESETS = List.of(
             "",
             "ALL",
+            "COMPILE,TIMING,PHASE",
             "GRAPH_REPLAY,SEGMENT",
             "EXECUTE,TIMING",
             "MEMORY,BACKEND",
             "COMPILE,JIT");
 
     private static final Set<String> VALID_LEVELS = Set.of("summary", "detailed", "full");
+    private static final Set<String> VALID_SERVING_LOG_LEVELS = Set.of("ERROR", "WARN", "INFO", "DEBUG");
     private static final Pattern SAFE_CATEGORIES = Pattern.compile("^[A-Za-z0-9_, -]{0,200}$");
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final Object IO_LOCK = new Object();
 
     public static final LocalModelDiagnosticsConfig OFF =
-            new LocalModelDiagnosticsConfig("", "full", false, false, false, false, false);
+            new LocalModelDiagnosticsConfig("", "full", false, false, false, false, false, DEFAULT_SERVING_LOG_LEVEL);
+
+    public LocalModelDiagnosticsConfig(
+            String dspDiagnostics,
+            String dspDiagnosticsLevel,
+            boolean opTiming,
+            boolean tritonVerbose,
+            boolean debug,
+            boolean verbose,
+            boolean javacppLoggerDebug) {
+        this(dspDiagnostics, dspDiagnosticsLevel, opTiming, tritonVerbose, debug, verbose, javacppLoggerDebug,
+                DEFAULT_SERVING_LOG_LEVEL);
+    }
 
     public LocalModelDiagnosticsConfig {
         dspDiagnostics = normalizeDspDiagnostics(dspDiagnostics);
         dspDiagnosticsLevel = normalizeDspLevel(dspDiagnosticsLevel);
+        servingLogLevel = normalizeServingLogLevel(servingLogLevel);
     }
 
     public static Path configFile(Path kompileHome) {
@@ -124,18 +145,34 @@ public record LocalModelDiagnosticsConfig(
         return lower;
     }
 
+    public static String normalizeServingLogLevel(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_SERVING_LOG_LEVEL;
+        }
+        String upper = raw.trim().toUpperCase(Locale.ROOT);
+        if ("DEFAULT".equals(upper) || "OFF".equals(upper)) {
+            return DEFAULT_SERVING_LOG_LEVEL;
+        }
+        if (!VALID_SERVING_LOG_LEVELS.contains(upper)) {
+            throw new IllegalArgumentException(
+                    "Invalid servingLogLevel: " + raw + " (expected: ERROR, WARN, INFO, or DEBUG)");
+        }
+        return upper;
+    }
+
     public boolean anyEnabled() {
         return !dspDiagnostics.isEmpty()
                 || opTiming
                 || tritonVerbose
                 || debug
                 || verbose
-                || javacppLoggerDebug;
+                || javacppLoggerDebug
+                || !DEFAULT_SERVING_LOG_LEVEL.equals(servingLogLevel);
     }
 
     /**
      * JVM {@code -D} system properties that must be set before ND4J / native {@code libnd4j}
-     * initializes in a serving subprocess.
+     * or Logback initializes in a serving subprocess.
      */
     public Map<String, String> toJvmProperties() {
         Map<String, String> props = new LinkedHashMap<>();
@@ -149,17 +186,41 @@ public record LocalModelDiagnosticsConfig(
         if (javacppLoggerDebug) {
             props.put(JAVACPP_DEBUG_PROP, "true");
         }
+        if (!DEFAULT_SERVING_LOG_LEVEL.equals(servingLogLevel)) {
+            props.put(SERVING_LOG_LEVEL_PROP, servingLogLevel);
+        }
         return props;
+    }
+
+    /**
+     * Process environment variables read directly by native {@code libnd4j}
+     * ({@code DspConfig::initFromEnvironment()} / {@code DspDiagnostics::applyDspConfig()})
+     * when the serving subprocess boots.
+     */
+    public Map<String, String> toEnvironmentVariables() {
+        Map<String, String> env = new LinkedHashMap<>();
+        if (!dspDiagnostics.isEmpty()) {
+            env.put(DSP_DIAGNOSTICS_ENV, dspDiagnostics);
+            env.put(DSP_DIAGNOSTICS_LEVEL_ENV, dspDiagnosticsLevel);
+        }
+        if (opTiming) {
+            env.put(OP_TIMING_ENV, "true");
+        }
+        return env;
     }
 
     /** Deterministic signature included in warm-server reuse checks. */
     public String signature() {
-        return "dsp=" + (dspDiagnostics.isEmpty() ? "off" : dspDiagnostics + ":" + dspDiagnosticsLevel)
+        String base = "dsp=" + (dspDiagnostics.isEmpty() ? "off" : dspDiagnostics + ":" + dspDiagnosticsLevel)
                 + ",opTiming=" + opTiming
                 + ",tritonVerbose=" + tritonVerbose
                 + ",debug=" + debug
                 + ",verbose=" + verbose
                 + ",javacppDebug=" + javacppLoggerDebug;
+        if (!DEFAULT_SERVING_LOG_LEVEL.equals(servingLogLevel)) {
+            base += ",logLevel=" + servingLogLevel;
+        }
+        return base;
     }
 
     public ObjectNode toJson() {
@@ -171,6 +232,7 @@ public record LocalModelDiagnosticsConfig(
         node.put("debug", debug);
         node.put("verbose", verbose);
         node.put("javacppLoggerDebug", javacppLoggerDebug);
+        node.put("servingLogLevel", servingLogLevel);
         node.put("anyEnabled", anyEnabled());
         return node;
     }
@@ -206,9 +268,12 @@ public record LocalModelDiagnosticsConfig(
         boolean debug = root.path("debug").asBoolean(false);
         boolean verbose = root.path("verbose").asBoolean(false);
         boolean javacppDebug = root.path("javacppLoggerDebug").asBoolean(false);
+        String logLevel = root.has("servingLogLevel") && !root.get("servingLogLevel").isNull()
+                ? root.get("servingLogLevel").asText(DEFAULT_SERVING_LOG_LEVEL) : DEFAULT_SERVING_LOG_LEVEL;
         return new LocalModelDiagnosticsConfig(
                 safeNormalizeDsp(dsp), safeNormalizeLevel(level),
-                opTiming, tritonVerbose, debug, verbose, javacppDebug);
+                opTiming, tritonVerbose, debug, verbose, javacppDebug,
+                safeNormalizeServingLogLevel(logLevel));
     }
 
     private static String safeNormalizeDsp(String raw) {
@@ -227,6 +292,14 @@ public record LocalModelDiagnosticsConfig(
         }
     }
 
+    private static String safeNormalizeServingLogLevel(String raw) {
+        try {
+            return normalizeServingLogLevel(raw);
+        } catch (IllegalArgumentException ignored) {
+            return DEFAULT_SERVING_LOG_LEVEL;
+        }
+    }
+
     public static LocalModelDiagnosticsConfig update(
             Path kompileHome,
             String dspDiagnostics, boolean hasDspDiagnostics,
@@ -236,6 +309,24 @@ public record LocalModelDiagnosticsConfig(
             Boolean debug,
             Boolean verbose,
             Boolean javacppLoggerDebug) throws IOException {
+        return update(
+                kompileHome,
+                dspDiagnostics, hasDspDiagnostics,
+                dspDiagnosticsLevel, hasDspDiagnosticsLevel,
+                opTiming, tritonVerbose, debug, verbose, javacppLoggerDebug,
+                null, false);
+    }
+
+    public static LocalModelDiagnosticsConfig update(
+            Path kompileHome,
+            String dspDiagnostics, boolean hasDspDiagnostics,
+            String dspDiagnosticsLevel, boolean hasDspDiagnosticsLevel,
+            Boolean opTiming,
+            Boolean tritonVerbose,
+            Boolean debug,
+            Boolean verbose,
+            Boolean javacppLoggerDebug,
+            String servingLogLevel, boolean hasServingLogLevel) throws IOException {
         Path file = configFile(kompileHome);
         synchronized (IO_LOCK) {
             ObjectNode root = readExistingOrCreate(file);
@@ -248,10 +339,12 @@ public record LocalModelDiagnosticsConfig(
             boolean nextDebug = debug != null ? debug : current.debug();
             boolean nextVerbose = verbose != null ? verbose : current.verbose();
             boolean nextJavacppDebug = javacppLoggerDebug != null ? javacppLoggerDebug : current.javacppLoggerDebug();
+            String nextServingLogLevel = hasServingLogLevel
+                    ? normalizeServingLogLevel(servingLogLevel) : current.servingLogLevel();
 
             LocalModelDiagnosticsConfig updated = new LocalModelDiagnosticsConfig(
                     nextDsp, nextLevel, nextOpTiming, nextTritonVerbose,
-                    nextDebug, nextVerbose, nextJavacppDebug);
+                    nextDebug, nextVerbose, nextJavacppDebug, nextServingLogLevel);
             applyToObjectNode(root, updated);
             writeAtomically(file, root);
             return updated;
@@ -422,6 +515,11 @@ public record LocalModelDiagnosticsConfig(
         root.put("debug", cfg.debug());
         root.put("verbose", cfg.verbose());
         root.put("javacppLoggerDebug", cfg.javacppLoggerDebug());
+        if (DEFAULT_SERVING_LOG_LEVEL.equals(cfg.servingLogLevel())) {
+            root.remove("servingLogLevel");
+        } else {
+            root.put("servingLogLevel", cfg.servingLogLevel());
+        }
     }
 
     private static ObjectNode readExistingOrCreate(Path file) throws IOException {
