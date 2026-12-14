@@ -343,6 +343,7 @@ jobs:
             "${VARIANT}"
             --jars-only
             --skip-maven-install
+            --archive-format zip
             --version "${VERSION}"
             --platform "${PLATFORM}"
             --output-dir "${OUTPUT_DIR}"
@@ -356,6 +357,8 @@ jobs:
           base="$(basename "${archive}" .zip)"
           checksum="${archive}.sha256"
           test -f "${checksum}"
+          # The staged tree holds the same bytes as the archive; only the archive ships.
+          rm -rf "${OUTPUT_DIR:?}/${base}"
           echo "archive=${archive}" >> "${GITHUB_OUTPUT}"
           echo "checksum=${checksum}" >> "${GITHUB_OUTPUT}"
           echo "base=${base}" >> "${GITHUB_OUTPUT}"
@@ -369,6 +372,22 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
+          if [ "${VARIANT}" = "local-runtime" ]; then
+            # Inspect the ZIP central directory directly instead of extracting 5-7 GB of
+            # shaded JARs to disk just to check archive layout.
+            python3 - "${ARCHIVE}" "${BASE}" <<'PY'
+          import sys
+          import zipfile
+
+          archive, base = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(archive) as zf:
+              names = set(zf.namelist())
+              for rel in ("lib/kompile-local-runtime.jar", ".dist-info.json"):
+                  entry = f"{base}/{rel}"
+                  assert entry in names, f"local-runtime archive missing {entry}"
+          PY
+            exit 0
+          fi
           EXTRACTED="${RUNNER_TEMP}/kompile-java-smoke"
           python3 - "${ARCHIVE}" "${EXTRACTED}" <<'PY'
           from pathlib import Path

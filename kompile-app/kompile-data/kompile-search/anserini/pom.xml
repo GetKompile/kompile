@@ -57,6 +57,10 @@
     <!-- Default empty so ${argLine} in surefire resolves when JaCoCo is absent.
          JaCoCo's prepare-agent goal overrides this with its agent string at build time. -->
     <argLine></argLine>
+    <!-- Allow backend/runtime overlays that only consume thin Anserini classes to skip the
+         standalone React demo UI and attached fatjar. -->
+    <anserini.skip.frontend>false</anserini.skip.frontend>
+    <anserini.skip.fatjar>false</anserini.skip.fatjar>
   </properties>
 
   <scm>
@@ -168,6 +172,7 @@
               <goal>shade</goal>
             </goals>
             <configuration>
+              <skip>${anserini.skip.fatjar}</skip>
               <filters>
                 <filter>
                   <artifact>*:*</artifact>
@@ -243,6 +248,7 @@
         <artifactId>frontend-maven-plugin</artifactId>
         <version>1.15.0</version>
         <configuration>
+          <skip>${anserini.skip.frontend}</skip>
           <nodeVersion>${node.version}</nodeVersion>
           <yarnVersion>v1.22.22</yarnVersion>
           <workingDirectory>${frontend.basedir}</workingDirectory>
@@ -302,6 +308,7 @@
             </goals>
             <phase>generate-resources</phase>
             <configuration>
+              <skip>${anserini.skip.frontend}</skip>
               <outputDirectory>${project.build.outputDirectory}/anserini-static</outputDirectory>
               <resources>
                 <resource>

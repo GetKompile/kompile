@@ -628,7 +628,7 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
     echo "──── Step 1: Building Java modules ────────────────────────────────"
     echo ""
 
-    BUILD_CMD=("${MVN}" clean install -DskipTests "${MAVEN_BUILD_ARGS[@]}")
+    BUILD_CMD=("${MVN}" -ntp clean install -DskipTests "${MAVEN_BUILD_ARGS[@]}")
     if [ -n "${MAVEN_THREADS}" ]; then
         if [[ ! "${MAVEN_THREADS}" =~ ^[0-9]+(\.[0-9]+)?C?$ ]]; then
             echo "ERROR: invalid KOMPILE_MAVEN_THREADS value: ${MAVEN_THREADS}" >&2
@@ -666,8 +666,16 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
             ;;
         local-runtime)
             # Backend-coupled local runtime companion + optional serving workers.
+            # Skip unused kompile-cli-main fat-jar/manpages (pulled only via test-scope
+            # cli-harness) and Anserini's standalone React demo UI / attached fatjar.
             JAVA_BUILD_MODULES=":kompile-local-runtime,:kompile-app-subprocess-serving,:kompile-pipeline-serving"
             JAVA_BUILD_ALSO_MAKE=true
+            BUILD_CMD+=(
+                "-Dkompile.cli.skipShade=true"
+                "-DskipManPages=true"
+                "-Danserini.skip.frontend=true"
+                "-Danserini.skip.fatjar=true"
+            )
             ;;
         contextual-intelligence)
             # Backend-agnostic Contextual Intelligence webapp (graphs, ontologies, reasoning, GraphRAG QA).

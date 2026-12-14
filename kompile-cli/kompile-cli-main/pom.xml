@@ -32,6 +32,8 @@
     <properties>
         <!-- Man-page/asciidoc generation dominates test-run output; -DskipManPages=true quiets it. -->
         <skipManPages>false</skipManPages>
+        <!-- Skip shaded CLI fat-jar when building companion overlays that never package kompile-cli.jar. -->
+        <kompile.cli.skipShade>false</kompile.cli.skipShade>
     </properties>
 
     <dependencies>
@@ -862,6 +864,7 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>
                 <configuration>
+                    <skip>${kompile.cli.skipShade}</skip>
                     <shadedArtifactAttached>true</shadedArtifactAttached>
                     <createDependencyReducedPom>true</createDependencyReducedPom>
                     <filters>
