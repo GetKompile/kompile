@@ -159,6 +159,31 @@ class StagingServiceChatTemplateTest {
                 "no template was declared, so none should be fabricated");
     }
 
+    @Test
+    @DisplayName("a staged GGUF carries add_bos_token and add_eos_token into tokenizer_config.json without overwriting authored values")
+    void carriesAddBosAndAddEosFlagsFromGguf() throws Exception {
+        Path gguf = sourceDir.resolve("bos-flags.gguf");
+        Files.write(gguf, ggufHeader(TEMPLATE, Boolean.FALSE, Boolean.TRUE));
+        Files.writeString(sourceDir.resolve(TextModelAssetMap.TOKENIZER_FILE),
+                "{\"model\": {\"vocab\": {}}}");
+
+        JsonNode config = stageAndReadTokenizerConfig("chat-template-bos-flags", gguf);
+
+        assertTrue(config.hasNonNull("add_bos_token"));
+        assertFalse(config.path("add_bos_token").asBoolean());
+        assertTrue(config.hasNonNull("add_eos_token"));
+        assertTrue(config.path("add_eos_token").asBoolean());
+
+        // Existing authored add_bos_token must never be overwritten by the GGUF flag.
+        Files.writeString(sourceDir.resolve(TextModelAssetMap.TOKENIZER_CONFIG_FILE),
+                "{\"chat_template\": \"AUTHORED\", \"add_bos_token\": true}");
+        JsonNode preserved = stageAndReadTokenizerConfig("chat-template-bos-flags-authored", gguf);
+        assertTrue(preserved.path("add_bos_token").asBoolean(),
+                "authored add_bos_token must outrank the GGUF flag");
+        assertTrue(preserved.path("add_eos_token").asBoolean(),
+                "missing add_eos_token should still be backfilled from GGUF");
+    }
+
     // ---------------------------------------------------------------------------------------
 
     private JsonNode stageAndReadTokenizerConfig(String modelId, Path gguf) throws Exception {
@@ -206,27 +231,48 @@ class StagingServiceChatTemplateTest {
 
     private static final int GGUF_MAGIC = 0x46554747;
     private static final int TYPE_UINT32 = 4;
+    private static final int TYPE_BOOL = 7;
     private static final int TYPE_STRING = 8;
     private static final int TYPE_ARRAY = 9;
 
     private static byte[] ggufHeader(String chatTemplate) throws IOException {
+        return ggufHeader(chatTemplate, null, null);
+    }
+
+    private static byte[] ggufHeader(String chatTemplate, Boolean addBosToken, Boolean addEosToken)
+            throws IOException {
         List<String> tokens = List.of("<|startoftext|>", "<|im_start|>", "<|im_end|>", "hello");
+        long kvCount = 4L
+                + (chatTemplate != null ? 1L : 0L)
+                + (addBosToken != null ? 1L : 0L)
+                + (addEosToken != null ? 1L : 0L);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(le4(GGUF_MAGIC));
         out.write(le4(3));                                   // GGUF version
         out.write(le8(0L));                                  // tensor count
-        out.write(le8(chatTemplate == null ? 4L : 5L));      // metadata KV count
+        out.write(le8(kvCount));                             // metadata KV count
 
         writeKvString(out, "general.architecture", "llama");
         writeKvStringArray(out, "tokenizer.ggml.tokens", tokens);
         writeKvUInt32(out, "tokenizer.ggml.bos_token_id", tokens.indexOf("<|startoftext|>"));
         writeKvUInt32(out, "tokenizer.ggml.eos_token_id", tokens.indexOf("<|im_end|>"));
         if (chatTemplate != null) {
-            // Declares exactly the 5 KV pairs announced above: the untemplated fixture is a
-            // valid, well-formed header — not a corrupt one the reader recovers from by error.
             writeKvString(out, "tokenizer.chat_template", chatTemplate);
         }
+        if (addBosToken != null) {
+            writeKvBool(out, "tokenizer.ggml.add_bos_token", addBosToken);
+        }
+        if (addEosToken != null) {
+            writeKvBool(out, "tokenizer.ggml.add_eos_token", addEosToken);
+        }
         return out.toByteArray();
+    }
+
+    private static void writeKvBool(ByteArrayOutputStream out, String key, boolean value)
+            throws IOException {
+        writeGgufString(out, key);
+        out.write(le4(TYPE_BOOL));
+        out.write(value ? 1 : 0);
     }
 
     private static void writeKvString(ByteArrayOutputStream out, String key, String value)

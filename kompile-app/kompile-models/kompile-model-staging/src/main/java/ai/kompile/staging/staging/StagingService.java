@@ -1904,6 +1904,8 @@ public class StagingService implements ai.kompile.core.staging.StagingServiceApi
             int bosId;
             int eosId;
             int padId;
+            Boolean addBosToken;
+            Boolean addEosToken;
             try (GGUFReader reader = new GGUFReader(gguf.toFile())) {
                 GGUFHeader header = reader.getHeader();
                 template = header.getChatTemplate();
@@ -1911,6 +1913,8 @@ public class StagingService implements ai.kompile.core.staging.StagingServiceApi
                 bosId = header.getBosTokenId();
                 eosId = header.getEosTokenId();
                 padId = header.getPadTokenId();
+                addBosToken = header.getAddBosToken();
+                addEosToken = header.getAddEosToken();
             }
 
             // A GGUF that declares no chat template must not get a fabricated tokenizer_config.json:
@@ -1931,7 +1935,7 @@ public class StagingService implements ai.kompile.core.staging.StagingServiceApi
                     ? requireObjectConfig(configPath)
                     : objectMapper.createObjectNode();
             boolean changed = applyTokenizerMetadata(
-                    config, template, tokens, bosId, eosId, padId);
+                    config, template, tokens, bosId, eosId, padId, addBosToken, addEosToken);
             if (!changed) {
                 log.debug("Tokenizer metadata already complete for model {}", modelId);
                 return true;
@@ -1943,14 +1947,16 @@ public class StagingService implements ai.kompile.core.staging.StagingServiceApi
             replaceAtomically(partial, configPath);
             log.info(
                     "Wrote {} for model {} from source container {} "
-                            + "(chatTemplate={}, bos={}, eos={}, pad={})",
+                            + "(chatTemplate={}, bos={}, eos={}, pad={}, addBos={}, addEos={})",
                     TextModelAssetMap.TOKENIZER_CONFIG_FILE,
                     modelId,
                     gguf.getFileName(),
                     config.hasNonNull("chat_template"),
                     config.hasNonNull("bos_token"),
                     config.hasNonNull("eos_token"),
-                    config.hasNonNull("pad_token"));
+                    config.hasNonNull("pad_token"),
+                    config.hasNonNull("add_bos_token"),
+                    config.hasNonNull("add_eos_token"));
             return true;
         } catch (Exception e) {
             log.warn(
@@ -1976,6 +1982,18 @@ public class StagingService implements ai.kompile.core.staging.StagingServiceApi
             int bosId,
             int eosId,
             int padId) {
+        return applyTokenizerMetadata(config, chatTemplate, tokens, bosId, eosId, padId, null, null);
+    }
+
+    static boolean applyTokenizerMetadata(
+            ObjectNode config,
+            String chatTemplate,
+            List<String> tokens,
+            int bosId,
+            int eosId,
+            int padId,
+            Boolean addBosToken,
+            Boolean addEosToken) {
         boolean changed = false;
         if ((!config.hasNonNull("chat_template")
                 || config.path("chat_template").asText("").isBlank())
@@ -1987,7 +2005,18 @@ public class StagingService implements ai.kompile.core.staging.StagingServiceApi
         changed |= putTokenIfResolvable(config, "bos_token", tokens, bosId);
         changed |= putTokenIfResolvable(config, "eos_token", tokens, eosId);
         changed |= putTokenIfResolvable(config, "pad_token", tokens, padId);
+        changed |= putBooleanIfPresent(config, "add_bos_token", addBosToken);
+        changed |= putBooleanIfPresent(config, "add_eos_token", addEosToken);
         return changed;
+    }
+
+    private static boolean putBooleanIfPresent(
+            ObjectNode config, String field, Boolean value) {
+        if (config.hasNonNull(field) || value == null) {
+            return false;
+        }
+        config.put(field, value);
+        return true;
     }
 
     private static boolean putTokenIfResolvable(

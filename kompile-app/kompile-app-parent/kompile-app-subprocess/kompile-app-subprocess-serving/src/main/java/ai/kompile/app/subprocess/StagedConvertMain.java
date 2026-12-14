@@ -282,6 +282,8 @@ public final class StagedConvertMain {
             int bosId;
             int eosId;
             int padId;
+            Boolean addBosToken;
+            Boolean addEosToken;
             try (GGUFReader reader = new GGUFReader(gguf.toFile())) {
                 GGUFHeader header = reader.getHeader();
                 template = header.getChatTemplate();
@@ -289,6 +291,14 @@ public final class StagedConvertMain {
                 bosId = header.getBosTokenId();
                 eosId = header.getEosTokenId();
                 padId = header.getPadTokenId();
+                addBosToken = header.getAddBosToken();
+                addEosToken = header.getAddEosToken();
+            }
+
+            if (!Files.isRegularFile(configPath) && (template == null || template.isBlank())) {
+                System.out.println("[stage] source GGUF declares no chat template; "
+                        + "leaving tokenizer_config.json unwritten");
+                return;
             }
 
             com.fasterxml.jackson.databind.ObjectMapper objectMapper =
@@ -306,7 +316,7 @@ public final class StagedConvertMain {
                 config = objectMapper.createObjectNode();
             }
             boolean changed = applyTokenizerMetadata(
-                    config, template, tokens, bosId, eosId, padId);
+                    config, template, tokens, bosId, eosId, padId, addBosToken, addEosToken);
             if (!changed) {
                 System.out.println("[stage] tokenizer_config.json already complete");
                 return;
@@ -321,7 +331,9 @@ public final class StagedConvertMain {
                     + config.hasNonNull("chat_template") + ", bos="
                     + config.hasNonNull("bos_token") + ", eos="
                     + config.hasNonNull("eos_token") + ", pad="
-                    + config.hasNonNull("pad_token") + ")");
+                    + config.hasNonNull("pad_token") + ", addBos="
+                    + config.hasNonNull("add_bos_token") + ", addEos="
+                    + config.hasNonNull("add_eos_token") + ")");
         } catch (Exception e) {
             // Metadata migration is best-effort: the model remains servable when a
             // pre-existing tokenizer_config.json already carries the template, and
@@ -339,6 +351,18 @@ public final class StagedConvertMain {
             int bosId,
             int eosId,
             int padId) {
+        return applyTokenizerMetadata(config, chatTemplate, tokens, bosId, eosId, padId, null, null);
+    }
+
+    static boolean applyTokenizerMetadata(
+            com.fasterxml.jackson.databind.node.ObjectNode config,
+            String chatTemplate,
+            List<String> tokens,
+            int bosId,
+            int eosId,
+            int padId,
+            Boolean addBosToken,
+            Boolean addEosToken) {
         boolean changed = false;
         if ((!config.hasNonNull("chat_template")
                 || config.path("chat_template").asText("").isBlank())
@@ -350,7 +374,19 @@ public final class StagedConvertMain {
         changed |= putTokenIfResolvable(config, "bos_token", tokens, bosId);
         changed |= putTokenIfResolvable(config, "eos_token", tokens, eosId);
         changed |= putTokenIfResolvable(config, "pad_token", tokens, padId);
+        changed |= putBooleanIfPresent(config, "add_bos_token", addBosToken);
+        changed |= putBooleanIfPresent(config, "add_eos_token", addEosToken);
         return changed;
+    }
+
+    private static boolean putBooleanIfPresent(
+            com.fasterxml.jackson.databind.node.ObjectNode config,
+            String field, Boolean value) {
+        if (config.hasNonNull(field) || value == null) {
+            return false;
+        }
+        config.put(field, value);
+        return true;
     }
 
     private static boolean putTokenIfResolvable(
