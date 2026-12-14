@@ -108,7 +108,26 @@ class KompileCliHarnessClientTest {
     void unsupportedSetupDoesNotExposeAnOldLauncherEcho() {
         client = clientWith(new FakeProcess("echoed private-key", "parser private-key", 2));
         var result = client.setupChat(tempDir.toString(), new ObjectMapper().createObjectNode().put("action", "catalog"));
-        assertFalse(result.path("available").asBoolean()); assertFalse(result.toString().contains("private-key"));
+        assertFalse(result.path("available").asBoolean());
+        assertFalse(result.toString().contains("private-key"));
+        assertFalse(result.path("status").asText().contains("does not support web setup"),
+                "Setup failures must not report the misleading unsupported-CLI message: " + result);
+    }
+
+    @Test
+    void setupAndCapabilitiesIgnoreNonJsonStdoutPrefixLines() {
+        String logbackBanner = "21:16:04,123 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback.xml]\n"
+                + "21:16:04,124 |-WARN in ch.qos.logback.classic.LoggerContext[default] - Resource [logback.xml] occurs multiple times on the classpath.\n";
+        client = clientWith(new FakeProcess(logbackBanner + "{\"ok\":true,\"available\":true}\n", "", 0));
+        var setup = client.setupChat(tempDir.toString(), new ObjectMapper().createObjectNode().put("action", "catalog"));
+        assertTrue(setup.path("ok").asBoolean(), "setupChat should parse JSON after non-JSON stdout lines: " + setup);
+
+        client = clientWith(new FakeProcess(
+                logbackBanner + "{\"engine\":\"kompile-cli-main\",\"available\":true,\"provider\":\"local\",\"model\":\"lfm2.5\"}\n",
+                "", 0));
+        var caps = client.capabilities(tempDir.toString(), true);
+        assertTrue(caps.path("available").asBoolean(), "capabilities should parse JSON after non-JSON stdout lines: " + caps);
+        assertEquals("lfm2.5", caps.path("model").asText());
     }
     @Test
     void commandUsesHarnessPersonaSessionAndStdinWithoutPuttingPromptInArgv() {

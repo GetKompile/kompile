@@ -520,6 +520,7 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         Thread errors = null;
         StringBuffer stdout = new StringBuffer();
         StringBuffer discarded = new StringBuffer();
+        boolean launched = false;
         try {
             Path directory = resolveWorkingDirectory(workingDirectory);
             byte[] input = mapper.writeValueAsBytes(payload);
@@ -528,28 +529,36 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             command.add("chat"); command.add("--web-setup");
             command.add("--working-dir"); command.add(directory.toString());
             child = processStarter.start(List.copyOf(command), directory);
+            launched = true;
             // Drain before writing to avoid pipe deadlocks; diagnostics are never returned or logged.
             reader = drain(child.getInputStream(), stdout, "web-chat-setup-stdout", MAX_REPORT_CHARS);
             errors = drain(child.getErrorStream(), discarded, "web-chat-setup-stderr");
             try (var stdin = child.getOutputStream()) { stdin.write(input); stdin.write('\n'); }
-            if (!child.waitFor(45, TimeUnit.SECONDS)) {
+            if (!child.waitFor(90, TimeUnit.SECONDS)) {
                 terminate(child);
                 return mapper.createObjectNode().put("available", false).put("ok", false)
-                        .put("status", "Chat setup timed out; use terminal setup");
+                        .put("status", "Chat setup timed out");
             }
             join(reader, 2000L); join(errors, 2000L);
-            JsonNode result = mapper.readTree(stdout.toString().trim());
-            if (result == null || !result.isObject()) throw new IOException("Invalid setup response");
-            return result;
+            JsonNode result = parseJsonObjectStdout(stdout.toString());
+            if (result != null) return result;
+            return mapper.createObjectNode().put("available", false).put("ok", false)
+                    .put("status", "Chat setup failed (CLI exited " + child.exitValue()
+                            + " without a valid JSON response)");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             if (child != null) terminate(child);
+            return mapper.createObjectNode().put("available", false).put("ok", false)
+                    .put("status", "Chat setup interrupted");
         } catch (Exception unavailable) {
             if (child != null) terminate(child);
+            // Do not echo raw child stdout/stderr (which could contain request secrets).
+            String reason = !launched && unavailable.getMessage() != null && !unavailable.getMessage().isBlank()
+                    ? bounded(unavailable.getMessage(), 300)
+                    : unavailable.getClass().getSimpleName();
+            return mapper.createObjectNode().put("available", false).put("ok", false)
+                    .put("status", "Chat setup failed: " + reason);
         } finally { join(reader, 500L); join(errors, 500L); }
-        // In particular, do not expose an old launcher's stdin echo or argument-parser diagnostic.
-        return mapper.createObjectNode().put("available", false).put("ok", false)
-                .put("status", "Installed CLI does not support web setup; update it or use terminal setup");
     }
 
     @Override
@@ -1834,7 +1843,10 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             join(outReader, 2_000L);
             join(errReader, 2_000L);
             if (process.exitValue() != 0) return unavailableCapabilities(lastDiagnostic(stderr));
-            JsonNode result = mapper.readTree(stdout.toString().trim());
+            JsonNode result = parseJsonObjectStdout(stdout.toString());
+            if (result == null) {
+                return unavailableCapabilities("Kompile CLI returned an invalid capability document");
+            }
             if (!"kompile-cli-main".equals(result.path("engine").asText())) {
                 return unavailableCapabilities("Resolved executable is not a compatible kompile-cli-main harness");
             }
@@ -1846,6 +1858,36 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             join(outReader, 500L);
             join(errReader, 500L);
         }
+    }
+
+    /**
+     * Parses a JSON object from CLI stdout even if incidental non-JSON lines (such as JVM or
+     * logging status banners) were printed ahead of the JSON payload.
+     */
+    private JsonNode parseJsonObjectStdout(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("{")) {
+            try {
+                JsonNode node = mapper.readTree(trimmed);
+                if (node != null && node.isObject()) return node;
+            } catch (IOException ignored) {
+                // Fall through to line scan below.
+            }
+        }
+        String[] lines = raw.split("\\R");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String line = lines[i].trim();
+            if (line.startsWith("{") && line.endsWith("}")) {
+                try {
+                    JsonNode node = mapper.readTree(line);
+                    if (node != null && node.isObject()) return node;
+                } catch (IOException ignored) {
+                    // Keep scanning earlier lines.
+                }
+            }
+        }
+        return null;
     }
 
     private ObjectNode unavailableCapabilities(String status) {

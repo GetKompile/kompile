@@ -34,7 +34,7 @@ class LocalRuntimeCompanionTest {
     private final ObjectMapper mapper = JsonUtils.newStandardMapper();
 
     @Test
-    void harnessPlusLocalRuntimeCompanionRestoresAllLocalToolsAndCapabilities(@TempDir Path tempDir) {
+    void harnessPlusLocalRuntimeCompanionRestoresAllLocalToolsAndCapabilities(@TempDir Path tempDir) throws Exception {
         assertTrue(InstalledCliExtensions.isLocalRuntimePresent());
         assertTrue(SemanticMemoryEngine.isDenseRuntimeInstalled());
         assertTrue(CodeGraphLearningProvider.load().isPresent());
@@ -62,5 +62,12 @@ class LocalRuntimeCompanionTest {
                 "kompile-local-runtime must carry PipelineServingSubprocessMain on the harness classpath");
         assertNotNull(cl.getResource("META-INF/services/org.nd4j.linalg.factory.Nd4jBackend"),
                 "kompile-local-runtime must carry an Nd4jBackend service registration");
+
+        // Regression guard: combining cli-harness + local-runtime must expose at most ONE
+        // root logback.xml. A second logback.xml causes Logback to print a status banner to
+        // System.out before main() runs, corrupting JSON-on-stdout CLI calls.
+        java.util.List<java.net.URL> logbackConfigs = java.util.Collections.list(cl.getResources("logback.xml"));
+        assertTrue(logbackConfigs.size() <= 1,
+                "Duplicate logback.xml on harness + local-runtime classpath pollutes stdout: " + logbackConfigs);
     }
 }

@@ -226,6 +226,9 @@
                                 <exclude>org/datanucleus/**</exclude>
                                 <exclude>lib/arm64-v8a/**</exclude>
                                 <exclude>lib/x86_64/**</exclude>
+                                <exclude>logback.xml</exclude>
+                                <exclude>logback-test.xml</exclude>
+                                <exclude>logback-spring.xml</exclude>
                                 <exclude>META-INF/*.SF</exclude>
                                 <exclude>META-INF/*.DSA</exclude>
                                 <exclude>META-INF/*.RSA</exclude>

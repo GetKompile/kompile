@@ -96,6 +96,16 @@ public class ServingSubprocessMain {
      */
     static final String IDLE_SHUTDOWN_MS_PROPERTY = "kompile.serving.subprocess.idle-shutdown-ms";
 
+    static {
+        // Dedicated Logback config for standalone serving subprocesses. Using a distinct resource
+        // name prevents a duplicate root logback.xml when this module is shaded into companion
+        // overlays (e.g. kompile-local-runtime.jar) or loaded by host apps (app-admin).
+        if (System.getProperty("logback.configurationFile") == null
+                && ServingSubprocessMain.class.getClassLoader().getResource("logback.xml") == null) {
+            System.setProperty("logback.configurationFile", "kompile-serving-logback.xml");
+        }
+    }
+
     private static final Logger logger = LoggerFactory.getLogger(ServingSubprocessMain.class);
     private static final ObjectMapper OBJECT_MAPPER = JsonUtils.standardMapper();
     private static final ObjectReader ND4J_CONFIG_READER = JsonUtils.newStandardMapper()
