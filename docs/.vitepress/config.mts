@@ -2,16 +2,48 @@ import { defineConfig } from 'vitepress'
 import { mcpToolLinksPlugin } from './mcpToolLinks'
 
 const base = process.env.DOCS_BASE || '/kompile/'
+const siteOrigin = 'https://getkompile.github.io'
+const siteUrl = `${siteOrigin}${base}`
 
 export default defineConfig({
   lang: 'en-US',
   title: 'Kompile',
   description:
-    'The peer-synced, local-first workbench for coding agents — unify Claude Code, Codex, OpenCode, and Hermes with 100% local search, peer-synced recall across your machines, mechanical guardrails for smaller and local models, and optional modular apps.',
+    'The peer-synced, local-first workbench for coding agents. Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall across your machines, and mechanical guardrails.',
   base,
   cleanUrls: true,
   lastUpdated: true,
   ignoreDeadLinks: true,
+
+  sitemap: {
+    hostname: siteUrl
+  },
+
+  transformHead({ pageData }) {
+    const rel = pageData.relativePath
+      .replace(/(^|\/)index\.md$/, '$1')
+      .replace(/\.md$/, '')
+    const canonical = `${siteUrl}${rel}`
+    const title = pageData.title
+      ? pageData.title.includes('Kompile')
+        ? pageData.title
+        : `${pageData.title} | Kompile`
+      : 'Kompile | The Peer-Synced Workbench for Coding Agents'
+    const description =
+      pageData.description ||
+      'The peer-synced, local-first workbench for coding agents. Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, and mechanical guardrails.'
+    return [
+      ['link', { rel: 'canonical', href: canonical }],
+      ['meta', { property: 'og:site_name', content: 'Kompile' }],
+      ['meta', { property: 'og:type', content: rel === '' ? 'website' : 'article' }],
+      ['meta', { property: 'og:title', content: title }],
+      ['meta', { property: 'og:description', content: description }],
+      ['meta', { property: 'og:url', content: canonical }],
+      ['meta', { name: 'twitter:card', content: 'summary' }],
+      ['meta', { name: 'twitter:title', content: title }],
+      ['meta', { name: 'twitter:description', content: description }]
+    ]
+  },
 
   markdown: {
     config(md) {
@@ -53,6 +85,38 @@ export default defineConfig({
         rel: 'stylesheet',
         href: 'https://fonts.googleapis.com/css2?family=Inter:wght@100..900&family=Lexend:wght@400;500;600;700&display=swap'
       }
+    ],
+    [
+      'script',
+      { type: 'application/ld+json' },
+      JSON.stringify({
+        '@context': 'https://schema.org',
+        '@graph': [
+          {
+            '@type': 'Organization',
+            name: 'Kompile',
+            alternateName: 'GetKompile',
+            url: siteUrl,
+            sameAs: ['https://github.com/GetKompile/kompile']
+          },
+          {
+            '@type': 'SoftwareApplication',
+            name: 'Kompile',
+            applicationCategory: 'DeveloperApplication',
+            operatingSystem: 'Linux, macOS, Windows',
+            license: 'https://www.apache.org/licenses/LICENSE-2.0',
+            url: siteUrl,
+            downloadUrl: 'https://github.com/GetKompile/kompile/releases',
+            description:
+              'Open-source, local-first workbench for coding agents. Unifies Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall across machines, and mechanical guardrails.',
+            offers: {
+              '@type': 'Offer',
+              price: '0',
+              priceCurrency: 'USD'
+            }
+          }
+        ]
+      })
     ]
   ],
 

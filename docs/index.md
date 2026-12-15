@@ -1,10 +1,13 @@
 ---
 layout: home
+title: Kompile | The Peer-Synced Workbench for Coding Agents
+titleTemplate: false
+description: Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, and mechanical guardrails. Replaces single-box scratchpads and cloud memory SaaS.
 
 hero:
   name: Kompile
   text: The Peer-Synced Workbench for Coding Agents
-  tagline: Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, and mechanical guardrails — replacing single-box scratchpads and cloud memory SaaS.
+  tagline: Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, and mechanical guardrails. Replaces single-box scratchpads and cloud memory SaaS.
   image:
     light: /images/logo/kompile-logo-blue.svg
     dark: /images/logo/kompile-logo-white.svg
@@ -19,11 +22,11 @@ hero:
 
 features:
   - title: Peer-Synced Recall & Local Search
-    details: Keep Claude Code, Codex, OpenCode, Hermes, or Antigravity. Unify typed memories, cross-CLI transcripts, edit history, and 100% local search in plain .kompile files synced across your machines over encrypted peers — zero cloud memory SaaS.
+    details: Keep Claude Code, Codex, OpenCode, Hermes, or Antigravity. Unify typed memories, cross-CLI transcripts, edit history, and local search in plain .kompile files synced across your machines over pinned TLS.
     link: /concepts/memory-layer-for-other-harnesses
     linkText: How peer-synced recall works
   - title: Stop Burning Frontier Quotas on Grunt Work
-    details: Keep raw 40k-line log dumps out of context, cap expensive models on routine subagents, fail over automatically when rate limits hit, and catch spend spikes early with usage alarms.
+    details: Keep raw build and test log dumps out of context, cap expensive models on routine subagents, fail over automatically when rate limits hit, and catch spend spikes early with usage alarms.
     link: /concepts/cost-estimation
     linkText: Cost & quota controls
   - title: Make Smaller & Local Models Dependable
@@ -31,15 +34,15 @@ features:
     link: /concepts/opinionated-harness
     linkText: How mechanical rails work
   - title: Use the Hardware You Already Own
-    details: Pair laptops, build servers, and workstations over pinned-TLS peers — search remote memories and logs zero-copy, sync scoped state via peers or S3/R2, and serve local models from your own workstation without renting cloud sandboxes.
+    details: Pair laptops, build servers, and workstations over pinned-TLS peers. Search remote memories and logs zero-copy, sync scoped state via peers or S3/R2, and serve local models from your own workstation.
     link: /concepts/peers-and-sources
     linkText: Peers & local-first sync
-  - title: Separate Modular Apps, Zero Bloat
-    details: Start with the lightweight CLI and browser workspace, then install separate apps for PR/diff review, local models, or messy-data reasoning only when the job needs them.
+  - title: Install Only the Apps You Need
+    details: Start with the lightweight CLI and browser workspace. Add separate apps for PR/diff review, local models, or messy-data reasoning only when a job requires them.
     link: /getting-started/companion-modules
     linkText: Modular companions
   - title: Verifiable Reasoning Over Messy Data
-    details: When your agents also tackle messy product catalogs, invoices, spreadsheets, or ERP exports, add the Contextual Intelligence companion app for fuzzy ontologies, multi-hop reasoning, and walkable proof traces.
+    details: When your agents also handle product catalogs, invoices, spreadsheets, or ERP exports, add the Contextual Intelligence app for fuzzy ontologies, multi-hop reasoning, and walkable proof traces.
     link: /getting-started/data-wrangling-and-logistics
     linkText: Wrangle messy data & catalogs
 ---
@@ -49,14 +52,12 @@ features:
 <div class="vp-doc" style="max-width: 820px; margin: 0 auto 48px;">
 
 <p style="text-align: center; font-size: 0.92rem; opacity: 0.85; margin: -8px 0 36px;">
-  <strong>Apache-2.0 Open Source</strong> · <strong>Free &amp; 100% Local on Your Disk</strong> · <strong>Zero Mandatory Cloud Proxy</strong> · Works with <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>OpenCode</strong>, <strong>Hermes</strong> &amp; <strong>Antigravity</strong>
+  <strong>Apache-2.0 Open Source</strong> · <strong>Free &amp; Local on Your Disk</strong> · <strong>No Mandatory Cloud Proxy</strong> · Works with <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>OpenCode</strong>, <strong>Hermes</strong> &amp; <strong>Antigravity</strong>
 </p>
 
-## One peer-synced recall & search layer across every agent and machine
+## One peer-synced recall layer replaces single-box scratchpads and cloud memory SaaS
 
-Most developers running AI coding agents are stuck choosing between **single-machine markdown scratchpads** (`MEMORY.md`, `CLAUDE.md`) that don't travel between CLIs or boxes, and **paid cloud memory SaaS** that ships private repo context to a third-party database.
-
-Kompile replaces that patchwork with **multi-harness recall**, **100% local search**, and **encrypted peer-to-peer sync** on hardware you already own:
+Kompile is an Apache-2.0, local-first workbench for developers running AI coding agents across multiple CLIs and machines. Instead of leaving notes trapped in single-machine markdown files (`MEMORY.md`, `CLAUDE.md`) or shipping private repo context to a hosted memory vendor, Kompile pairs **multi-harness recall**, **local hybrid search**, and **pinned-TLS peer sync** on your own hardware.
 
 ```text
   Laptop (Claude Code · Hermes · Cursor · Kompile CLI)
@@ -69,39 +70,37 @@ Kompile replaces that patchwork with **multi-harness recall**, **100% local sear
       └──► Unified Sources (S3 / R2 / MinIO · Obsidian · Notion · Slack · Jira · Drive · Email · ERPs)
 ```
 
-- **Plug into any harness without switching:** Attach Kompile over standard MCP (`kompile mcp-stdio --daemon` / `kompile serve`), ACP v1, or open your existing Claude Code, Codex, OpenCode, and Antigravity sessions side by side in `kompile chat --web`.
-- **100% local search & searchable agent history:** Built-in SQLite FTS5/BM25 + TF-IDF indexes typed Markdown memories (`user`, `feedback`, `project`, `reference`), past transcripts across 7+ CLIs (`transcript_search`), historical coding-agent edits (`diff_index`), and open incident warnings — upgrading automatically to local dense embeddings and rerankers with `local-runtime`.
-- **Encrypted peer architecture across your machines:** Pair laptops, build servers, and workstations over pinned mutual TLS (`kompile peer pair`) for zero-copy remote search (`include_peers=true`), scoped state sync (or your own S3/R2/MinIO bucket), and remote workstation model serving (`--allow-models`).
-- **Workspace connectors without leaking tokens:** Index Obsidian, Notion, Slack, Discord, Jira, Confluence, Google/OneDrive, Email, and ERPs behind local encrypted credentials (`kompile auth`) so external harnesses query knowledge without ever touching raw tokens.
+- **Plug into your existing CLI without switching:** Attach Kompile over standard MCP (`kompile mcp-stdio --daemon` or `kompile serve`), ACP v1, or open your existing Claude Code, Codex, OpenCode, and Antigravity sessions side by side in `kompile chat --web`.
+- **Search everything locally with zero cloud database:** Built-in SQLite FTS5/BM25 and TF-IDF index typed Markdown memories (`user`, `feedback`, `project`, `reference`), transcripts across 7 external CLIs (`transcript_search`), historical coding-agent edits (`diff_index`), and open incident warnings. Add `local-runtime` to upgrade to local dense embeddings and rerankers.
+- **Sync across your machines over pinned mutual TLS:** Pair laptops, build servers, and workstations directly with `kompile peer pair` for zero-copy remote search (`include_peers=true`), scoped state sync (or your own S3/R2/MinIO bucket), and remote workstation model serving (`--allow-models`).
+- **Query workspace tools without exposing tokens:** Index Obsidian, Notion, Slack, Discord, Jira, Confluence, Google, OneDrive, Email, and 11 ERPs behind local encrypted credentials (`kompile auth`). External agents query the indexed knowledge over MCP without touching raw tokens.
 
 **Next step:** **[Explore Peer-Synced Recall & Local Search →](/concepts/memory-layer-for-other-harnesses)** · **[2-Machine Peer Walkthrough →](/getting-started/peer-walkthroughs)** · **[Peers & Sources Architecture →](/concepts/peers-and-sources)**
 
 ---
 
-## What breaks in multi-agent engineering — and how Kompile fixes it
+## Mechanical rails fix what prompts alone cannot
 
-### 1. Frontier quotas vanish into grunt work and log dumps
-Agents blow through 5-hour or weekly limits — or rack up surprise API bills — by dumping 40,000 lines of build output into context, looping on failing commands, or running top frontier models on routine worker tasks.
+### 1. Cut frontier quota waste from raw logs and worker tasks
+Agents burn through 5-hour and weekly quotas by dumping raw build and test logs into context, looping on failing commands, or running top frontier models on routine worker tasks.
 
-- **Concrete guardrails:** Large tool outputs cache out-of-band as `ref:ID` handles paged on demand (`fetch_result`), automatic compaction trims bloat before context collapses, subagent policies cap worker models, failover ladders route around provider throttles, and weekly usage regression alarms catch burn spikes early.
+Kompile caches oversized tool outputs out-of-band as `ref:ID` handles paged on demand (`fetch_result`). Automatic compaction trims context before it degrades, subagent policies cap worker models, failover ladders route around rate limits, and weekly usage regression alarms flag spend spikes early.
 
-### 2. Smaller and local models fall apart without mechanical rails
-Cheaper open-weight APIs and local models save a fortune — until noisy context makes them ignore `AGENTS.md`, guess file paths, overwrite another agent's edits, or declare victory on broken code.
+### 2. Make smaller and local models ship reliable code
+Cheaper open-weight APIs and local weights cut frontier API spend, right up until noisy context causes the model to ignore `AGENTS.md`, guess file paths, overwrite another agent's edits, or declare victory on broken code.
 
-- **Concrete guardrails:** Pre-tool **Enforcer** rules block bad commands before execution, `edit_coordinator` locks files across concurrent agents, **Drafts** stage multi-file changes cleanly off your working tree, fail-closed **LSP checks** (`lsp action=check`) verify every touched file through real language servers, and an evidence-backed **Judge** flags shortcuts before work is marked done.
+Kompile enforces the workflow mechanically instead of hoping a prompt holds. Pre-tool Enforcer rules block banned actions before execution, `edit_coordinator` locks files across concurrent agents, Drafts stage multi-file changes off your working tree, fail-closed LSP checks (`lsp action=check`) verify every touched file through real language servers, and an evidence-backed Judge flags shortcuts before work closes.
 
-### 3. Switching CLIs or machines wipes out your working memory
-Your best debugging context lives in Claude Code on your laptop, yesterday's refactor is in Codex on a build box, and a teammate uses OpenCode or Hermes. When a provider cuts limits or degrades a model, switching means rebuilding your rules and memory from scratch.
+### 3. Switch CLIs or machines without losing working memory
+Your best debugging notes live in Claude Code on a laptop, yesterday's refactor is in Codex on a build box, and a teammate uses OpenCode or Hermes. When a provider cuts rate limits or changes model behavior, switching usually means rebuilding your rules and memory from scratch.
 
-- **Concrete guardrails:** Every agent reads and writes the same plain, git-friendly `.kompile/` folder; 7+ external CLI stores are auto-detected for instant cross-CLI search and namespaced import; and pinned-TLS peers keep memories, skills, and transcripts searchable across every box you own.
+Every agent connected to Kompile reads and writes the same plain, git-friendly `.kompile/` folder. Kompile auto-detects 7 external CLI stores (`claude-code`, `codex`, `hermes`, `agy`, `opencode`, `gemini`, `qwen`) for cross-CLI search and namespaced import, while pinned-TLS peers keep memories, skills, and transcripts searchable across every box you own.
 
 **Next step:** **[See how mechanical rails work →](/concepts/opinionated-harness)** · **[Cost & quota controls →](/concepts/cost-estimation)** · **[Anatomy of a `.kompile` folder →](/concepts/anatomy-of-a-kompile-folder)**
 
 ---
 
-## Start in 5 minutes without throwing anything away
-
-Keep your existing coding CLI and adopt Kompile one step at a time:
+## Add Kompile in three commands without changing your git workflow
 
 ```bash
 # 1. Install the slim CLI & browser workspace (free, Apache-2.0)
@@ -115,43 +114,59 @@ kompile peer listen --allow-models    # on your workstation
 kompile peer pair <workstation-ip>    # on your laptop
 ```
 
-**Next step:** **[Follow the 5-minute Quick Start →](/getting-started/)** · **[Quickstarts for Claude, Codex, Hermes & OpenCode →](/getting-started/quickstarts)** · **[Manual install (no script) →](/getting-started/manual-install)**
+**Will this slow down my CLI or break my git tree?** No. The base install is a standalone local CLI and browser workspace with no mandatory cloud proxy and no eager ML model downloads (dense embeddings load lazily only if you install `local-runtime`). All project state lives in plain Markdown and SQLite files under `.kompile/`, and multi-agent edits can stage in isolated Drafts before touching your working tree.
+
+**Next step:** **[Follow the Quick Start →](/getting-started/)** · **[Quickstarts for Claude, Codex, Hermes & OpenCode →](/getting-started/quickstarts)** · **[Manual install (no script) →](/getting-started/manual-install)**
 
 ---
 
-## Optional modular apps — install only what the job needs
+## Separate modular apps keep the base install light
 
-The default install stays light (CLI + browser workspace). Add separate companion apps only when you need them — including **verifiable reasoning over messy business data** (product catalogs, supplier spreadsheets, PDF invoices, and ERP exports):
+Start with the core CLI and Web Harness. Install separate companion apps only when you need PR/diff review, local model serving, or verifiable reasoning over messy operational data (product catalogs, supplier spreadsheets, PDF invoices, and ERP exports):
 
 | Surface | What it gives you | Install |
 | --- | --- | --- |
-| **CLI & Web Harness** *(default)* | Terminal & multi-project browser workspace (`:8081`), bidirectional 3rd-party CLI sessions, local & peer recall/search, cost alarms, guardrails, and MCP server. | Included with base install |
+| **CLI & Web Harness** *(default)* | Terminal and multi-project browser workspace (`:8081`), bidirectional 3rd-party CLI sessions, local and peer recall/search, cost alarms, guardrails, and MCP server. | Included with base install |
 | **Coding Tools** | Dedicated browser PR/diff and staged-draft review UI (`:8084`), auto-linked from the Web Harness with one-click launch. | `kompile install coding-tools` |
 | **Local Runtime & Model Staging** | Run local open-weight models, dense embeddings, OCR/VLMs, and OpenAI `/v1` serving (`:8090`) on your own hardware. | `kompile install local-runtime` · `kompile install model-staging` |
-| **Contextual Intelligence & Crawl Manager** | Separate apps for messy real-world data (`:8083` Graph Explorer, Fact Sheets, fuzzy ontologies, multi-hop reasoning traces with exact citations; `:8082` scheduled document & connector crawls). | `kompile install contextual-intelligence` · `kompile install crawl-manager` |
+| **Contextual Intelligence & Crawl Manager** | Separate apps for messy real-world data (`:8083` Graph Explorer, Fact Sheets, fuzzy ontologies, multi-hop reasoning traces with exact citations; `:8082` scheduled document and connector crawls). | `kompile install contextual-intelligence` · `kompile install crawl-manager` |
 
 **Next step:** **[Modular Companion Apps →](/getting-started/companion-modules)** · **[Wrangle Messy Data, Catalogs & ERPs →](/getting-started/data-wrangling-and-logistics)** · **[Local Models & Serving →](/local-models/)**
 
 ---
 
-## Why Kompile? (vs. Other Harnesses, Memory Tools & MCP Gateways)
+## How Kompile compares to harnesses, memory SaaS, and MCP gateways
 
-Once you see how peer-synced recall, mechanical rails, and modular apps work together, here is how Kompile fits next to the rest of the ecosystem:
-
-- **vs. Claude Code, Codex, OpenCode & Hermes:** You don't have to replace them. Kompile plugs underneath them over MCP/ACP or hosts their sessions bilaterally so switching providers or surviving quota crunches takes seconds instead of rebuilding your workflow.
-- **vs. Single-box scratchpads & hosted memory SaaS (Mem0, Honcho, Supermemory):** Replaces fragile local markdown files and cloud memory vendors with a multi-layered, 100% local search stack federated across your own machines and S3/R2 buckets.
-- **vs. Worktree wrappers & cloud factories (Superset, Conductor, Factory, Amp):** Goes beyond parallel tabs with pre-tool Enforcer rules, edit locks, staged Drafts, fail-closed LSP verification, and local-first multi-machine peers — with no mandatory cloud sandbox.
-- **vs. IT/SecOps MCP gateways (Obot, Mintive, Stacklok ToolHive):** Those sit at the network proxy layer for SSO, DLP, and SIEM logging. Kompile sits *inside* your agent's working loop and data layer — and runs cleanly behind any enterprise gateway.
+- **vs. Claude Code, Codex, OpenCode & Hermes:** Kompile does not ask you to drop them. Plug Kompile underneath them over MCP or ACP, or host their sessions in the browser workspace so switching providers takes seconds instead of a rebuild.
+- **vs. Single-box scratchpads & hosted memory SaaS (Mem0, Honcho, Supermemory):** Replaces single-machine markdown notes and cloud memory vendors with a multi-layered local search stack federated across your own machines and S3/R2 buckets.
+- **vs. Parallel worktree wrappers & cloud factories (Superset, Conductor, Factory, Amp):** Goes past parallel tabs with pre-tool Enforcer rules, file edit locks, staged Drafts, fail-closed LSP verification, and local-first multi-machine peers with no mandatory cloud sandbox.
+- **vs. IT/SecOps MCP gateways (Obot, Mintive, Stacklok ToolHive):** Those sit at the network proxy layer for SSO, DLP, and SIEM logging. Kompile sits inside your agent's working loop and data layer, and runs cleanly behind any enterprise gateway.
 
 **Next step:** **[Read the full comparison (Why Kompile) →](/concepts/why-kompile)** · **[Custom Harness & Vendor Integration →](/concepts/custom-harness-integration)**
 
 ---
 
-## Ready to unify your coding agents on hardware you own?
+## Common questions
 
-Kompile is **Apache-2.0 open source**, runs locally with zero mandatory cloud account, and drops straight into the CLIs you already use.
+**What is Kompile?**
+Kompile (by GetKompile) is an open-source, Apache-2.0 local-first workbench for coding agents. It ships as a CLI, browser workspace (`:8081`), and MCP/ACP layer that adds peer-synced recall, local hybrid search, mechanical coding guardrails, and optional modular companion apps to the coding CLIs and models you already use.
 
-- **[Get Started Free (5-Minute Quick Start) →](/getting-started/)**
+**Do I have to stop using Claude Code, Codex, OpenCode, or Hermes?**
+No. Kompile connects to external CLIs over standard MCP (`kompile mcp-stdio` or `kompile serve`), ACP v1, or bidirectional sessions in `kompile chat --web`. It also auto-detects existing memory and transcript stores from 7 external CLIs (`claude-code`, `codex`, `hermes`, `agy`, `opencode`, `gemini`, `qwen`).
+
+**How does Kompile differ from cloud memory tools like Mem0, Honcho, or Supermemory?**
+Kompile runs its entire search and recall stack locally on your disk (SQLite FTS5/BM25, TF-IDF, optional local dense embeddings, and `.kgraph` knowledge bases) and syncs across your laptops, build boxes, and workstations directly over pinned mutual TLS (`kompile peer`) or your own S3/R2/MinIO bucket — with zero third-party cloud database.
+
+**Is Kompile free and open source?**
+Yes. Kompile is licensed under Apache-2.0 with free local installation and prebuilt releases on GitHub. You bring your own LLM subscriptions, API keys, or local models.
+
+---
+
+## Install Kompile on your own machines
+
+Apache-2.0 open source, local on your disk, and compatible with the coding CLIs you already run.
+
+- **[Get Started Free (Quick Start) →](/getting-started/)**
 - **[Connect Two Machines Over Pinned TLS →](/getting-started/peer-walkthroughs)**
 - **[Browse Releases & Checksums on GitHub →](https://github.com/GetKompile/kompile/releases)**
 
@@ -169,7 +184,7 @@ Kompile is **Apache-2.0 open source**, runs locally with zero mandatory cloud ac
 | **Connect your provider or existing CLI** | **[Quickstarts by Audience](/getting-started/quickstarts)** (Claude, Codex, Antigravity, Copilot, OpenCode, OpenRouter, Fireworks, Together, Local Models) |
 | **Build on Kompile in your own harness or IDE** | **[Custom Harness & Vendor Integration](/concepts/custom-harness-integration)** · **[MCP Tools](/mcp/)** · **[ACP v1](/concepts/acp)** |
 | **Tackle messy catalogs, invoices & ERPs** | **[Data Wrangling & Messy Catalogs](/getting-started/data-wrangling-and-logistics)** · **[Worked Examples](/getting-started/worked-examples)** |
-| **Run multi-model coding fleets 24/7** | **[24/7 Software Factories](/getting-started/software-factories)** · **[Coding Tools](/coding/)** · **[Harness Deep Dive](/concepts/harness)** |
+| **Run multi-model coding fleets 24/7** | **[24/7 Software Factories](/getting-started/software-factories)** · **[Coding Tools](/coding/)** · **[Harness Overview](/concepts/harness)** |
 | **Look up commands & configuration** | **[CLI & Slash Commands](/cli/)** · **[Configuration Reference](/configuration/)** · **[Local Models](/local-models/)** |
 
 </div>

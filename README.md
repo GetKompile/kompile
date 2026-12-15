@@ -12,7 +12,7 @@
 
 <p align="center">
   <strong>The Peer-Synced Workbench for Coding Agents</strong><br />
-  Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, and mechanical guardrails — replacing single-box scratchpads and cloud memory SaaS.
+  Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, and mechanical guardrails. Replaces single-box scratchpads and cloud memory SaaS.
 </p>
 
 <p align="center">
