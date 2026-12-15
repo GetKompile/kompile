@@ -25,7 +25,7 @@ export default defineConfig({
       .replace(/\.md$/, '')
     const canonical = `${siteUrl}${rel}`
     const title = pageData.title
-      ? pageData.title.includes('Kompile')
+      ? pageData.title.includes('Kompile') || pageData.title.includes('Crucible')
         ? pageData.title
         : `${pageData.title} | Kompile`
       : 'Kompile | The Peer-Synced Workbench for Coding Agents'
@@ -138,6 +138,7 @@ export default defineConfig({
       { text: 'Walkthroughs', link: '/getting-started/walkthroughs' },
       { text: 'Harness', link: '/concepts/harness' },
       { text: 'Coding Tools', link: '/coding/' },
+      { text: 'Crucible', link: '/crucible/' },
       {
         text: 'Reference',
         items: [
@@ -164,6 +165,7 @@ export default defineConfig({
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'Peer-Synced Recall & Search', link: '/concepts/memory-layer-for-other-harnesses' },
           { text: '24/7 Software Factories', link: '/getting-started/software-factories' },
+          { text: 'Crucible (Decision Support)', link: '/crucible/' },
           { text: 'Data Wrangling & Messy Catalogs', link: '/getting-started/data-wrangling-and-logistics' },
           { text: 'SKUs, Logistics & Type Hierarchies', link: '/getting-started/sku-catalog-type-hierarchies' },
           { text: 'Worked Examples & Test Cases', link: '/getting-started/worked-examples' },

@@ -41,10 +41,10 @@ features:
     details: Start with the lightweight CLI and browser workspace. Add separate apps for PR/diff review, local models, or messy-data reasoning only when a job requires them.
     link: /getting-started/companion-modules
     linkText: Modular companions
-  - title: Verifiable Reasoning Over Messy Data
-    details: When your agents also handle product catalogs, invoices, spreadsheets, or ERP exports, add the Contextual Intelligence app for fuzzy ontologies, multi-hop reasoning, and walkable proof traces.
-    link: /getting-started/data-wrangling-and-logistics
-    linkText: Wrangle messy data & catalogs
+  - title: "Crucible: Decision Support for Messy Data"
+    details: Need decision support agents over messy catalogs, invoices, spreadsheets, and ERPs? Crucible is our dedicated decision-support harness for fuzzy ontologies, multi-hop reasoning, and proof traces.
+    link: /crucible/
+    linkText: Explore Crucible
 ---
 
 <InstallWidget />
@@ -129,9 +129,9 @@ Start with the core CLI and Web Harness. Install separate companion apps only wh
 | **CLI & Web Harness** *(default)* | Terminal and multi-project browser workspace (`:8081`), bidirectional 3rd-party CLI sessions, local and peer recall/search, cost alarms, guardrails, and MCP server. | Included with base install |
 | **Coding Tools** | Dedicated browser PR/diff and staged-draft review UI (`:8084`), auto-linked from the Web Harness with one-click launch. | `kompile install coding-tools` |
 | **Local Runtime & Model Staging** | Run local open-weight models, dense embeddings, OCR/VLMs, and OpenAI `/v1` serving (`:8090`) on your own hardware. | `kompile install local-runtime` · `kompile install model-staging` |
-| **Contextual Intelligence & Crawl Manager** | Separate apps for messy real-world data (`:8083` Graph Explorer, Fact Sheets, fuzzy ontologies, multi-hop reasoning traces with exact citations; `:8082` scheduled document and connector crawls). | `kompile install contextual-intelligence` · `kompile install crawl-manager` |
+| **Crucible (Contextual Intelligence & Crawl Manager)** | Dedicated decision-support apps for messy operational data (`:8083` Graph Explorer, Fact Sheets, fuzzy ontologies, multi-hop reasoning traces with exact citations; `:8082` scheduled document and connector crawls). | `kompile install contextual-intelligence` · `kompile install crawl-manager` |
 
-**Next step:** **[Modular Companion Apps →](/getting-started/companion-modules)** · **[Wrangle Messy Data, Catalogs & ERPs →](/getting-started/data-wrangling-and-logistics)** · **[Local Models & Serving →](/local-models/)**
+**Next step:** **[Explore Crucible (Decision Support) →](/crucible/)** · **[Modular Companion Apps →](/getting-started/companion-modules)** · **[Local Models & Serving →](/local-models/)**
 
 ---
 
@@ -183,7 +183,7 @@ Apache-2.0 open source, local on your disk, and compatible with the coding CLIs 
 | **Unify recall, search & peers across CLIs** | **[Peer-Synced Recall & Local Search](/concepts/memory-layer-for-other-harnesses)** · **[Peers & Sources](/concepts/peers-and-sources)** · **[2-Machine Peer Walkthrough](/getting-started/peer-walkthroughs)** |
 | **Connect your provider or existing CLI** | **[Quickstarts by Audience](/getting-started/quickstarts)** (Claude, Codex, Antigravity, Copilot, OpenCode, OpenRouter, Fireworks, Together, Local Models) |
 | **Build on Kompile in your own harness or IDE** | **[Custom Harness & Vendor Integration](/concepts/custom-harness-integration)** · **[MCP Tools](/mcp/)** · **[ACP v1](/concepts/acp)** |
-| **Tackle messy catalogs, invoices & ERPs** | **[Data Wrangling & Messy Catalogs](/getting-started/data-wrangling-and-logistics)** · **[Worked Examples](/getting-started/worked-examples)** |
+| **Tackle messy catalogs, invoices & ERPs** | **[Crucible (Decision Support)](/crucible/)** · **[Data Wrangling & Messy Catalogs](/getting-started/data-wrangling-and-logistics)** · **[Worked Examples](/getting-started/worked-examples)** |
 | **Run multi-model coding fleets 24/7** | **[24/7 Software Factories](/getting-started/software-factories)** · **[Coding Tools](/coding/)** · **[Harness Overview](/concepts/harness)** |
 | **Look up commands & configuration** | **[CLI & Slash Commands](/cli/)** · **[Configuration Reference](/configuration/)** · **[Local Models](/local-models/)** |
 

@@ -26,6 +26,7 @@
 <p align="center">
   <a href="https://getkompile.github.io/kompile/"><strong>Get Started (Docs)</strong></a> ·
   <a href="https://getkompile.github.io/kompile/concepts/memory-layer-for-other-harnesses">Peer-Synced Recall &amp; Search</a> ·
+  <a href="https://getkompile.github.io/kompile/crucible/">Crucible (Decision Support)</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics">Messy Data &amp; Catalogs</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/software-factories">24/7 Software Factories</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/quickstarts">Quickstarts</a> ·

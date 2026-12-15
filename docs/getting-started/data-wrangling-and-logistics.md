@@ -1,5 +1,8 @@
 # Large-Scale Data Wrangling & High-Volume Catalogs
 
+> [!TIP]
+> **Looking for the dedicated decision-support harness overview?** See **[Crucible](/crucible/)** — the local-first decision support harness in the Kompile ecosystem for reconciling messy disparate sources into verifiable `.kgraph` artifacts and proof traces.
+
 Answering complex operational questions over **tons of messy, heterogeneous data** is one of the hardest jobs in enterprise AI. That challenge shows up everywhere teams manage **high volumes of items, records, SKUs, or transactions** — across **e-commerce storefronts, multi-seller marketplaces, retail merchandising, logistics & supply chains, procurement, manufacturing bills of materials (BOMs), invoices & AP/AR ledgers, and payment or bank transaction streams**.
 
 In real-world high-volume datasets, records are scattered across merchant feeds, PIM/ERP exports, supplier spreadsheets, warehouse manifests, pricing sheets, vendor PDF invoices, payment settlements, compliance PDFs, support tickets, Slack threads, and email chains — and **types are ambiguous and inconsistent**:
