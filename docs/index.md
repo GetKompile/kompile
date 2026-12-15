@@ -105,7 +105,7 @@ Kompile is deliberately opinionated — it is built for tight, safeguarded agent
 
 ## Where things live (projects & folders)
 
-Every repository or folder on your machine works as a Kompile project immediately — just run `kompile chat` or `kompile chat --web` inside it. Kompile keeps state cleanly separated in two places (explained in full in **[Projects](/getting-started/projects)** and **[Configuration Reference](/configuration/)**):
+Every repository or folder on your machine works as a Kompile project immediately — just run `kompile chat` or `kompile chat --web` inside it. Kompile keeps state cleanly separated in two places (explained in full in **[Anatomy of a `.kompile` Folder](/concepts/anatomy-of-a-kompile-folder)**, **[Projects](/getting-started/projects)**, and **[Configuration Reference](/configuration/)**):
 
 - **Your personal home folder (`~/.kompile/`)**: Installed binaries, provider sign-ins, global defaults, and conversation history shared across projects.
 - **Your project folder (`<repo>/.kompile/`)**: Created automatically inside each repository to scope that project's [Persistent Memory](/concepts/memory), guardrails ([The Enforcer](/concepts/enforcer) & [Hooks](/cli/hooks)), [Local Code Index](/coding/code-index), staged [Drafts](/coding/draft-workflow), and background logs.

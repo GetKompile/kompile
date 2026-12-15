@@ -91,6 +91,7 @@ kompile project lifecycle --state=ACTIVE
 
 ## Related pages
 
+- **[Anatomy of a `.kompile` Folder](/concepts/anatomy-of-a-kompile-folder)** — Everything inside `~/.kompile/` and `<project>/.kompile/`, what can be synced across peers, and how CLI and Web Harness tools manage it
 - **[Configuration Reference](/configuration/)** — full table of `~/.kompile/` vs. `<project>/.kompile/` config files
 - **[Disk Space, Storage & GC (`/gc`)](/concepts/gc-and-storage)** — per-project `.kompile/` storage breakdown and cleanup
 - **[The Web Harness](/concepts/web-harness)** — multi-project browser workspace (`kompile chat --web`)

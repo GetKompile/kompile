@@ -1,6 +1,6 @@
 # Configuration
 
-Kompile separates **user-level** configuration under `~/.kompile/` (and `~/.kompile/config/`) from **project-scoped** overrides under `<project>/.kompile/` and `<project>/.mcp.json`. CLI wizards, `/` commands, the web UI, and REST endpoints all read and write these same JSON files.
+Kompile separates **user-level** configuration under `~/.kompile/` (and `~/.kompile/config/`) from **project-scoped** overrides under `<project>/.kompile/` and `<project>/.mcp.json` (see **[Anatomy of a `.kompile` Folder](../concepts/anatomy-of-a-kompile-folder.md)** for the full directory layout and sync boundaries). CLI wizards, `/` commands, the web UI, and REST endpoints all read and write these same JSON files.
 
 **Precedence rule:** CLI flags / environment variables → per-session snapshot (where supported) → project config (`<project>/.kompile/` or `<project>/config/`) → user config (`~/.kompile/` or `~/.kompile/config/`) → built-in defaults.
 

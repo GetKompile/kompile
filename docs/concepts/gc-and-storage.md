@@ -13,7 +13,7 @@ Long-running coding sessions accumulate transcripts, tool-call journals, backgro
 
 ## What the harness stores on disk
 
-Kompile separates user-wide state under **`~/.kompile/`** from repository-specific state under **`<project>/.kompile/`** (and **`<project>/data/`** for local RAG/crawls). Every major category has a dedicated storage layout and cleanup lifecycle:
+Kompile separates user-wide state under **`~/.kompile/`** from repository-specific state under **`<project>/.kompile/`** (and **`<project>/data/`** for local RAG/crawls). For the full directory map and which component families can be synced across machines, see **[Anatomy of a `.kompile` Folder](./anatomy-of-a-kompile-folder.md)**. Every major storage category has a dedicated cleanup lifecycle:
 
 ### Conversations & transcripts (`~/.kompile/conversations/`)
 

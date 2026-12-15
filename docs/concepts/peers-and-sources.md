@@ -255,7 +255,8 @@ In both slim `kompile-chat-harness` and full `kompile-chat`, the **Sources & Pee
 
 - [CLI Peer Sync Reference](../cli-peer-sync.md) — Exhaustive flag reference, onboarding (`kompile onboard`), and `kompile explain`
 - [External Harness Settings & Login Sync](../cli-harness-sync.md) — Syncing Codex and Claude Code settings/credentials safely
-- [The Web Harness](./web-harness.md) — Using the `/#/sources` tab alongside chat, processes, insights, and storage
+- [Anatomy of a `.kompile` Folder](./anatomy-of-a-kompile-folder.md) — Full breakdown of `~/.kompile/` and `<project>/.kompile/`, syncable component families, and excluded machine/secret files
+- [The Web Harness](./web-harness.md) — Using the `/#/sources` tab alongside chat, processes, logs, integrations, channels, insights, and storage
 - [The CLI Harness](./cli-harness.md) — Terminal UI, `/sources`, and `kompile configure`
 - [Local Models & `local-runtime`](../local-models/README.md) — Hosting local models on GPU boxes and sharing them over peers
 - [Persistent Memory](./memory.md) & [Import & Resume](./import-and-resume.md) — Federated memory recall and cross-harness transcripts

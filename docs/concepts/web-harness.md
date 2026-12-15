@@ -207,6 +207,7 @@ The Web Harness shares its slash-command catalog and parsers directly with termi
 ## Related guides
 
 - [The CLI Harness (TUI, Navigation & Configuration)](./cli-harness.md) — Terminal UI layout, menu navigation, `/ui` presets, and `kompile configure`
+- [Anatomy of a `.kompile` Folder](./anatomy-of-a-kompile-folder.md) — What lives in `~/.kompile/` and `<project>/.kompile/`, what syncs across peers, and which CLI/Web surfaces manage each folder
 - [Why Kompile Is Opinionated](./opinionated-harness.md) — The shared harness model behind both CLI and Web
 - [Import & Resume](./import-and-resume.md) — Importing external CLI/IDE histories and cross-agent resume
 - [Peers & Sources](./peers-and-sources.md) — Multi-machine TLS peers, remote peer log browsing, blob stores, GitHub Releases, and the `/#/sources` tab

@@ -108,7 +108,8 @@ export default defineConfig({
           { text: 'How a Session Works', link: '/getting-started/how-it-works' },
           { text: 'CLI vs. Web Harness', link: '/getting-started/cli-vs-web' },
           { text: 'Standard Daily Workflow', link: '/getting-started/daily-workflow' },
-          { text: 'Projects', link: '/getting-started/projects' }
+          { text: 'Projects', link: '/getting-started/projects' },
+          { text: 'Anatomy of a .kompile Folder', link: '/concepts/anatomy-of-a-kompile-folder' }
         ]
       },
       {
