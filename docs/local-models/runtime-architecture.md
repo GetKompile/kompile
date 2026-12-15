@@ -94,6 +94,21 @@ Compiling fused kernels (Triton PTX, Vulkan SPIR-V, NVRTC JIT modules, OpenVINO 
 
 ---
 
+## Compiler-first philosophy, throughput & upcoming benchmarks
+
+If you are evaluating `local-runtime` alongside dedicated inference engines like `llama.cpp`, Ollama, or vLLM, the first question is naturally **tokens per second (tok/s)** across hardware backends.
+
+Kompile takes a deliberate **compiler-first** approach rather than maintaining separate, hand-written inference-only kernel libraries for every model architecture and accelerator:
+
+- **One op definition, compiled everywhere:** Every op's semantics live once in a shared specification and lower into each accelerator's compiler stack (Triton, NVRTC, MLIR → SPIR-V for Vulkan, CPU-MLIR, MLX, OpenVINO, oneDNN, StableHLO), paired with DSP graph freezing, fusion, and buffer reuse.
+- **Built for both inference and training across every backend:** The goal is strong, portable performance across NVIDIA CUDA, AMD ROCm/ZLUDA, Vulkan, Apple Metal/MLX, CPU, and mobile NPUs — without giving up backpropagation, LoRA/QLoRA fine-tuning, embeddings, or vision/OCR pipelines inside the same engine.
+- **Where performance stands today:** We are already seeing **semi-competitive tokens/second numbers across backends** as the unified compiler emitter and DSP replay paths mature, and performance continues to tighten as fusion and backend lowering passes land.
+- **Reproducible benchmarks coming soon:** Fair cross-backend and cross-runtime comparisons (against `llama.cpp`, Ollama, and vLLM across GPUs, Apple Silicon, Vulkan, and CPUs — covering prefill, steady-state decode tok/s, memory footprint, and first-run vs. cached warmup) take real engineering time to measure honestly. **We will publish reproducible benchmark tables as soon as we can.**
+
+*(If you already run an Ollama, vLLM, `llama.cpp`, or LM Studio server and want to keep using its serving loop today, Kompile works cleanly with any OpenAI-compatible local endpoint via `kompile chat --provider custom --base-url http://127.0.0.1:11434/v1 --auth none --model <model>`.)*
+
+---
+
 ## How it fits into the Kompile harness
 
 Every local AI feature in Kompile flows through the same runtime stack:

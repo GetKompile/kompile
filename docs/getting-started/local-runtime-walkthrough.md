@@ -99,6 +99,9 @@ kompile chat --provider kompile-local
 
 In the Web Harness (`kompile chat --web`), open **`/#/sources` → Local & Peer Models** to download, start, stop, or restart local models, adjust context/prefill sizing (`kompile local-models config`), toggle troubleshooting log levels (`kompile local-models diagnostics` with stale-setting drift detection and one-click **Restart**), and open or download complete raw serving logs in **`/#/logs`**. During chat, live load progress streams inline, and models with thinking support expose their template's own thinking levels in the **Thinking/effort** menu and `/thinking`.
 
+> [!NOTE]
+> **Performance & upcoming benchmarks:** `local-runtime` uses a **compiler-first** engine built to run both inference and training across GPUs, Apple Silicon, and CPUs from one unified stack. We are seeing semi-competitive tokens/second numbers across backends and will publish full cross-backend benchmarks as soon as we can — see **[How the Local Runtime Works](../local-models/runtime-architecture.md#compiler-first-philosophy-throughput-upcoming-benchmarks)**. (You can also point Kompile at an existing Ollama, vLLM, or `llama.cpp` server anytime via `--provider custom`.)
+
 ### Step 4: Pair with Contextual Intelligence (`:8083`) for a full Graph UI (optional)
 
 Because `local-runtime` is already installed, adding a dedicated browser Graph Explorer, Fact Sheets, OWL RL entailment viewer, and extraction console takes two commands:

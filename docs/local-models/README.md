@@ -204,6 +204,9 @@ See [Peer Sync](../cli-peer-sync.md) for pairing devices over pinned TLS and syn
 | **2. `kompile-model-staging` (`:8090` / `--via-staging`)** | Full model lifecycle: converting GGUF/ONNX/TF → SameDiff (`.sdnb`/`.sdz`), LoRA/PEFT training, Triton graph optimization, `.karch` archives, hot-swapping production models | [Model Staging Guide](../model-staging/README.md) |
 | **3. External OpenAI-compatible local server** | Existing **Ollama**, **vLLM**, **llama.cpp**, or **LM Studio** servers you already run | `kompile chat --provider custom --base-url http://127.0.0.1:11434/v1 --auth none --model <model>` |
 
+> [!TIP]
+> **Compiler-first runtime & tokens/sec benchmarks coming soon:** Kompile's `local-runtime` takes a **compiler-first** approach — defining ops once and lowering fused graphs across CUDA/Triton, AMD ROCm/ZLUDA, Vulkan, Apple Metal/MLX, and CPU for **both inference and training** rather than wrapping an inference-only C++ runtime. We are seeing **semi-competitive tokens/second numbers across backends** and will publish fair, reproducible cross-backend benchmarks (comparing against `llama.cpp`, Ollama, and vLLM) as soon as we can. See **[How the Local Runtime Works](./runtime-architecture.md#compiler-first-philosophy-throughput-upcoming-benchmarks)** for details.
+
 ## Next steps
 
 - **[Model Staging](../model-staging/README.md)** — conversion pipelines, `.karch` archives, LoRA fine-tuning, and REST serving on `:8090`

@@ -96,6 +96,9 @@ project.kgraph
 
 See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** for a 2-minute walkthrough of pairing Contextual Intelligence (`:8083`) with the slim CLI/Web Harness (`:8081`) and Crawl Manager (`:8082`).
 
+> [!NOTE]
+> **Multi-hop reasoning & messy-data benchmarks coming soon:** Fair head-to-head evaluations comparing Kompile's `.kgraph` + fuzzy-ontology reasoning stack against plain chunk-based vector RAG and other graph-RAG approaches (multi-hop accuracy, citation verifiability, and hallucination rates on messy catalogs, invoices, and ERP workloads) take time to build cleanly — reproducible benchmark suites are coming soon.
+
 ---
 
 ## Next steps

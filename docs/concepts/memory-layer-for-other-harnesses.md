@@ -109,6 +109,9 @@ Agent Client Protocol (ACP) v1 lets a host attach MCP servers directly inside ea
 > [!TIP]
 > **Keep the outer harness's tool list lean:** When using Kompile strictly as a memory and knowledge layer, filter the MCP server's tools on the client side (for example, Hermes's `tools.include` allowlist) so the outer harness loads only memory, recall, graph, and connector tools rather than Kompile's full coding/build catalog.
 
+> [!NOTE]
+> **Memory recall & latency benchmarks coming soon:** Fair head-to-head evaluations comparing Kompile's local memory and `.kgraph` layer against flat scratchpads (`MEMORY.md`/`CLAUDE.md`) and hosted cloud memory services (recall precision, token overhead, and multi-session drift) take time to run cleanly — reproducible eval suites are coming soon.
+
 ---
 
 ## Next steps
