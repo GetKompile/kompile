@@ -588,6 +588,11 @@ public final class KompileLocalServingBootstrap {
             return childClasspath;
         }
 
+        Path installedLocalRuntime = findInstalledLocalRuntimeJar(installHome);
+        if (installedLocalRuntime != null) {
+            return buildInstalledLocalRuntimeClasspath(installHome, installedLocalRuntime);
+        }
+
         try {
             Path componentJar = findServingJar(componentDirectory);
             if (componentJar != null) {
@@ -908,6 +913,15 @@ public final class KompileLocalServingBootstrap {
             return LauncherArtifact.forClasspath(harnessRuntimeJar, childClasspath);
         }
 
+        // Prefer the install root's single authoritative lib/kompile-local-runtime.jar over
+        // standalone duplicate exec JARs so serving never drifts from local-runtime.
+        Path installedLocalRuntime = findInstalledLocalRuntimeJar(installHome);
+        if (installedLocalRuntime != null) {
+            return LauncherArtifact.forClasspath(
+                    installedLocalRuntime,
+                    buildInstalledLocalRuntimeClasspath(installHome, installedLocalRuntime));
+        }
+
         Path componentJar = findServingJar(componentDirectory);
         if (componentJar != null) {
             return new LauncherArtifact(componentJar, false);
@@ -1179,6 +1193,27 @@ public final class KompileLocalServingBootstrap {
         return null;
     }
 
+    static Path findInstalledLocalRuntimeJar(Path installHome) {
+        if (installHome == null) {
+            return null;
+        }
+        Path candidate = installHome.toAbsolutePath().normalize()
+                .resolve("lib").resolve("kompile-local-runtime.jar");
+        return Files.isRegularFile(candidate) ? candidate : null;
+    }
+
+    static String buildInstalledLocalRuntimeClasspath(Path installHome, Path localRuntimeJar) {
+        Path normalizedRuntime = localRuntimeJar.toAbsolutePath().normalize();
+        if (installHome != null) {
+            Path cliJar = installHome.toAbsolutePath().normalize()
+                    .resolve("lib").resolve("kompile-cli.jar");
+            if (Files.isRegularFile(cliJar)) {
+                return cliJar + File.pathSeparator + normalizedRuntime;
+            }
+        }
+        return normalizedRuntime.toString();
+    }
+
     private static boolean isClassAvailableOnClasspath(String className) {
         ClassLoader cl = KompileLocalServingBootstrap.class.getClassLoader();
         if (cl == null) return false;
@@ -1277,12 +1312,13 @@ public final class KompileLocalServingBootstrap {
     }
 
     /**
-     * Load the managed {@code nd4j-environment-config.json} (project config dir first,
-     * then the dist-wide one) and return it as a JSON string for the serving child.
+     * Load the managed {@code nd4j-environment-config.json} (merging global/dist config with
+     * project-level {@code config/nd4j-environment-config.json} where project keys win per-key)
+     * and return it as a JSON string for the serving child.
      * An explicit {@code nd4jConfigJson} runtime option wins. Returns null when no
      * config file exists — the child then uses its own defaults.
      */
-    private static String managedNd4jConfigJson(Map<String, Object> options) {
+    static String managedNd4jConfigJson(Map<String, Object> options) {
         String explicit = stringOption(options, "nd4jConfigJson", null);
         if (explicit != null) {
             return explicit;
@@ -1291,17 +1327,68 @@ public final class KompileLocalServingBootstrap {
         if (configJson != null && !configJson.isBlank()) {
             return configJson;
         }
-        for (Path candidate : java.util.List.of(
-                kompileHomeConfig().resolve("nd4j-environment-config.json"),
-                Path.of(System.getProperty("user.home"), ".kompile",
-                        "config", "nd4j-environment-config.json"))) {
+        List<Path> orderedLowestToHighest = new ArrayList<>();
+        Path userGlobal = Path.of(System.getProperty("user.home"), ".kompile",
+                "config", "nd4j-environment-config.json").toAbsolutePath().normalize();
+        orderedLowestToHighest.add(userGlobal);
+        Path distConfig = kompileHomeConfig().resolve("nd4j-environment-config.json")
+                .toAbsolutePath().normalize();
+        if (!distConfig.equals(userGlobal)) {
+            orderedLowestToHighest.add(distConfig);
+        }
+        Path projectDir = resolveProjectConfigDirectory(options);
+        if (projectDir != null) {
+            Path projectConfig = projectDir.resolve("nd4j-environment-config.json")
+                    .toAbsolutePath().normalize();
+            if (!orderedLowestToHighest.contains(projectConfig)) {
+                orderedLowestToHighest.add(projectConfig);
+            }
+        }
+
+        ObjectNode merged = null;
+        String rawFallback = null;
+        for (Path candidate : orderedLowestToHighest) {
             try {
-                if (Files.isRegularFile(candidate) && Files.size(candidate) > 0) {
-                    return Files.readString(candidate);
+                if (!Files.isRegularFile(candidate) || Files.size(candidate) <= 0) {
+                    continue;
+                }
+                String raw = Files.readString(candidate);
+                JsonNode parsed = MAPPER.readTree(raw);
+                if (parsed != null && parsed.isObject()) {
+                    if (merged == null) {
+                        merged = MAPPER.createObjectNode();
+                    }
+                    ObjectNode target = merged;
+                    parsed.fields().forEachRemaining(entry -> target.set(entry.getKey(), entry.getValue()));
+                } else {
+                    rawFallback = raw;
                 }
             } catch (IOException ignored) {
-                // Try the next candidate; absence is normal.
+                // Invalid or unreadable candidate; fall through to other layers.
             }
+        }
+        if (merged != null) {
+            try {
+                return MAPPER.writeValueAsString(merged);
+            } catch (IOException ignored) {
+                // Fall through to rawFallback.
+            }
+        }
+        return rawFallback;
+    }
+
+    private static Path resolveProjectConfigDirectory(Map<String, Object> options) {
+        String explicitProjectRoot = stringOption(options, "projectRoot", null);
+        if (explicitProjectRoot != null && !explicitProjectRoot.isBlank()) {
+            return Path.of(explicitProjectRoot).resolve("config");
+        }
+        try {
+            File projectDir = KompileHome.resolvedProjectDirectory();
+            if (projectDir != null) {
+                return projectDir.toPath().resolve("config");
+            }
+        } catch (RuntimeException ignored) {
+            // No active project directory.
         }
         return null;
     }

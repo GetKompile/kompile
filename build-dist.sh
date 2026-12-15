@@ -270,7 +270,9 @@ case "${VARIANT}" in
         ;;
     local-runtime)
         # Downloadable backend-coupled companion overlay for slim cli-harness installs:
-        # supplies lib/kompile-local-runtime.jar plus optional serving workers.
+        # supplies the single authoritative lib/kompile-local-runtime.jar (which already
+        # carries ServingSubprocessMain and PipelineServingSubprocessMain — do not ship
+        # duplicate kompile-model-serving.jar / kompile-pipeline-serving.jar uber JARs).
         JARS_ONLY=true
         CLI_NATIVE=false
         APP_NATIVE=false
@@ -279,6 +281,7 @@ case "${VARIANT}" in
         INCLUDE_CLI_JAR=false
         INCLUDE_PRODUCT_EXTRAS=false
         CHAT_JAR=false
+        LOCAL_RUNTIME=false
         LOCAL_RUNTIME_COMPANION=true
         COMPANION_OVERLAY=true
         ND4J_BACKEND="nd4j-native"
@@ -477,9 +480,10 @@ fi
 # Local request-scoped runtimes require a packaged numerical backend. A cli-only
 # build remains remote-only unless a backend profile is selected explicitly; with
 # one selected it carries the same model/pipeline worker closure in the chosen form.
-# Single-service companion overlays (crawl-manager, model-staging, pipeline-serving)
-# package only their own artifact rather than pulling in the model/pipeline worker pair.
-if [ -n "${ND4J_BACKEND}" ] && { [ "${COMPANION_OVERLAY}" != true ] || [ "${LOCAL_RUNTIME_COMPANION}" = true ]; }; then
+# Companion overlays (including local-runtime, whose lib/kompile-local-runtime.jar already
+# bundles ServingSubprocessMain and PipelineServingSubprocessMain) package only their own
+# artifact rather than pulling in duplicate model/pipeline worker uber JARs.
+if [ -n "${ND4J_BACKEND}" ] && [ "${COMPANION_OVERLAY}" != true ]; then
     LOCAL_RUNTIME=true
 fi
 
@@ -665,12 +669,15 @@ if [ "${SKIP_JAVA_BUILD}" = false ]; then
             BUILD_CMD+=("-Dkompile.skip.nd4j.backend=true")
             ;;
         local-runtime)
-            # Backend-coupled local runtime companion + optional serving workers.
-            # Skip unused kompile-cli-main fat-jar/manpages (pulled only via test-scope
-            # cli-harness) and Anserini's standalone React demo UI / attached fatjar.
-            JAVA_BUILD_MODULES=":kompile-local-runtime,:kompile-app-subprocess-serving,:kompile-pipeline-serving"
+            # Backend-coupled local runtime companion (single authoritative shaded JAR carrying
+            # ND4J, embeddings, graph reasoning, model serving, and pipeline serving).
+            # Skip duplicate -exec.jar shading in kompile-app-subprocess-serving and
+            # kompile-pipeline-serving (kompile-local-runtime shades them in once), plus unused
+            # kompile-cli-main fat-jar/manpages and Anserini's standalone React demo UI / fatjar.
+            JAVA_BUILD_MODULES=":kompile-local-runtime"
             JAVA_BUILD_ALSO_MAKE=true
             BUILD_CMD+=(
+                "-Dshade.skip=true"
                 "-Dkompile.cli.skipShade=true"
                 "-DskipManPages=true"
                 "-Danserini.skip.frontend=true"

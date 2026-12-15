@@ -5,6 +5,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -19,6 +20,7 @@ import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -614,6 +616,70 @@ class KompileLocalServingBootstrapTest {
         assertEquals("Qwen3-4B", json.path("data").path("model").asText());
         assertEquals("Loading weights", json.path("data").path("detail").asText());
         assertEquals(2500L, json.path("data").path("elapsedMs").asLong());
+    }
+
+    @Test
+    void managedNd4jConfigMergesProjectConfigOverGlobalConfig(@TempDir Path tempDir) throws Exception {
+        Path globalDir = tempDir.resolve("global-home").resolve(".kompile").resolve("config");
+        Path projectDir = tempDir.resolve("my-project");
+        Path projectConfigDir = projectDir.resolve("config");
+        Files.createDirectories(globalDir);
+        Files.createDirectories(projectConfigDir);
+        Files.writeString(globalDir.resolve("nd4j-environment-config.json"),
+                "{\"optimizerFp16\":true,\"dspEnabled\":true,\"maxDeviceMemory\":1073741824}");
+        Files.writeString(projectConfigDir.resolve("nd4j-environment-config.json"),
+                "{\"optimizerFp16\":false,\"dspCaptureOomRetries\":3}");
+
+        String prevUserHome = System.getProperty("user.home");
+        String prevDistHome = System.getProperty("kompile.dist.home");
+        String prevProp = System.getProperty("kompile.nd4j.config.json");
+        try {
+            System.setProperty("user.home", tempDir.resolve("global-home").toString());
+            System.clearProperty("kompile.dist.home");
+            System.clearProperty("kompile.nd4j.config.json");
+
+            String mergedJson = KompileLocalServingBootstrap.managedNd4jConfigJson(
+                    Map.of("projectRoot", projectDir.toString()));
+            assertNotNull(mergedJson);
+            JsonNode parsed = new ObjectMapper().readTree(mergedJson);
+            assertFalse(parsed.path("optimizerFp16").asBoolean(), "project key must override global key");
+            assertTrue(parsed.path("dspEnabled").asBoolean(), "unset project key must inherit global key");
+            assertEquals(1073741824L, parsed.path("maxDeviceMemory").asLong());
+            assertEquals(3, parsed.path("dspCaptureOomRetries").asInt());
+        } finally {
+            if (prevUserHome == null) System.clearProperty("user.home"); else System.setProperty("user.home", prevUserHome);
+            if (prevDistHome == null) System.clearProperty("kompile.dist.home"); else System.setProperty("kompile.dist.home", prevDistHome);
+            if (prevProp == null) System.clearProperty("kompile.nd4j.config.json"); else System.setProperty("kompile.nd4j.config.json", prevProp);
+        }
+    }
+
+    @Test
+    void prefersInstalledLocalRuntimeJarOverStandaloneServingJar() throws Exception {
+        Path install = tempDir.resolve("slim-dist");
+        Path lib = Files.createDirectories(install.resolve("lib"));
+        Path cliJar = lib.resolve("kompile-cli.jar");
+        Path runtimeJar = lib.resolve("kompile-local-runtime.jar");
+        Path legacyServingJar = lib.resolve("kompile-model-serving.jar");
+        Files.writeString(cliJar, "cli-jar");
+        Files.writeString(runtimeJar, "local-runtime-jar");
+        Files.writeString(legacyServingJar, "legacy-serving-jar");
+
+        KompileLocalServingBootstrap.LauncherArtifact resolved =
+                KompileLocalServingBootstrap.resolveLauncher(
+                        install, tempDir.resolve("components"), new Properties(), Map.of(), false);
+
+        assertEquals(runtimeJar.toAbsolutePath().normalize(), resolved.path());
+        assertFalse(resolved.nativeExecutable());
+        assertTrue(resolved.classpathMode());
+        assertEquals(
+                cliJar.toAbsolutePath().normalize() + File.pathSeparator + runtimeJar.toAbsolutePath().normalize(),
+                resolved.classpath());
+
+        String convertCp = KompileLocalServingBootstrap.resolveConversionClasspath(
+                install, tempDir.resolve("components"), new Properties(), Map.of());
+        assertEquals(
+                cliJar.toAbsolutePath().normalize() + File.pathSeparator + runtimeJar.toAbsolutePath().normalize(),
+                convertCp);
     }
 
     /** A SmolDocling-shaped ONNX package: vision encoder, merged decoder, embed tokens, tokenizer. */

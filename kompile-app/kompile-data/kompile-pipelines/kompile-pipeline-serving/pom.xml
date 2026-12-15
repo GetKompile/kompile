@@ -13,6 +13,12 @@
     <name>Kompile Pipeline Serving</name>
     <description>Subprocess-based pipeline execution and serving with memory isolation, health monitoring, and OOM recovery</description>
 
+    <properties>
+        <!-- Allow companion builds (such as local-runtime) that already shade this module
+             into kompile-local-runtime.jar to skip building a duplicate 1.5+ GB -exec.jar. -->
+        <shade.skip>false</shade.skip>
+    </properties>
+
     <dependencies>
         <!-- Kompile core subprocess infrastructure -->
         <dependency>
@@ -137,6 +143,7 @@
                             <goal>shade</goal>
                         </goals>
                         <configuration>
+                            <skip>${shade.skip}</skip>
                             <shadedArtifactAttached>true</shadedArtifactAttached>
                             <shadedClassifierName>exec</shadedClassifierName>
                             <createDependencyReducedPom>false</createDependencyReducedPom>

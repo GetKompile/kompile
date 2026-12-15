@@ -4436,7 +4436,19 @@ class CliHarnessDistributionTest(unittest.TestCase):
             )
             self.assertEqual(0, verify.returncode, verify.stdout + verify.stderr)
 
-            # 2. Build local-runtime companion overlay archive
+            # 2. Build local-runtime companion overlay archive. Even when standalone serving
+            # -exec.jar files exist in target/, local-runtime must ship only lib/kompile-local-runtime.jar
+            # (which already carries ServingSubprocessMain and PipelineServingSubprocessMain).
+            self._make_fake_jar(
+                root / "kompile-app" / "kompile-app-parent" / "kompile-app-subprocess"
+                / "kompile-app-subprocess-serving" / "target" / "kompile-app-subprocess-serving-0.1.0-SNAPSHOT-exec.jar",
+                {"META-INF/maven/org.eclipse.deeplearning4j/nd4j-native/pom.properties": "version=1.0.0-SNAPSHOT\n"},
+            )
+            self._make_fake_jar(
+                root / "kompile-app" / "kompile-data" / "kompile-pipelines" / "kompile-pipeline-serving"
+                / "target" / "kompile-pipeline-serving-0.1.0-SNAPSHOT-exec.jar",
+                {"META-INF/maven/org.eclipse.deeplearning4j/nd4j-native/pom.properties": "version=1.0.0-SNAPSHOT\n"},
+            )
             res_rt = subprocess.run(
                 [
                     "bash", "./build-dist.sh", "local-runtime",
@@ -4457,6 +4469,8 @@ class CliHarnessDistributionTest(unittest.TestCase):
                 names = set(zf.namelist())
                 prefix = "kompile-dist-0.1.0-SNAPSHOT-local-runtime-linux-x86_64/"
                 self.assertIn(prefix + "lib/kompile-local-runtime.jar", names)
+                self.assertNotIn(prefix + "lib/kompile-model-serving.jar", names)
+                self.assertNotIn(prefix + "lib/kompile-pipeline-serving.jar", names)
                 self.assertNotIn(prefix + "bin/kompile", names)
                 # Pre-compressed JARs must be stored uncompressed inside the outer ZIP
                 # so packaging and extraction avoid redundant single-threaded deflate/inflate.

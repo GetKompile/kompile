@@ -21,6 +21,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.auth.GitHubCredentials;
 import ai.kompile.cli.main.install.DistributionArchiveInstaller;
+import ai.kompile.cli.main.install.InstallLocalRuntime;
 import ai.kompile.cli.main.util.OSResolver;
 import ai.kompile.utils.NativeImageInfo;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -771,13 +772,55 @@ public final class UpdateCommand implements Callable<Integer> {
         List<InstalledDistribution> overlays = new ArrayList<>();
         for (String overlayVariant : COMPANION_OVERLAY_VARIANTS) {
             Path metadata = resolvedRoot.resolve("." + overlayVariant + "-dist-info.json");
-            if (!Files.isRegularFile(metadata)) {
-                continue;
+            if (Files.isRegularFile(metadata)) {
+                overlays.add(readDistributionMetadata(
+                        resolvedRoot, metadata, currentPlatform, objectMapper, overlayVariant));
+            } else if ("local-runtime".equals(overlayVariant)) {
+                InstalledDistribution fallback = readLocalRuntimeFallbackMetadata(
+                        resolvedRoot, currentPlatform, objectMapper);
+                if (fallback != null) {
+                    overlays.add(fallback);
+                }
             }
-            overlays.add(readDistributionMetadata(
-                    resolvedRoot, metadata, currentPlatform, objectMapper, overlayVariant));
         }
         return List.copyOf(overlays);
+    }
+
+    private static InstalledDistribution readLocalRuntimeFallbackMetadata(
+            Path resolvedRoot, String currentPlatform, ObjectMapper objectMapper) throws IOException {
+        Path runtimeJar = resolvedRoot.resolve("lib").resolve("kompile-local-runtime.jar");
+        Path infoFile = resolvedRoot.resolve(InstallLocalRuntime.LOCAL_RUNTIME_INFO_FILE);
+        if (!Files.isRegularFile(runtimeJar) || !Files.isRegularFile(infoFile)) {
+            return null;
+        }
+        JsonNode info = objectMapper.readTree(infoFile.toFile());
+        String recordedPlatform = optionalToken(info, "platform", currentPlatform);
+        if (!"any".equals(recordedPlatform) && !"noarch".equals(recordedPlatform)
+                && !recordedPlatform.equals(currentPlatform)) {
+            return null;
+        }
+        String backendProfile = optionalToken(info, "backendProfile", "cpu");
+        String version = info.path("version").isTextual() && !info.path("version").asText().isBlank()
+                ? validateToken("version", info.path("version").asText().trim())
+                : "";
+        if (version.isBlank()) {
+            Path baseDistInfo = resolvedRoot.resolve(".dist-info.json");
+            if (Files.isRegularFile(baseDistInfo)) {
+                JsonNode baseNode = objectMapper.readTree(baseDistInfo.toFile());
+                if (baseNode.path("version").isTextual() && !baseNode.path("version").asText().isBlank()) {
+                    version = validateToken("version", baseNode.path("version").asText().trim());
+                }
+            }
+        }
+        if (version.isBlank()) {
+            version = "0.0.0";
+        }
+        String classifier = ("none".equals(backendProfile) || "cpu".equals(backendProfile))
+                ? "local-runtime-" + recordedPlatform
+                : "local-runtime-" + recordedPlatform + "-" + backendProfile;
+        return new InstalledDistribution(
+                resolvedRoot, normalizeVersion(version), "local-runtime",
+                recordedPlatform, backendProfile, classifier);
     }
 
     private static InstalledDistribution readDistributionMetadata(

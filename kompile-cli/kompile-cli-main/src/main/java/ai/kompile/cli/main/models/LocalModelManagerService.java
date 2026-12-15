@@ -1320,6 +1320,7 @@ public final class LocalModelManagerService {
             for (String rel : List.of(
                     "bin/kompile-model-serving",
                     "bin/kompile-model-serving.exe",
+                    "lib/kompile-local-runtime.jar",
                     "lib/kompile-model-serving.jar",
                     "lib/kompile-app-subprocess-serving-exec.jar")) {
                 Path p = root.resolve(rel);

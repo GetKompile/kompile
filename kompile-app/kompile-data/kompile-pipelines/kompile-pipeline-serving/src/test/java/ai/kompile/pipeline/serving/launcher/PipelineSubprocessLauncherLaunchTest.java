@@ -257,6 +257,29 @@ class PipelineSubprocessLauncherLaunchTest {
                 "JVM pipeline child should have a default heap cap: " + command);
     }
 
+    @Test
+    void prefersInstalledLocalRuntimeJarOverStandalonePipelineJar() throws Exception {
+        Path install = Files.createDirectories(dir.resolve("install"));
+        Path lib = Files.createDirectories(install.resolve("lib"));
+        Path cliJar = lib.resolve("kompile-cli.jar");
+        Path runtimeJar = lib.resolve("kompile-local-runtime.jar");
+        Path legacyPipelineJar = lib.resolve("kompile-pipeline-serving.jar");
+        Files.writeString(cliJar, "cli-jar");
+        Files.writeString(runtimeJar, "local-runtime-jar");
+        Files.writeString(legacyPipelineJar, "legacy-pipeline-jar");
+
+        PipelineSubprocessLauncher launcher = new PipelineSubprocessLauncher();
+        PipelineSubprocessLauncher.LauncherArtifact resolved = launcher.resolveLauncher(
+                "", false, dir, install.toString());
+
+        assertEquals(runtimeJar.toAbsolutePath().normalize(), resolved.path());
+        assertFalse(resolved.nativeExecutable());
+        assertTrue(resolved.classpathMode());
+        assertEquals(
+                cliJar.toAbsolutePath().normalize() + File.pathSeparator + runtimeJar.toAbsolutePath().normalize(),
+                resolved.classpath());
+    }
+
     private Path executable(String body) throws IOException {
         Path script = dir.resolve("kompile-pipeline-serving");
         Files.writeString(script, "#!/bin/sh\n" + body + "\n");

@@ -215,6 +215,16 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
             return LauncherArtifact.forClasspath(harnessRuntimeJar, childClasspath);
         }
 
+        // Prefer the distribution's single authoritative lib/kompile-local-runtime.jar over
+        // standalone duplicate exec JARs so pipeline-serving stays on the same ND4J/DL4J version.
+        List<Path> localRuntimeJars = new ArrayList<>();
+        addDistributionCandidates(localRuntimeJars, "kompile-local-runtime.jar", "lib", installDir);
+        for (Path candidate : localRuntimeJars) {
+            if (Files.isRegularFile(candidate)) {
+                return LauncherArtifact.forClasspath(candidate, buildLocalRuntimeClasspath(candidate));
+            }
+        }
+
         List<Path> jars = new ArrayList<>();
         addDistributionCandidates(jars, "kompile-pipeline-serving.jar", "lib", installDir);
         addDistributionCandidates(jars, "kompile-pipeline-serving-exec.jar", "lib", installDir);
@@ -254,6 +264,18 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
             }
         }
         return null;
+    }
+
+    static String buildLocalRuntimeClasspath(Path localRuntimeJar) {
+        Path normalized = localRuntimeJar.toAbsolutePath().normalize();
+        Path libDir = normalized.getParent();
+        if (libDir != null) {
+            Path cliJar = libDir.resolve("kompile-cli.jar");
+            if (Files.isRegularFile(cliJar)) {
+                return cliJar.toAbsolutePath().normalize() + File.pathSeparator + normalized;
+            }
+        }
+        return normalized.toString();
     }
 
     private static boolean isMainAvailableOnClasspath() {

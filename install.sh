@@ -944,9 +944,9 @@ else
         DOWNLOAD_SELECTION="${AUTO_DOWNLOAD_SELECTION}"
     elif ! DOWNLOAD_SELECTION=$(select_download_url "${VARIANT}"); then
         if [ -n "${INHERITED_LOCAL_RUNTIME_BACKEND}" ]; then
-            if [ "${VARIANT}" = "pipeline-serving" ] && [ -f "${INSTALL_DIR}/lib/kompile-pipeline-serving.jar" ]; then
+            if [ "${VARIANT}" = "pipeline-serving" ] && { [ -f "${INSTALL_DIR}/lib/kompile-pipeline-serving.jar" ] || [ -f "${INSTALL_DIR}/lib/kompile-local-runtime.jar" ]; }; then
                 info "No ${VARIANT}-${RELEASE_PLATFORM} archive was found for version ${VERSION}."
-                info "local-runtime (${INHERITED_LOCAL_RUNTIME_BACKEND}) already provides the matching lib/kompile-pipeline-serving.jar; refusing to downgrade to cpu."
+                info "local-runtime (${INHERITED_LOCAL_RUNTIME_BACKEND}) already provides the matching pipeline-serving runtime; refusing to downgrade to cpu."
                 info "Override explicitly with --backend-profile cpu if you really want the CPU archive."
                 exit 0
             elif [ "${VARIANT}" = "model-staging" ]; then

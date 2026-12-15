@@ -953,6 +953,30 @@ class UpdateCommandTest {
     }
 
     @Test
+    void readInstalledOverlaysFallsBackToLocalRuntimeInfoWhenDistInfoAbsent(@TempDir Path tempDir) throws Exception {
+        Files.createDirectories(tempDir.resolve("lib"));
+        Files.writeString(tempDir.resolve("lib/kompile-local-runtime.jar"), "rt-jar");
+        writeMetadata(tempDir, "0.1.0-rc.3", "cli-harness", "any", "none", "cli-harness-any");
+        Files.writeString(tempDir.resolve(InstallLocalRuntime.LOCAL_RUNTIME_INFO_FILE), """
+                {
+                  "schemaVersion": 1,
+                  "platform": "linux-arm64",
+                  "backendProfile": "cuda-13.1-compile",
+                  "sourceFile": "local-runtime.zip",
+                  "stagedFiles": 1
+                }
+                """);
+
+        List<UpdateCommand.InstalledDistribution> overlays = UpdateCommand.readInstalledOverlays(
+                tempDir, "linux-arm64", JsonUtils.standardMapper());
+        assertEquals(1, overlays.size());
+        assertEquals("local-runtime", overlays.get(0).variant());
+        assertEquals("0.1.0-rc.3", overlays.get(0).version());
+        assertEquals("cuda-13.1-compile", overlays.get(0).backendProfile());
+        assertEquals("local-runtime-linux-arm64-cuda-13.1-compile", overlays.get(0).distributionClassifier());
+    }
+
+    @Test
     void githubResolverSupportsSplitPartsOverlayArchive() throws Exception {
         String releasesJson = """
                 [
