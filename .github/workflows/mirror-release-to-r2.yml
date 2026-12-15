@@ -156,6 +156,46 @@ jobs:
               | [.name, (.size | tostring), .sha256] | @tsv' "${WORK}/prior-manifest.json")
           fi
 
+          # Multi-part release archives (>2 GiB) record each <archive>.part-NNN
+          # digest in a small <archive>.parts manifest rather than per-part
+          # .sha256 sidecars. Parse those manifests up front so unchanged parts
+          # can be skipped against the prior R2 manifest and changed parts are
+          # verified against their manifest before upload.
+          declare -A PART_EXPECTED=() PART_MANIFEST=()
+          for NAME in "${NAMES[@]}"; do
+            if [[ "${NAME}" != *.parts ]]; then
+              continue
+            fi
+            gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --pattern "${NAME}" --dir "${WORK}/assets"
+            BYTES="$(stat -c %s "${WORK}/assets/${NAME}")"
+            if [ "${BYTES}" != "${SIZE[${NAME}]}" ]; then
+              echo "ERROR: ${NAME} downloaded as ${BYTES} bytes; the release lists ${SIZE[${NAME}]}." >&2
+              exit 1
+            fi
+            DIGEST[${NAME}]="$(sha256sum "${WORK}/assets/${NAME}" | cut -d' ' -f1)"
+            PART_COUNT=0
+            while read -r EXPECTED LISTED || [ -n "${EXPECTED:-}" ]; do
+              if [ -z "${EXPECTED:-}" ]; then
+                continue
+              fi
+              LISTED="${LISTED%$'\r'}"
+              LISTED="${LISTED#\*}"
+              PART_NAME="${LISTED##*/}"
+              if [[ ! "${EXPECTED,,}" =~ ^[0-9a-f]{64}$ ]] || [ -z "${PART_NAME}" ] || [ -z "${SIZE[${PART_NAME}]:-}" ]; then
+                echo "ERROR: ${NAME} references invalid or missing part ${PART_NAME:-<empty>}." >&2
+                exit 1
+              fi
+              PART_EXPECTED[${PART_NAME}]="${EXPECTED,,}"
+              PART_MANIFEST[${PART_NAME}]="${NAME}"
+              PART_COUNT=$((PART_COUNT + 1))
+            done < "${WORK}/assets/${NAME}"
+            if [ "${PART_COUNT}" -eq 0 ]; then
+              echo "ERROR: ${NAME} lists no part checksums." >&2
+              exit 1
+            fi
+          done
+
           ROWS="${WORK}/rows.tsv"
           : > "${ROWS}"
           UPLOADED=0
@@ -210,6 +250,38 @@ jobs:
                 exit 1
               fi
               FILES=("${NAME}" "${SIDECAR}")
+            elif [[ "${NAME}" == *.parts ]]; then
+              if [ "${REMOTE_BEFORE[${NAME}]:-}" = "${SIZE[${NAME}]}" ] \
+                  && [ "${PRIOR_SIZE[${NAME}]:-}" = "${SIZE[${NAME}]}" ] \
+                  && [ "${PRIOR_SHA256[${NAME}]:-}" = "${DIGEST[${NAME}]}" ]; then
+                printf '%s\t%s\t%s\n' "${NAME}" "${SIZE[${NAME}]}" "${DIGEST[${NAME}]}" >> "${ROWS}"
+                rm -f "${WORK}/assets/${NAME}"
+                SKIPPED=$((SKIPPED + 1))
+                continue
+              fi
+              FILES=("${NAME}")
+            elif [ -n "${PART_EXPECTED[${NAME}]:-}" ]; then
+              if [ "${REMOTE_BEFORE[${NAME}]:-}" = "${SIZE[${NAME}]}" ] \
+                  && [ "${PRIOR_SIZE[${NAME}]:-}" = "${SIZE[${NAME}]}" ] \
+                  && [ "${PRIOR_SHA256[${NAME}]:-}" = "${PART_EXPECTED[${NAME}]}" ]; then
+                DIGEST[${NAME}]="${PART_EXPECTED[${NAME}]}"
+                printf '%s\t%s\t%s\n' "${NAME}" "${SIZE[${NAME}]}" "${DIGEST[${NAME}]}" >> "${ROWS}"
+                SKIPPED=$((SKIPPED + 1))
+                continue
+              fi
+              gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+                --pattern "${NAME}" --dir "${WORK}/assets"
+              BYTES="$(stat -c %s "${WORK}/assets/${NAME}")"
+              if [ "${BYTES}" != "${SIZE[${NAME}]}" ]; then
+                echo "ERROR: ${NAME} downloaded as ${BYTES} bytes; the release lists ${SIZE[${NAME}]}." >&2
+                exit 1
+              fi
+              DIGEST[${NAME}]="$(sha256sum "${WORK}/assets/${NAME}" | cut -d' ' -f1)"
+              if [ "${PART_EXPECTED[${NAME}]}" != "${DIGEST[${NAME}]}" ]; then
+                echo "ERROR: ${NAME} does not match ${PART_MANIFEST[${NAME}]}." >&2
+                exit 1
+              fi
+              FILES=("${NAME}")
             else
               gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
                 --pattern "${NAME}" --dir "${WORK}/assets"
@@ -219,6 +291,14 @@ jobs:
                 exit 1
               fi
               DIGEST[${NAME}]="$(sha256sum "${WORK}/assets/${NAME}" | cut -d' ' -f1)"
+              if [ "${REMOTE_BEFORE[${NAME}]:-}" = "${SIZE[${NAME}]}" ] \
+                  && [ "${PRIOR_SIZE[${NAME}]:-}" = "${SIZE[${NAME}]}" ] \
+                  && [ "${PRIOR_SHA256[${NAME}]:-}" = "${DIGEST[${NAME}]}" ]; then
+                printf '%s\t%s\t%s\n' "${NAME}" "${SIZE[${NAME}]}" "${DIGEST[${NAME}]}" >> "${ROWS}"
+                rm -f "${WORK}/assets/${NAME}"
+                SKIPPED=$((SKIPPED + 1))
+                continue
+              fi
               FILES=("${NAME}")
             fi
             for FILE in "${FILES[@]}"; do

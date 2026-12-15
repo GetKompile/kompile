@@ -472,6 +472,9 @@ jobs:
           path: |
             ${{ steps.package.outputs.archive }}
             ${{ steps.package.outputs.checksum }}
+          # Distribution archives are already .zip files containing ZIP_STORED JARs;
+          # default level-6 zlib only burns minutes of single-threaded CPU on 3+ GiB overlays.
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 
@@ -502,6 +505,7 @@ jobs:
         with:
           name: java-full-linux-x86_64-jars
           path: ${{ steps.jars.outputs.dir }}
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 

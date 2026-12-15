@@ -2103,6 +2103,7 @@ class GithubWorkflowParityTest(unittest.TestCase):
         self.assertIn("git config --global core.longpaths true", source)
         self.assertIn('-jar "${DIST_ROOT}/lib/kompile-cli.jar" --version', source)
         self.assertIn("actions/upload-artifact@v4", source)
+        self.assertIn("compression-level: 0", source)
         self.assertIn("contents: read", source)
         self.assertNotIn("contents: write", source)
         self.assertNotIn("gh release", source)
@@ -2977,6 +2978,108 @@ esac
             uploads = (third_root / "r2.uploads").read_text(encoding="utf-8").split()
             self.assertEqual([linux_zip, f"{linux_zip}.sha256", "manifest.json"], uploads)
 
+    def test_r2_mirror_skips_and_verifies_split_part_assets(self):
+        arm_zip = "kompile-dist-1.2.3-local-runtime-linux-arm64-cuda-13.1-compile.zip"
+        x64_zip = "kompile-dist-1.2.3-local-runtime-linux-x86_64-cuda-13.1-compile.zip"
+
+        def split_assets(base, p0, p1):
+            joined = p0 + p1
+            return {
+                f"{base}.part-000": p0,
+                f"{base}.part-001": p1,
+                f"{base}.parts": (
+                    f"{hashlib.sha256(p0).hexdigest()}  {base}.part-000\n"
+                    f"{hashlib.sha256(p1).hexdigest().upper()} *{base}.part-001\r\n"
+                ).encode(),
+                f"{base}.sha256": f"{hashlib.sha256(joined).hexdigest()}  {base}\n".encode(),
+            }
+
+        arm_p0, arm_p1 = b"arm64 part 0 " * 64, b"arm64 part 1 " * 48
+        x64_v1_p0, x64_v1_p1 = b"x64 v1 part 0 " * 64, b"x64 v1 part 1 " * 48
+        x64_v2_p0, x64_v2_p1 = b"x64 v2 part 0 updated " * 70, b"x64 v2 part 1 updated " * 52
+
+        assets_v1 = {**split_assets(arm_zip, arm_p0, arm_p1), **split_assets(x64_zip, x64_v1_p0, x64_v1_p1)}
+        assets_v2 = {**split_assets(arm_zip, arm_p0, arm_p1), **split_assets(x64_zip, x64_v2_p0, x64_v2_p1)}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            first_root = root / "first"
+            first_root.mkdir()
+            completed, prefix = self._run_r2_mirror(first_root, assets_v1)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            existing = {
+                f"kompile/releases/1.2.3/{path.name}": path.read_bytes()
+                for path in prefix.iterdir()
+                if path.is_file()
+            }
+
+            # Updating only x86_64 must skip downloading AND uploading unchanged arm64 .part-NNN files.
+            second_root = root / "second"
+            second_root.mkdir()
+            completed, prefix = self._run_r2_mirror(second_root, assets_v2, existing=existing)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            downloads = (second_root / "r2.downloads").read_text(encoding="utf-8").split()
+            self.assertNotIn(f"{arm_zip}.part-000", downloads)
+            self.assertNotIn(f"{arm_zip}.part-001", downloads)
+            self.assertIn(f"{arm_zip}.parts", downloads)
+            self.assertIn(f"{x64_zip}.part-000", downloads)
+            self.assertIn(f"{x64_zip}.part-001", downloads)
+            uploads = (second_root / "r2.uploads").read_text(encoding="utf-8").split()
+            self.assertEqual(
+                [f"{x64_zip}.part-000", f"{x64_zip}.part-001", f"{x64_zip}.parts", f"{x64_zip}.sha256", "manifest.json"],
+                uploads,
+            )
+            self.assertEqual([], list((second_root / "runner" / "r2-mirror" / "assets").iterdir()))
+            manifest = json.loads((prefix / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                {
+                    name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                    for name, data in assets_v2.items()
+                },
+                {
+                    entry["name"]: {"size": entry["size"], "sha256": entry["sha256"]}
+                    for entry in manifest["assets"]
+                },
+            )
+
+            # A truncated part in R2 must be re-downloaded, verified, and re-uploaded without touching good parts.
+            corrupted = {
+                f"kompile/releases/1.2.3/{path.name}": path.read_bytes()
+                for path in prefix.iterdir()
+                if path.is_file()
+            }
+            corrupted[f"kompile/releases/1.2.3/{arm_zip}.part-001"] = b"truncated"
+            third_root = root / "third"
+            third_root.mkdir()
+            completed, prefix = self._run_r2_mirror(third_root, assets_v2, existing=corrupted)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            self.assertEqual(arm_p1, (prefix / f"{arm_zip}.part-001").read_bytes())
+            downloads = (third_root / "r2.downloads").read_text(encoding="utf-8").split()
+            self.assertNotIn(f"{arm_zip}.part-000", downloads)
+            self.assertIn(f"{arm_zip}.part-001", downloads)
+            uploads = (third_root / "r2.uploads").read_text(encoding="utf-8").split()
+            self.assertEqual([f"{arm_zip}.part-001", "manifest.json"], uploads)
+
+            # A part whose bytes disagree with its .parts manifest fails closed before writing manifest.json.
+            tampered = dict(assets_v2)
+            tampered[f"{arm_zip}.part-000"] = b"tampered bytes"
+            fourth_root = root / "fourth"
+            fourth_root.mkdir()
+            completed, prefix = self._run_r2_mirror(fourth_root, tampered)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn(f"{arm_zip}.part-000 does not match {arm_zip}.parts", completed.stderr)
+            self.assertFalse((prefix / "manifest.json").exists())
+
+            # A .parts manifest referencing a missing part fails closed before writing manifest.json.
+            missing_part = dict(assets_v2)
+            del missing_part[f"{arm_zip}.part-001"]
+            fifth_root = root / "fifth"
+            fifth_root.mkdir()
+            completed, prefix = self._run_r2_mirror(fifth_root, missing_part)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn(f"missing part {arm_zip}.part-001", completed.stderr)
+            self.assertFalse((prefix / "manifest.json").exists())
+
     def _bash_step(self, workflow, marker):
         """The script of the one `run:` step in workflow whose script contains marker."""
         steps = [(shell, script) for _, shell, script in self.shell_steps(workflow) if marker in script]
@@ -3492,7 +3595,7 @@ esac
         self.assertTrue(direct)
         self.assertTrue(all('"${MAVEN_BUILD_ARGS[@]}"' in line for line in direct))
         self.assertIn(
-            'BUILD_CMD=("${MVN}" clean install -DskipTests "${MAVEN_BUILD_ARGS[@]}")',
+            'BUILD_CMD=("${MVN}" -ntp clean install -DskipTests "${MAVEN_BUILD_ARGS[@]}")',
             source,
         )
         self.assertIn('MAVEN_THREADS="${KOMPILE_MAVEN_THREADS:-1C}"', source)
