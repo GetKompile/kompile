@@ -12,9 +12,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -121,29 +129,74 @@ class HarnessProcessesControllerTest {
     }
 
     @Test
-    void servesRawPlainTextLogsInlineAndAsDownload() {
-        List<List<String>> captured = new ArrayList<>();
-        HarnessProcessesWebService service = new HarnessProcessesWebService((args, timeout) -> {
-            captured.add(List.copyOf(args));
-            return new HarnessProcessesWebService.CommandOutcome(0,
-                    "{\"ok\":true,\"logId\":\"peer:spark/subprocess:model-serving-8095.log\",\"fileName\":\"model-serving-8095.log\",\"path\":\"/tmp/model-serving-8095.log\",\"output\":\"DSP_DIAG line 1\\nKERNEL_FAILURE (50)\"}", "");
-        });
-        HarnessProcessesController controller = new HarnessProcessesController(service);
+    void servesRawPlainTextLogsInlineAndStreamsCompleteDownload() throws Exception {
+        Path workDir = Path.of("target/test-raw-log-" + UUID.randomUUID()).toAbsolutePath().normalize();
+        Path projectLog = workDir.resolve(".kompile/process-output/sess-1/proc-001.log");
+        Files.createDirectories(projectLog.getParent());
+        try {
+            StringBuilder fullLog = new StringBuilder();
+            for (int i = 1; i <= 2505; i++) {
+                fullLog.append("raw-line-").append(i).append(" no-line-number-prefix\n");
+            }
+            Files.writeString(projectLog, fullLog.toString(), StandardCharsets.UTF_8);
 
-        var inline = controller.readRawLog("peer:spark/subprocess:model-serving-8095.log", 1500, null, false, "spark");
-        assertEquals(200, inline.getStatusCode().value());
-        assertEquals("DSP_DIAG line 1\nKERNEL_FAILURE (50)", inline.getBody());
-        assertEquals("inline; filename=\"model-serving-8095.log\"", inline.getHeaders().getFirst("Content-Disposition"));
-        assertTrue(captured.get(0).contains("--tail"));
-        assertTrue(captured.get(0).contains("1500"));
-        assertTrue(captured.get(0).contains("--peer"));
-        assertTrue(captured.get(0).contains("spark"));
+            List<List<String>> captured = new ArrayList<>();
+            HarnessProcessesWebService service = new HarnessProcessesWebService((args, timeout) -> {
+                captured.add(List.copyOf(args));
+                if (args.contains("--raw-stdout")) {
+                    return new HarnessProcessesWebService.CommandOutcome(0, "peer-line-1\npeer-line-2505\n", "");
+                }
+                if (args.contains("project:sess-1/proc-001.log")) {
+                    return new HarnessProcessesWebService.CommandOutcome(0,
+                            "{\"ok\":true,\"logId\":\"project:sess-1/proc-001.log\",\"fileName\":\"proc-001.log\",\"path\":\""
+                                    + projectLog.toString().replace("\\", "\\\\") + "\",\"output\":\"2505\\ttruncated\"}", "");
+                }
+                return new HarnessProcessesWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"logId\":\"peer:spark/subprocess:model-serving-8095.log\",\"fileName\":\"model-serving-8095.log\",\"path\":\"/tmp/model-serving-8095.log\",\"output\":\"DSP_DIAG line 1\\nKERNEL_FAILURE (50)\"}", "");
+            });
+            HarnessProcessesController controller = new HarnessProcessesController(service);
 
-        var download = controller.readRawLog("subprocess:model-serving-8095.log", null, null, true, null);
-        assertEquals(200, download.getStatusCode().value());
-        assertEquals("attachment; filename=\"model-serving-8095.log\"", download.getHeaders().getFirst("Content-Disposition"));
+            var inline = controller.readRawLog("peer:spark/subprocess:model-serving-8095.log", 1500, null, false, "spark");
+            assertEquals(200, inline.getStatusCode().value());
+            assertEquals("DSP_DIAG line 1\nKERNEL_FAILURE (50)", readBody(inline.getBody()));
+            assertEquals("inline; filename=\"model-serving-8095.log\"", inline.getHeaders().getFirst("Content-Disposition"));
+            assertTrue(captured.get(0).contains("--tail"));
+            assertTrue(captured.get(0).contains("1500"));
+            assertTrue(captured.get(0).contains("--peer"));
+            assertTrue(captured.get(0).contains("spark"));
 
-        assertThrows(ResponseStatusException.class,
-                () -> controller.readRawLog("../etc/passwd", 200, null, false, null));
+            // Local full download streams raw bytes directly from disk (>2000 lines, no line-number prefixes)
+            var localDownload = controller.readRawLog("project:sess-1/proc-001.log", null, workDir.toString(), true, false, null);
+            assertEquals(200, localDownload.getStatusCode().value());
+            assertEquals("attachment; filename=\"proc-001.log\"", localDownload.getHeaders().getFirst("Content-Disposition"));
+            assertEquals(Files.size(projectLog), localDownload.getHeaders().getContentLength());
+            String localBody = readBody(localDownload.getBody());
+            assertEquals(fullLog.toString(), localBody);
+            assertTrue(localBody.startsWith("raw-line-1 "));
+            assertTrue(localBody.endsWith("raw-line-2505 no-line-number-prefix\n"));
+
+            // Remote peer full download invokes --raw-stdout over the peer channel
+            var peerDownload = controller.readRawLog("peer:spark/subprocess:model-serving-8095.log", null, null, true, false, "spark");
+            assertEquals(200, peerDownload.getStatusCode().value());
+            assertEquals("attachment; filename=\"model-serving-8095.log\"", peerDownload.getHeaders().getFirst("Content-Disposition"));
+            assertEquals("peer-line-1\npeer-line-2505\n", readBody(peerDownload.getBody()));
+            assertTrue(captured.stream().anyMatch(cmd -> cmd.contains("--raw-stdout") && cmd.contains("spark")));
+
+            assertThrows(ResponseStatusException.class,
+                    () -> controller.readRawLog("../etc/passwd", 200, null, false, null));
+        } finally {
+            try (var walk = Files.walk(workDir)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                    try { Files.deleteIfExists(p); } catch (IOException ignored) { }
+                });
+            }
+        }
+    }
+
+    private static String readBody(StreamingResponseBody body) throws IOException {
+        assertNotNull(body);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        body.writeTo(out);
+        return out.toString(StandardCharsets.UTF_8);
     }
 }

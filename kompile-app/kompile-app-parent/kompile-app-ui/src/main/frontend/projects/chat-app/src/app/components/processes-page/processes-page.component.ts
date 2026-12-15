@@ -529,20 +529,29 @@ export class ProcessesPageComponent implements OnInit, OnDestroy {
   }
 
   downloadBrowserLog(): void {
-    const text = this.browserLogContent?.output || '';
-    if (!text) return;
-    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
+    if (!this.selectedBrowserLogId) return;
     const a = document.createElement('a');
-    a.href = url;
-    a.download = this.browserLogContent?.fileName || 'process.log';
+    a.href = this.rawBrowserLogUrl(this.selectedBrowserLogId, true);
+    a.download = this.selectedBrowserLog?.fileName || this.browserLogContent?.fileName || 'process.log';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    a.remove();
   }
 
   rawBrowserLogUrl(logId: string, download = false): string {
-    const params = new URLSearchParams({ logId, tail: '2000' });
-    if (download) params.set('download', 'true');
+    const params = new URLSearchParams({ logId });
+    if (download) {
+      params.set('download', 'true');
+    } else {
+      params.set('tail', '2000');
+    }
+    if (this.workingDirectory) {
+      params.set('workingDirectory', this.workingDirectory);
+    }
+    if (this.logPeer && this.logPeer !== 'local' && this.logPeer !== 'all' && this.logPeer !== 'peers'
+        && !logId.startsWith('peer:')) {
+      params.set('peer', this.logPeer);
+    }
     return `/api/agents/chat/processes/logs/raw?${params.toString()}`;
   }
 

@@ -3742,13 +3742,17 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     const workDir = message.errorDiagnostics?.workingDirectory || this.agentWorkingDirectory();
     if (typeof this.agentChatService.buildRawLogUrl === 'function') {
       return this.agentChatService.buildRawLogUrl(entry.logId, {
-        tail: 2000,
+        tail: download ? undefined : 2000,
         download,
         workingDirectory: workDir
       });
     }
-    const params = new URLSearchParams({ logId: entry.logId, tail: '2000' });
-    if (download) params.set('download', 'true');
+    const params = new URLSearchParams({ logId: entry.logId });
+    if (download) {
+      params.set('download', 'true');
+    } else {
+      params.set('tail', '2000');
+    }
     if (workDir) params.set('workingDirectory', workDir);
     return `${this.agentChatService.backendUrl}/agents/chat/processes/logs/raw?${params.toString()}`;
   }

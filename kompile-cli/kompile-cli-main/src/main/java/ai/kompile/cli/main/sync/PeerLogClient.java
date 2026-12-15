@@ -24,8 +24,11 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -328,6 +331,109 @@ public final class PeerLogClient {
             out.put("logId", qualifyLogId(cleanPeer, resolvedRemoteId));
             return out;
         }
+    }
+
+    /**
+     * Streams the complete unmodified raw bytes of a managed log file on a registered TLS peer
+     * directly to {@code out} using {@link PeerLogHandler#OP_LOG_CHUNK}, falling back to
+     * paginated {@link PeerLogHandler#OP_LOG_READ} if talking to an older peer.
+     */
+    public static long streamPeerLog(Path kompileHome,
+                                     String peerName,
+                                     String remoteLogId,
+                                     OutputStream out) throws IOException {
+        return streamPeerLog(kompileHome, peerName, remoteLogId, out, PeerLogHandler.DEFAULT_CHUNK_BYTES);
+    }
+
+    static long streamPeerLog(Path kompileHome,
+                              String peerName,
+                              String remoteLogId,
+                              OutputStream out,
+                              int chunkBytes) throws IOException {
+        String cleanPeer = validatePeerName(peerName);
+        if (remoteLogId == null || remoteLogId.isBlank()) {
+            throw new IllegalArgumentException("logId is required.");
+        }
+        if (out == null) {
+            throw new IllegalArgumentException("out is required.");
+        }
+        int safeChunk = Math.max(1, Math.min(chunkBytes, PeerLogHandler.MAX_CHUNK_BYTES));
+        ObjectNode peer = loadTlsPeer(kompileHome, cleanPeer);
+        String address = peer.path("address").asText("");
+        String fingerprint = peer.path("fingerprint").asText("");
+        String token = PeerTls.readSecret(Path.of(peer.path("tokenFile").asText("")));
+        try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
+                .withTimeouts(CONNECT_TIMEOUT_MS, Math.max(READ_TIMEOUT_MS, 30_000))) {
+            long offset = 0L;
+            long written = 0L;
+            int reqId = 1;
+            while (true) {
+                ObjectNode req = SyncProtocol.request(reqId++, PeerLogHandler.OP_LOG_CHUNK)
+                        .put("logId", remoteLogId.trim())
+                        .put("offsetBytes", offset)
+                        .put("maxBytes", safeChunk);
+                JsonNode resp = conn.request(req);
+                if (!resp.path("ok").asBoolean(false)) {
+                    String err = resp.path("error").asText("unknown error");
+                    if (offset == 0L && err.toLowerCase(Locale.ROOT).contains("unsupported log operation")) {
+                        return streamPeerLogLegacyFallback(conn, cleanPeer, remoteLogId.trim(), out, reqId);
+                    }
+                    throw new IOException("Peer '" + cleanPeer + "' raw log read failed: " + err);
+                }
+                String b64 = resp.path("dataBase64").asText("");
+                if (!b64.isEmpty()) {
+                    byte[] bytes = Base64.getDecoder().decode(b64);
+                    if (bytes.length > 0) {
+                        out.write(bytes);
+                        written += bytes.length;
+                        offset += bytes.length;
+                    }
+                }
+                boolean eof = resp.path("eof").asBoolean(true);
+                int bytesRead = resp.path("bytesRead").asInt(0);
+                if (eof || bytesRead <= 0) {
+                    break;
+                }
+            }
+            out.flush();
+            return written;
+        }
+    }
+
+    private static long streamPeerLogLegacyFallback(PeerConnection conn,
+                                                    String cleanPeer,
+                                                    String remoteLogId,
+                                                    OutputStream out,
+                                                    int startReqId) throws IOException {
+        long lineOffset = 1L;
+        long written = 0L;
+        int reqId = startReqId;
+        while (true) {
+            ObjectNode req = SyncProtocol.request(reqId++, PeerLogHandler.OP_LOG_READ)
+                    .put("logId", remoteLogId)
+                    .put("mode", ProcessLogBrowser.MODE_READ)
+                    .put("offset", lineOffset)
+                    .put("limit", 2000);
+            JsonNode resp = conn.request(req);
+            if (!resp.path("ok").asBoolean(false)) {
+                throw new IOException("Peer '" + cleanPeer + "' log read failed: "
+                        + resp.path("error").asText("unknown error"));
+            }
+            String chunk = resp.path("output").asText("");
+            if (!chunk.isEmpty()) {
+                byte[] bytes = (written > 0 ? "\n" + chunk : chunk).getBytes(StandardCharsets.UTF_8);
+                out.write(bytes);
+                written += bytes.length;
+            }
+            boolean hasMore = resp.path("hasMore").asBoolean(false);
+            long endLine = resp.path("endLine").asLong(0L);
+            if (!hasMore || endLine < lineOffset) {
+                break;
+            }
+            lineOffset = endLine + 1L;
+        }
+        out.flush();
+        return written;
     }
 
     private static String validatePeerName(String peerName) {

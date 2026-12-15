@@ -327,6 +327,11 @@ describe('ProcessesPageComponent', () => {
     expect(comp.browserLogContent?.output).toContain('KERNEL_FAILURE (50)');
     expect(comp.rawBrowserLogUrl(comp.selectedBrowserLogId, false))
       .toContain('/api/agents/chat/processes/logs/raw?logId=peer%3Aspark%2Fsubprocess%3Amodel-serving%2Frun-77.log');
+    expect(comp.rawBrowserLogUrl(comp.selectedBrowserLogId, false)).toContain('tail=2000');
+    const downloadUrl = comp.rawBrowserLogUrl(comp.selectedBrowserLogId, true);
+    expect(downloadUrl).toContain('/api/agents/chat/processes/logs/raw?logId=peer%3Aspark%2Fsubprocess%3Amodel-serving%2Frun-77.log');
+    expect(downloadUrl).toContain('download=true');
+    expect(downloadUrl).not.toContain('tail=');
   });
 
   it('opens directly on Process Logs tab when routed via /logs or queryParamMap peer/tab', async () => {

@@ -621,12 +621,16 @@
                     <button mat-stroked-button type="button" (click)="loadSelectedBrowserLog()" [disabled]="loadingBrowserLog">
                       <mat-icon>refresh</mat-icon> Reload
                     </button>
-                    <button mat-stroked-button type="button" (click)="copyBrowserLog()" [disabled]="!browserLogContent?.output">
+                    <button mat-stroked-button type="button" (click)="copyBrowserLog()" [disabled]="!browserLogContent?.output"
+                      title="Copy currently displayed log slice">
                       <mat-icon>content_copy</mat-icon>
                     </button>
-                    <button mat-stroked-button type="button" (click)="downloadBrowserLog()" [disabled]="!browserLogContent?.output">
-                      <mat-icon>download</mat-icon>
-                    </button>
+                    <a mat-stroked-button [href]="rawBrowserLogUrl(selectedBrowserLogId, true)"
+                      [attr.download]="selectedBrowserLog?.fileName || browserLogContent?.fileName || 'process.log'"
+                      data-testid="browser-download-log-link"
+                      title="Download full raw log file">
+                      <mat-icon>download</mat-icon> Download
+                    </a>
                   </div>
                 </div>
 

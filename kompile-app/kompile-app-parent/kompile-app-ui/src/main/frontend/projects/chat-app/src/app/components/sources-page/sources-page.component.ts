@@ -1304,10 +1304,14 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
 
   rawLogUrl(logId: string, download = false): string {
     if (typeof this.api.buildRawLogUrl === 'function') {
-      return this.api.buildRawLogUrl(logId, download, 2000);
+      return this.api.buildRawLogUrl(logId, download, download ? undefined : 2000);
     }
-    const params = new URLSearchParams({ logId, tail: '2000' });
-    if (download) params.set('download', 'true');
+    const params = new URLSearchParams({ logId });
+    if (download) {
+      params.set('download', 'true');
+    } else {
+      params.set('tail', '2000');
+    }
     return `/api/agents/chat/processes/logs/raw?${params.toString()}`;
   }
 

@@ -15,6 +15,7 @@
  */
 package ai.kompile.app.services.agent;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -26,8 +27,10 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -55,6 +58,7 @@ public class HarnessProcessesWebService {
             "runtime", "subprocess", "subprocesses", "transcript", "transcripts", "lsp");
     private static final Set<String> VALID_LOG_MODES = Set.of("tail", "read", "search", "grep");
     private static final int DEFAULT_TIMEOUT_SECONDS = 30;
+    private static final int RAW_STREAM_TIMEOUT_SECONDS = 600;
     private static final long READ_CACHE_TTL_MS = 4_000L;
     private static final int MAX_READ_CACHE_ENTRIES = 64;
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
@@ -214,7 +218,14 @@ public class HarnessProcessesWebService {
         return runJson(args);
     }
 
+    @FunctionalInterface
+    public interface StreamWriter {
+        void writeTo(OutputStream out) throws IOException;
+    }
+
     public record RawLogResponse(String fileName, String path, String content) { }
+
+    public record RawLogStream(String fileName, Long contentLength, StreamWriter writer) { }
 
     public RawLogResponse readRawLog(String logId, Integer tailLines, String workingDirectory) throws IOException {
         return readRawLog(logId, tailLines, workingDirectory, null);
@@ -236,6 +247,143 @@ public class HarnessProcessesWebService {
         String path = result.path("path").asText("");
         String content = result.path("output").asText("");
         return new RawLogResponse(fileName, path, content);
+    }
+
+    /**
+     * Opens a streaming response for {@code /api/agents/chat/processes/logs/raw}.
+     *
+     * <p>When {@code download} or {@code full} is requested without an explicit positive
+     * {@code tailLines} bound, streams the complete unmodified raw file from byte 0 to EOF
+     * (directly from disk for local managed logs, or via {@code processes log --raw-stdout}
+     * for paired TLS peer logs) without truncating lines or buffering the whole file in heap.</p>
+     */
+    public RawLogStream openRawLogStream(String logId,
+                                         Integer tailLines,
+                                         String workingDirectory,
+                                         boolean download,
+                                         boolean full,
+                                         String peer) throws IOException {
+        String validLogId = validateLogId(logId);
+        boolean streamCompleteFile = (download || full) && (tailLines == null || tailLines <= 0);
+        if (!streamCompleteFile) {
+            RawLogResponse raw = readRawLog(validLogId, tailLines, workingDirectory, peer);
+            byte[] bytes = raw.content().getBytes(StandardCharsets.UTF_8);
+            return new RawLogStream(raw.fileName(), (long) bytes.length, out -> {
+                out.write(bytes);
+                out.flush();
+            });
+        }
+
+        String normalizedPeer = (peer != null && !peer.isBlank()) ? validatePeerTarget(peer) : null;
+        boolean isPeer = (normalizedPeer != null && !"local".equalsIgnoreCase(normalizedPeer))
+                || validLogId.startsWith("peer:");
+
+        // Resolve metadata (and verify confinement + existence) via a minimal 1-line probe.
+        ObjectNode meta = readLog(
+                validLogId, "tail", null, null, 1, null, null,
+                null, null, null, workingDirectory, normalizedPeer);
+        if (meta.has("ok") && !meta.path("ok").asBoolean(true)) {
+            String err = meta.path("error").asText(meta.path("message").asText("Log not found"));
+            if (err.toLowerCase(Locale.ROOT).contains("not found")) {
+                throw new NoSuchFileException(err);
+            }
+            throw new IOException(err);
+        }
+        String fileName = sanitizeDownloadFileName(meta.path("fileName").asText(""), validLogId);
+
+        if (!isPeer) {
+            String resolvedPathStr = meta.path("path").asText("");
+            if (!resolvedPathStr.isBlank()) {
+                Path candidate = Path.of(resolvedPathStr).toAbsolutePath().normalize();
+                if (Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)
+                        && isConfinedLocalLogPath(candidate, workingDirectory)) {
+                    long size = Files.size(candidate);
+                    return new RawLogStream(fileName, size, out -> {
+                        try (InputStream in = Files.newInputStream(candidate)) {
+                            in.transferTo(out);
+                            out.flush();
+                        }
+                    });
+                }
+            }
+            // Fallback when the file is unavailable on local disk (e.g. mocked unit tests).
+            byte[] fallback = meta.path("output").asText("").getBytes(StandardCharsets.UTF_8);
+            return new RawLogStream(fileName, (long) fallback.length, out -> {
+                out.write(fallback);
+                out.flush();
+            });
+        }
+
+        Path dir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory);
+        List<String> streamArgs = new ArrayList<>(List.of(
+                "processes", "log", validLogId,
+                "--raw-stdout",
+                "--working-dir", dir.toString()));
+        if (normalizedPeer != null && !"local".equalsIgnoreCase(normalizedPeer)) {
+            streamArgs.add("--peer");
+            streamArgs.add(normalizedPeer);
+        }
+        if (!useWarmWorker) {
+            // Custom/mocked runner (tests): execute via runner interface without spawning launcher.
+            return new RawLogStream(fileName, null, out -> {
+                CommandOutcome outcome = runner.run(streamArgs, RAW_STREAM_TIMEOUT_SECONDS);
+                if (outcome.exitCode() != 0) {
+                    String err = !outcome.stderr().isBlank() ? outcome.stderr().trim() : outcome.stdout().trim();
+                    throw new IOException(err.isBlank() ? "CLI raw log stream failed with exit " + outcome.exitCode() : err);
+                }
+                out.write(outcome.stdout().getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            });
+        }
+        return new RawLogStream(fileName, null, out -> streamViaResolvedLauncher(streamArgs, out, RAW_STREAM_TIMEOUT_SECONDS));
+    }
+
+    private static boolean isConfinedLocalLogPath(Path candidate, String workingDirectory) {
+        try {
+            Path realCandidate = candidate.toRealPath();
+            Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
+            if (Files.exists(home) && realCandidate.startsWith(home.toRealPath())) {
+                return true;
+            }
+            Path workDir = KompileCliHarnessClient.resolveWorkingDirectory(workingDirectory).toAbsolutePath().normalize();
+            Path projectKompile = workDir.resolve(".kompile");
+            if (Files.exists(projectKompile) && realCandidate.startsWith(projectKompile.toRealPath())) {
+                return true;
+            }
+            return false;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static void streamViaResolvedLauncher(List<String> cliArgs,
+                                                  OutputStream dest,
+                                                  int timeoutSeconds) throws IOException {
+        List<String> fullCmd = new ArrayList<>(KompileCliHarnessClient.resolveLauncher());
+        fullCmd.addAll(cliArgs);
+        ProcessBuilder pb = new ProcessBuilder(fullCmd);
+        Process proc = pb.start();
+        StringBuilder err = new StringBuilder();
+        Thread tErr = readStream(proc.getErrorStream(), err);
+        try (InputStream stdout = proc.getInputStream()) {
+            stdout.transferTo(dest);
+            dest.flush();
+            if (!proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                proc.destroyForcibly();
+                throw new IOException("Kompile CLI raw log stream timed out after " + timeoutSeconds + "s");
+            }
+            tErr.join(2000);
+            if (proc.exitValue() != 0) {
+                String msg = err.toString().trim();
+                throw new IOException(msg.isBlank()
+                        ? "Kompile CLI raw log stream exited with status " + proc.exitValue()
+                        : msg);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            proc.destroyForcibly();
+            throw new IOException("Interrupted streaming raw log", e);
+        }
     }
 
     private static String sanitizeDownloadFileName(String candidate, String fallbackLogId) {

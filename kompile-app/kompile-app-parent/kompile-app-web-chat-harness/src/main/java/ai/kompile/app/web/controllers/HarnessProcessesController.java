@@ -27,6 +27,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -88,20 +89,26 @@ public class HarnessProcessesController {
     }
 
     @GetMapping(value = "/logs/raw", produces = MediaType.TEXT_PLAIN_VALUE)
-    public ResponseEntity<String> readRawLog(@RequestParam String logId,
-                                             @RequestParam(required = false) Integer tail,
-                                             @RequestParam(required = false) String workingDirectory,
-                                             @RequestParam(defaultValue = "false") boolean download,
-                                             @RequestParam(required = false) String peer) {
+    public ResponseEntity<StreamingResponseBody> readRawLog(@RequestParam String logId,
+                                                            @RequestParam(required = false) Integer tail,
+                                                            @RequestParam(required = false) String workingDirectory,
+                                                            @RequestParam(defaultValue = "false") boolean download,
+                                                            @RequestParam(defaultValue = "false") boolean full,
+                                                            @RequestParam(required = false) String peer) {
         try {
-            HarnessProcessesWebService.RawLogResponse raw = service.readRawLog(logId, tail, workingDirectory, peer);
+            HarnessProcessesWebService.RawLogStream raw = service.openRawLogStream(
+                    logId, tail, workingDirectory, download, full, peer);
             String disposition = (download ? "attachment" : "inline")
                     + "; filename=\"" + raw.fileName() + "\"";
-            return ResponseEntity.ok()
+            ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
                     .contentType(new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8))
                     .header(HttpHeaders.CONTENT_DISPOSITION, disposition)
-                    .header("X-Content-Type-Options", "nosniff")
-                    .body(raw.content());
+                    .header("X-Content-Type-Options", "nosniff");
+            if (raw.contentLength() != null && raw.contentLength() >= 0) {
+                builder.contentLength(raw.contentLength());
+            }
+            StreamingResponseBody body = outputStream -> raw.writer().writeTo(outputStream);
+            return builder.body(body);
         } catch (IllegalArgumentException badReq) {
             log.warn("Processes raw log validation error (400): {}", badReq.getMessage());
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, badReq.getMessage(), badReq);
@@ -111,6 +118,14 @@ public class HarnessProcessesController {
             log.warn("Processes raw log backend error (502): {}", io.getMessage(), io);
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, io.getMessage(), io);
         }
+    }
+
+    ResponseEntity<StreamingResponseBody> readRawLog(String logId,
+                                                     Integer tail,
+                                                     String workingDirectory,
+                                                     boolean download,
+                                                     String peer) {
+        return readRawLog(logId, tail, workingDirectory, download, false, peer);
     }
 
     @GetMapping("/{id}/output")

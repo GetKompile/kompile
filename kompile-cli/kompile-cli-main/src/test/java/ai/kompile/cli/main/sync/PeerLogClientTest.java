@@ -15,6 +15,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -133,6 +134,49 @@ class PeerLogClientTest {
             IOException ex = assertThrows(IOException.class, () ->
                     PeerLogClient.listPeerLogs(clientHome, "locked-box", "all", "", 0, 20));
             assertTrue(ex.getMessage().toLowerCase().contains("disabled"), ex.getMessage());
+        } finally {
+            coord.shutdown();
+        }
+    }
+
+    @Test
+    void streamsCompleteRawPeerLogAcrossMultipleChunksWithoutTruncation() throws Exception {
+        Path serverHome = Files.createDirectories(temp.resolve("srv-stream"));
+        Path clientHome = Files.createDirectories(temp.resolve("cli-stream"));
+        Path project = Files.createDirectories(temp.resolve("proj-stream"));
+
+        StringBuilder expected = new StringBuilder();
+        for (int i = 1; i <= 2505; i++) {
+            expected.append("line-").append(i).append(" payload=alpha-beta-gamma-").append(i).append('\n');
+        }
+        Path nestedServing = Files.createDirectories(serverHome.resolve("logs/subprocesses/model-serving"));
+        Files.writeString(nestedServing.resolve("full-run.log"), expected.toString(), StandardCharsets.UTF_8);
+
+        Path idDir = serverHome.resolve("peer/identity");
+        PeerTls.init(idDir);
+        String token = PeerTls.readSecret(idDir.resolve("token"));
+        String fingerprint = PeerTls.fingerprint(idDir.resolve("identity.p12"), idDir.resolve("password"));
+        SyncPaths mounts = SyncPaths.configured(serverHome, SyncScope.GLOBAL, temp);
+        CoordinationStateManager coord = new CoordinationStateManager(project, "spark-stream", SyncProtocol.mapper());
+
+        try (PeerServer server = new PeerServer("127.0.0.1", 0,
+                PeerTls.serverContext(idDir.resolve("identity.p12"), idDir.resolve("password")),
+                token,
+                () -> PeerService.handler(mounts, List.of("skills"), coord, false, false, false,
+                        false, true, true, List.of("skills"), new ReentrantLock(), null, null, project))) {
+            registerPeer(clientHome, "spark", "127.0.0.1", server.port(), fingerprint, token);
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            long bytes = PeerLogClient.streamPeerLog(
+                    clientHome, "spark", "subprocess:model-serving/full-run.log", out, 4096);
+            String actual = out.toString(StandardCharsets.UTF_8);
+            assertEquals(expected.toString().getBytes(StandardCharsets.UTF_8).length, bytes);
+            assertEquals(expected.toString(), actual);
+            assertTrue(actual.startsWith("line-1 "));
+            assertTrue(actual.endsWith("line-2505 payload=alpha-beta-gamma-2505\n"));
+
+            assertThrows(IOException.class, () ->
+                    PeerLogClient.streamPeerLog(clientHome, "spark", "subprocess:../../etc/passwd", new ByteArrayOutputStream(), 4096));
         } finally {
             coord.shutdown();
         }

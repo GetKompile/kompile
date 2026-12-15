@@ -780,10 +780,15 @@ export class HarnessSourcesService {
     return this.http.post<LocalModelDiagnosticsResponse>(`${this.base}/local-models/diagnostics`, body);
   }
 
-  buildRawLogUrl(logId: string, download = false, tail = 2000): string {
-    const params = new URLSearchParams({ logId, tail: String(tail) });
+  buildRawLogUrl(logId: string, download = false, tail?: number): string {
+    const params = new URLSearchParams({ logId });
     if (download) {
       params.set('download', 'true');
+      if (tail && tail > 0) {
+        params.set('tail', String(tail));
+      }
+    } else {
+      params.set('tail', String(tail && tail > 0 ? tail : 2000));
     }
     return `/api/agents/chat/processes/logs/raw?${params.toString()}`;
   }

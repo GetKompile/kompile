@@ -43,6 +43,7 @@ import picocli.CommandLine;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -1072,6 +1073,9 @@ public class ProcessesCommand implements Callable<Integer> {
         @CommandLine.Option(names = "--json", description = "Emit machine-readable JSON")
         boolean json;
 
+        @CommandLine.Option(names = "--raw-stdout", description = "Stream the complete unmodified raw log file to stdout")
+        boolean rawStdout;
+
         @Override
         public Integer call() throws Exception {
             Path workDir = resolveWorkDir(workingDir);
@@ -1084,6 +1088,23 @@ public class ProcessesCommand implements Callable<Integer> {
                 if (parsedPeerRef.isPresent()) {
                     targetPeer = parsedPeerRef.get().peer();
                     targetLogId = parsedPeerRef.get().remoteLogId();
+                }
+                if (rawStdout) {
+                    if (!targetPeer.isEmpty() && !"local".equalsIgnoreCase(targetPeer)) {
+                        PeerLogClient.streamPeerLog(kompileHome, targetPeer, targetLogId, System.out);
+                    } else {
+                        ProcessLogBrowser.LogEntry target = ProcessLogBrowser.resolveLogTarget(
+                                workDir, kompileHome, targetLogId, coordinator, null);
+                        if (target == null) {
+                            throw new IOException("Process log not found: " + targetLogId);
+                        }
+                        if (target.filePath() != null
+                                && Files.isRegularFile(target.filePath(), LinkOption.NOFOLLOW_LINKS)) {
+                            Files.copy(target.filePath(), System.out);
+                            System.out.flush();
+                        }
+                    }
+                    return 0;
                 }
                 ObjectNode res = (!targetPeer.isEmpty() && !"local".equalsIgnoreCase(targetPeer))
                         ? PeerLogClient.readPeerLog(
