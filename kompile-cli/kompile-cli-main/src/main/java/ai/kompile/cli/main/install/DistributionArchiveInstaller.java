@@ -50,6 +50,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -72,10 +73,12 @@ public final class DistributionArchiveInstaller {
 
     private static final int BUFFER_SIZE = 1024 * 1024;
     private static final int DEFAULT_MAX_ATTEMPTS = 6;
-    private static final int DEFAULT_PART_CONCURRENCY = 3;
-    private static final int DEFAULT_PARALLEL_CONNECTIONS = 6;
+    private static final int DEFAULT_PART_CONCURRENCY = 2;
+    private static final int DEFAULT_PARALLEL_CONNECTIONS = 12;
     private static final long DEFAULT_MIN_PARALLEL_BYTES = 8L * 1024L * 1024L;
-    private static final long DEFAULT_PARALLEL_CHUNK_BYTES = 8L * 1024L * 1024L;
+    private static final long DEFAULT_PARALLEL_CHUNK_BYTES = 4L * 1024L * 1024L;
+    private static final int MAX_EXTRACT_WORKERS = 8;
+    private static final long PARALLEL_EXTRACT_MIN_BYTES = 4L * 1024L * 1024L;
     private static final int UNIX_SYMLINK_TYPE = 0120000;
     private static final int UNIX_FILE_TYPE_MASK = 0170000;
     private static final Pattern SHA256_HEX = Pattern.compile("^[0-9a-fA-F]{64}$");
@@ -209,14 +212,15 @@ public final class DistributionArchiveInstaller {
             Path stageDir = workDir.resolve("stage");
             Files.createDirectories(stageDir);
 
-            String topDir = extractAndValidateZip(archiveFile, stageDir);
+            ExtractionResult extraction = extractAndValidateZip(archiveFile, stageDir);
+            String topDir = extraction.topDir();
             Path stagedRoot = stageDir.resolve(topDir);
             if (!Files.isDirectory(stagedRoot, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Archive top-level directory is missing: " + topDir);
             }
 
             if (request.updateMode()) {
-                validateStagedDistribution(stagedRoot, request, expectedBackend);
+                validateStagedDistribution(stagedRoot, request, expectedBackend, extraction.relPathSha256());
                 out.println("==> Promoting update payload into " + installRoot);
                 promoteManagedUpdate(stagedRoot, installRoot, workDir, request.force(), request.faultAfterFiles());
                 setExecutablePermissions(installRoot, readManifestPaths(stagedRoot.resolve("manifest.sha256"), true));
@@ -610,7 +614,7 @@ public final class DistributionArchiveInstaller {
             int concurrency = Math.min(DEFAULT_PART_CONCURRENCY, parts.size());
             int perPartConnections = policy.getParallelConnections() <= 1
                     ? 1
-                    : Math.max(2, policy.getParallelConnections() / concurrency);
+                    : Math.max(6, (policy.getParallelConnections() + concurrency - 1) / concurrency);
             ResumableDownloader.DownloadPolicy partPolicy = policy.toBuilder()
                     .parallelConnections(perPartConnections)
                     .build();
@@ -771,9 +775,19 @@ public final class DistributionArchiveInstaller {
 
     // ── ZIP validation & extraction (commons-compress for POSIX symlink check) ──
 
-    private static String extractAndValidateZip(Path archiveFile, Path stageDir) throws IOException {
+    private record ExtractionResult(String topDir, Map<String, String> relPathSha256) {
+    }
+
+    private record ExtractedEntrySpec(String rawName, String relInsideTop, Path target, long uncompressedSize) {
+    }
+
+    private static ExtractionResult extractAndValidateZip(Path archiveFile, Path stageDir) throws IOException {
         String topDir = null;
-        byte[] copyBuf = new byte[BUFFER_SIZE];
+        List<ExtractedEntrySpec> fileEntries = new ArrayList<>();
+        long totalUncompressed = 0L;
+
+        // Pass 1: validate every entry name, traversal, symlink, and top-level directory before
+        // extracting any file bytes, and pre-create all required parent directories.
         try (ZipFile zip = ZipFile.builder().setPath(archiveFile).get()) {
             Enumeration<ZipArchiveEntry> entries = zip.getEntries();
             while (entries.hasMoreElements()) {
@@ -806,11 +820,9 @@ public final class DistributionArchiveInstaller {
                     throw new IOException("Archive has multiple top-level directories: " + topDir + " and " + entryTop);
                 }
 
-                if (slash >= 0) {
-                    String relInsideTop = normalized.substring(slash + 1);
-                    if (isReservedUpdatePath(relInsideTop)) {
-                        throw new IOException("Archive uses an updater-reserved path: " + relInsideTop);
-                    }
+                String relInsideTop = slash >= 0 ? normalized.substring(slash + 1) : "";
+                if (slash >= 0 && isReservedUpdatePath(relInsideTop)) {
+                    throw new IOException("Archive uses an updater-reserved path: " + relInsideTop);
                 }
 
                 Path target = stageDir.resolve(normalized).normalize();
@@ -823,24 +835,109 @@ public final class DistributionArchiveInstaller {
                     if (target.getParent() != null) {
                         Files.createDirectories(target.getParent());
                     }
-                    try (InputStream in = zip.getInputStream(entry);
-                         OutputStream outStream = Files.newOutputStream(target,
-                                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
-                                 StandardOpenOption.WRITE)) {
-                        int n;
-                        while ((n = in.read(copyBuf)) >= 0) {
-                            if (n > 0) {
-                                outStream.write(copyBuf, 0, n);
+                    long size = Math.max(0L, entry.getSize());
+                    totalUncompressed += size;
+                    fileEntries.add(new ExtractedEntrySpec(rawName, relInsideTop, target, size));
+                }
+            }
+
+            if (topDir == null) {
+                throw new IOException("Archive is empty: " + archiveFile.getFileName());
+            }
+
+            // Pass 2: extract file entries and compute SHA-256 inline so manifest verification
+            // does not need to re-read multi-GB extracted payloads back from disk.
+            Map<String, String> relPathSha256 = new ConcurrentHashMap<>();
+            if (fileEntries.size() <= 1 || totalUncompressed < PARALLEL_EXTRACT_MIN_BYTES) {
+                byte[] copyBuf = new byte[BUFFER_SIZE];
+                for (ExtractedEntrySpec spec : fileEntries) {
+                    ZipArchiveEntry entry = zip.getEntry(spec.rawName());
+                    if (entry == null) {
+                        throw new IOException("Archive entry missing during extraction: " + spec.rawName());
+                    }
+                    String digest = extractSingleEntryAndHash(zip, entry, spec.target(), copyBuf);
+                    if (!spec.relInsideTop().isEmpty()) {
+                        relPathSha256.put(spec.relInsideTop(), digest);
+                    }
+                }
+                return new ExtractionResult(topDir, relPathSha256);
+            }
+        }
+
+        // Parallel extraction for large multi-file archives: sort largest entries first (LPT
+        // scheduling) and give each worker its own read-only ZipFile handle to avoid channel
+        // lock contention while inflating and hashing concurrently across CPU cores.
+        fileEntries.sort(Comparator.comparingLong(ExtractedEntrySpec::uncompressedSize).reversed());
+        int workers = Math.min(
+                Math.min(MAX_EXTRACT_WORKERS, Math.max(2, Runtime.getRuntime().availableProcessors())),
+                fileEntries.size());
+        Map<String, String> relPathSha256 = new ConcurrentHashMap<>();
+        java.util.concurrent.atomic.AtomicInteger nextIdx = new java.util.concurrent.atomic.AtomicInteger(0);
+        ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
+            Thread t = new Thread(r, "kompile-zip-extract");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            List<Future<?>> futures = new ArrayList<>(workers);
+            for (int w = 0; w < workers; w++) {
+                futures.add(pool.submit(() -> {
+                    byte[] copyBuf = new byte[BUFFER_SIZE];
+                    try (ZipFile workerZip = ZipFile.builder().setPath(archiveFile).get()) {
+                        while (true) {
+                            int i = nextIdx.getAndIncrement();
+                            if (i >= fileEntries.size()) {
+                                break;
+                            }
+                            ExtractedEntrySpec spec = fileEntries.get(i);
+                            ZipArchiveEntry entry = workerZip.getEntry(spec.rawName());
+                            if (entry == null) {
+                                throw new IOException("Archive entry missing during extraction: " + spec.rawName());
+                            }
+                            String digest = extractSingleEntryAndHash(workerZip, entry, spec.target(), copyBuf);
+                            if (!spec.relInsideTop().isEmpty()) {
+                                relPathSha256.put(spec.relInsideTop(), digest);
                             }
                         }
                     }
+                    return null;
+                }));
+            }
+            for (Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted during archive extraction", interrupted);
+                } catch (ExecutionException exec) {
+                    Throwable cause = exec.getCause();
+                    if (cause instanceof IOException io) throw io;
+                    if (cause instanceof RuntimeException re) throw re;
+                    throw new IOException("Archive extraction failed", cause);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        return new ExtractionResult(topDir, relPathSha256);
+    }
+
+    private static String extractSingleEntryAndHash(ZipFile zip, ZipArchiveEntry entry,
+                                                    Path target, byte[] copyBuf) throws IOException {
+        MessageDigest digest = sha256Digest();
+        try (InputStream in = zip.getInputStream(entry);
+             OutputStream outStream = Files.newOutputStream(target,
+                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
+                     StandardOpenOption.WRITE)) {
+            int n;
+            while ((n = in.read(copyBuf)) >= 0) {
+                if (n > 0) {
+                    digest.update(copyBuf, 0, n);
+                    outStream.write(copyBuf, 0, n);
                 }
             }
         }
-        if (topDir == null) {
-            throw new IOException("Archive is empty: " + archiveFile.getFileName());
-        }
-        return topDir;
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static boolean isZipSymlink(ZipArchiveEntry entry) {
@@ -853,7 +950,8 @@ public final class DistributionArchiveInstaller {
 
     // ── Staged distribution & manifest validation ────────────────────────────
 
-    private void validateStagedDistribution(Path stagedRoot, InstallRequest request, String expectedBackend)
+    private void validateStagedDistribution(Path stagedRoot, InstallRequest request, String expectedBackend,
+                                            Map<String, String> precomputedDigests)
             throws IOException {
         Path metadataPath = stagedRoot.resolve(".dist-info.json");
         if (!Files.isRegularFile(metadataPath, LinkOption.NOFOLLOW_LINKS)) {
@@ -887,7 +985,7 @@ public final class DistributionArchiveInstaller {
                     + request.distributionClassifier() + ", got " + actualClassifier);
         }
 
-        verifyManifest(stagedRoot, stagedRoot.resolve("manifest.sha256"), false);
+        verifyManifest(stagedRoot, stagedRoot.resolve("manifest.sha256"), false, precomputedDigests);
     }
 
     private static Map<String, String> readManifestEntries(Path manifest, boolean ignoreState) throws IOException {
@@ -924,14 +1022,18 @@ public final class DistributionArchiveInstaller {
         return new ArrayList<>(readManifestEntries(manifest, ignoreState).keySet());
     }
 
-    private static void verifyManifest(Path root, Path manifest, boolean ignoreState) throws IOException {
+    private static void verifyManifest(Path root, Path manifest, boolean ignoreState,
+                                       Map<String, String> precomputedDigests) throws IOException {
         Map<String, String> entries = readManifestEntries(manifest, ignoreState);
         for (Map.Entry<String, String> entry : entries.entrySet()) {
             Path target = root.resolve(entry.getKey());
             if (Files.isSymbolicLink(target) || !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Manifest entry missing or invalid: " + entry.getKey());
             }
-            String actual = sha256File(target);
+            String actual = precomputedDigests != null ? precomputedDigests.get(entry.getKey()) : null;
+            if (actual == null) {
+                actual = sha256File(target);
+            }
             if (!entry.getValue().equals(actual)) {
                 throw new IOException("Manifest checksum validation failed for " + entry.getKey()
                         + " (expected " + entry.getValue() + ", got " + actual + ")");
@@ -956,16 +1058,61 @@ public final class DistributionArchiveInstaller {
                 ? readManifestEntries(oldManifestPath, true)
                 : Map.of();
 
-        // Reject locally modified managed files unless --force.
+        // Reject locally modified managed files unless --force (hash in parallel across cores).
         if (!force && !oldManaged.isEmpty()) {
+            List<Map.Entry<String, String>> existingOld = new ArrayList<>();
             for (Map.Entry<String, String> oldEntry : oldManaged.entrySet()) {
                 Path target = installRoot.resolve(oldEntry.getKey());
                 if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+                    existingOld.add(oldEntry);
+                }
+            }
+            if (existingOld.size() <= 1) {
+                for (Map.Entry<String, String> oldEntry : existingOld) {
+                    Path target = installRoot.resolve(oldEntry.getKey());
                     String actual = sha256File(target);
                     if (!oldEntry.getValue().equals(actual)) {
                         throw new IOException("Managed file was modified locally: " + oldEntry.getKey()
                                 + " (re-run with --force to replace it)");
                     }
+                }
+            } else {
+                int workers = Math.min(
+                        Math.min(MAX_EXTRACT_WORKERS, Math.max(2, Runtime.getRuntime().availableProcessors())),
+                        existingOld.size());
+                ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
+                    Thread t = new Thread(r, "kompile-manifest-verify");
+                    t.setDaemon(true);
+                    return t;
+                });
+                try {
+                    List<Future<?>> futures = new ArrayList<>(existingOld.size());
+                    for (Map.Entry<String, String> oldEntry : existingOld) {
+                        futures.add(pool.submit(() -> {
+                            Path target = installRoot.resolve(oldEntry.getKey());
+                            String actual = sha256File(target);
+                            if (!oldEntry.getValue().equals(actual)) {
+                                throw new IOException("Managed file was modified locally: " + oldEntry.getKey()
+                                        + " (re-run with --force to replace it)");
+                            }
+                            return null;
+                        }));
+                    }
+                    for (Future<?> f : futures) {
+                        try {
+                            f.get();
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("Interrupted verifying installed managed files", interrupted);
+                        } catch (ExecutionException exec) {
+                            Throwable cause = exec.getCause();
+                            if (cause instanceof IOException io) throw io;
+                            if (cause instanceof RuntimeException re) throw re;
+                            throw new IOException("Failed verifying installed managed files", cause);
+                        }
+                    }
+                } finally {
+                    pool.shutdownNow();
                 }
             }
         }

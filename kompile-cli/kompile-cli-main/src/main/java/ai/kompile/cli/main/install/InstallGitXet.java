@@ -19,6 +19,7 @@ package ai.kompile.cli.main.install;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.GitRunner;
+import org.nd4j.common.io.ResumableDownloader;
 import picocli.CommandLine;
 
 import java.io.File;
@@ -210,30 +211,25 @@ public class InstallGitXet implements Callable<Integer> {
         return null;
     }
 
+    private static final ResumableDownloader SHARED_DOWNLOADER = new ResumableDownloader();
+
     private static void downloadFile(String url, Path target) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
-        conn.setRequestProperty("User-Agent", "kompile-installer");
-        conn.setInstanceFollowRedirects(true);
-        int responseCode = conn.getResponseCode();
-        if (responseCode != 200) {
-            throw new IOException("Download failed (HTTP " + responseCode + "): " + url);
-        }
-        long contentLength = conn.getContentLengthLong();
-        try (InputStream in = conn.getInputStream()) {
-            long copied = 0;
-            byte[] buf = new byte[8192];
-            int n;
-            var out = Files.newOutputStream(target);
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-                copied += n;
-                if (contentLength > 0) {
-                    System.out.printf("\r  Downloading... %d%%", (copied * 100) / contentLength);
-                }
-            }
-            out.close();
-            System.out.println("\r  Downloaded: " + (copied / 1024) + " KB");
-        }
+        Files.deleteIfExists(target);
+        ResumableDownloader.DownloadRequest req = ResumableDownloader.DownloadRequest
+                .builder(URI.create(url), target)
+                .header("User-Agent", "kompile-installer")
+                .build();
+        ResumableDownloader.DownloadResult result = SHARED_DOWNLOADER.download(
+                req,
+                DistributionArchiveInstaller.defaultPolicy(),
+                event -> {
+                    if (event.getType() == ResumableDownloader.EventType.PROGRESS && event.getTotalBytes() > 0) {
+                        System.out.printf("\r  Downloading... %d%%",
+                                (event.getBytesDownloaded() * 100) / event.getTotalBytes());
+                    }
+                },
+                new ResumableDownloader.CancellationHandle());
+        System.out.println("\r  Downloaded: " + (result.getBytes() / 1024) + " KB");
     }
 
     private static void extractTarGz(Path archive, Path targetDir) throws IOException {

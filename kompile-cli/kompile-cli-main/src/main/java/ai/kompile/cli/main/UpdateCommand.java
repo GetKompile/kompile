@@ -1094,6 +1094,7 @@ public final class UpdateCommand implements Callable<Integer> {
     public static final class DefaultReleaseResolver implements ReleaseResolver {
         private final Transport transport;
         private final ObjectMapper objectMapper;
+        private final Map<URI, JsonNode> responseCache = new java.util.concurrent.ConcurrentHashMap<>();
 
         public DefaultReleaseResolver(Transport transport, ObjectMapper objectMapper) {
             this.transport = transport;
@@ -1115,7 +1116,11 @@ public final class UpdateCommand implements Callable<Integer> {
             URI endpoint = normalizedVersion == null
                     ? URI.create(GITHUB_API + "?per_page=100")
                     : URI.create(GITHUB_API + "/tags/v" + normalizedVersion);
-            JsonNode response = objectMapper.readTree(transport.get(endpoint));
+            JsonNode response = responseCache.get(endpoint);
+            if (response == null) {
+                response = objectMapper.readTree(transport.get(endpoint));
+                responseCache.put(endpoint, response);
+            }
             List<JsonNode> releases = new ArrayList<>();
             if (response.isArray()) {
                 response.forEach(releases::add);

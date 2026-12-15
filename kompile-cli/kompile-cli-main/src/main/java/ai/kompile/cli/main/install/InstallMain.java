@@ -18,14 +18,16 @@ package ai.kompile.cli.main.install;
 
 import ai.kompile.cli.main.Info;
 import org.apache.commons.io.FileUtils;
+import org.nd4j.common.io.ResumableDownloader;
 import picocli.CommandLine;
 
-import java.io.BufferedInputStream;
 import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.net.*;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Locale;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicLong;
 @CommandLine.Command(name = "install", description = "Install Kompile development dependencies and components.", mixinStandardHelpOptions = true, subcommands = {
         InstallGraalvm.class,
         InstallPython.class,
@@ -52,6 +54,8 @@ public class InstallMain implements Callable<Integer> {
     }
 
 
+    private static final ResumableDownloader SHARED_DOWNLOADER = new ResumableDownloader();
+
     /**
      * Download and load a model from the model zoo using the given file name
      * for the given framework
@@ -70,20 +74,39 @@ public class InstallMain implements Callable<Integer> {
             destFile.delete();
         }
         if(!destFile.exists()) {
-            URL remoteUrl = URI.create(url).toURL();
-            long size = getFileSize(remoteUrl);
-            if(size < 0) {
-                System.err.println("Warning: Could not determine file size for " + url + ". Progress bar may not be accurate.");
-            }
-            try(InputStream is = new ProgressInputStream(new BufferedInputStream(URI.create(url).toURL().openStream()),size)) {
-                FileUtils.copyInputStreamToFile(is,destFile);
-
-            } catch (MalformedURLException e) {
-                System.err.println("Error: Malformed URL " + url);
-                throw e;
-            } catch (IOException e) {
-                System.err.println("Error: I/O exception while downloading " + url + " to " + filePath);
-                throw e;
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme();
+            if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                Path destPath = destFile.toPath().toAbsolutePath().normalize();
+                Files.deleteIfExists(destPath);
+                ResumableDownloader.DownloadPolicy policy = DistributionArchiveInstaller.defaultPolicy();
+                ResumableDownloader.DownloadRequest request = ResumableDownloader.DownloadRequest
+                        .builder(uri, destPath)
+                        .header("User-Agent", "kompile-cli")
+                        .build();
+                AtomicLong lastPrintMs = new AtomicLong(0);
+                SHARED_DOWNLOADER.download(request, policy, event -> {
+                    if (event.getType() == ResumableDownloader.EventType.PROGRESS) {
+                        long now = System.currentTimeMillis();
+                        long prev = lastPrintMs.get();
+                        if (now - prev >= 1500 && lastPrintMs.compareAndSet(prev, now)) {
+                            String pct = event.getTotalBytes() > 0
+                                    ? String.format(Locale.ROOT, " (%.1f%%)",
+                                    (event.getBytesDownloaded() * 100.0) / event.getTotalBytes())
+                                    : "";
+                            String rate = event.getBytesPerSecond() > 0
+                                    ? String.format(Locale.ROOT, " @ %.1f MB/s",
+                                    event.getBytesPerSecond() / (1024.0 * 1024.0))
+                                    : "";
+                            System.out.println("  " + destFile.getName() + ": "
+                                    + event.getBytesDownloaded()
+                                    + (event.getTotalBytes() > 0 ? " / " + event.getTotalBytes() : "")
+                                    + pct + rate);
+                        }
+                    }
+                }, new ResumableDownloader.CancellationHandle());
+            } else {
+                FileUtils.copyURLToFile(uri.toURL(), destFile, 30_000, 120_000);
             }
         }
 
@@ -103,27 +126,6 @@ public class InstallMain implements Callable<Integer> {
     public static File downloadAndLoadFrom(String url,String name,boolean forceDownload) throws Exception {
         File destFile = new File(Info.homeDirectory(),name);
         return downloadTo(url,new File(destFile.getParentFile(),name).getAbsolutePath(),forceDownload);
-    }
-
-
-    private static int getFileSize(URL url) {
-        URLConnection conn = null;
-        try {
-            conn = url.openConnection();
-            if(conn instanceof HttpURLConnection) {
-                ((HttpURLConnection)conn).setRequestMethod("HEAD");
-            }
-            conn.getInputStream();
-            return conn.getContentLength();
-        }
-        catch (IOException e) {
-            System.err.println("Warning: Could not get file size for URL " + url + " : " + e.getMessage());
-            return -1;
-        } finally {
-            if(conn instanceof HttpURLConnection) {
-                ((HttpURLConnection)conn).disconnect();
-            }
-        }
     }
 
 

@@ -386,6 +386,119 @@ class ResumableDownloaderOptimizationTest {
         }
     }
 
+    @Test
+    void parallelDownloadHedgesSlowStragglerAndHashesInline(@TempDir Path tempDir) throws Exception {
+        byte[] payload = deterministicPayload(512 * 1024); // 4 chunks of 128 KiB
+        String expectedSha = sha256(payload);
+        String etag = "\"hedge-v1\"";
+
+        AtomicInteger lastChunkHits = new AtomicInteger();
+        AtomicBoolean sawInlineVerify = new AtomicBoolean(false);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newFixedThreadPool(8));
+        server.createContext("/straggler.bin", exchange -> {
+            String rangeHeader = exchange.getRequestHeaders().getFirst("Range");
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=393216-")) {
+                int hit = lastChunkHits.incrementAndGet();
+                if (hit == 1) {
+                    // Stall the primary socket on the final chunk for 6 seconds so an idle worker
+                    // hedges it after HEDGE_MIN_AGE_NANOS (1.5s) and finishes quickly.
+                    try {
+                        Thread.sleep(6000);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+            serveByteRange(exchange, payload, etag, true, rangeHeader, new AtomicInteger());
+        });
+        server.start();
+
+        try {
+            int port = server.getAddress().getPort();
+            Path dest = tempDir.resolve("straggler.bin");
+            ResumableDownloader downloader = new ResumableDownloader();
+            ResumableDownloader.DownloadPolicy policy = ResumableDownloader.DownloadPolicy.builder()
+                    .parallelConnections(4)
+                    .minParallelBytes(128 * 1024)
+                    .parallelChunkBytes(128 * 1024)
+                    .build();
+            long t0 = System.nanoTime();
+            ResumableDownloader.DownloadResult result = downloader.download(
+                    ResumableDownloader.DownloadRequest.builder(
+                                    URI.create("http://127.0.0.1:" + port + "/straggler.bin"), dest)
+                            .expectedSha256(expectedSha)
+                            .build(),
+                    policy,
+                    event -> {
+                        if (event.getType() == ResumableDownloader.EventType.VERIFY
+                                && event.getMessage() != null
+                                && event.getMessage().contains("inline")) {
+                            sawInlineVerify.set(true);
+                        }
+                    },
+                    new ResumableDownloader.CancellationHandle());
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+
+            assertEquals(expectedSha, result.getSha256());
+            assertArrayEquals(payload, Files.readAllBytes(dest));
+            assertTrue(lastChunkHits.get() >= 2, "Expected speculative hedge request for stalled final chunk");
+            assertTrue(elapsedMs < 4500, "Expected hedge to bypass 6s straggler stall (took " + elapsedMs + "ms)");
+            assertTrue(sawInlineVerify.get(), "Expected pipelined inline SHA-256 verification on parallel download");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void stripsAuthorizationHeaderOnCrossOriginRedirect(@TempDir Path tempDir) throws Exception {
+        byte[] payload = deterministicPayload(64 * 1024);
+        String expectedSha = sha256(payload);
+
+        java.util.concurrent.atomic.AtomicReference<String> originAuth = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<String> cdnAuth = new java.util.concurrent.atomic.AtomicReference<>();
+
+        HttpServer cdnServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        cdnServer.createContext("/blob.bin", exchange -> {
+            cdnAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            serveByteRange(exchange, payload, "\"cdn-v1\"", true, null, new AtomicInteger());
+        });
+        cdnServer.start();
+
+        HttpServer originServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        int cdnPort = cdnServer.getAddress().getPort();
+        originServer.createContext("/entry.bin", exchange -> {
+            originAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            exchange.getResponseHeaders().add("Location", "http://127.0.0.1:" + cdnPort + "/blob.bin");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        originServer.start();
+
+        try {
+            int originPort = originServer.getAddress().getPort();
+            Path dest = tempDir.resolve("auth-redirect.bin");
+            ResumableDownloader downloader = new ResumableDownloader();
+            ResumableDownloader.DownloadResult result = downloader.download(
+                    ResumableDownloader.DownloadRequest.builder(
+                                    URI.create("http://127.0.0.1:" + originPort + "/entry.bin"), dest)
+                            .header("Authorization", "Bearer secret-token")
+                            .expectedSha256(expectedSha)
+                            .build(),
+                    ResumableDownloader.DownloadPolicy.defaults(),
+                    event -> { },
+                    new ResumableDownloader.CancellationHandle());
+
+            assertEquals(expectedSha, result.getSha256());
+            assertArrayEquals(payload, Files.readAllBytes(dest));
+            assertEquals("Bearer secret-token", originAuth.get(), "Origin must receive Authorization header");
+            assertEquals(null, cdnAuth.get(), "Cross-origin redirect target must NOT receive Authorization header");
+        } finally {
+            originServer.stop(0);
+            cdnServer.stop(0);
+        }
+    }
+
     private static void serveByteRange(HttpExchange exchange, byte[] payload, String etag,
                                        boolean advertiseRanges, String rangeHeader,
                                        AtomicInteger rangeCounter) throws IOException {
