@@ -26,7 +26,7 @@
 <p align="center">
   <a href="https://getkompile.github.io/kompile/"><strong>Get Started (Docs)</strong></a> ·
   <a href="https://getkompile.github.io/kompile/concepts/memory-layer-for-other-harnesses">Peer-Synced Recall &amp; Search</a> ·
-  <a href="https://getkompile.github.io/kompile/crucible/">Crucible (Decision Support)</a> ·
+  <a href="https://getkompile.github.io/kompile/krucible/">Krucible (Decision Support)</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics">Messy Data &amp; Catalogs</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/software-factories">24/7 Software Factories</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/quickstarts">Quickstarts</a> ·
@@ -45,7 +45,7 @@
 - **Smaller & local models breaking down without structure:** Multi-step code navigation (`local_code_index`, `code_graph`, `file_context`), mechanical pre-tool rules (Enforcer), file edit locks, staged Drafts, fail-closed LSP verification, and evidence-backed Judge checks keep cheaper and open-weight models reliable.
 - **No clean review surface for multi-agent code changes:** Add the dedicated **Coding Tools** app (`:8084`, `kompile install coding-tools`) to inspect agent-attributed diffs (`diff_index`), staged Drafts, Code Index lookups, build provenance, and Test Milestones before anything touches your working tree.
 
-*(Need decision support agents over messy catalogs, PDFs, invoices, and ERPs? See **[Crucible](https://getkompile.github.io/kompile/crucible/)** — our dedicated Contextual Intelligence `:8083` harness built on the same foundation. Not an IT/SecOps MCP proxy like Obot, Mintive, or ToolHive; Kompile runs cleanly behind any enterprise gateway. See [Why Kompile](https://getkompile.github.io/kompile/concepts/why-kompile).)*
+*(Need decision support agents over messy catalogs, PDFs, invoices, and ERPs? See **[Krucible](https://getkompile.github.io/kompile/krucible/)** — our dedicated Contextual Intelligence `:8083` harness built on the same foundation. Not an IT/SecOps MCP proxy like Obot, Mintive, or ToolHive; Kompile runs cleanly behind any enterprise gateway. See [Why Kompile](https://getkompile.github.io/kompile/concepts/why-kompile).)*
 
 ---
 
@@ -105,7 +105,7 @@ kompile doctor                    # Verify installation, PATH, and configured ba
 | **Federated Across Systems & Vendors** | Pair laptops, build machines, GPU workstations, team storage, external agent CLIs, and workspace data connectors over encrypted peers (`kompile peer`) and unified sources (`/sources`) | [Peers & Sources](https://getkompile.github.io/kompile/concepts/peers-and-sources) |
 | **24/7 Software Factories** | Orchestrate a wide variety of agents across providers to serve a team continuously — with live monitors, auto-compaction, model failover, shared skills/memories, and multi-project browser supervision | [24/7 Software Factories](https://getkompile.github.io/kompile/getting-started/software-factories) |
 | **Built-In Code Control & Review (`:8084`)** | Give smaller and local models multi-step code navigation ([Code Index & Code Graph](https://getkompile.github.io/kompile/coding/code-index)), enforce rules before tools run ([The Enforcer](https://getkompile.github.io/kompile/concepts/enforcer)), lock concurrent file edits, stage reviewable [Drafts](https://getkompile.github.io/kompile/coding/draft-workflow), audit per-agent diffs ([Diff Index](https://getkompile.github.io/kompile/coding/diff-index)), verify with fail-closed [LSP](https://getkompile.github.io/kompile/coding/lsp), and review everything in the dedicated **Coding Tools** browser UI (`:8084`) | [Coding Tools](https://getkompile.github.io/kompile/coding/) |
-| **Crucible (Decision Support Over Messy Data)** | Dedicated Contextual Intelligence (`:8083`) harness built on Kompile for reconciling catalogs, spreadsheets, PDFs, and ERP exports into portable `.kgraph` models with fuzzy ontologies and walkable [Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces) | [Explore Crucible](https://getkompile.github.io/kompile/crucible/) |
+| **Krucible (Decision Support Over Messy Data)** | Dedicated Contextual Intelligence (`:8083`) harness built on Kompile for reconciling catalogs, spreadsheets, PDFs, and ERP exports into portable `.kgraph` models with fuzzy ontologies and walkable [Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces) | [Explore Krucible](https://getkompile.github.io/kompile/krucible/) |
 | **MCP Tooling & Agent Passthrough** | Inject Kompile's code control, memory, search, and graph-reasoning tools directly into Claude Code, Codex, Antigravity (`agy`), Copilot, OpenCode, or Kompile's own agentic chat over MCP | [Connect your agents](https://getkompile.github.io/kompile/mcp/) |
 | **Modular Companions & Any Model** | Start with the core CLI & Web Harness (`:8081`), mix cloud APIs, subscriptions, or optional local models (`local-runtime`), and add `coding-tools` (`:8084`), `contextual-intelligence` (`:8083`), `crawl-manager` (`:8082`), `model-staging` (`:8090`), or `pipeline-serving` only when needed | [Modular companions quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules) |
 

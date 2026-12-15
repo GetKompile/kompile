@@ -1,21 +1,24 @@
 ---
 layout: home
-title: Crucible | Local-First Decision Support for Messy Data
+title: Krucible | Local-First Decision Support for Messy Data
 titleTemplate: false
 description: Forge disparate spreadsheets, PDFs, ERPs, and workspace feeds into verifiable .kgraph decision agents with proof traces. Replaces fragile RAG and Snowflake-locked enterprise platforms.
+head:
+  - - meta
+    - property: og:image
+      content: https://getkompile.github.io/kompile/images/logo/krucible-logo.jpg
 
 hero:
-  name: Crucible
+  name: Krucible
   text: Local-First Decision Support for Messy Data
   tagline: Forge disparate spreadsheets, PDFs, ERPs, and workspace feeds into verifiable .kgraph decision agents with proof traces. Replaces fragile RAG and cloud-locked enterprise platforms.
   image:
-    light: /images/logo/kompile-logo-blue.svg
-    dark: /images/logo/kompile-logo-white.svg
-    alt: Crucible Logo
+    src: /images/logo/krucible-logo.jpg
+    alt: Krucible Logo
   actions:
     - theme: brand
-      text: Try Crucible Today
-      link: '#run-crucible-today'
+      text: Try Krucible Today
+      link: '#run-krucible-today'
     - theme: alt
       text: Worked Catalog & Ops Examples
       link: /getting-started/worked-examples
@@ -50,12 +53,12 @@ features:
 <div class="vp-doc" style="max-width: 820px; margin: 24px auto 48px;">
 
 <p style="text-align: center; font-size: 0.92rem; opacity: 0.85; margin: 0 0 36px;">
-  <strong>Part of the Kompile Harness Ecosystem</strong> (Kompile · Crucible · Elthoria) · <strong>Apache-2.0 Open Source</strong> · <strong>Powered Today by Contextual Intelligence (:8083)</strong> · <strong>Dedicated Standalone Module Coming</strong>
+  <strong>Part of the Kompile Harness Ecosystem</strong> (Kompile · Krucible · Elthoria) · <strong>Apache-2.0 Open Source</strong> · <strong>Powered Today by Contextual Intelligence (:8083)</strong> · <strong>Dedicated Standalone Module Coming</strong>
 </p>
 
 ## Forge disparate operational sources into verifiable decisions
 
-Crucible is an Apache-2.0, local-first decision support harness built around the **Contextual Intelligence (`:8083`)** application. Instead of relying on chunk-based RAG that fabricates answers or waiting months for a closed enterprise decision platform, Crucible refines messy documents, spreadsheets, and operational feeds into reconciled relations and proof-backed verdicts on your own hardware.
+Krucible is an Apache-2.0, local-first decision support harness built around the **Contextual Intelligence (`:8083`)** application. Instead of relying on chunk-based RAG that fabricates answers or waiting months for a closed enterprise decision platform, Krucible refines messy documents, spreadsheets, and operational feeds into reconciled relations and proof-backed verdicts on your own hardware.
 
 ```text
   Disparate Sources (PDFs · Scans · Spreadsheets · Slack · Drive · Email · 11 ERPs)
@@ -85,25 +88,25 @@ Crucible is an Apache-2.0, local-first decision support harness built around the
 ### 1. Document parsers stop at raw JSON
 Agentic document APIs turn PDFs and tables into Markdown or JSON, then stop. Once you have thousands of supplier sheets, invoices, and ERP exports with conflicting aliases and multi-hop business rules, you are still stuck writing ad-hoc glue scripts to reconcile them.
 
-Crucible connects ingestion directly to reconciliation and reasoning. Extracted records land in Fact Sheets and a structured knowledge graph where duplicate entities merge cleanly and conflicts surface explicitly instead of getting buried in vector chunks.
+Krucible connects ingestion directly to reconciliation and reasoning. Extracted records land in Fact Sheets and a structured knowledge graph where duplicate entities merge cleanly and conflicts surface explicitly instead of getting buried in vector chunks.
 
 ### 2. Chunk search cannot prove a multi-hop decision
 Vector similarity grabs a handful of similar paragraphs and asks an LLM to guess. It breaks when an answer depends on joining a supplier contract, a revised tariff rule, an inventory export, and an exception noted in email, and it cannot show which facts contradict each other.
 
-Crucible pairs hybrid retrieval (`graph_search`, `rag_search`) with formal multi-hop reasoning (`ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`, `graph_reason`). Every answer returns a concrete status (`SUPPORTED`, `REFUTED`, or `UNKNOWN`) plus a walkable reasoning trace citing source records, fired rules, conflicting evidence, and missing-data gaps.
+Krucible pairs hybrid retrieval (`graph_search`, `rag_search`) with formal multi-hop reasoning (`ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`, `graph_reason`). Every answer returns a concrete status (`SUPPORTED`, `REFUTED`, or `UNKNOWN`) plus a walkable reasoning trace citing source records, fired rules, conflicting evidence, and missing-data gaps.
 
 ### 3. Decision intelligence platforms lock you to cloud warehouses
 Today's enterprise decision intelligence platforms assume your data already lives inside Snowflake or a proprietary enterprise cloud, behind sales-led contracts and multi-month rollouts.
 
-Crucible compiles your operational knowledge into portable `.kgraph` files that run locally on a laptop, workstation, or private VPC. Version them, fork them for counterfactual testing, sync them across peers, or expose them to external agents over standard MCP.
+Krucible compiles your operational knowledge into portable `.kgraph` files that run locally on a laptop, workstation, or private VPC. Version them, fork them for counterfactual testing, sync them across peers, or expose them to external agents over standard MCP.
 
 **Next step:** **[Graphs & Grounded Reasoning →](/concepts/graphs-and-reasoning)** · **[Ontologies & Fuzzy Types →](/concepts/ontologies-and-type-schemas)** · **[Reasoning Traces & Explainability →](/concepts/reasoning-traces)**
 
 ---
 
-## Run Crucible today with Contextual Intelligence (`:8083`) {#run-crucible-today}
+## Run Krucible today with Contextual Intelligence (`:8083`) {#run-krucible-today}
 
-Crucible is being broken out into its own dedicated standalone harness module and repository, following the same architecture as **Elthoria**. The core **Contextual Intelligence (`:8083`)** application already ships today, complete with built-in Fact Sheet ingestion and connectors:
+Krucible is being broken out into its own dedicated standalone harness module and repository, following the same architecture as **Elthoria**. The core **Contextual Intelligence (`:8083`)** application already ships today, complete with built-in Fact Sheet ingestion and connectors:
 
 ```bash
 # 1. Install the base Kompile CLI (free, Apache-2.0)
@@ -121,20 +124,20 @@ kompile web --app contextual-intelligence
 
 From `http://localhost:8083`, create a Fact Sheet, attach local folders, spreadsheets, PDFs, or workspace/ERP connectors, run extraction, and query verified claims directly or over MCP (`ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`).
 
-**Do I need to hand-write formal OWL ontologies or migrate data to a warehouse first?** No. Start from existing local folders, spreadsheets, PDFs, or connected tools. Crucible derives initial schemas and fuzzy type hierarchies incrementally, lets you inspect or refine rules in plain tables and graphs, and keeps every byte on hardware you control.
+**Do I need to hand-write formal OWL ontologies or migrate data to a warehouse first?** No. Start from existing local folders, spreadsheets, PDFs, or connected tools. Krucible derives initial schemas and fuzzy type hierarchies incrementally, lets you inspect or refine rules in plain tables and graphs, and keeps every byte on hardware you control.
 
 **Next step:** **[Contextual Intelligence Walkthrough (:8083) →](/getting-started/contextual-intelligence-walkthrough)** · **[Crawl Manager Walkthrough (:8082) →](/getting-started/crawl-manager-walkthrough)** · **[Crawling PDFs & Knowledge Graphs →](/getting-started/pdf-crawl-graph-walkthrough)**
 
 ---
 
-## How Crucible compares to decision intelligence and document platforms
+## How Krucible compares to decision intelligence and document platforms
 
-| Category | Examples | What They Do | How Crucible Differs |
+| Category | Examples | What They Do | How Krucible Differs |
 |---|---|---|---|
-| **Decision Intelligence Platforms** | Quantexa, Aera Technology, RelationalAI (`Rel`), Palantir AIP, Tellius | Enterprise semantic models, operational ontologies, and decision agents over business data. | Closed-source, sales-led, and often tied to Snowflake or proprietary cloud deployments. Crucible is **Apache-2.0, local-first, and portable** (`.kgraph` files you run on your own hardware or VPC). |
-| **Agentic Document Parsers** | Reducto, Extend, LlamaIndex (LlamaParse) | Extract tables, PDFs, and scans into Markdown or typed JSON via cloud APIs. | Stop at extraction. Crucible carries data through **entity reconciliation, fuzzy ontologies, multi-hop reasoning, and proof traces** without per-page cloud lock-in. |
-| **AI-Native MDM & Knowledge Graphs** | Tamr, Senzing, Stardog | Deduplicate enterprise records into golden records or semantic graph layers. | Heavy enterprise MDM deployments. Crucible ships as a **developer-downloadable agent harness** with built-in crawls, local models, Fact Sheets, and MCP verification tools. |
-| **Coding & Personal Harnesses** | Claude Code, Codex, OpenCode, Hermes, Kompile | Software engineering loops, repo editing, and personal task automation. | Built for code and chat, not reconciling messy multi-source operational data. Crucible plugs into them over **MCP** whenever a coding or ops agent needs verified operational facts. |
+| **Decision Intelligence Platforms** | Quantexa, Aera Technology, RelationalAI (`Rel`), Palantir AIP, Tellius | Enterprise semantic models, operational ontologies, and decision agents over business data. | Closed-source, sales-led, and often tied to Snowflake or proprietary cloud deployments. Krucible is **Apache-2.0, local-first, and portable** (`.kgraph` files you run on your own hardware or VPC). |
+| **Agentic Document Parsers** | Reducto, Extend, LlamaIndex (LlamaParse) | Extract tables, PDFs, and scans into Markdown or typed JSON via cloud APIs. | Stop at extraction. Krucible carries data through **entity reconciliation, fuzzy ontologies, multi-hop reasoning, and proof traces** without per-page cloud lock-in. |
+| **AI-Native MDM & Knowledge Graphs** | Tamr, Senzing, Stardog | Deduplicate enterprise records into golden records or semantic graph layers. | Heavy enterprise MDM deployments. Krucible ships as a **developer-downloadable agent harness** with built-in Fact Sheets, local models, and MCP verification tools. |
+| **Coding & Personal Harnesses** | Claude Code, Codex, OpenCode, Hermes, Kompile | Software engineering loops, repo editing, and personal task automation. | Built for code and chat, not reconciling messy multi-source operational data. Krucible plugs into them over **MCP** whenever a coding or ops agent needs verified operational facts. |
 
 **Next step:** **[Full Ecosystem Comparison (Why Kompile) →](/concepts/why-kompile)** · **[Integrating Into Custom Harnesses →](/concepts/custom-harness-integration)**
 
@@ -147,7 +150,7 @@ Kompile's core runtime, peer architecture, local model stack, and MCP/ACP interf
 | Harness | Focus | Primary Surface |
 |---|---|---|
 | **[Kompile](/)** | **Coding-agent workbench** for developers running Claude Code, Codex, OpenCode, Hermes, and local models across machines. | CLI, Web Harness (`:8081`), Coding Tools (`:8084`), Pinned-TLS Peers |
-| **Crucible** *(this page)* | **Decision support harness** for reconciling messy disparate data sources into verifiable `.kgraph` models and proof traces. | Contextual Intelligence (`:8083`), Crawl Manager (`:8082`), `.kgraph`, MCP verification *(dedicated module coming)* |
+| **Krucible** *(this page)* | **Decision support harness** for reconciling messy disparate data sources into verifiable `.kgraph` models and proof traces. | Contextual Intelligence (`:8083`), optional Crawl Manager (`:8082`), `.kgraph`, MCP verification *(dedicated module coming)* |
 | **Elthoria** | **Interactive world and game harness** built on Kompile's isolated spin architecture. | Dedicated standalone module & repositories (`elthoria-ai`) |
 
 **Next step:** **[Explore Kompile (Coding Workbench) →](/)** · **[Modular Companion Apps →](/getting-started/companion-modules)**
@@ -156,26 +159,26 @@ Kompile's core runtime, peer architecture, local model stack, and MCP/ACP interf
 
 ## Common questions
 
-**What is Crucible?**
-Crucible is the open-source, local-first decision support harness in the Kompile ecosystem. It ingests messy disparate sources (PDFs, spreadsheets, Slack, Drive, Email, and 11 ERPs), reconciles conflicting entities and overlapping categories with fuzzy ontologies, and answers multi-hop operational questions with walkable proof traces stored in portable `.kgraph` files.
+**What is Krucible?**
+Krucible is the open-source, local-first decision support harness in the Kompile ecosystem. Built around Contextual Intelligence (`:8083`), it ingests messy disparate sources (PDFs, spreadsheets, Slack, Drive, Email, and 11 ERPs), reconciles conflicting entities and overlapping categories with fuzzy ontologies, and answers multi-hop operational questions with walkable proof traces stored in portable `.kgraph` files.
 
-**Can I run Crucible today, or is it waitlist-only?**
-You can run it today. While Crucible is being separated into its own standalone harness module (like Elthoria), its full engine already ships free under Apache-2.0 through `kompile install local-runtime`, `kompile install contextual-intelligence`, and `kompile install crawl-manager`.
+**Can I run Krucible today, or is it waitlist-only?**
+You can run it today. While Krucible is being separated into its own standalone harness module (like Elthoria), its full engine already ships free under Apache-2.0 through `kompile install local-runtime` and `kompile install contextual-intelligence` (plus optional `kompile install crawl-manager` for scheduled bulk crawl pools).
 
-**How does Crucible differ from RelationalAI, Quantexa, Aera, or Palantir AIP?**
-Those platforms are closed-source, sales-led enterprise systems that typically require Snowflake or multi-month cloud deployments. Crucible brings ontology-backed decision reasoning and proof traces to a free, Apache-2.0, local-first harness that runs on your own laptop, workstation, or VPC with portable `.kgraph` artifacts.
+**How does Krucible differ from RelationalAI, Quantexa, Aera, or Palantir AIP?**
+Those platforms are closed-source, sales-led enterprise systems that typically require Snowflake or multi-month cloud deployments. Krucible brings ontology-backed decision reasoning and proof traces to a free, Apache-2.0, local-first harness that runs on your own laptop, workstation, or VPC with portable `.kgraph` artifacts.
 
-**How does Crucible differ from Reducto, Extend, or LlamaParse?**
-Document parsers extract clean text or JSON from individual files. Crucible handles what comes next: connecting disparate documents, spreadsheets, and ERP exports, resolving conflicting aliases and overlapping types, running multi-hop business rules, and verifying claims with cited evidence.
+**How does Krucible differ from Reducto, Extend, or LlamaParse?**
+Document parsers extract clean text or JSON from individual files. Krucible handles what comes next: connecting disparate documents, spreadsheets, and ERP exports, resolving conflicting aliases and overlapping types, running multi-hop business rules, and verifying claims with cited evidence.
 
-**Can Claude Code, Codex, or custom internal agents query Crucible?**
-Yes. Any MCP-compatible agent can connect to Crucible's running graph workspace (`ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`, `graph_search`, `graph_reason`) to verify operational claims and pull cited evidence without ever accessing raw source credentials.
+**Can Claude Code, Codex, or custom internal agents query Krucible?**
+Yes. Any MCP-compatible agent can connect to Krucible's running Contextual Intelligence workspace (`ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`, `graph_search`, `graph_reason`) to verify operational claims and pull cited evidence without ever accessing raw source credentials.
 
 ---
 
-## Put your messy data through Crucible
+## Put your messy data through Krucible
 
-Apache-2.0 open source, local on your own hardware, and runnable today through Kompile's modular apps.
+Apache-2.0 open source, local on your own hardware, and runnable today through Contextual Intelligence (`:8083`).
 
 - **[Contextual Intelligence Walkthrough (:8083) →](/getting-started/contextual-intelligence-walkthrough)**
 - **[Large-Scale Data Wrangling & Catalogs →](/getting-started/data-wrangling-and-logistics)**
