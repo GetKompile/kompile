@@ -98,7 +98,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Quick Start', link: '/getting-started/' },
-          { text: 'Why Kompile (vs. Alternatives)', link: '/concepts/why-kompile' },
+          { text: 'Peer-Synced Recall & Search', link: '/concepts/memory-layer-for-other-harnesses' },
           { text: '24/7 Software Factories', link: '/getting-started/software-factories' },
           { text: 'Data Wrangling & Messy Catalogs', link: '/getting-started/data-wrangling-and-logistics' },
           { text: 'SKUs, Logistics & Type Hierarchies', link: '/getting-started/sku-catalog-type-hierarchies' },
@@ -110,7 +110,8 @@ export default defineConfig({
           { text: 'CLI vs. Web Harness', link: '/getting-started/cli-vs-web' },
           { text: 'Standard Daily Workflow', link: '/getting-started/daily-workflow' },
           { text: 'Projects', link: '/getting-started/projects' },
-          { text: 'Anatomy of a .kompile Folder', link: '/concepts/anatomy-of-a-kompile-folder' }
+          { text: 'Anatomy of a .kompile Folder', link: '/concepts/anatomy-of-a-kompile-folder' },
+          { text: 'Why Kompile (vs. Alternatives)', link: '/concepts/why-kompile' }
         ]
       },
       {
@@ -207,7 +208,7 @@ export default defineConfig({
             collapsed: false,
             items: [
               { text: 'Persistent Memory', link: '/concepts/memory' },
-              { text: 'Memory Layer for Other Harnesses', link: '/concepts/memory-layer-for-other-harnesses' },
+              { text: 'Peer-Synced Recall & Local Search', link: '/concepts/memory-layer-for-other-harnesses' },
               { text: 'Context Compaction (/compact)', link: '/concepts/compaction' },
               { text: 'Disk Space & GC (/gc)', link: '/concepts/gc-and-storage' },
               { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },

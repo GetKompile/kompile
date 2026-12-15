@@ -11,8 +11,8 @@
 <h1 align="center">Kompile</h1>
 
 <p align="center">
-  <strong>Escape Token Burn, Vendor Lock-In, and Fragile Agents</strong><br />
-  Keep Claude Code, Codex, OpenCode, or local models — cut frontier spend by making cheaper and local models reliable, with shared memory across machines and verifiable reasoning over messy real-world data.
+  <strong>The Local-First Agent Workbench</strong><br />
+  A local CLI, browser workspace, and peer-synced MCP layer for Claude Code, Codex, OpenCode, Hermes, and local models — unifying cross-agent recall &amp; local search across your machines, mechanical guardrails that make cheaper models reliable, and verifiable reasoning over messy real-world data.
 </p>
 
 <p align="center">
@@ -25,11 +25,12 @@
 
 <p align="center">
   <a href="https://getkompile.github.io/kompile/"><strong>Get Started (Docs)</strong></a> ·
-  <a href="https://getkompile.github.io/kompile/concepts/why-kompile">Why Kompile</a> ·
+  <a href="https://getkompile.github.io/kompile/concepts/memory-layer-for-other-harnesses">Peer-Synced Recall &amp; Search</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics">Messy Data &amp; Catalogs</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/software-factories">24/7 Software Factories</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/quickstarts">Quickstarts</a> ·
-  <a href="https://getkompile.github.io/kompile/concepts/anatomy-of-a-kompile-folder">Anatomy of <code>.kompile</code></a> ·
+  <a href="https://getkompile.github.io/kompile/concepts/why-kompile">Why Kompile</a> ·
+  <a href="https://getkompile.github.io/kompile/concepts/custom-harness-integration">Custom Harness Vendors</a> ·
   <a href="https://getkompile.github.io/kompile/SKILL.md">Agent Skill (<code>SKILL.md</code>)</a> ·
   <a href="https://github.com/GetKompile/kompile/releases">Releases</a>
 </p>

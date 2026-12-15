@@ -1,24 +1,55 @@
-# Using Kompile as a Memory Layer for Other Harnesses
+# Peer-Synced Recall & Local Search for Any Harness
 
-You do not have to switch away from your preferred agent harness to use Kompile's memory, knowledge graph, or local model stack. Kompile exposes its memory, document ingestion, knowledge verification, workspace connectors, and local model runtime over **standard Model Context Protocol (MCP)** transports — and pairs them with a one-shot **agentic CLI mode** (`kompile -p` / `kompile exec`) whenever an outer harness wants Kompile to run a multi-step research or synthesis task on its own.
+You do not have to abandon **Claude Code**, **Codex**, **OpenCode**, **Hermes Agent**, **Antigravity (`agy`)**, or your own custom harness to get shared memory, searchable agent history, local RAG, and cross-machine model sharing.
+
+Kompile plugs into the harnesses you already use over **standard MCP** (stdio, Streamable HTTP, or Legacy SSE), **ACP v1**, or one-shot **agentic CLI mode** (`kompile -p` / `kompile exec`) — turning all of your agents and all of your machines into one **peer-synced, 100% local recall and search layer**.
 
 > [!TIP]
-> - **Using Nous Research's Hermes Agent?** Jump straight to the step-by-step **[Connecting Hermes Agent to Kompile as a Memory Layer](../getting-started/hermes-memory-layer.md)** walkthrough.
+> - **Want to pair two machines right now?** Follow **[Connecting Peers & Remote Storage Walkthrough](../getting-started/peer-walkthroughs.md)** (laptop ↔ workstation over pinned TLS, zero-copy remote search, and remote model leasing).
+> - **Using Nous Research's Hermes Agent?** Jump straight to **[Connecting Hermes Agent to Kompile as a Memory Layer](../getting-started/hermes-memory-layer.md)**.
 > - **Building your own custom harness or IDE?** See **[Integrating Kompile Into Your Custom Harness](./custom-harness-integration.md)** for full vendor guidance covering MCP transports, OpenAI `/v1` local models, CLI `--json`, ACP v1, and the C ABI.
 
 ---
 
-## Why put Kompile behind another harness
+## Why the combined stack beats a standalone "memory" plugin
 
-Most agent harnesses (including **Hermes Agent**, **OpenClaw**, **Claude Code**, and **Codex**) force a choice between a **single-machine local scratchpad** (`MEMORY.md`, `USER.md`, `CLAUDE.md`) or a **paid cloud memory service** (Honcho, Mem0, Supermemory). Kompile gives you **multi-layered persistent memory, a completely local search stack, and peer-to-peer federation** — all owned on your own disk:
+Most harnesses force a split between a **single-machine scratchpad** (`MEMORY.md`, `USER.md`, `CLAUDE.md`) and a **hosted cloud memory SaaS** (Honcho, Mem0, Supermemory). Neither solves what actually breaks in daily multi-agent work: *your context is scattered across multiple CLIs, multiple repos, and multiple machines.*
 
-- **Multiple complementary memory layers (not one flat file):**
-  1. **Typed global & project Markdown memories** under **`~/.kompile/memory/`** and **`<project>/.kompile/memory/`** (`user`, `feedback`, `project`, `reference` — human-readable, git-friendly, shared across Hermes, Claude Code, Codex, Antigravity, OpenCode, and Kompile Chat).
-  2. **Cross-harness history & incidents:** `transcript_search` across past sessions from multiple CLIs, file-scoped notes (`file_note`), and active project incident warnings (`incident`).
-  3. **Structured memory graph + verifiable `.kgraph` knowledge bases:** Entity/relation facts (`graph.jsonl`) plus portable `.kgraph` stores built from crawled PDFs, Office docs, Markdown vaults, URLs, and workspace connectors — letting agents verify claims (`SUPPORTED` / `REFUTED` / `UNKNOWN`) with cited evidence instead of trusting lossy chat summaries.
-- **100% local search stack (zero cloud vector DB or memory SaaS):** Built-in SQLite FTS5/BM25 ranking weights standing rules (`feedback` / `user`), recency, and usage frequency alongside lock-free TF-IDF semantic recall out of the box — upgrading automatically with `local-runtime` to local dense SameDiff embeddings, cross-encoder rerankers, and hybrid BM25 + dense RAG on your own CPU or GPU.
-- **Persistent memory via federation (across machines & your own storage):** Search remote memories and transcripts zero-copy (`include_peers=true`, `include_sources=true`), sync scoped memory families over pinned mutual TLS (`kompile peer`) or your own S3/R2/MinIO bucket or shared folder (`kompile sources`), and lease local GPU models from a workstation — without ever shipping private memory to a third-party cloud vendor.
-- **Connectors and subscriptions without leaking tokens:** `kompile auth` stores OAuth and API tokens for Google, Microsoft, Notion, Obsidian, Slack, Discord, Jira, Confluence, Email/IMAP, Reddit, ERP systems, and LLM subscriptions locally inside Kompile's encrypted credential store. External harnesses query the resulting knowledge over MCP without ever touching raw tokens.
+Kompile combines four layers that reinforce each other on hardware you already own:
+
+```mermaid
+flowchart LR
+    subgraph LAPTOP["Laptop"]
+        L1["Claude Code / Hermes /\nCursor / Kompile CLI"] --> LMCP["Kompile MCP / Sources\n(.kompile/ local index)"]
+    end
+
+    subgraph BUILD["Build Box"]
+        B1["Codex / OpenCode /\nCI Subagents"] --> BMCP["Kompile Peer Listener\n(pinned TLS :7337)"]
+    end
+
+    subgraph GPU["Workstation"]
+        G1["Kompile Peer Listener\n(--allow-models)"] --> GLOC["local-runtime\n(Dense Embeddings · Local LLMs · .kgraph)"]
+    end
+
+    LMCP <-->|"Zero-copy search & scoped sync\n(pinned mutual TLS, no cloud proxy)"| BMCP
+    LMCP <-->|"Federated recall + remote model serving\n(no cloud sandbox)"| G1
+    LMCP <-->|"Optional team sync\n(S3 / R2 / MinIO / Shared Dir)"| BLOB["Own Object / Blob Store"]
+    LMCP -->|"Local encrypted auth\n(tokens never sent over MCP)"| CONN["Obsidian · Notion · Slack ·\nJira · Drive · Email · ERPs"]
+```
+
+1. **Multi-layered persistent recall (not one flat markdown file):**
+   - **Typed global & project Markdown memories** under **`~/.kompile/memory/`** and **`<project>/.kompile/memory/`** (`user`, `feedback`, `project`, `reference` — plain git-friendly files shared across every CLI, automatically injected before turns and reloaded after compaction).
+   - **Cross-harness searchable history:** `transcript_search` across past sessions from Claude Code, Codex, Antigravity, OpenCode, Hermes, and Kompile; searchable historical coding-agent edits (`diff_index`); file-scoped notes (`file_note`); and active project incident warnings (`incident`).
+   - **Structured memory graph + verifiable `.kgraph` knowledge bases:** Entity/relation facts (`graph.jsonl`) plus portable `.kgraph` stores built from crawled PDFs, Office docs, Markdown vaults, URLs, and workspace connectors — letting agents verify claims (`SUPPORTED` / `REFUTED` / `UNKNOWN`) with cited evidence instead of trusting lossy chat summaries.
+2. **100% local search stack (zero cloud vector DB or memory SaaS):**
+   - Built-in SQLite FTS5/BM25 ranking weights standing rules (`feedback` / `user`), recency, and usage frequency alongside lock-free TF-IDF semantic recall out of the box.
+   - Upgrades automatically with `local-runtime` to local dense embeddings, cross-encoder rerankers, and hybrid BM25 + dense RAG on your own hardware.
+3. **Encrypted peer architecture across your machines (`kompile peer` & `kompile sources`):**
+   - Pair laptops, build servers, and workstations directly over **pinned mutual TLS** (`tls://host:7337`, optional UDP LAN discovery `:7338`) — no SSH tunnels and no third-party cloud relay.
+   - Run **zero-copy federated search** across peers and remote stores (`include_peers=true`, `include_sources=true`), sync scoped memory/skill/config families over peers or your own S3/R2/MinIO bucket or shared NAS folder, and **serve local models from a stronger workstation to a thin laptop** (`kompile peer listen --allow-models`).
+   - External CLI stores (`claude-code`, `codex`, `hermes`, `agy`, `opencode`, `gemini`, `qwen`) are auto-detected as read-only sources so you can search and import years of existing history immediately.
+4. **Workspace & subscription connectors without leaking tokens:**
+   - `kompile auth` stores OAuth and API tokens for Google, Microsoft, Notion, Obsidian, Slack, Discord, Jira, Confluence, Email/IMAP, Reddit, ERP systems, and LLM subscriptions inside Kompile's local encrypted credential store. External harnesses query the resulting knowledge over MCP without ever touching raw credentials.
 
 ---
 
@@ -58,8 +89,10 @@ Works out of the box with a standard Kompile CLI install:
 | `memory` | Save, recall, search, list, supersede, and forget typed Markdown memories (`user`, `feedback`, `project`, `reference`), plus `graph.jsonl` entities/relations, **and discover/read/import third-party harness memories** (`discover_harnesses`, `read_harness`, `import_harness`, `scan_providers`) across Hermes, Claude Code, Codex, and Antigravity (`agy`) |
 | `semantic_memory` | Conceptual similarity search over memory files and indexed conversation turns (`index_turn`); runs lightweight TF-IDF with zero extra install |
 | `ambient_garden` | On-demand or background cleanup of stale, duplicate, or superseded memories |
-| `transcript_search` | Search past conversations across Kompile and external CLIs (`claude-code`, `codex`, `agy`, `opencode`) |
+| `transcript_search` | Search past conversations across Kompile and external CLIs (`claude-code`, `codex`, `agy`, `opencode`, `hermes`) |
+| `diff_index` | Searchable, filterable history of coding-agent file edits across sessions |
 | `file_note` & `incident` | File-scoped notes and historical incident warnings |
+| `sources` & `peer` | Zero-copy federated search, live paged read, and scoped sync across pinned-TLS peers, S3/R2/MinIO blob stores, shared folders, external CLIs, and workspace connectors |
 | `fetch_result` / `fetch_result_batch` | Page or filter large cached tool outputs without flooding the outer harness's context window |
 
 ### Tier 2 — Local dense embeddings, `.kgraph` reasoning & offline models (`local-runtime`)
@@ -119,9 +152,11 @@ Agent Client Protocol (ACP) v1 lets a host attach MCP servers directly inside ea
 
 ## Next steps
 
+- **[Connecting Peers & Remote Storage Walkthrough](../getting-started/peer-walkthroughs.md)** — step-by-step laptop ↔ workstation pairing over pinned TLS, remote search, state sync, and remote model serving
+- **[Peers & Sources](./peers-and-sources.md)** — full architecture for pinned-TLS peers, S3/R2/MinIO blob stores, external CLI auto-detection, and workspace sources
 - **[Connecting Hermes Agent to Kompile as a Memory Layer](../getting-started/hermes-memory-layer.md)** — complete MCP + ACP configuration, tool allowlists, skill rules, and verification prompts
+- **[Integrating Kompile Into Your Custom Harness](./custom-harness-integration.md)** — vendor integration guide covering MCP transports, OpenAI `/v1` local models, CLI `--json`, ACP v1, and the C ABI
 - **[Agent Client Protocol (ACP) v1 — Server & Client](./acp.md)** — bidirectional ACP presets, editor configs, client `fs/*` / `terminal/*` containment, and `/acp` commands
 - **[Persistent Memory: Storage, Injection & Search](./memory.md)** — how typed memories, BM25 ranking, dense semantic search, and `ambient_garden` work under the hood
 - **[How the MCP Server Works](../mcp/server-architecture.md)** — transports, schema compaction, and guardrail middleware
 - **[Headless & Streaming Mode (`kompile -p` & `kompile exec`)](../cli/streaming-and-headless.md)** — running Kompile's agentic mode from scripts or another harness
-- **[Peers & Sources](./peers-and-sources.md)** — syncing memories, transcripts, and models across machines
