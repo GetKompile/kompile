@@ -36,23 +36,32 @@ Every category of agent tool solves a different problem. Here is how Kompile rel
 | **Cloud & enterprise software factories** | Factory, Amp | Governed software factories, analytics, cloud sandboxes/Orbs, and team-wide rollouts | Validate the need for governed, always-on agent fleets — but Amp moves execution to cloud Orbs and Factory is closed enterprise SaaS. Kompile is the **open-source (Apache-2.0), local-first, sovereign alternative** running on your own laptops, build boxes, and GPUs with zero mandatory cloud proxy. |
 | **Always-on personal / learning agents** | OpenClaw, Hermes Agent | Messaging-first personal assistants (Telegram/Slack/WhatsApp), scheduled tasks, and self-improving skills | Kompile shares messaging [Channels](./channels.md), scheduled loops, skills, and memory — and even plugs into [Hermes as a shared memory layer](../getting-started/hermes-memory-layer.md) — while adding deterministic code-control guardrails, multi-machine TLS peers, and formal multi-hop reasoning over messy data. |
 
+> [!TIP]
+> **Benchmarks & head-to-head evals coming soon:** Fair, reproducible comparisons against competing harnesses and workflows take time to run honestly — especially across mixed/smaller models, multi-turn coding sessions, and messy-data reasoning tasks. We are building public evaluation suites (using Kompile's own `/eval` and `/perf` harness) to publish real numbers on token burn, smaller-model pass rates, guardrail catch rates, and multi-hop accuracy over messy catalogs and invoices.
+
 ---
 
-## Why separate modular apps instead of one giant monolith?
+## Why separate companion apps — and what each one is for
 
-Trying to cram a coding CLI, a PR diff reviewer, a document crawl cluster, a knowledge-graph explorer, and a local model trainer into one monolithic app makes the product heavy and confusing for everyone.
+Trying to cram a coding CLI, a PR diff reviewer, a scheduled document crawler, a knowledge-graph explorer, and a local model server into one monolithic app makes the product bloated, fragile, and confusing for everyone.
 
-Kompile keeps one lightweight shared core (`.kompile/` + CLI + slim `:8081` Web Harness) and splits specialized surfaces into **independent companion apps** that auto-detect each other:
+Kompile splits its architecture into **one slim core harness** plus **independent companion apps** for four practical reasons:
 
-| App | Default Port | Who needs it |
-|---|---|---|
-| **CLI & Web Harness** *(default)* | `:8081` | Everyone — the lightweight execution harness, multi-project chat, bidirectional 3rd-party sessions, `/logs` (local & peer), `/sources`, `/integrations`, `/channels`, `/insights`, `/storage`, and MCP server |
-| **Contextual Intelligence** | `:8083` | Messy data & reasoning teams — Graph Explorer, Fact Sheets, GraphRAG QA, fuzzy type hierarchies, OWL RL entailment, and walkable reasoning traces |
-| **Crawl Manager** | `:8082` | Teams ingesting large document sets, PDFs, Office files, Obsidian, Slack, Jira, Confluence, or ERP feeds on schedules |
-| **Coding Tools** | `:8084` | Developers who want a dedicated browser PR/diff and staged-draft review UI alongside their agents |
-| **Local Runtime & Model Staging** | Local / `:8090` | Teams running local open-weight models, dense embeddings, OCR/VLMs, or model conversion/fine-tuning on their own hardware |
+1. **Keep the default install fast and lightweight:** Out of the box, you only install the slim CLI and Web Harness (`:8081`). A developer who just wants coding guardrails and cloud APIs never downloads heavy local ML runtimes, OCR engines, or crawl storage they aren't using.
+2. **Isolate heavy workloads and team boundaries:** A scheduled OCR/document crawl or a local LLM loading weights has a completely different resource profile than an interactive chat session — and a data/ops analyst auditing fuzzy SKU types shouldn't have to wade through terminal and code-review chrome. Separate processes mean heavy jobs don't stall chat, and each app only mounts its own endpoints.
+3. **Spread apps across the hardware you already own:** Run `local-runtime` or `model-staging` on a GPU workstation, `crawl-manager` on a data box, `contextual-intelligence` for analysts, and keep only the slim CLI & Web Harness on laptops — linked over pinned-TLS peers (`kompile peer`).
+4. **Install, start, update, or remove each piece independently:** Add any companion on demand with `kompile install <component>`, inspect what's installed with `kompile list`, upgrade everything together with `kompile update`, or remove an app cleanly with `kompile uninstall <component>`. Running companions auto-detect each other, and the Web Harness top bar shows one-click **Start** pills for installed companions that aren't running yet.
 
-See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** and **[Anatomy of a `.kompile` Folder](./anatomy-of-a-kompile-folder.md)**.
+### What each app is for
+
+- **CLI & Web Harness (`:8081` — installed by default):** Your daily driver and shared execution layer. Gives you terminal chat (`kompile chat`), the multi-project browser workspace (`kompile chat --web`), bidirectional sessions for Claude Code / Codex / OpenCode / Antigravity, pre-tool Enforcer and Judge guardrails, local & remote mTLS peer logs (`/logs`), peer/source management (`/sources`), workspace connectors (`/integrations`), messaging surfaces (`/channels`), cost & usage regression alarms (`/insights`), disk cleanup (`/storage`), embedded PTY terminal, and the MCP server (`kompile mcp-stdio`).
+- **Contextual Intelligence (`:8083` — `kompile install contextual-intelligence`):** The dedicated workspace for **messy real-world data and verifiable reasoning**. Gives teams a Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), Ontology & Fuzzy Type Schema tools, OWL RL entailment, and entity extraction controls over portable `.kgraph` archives — so you can sort ambiguous catalogs, invoices, and ERP records and walk every reasoning trace back to its exact sources without mixing that UI into coding chat.
+- **Crawl Manager (`:8082` — `kompile install crawl-manager`):** The ingestion engine for turning messy files and external systems into structured, queryable knowledge. Runs scheduled and batch crawl pools across PDFs, Office documents, Markdown, Obsidian, Notion, Slack, Jira, Confluence, Email, and ERPs in isolated worker subprocesses, with chunk/vector inspection and job controls so large ingest runs never compete with live chat.
+- **Coding Tools (`:8084` — `kompile install coding-tools`):** A focused browser **PR/diff and staged-draft review UI** built specifically for reviewing agent-written code. Reads Kompile's `diff_index` and isolated `drafts.git` store so you can inspect changes attributed by agent and model, verify LSP checks, and review diffs cleanly before applying them to your working tree.
+- **Local Runtime (`kompile install local-runtime`):** The zero-server local ML and reasoning engine. Unlocks folder-local dense embeddings (upgrading `semantic_memory` from lexical to dense search), hybrid RAG, document OCR/vision models, local `.kgraph` reasoning, and first-party open-weight local LLM chat (`kompile-local`) — automatically selecting the right hardware backend for your machine and sharing models over peers (`--allow-models`).
+- **Model Staging (`:8090` — `kompile install model-staging`) & Pipeline Serving (`kompile install pipeline-serving`):** Dedicated local model lifecycle and pipeline execution workers. **Model Staging** handles HuggingFace downloads, format conversion (`GGUF`/`ONNX`/`SafeTensors`), graph optimization, fine-tuning/PEFT, and OpenAI-compatible `/v1` serving; **Pipeline Serving** executes versioned multi-step document, VLM, and chat pipelines in an isolated worker process.
+
+See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** and **[Anatomy of a `.kompile` Folder](./anatomy-of-a-kompile-folder.md)** for installation commands, discovery order, and how all apps share `.kompile/`.
 
 ---
 
