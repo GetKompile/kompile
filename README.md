@@ -11,8 +11,8 @@
 <h1 align="center">Kompile</h1>
 
 <p align="center">
-  <strong>The Local-First Agent Workbench</strong><br />
-  A local CLI, browser workspace, and peer-synced MCP layer for Claude Code, Codex, OpenCode, Hermes, and local models — unifying cross-agent recall &amp; local search across your machines, mechanical guardrails that make cheaper models reliable, and verifiable reasoning over messy real-world data.
+  <strong>The Peer-Synced Workbench for Coding Agents</strong><br />
+  Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, and mechanical guardrails — replacing single-box scratchpads and cloud memory SaaS.
 </p>
 
 <p align="center">

@@ -7,7 +7,7 @@ export default defineConfig({
   lang: 'en-US',
   title: 'Kompile',
   description:
-    'Open-source, local-first execution and reasoning workbench for any AI agent — keep Claude Code, Codex, OpenCode, or local models while adding mechanical guardrails for smaller and mixed models, verifiable reasoning over messy real-world data, and separate modular apps.',
+    'The peer-synced, local-first workbench for coding agents — unify Claude Code, Codex, OpenCode, and Hermes with 100% local search, peer-synced recall across your machines, mechanical guardrails for smaller and local models, and optional modular apps.',
   base,
   cleanUrls: true,
   lastUpdated: true,
