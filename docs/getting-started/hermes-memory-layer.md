@@ -20,7 +20,7 @@ Before editing any config, it helps to know the three folders involved:
 Hermes always keeps its lightweight built-in `MEMORY.md` and `USER.md` active. Rather than replacing them, let each system do what it is best at:
 
 - **Hermes built-in memory (`USER.md` / `MEMORY.md`)** holds short persona notes and user identity cues.
-- **Kompile (`memory`, `semantic_memory`, `transcript_search`, `.kgraph`)** owns durable project decisions, standing rules (`feedback`), cross-harness history (including sessions from Claude Code, Codex, Antigravity, and OpenCode), ingested documents, verifiable knowledge-graph facts, and workspace connectors.
+- **Kompile (`memory`, `semantic_memory`, `transcript_search`, `.kgraph`, `peer`/`sources`)** gives Hermes a **multi-layered, completely local search stack and federated memory** without needing a hosted cloud memory plugin: durable global + project typed memories (`feedback` / `project` / `reference`), cross-harness history across Claude Code / Codex / Antigravity / OpenCode, 100% local BM25 + TF-IDF/dense hybrid search, verifiable `.kgraph` facts from crawled documents and workspace connectors, and pinned-TLS peer/S3 federation across all your machines.
 
 ```mermaid
 flowchart LR

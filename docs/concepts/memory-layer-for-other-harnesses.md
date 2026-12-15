@@ -9,13 +9,15 @@ You do not have to switch away from your preferred agent harness to use Kompile'
 
 ## Why put Kompile behind another harness
 
-Most agent harnesses ship with either a small local scratchpad file (`MEMORY.md`, `CLAUDE.md`) or require a paid cloud memory service. Kompile fills the gap with a local-first memory layer you own on disk:
+Most agent harnesses (including **Hermes Agent**, **OpenClaw**, **Claude Code**, and **Codex**) force a choice between a **single-machine local scratchpad** (`MEMORY.md`, `USER.md`, `CLAUDE.md`) or a **paid cloud memory service** (Honcho, Mem0, Supermemory). Kompile gives you **multi-layered persistent memory, a completely local search stack, and peer-to-peer federation** — all owned on your own disk:
 
-- **Plain-text, cross-harness memory**: Memories live as readable Markdown files under **`~/.kompile/memory/`** (global across all repos) and **`<project>/.kompile/memory/`** (scoped to one project). Memories saved from Hermes, Claude Code, Codex, Antigravity (`agy`), OpenCode, or Kompile Chat are immediately searchable from every other harness.
-- **Ranked keyword + semantic recall**: Built-in SQLite FTS5/BM25 ranking weights standing rules (`feedback` / `user`), recency, and usage frequency, while `semantic_memory` adds vector search (lightweight TF-IDF out of the box, upgrading automatically to local dense embeddings with `local-runtime`).
-- **Verifiable knowledge graphs (`.kgraph`)**: Ingest PDFs, Office files, Markdown vaults, URLs, or connected workspaces into portable `.kgraph` stores and verify claims (`SUPPORTED` / `REFUTED` / `UNKNOWN`) with evidence instead of relying on lossy chat summaries.
-- **Connectors and subscriptions without leaking tokens**: `kompile auth` stores OAuth and API tokens for Google, Microsoft, Notion, Obsidian, Slack, Discord, Jira, Confluence, Email/IMAP, Reddit, ERP systems, and LLM subscriptions locally inside Kompile's encrypted credential store. External harnesses query the resulting knowledge over MCP without ever touching raw tokens.
-- **Zero-copy multi-machine sync**: Share memories, past transcripts, and local GPU models across laptops and workstations over pinned TLS (`kompile peer`) or object storage (`kompile sources` for S3, R2, MinIO, or a shared folder).
+- **Multiple complementary memory layers (not one flat file):**
+  1. **Typed global & project Markdown memories** under **`~/.kompile/memory/`** and **`<project>/.kompile/memory/`** (`user`, `feedback`, `project`, `reference` — human-readable, git-friendly, shared across Hermes, Claude Code, Codex, Antigravity, OpenCode, and Kompile Chat).
+  2. **Cross-harness history & incidents:** `transcript_search` across past sessions from multiple CLIs, file-scoped notes (`file_note`), and active project incident warnings (`incident`).
+  3. **Structured memory graph + verifiable `.kgraph` knowledge bases:** Entity/relation facts (`graph.jsonl`) plus portable `.kgraph` stores built from crawled PDFs, Office docs, Markdown vaults, URLs, and workspace connectors — letting agents verify claims (`SUPPORTED` / `REFUTED` / `UNKNOWN`) with cited evidence instead of trusting lossy chat summaries.
+- **100% local search stack (zero cloud vector DB or memory SaaS):** Built-in SQLite FTS5/BM25 ranking weights standing rules (`feedback` / `user`), recency, and usage frequency alongside lock-free TF-IDF semantic recall out of the box — upgrading automatically with `local-runtime` to local dense SameDiff embeddings, cross-encoder rerankers, and hybrid BM25 + dense RAG on your own CPU or GPU.
+- **Persistent memory via federation (across machines & your own storage):** Search remote memories and transcripts zero-copy (`include_peers=true`, `include_sources=true`), sync scoped memory families over pinned mutual TLS (`kompile peer`) or your own S3/R2/MinIO bucket or shared folder (`kompile sources`), and lease local GPU models from a workstation — without ever shipping private memory to a third-party cloud vendor.
+- **Connectors and subscriptions without leaking tokens:** `kompile auth` stores OAuth and API tokens for Google, Microsoft, Notion, Obsidian, Slack, Discord, Jira, Confluence, Email/IMAP, Reddit, ERP systems, and LLM subscriptions locally inside Kompile's encrypted credential store. External harnesses query the resulting knowledge over MCP without ever touching raw tokens.
 
 ---
 
