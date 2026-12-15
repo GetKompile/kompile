@@ -173,6 +173,7 @@ export default defineConfig({
               { text: 'Web Harness', link: '/concepts/web-harness' },
               { text: 'Channels (Messaging Surfaces)', link: '/concepts/channels' },
               { text: 'ACP v1 (Server & Client)', link: '/concepts/acp' },
+              { text: 'Custom Harness & Vendor Integration', link: '/concepts/custom-harness-integration' },
               { text: 'Installable Client Harnesses', link: '/concepts/installable-harnesses' },
               { text: 'Embeddable Mobile Harness (C ABI)', link: '/concepts/mobile-embeddable-harness' }
             ]

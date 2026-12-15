@@ -11,6 +11,7 @@ Kompile exposes its full tool set to any MCP-compatible agent (Claude Code, Code
 | **3** | **[MCP Tool Reference](./tools.md)** | Complete catalog of file, search, code, build, process, memory, graph, crawl, and delegation tools |
 | **4** | **[Custom MCP Servers](./custom-servers.md)** | Registering external MCP servers at user or project scope (`kompile mcp add`) |
 | **5** | **[Configuration Reference](/configuration/)** | Full map of `~/.kompile/` user config, `<project>/.kompile/` overrides, and interactive CLI wizards |
+| **6** | **[Custom Harness & Vendor Integration](/concepts/custom-harness-integration)** | Controlling Kompile programmatically from your own custom harness or IDE (MCP, OpenAI `/v1` local models, CLI `--json`, ACP v1, C ABI) |
 
 ## Transport modes
 

@@ -3,7 +3,8 @@
 You do not have to switch away from your preferred agent harness to use Kompile's memory, knowledge graph, or local model stack. Kompile exposes its memory, document ingestion, knowledge verification, workspace connectors, and local model runtime over **standard Model Context Protocol (MCP)** transports — and pairs them with a one-shot **agentic CLI mode** (`kompile -p` / `kompile exec`) whenever an outer harness wants Kompile to run a multi-step research or synthesis task on its own.
 
 > [!TIP]
-> **Using Nous Research's Hermes Agent?** Jump straight to the step-by-step **[Connecting Hermes Agent to Kompile as a Memory Layer](../getting-started/hermes-memory-layer.md)** walkthrough.
+> - **Using Nous Research's Hermes Agent?** Jump straight to the step-by-step **[Connecting Hermes Agent to Kompile as a Memory Layer](../getting-started/hermes-memory-layer.md)** walkthrough.
+> - **Building your own custom harness or IDE?** See **[Integrating Kompile Into Your Custom Harness](./custom-harness-integration.md)** for full vendor guidance covering MCP transports, OpenAI `/v1` local models, CLI `--json`, ACP v1, and the C ABI.
 
 ---
 
