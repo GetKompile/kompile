@@ -165,11 +165,13 @@ class HarnessProcessesControllerTest {
             assertTrue(captured.get(0).contains("--peer"));
             assertTrue(captured.get(0).contains("spark"));
 
-            // Local full download streams raw bytes directly from disk (>2000 lines, no line-number prefixes)
+            // Local full download streams raw bytes chunked directly from disk (>2000 lines, no line-number prefixes)
             var localDownload = controller.readRawLog("project:sess-1/proc-001.log", null, workDir.toString(), true, false, null);
             assertEquals(200, localDownload.getStatusCode().value());
             assertEquals("attachment; filename=\"proc-001.log\"", localDownload.getHeaders().getFirst("Content-Disposition"));
-            assertEquals(Files.size(projectLog), localDownload.getHeaders().getContentLength());
+            assertEquals("no-store", localDownload.getHeaders().getFirst("Cache-Control"));
+            assertEquals("application/octet-stream", String.valueOf(localDownload.getHeaders().getContentType()));
+            assertEquals(-1L, localDownload.getHeaders().getContentLength());
             String localBody = readBody(localDownload.getBody());
             assertEquals(fullLog.toString(), localBody);
             assertTrue(localBody.startsWith("raw-line-1 "));

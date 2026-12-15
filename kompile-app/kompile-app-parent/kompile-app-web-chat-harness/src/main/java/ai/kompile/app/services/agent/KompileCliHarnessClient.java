@@ -2124,7 +2124,18 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
         Path handoffDirectory = WebChatContext.workingDirectory();
         if (WebChatContext.workspace()) {
             if (configured != null && !configured.isBlank()) {
-                return new ai.kompile.cli.common.ChatWorkspaceStore().resolveRegisteredDirectory(configured);
+                try {
+                    return new ai.kompile.cli.common.ChatWorkspaceStore().resolveRegisteredDirectory(configured);
+                } catch (IOException unregistered) {
+                    Path candidate = Path.of(configured).toAbsolutePath().normalize();
+                    if (Files.isDirectory(candidate)) {
+                        Path realCandidate = candidate.toRealPath();
+                        if (matchesWorkspaceFallbackDirectory(realCandidate, handoffDirectory)) {
+                            return realCandidate;
+                        }
+                    }
+                    throw unregistered;
+                }
             }
             if (handoffDirectory != null) {
                 try {
@@ -2157,6 +2168,33 @@ public class KompileCliHarnessClient implements ChatHarnessClient, AutoCloseable
             throw new IOException("Chat working directory must stay inside project root: " + projectRoot);
         }
         return candidate;
+    }
+
+    /**
+     * Allows the exact canonical scratch / handoff / default project directory that
+     * {@link #resolveWorkingDirectory(String)} itself falls back to when {@code configured} is blank,
+     * so UI round-trips (e.g. raw log downloads from scratch chat in {@code ~/.kompile}) succeed
+     * without loosening confinement for arbitrary unregistered directories.
+     */
+    private static boolean matchesWorkspaceFallbackDirectory(Path realCandidate, Path handoffDirectory) {
+        if (matchesRealDirectory(realCandidate, handoffDirectory)) {
+            return true;
+        }
+        if (matchesRealDirectory(realCandidate, KompileHome.resolvedProjectDirectory().toPath())) {
+            return true;
+        }
+        return matchesRealDirectory(realCandidate, KompileHome.homeDirectory().toPath());
+    }
+
+    private static boolean matchesRealDirectory(Path realCandidate, Path allowedRoot) {
+        if (allowedRoot == null || !Files.isDirectory(allowedRoot)) {
+            return false;
+        }
+        try {
+            return realCandidate.equals(allowedRoot.toRealPath());
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 
     private static String browserSessionId(AgentChatRequest request) {

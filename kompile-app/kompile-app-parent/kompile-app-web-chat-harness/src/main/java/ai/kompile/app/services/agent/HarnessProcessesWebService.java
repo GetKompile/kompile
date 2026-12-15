@@ -297,8 +297,10 @@ public class HarnessProcessesWebService {
                 Path candidate = Path.of(resolvedPathStr).toAbsolutePath().normalize();
                 if (Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)
                         && isConfinedLocalLogPath(candidate, workingDirectory)) {
-                    long size = Files.size(candidate);
-                    return new RawLogStream(fileName, size, out -> {
+                    // Omit Content-Length (use chunked transfer encoding) because live logs
+                    // frequently grow or rotate while streaming; a stale Content-Length causes
+                    // Tomcat/Chrome to abort mid-download as a network error.
+                    return new RawLogStream(fileName, null, out -> {
                         try (InputStream in = Files.newInputStream(candidate)) {
                             in.transferTo(out);
                             out.flush();

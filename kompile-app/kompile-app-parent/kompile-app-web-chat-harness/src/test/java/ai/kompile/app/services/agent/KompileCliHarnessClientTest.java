@@ -1844,4 +1844,32 @@ class KompileCliHarnessClientTest {
         @Override public Process destroyForcibly() { destroyed = true; alive = false; return this; }
         @Override public boolean isAlive() { return alive; }
     }
+
+    @Test
+    void resolveWorkingDirectoryAllowsScratchHomeRootInWorkspaceModeWhileRejectingArbitraryDirs() throws Exception {
+        Path kompileHome = tempDir.resolve(".kompile");
+        Files.createDirectories(kompileHome);
+        Path unrelated = tempDir.resolve("unregistered-other");
+        Files.createDirectories(unrelated);
+        String prevMode = System.getProperty(WebChatContext.MODE);
+        String prevHandoff = System.getProperty(WebChatContext.WORKING_DIRECTORY);
+        try {
+            System.setProperty(WebChatContext.MODE, "workspace");
+            System.setProperty(WebChatContext.WORKING_DIRECTORY, kompileHome.toString());
+
+            // Round-tripping the scratch ~/.kompile directory succeeds in workspace mode.
+            Path resolved = KompileCliHarnessClient.resolveWorkingDirectory(kompileHome.toString());
+            assertEquals(kompileHome.toRealPath(), resolved);
+
+            // Arbitrary unregistered directories remain strictly rejected.
+            java.io.IOException err = assertThrows(java.io.IOException.class,
+                    () -> KompileCliHarnessClient.resolveWorkingDirectory(unrelated.toString()));
+            assertTrue(err.getMessage().contains("not a registered workspace project"), err.getMessage());
+        } finally {
+            if (prevMode == null) System.clearProperty(WebChatContext.MODE);
+            else System.setProperty(WebChatContext.MODE, prevMode);
+            if (prevHandoff == null) System.clearProperty(WebChatContext.WORKING_DIRECTORY);
+            else System.setProperty(WebChatContext.WORKING_DIRECTORY, prevHandoff);
+        }
+    }
 }

@@ -88,7 +88,7 @@ public class HarnessProcessesController {
                 caseInsensitive, context, maxMatches, workingDirectory, peer));
     }
 
-    @GetMapping(value = "/logs/raw", produces = MediaType.TEXT_PLAIN_VALUE)
+    @GetMapping(value = "/logs/raw")
     public ResponseEntity<StreamingResponseBody> readRawLog(@RequestParam String logId,
                                                             @RequestParam(required = false) Integer tail,
                                                             @RequestParam(required = false) String workingDirectory,
@@ -100,9 +100,13 @@ public class HarnessProcessesController {
                     logId, tail, workingDirectory, download, full, peer);
             String disposition = (download ? "attachment" : "inline")
                     + "; filename=\"" + raw.fileName() + "\"";
+            MediaType contentType = download
+                    ? MediaType.APPLICATION_OCTET_STREAM
+                    : new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8);
             ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
-                    .contentType(new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8))
+                    .contentType(contentType)
                     .header(HttpHeaders.CONTENT_DISPOSITION, disposition)
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
                     .header("X-Content-Type-Options", "nosniff");
             if (raw.contentLength() != null && raw.contentLength() >= 0) {
                 builder.contentLength(raw.contentLength());
