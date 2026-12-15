@@ -7,6 +7,8 @@
 import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
+import { ActivatedRoute, convertToParamMap } from '@angular/router';
+import { BehaviorSubject } from 'rxjs';
 import { SourcesPageComponent } from './sources-page.component';
 import { PeerListenerStatus } from './sources-page.service';
 
@@ -680,5 +682,53 @@ describe('SourcesPageComponent', () => {
       recentLogs: []
     });
     expect(component.staleLoggingServers.length).toBe(0);
+  });
+
+  it('deep-links to Local & Peer Models tab and opens DSP & Native Diagnostics Logging from query params', () => {
+    const queryParams$ = new BehaviorSubject(convertToParamMap({ tab: 'local-models', section: 'diagnostics' }));
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [SourcesPageComponent, HttpClientTestingModule, NoopAnimationsModule],
+      providers: [{
+        provide: ActivatedRoute,
+        useValue: { queryParamMap: queryParams$.asObservable() }
+      }]
+    });
+    fixture = TestBed.createComponent(SourcesPageComponent);
+    component = fixture.componentInstance;
+    component.autoRefresh = false;
+    http = TestBed.inject(HttpTestingController);
+
+    flushInitialLoad();
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({
+      ok: true,
+      hasDiagnosticsDrift: false,
+      runningServers: []
+    });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: '',
+        dspDiagnosticsLevel: 'full',
+        servingLogLevel: 'INFO',
+        opTiming: false,
+        tritonVerbose: false,
+        debug: false,
+        verbose: false,
+        javacppLoggerDebug: false
+      },
+      recentLogs: []
+    });
+    http.expectOne('/api/agents/chat/sources/peers/models').flush({ ok: true, count: 0, models: [] });
+
+    fixture.detectChanges();
+    expect(component.activeTab).toBe(4);
+    expect(component.localDiagDetailsOpen).toBeTrue();
+    const details: HTMLDetailsElement | null = fixture.nativeElement.querySelector(
+      '[data-testid="local-diagnostics-details"]'
+    );
+    expect(details).toBeTruthy();
+    expect(details?.open).toBeTrue();
   });
 });

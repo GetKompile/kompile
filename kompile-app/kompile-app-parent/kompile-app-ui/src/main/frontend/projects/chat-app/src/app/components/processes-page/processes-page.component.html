@@ -539,6 +539,11 @@
             <button mat-flat-button color="primary" type="button" (click)="loadBrowserLogs(true)" [disabled]="loadingLogsList">
               <mat-icon>search</mat-icon> Search Logs
             </button>
+            <a mat-stroked-button href="#/sources?tab=local-models&amp;section=diagnostics"
+              data-testid="logs-configure-log-level-link"
+              matTooltip="Configure Serving Log Level and DSP / Native Diagnostics">
+              <mat-icon>tune</mat-icon> Log Level &amp; Diagnostics
+            </a>
           </div>
 
           <div *ngIf="logPeerErrors.length > 0" class="muted small" style="margin-bottom: 8px;" data-testid="log-peer-errors">

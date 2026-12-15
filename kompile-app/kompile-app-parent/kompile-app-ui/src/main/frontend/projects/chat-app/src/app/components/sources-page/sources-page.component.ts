@@ -5,8 +5,9 @@
  * you may not use this file except in compliance with the License.
  */
 import { CommonModule } from '@angular/common';
-import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
+import { Component, ElementRef, OnDestroy, OnInit, Optional, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { ActivatedRoute, ParamMap } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatCheckboxModule } from '@angular/material/checkbox';
@@ -20,6 +21,7 @@ import { MatSelectModule } from '@angular/material/select';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatTabsModule } from '@angular/material/tabs';
+import { Subscription } from 'rxjs';
 import { finalize } from 'rxjs/operators';
 import {
   WorkspaceFolderDialogComponent,
@@ -242,6 +244,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localDiagConfigFile = '';
   localDiagRecentLogs: LocalModelDiagnosticsLogRef[] = [];
   localDiagSaving = false;
+  localDiagDetailsOpen = false;
+  @ViewChild('localDiagDetails') localDiagDetailsRef?: ElementRef<HTMLDetailsElement>;
+  private routeSub: Subscription | null = null;
   readonly dspDiagnosticPresets: Array<{ label: string; value: string }> = [
     { label: 'Off', value: '' },
     { label: 'ALL', value: 'ALL' },
@@ -289,7 +294,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   constructor(
     private readonly api: HarnessSourcesService,
     private readonly snackBar: MatSnackBar,
-    @Optional() private readonly dialog?: MatDialog
+    @Optional() private readonly dialog?: MatDialog,
+    @Optional() private readonly route?: ActivatedRoute
   ) {}
 
   browseDirectoryFor(target: 'sourceRef' | 'blobLocalPath'): void {
@@ -363,11 +369,73 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.refreshAll(false);
+    if (this.route?.queryParamMap) {
+      this.routeSub = this.route.queryParamMap.subscribe(params => {
+        this.applyRouteQueryParams(params);
+      });
+    } else {
+      this.applyHashQueryParams();
+    }
     this.configurePolling();
   }
 
   ngOnDestroy(): void {
     this.stopPolling();
+    if (this.routeSub) {
+      this.routeSub.unsubscribe();
+      this.routeSub = null;
+    }
+  }
+
+  onLocalDiagDetailsToggle(event: Event): void {
+    const target = event.target as HTMLDetailsElement | null;
+    if (target) {
+      this.localDiagDetailsOpen = target.open;
+    }
+  }
+
+  private applyRouteQueryParams(params: ParamMap): void {
+    const tab = (params.get('tab') || '').trim().toLowerCase();
+    const section = (params.get('section') || '').trim().toLowerCase();
+    this.applyDeepLink(tab, section);
+  }
+
+  private applyHashQueryParams(): void {
+    const hash = typeof window !== 'undefined' ? (window.location?.hash || '') : '';
+    const qIdx = hash.indexOf('?');
+    if (qIdx < 0) return;
+    const sp = new URLSearchParams(hash.slice(qIdx + 1));
+    this.applyDeepLink((sp.get('tab') || '').trim().toLowerCase(), (sp.get('section') || '').trim().toLowerCase());
+  }
+
+  private applyDeepLink(tab: string, section: string): void {
+    const openDiagnostics = section === 'diagnostics' || section === 'log-level' || section === 'logging';
+    let targetTab: number | null = null;
+    if (tab === 'sources' || tab === '0') targetTab = 0;
+    else if (tab === 'browse' || tab === '1') targetTab = 1;
+    else if (tab === 'search' || tab === '2') targetTab = 2;
+    else if (tab === 'peers' || tab === '3') targetTab = 3;
+    else if (tab === 'local-models' || tab === 'models' || tab === '4' || openDiagnostics) targetTab = 4;
+
+    if (openDiagnostics) {
+      this.localDiagDetailsOpen = true;
+    }
+    if (targetTab !== null && targetTab !== this.activeTab) {
+      this.onTabChange(targetTab);
+    } else if (openDiagnostics && this.activeTab === 4 && !this.localModelsStatus) {
+      this.onTabChange(4);
+    }
+    if (openDiagnostics) {
+      setTimeout(() => {
+        const el = this.localDiagDetailsRef?.nativeElement;
+        if (el) {
+          el.open = true;
+          if (typeof el.scrollIntoView === 'function') {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        }
+      }, 0);
+    }
   }
 
   toggleAutoRefresh(): void {

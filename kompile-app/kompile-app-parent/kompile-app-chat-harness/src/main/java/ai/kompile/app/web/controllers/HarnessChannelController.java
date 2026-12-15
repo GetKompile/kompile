@@ -43,7 +43,6 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.io.IOException;
-import java.net.InetAddress;
 import java.net.URI;
 import java.util.List;
 
@@ -263,26 +262,21 @@ public class HarnessChannelController {
             }
             return;
         }
-        // Local Web Harness browser SPA on loopback with explicit same-origin / XHR header
-        if (isLoopback(request.getRemoteAddr())) {
-            String secFetchSite = request.getHeader("Sec-Fetch-Site");
-            String xhr = request.getHeader(ChannelControlHeaders.REQUEST_HEADER);
-            if ("same-origin".equalsIgnoreCase(secFetchSite) || "1".equals(xhr)) {
+        // Web Harness browser SPA (local, LAN, Tailscale, or behind a reverse proxy/gateway):
+        // follow the operator's network/gateway access policy rather than auto-denying non-loopback
+        // peers, while preserving CSRF protection (reject explicit cross-site requests and require
+        // the non-simple X-Kompile-Channel-Request header on mutations, or same-origin/request
+        // header on reads).
+        String secFetchSite = request.getHeader("Sec-Fetch-Site");
+        if (!"cross-site".equalsIgnoreCase(secFetchSite)) {
+            boolean hasRequestHeader = "1".equals(request.getHeader(ChannelControlHeaders.REQUEST_HEADER));
+            if (hasRequestHeader || (!mutation && "same-origin".equalsIgnoreCase(secFetchSite))) {
                 return;
             }
         }
         throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,
                 "Channel control requires a valid " + ChannelControlHeaders.TOKEN_HEADER
-                        + " header or local Web Harness session.");
-    }
-
-    private static boolean isLoopback(String remoteAddr) {
-        if (remoteAddr == null || remoteAddr.isBlank()) return false;
-        try {
-            return InetAddress.getByName(remoteAddr).isLoopbackAddress();
-        } catch (Exception e) {
-            return "127.0.0.1".equals(remoteAddr) || "::1".equals(remoteAddr) || "0:0:0:0:0:0:0:1".equals(remoteAddr);
-        }
+                        + " header or Web Harness same-origin request.");
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

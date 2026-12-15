@@ -359,5 +359,12 @@ describe('ProcessesPageComponent', () => {
     expect(serviceSpy.listLogs).toHaveBeenCalledWith(jasmine.objectContaining({
       peer: 'gpu-box'
     }));
+
+    fixture.detectChanges();
+    const logLevelLink: HTMLAnchorElement | null = fixture.nativeElement.querySelector(
+      '[data-testid="logs-configure-log-level-link"]'
+    );
+    expect(logLevelLink).toBeTruthy();
+    expect(logLevelLink?.getAttribute('href')).toBe('#/sources?tab=local-models&section=diagnostics');
   });
 });

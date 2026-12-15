@@ -1082,7 +1082,9 @@
             </div>
           </details>
 
-          <details class="runtime-sizing-details" style="margin-top: 10px;" data-testid="local-diagnostics-details">
+          <details #localDiagDetails class="runtime-sizing-details" style="margin-top: 10px;"
+                   [open]="localDiagDetailsOpen" (toggle)="onLocalDiagDetailsToggle($event)"
+                   data-testid="local-diagnostics-details">
             <summary class="muted small" style="cursor: pointer;">
               <strong>DSP &amp; Native Diagnostics Logging</strong> —
               <span data-testid="local-diagnostics-summary">{{ localDiagnosticsSummary }}</span>
