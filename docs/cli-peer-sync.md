@@ -178,9 +178,22 @@ Equivalent MCP request:
 
 This discloses supplied text to B's judge/provider and may incur costs. The returned quality verdict is advisory: it executes no proposed command, modifies no live controls, imports no approvals/overrides, and does not implicitly reconfigure the caller's enforcement backend. Evaluation is bounded to 45 seconds; unavailable/failed evaluations return errors. Calls are not automatically inserted into native supervision. Existing local logs can separately be synced via `judge-records`.
 
+## Authenticated mTLS peer log browsing & guided migration (`kompile migrate`)
+
+Inspect, search, grep, tail, and stream complete raw logs from any paired peer over mutual TLS across CLI, MCP (`peer` tool `logs` / `log`), REST (`/api/agents/chat/processes/logs?peer=<name>`, `/logs/read?peer=<name>`, `/logs/raw?peer=<name>`), and the Web Harness **`/#/logs`** tab (or **Peer logs** link on `/#/sources`):
+
+```sh
+kompile peer logs b                                       # List available logs on peer b
+kompile peer log b subprocess:model-serving/serving.log   # Read/tail a specific peer log
+kompile peer listen --bind 0.0.0.0 --port 7337 --no-logs --yes  # Opt out of remote read-only log browsing
+
+# Guided peer migration wizard (also available in chat as /migrate)
+kompile migrate --dry-run
+```
+
 ## MCP operations
 
-`peer` exposes `init`, `listen`, `stop`, `add`, `list`, `remove`, `status`, `local_status`, `agents`, `sync`, `send`, `inbox`, `ack`, `judge`. `confirmed=true` requires explicit operator authorization for profile/exposure changes, applied sync and judge usage. Delegated children may communicate/poll their own inbox but cannot change profile/exposure state or authorize judge usage. Parameters never accept raw tokens, arbitrary remote commands, remote roots or cross-session judge controls. Sync defaults to `dryRun=true`; apply with `dryRun=false,confirmed=true`. `local_status` reports the caller's coordination session ID and listener status.
+`peer` exposes `init`, `listen`, `stop`, `add`, `list`, `remove`, `status`, `local_status`, `discover`, `artifacts`, `models`, `logs`, `log`, `agents`, `sync`, `search`, `read`, `send`, `inbox`, `ack`, `judge`. `confirmed=true` requires explicit operator authorization for profile/exposure changes, applied sync and judge usage. Delegated children may communicate/poll their own inbox but cannot change profile/exposure state or authorize judge usage. Parameters never accept raw tokens, arbitrary remote commands, remote roots or cross-session judge controls. Sync defaults to `dryRun=true`; apply with `dryRun=false,confirmed=true`. `local_status` reports the caller's coordination session ID and listener status.
 
 ## Root explainer & guided onboarding (`kompile explain`, `kompile onboard`)
 

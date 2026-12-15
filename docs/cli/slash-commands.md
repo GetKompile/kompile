@@ -35,7 +35,7 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/auth` (`/provider`) | Choose vendor, auth route, credential, then model | `agy`, `claude-code`, `openai`, `openai-codex`, `anthropic`, `gemini`, `github-copilot` |
 | `/integrations` (`/integration`) | Configure external integrations (Google, Microsoft, Notion, Reddit, Atlassian, Slack, Discord, Email, Obsidian/NoteSync, ERP) | `status`, `guide <provider>`, `client <provider>`, `login <provider>`, `token <provider>`, `obsidian [list\|set\|remove]`, `obsidian-token <name>`, `erp [list]`, `sync-config`, `sync-connections <id>`, `sync-test <id>`, `sync-trigger <id>` |
 | `/model` | Choose or switch model for the current vendor | model id, picker, failover |
-| `/thinking` | Show or set reasoning/thinking effort for this session | `status`, `default`, `off`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `/thinking` | Show or set reasoning/thinking effort for this session (for `kompile-local`, levels come from the model's own chat template) | `status`, `default`, `on`, `off`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `/fast` | Toggle provider fast/priority mode | `on`, `off`, `status` |
 | `/ultracode` | Toggle Claude Code ultracode workflows (Claude Code route) | `on`, `off`, `status` |
 | `/install` | Install an external agent harness CLI | `claude`, `codex`, `opencode`, `agy` |
@@ -87,6 +87,7 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/resume-all` | Restore recent exited or crashed sessions | — |
 | `/gc` | Garbage-collect Kompile home stores, dry-run by default ([guide](/concepts/gc-and-storage)) | `report`, `run [targets] [--yes]`, `compress [--yes]`, `chats [--older-than N] [--yes]`, `purge [targets] [--grace N] [--yes]`, `memory [apply]`, `pin\|unpin\|restore <id>` |
 | `/sources` (`/source`) | Unified harness sources (peers, blob stores, local dirs, harnesses) | `list`, `status`, `search`, `sync` |
+| `/migrate` | Guided wizard to migrate harness state, transcripts, or artifacts across peers (CLI: `kompile migrate`) | `--dry-run`, peer options |
 | `/blob-store` | Manage remote archive/transcript blob stores (`s3`, `filesystem`, `kompile-http`) | `status`, `setup`, `list`, `add`, `config`, `remove`, `test`, `sync` |
 
 ## Loops, Queues & Automation
@@ -137,8 +138,8 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/dashboard-<topic>` | Direct topic report: `tools`, `judge`, `tests`, `disk`, `messages`, `crawl`, `graph`, `tokens`, `tasks`, `processes`, `timeline` | `session:ID`, topic filters |
 | `/timeline` | Session activity timeline (alias for `/dashboard-timeline`) | `next`, `inspect:EVENT_ID`, `follow`, `stop` |
 | `/stats` | Session metrics and token drill-down | `tools [tool:NAME session:ID call:ID offset:N]` |
-| `/cost` | Model requests, dollar cost, and quota windows (default `24h`) | `session`, `24h`, `7d`, `all`, `subagents`, `main`, `models`, `agents`, `vendors` |
-| `/usage` | Vendor account credits, usage windows, and reset times | — |
+| `/cost` | Model requests, dollar cost, quota windows, and week-over-week regression alarms (default `24h`) | `session`, `24h`, `7d`, `all`, `subagents`, `main`, `models`, `agents`, `vendors`, `alarms` |
+| `/usage` | Vendor account credits, usage windows, reset times, and week-over-week usage regression alarms (`kompile usage alarms`) | `alarms [--days N] [--provider P] [--refresh]` |
 | `/progress-reports` | Print the last `n` agent progress reports (default `1`) | `[n]` |
 | `/progress-reports-subagents` | Print the last `n` subagent progress reports | `[n]` |
 | `/test-milestones` | Recent session test milestones (auto-captured + agent-recorded) | — |
@@ -148,7 +149,7 @@ All sub-arguments listed in the tables below remain available as direct shortcut
 | `/processes` | Show managed background processes & subagents | — |
 | `/process-monitors` | List or cancel process exit monitors | `list`, `cancel <id>` |
 | `/process-config` | Background process timeouts and concurrency limits | `show`, `enable`, `disable`, `set`, `unset`, `reset`, `exclude`, `test-pattern`, `global` |
-| `/process-logs` (`/process-log`) | Browse, tail, page, search, or grep managed process & runtime logs | `list`, `tail <id> [N]`, `read <id> [offset] [limit]`, `search <id> <text>`, `grep <id> <pattern>`, `project`, `global`, `runtime`, `subprocess`, `lsp` |
+| `/process-logs` (`/process-log`) | Browse, tail, page, search, or grep managed process, harness, LLM-failure, transcript, and serving logs (Web Harness: `/#/logs`, plus remote peer logs) | `list`, `tail <id> [N]`, `read <id> [offset] [limit]`, `search <id> <text>`, `grep <id> <pattern>`, `project`, `global`, `runtime`, `subprocess`, `transcript`, `lsp` |
 | `/process-output` | View output of a background process | process id |
 | `/process-status` | Show process or watcher status | process id |
 | `/process-kill` | Kill a running managed process | process id |

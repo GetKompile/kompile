@@ -97,6 +97,8 @@ kompile local-models pull <repo-or-model-id>
 kompile chat --provider kompile-local
 ```
 
+In the Web Harness (`kompile chat --web`), open **`/#/sources` → Local & Peer Models** to download, start, stop, or restart local models, adjust context/prefill sizing (`kompile local-models config`), toggle troubleshooting log levels (`kompile local-models diagnostics` with stale-setting drift detection and one-click **Restart**), and open or download complete raw serving logs in **`/#/logs`**. During chat, live load progress streams inline, and models with thinking support expose their template's own thinking levels in the **Thinking/effort** menu and `/thinking`.
+
 ### Step 4: Pair with Contextual Intelligence (`:8083`) for a full Graph UI (optional)
 
 Because `local-runtime` is already installed, adding a dedicated browser Graph Explorer, Fact Sheets, OWL RL entailment viewer, and extraction console takes two commands:

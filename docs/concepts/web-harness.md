@@ -1,6 +1,6 @@
 # The Web Harness: Browser UI Driven by the CLI
 
-Kompile's **Web Harness** gives you a multi-project browser interface — live streaming chat, interactive subagent & process controls, an embedded PTY terminal, disk/storage auditing, provider authentication, and cross-session insights — **without duplicating a single line of agent logic**.
+Kompile's **Web Harness** gives you a multi-project browser interface — live streaming chat with bidirectional third-party CLI sessions, interactive subagent & process controls, dedicated local and peer log browsing, local-model runtime and diagnostics management, read-only workspace integrations, messaging channels, an embedded PTY terminal, disk/storage auditing, provider authentication, and cross-session insights — **without duplicating a single line of agent logic**.
 
 Every prompt, Enforcer rule, Judge verdict, permission check, failover ladder, and tool call still executes inside the real `kompile` CLI harness. The web server is strictly a thin transport, replay buffer, and UI shell over it.
 
@@ -15,19 +15,19 @@ Kompile ships the Web Harness in two forms that share the exact same web control
 
 | Artifact | Ships With | Footprint | What's Included |
 |---|---|---|---|
-| **`kompile-chat-harness`** (`lib/kompile-chat-harness.jar` or native `bin/kompile-chat`) | `cli-harness` distribution | ~58 MB JAR (includes Angular SPA) | Agnostic slim Web Harness UI (multi-project chat workspace, live controls, embedded terminal, processes, sources/peers, insights, storage, provider auth, live MCP reasoning traces) — **zero** ND4J, DL4J, Hibernate/JPA, Anserini/Lucene, or local graph/ingest engines |
-| **`kompile-chat`** (`lib/kompile-chat.jar` or native `bin/kompile-chat`) | Full / GPU distributions | Full chat persona | Everything in `kompile-chat-harness` **plus** server-backed RAG chat over shared team knowledge bases |
+| **`kompile-chat-harness`** (`lib/kompile-chat-harness.jar` or native `bin/kompile-chat`) | `cli-harness` distribution | ~58 MB JAR (includes Angular SPA) | Agnostic slim Web Harness UI (multi-project chat workspace, bidirectional 3rd-party sessions, live controls, embedded terminal, processes, local & peer logs, sources/peers & local-model controls, integrations, channels, insights & usage alarms, storage, provider auth, live MCP reasoning traces) — **zero** ND4J/DL4J ML runtimes, Hibernate/JPA, Anserini/Lucene, or local graph/ingest engines |
+| **`kompile-chat`** (`lib/kompile-chat.jar` or native `bin/kompile-chat`) | Full / GPU distributions | Full chat persona | Everything in `kompile-chat-harness` **plus** server-backed RAG chat and `/project` browsing over shared team knowledge bases |
 
-Both bind port **`:8081`** by default and strictly enforce the [App Persona Boundary](../architecture/app-persona-boundary.md): admin routes (`/data`, `/developer`, `/agents`, `/enforcer`) stay on **`:8080`** (`kompile-app-main`), crawl/ingest operations stay on **`:8082`** (`kompile-app-crawl-manager`), and dedicated Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), Ontologies/OWL RL, and Entity Extraction Controls live in the standalone **Contextual Intelligence** companion on **`:8083`** (`kompile-app-contextual-intelligence`). Their controllers are not on the slim chat harness classpath.
+Both bind port **`:8081`** by default and strictly enforce the [App Persona Boundary](../architecture/app-persona-boundary.md): admin routes (`/data`, `/developer`, `/agents`, `/enforcer`) stay on **`:8080`** (`kompile-app-main`), crawl/ingest operations stay on **`:8082`** (`kompile-app-crawl-manager`), Graph Explorer, Fact Sheets, GraphRAG QA (`/ask`), Ontologies/OWL RL, and Entity Extraction Controls live in **Contextual Intelligence** on **`:8083`** (`kompile-app-contextual-intelligence`), and the PR/diff review workspace lives in **Coding Tools** on **`:8084`** (`kompile-app-coding-tools`). Their controllers are not on the slim chat harness classpath.
 
-### Companion auto-detection & live MCP reasoning traces
+### Companion auto-detection, one-click launch & live MCP reasoning traces
 
-The slim Chat UI stays fast and backend-agnostic while integrating seamlessly with companion apps whenever you start them:
+The slim Chat UI stays fast and backend-agnostic while integrating seamlessly with companion apps whenever you install or start them:
 
-- **Automatic companion links (`AppShellComponent`)**: On load, the slim harness queries `/api/config` and `/api/service-endpoints` (backed by `CompanionModuleDetector`). When **Contextual Intelligence (`:8083`)** or **Crawl Manager (`:8082`)** is running (locally or via `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` / `KOMPILE_CRAWL_MANAGER_URL`), external navigation links appear automatically in the UI shell.
+- **Automatic companion links & one-click Start pills (`AppComponent` / `AppShellComponent`)**: On load, the slim harness queries `/api/config` and `/api/service-endpoints` (backed by `CompanionModuleDetector`). When **Coding Tools (`:8084`)**, **Contextual Intelligence (`:8083`)**, or **Crawl Manager (`:8082`)** is running (locally or via `KOMPILE_CODING_TOOLS_URL` / `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` / `KOMPILE_CRAWL_MANAGER_URL`), external navigation links appear automatically in the UI shell. When `coding-tools` or `contextual-intelligence` is installed but not yet running, the shell displays a one-click **Start** pill to launch it on demand. Sibling-app and peer links dynamically follow the host the page was opened from rather than hardcoding `localhost`, so LAN and VPN browsers navigate cleanly across companion apps.
 - **Live MCP reasoning traces**: Whenever an agent invokes graph reasoning tools (`graph_reason`, `ask_graph_verify`, `ask_graph_explain`, `graph_search`, `graph_extraction`, etc.) during a chat turn, the Web Harness streams structured reasoning traces directly onto the assistant message so you can inspect supporting evidence, rules, and verdicts inline without leaving chat.
 
-See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** to install and pair `:8083` or `:8082` alongside `kompile chat --web`.
+See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** to install and pair `:8084`, `:8083`, or `:8082` alongside `kompile chat --web`.
 
 ---
 
@@ -66,11 +66,11 @@ On startup, every `kompile-app-chat-harness` or `kompile-app-chat` JVM registers
 
 ```mermaid
 flowchart LR
-    UI["Angular Chat SPA\n(kompile-app-ui:chat)\n/chat /processes /sources\n/insights /storage /settings"] <-->|"SSE Stream + REST Controls\n+ PTY WebSocket"| WEB["Spring Web Layer\n(kompile-app-web-chat-harness)\nHarnessReplayBuffer"]
+    UI["Angular Chat SPA\n(kompile-app-ui:chat)\n/chat /insights /processes /logs\n/sources /integrations /channels\n/storage /settings"] <-->|"SSE Stream + REST Controls\n+ PTY WebSocket"| WEB["Spring Web Layer\n(kompile-app-web-chat-harness)\nHarnessReplayBuffer"]
     WEB -->|"web-json + JSONL stdin\n(--web-controls -)"| CLIENT["KompileCliHarnessClient\n(Worker Pool: 4 default, cap 8)"]
     CLIENT -->|"stream-json stdout"| WEB
     CLIENT <--> CLI["kompile chat Child Process\n(HeadlessAgentRunner /\nHeadlessPassthroughRunner)"]
-    CLI --> ENGINE["Enforcer • Judge • Permissions\nSubagentAdmission • ModelFailoverController\nMCP Tools • Native CLIs"]
+    CLI --> ENGINE["Enforcer • Judge • Permissions\nSubagentAdmission • ModelFailoverController\nMCP Tools • Native CLIs • Local Serving"]
     WEB <-->|"pty4j PTY"| TERM["Embedded CLI Terminal\n(/api/agents/chat/terminal/socket/*)"]
 ```
 
@@ -86,11 +86,12 @@ flowchart LR
 
 By default (`kompile chat --web`), the browser opens in **Workspace mode**:
 
-- **Explicit canonical project roots**: Your launch directory is registered automatically. Add additional **absolute directories on the server host** from the project sidebar. The non-secret index persists at `~/.kompile/chat-workspace.json` using cross-process locking and atomic replacement. Registering a parent directory never implicitly authorizes arbitrary subdirectories.
+- **Explicit canonical project roots**: Your launch directory is registered automatically (and scratch/handoff roots are resolved safely). Add additional **absolute directories on the server host** from the project sidebar. The non-secret index persists at `~/.kompile/chat-workspace.json` using cross-process locking and atomic replacement. Registering a parent directory never implicitly authorizes arbitrary subdirectories.
 - **Independent concurrent panes**: Open up to **8 panes** across one or many projects. Switching tabs hides rather than destroys panes, so multiple chats keep streaming in parallel. Each pane owns its own CLI transport, provider/model state, scoped history, and live controls (keyboard shortcuts and the header settings gear always target only the active pane).
 - **Bounded CLI worker pool**: Workspace mode defaults to **4 concurrent CLI workers** (single-chat mode uses **1**). Override via `-Dkompile.web.chat.harness.maxConcurrent=<N>` (capped at 8, with 2 queued turns).
 - **Project-scoped session identity**: Session identity combines the canonical project root and browser chat ID, so one project cannot accidentally resume another project's transcript.
-- **Native external session browser**: Through `/api/agents/chat/workspace/native-sources` and `/native/open`, browse and open existing native sessions from external coding CLIs (`claude-code`, `codex`, `agy`, `opencode`, etc.) directly inside the workspace — powered by the same adapters documented in [Import & Resume](./import-and-resume.md).
+- **Bidirectional third-party native sessions & real-time polling**: Through `/api/agents/chat/workspace/native-sources` and `/native/open`, browse and open existing native sessions from external coding CLIs (`claude-code`, `codex`, `agy`, `opencode`, `gemini`, `qwen`, `pi`, etc.) directly inside the workspace — powered by the same adapters documented in [Import & Resume](./import-and-resume.md). Opened third-party sessions default to their native vendor framework so typing in the browser **resumes the vendor session bilaterally** via managed passthrough (including automatic `--app-data-dir` handling for Antigravity Desktop sessions) while deduplicating mirrored turns against live vendor transcripts. Background transcript polling, live CLI activity indicators, and the structured live chat event log (`CliLiveEventLog`) stream terminal-side progress into the browser pane in real time.
+- **Vendor thinking & Session Metadata header dropdown**: External session adapters capture vendor thinking/reasoning blocks alongside rich session metadata. Clicking the chat header model badge opens an expandable **Session Metadata** dropdown displaying **Source, Model, Provider, Thinking, Framework, Route, Git branch, Session ID, and Directory**, while keeping the Vendor, Model, and Thinking selectors synchronized across background polls.
 
 ---
 
@@ -129,16 +130,41 @@ Disconnecting a browser tab or putting a laptop/phone to sleep **only detaches t
 
 ## Web Harness surfaces (UI tabs & embedded terminal)
 
-The Angular SPA exposes six primary harness surfaces (plus automatic external links to **Contextual Intelligence `:8083`** and **Crawl Manager `:8082`** whenever those companions are running):
+The Angular SPA exposes **eight primary harness navigation tabs** plus the **Connections (`/settings`)** screen (and `/project` in the full chat persona, `/play` for embedded product hosts, and automatic external links / one-click **Start** pills for **Coding Tools `:8084`**, **Contextual Intelligence `:8083`**, and **Crawl Manager `:8082`**):
 
 | Route | Backend Controller(s) | What You Can Do |
 |---|---|---|
-| **`/chat`** & **`/single-chat`** | `HarnessAgentChatController`, `ChatWorkspaceController`, `CliTerminalController` | Multi-project workspace or single chat, capability-driven `/` menu (`GET /api/agents/chat/capabilities`), live context budget (`/context-budget`) and `/compact`, settings dialog, saved child conversation picker, and embedded PTY terminal |
+| **`/chat`** & **`/single-chat`** | `HarnessAgentChatController`, `ChatWorkspaceController`, `CliTerminalController` | Multi-project workspace or single chat, bidirectional 3rd-party sessions with live polling, expandable **Session Metadata** header, capability-driven `/` menu (`GET /api/agents/chat/capabilities`), live local-model load/runtime status, template-derived thinking levels & thinking streaming, structured failed-turn error diagnostics with inline live log viewer, week-over-week usage regression alarm banner, live context budget (`/context-budget`) and `/compact`, settings dialog, saved child conversation picker, and embedded PTY terminal |
+| **`/insights`** | `ChatInsightsController`, `SessionMetricsController` | **Dashboard & Cost**: cross-session reports for judge verdicts, tool calls, project-scoped `/test-milestones`, crawls, and graphs, plus week-over-week usage regression alarms (`/usage alarms`) and the headless `/cost` query panel |
 | **`/processes`** | `HarnessProcessesController`, `/api/agents/chat/timeline/stream` | Terminal `/processes` parity: active watchers, running commands, 8 most recent finished processes, 2,000-line log viewer, completion wake-up monitor cancellation, child subagents, token breakdowns, and live SSE timeline **Follow** |
-| **`/sources`** | `HarnessSourcesController` | Discover, auto-attach, search, read/write, pull/push, and install external sources; manage `kompile sync` peers and artifact transfers; inspect local model runtime status |
-| **`/insights`** | `ChatInsightsController`, `SessionMetricsController` | Cross-session reports for judge verdicts, tool calls, project-scoped `/test-milestones`, crawls, and graphs, plus the headless `/cost` query panel |
-| **`/storage`** | `HarnessStorageController` | Non-overlapping disk breakdown of `~/.kompile` and active project, interactive file browser, `kompile gc` cleanup actions, conversation pin/unpin/restore, and `gc-config.json` / `log-retention.json` policy editing |
-| **`/settings`** | `HarnessAuthController` (`/api/agents/chat/auth`) | CLI-backed provider auth status, API key login, named account switching, and logout (plus Model Staging connection settings) |
+| **`/logs`** | `HarnessProcessesController` (`/api/agents/chat/processes/logs*`) | Dedicated top-level **Logs** browser across all local scopes (`project-process`, `global-process`, `runtime` including `logs/cli/` and `logs/llm-failures/`, `subprocess` including nested `model-serving/`, `transcript`, `lsp`) **and authenticated mTLS peer logs** — with search/grep, hash-routed deep-links (`#/logs?logId=...&peer=...`), and chunked complete raw file downloads (`/logs/raw`) |
+| **`/sources`** | `HarnessSourcesController` | Discover, auto-attach, search, read/write, pull/push, and install external sources (including external harnesses like Hermes, Claude Code, Codex, `agy`, Gemini, Qwen, OpenCode); manage pinned-TLS `kompile peer` connections, peer logs, and artifact transfers; manage **Local & Peer Models** (download, start/stop/restart, runtime sizing, ND4J/DSP diagnostics & serving log level, stale-setting drift detection, and direct raw log links) |
+| **`/integrations`** | `HarnessIntegrationsController` (`/api/agents/chat/integrations`) | Manage read-only workspace & knowledge connectors (Obsidian + NoteSync file-watch/scheduler config, Notion, Google, Microsoft, Atlassian, Reddit, Slack, Discord, Email, ERP): inspect credentials, test connections, pull, and trigger sync |
+| **`/channels`** | `ChannelIntegrationController` (`/api/channel-integrations`) | Configure and manage messaging channels (Telegram, Slack, Discord, WhatsApp, Email), allowlists, pairing/webhooks, and live agent attachments (also opt-in exposed to product hosts via `ProductChatPolicy.channels`) |
+| **`/storage`** | `HarnessStorageController` | Non-overlapping project-aware disk breakdown of `~/.kompile` and active project, interactive file browser, `kompile gc` cleanup actions, conversation pin/unpin/restore, and `gc-config.json` / `log-retention.json` policy editing |
+| **`/settings`** | `HarnessAuthController` (`/api/agents/chat/auth`) | **Connections**: CLI-backed provider auth status, API key login, named account switching, and logout (plus Model Staging connection settings). The header gear icon also opens the CLI Session Configuration dialog in place without leaving an active chat |
+
+### Failed-turn diagnostics, inline live log viewer & usage alarms
+
+- **Preserved failed turns with structured diagnostics (`ChatFailureDiagnostics`)**: Failed turns stay visible in the chat timeline (never dropped on error or reload) and display structured failure context — failure category, HTTP status, active provider/model route, actionable remediation hints, and linked log files (including CLI probe/setup failures and `logs/llm-failures/` artifacts).
+- **Inline live log viewer**: Every failed-turn card includes an inline log viewer with **Refresh (200)** and **More (500)** tail controls, plus direct links to open the full log in **`/#/logs`** or stream the complete raw file via `/api/agents/chat/processes/logs/raw`.
+- **Week-over-week usage regression alarms**: The chat header automatically surfaces active provider quota burn-rate, cache-hit, and token/cost surge alarms (backed by `UsageRegressionDetector` and `/usage alarms` / `/cost alarms`), with one-click shortcuts to inspect quota, list all alarms, or dismiss for the current week.
+
+### Local & peer model controls, live load status & diagnostics (`/sources` & `/chat`)
+
+When **`local-runtime`** is installed (or a paired GPU peer exposes models with `--allow-models`), the Web Harness provides first-class operational controls without leaving the browser:
+
+- **Live load & runtime status streaming**: While a local model initializes or warms up, status phases, elapsed timers, and runtime hints stream live from the serving subprocess through the CLI into the chat pane.
+- **Warm serving persistence & prefix caching**: Auto-managed local serving stays warm across turns with fixed-buffer prefill and KV envelopes for DSP plan reuse, automatically shuts down cleanly when `kompile chat` or the web harness exits, and recycles automatically after `local-runtime` or backend overlay updates.
+- **Runtime sizing controls & tiered local compaction**: Tune `maxPrefillLength`, `maxKvCacheLength`, and `prefillChunkSize` per model or globally under `/sources` → **Local & Peer Models** (backed by `GET`/`POST /api/agents/chat/sources/local-models/config` and `kompile local-models config|start --max-prefill --max-kv-cache --prefill-chunk`), paired with truthful runtime status and tiered local compaction.
+- **Slim ND4J/DSP diagnostics, configurable serving log level & one-click stale Restart**: Edit the eight diagnostic keys inside `~/.kompile/config/nd4j-environment-config.json` directly from `/sources` (`POST /api/agents/chat/sources/local-models/diagnostics` or `kompile local-models diagnostics`) — including DSP category presets (`ALL`, `COMPILE,TIMING,PHASE`, `GRAPH_REPLAY,SEGMENT`, `EXECUTE,TIMING`, `MEMORY,BACKEND`, `COMPILE,JIT`), DSP verbosity (`summary`/`detailed`/`full`), `servingLogLevel` (`ERROR`/`WARN`/`INFO`/`DEBUG`, default `WARN`), `opTiming`, `tritonVerbose`, `debug`, `verbose`, and `javacppLoggerDebug`. When a running model server was started with older logging/diagnostics settings (`diagnosticsDrift`), the UI flags the drift and provides a one-click **Restart** button (`POST /api/agents/chat/sources/local-models/restart` / `kompile local-models restart`), alongside always-visible **View logs** and **Download raw** links.
+- **Template-derived local thinking levels & streaming**: Local model discovery reads each model's own chat template (`tokenizer_config.json`, `chat_template.jinja`, or GGUF header `tokenizer.chat_template` without loading weights) to populate the **Thinking/effort** dropdown (`on`/`off` or template-named `reasoning_effort` values) and streams reasoning tokens live.
+
+### Local & mTLS peer log browsing (`/logs`)
+
+- **Nested log discovery**: `ProcessLogBrowser` surfaces process logs (`project-process`, `global-process`), harness and CLI runtime logs (`runtime:cli/...`, `runtime:llm-failures/...`), nested subprocess logs (`subprocess:model-serving/...`), session transcripts (`transcript:<session>/<file>`), and LSP logs (`lsp:...`). The **Harness** quick-link filters specifically to actual chat/web harness logs rather than companion app logs.
+- **Authenticated mTLS peer logs**: Switch the peer selector in `/logs` (or click **Peer logs** on a paired peer in `/sources`) to list, search, grep, tail, and stream complete raw downloads of logs from remote paired machines over mutual TLS (`GET /api/agents/chat/processes/logs?peer=<name>`, `/logs/read?peer=<name>`, `/logs/raw?peer=<name>`). The same capability is available on the CLI (`kompile peer logs <peer>` / `kompile peer log <peer> <logId>`) and via the `peer` MCP tool (`logs` / `log`). Peers opt out by launching their listener with `kompile peer listen --no-logs`.
+- **Complete chunked raw downloads**: Downloading any local or peer log streams the full file chunked over HTTP (`StreamingResponseBody`) rather than truncating at the interactive tail limit.
 
 ### Settings drafts & saved child conversations
 
@@ -149,8 +175,12 @@ The Angular SPA exposes six primary harness surfaces (plus automatic external li
 
 Need a raw interactive shell or terminal TUI without leaving the browser? `CliTerminalController` (`/api/agents/chat/terminal`) and `CliTerminalWebSocketConfiguration` (`/api/agents/chat/terminal/socket/*`) host real `pty4j` terminal sessions bound to the active project:
 
-- **Strict access boundary**: Enforces a loopback guard, Spring same-origin check, required `Origin` header, and an established HTTP session bound to the terminal owner (`64 KiB` max WebSocket text frame).
-- **Session lifecycle**: Supports listing sessions, inspecting transcripts, launching new sessions, and stopping/reaping idle terminals cleanly.
+- **Remote-browser access with strict anti-CSRF & public-internet boundaries**: Any browser that can reach the Web Harness (local, LAN, or Tailscale) can launch a host terminal — matching the same machine reach its agents already have. Access still requires a local `kompile chat --web` launch folder (`WebChatContext.workingDirectory()`), a strict same-origin `Origin` header check, the `X-Kompile-Terminal: 1` header on mutations (`POST`/`DELETE`), an established HTTP session bound to the terminal owner (`64 KiB` max WebSocket text frame), and **hard refusal of Tailscale Funnel** (`Tailscale-Funnel-Request` header) so host terminals are never exposed to the public internet.
+- **Session lifecycle**: Supports listing sessions, inspecting transcripts, launching new sessions, and stopping/reaping idle terminals cleanly (30-minute detached timeout).
+
+### Embedded product chat (`/play`) & live channel attach
+
+For vertical apps built with `kompile spin` (`--single-chat --product-profile` or `?embed=1`), the SPA renders a chromeless chat shell backed by a persistent `--web-session-worker` (`KompileCliSessionWorker`). When a `ProductChatPolicy` enables `channels`, the product host exposes `/#/channels` and `/api/channel-integrations/**` for central channel configuration, and each open product session listens on `SessionChannelInbox` so attached messaging channels (`!attach`) deliver turns directly into the active session worker under its idle gate without spawning a second model loop or MCP server.
 
 ### Truthful telemetry
 
@@ -179,9 +209,12 @@ The Web Harness shares its slash-command catalog and parsers directly with termi
 - [The CLI Harness (TUI, Navigation & Configuration)](./cli-harness.md) — Terminal UI layout, menu navigation, `/ui` presets, and `kompile configure`
 - [Why Kompile Is Opinionated](./opinionated-harness.md) — The shared harness model behind both CLI and Web
 - [Import & Resume](./import-and-resume.md) — Importing external CLI/IDE histories and cross-agent resume
-- [Peers & Sources](./peers-and-sources.md) — Multi-machine TLS peers, blob stores, GitHub Releases, and the `/#/sources` tab
+- [Peers & Sources](./peers-and-sources.md) — Multi-machine TLS peers, remote peer log browsing, blob stores, GitHub Releases, and the `/#/sources` tab
+- [Channels (Messaging Surfaces)](./channels.md) — Connecting Telegram, Slack, Discord, WhatsApp, and Email via `/#/channels`
+- [Integrations (Workspace, Obsidian & ERP)](./integrations.md) — Read-only connectors and NoteSync controls via `/#/integrations`
+- [Local Models & `local-runtime`](../local-models/README.md) — Local model sizing, live load status, ND4J/DSP diagnostics, and template-derived thinking levels
 - [Subagents & Orchestration](./subagents.md) — Durable subagents, admission caps, and failover
-- [Cost & Quota Estimation](./cost-estimation.md) — `/cost`, `/usage`, and session metrics
-- [App Persona Boundary](../architecture/app-persona-boundary.md) — How `:8080`, `:8081`, and `:8082` stay isolated
+- [Cost & Quota Estimation](./cost-estimation.md) — `/cost`, `/usage alarms`, and session metrics
+- [App Persona Boundary](../architecture/app-persona-boundary.md) — How `:8080`, `:8081`, `:8082`, `:8083`, and `:8084` stay isolated
 - [Security & Permission Model](./security-and-permissions.md) — Minimal defaults, `/permissions`, fail-closed web overrides, and network exposure guidance
 - [CLI Chat & Harness Reference](../cli/chat.md) — Terminal flags, modes, and passthrough options

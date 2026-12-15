@@ -103,6 +103,7 @@ export default defineConfig({
           { text: 'SKUs, Logistics & Type Hierarchies', link: '/getting-started/sku-catalog-type-hierarchies' },
           { text: 'Worked Examples & Test Cases', link: '/getting-started/worked-examples' },
           { text: 'Installation & Updates', link: '/getting-started/installation' },
+          { text: 'Manual Install (No Script)', link: '/getting-started/manual-install' },
           { text: 'Modular Companion Apps', link: '/getting-started/companion-modules' },
           { text: 'How a Session Works', link: '/getting-started/how-it-works' },
           { text: 'CLI vs. Web Harness', link: '/getting-started/cli-vs-web' },

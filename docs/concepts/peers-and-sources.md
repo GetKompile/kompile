@@ -157,7 +157,7 @@ kompile peer serve-install --yes
 
 It prints the exact one-line `curl -fsSL ... | bash` install command plus the follow-up `kompile peer add` command with your host's SHA-256 fingerprint.
 
-### 3. Six capabilities once paired
+### 3. Seven capabilities once paired
 
 #### A. Federated search & paged read (zero file transfer)
 Query a peer's memories, transcripts, skills, roles, prompts, agents, config, or judge records server-side without copying files onto your local disk:
@@ -216,6 +216,18 @@ kompile peer judge gpu-box --prompt "Review proposed migration" --output-file re
 ```
 
 Verdicts are strictly **advisory**: they execute no commands, modify no live controls, and import no approvals or overrides.
+
+#### G. Authenticated mTLS peer log browsing & guided migration (`kompile migrate`)
+Inspect, search, grep, and download complete raw logs from any paired machine over mutual TLS — across CLI, MCP (`peer` tool `logs` / `log`), REST, and the Web Harness **`/#/logs`** tab (or **Peer logs** link on `/#/sources`):
+
+```bash
+# List and read logs on a paired peer (opt out on the listener with --no-logs)
+kompile peer logs gpu-box
+kompile peer log gpu-box subprocess:model-serving/serving.log
+
+# Guided cross-peer migration wizard (also available in chat as /migrate)
+kompile migrate --dry-run
+```
 
 ---
 

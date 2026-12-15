@@ -1,5 +1,8 @@
 # Installation
 
+> [!TIP]
+> **Prefer not to pipe a remote script to your shell?** Follow the **[Step-by-Step Manual Install (No Script)](./manual-install.md)** to download a release archive, verify its SHA-256 checksum, extract it into `~/.kompile`, and add it to your `PATH` by hand.
+
 ## Install script (recommended)
 
 ### macOS & Linux
@@ -62,8 +65,9 @@ Common flags (`install.sh`): `--channel <prerelease|stable>` (`--prerelease` / `
 ## Update an installed distribution
 
 ```bash
+kompile list                           # list installed distribution and companion overlays (--all for available)
 kompile update --check                 # ping for updates on the active channel
-kompile update                         # download, verify, and install it
+kompile update                         # update core distribution AND installed companion overlays (SHA-256 verified)
 kompile update --channel stable --check # check stable releases only
 kompile update channel                 # show active release channel and startup-check status
 kompile update channel stable          # persist the stable channel (~/.kompile/config/update.json)
@@ -72,6 +76,7 @@ kompile update channel --startup-check off # disable automatic startup update pi
 kompile update --version 0.2.0         # select an exact release
 kompile update --version 0.2.0 \
   --url file:///srv/kompile/releases   # custom mirror or local build output
+kompile uninstall <component>          # remove an installed companion overlay (e.g. coding-tools, local-runtime)
 ```
 
 **Release channels & startup update pings:** Kompile supports `prerelease` (the current default while

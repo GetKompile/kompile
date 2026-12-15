@@ -35,7 +35,7 @@ Where you interact with Kompile and how external CLIs or editors connect to it:
 | **[Why Kompile Is Opinionated](./opinionated-harness.md)** | Core design principles: mechanical guardrails over prompt-only advice, containment, and honest cost accounting |
 | **[CLI Harness (TUI & Config)](./cli-harness.md)** | Terminal UI layout, status bar, keybindings, `/ui` presets, and `kompile configure` wizards |
 | **[How the Chat REPL Works](./chat-repl.md)** | Turn loop internals, streaming, compaction, command routing, and session lifecycle |
-| **[Web Harness](./web-harness.md)** | Multi-project browser workspace (`kompile chat --web`), SSE controls, embedded PTY terminal, processes, channels, and insights |
+| **[Web Harness](./web-harness.md)** | Multi-project browser workspace (`kompile chat --web`), bidirectional 3rd-party sessions, SSE controls, inline failed-turn diagnostics & live log viewer, `/logs` (local & mTLS peer logs), `/sources` (with Local & Peer Models controls), `/integrations`, `/channels`, `/insights`, `/storage`, and remote-ready embedded PTY terminal |
 | **[Channels (Messaging Surfaces)](./channels.md)** | Connect Telegram, Slack, Discord, WhatsApp, and Email directly to harness agents with allowlists, in-channel `/status`/`/use`/`/cd` commands, and opt-in `channel` MCP delivery |
 | **[ACP v1 (Server & Client)](./acp.md)** | Running Kompile as an Agent Client Protocol stdio server for Zed, JetBrains, Neovim, and Emacs |
 | **[Installable Client Harnesses](./installable-harnesses.md)** | Installing and managing supported external agent CLIs directly from `/install` |

@@ -150,6 +150,16 @@ See **[Unified Pipelines](../cli/pipelines.md)** for authoring, validating, test
 
 ---
 
+### Managing installed companions (`kompile list`, `kompile update`, `kompile uninstall`)
+
+```bash
+kompile list                           # show active distribution and installed companion overlays (--all for available)
+kompile update                         # updates both the core distribution and installed companion overlays
+kompile uninstall coding-tools         # remove an installed companion overlay cleanly
+```
+
+When **Coding Tools (`:8084`)** or **Contextual Intelligence (`:8083`)** is installed alongside the Web Harness (`:8081`), the top navigation bar surfaces a one-click **Start** pill when stopped and an external link when running — automatically matching the host your browser opened (so LAN and VPN browsers navigate seamlessly).
+
 ## How Automatic Discovery & Actionable Tool Hints Work
 
 You do not need to memorize environment variables or edit config files to combine companions.
@@ -158,11 +168,11 @@ You do not need to memorize environment variables or edit config files to combin
 
 Across `kompile chat`, `kompile mcp-stdio`, and `kompile chat --web` (`:8081`), companion endpoints are resolved in this exact order:
 
-1. **Configuration property**: `-Dkompile.contextual-intelligence.url=...` / `-Dkompile.crawl-manager.url=...`
-2. **Environment variable**: `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` / `KOMPILE_CRAWL_MANAGER_URL`
-3. **Managed configuration**: `contextualIntelligenceUrl` / `crawlUrl` in your Kompile home (`~/.kompile/config/`) or project config (see **[Projects](./projects.md)**)
-4. **Managed instance registry**: `~/.kompile/instances/` (written automatically when launched via `kompile web --app ...`)
-5. **Localhost default probe**: `http://localhost:8083` (Contextual Intelligence) and `http://localhost:8082` (Crawl Manager)
+1. **Configuration property**: `-Dkompile.contextual-intelligence.url=...` / `-Dkompile.coding-tools.url=...` / `-Dkompile.crawl-manager.url=...`
+2. **Environment variable**: `KOMPILE_CONTEXTUAL_INTELLIGENCE_URL` / `KOMPILE_CODING_TOOLS_URL` / `KOMPILE_CRAWL_MANAGER_URL`
+3. **Managed configuration**: `contextualIntelligenceUrl` / `codingToolsUrl` / `crawlUrl` in your Kompile home (`~/.kompile/config/`) or project config (see **[Projects](./projects.md)**)
+4. **Managed instance registry**: `~/.kompile/instances/` (written automatically when launched via `kompile web --app ...` or the Web Harness **Start** pill)
+5. **Localhost default probe**: `http://localhost:8083` (Contextual Intelligence), `http://localhost:8084` (Coding Tools), and `http://localhost:8082` (Crawl Manager)
 
 ### Actionable hints when a companion isn't installed yet
 

@@ -55,12 +55,13 @@ Delegated children (`task`, `multi_task`, `quorum_task`, `subagent_resume`) cann
 
 Kompile's web processes deliberately keep authentication minimal:
 
-- **No built-in HTTP login wall**: None of the four web processes (`:8080` `kompile-app-main`, `:8081` `kompile-chat-harness` / `kompile-chat`, `:8082` `kompile-app-crawl-manager`, `:8083` `kompile-app-contextual-intelligence`) ship a built-in user login wall. Anyone who can reach a process's HTTP port can call the endpoints that process mounts.
-- **Classpath persona isolation**: Instead of UI hiding, Kompile separates admin (`:8080`), end-user chat (`:8081`), crawl manager (`:8082`), and contextual intelligence (`:8083`) into separate processes whose disallowed controllers are **not on the classpath** (`404`). See [App Persona Boundary](../architecture/app-persona-boundary.md).
-- **Explicit local protections where mounted**:
-  - **Embedded PTY terminal** (`/api/agents/chat/terminal/socket/*`): enforces a loopback guard, Spring same-origin checks, a required `Origin` header, and a bound HTTP session.
-  - **Workspace roots** (`~/.kompile/chat-workspace.json`): canonical directories must be registered explicitly — registering a parent folder never implicitly authorizes arbitrary subdirectories.
+- **No built-in HTTP login wall**: None of the web processes (`:8080` `kompile-app-main`, `:8081` `kompile-chat-harness` / `kompile-chat`, `:8082` `kompile-app-crawl-manager`, `:8083` `kompile-app-contextual-intelligence`, `:8084` `kompile-app-coding-tools`) ship a built-in user login wall. Anyone who can reach a process's HTTP port can call the endpoints that process mounts.
+- **Classpath persona isolation**: Instead of UI hiding, Kompile separates admin (`:8080`), end-user chat (`:8081`), crawl manager (`:8082`), contextual intelligence (`:8083`), and coding tools (`:8084`) into separate processes whose disallowed controllers are **not on the classpath** (`404`). See [App Persona Boundary](../architecture/app-persona-boundary.md).
+- **Explicit protections where mounted**:
+  - **Embedded PTY terminal** (`/api/agents/chat/terminal` and `/api/agents/chat/terminal/socket/*`): available to any browser that can reach the harness (local, LAN, or Tailscale — matching the machine reach its agents already have), while requiring a local `kompile chat --web` launch folder (`WebChatContext.workingDirectory()`), strict same-origin `Origin` checks, the `X-Kompile-Terminal: 1` header on mutations (`POST`/`DELETE`), a bound HTTP session, and hard refusal of public-internet Tailscale Funnel traffic (`Tailscale-Funnel-Request` header).
+  - **Workspace roots** (`~/.kompile/chat-workspace.json`): canonical directories must be registered explicitly (plus safe scratch/handoff roots) — registering a parent folder never implicitly authorizes arbitrary subdirectories.
   - **Web `/test-milestones`**: strictly contained to the active project's store (excludes global home and escaping symlinks).
+  - **Remote peer log browsing** (`/api/agents/chat/processes/logs?peer=...`): read-only over pinned mutual TLS (`kompile peer`); listeners can opt out with `kompile peer listen --no-logs`.
 - **Network deployment recommendation**: `kompile chat --web` is LAN-accessible by default for convenience. On shared or untrusted networks, bind behind a host firewall, private mesh VPN (Tailscale / WireGuard), SSH port-forward, or an authenticating reverse proxy (Caddy, Nginx, Traefik, OAuth2 Proxy).
 
 ---

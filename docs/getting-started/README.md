@@ -50,7 +50,7 @@ cd /path/to/my-project
 kompile chat                 # Terminal harness (or `kompile chat --web` for the local browser UI)
 ```
 
-*(On Windows PowerShell, install with `irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex` — see **[Installation & Updates](./installation.md)** for channels and offline mirrors.)*
+*(On Windows PowerShell, install with `irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex`. Prefer not to run a remote install script? Follow the **[Step-by-Step Manual Install](./manual-install.md)**, or see **[Installation & Updates](./installation.md)** for channels and offline mirrors.)*
 
 ### Your first session
 Ask Kompile to inspect your repo or write your first lines of code — for example: *"Scaffold a small CLI parser in `src/`, add a unit test, and run it."*

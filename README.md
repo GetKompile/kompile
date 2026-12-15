@@ -61,6 +61,8 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
 irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex
 ```
 
+*Prefer not to run a remote install script?* Follow the **[Step-by-Step Manual Install (No Script)](https://getkompile.github.io/kompile/getting-started/manual-install)** to download a release archive, verify its SHA-256 checksum, and install by hand.
+
 ### 2. Run your first session
 
 ```bash
@@ -75,14 +77,15 @@ Inside `kompile chat`, type `/` to open tab completion and numbered interactive 
 
 - **Coding agents & subscriptions:** [Codex](https://getkompile.github.io/kompile/getting-started/codex) · [Claude](https://getkompile.github.io/kompile/getting-started/claude) · [Antigravity (`agy`)](https://getkompile.github.io/kompile/getting-started/antigravity) · [GitHub Copilot](https://getkompile.github.io/kompile/getting-started/github-copilot) · [OpenCode](https://getkompile.github.io/kompile/getting-started/opencode)
 - **Inference routers & open-weight APIs:** [OpenRouter](https://getkompile.github.io/kompile/getting-started/openrouter) · [Fireworks AI](https://getkompile.github.io/kompile/getting-started/fireworks) · [Together AI](https://getkompile.github.io/kompile/getting-started/together)
-- **Modular companion apps (optional overlays):** `kompile install contextual-intelligence` (`:8083` Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL), `kompile install crawl-manager` (`:8082`), `kompile install model-staging` (`:8090`), `kompile install pipeline-serving` — see [Modular Companion Apps](https://getkompile.github.io/kompile/getting-started/companion-modules)
+- **Modular companion apps (optional overlays):** `kompile install coding-tools` (`:8084` PR/diff & code review UI), `kompile install contextual-intelligence` (`:8083` Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL), `kompile install crawl-manager` (`:8082`), `kompile install model-staging` (`:8090`), `kompile install pipeline-serving` — see [Modular Companion Apps](https://getkompile.github.io/kompile/getting-started/companion-modules)
 - **Self-hosted local models (optional add-on):** `kompile install local-runtime` — auto-configured for your machine; see [Local Models](https://getkompile.github.io/kompile/local-models/)
 - **Full multi-process platform (optional):** `curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash -s -- --variant full`
 
 ### 4. Stay updated
 
 ```bash
-kompile update                    # Self-update with SHA-256 verification
+kompile list                      # Show installed distribution and companion overlays
+kompile update                    # Self-update core + installed companions with SHA-256 verification
 kompile update channel stable     # Pin to stable releases (default tracks prerelease candidates)
 kompile doctor                    # Verify installation, PATH, and configured backends
 ```
@@ -100,7 +103,7 @@ kompile doctor                    # Verify installation, PATH, and configured ba
 | **Built-In Code Control & Review** | Enforce rules mechanically before tools run ([The Enforcer](https://getkompile.github.io/kompile/concepts/enforcer)), lock concurrent file edits, stage reviewable [Drafts](https://getkompile.github.io/kompile/coding/draft-workflow), audit per-agent diffs ([Diff Index](https://getkompile.github.io/kompile/coding/diff-index)), verify with fail-closed [LSP](https://getkompile.github.io/kompile/coding/lsp), and capture [Test Milestones](https://getkompile.github.io/kompile/coding/test-milestones) | [Coding Tools](https://getkompile.github.io/kompile/coding/) |
 | **Messy Data, Ambiguous Types & Multi-Hop Reasoning** | Crawl product catalogs, merchant feeds, supplier spreadsheets, PDFs, PIM/ERP exports, Slack, Confluence, and Jira across e-commerce, logistics, procurement, and other item-heavy domains into portable knowledge graphs (`.kgraph`), reconcile overlapping/fuzzy types, run multi-hop queries, and leave walkable [Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces) so agents show their exact references | [Data Wrangling & Messy Catalogs](https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics) |
 | **MCP Tooling & Agent Passthrough** | Inject Kompile's code control, memory, search, and graph-reasoning tools directly into Claude Code, Codex, Antigravity (`agy`), Copilot, OpenCode, or Kompile's own agentic chat over MCP | [Connect your agents](https://getkompile.github.io/kompile/mcp/) |
-| **Modular Companions & Any Model** | Start with the core CLI & Web Harness (`:8081`), mix cloud APIs, subscriptions, or optional local models (`local-runtime`), and add `contextual-intelligence` (`:8083`), `crawl-manager` (`:8082`), `model-staging` (`:8090`), or `pipeline-serving` only when needed | [Modular companions quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules) |
+| **Modular Companions & Any Model** | Start with the core CLI & Web Harness (`:8081`), mix cloud APIs, subscriptions, or optional local models (`local-runtime`), and add `coding-tools` (`:8084`), `contextual-intelligence` (`:8083`), `crawl-manager` (`:8082`), `model-staging` (`:8090`), or `pipeline-serving` only when needed | [Modular companions quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules) |
 
 ---
 
@@ -108,8 +111,8 @@ kompile doctor                    # Verify installation, PATH, and configured ba
 
 | Surface | What it gives you | Start with |
 |---|---|---|
-| **CLI & Web Harness (`cli-harness`)** | Interactive terminal & Web Chat (`:8081`), MCP stdio tools, agent passthrough, LSP/code-index, and self-updates — works immediately with cloud APIs, subscriptions, and local endpoints | `install.sh` / `install.ps1` *(default)* |
-| **Standalone Companions** | Add individual apps onto `cli-harness`: **Contextual Intelligence** (`:8083` Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL, extraction controls), **Crawl Manager** (`:8082`), **Model Staging** (`:8090`), or **Pipeline Serving** — auto-detected by CLI, MCP, and Web Chat | `kompile install <component>` ([Quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules)) |
+| **CLI & Web Harness (`cli-harness`)** | Interactive terminal & multi-project Web Harness (`:8081` — bidirectional 3rd-party sessions, `/logs` with remote peer logs, inline failed-turn diagnostics, `/integrations`, `/channels`, `/sources`, `/insights`, `/storage`, embedded PTY terminal), MCP stdio tools, agent passthrough, LSP/code-index, and self-updates | `install.sh` / `install.ps1` *(default)* |
+| **Standalone Companions** | Add individual apps onto `cli-harness`: **Coding Tools** (`:8084` PR/diff & code review UI), **Contextual Intelligence** (`:8083` Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL, extraction controls), **Crawl Manager** (`:8082`), **Model Staging** (`:8090`), or **Pipeline Serving** — auto-detected by CLI, MCP, and Web Chat (with one-click **Start** pills) | `kompile install <component>` ([Quickstart](https://getkompile.github.io/kompile/getting-started/companion-modules)) |
 | **Local Runtime (`local-runtime`)** | Optional add-on for folder-local embeddings, dense search, OCR/VLMs, `.kgraph` reasoning, and local open-weight models — auto-configured for your machine | `kompile install local-runtime` |
 | **Full Platform (`full`)** | Optional multi-process server stack (`kompile-server :8080`, `kompile-chat :8081`, `kompile-crawl-manager :8082`, `kompile-contextual-intelligence :8083`, `kompile-model-staging :8090`) for shared team deployments | `install.sh --variant full` |
 

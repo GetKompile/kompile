@@ -234,6 +234,11 @@ Beyond memories and transcripts, the same pinned-TLS peer shares your tooling an
 - **Remote GPU models (`--allow-models` on `main-box`):**
   - **CLI:** `kompile chat --provider kompile-peer`
   - **Web:** inspect available models under **`/#/sources` → `Local & Peer Models` → `Peer-Hosted Models`**, then pick provider **`kompile-peer`** in **`+ New chat`** to run chats on `main-box`'s GPU with zero local GPU on `laptop`.
+- **Remote peer logs over mTLS (read-only; opt out on `main-box` with `--no-logs`):**
+  - **CLI / MCP:** `kompile peer logs main-box` and `kompile peer log main-box <logId>` (or the `peer` MCP tool's `logs`/`log` actions).
+  - **Web:** click **Peer logs** on `main-box` in **`/#/sources`** (or switch the peer selector directly in the top-level **`/#/logs`** tab) to search, grep, tail, or download complete raw log files streamed over mutual TLS.
+- **Guided machine migration (`kompile migrate` / `/migrate`):**
+  - Moving from an older box to a new workstation? Run `kompile migrate --dry-run` (or `/migrate` in chat) for a guided peer migration plan before applying changes.
 - **Cross-machine agent coordination (same project on both boxes):**
   ```bash
   kompile peer agents main-box

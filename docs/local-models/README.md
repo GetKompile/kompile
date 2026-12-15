@@ -97,14 +97,19 @@ kompile local-models download Qwen/Qwen2.5-0.5B-Instruct-GGUF
 # 3. Inspect locally available models (HF cache, ~/.kompile/models, dist models, staging)
 kompile local-models list
 
-# 4. Start or stop a persistent local model server
-kompile local-models start Qwen/Qwen2.5-0.5B-Instruct-GGUF --port 8091
+# 4. Start, restart, or stop a persistent local model server
+kompile local-models start Qwen/Qwen2.5-0.5B-Instruct-GGUF --port 8091 --max-prefill 16k --max-kv-cache 32k --prefill-chunk 2048
+kompile local-models restart Qwen/Qwen2.5-0.5B-Instruct-GGUF
 kompile local-models stop Qwen/Qwen2.5-0.5B-Instruct-GGUF
 
 # Delegate serving to kompile-model-staging (:8090) instead of standalone ServingSubprocessMain
 kompile local-models start Qwen/Qwen2.5-0.5B-Instruct-GGUF --via-staging
 
-# 5. Remove a cached model
+# 5. Tune saved runtime sizing or ND4J/DSP diagnostics & serving log level
+kompile local-models config Qwen/Qwen2.5-0.5B-Instruct-GGUF --max-prefill 16k --max-kv-cache 32k --prefill-chunk 2048
+kompile local-models diagnostics --dsp-diagnostics COMPILE,TIMING,PHASE --dsp-diagnostics-level detailed --log-level INFO
+
+# 6. Remove a cached model
 kompile local-models remove Qwen/Qwen2.5-0.5B-Instruct-GGUF --yes
 ```
 
@@ -131,13 +136,36 @@ kompile chat --setup
 kompile chat --provider kompile-local --model Qwen/Qwen2.5-0.5B-Instruct-GGUF --local
 ```
 
-### GPU safety & lease pooling (`LocalServingRuntimePool`)
+### GPU safety, warm serving & lease pooling (`LocalServingRuntimePool`)
 
-Running local LLMs alongside background crawls and subagents can easily OOM a GPU if every caller spawns its own model process. Kompile prevents this with a shared request-scoped **lease pool**:
+Running local LLMs alongside background crawls and subagents can easily OOM a GPU if every caller spawns its own model process. Kompile prevents this with a shared request-scoped **lease pool** and persistent warm serving:
 
 - **Default capacity = 1 resident model runtime per CLI JVM** (`-Dkompile.model.pool.maxRuntimes=1`): Chat, MCP crawl, and harness callers share a compatible running subprocess instead of loading duplicate GPU weights.
-- **Keep-warm idle window**: Unused runtimes stay warm for **120 seconds** (`-Dkompile.model.pool.idleMs=120000`) and then release GPU/RAM automatically; long-lived chat sessions hold a lightweight reconnectable `Binding` and re-acquire a lease on the next turn.
-- **Prefix caching**: Standard local chat enables up to **128 MB** of local prompt-prefix cache (`STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES`) so multi-turn turns stay snappy.
+- **Persistent warm serving & clean lifecycle**: Auto-managed local serving stays warm across turns (default keep-warm idle window **120 seconds**, `-Dkompile.model.pool.idleMs=120000`), automatically shuts down cleanly when `kompile chat` or the Web Harness exits, and recycles automatically whenever `local-runtime` or backend overlays are updated.
+- **Prefix caching & fixed-buffer DSP reuse**: Standard local chat enables up to **128 MB** of local prompt-prefix cache (`STANDARD_CHAT_PREFIX_CACHE_MAX_BYTES`) and fixed-buffer prefill/KV envelopes by default so DynamicShapePlan (DSP) plans reuse cleanly across turns.
+- **Live load/runtime status & template-derived thinking levels**: While a local model loads or warms up, status phases, elapsed timers, and runtime hints stream live across the serving subprocess, CLI, and Web Harness chat UI. Local model discovery also reads each model's own chat template (`tokenizer_config.json`, `chat_template.jinja`, or the GGUF `tokenizer.chat_template` header without loading weights) to populate `/thinking` and the Web Harness **Thinking/effort** dropdown (`on`/`off` or template-named `reasoning_effort` values) and streams reasoning tokens live.
+
+### Runtime sizing, slim ND4J/DSP diagnostics & stale-config restart (CLI & Web Harness)
+
+Tune local model memory envelopes and troubleshooting diagnostics from either the CLI or the Web Harness **`/#/sources` → Local & Peer Models** panel:
+
+```bash
+# Tune prefill/KV sizing per model or globally (tokens, e.g. 16384 / 16k, 0, or 'auto')
+kompile local-models config <model-id> --max-prefill 16k --max-kv-cache 32k --prefill-chunk 2048
+kompile local-models config <model-id> --reset
+
+# Configure ND4J/DSP diagnostics and serving log level (~/.kompile/config/nd4j-environment-config.json)
+kompile local-models diagnostics --dsp-diagnostics COMPILE,TIMING,PHASE --dsp-diagnostics-level detailed --log-level INFO
+kompile local-models diagnostics --op-timing true --triton-verbose true
+kompile local-models diagnostics --reset
+
+# Restart running local model servers after changing sizing or logging/diagnostics settings
+kompile local-models restart [model-id]
+```
+
+- **Slim diagnostics scope**: `kompile local-models diagnostics` (and the Web Harness `/#/sources` editor) mutates only the eight diagnostic keys (`dspDiagnostics`, `dspDiagnosticsLevel`, `servingLogLevel` `ERROR|WARN|INFO|DEBUG` default `WARN`, `opTiming`, `tritonVerbose`, `debug`, `verbose`, `javacppLoggerDebug`) while preserving all other fields in `nd4j-environment-config.json`, and wires native `ND4J_DSP_DIAGNOSTICS`, `ND4J_DSP_DIAGNOSTICS_LEVEL`, and `ND4J_OP_TIMING` directly into the serving subprocess.
+- **Stale-setting drift detection & one-click Restart**: When a running local model server was started before your latest logging/diagnostics edit (`diagnosticsDrift`), both CLI status and the Web Harness `/#/sources` panel flag the drift and offer a one-click **Restart** action alongside always-visible **View logs** (`/#/logs`) and **Download raw** links.
+- **Tiered local compaction**: Long local-model chats pair truthful runtime context limits with tiered compaction so conversations stay inside your configured KV cache budget.
 
 ### `resolve_model` & subagents with `kompile-local`
 

@@ -149,6 +149,7 @@ onMounted(async () => {
         </div>
 
         <div class="kompile-install-sublinks">
+          <a :href="withBase('/getting-started/manual-install')">Step-by-step manual install (no script)</a>
           <a :href="withBase('/getting-started/installation')">Install options &amp; channels</a>
           <a href="https://github.com/GetKompile/kompile/releases" target="_blank" rel="noopener noreferrer">
             All releases
