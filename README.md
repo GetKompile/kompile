@@ -11,8 +11,8 @@
 <h1 align="center">Kompile</h1>
 
 <p align="center">
-  <strong>Structured Execution &amp; Reasoning for Any AI Agent</strong><br />
-  Keep Claude Code, Codex, OpenCode, or local models — give smaller and mixed models mechanical guardrails, shared memory, and verifiable reasoning over messy real-world data.
+  <strong>Escape Token Burn, Vendor Lock-In, and Fragile Agents</strong><br />
+  Keep Claude Code, Codex, OpenCode, or local models — cut frontier spend by making cheaper and local models reliable, with shared memory across machines and verifiable reasoning over messy real-world data.
 </p>
 
 <p align="center">
@@ -36,12 +36,14 @@
 
 ---
 
-## Why Kompile: Control Across Models, Messy Data & Modular Apps
+## The Four Problems Kompile Fixes
 
-You do **not** have to replace Claude Code, Codex, OpenCode, or Antigravity to use Kompile. Kompile is an **open-source, local-first execution & reasoning workbench** (not an IT/SecOps MCP proxy like Obot, Mintive, or ToolHive — it works cleanly behind any enterprise gateway). Plug it into your existing agents over MCP or bidirectional Web Harness chat, add mechanical guardrails for smaller and mixed models, and install only the separate companion apps you need ([Why Kompile vs. Harnesses & MCP Gateways](https://getkompile.github.io/kompile/concepts/why-kompile)):
+- **Runaway token bills & rate limits:** Bounded tools keep massive log dumps out of context, subagent policies ban expensive frontier models from worker grunt work, model failover routes around throttles, and weekly usage alarms catch spend spikes early.
+- **Vendor lock-in & fragmented memory:** Keep using Claude Code, Codex, OpenCode, or Antigravity — plug Kompile in over MCP or open their sessions in the browser workspace so every agent shares one plain-file `.kompile/` folder across all your machines.
+- **Smaller & local models breaking down without rails:** Mechanical pre-tool rules (Enforcer), file edit locks, staged Drafts, fail-closed LSP verification, and evidence-backed Judge checks keep cheaper and open-weight models consistent instead of relying on prompt luck.
+- **Plain RAG hallucinating on messy real-world data:** Add the separate **Contextual Intelligence** (`:8083`) and **Crawl Manager** (`:8082`) apps to sort fuzzy types across catalogs, invoices, PDFs, and ERPs, run multi-hop reasoning, and inspect walkable proof traces.
 
-- **Messy Real-World Data & Verifiable Reasoning (*Contextual Intelligence* + *Crawl Manager*):** Connect agents across messy, heterogeneous data (product catalogs, merchant feeds, supplier spreadsheets, PDF invoices, payment ledgers, PIM/ERP exports, Slack, email) where plain search fails on **ambiguous or overlapping types**. Sort fuzzy types ([Schemas, Ontologies & Fuzzy Types](https://getkompile.github.io/kompile/concepts/ontologies-and-type-schemas)), run **multi-hop reasoning** across linked items, POs, invoices, and policies, and leave walkable **[Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces)** so every agent proves its answer with exact references. See **[Data Wrangling & Messy Catalogs](https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics)** and **[Worked Examples](https://getkompile.github.io/kompile/getting-started/worked-examples)**.
-- **Consistent Control for Smaller & Multi-Model Coding Fleets (*CLI & Web Harness* + *Coding Tools*):** Give smaller, open-weight, local, and frontier models the same deterministic rails across laptops, build boxes, and GPU workstations — pre-tool [Enforcer](https://getkompile.github.io/kompile/concepts/enforcer) rules, edit locks, resource lanes, subagent budgets, failover, staged [Drafts](https://getkompile.github.io/kompile/coding/draft-workflow), attributable [Diff Index](https://getkompile.github.io/kompile/coding/diff-index), fail-closed [LSP Checks](https://getkompile.github.io/kompile/coding/lsp), and automatic [Test Milestones](https://getkompile.github.io/kompile/coding/test-milestones). See **[24/7 Software Factories](https://getkompile.github.io/kompile/getting-started/software-factories)**.
+*(Not an IT/SecOps MCP proxy like Obot, Mintive, or ToolHive — Kompile sits inside your agent's working loop and data layer and works cleanly behind any enterprise gateway. See [Why Kompile vs. Harnesses & MCP Gateways](https://getkompile.github.io/kompile/concepts/why-kompile).)*
 
 ---
 
