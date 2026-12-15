@@ -11,9 +11,8 @@
 <h1 align="center">Kompile</h1>
 
 <p align="center">
-  <strong>The Open-Source Agent Control Plane</strong><br />
-  Keep Claude Code, Codex, OpenCode, or local models — give them consistent guardrails, shared memory, and multi-machine control.<br />
-  Built to make smaller and multi-model fleets reliable on messy real-world data and everyday coding.
+  <strong>Structured Execution &amp; Reasoning for Any AI Agent</strong><br />
+  Keep Claude Code, Codex, OpenCode, or local models — give smaller and mixed models mechanical guardrails, shared memory, and verifiable reasoning over messy real-world data.
 </p>
 
 <p align="center">
@@ -39,7 +38,7 @@
 
 ## Why Kompile: Control Across Models, Messy Data & Modular Apps
 
-You do **not** have to replace Claude Code, Codex, OpenCode, or Antigravity to use Kompile. Kompile is an **open-source, local-first control plane** — plug it into your existing agents over MCP or bidirectional Web Harness chat, add consistent guardrails for smaller and mixed models, and install only the separate companion apps you need ([Why Kompile vs. Alternatives](https://getkompile.github.io/kompile/concepts/why-kompile)):
+You do **not** have to replace Claude Code, Codex, OpenCode, or Antigravity to use Kompile. Kompile is an **open-source, local-first execution & reasoning workbench** (not an IT/SecOps MCP proxy like Obot, Mintive, or ToolHive — it works cleanly behind any enterprise gateway). Plug it into your existing agents over MCP or bidirectional Web Harness chat, add mechanical guardrails for smaller and mixed models, and install only the separate companion apps you need ([Why Kompile vs. Harnesses & MCP Gateways](https://getkompile.github.io/kompile/concepts/why-kompile)):
 
 - **Messy Real-World Data & Verifiable Reasoning (*Contextual Intelligence* + *Crawl Manager*):** Connect agents across messy, heterogeneous data (product catalogs, merchant feeds, supplier spreadsheets, PDF invoices, payment ledgers, PIM/ERP exports, Slack, email) where plain search fails on **ambiguous or overlapping types**. Sort fuzzy types ([Schemas, Ontologies & Fuzzy Types](https://getkompile.github.io/kompile/concepts/ontologies-and-type-schemas)), run **multi-hop reasoning** across linked items, POs, invoices, and policies, and leave walkable **[Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces)** so every agent proves its answer with exact references. See **[Data Wrangling & Messy Catalogs](https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics)** and **[Worked Examples](https://getkompile.github.io/kompile/getting-started/worked-examples)**.
 - **Consistent Control for Smaller & Multi-Model Coding Fleets (*CLI & Web Harness* + *Coding Tools*):** Give smaller, open-weight, local, and frontier models the same deterministic rails across laptops, build boxes, and GPU workstations — pre-tool [Enforcer](https://getkompile.github.io/kompile/concepts/enforcer) rules, edit locks, resource lanes, subagent budgets, failover, staged [Drafts](https://getkompile.github.io/kompile/coding/draft-workflow), attributable [Diff Index](https://getkompile.github.io/kompile/coding/diff-index), fail-closed [LSP Checks](https://getkompile.github.io/kompile/coding/lsp), and automatic [Test Milestones](https://getkompile.github.io/kompile/coding/test-milestones). See **[24/7 Software Factories](https://getkompile.github.io/kompile/getting-started/software-factories)**.

@@ -7,7 +7,7 @@ export default defineConfig({
   lang: 'en-US',
   title: 'Kompile',
   description:
-    'The open-source, local-first agent control plane — keep Claude Code, Codex, OpenCode, or local models while adding consistent guardrails for smaller and multi-model fleets, verifiable reasoning over messy real-world data, and separate modular apps.',
+    'Open-source, local-first execution and reasoning workbench for any AI agent — keep Claude Code, Codex, OpenCode, or local models while adding mechanical guardrails for smaller and mixed models, verifiable reasoning over messy real-world data, and separate modular apps.',
   base,
   cleanUrls: true,
   lastUpdated: true,

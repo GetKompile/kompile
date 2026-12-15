@@ -1,12 +1,15 @@
-# Why Kompile: An Open-Source Control Plane for Any Model & Any Harness
+# Why Kompile: Structured Execution & Reasoning for Any Model & Any Harness
 
 Coding agents are a crowded space — and most developers already have muscle memory and paid subscriptions in **Claude Code**, **Codex**, **OpenCode**, **Antigravity (`agy`)**, or **Cursor**.
 
-Kompile does **not** ask you to throw those away. Instead, Kompile is an **open-source, local-first agent control plane** built around three convictions:
+Kompile does **not** ask you to throw those away. Instead, Kompile is an **open-source, local-first agent execution & reasoning workbench** built around three convictions:
 
-1. **You shouldn't have to switch harnesses just to get guardrails, shared memory, or multi-machine control.** Plug Kompile into the agents you already use over MCP or open their sessions bilaterally in the [Web Harness](./web-harness.md).
+1. **You shouldn't have to switch harnesses just to get mechanical guardrails, shared memory, or multi-machine coordination.** Plug Kompile into the agents you already use over MCP or open their sessions bilaterally in the [Web Harness](./web-harness.md).
 2. **Smaller, cheaper, and local models need deterministic structure — not just better prompts.** Frontier models are expensive and crowded. Smaller and open-weight models break down fastest when forced to wade through raw shell dumps, unverified edits, and noisy context. Mechanical guardrails ([The Enforcer](./enforcer.md), bounded [Coding Tools](/coding/), fail-closed [LSP Checks](/coding/lsp), staged [Drafts](/coding/draft-workflow), [Resource Policies](/resource-policies), and [The Judge](./judge.md)) let less sophisticated models produce consistent, auditable results alongside frontier leads.
-3. **Messy real-world data is the less crowded frontier — and separate modular apps keep each surface clean.** Plain vector search and prompt-only coding loops fall apart on ambiguous product catalogs, supplier spreadsheets, PDF invoices, PIM/ERP exports, and multi-hop business rules. Kompile separates its slim control plane (`:8081`) from dedicated companion apps ([Contextual Intelligence `:8083`](/getting-started/contextual-intelligence-walkthrough), [Crawl Manager `:8082`](/getting-started/crawl-manager-walkthrough), [Coding Tools `:8084`](/getting-started/companion-modules), and [Local Runtime](/getting-started/local-runtime-walkthrough)) so you only run the apps your job needs.
+3. **Messy real-world data is the less crowded frontier — and separate modular apps keep each surface clean.** Plain vector search and prompt-only coding loops fall apart on ambiguous product catalogs, supplier spreadsheets, PDF invoices, PIM/ERP exports, and multi-hop business rules. Kompile separates its slim core harness (`:8081`) from dedicated companion apps ([Contextual Intelligence `:8083`](/getting-started/contextual-intelligence-walkthrough), [Crawl Manager `:8082`](/getting-started/crawl-manager-walkthrough), [Coding Tools `:8084`](/getting-started/companion-modules), and [Local Runtime](/getting-started/local-runtime-walkthrough)) so you only run the apps your job needs.
+
+> [!NOTE]
+> **Not an IT/SecOps MCP Gateway:** Tools like **Obot**, **Mintive (MintMCP)**, **Stacklok ToolHive**, **IBM ContextForge**, and **agentgateway** operate at the *network proxy layer* (centralized SSO/RBAC, shadow-AI blocking, PII/DLP redaction, SIEM logs). Kompile operates *inside the agent's execution loop and data reasoning layer* to make models produce consistent, verifiable work. They are **complementary** — you can run Kompile directly behind an enterprise MCP or LLM gateway.
 
 ---
 
@@ -14,22 +17,23 @@ Kompile does **not** ask you to throw those away. Instead, Kompile is an **open-
 
 You can adopt Kompile in stages without rewriting your workflow:
 
-1. **Stage 1 — Sidecar / Control Plane (zero switching cost):** Keep using Claude Code, Codex, Antigravity, or OpenCode. Attach `kompile mcp-stdio` (or open your existing external sessions inside `kompile chat --web`) to unify [Persistent Memory](./memory.md), pre-tool [Enforcer](./enforcer.md) rules, fail-closed [LSP](/coding/lsp) verification, [Drafts](/coding/draft-workflow), [Diff Index](/coding/diff-index), and [Peers & Sources](./peers-and-sources.md) across every agent and machine.
+1. **Stage 1 — Sidecar & Shared Workspace (zero switching cost):** Keep using Claude Code, Codex, Antigravity, or OpenCode. Attach `kompile mcp-stdio` (or open your existing external sessions inside `kompile chat --web`) to unify [Persistent Memory](./memory.md), pre-tool [Enforcer](./enforcer.md) rules, fail-closed [LSP](/coding/lsp) verification, [Drafts](/coding/draft-workflow), [Diff Index](/coding/diff-index), and [Peers & Sources](./peers-and-sources.md) across every agent and machine.
 2. **Stage 2 — Messy Data & Verifiable Reasoning:** When your agents need to sort ambiguous types across catalogs, invoices, PDFs, Slack, Obsidian, or ERPs and **prove every answer with walkable references**, add `kompile install local-runtime` and `kompile install contextual-intelligence` (`:8083`).
 3. **Stage 3 — Mixed-Model & Multi-Machine Fleet:** Mix cheap/open-weight APIs, local models on your GPU workstation (`kompile peer listen --allow-models`), and frontier models under one set of budgets, failover ladders, and audit logs.
 
 ---
 
-## How Kompile compares to other agent harnesses
+## How Kompile compares to other agent harnesses & gateways
 
 Every category of agent tool solves a different problem. Here is how Kompile relates to them honestly:
 
 | Category | Examples | What they optimize for | How Kompile differs (or works with them) |
 |---|---|---|---|
+| **MCP gateways & enterprise AI proxies** | Obot, Mintive (MintMCP), Stacklok ToolHive, IBM ContextForge, agentgateway | Network-boundary IT/SecOps governance: SSO/IdP/RBAC, blocking shadow MCP servers, secret/PII DLP scanning, OAuth brokering, spend caps, and SIEM audit logs | **Complementary, not competing.** A network proxy controls *who can call which API* and logs traffic, but it cannot help an 8B/open-weight model pass an LSP compile check, reconcile fuzzy SKU types, or run multi-hop invoice reasoning. Kompile sits *inside* the working loop and data layer (and works cleanly behind an org's MCP/LLM gateway). |
 | **Vendor CLIs** | Claude Code, Codex, Antigravity (`agy`), Gemini CLI | Deep single-vendor ergonomics tied to one lab's frontier models and subscription | **Kompile wraps and augments them.** Keep your subscriptions and native CLIs; add cross-agent memory, bidirectional Web Harness chat, Enforcer rules, LSP edit gates, diff attribution, and cross-machine peer sync. |
 | **Parallel worktree wrappers** | Paradev (Superset), Conductor, Orchestrator.inc | Running multiple existing CLI agents in parallel git worktrees with a unified PR/diff board | Great for local worktree tabs. Kompile goes deeper into **mechanical execution control** (pre-tool Enforcer, cross-agent edit locks, resource lanes, staged Drafts, fail-closed LSP, Judge verification, cost/quota regression alarms), **native multi-machine peer federation** (pinned-TLS peers, remote logs, remote GPU models — no remote-desktop hacks), and **messy-data reasoning**. |
 | **Open model-agnostic harnesses** | OpenCode, Goose, Pi | General-purpose or minimalist open-source coding loops across many model providers | OpenCode optimizes for zero-friction single-agent chat + bundled inference; Pi deliberately stays minimal and omits guardrails/subagents. Kompile is deliberately **opinionated for multi-model consistency** — giving smaller and mixed models bounded tools, deterministic guardrails, and modular companion apps. |
-| **Cloud & enterprise control planes** | Factory, Amp | Governed software factories, analytics, cloud sandboxes/Orbs, and team-wide rollouts | Validate the need for governed, always-on agent fleets — but Amp moves execution to cloud Orbs and Factory is closed enterprise SaaS. Kompile is the **open-source (Apache-2.0), local-first, sovereign alternative** running on your own laptops, build boxes, and GPUs with zero mandatory cloud proxy. |
+| **Cloud & enterprise software factories** | Factory, Amp | Governed software factories, analytics, cloud sandboxes/Orbs, and team-wide rollouts | Validate the need for governed, always-on agent fleets — but Amp moves execution to cloud Orbs and Factory is closed enterprise SaaS. Kompile is the **open-source (Apache-2.0), local-first, sovereign alternative** running on your own laptops, build boxes, and GPUs with zero mandatory cloud proxy. |
 | **Always-on personal / learning agents** | OpenClaw, Hermes Agent | Messaging-first personal assistants (Telegram/Slack/WhatsApp), scheduled tasks, and self-improving skills | Kompile shares messaging [Channels](./channels.md), scheduled loops, skills, and memory — and even plugs into [Hermes as a shared memory layer](../getting-started/hermes-memory-layer.md) — while adding deterministic code-control guardrails, multi-machine TLS peers, and formal multi-hop reasoning over messy data. |
 
 ---
@@ -42,7 +46,7 @@ Kompile keeps one lightweight shared core (`.kompile/` + CLI + slim `:8081` Web 
 
 | App | Default Port | Who needs it |
 |---|---|---|
-| **CLI & Web Harness** *(default)* | `:8081` | Everyone — the lightweight control plane, multi-project chat, bidirectional 3rd-party sessions, `/logs` (local & peer), `/sources`, `/integrations`, `/channels`, `/insights`, `/storage`, and MCP server |
+| **CLI & Web Harness** *(default)* | `:8081` | Everyone — the lightweight execution harness, multi-project chat, bidirectional 3rd-party sessions, `/logs` (local & peer), `/sources`, `/integrations`, `/channels`, `/insights`, `/storage`, and MCP server |
 | **Contextual Intelligence** | `:8083` | Messy data & reasoning teams — Graph Explorer, Fact Sheets, GraphRAG QA, fuzzy type hierarchies, OWL RL entailment, and walkable reasoning traces |
 | **Crawl Manager** | `:8082` | Teams ingesting large document sets, PDFs, Office files, Obsidian, Slack, Jira, Confluence, or ERP feeds on schedules |
 | **Coding Tools** | `:8084` | Developers who want a dedicated browser PR/diff and staged-draft review UI alongside their agents |
@@ -57,10 +61,11 @@ See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.m
 **Kompile is a strong fit when you:**
 - Mix **smaller, cheaper, open-weight, or local models** with frontier models and need consistent, verifiable behavior across all of them.
 - Work on **messy, ambiguous data** (large SKU catalogs, invoices, supplier spreadsheets, PDFs, PIM/ERP exports, cross-system knowledge) where plain RAG hallucinates and you need multi-hop reasoning with inspectable proof traces.
-- Already use Claude Code, Codex, OpenCode, or Antigravity across **more than one machine** (laptop + build box + GPU workstation) and want one local-first control plane for memory, guardrails, logs, and remote models.
-- Want an **open-source, self-hosted alternative** to closed enterprise agent control planes — with zero cloud lock-in and plain files under `.kompile/`.
+- Already use Claude Code, Codex, OpenCode, or Antigravity across **more than one machine** (laptop + build box + GPU workstation) and want one local-first workbench for memory, guardrails, logs, and remote models.
+- Want an **open-source, self-hosted alternative** to closed enterprise agent platforms — with zero cloud lock-in and plain files under `.kompile/`.
 
-**You probably don't need Kompile yet if you:**
+**You probably want a different tool (or a complement) if you:**
+- Specifically need **enterprise IT/SecOps proxy governance** (Okta/Entra SSO, org-wide DLP/PII redaction, shadow-AI device discovery, SIEM export) — use an MCP Gateway like Obot, Mintive, or Stacklok ToolHive alongside Kompile.
 - Only ever run a single frontier model on one laptop for occasional ad-hoc prompts and never need guardrails, cross-agent memory, multi-machine sync, or structured data reasoning.
 
 ---

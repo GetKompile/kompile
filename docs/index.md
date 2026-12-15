@@ -3,8 +3,8 @@ layout: home
 
 hero:
   name: Kompile
-  text: The Open-Source Agent Control Plane
-  tagline: Keep Claude Code, Codex, OpenCode, or local models — give them consistent guardrails, shared memory, and multi-machine control. Built to make smaller and multi-model fleets reliable on messy real-world data and everyday coding.
+  text: Structured Execution & Reasoning for Any AI Agent
+  tagline: Keep Claude Code, Codex, OpenCode, or local models — give smaller and mixed models mechanical guardrails, shared memory, and verifiable reasoning over messy real-world data.
   image:
     light: /images/logo/kompile-logo-blue.svg
     dark: /images/logo/kompile-logo-white.svg
@@ -24,11 +24,11 @@ hero:
       link: https://github.com/GetKompile/kompile
 
 features:
-  - title: Keep Your Existing Agents — Add Control
+  - title: Keep Your Existing Agents — Add Structure
     details: Plug into Claude Code, Codex, Antigravity (agy), Copilot, or OpenCode over MCP or bidirectional Web Harness chat — unifying memory, transcripts, and guardrails without ripping out your daily driver.
     link: /concepts/why-kompile
-    linkText: Compare with other harnesses
-  - title: Consistent Control for Smaller & Mixed Models
+    linkText: Compare with harnesses & MCP gateways
+  - title: Consistent Execution for Smaller & Mixed Models
     details: Less sophisticated, cheaper, and local models break down without structure. Mechanical Enforcer rules, bounded tools, fail-closed checks, failover ladders, and Judge verification keep every model consistent.
     link: /concepts/opinionated-harness
     linkText: Why Kompile is opinionated
@@ -41,10 +41,10 @@ features:
     link: /getting-started/software-factories
     linkText: Explore governed coding
   - title: Local-First Multi-Machine Federation
-    details: An open-source, self-hosted alternative to cloud sandboxes and closed enterprise control planes — pair laptops, build boxes, and GPU workstations over pinned-TLS peers with remote logs and shared models.
+    details: An open-source, self-hosted alternative to cloud sandboxes and closed enterprise platforms — pair laptops, build boxes, and GPU workstations over pinned-TLS peers with remote logs and shared models.
     link: /concepts/peers-and-sources
     linkText: Explore peers & sources
-  - title: Separate Modular Apps, One Control Plane
+  - title: Separate Modular Apps, One Shared Runtime
     details: Start slim with the CLI & Web Harness (:8081), then add only the apps you need — Contextual Intelligence (:8083), Crawl Manager (:8082), Coding Tools (:8084), Local Runtime, or Model Staging (:8090).
     link: /getting-started/companion-modules
     linkText: Modular companions quickstart
@@ -56,17 +56,17 @@ features:
 
 ## Start without replacing your existing harness
 
-Coding agents are a crowded space, and you shouldn't have to abandon Claude Code, Codex, OpenCode, or Antigravity just to get consistent guardrails, shared memory, or multi-machine control. Kompile acts as an **open-source, local-first control plane** you can adopt in stages:
+Coding agents are a crowded space, and you shouldn't have to abandon Claude Code, Codex, OpenCode, or Antigravity just to get consistent guardrails, shared memory, or multi-machine coordination. Kompile is an **open-source, local-first execution & reasoning workbench** you can adopt in stages:
 
 1. **Plug into the agents you already use (zero switching cost):** Attach Kompile over [MCP](/mcp/) or open your existing external CLI sessions bilaterally in the [Web Harness](/concepts/web-harness) (`kompile chat --web`). Every agent immediately shares one `.kompile/` folder for [Persistent Memory](/concepts/memory), [Enforcer](/concepts/enforcer) guardrails, [Diff Index](/coding/diff-index), fail-closed [LSP Checks](/coding/lsp), and cross-machine [Peers & Sources](/concepts/peers-and-sources).
 2. **Make smaller, cheaper, and local models dependable:** Frontier models aren't the only way to ship. Kompile gives less sophisticated and open-weight models bounded tools ([Local Code Index](/coding/code-index), [File Context](/coding/file-context), [Draft Workflow](/coding/draft-workflow)), target-aware [Compaction](/concepts/compaction), model failover, and deterministic pre-tool rules so you get consistent behavior across multiple models instead of prompt-luck.
 3. **Tackle messy real-world data with verifiable reasoning:** Where plain search and prompt-only loops fail on ambiguous records, add **[Contextual Intelligence](/getting-started/contextual-intelligence-walkthrough)** (`:8083`) and **[Crawl Manager](/getting-started/crawl-manager-walkthrough)** (`:8082`) to sort fuzzy types, run multi-hop reasoning across catalogs, invoices, PDFs, and ERPs, and inspect walkable proof traces.
 
-Read the side-by-side comparison: **[Why Kompile (vs. Paradev, OpenCode, Factory, Amp, Hermes & Vendor CLIs)](/concepts/why-kompile)**.
+*(Not an IT/SecOps MCP proxy like Obot, Mintive, or ToolHive — Kompile sits inside your agent's working loop and data layer to make models reliable, and works cleanly behind any enterprise gateway. Read the full comparison: **[Why Kompile (vs. Harnesses, Software Factories & MCP Gateways)](/concepts/why-kompile)**.)*
 
 ## Two distinct workloads — served by separate modular apps
 
-Instead of cramming a coding CLI, a diff reviewer, a document crawler, and a knowledge-graph studio into one bloated monolith, Kompile pairs **one slim control plane** with **purpose-built companion apps**:
+Instead of cramming a coding CLI, a diff reviewer, a document crawler, and a knowledge-graph studio into one bloated monolith, Kompile pairs **one slim execution harness** with **purpose-built companion apps**:
 
 ### 1. Messy Data, Ambiguous Types & Verifiable Reasoning *(Contextual Intelligence + Crawl Manager)*
 Real operational data is never clean. Across **e-commerce storefronts, marketplaces, logistics & supply chains, procurement, manufacturing BOMs, invoices & AP/AR ledgers, payment transaction streams, and any system packed with thousands of items or records** — spanning vendor spreadsheets, PIM/ERP exports, product catalogs, bank feeds, PDF invoices, compliance docs, and email threads — plain keyword or vector search breaks when **types are ambiguous, overlapping, or inconsistently named** across systems.
@@ -80,7 +80,7 @@ Kompile equips agents with a portable knowledge graph (`.kgraph`) and structured
 Read the playbook: **[Large-Scale Data Wrangling & High-Volume Catalogs](/getting-started/data-wrangling-and-logistics)**, **[SKUs, Logistics & Type Hierarchies](/getting-started/sku-catalog-type-hierarchies)**, or **[Worked Examples & Test Cases](/getting-started/worked-examples)**.
 
 ### 2. Consistent, Governed Agentic Coding *(CLI & Web Harness + Coding Tools)*
-Because Kompile already coordinates tools, memory, and execution across models, it is also a complete local-first control plane for solo developers and 24/7 software teams — running Claude, Codex, Antigravity (`agy`), GitHub Copilot, OpenCode, open-weight APIs, and local models across your own machines:
+Because Kompile already coordinates tools, memory, and execution across models, it is also a complete local-first workbench for solo developers and 24/7 software teams — running Claude, Codex, Antigravity (`agy`), GitHub Copilot, OpenCode, open-weight APIs, and local models across your own machines:
 
 - **Mechanical execution control:** [The Enforcer](/concepts/enforcer) blocks rule violations before tools run, [Edit Coordination](/concepts/edit-coordinator-message-bus) prevents concurrent workers from colliding, [Resource Policies](/resource-policies) serialize heavy builds, and [Subagent](/concepts/subagents) budgets cap concurrency and spend.
 - **Reviewable, attributable code changes:** Stage agent edits cleanly in [Draft Workflow](/coding/draft-workflow) before touching the working tree, inspect every edit by agent and model in [Diff Index](/coding/diff-index) (or the dedicated **[Coding Tools `:8084`](/getting-started/companion-modules)** diff UI), verify touched files with fail-closed [LSP Checks](/coding/lsp), and track real [Test Milestones](/coding/test-milestones).
