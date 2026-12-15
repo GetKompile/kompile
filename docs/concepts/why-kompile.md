@@ -23,6 +23,16 @@ You can adopt Kompile in stages without rewriting your workflow:
 
 ---
 
+## Vendor-switch insurance: survive quota shocks, model ping-pong & tinkering fatigue
+
+A bare coding loop is a commodity now — nobody switches harnesses for another CLI chat prompt. In practice, developers move when a concrete failure forces their hand:
+
+- **Quota crunches, silent effort changes & license cuts:** Teams routinely bounce between Claude Code, Codex, OpenCode, and open-weight APIs every few weeks as 5-hour/weekly quotas tighten, models regress, benign work trips safety flags, or corporate licenses consolidate. Kompile's plain-file [`.kompile/`](./anatomy-of-a-kompile-folder.md) layer keeps your federated memory, rules, transcripts, usage alarms, and failover ladders intact across every switch — turning a painful migration into a 10-second route change.
+- **Trying 3%-cost open-weight or local models without quality collapsing:** Moving routine work onto DeepSeek, GLM, Kimi, or local GGUF models saves a fortune — until the cheaper model drifts on noisy context, ignores `AGENTS.md`, or claims broken code passes. Kompile's mechanical guardrails (Enforcer, bounded tools, staged Drafts, fail-closed LSP, Judge) supply the discipline cheaper models lack.
+- **Engineered defaults instead of DIY extension tinkering:** Minimalist "build-your-own" harnesses are great for tinkerers, but busy engineers don't want to spend hours and tokens authoring and benchmarking custom extensions just to get reliable basics. Kompile ships battle-tested guardrails, memory injection, compaction, and peer sync out of the box while remaining configurable when you want to tune them.
+
+---
+
 ## How Kompile compares to other agent harnesses & gateways
 
 Every category of agent tool solves a different problem. Here is how Kompile relates to them honestly:
