@@ -11,8 +11,9 @@
 <h1 align="center">Kompile</h1>
 
 <p align="center">
-  <strong>The Federated Agent Runtime</strong><br />
-  Set up and govern diverse agents across machines and data systems — built for 24/7 software factories and large-scale data wrangling over messy, ambiguous data.
+  <strong>The Open-Source Agent Control Plane</strong><br />
+  Keep Claude Code, Codex, OpenCode, or local models — give them consistent guardrails, shared memory, and multi-machine control.<br />
+  Built to make smaller and multi-model fleets reliable on messy real-world data and everyday coding.
 </p>
 
 <p align="center">
@@ -25,23 +26,23 @@
 
 <p align="center">
   <a href="https://getkompile.github.io/kompile/"><strong>Get Started (Docs)</strong></a> ·
+  <a href="https://getkompile.github.io/kompile/concepts/why-kompile">Why Kompile</a> ·
+  <a href="https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics">Messy Data &amp; Catalogs</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/software-factories">24/7 Software Factories</a> ·
-  <a href="https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics">Data Wrangling &amp; Messy Catalogs</a> ·
-  <a href="https://getkompile.github.io/kompile/getting-started/worked-examples">Worked Examples</a> ·
   <a href="https://getkompile.github.io/kompile/getting-started/quickstarts">Quickstarts</a> ·
-  <a href="https://getkompile.github.io/kompile/concepts/harness">Harness Deep Dive</a> ·
+  <a href="https://getkompile.github.io/kompile/concepts/anatomy-of-a-kompile-folder">Anatomy of <code>.kompile</code></a> ·
   <a href="https://getkompile.github.io/kompile/SKILL.md">Agent Skill (<code>SKILL.md</code>)</a> ·
   <a href="https://github.com/GetKompile/kompile/releases">Releases</a>
 </p>
 
 ---
 
-## Two Workloads Kompile Is Built For
+## Why Kompile: Control Across Models, Messy Data & Modular Apps
 
-Kompile coordinates a wide variety of agents across different machines, model providers, and data systems under one governed runtime:
+You do **not** have to replace Claude Code, Codex, OpenCode, or Antigravity to use Kompile. Kompile is an **open-source, local-first control plane** — plug it into your existing agents over MCP or bidirectional Web Harness chat, add consistent guardrails for smaller and mixed models, and install only the separate companion apps you need ([Why Kompile vs. Alternatives](https://getkompile.github.io/kompile/concepts/why-kompile)):
 
-- **24/7 Software Factories (Serve a Team & Ship Faster):** Run Claude, Codex, Antigravity (`agy`), GitHub Copilot, OpenCode, open-weight APIs, and local models across developer laptops, build boxes, and shared workspaces around the clock. Built-in tools control execution ([The Enforcer](https://getkompile.github.io/kompile/concepts/enforcer), edit locks, resource lanes, subagent budgets, failover, live monitors), streamline code review (staged [Drafts](https://getkompile.github.io/kompile/coding/draft-workflow), attributable [Diff Index](https://getkompile.github.io/kompile/coding/diff-index), fail-closed [LSP Checks](https://getkompile.github.io/kompile/coding/lsp), quorum reviews, automatic [Test Milestones](https://getkompile.github.io/kompile/coding/test-milestones)), and share team skills and memories across machines. See **[24/7 Software Factories](https://getkompile.github.io/kompile/getting-started/software-factories)**.
-- **Large-Scale Data Wrangling & High-Volume Catalogs (E-Commerce, Logistics, Invoices & Transactions):** Connect agents across messy, heterogeneous data (product catalogs, merchant feeds, supplier spreadsheets, PDF invoices, payment/bank transaction ledgers, PIM/ERP exports, compliance PDFs, Slack, email) where answering questions over **ambiguous or overlapping types** breaks plain search. Kompile helps agents sort through messy types ([Schemas, Ontologies & Fuzzy Types](https://getkompile.github.io/kompile/concepts/ontologies-and-type-schemas) plus entity deduplication), run **multi-hop reasoning** across linked items, POs, invoices, settlements, and policies, and leave walkable **[Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces)** so every agent can inspect its proof chain and **show its exact references** (including conflicting evidence and missing-data gaps). See **[Data Wrangling & Messy Catalogs](https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics)** and **[Worked Examples](https://getkompile.github.io/kompile/getting-started/worked-examples)**.
+- **Messy Real-World Data & Verifiable Reasoning (*Contextual Intelligence* + *Crawl Manager*):** Connect agents across messy, heterogeneous data (product catalogs, merchant feeds, supplier spreadsheets, PDF invoices, payment ledgers, PIM/ERP exports, Slack, email) where plain search fails on **ambiguous or overlapping types**. Sort fuzzy types ([Schemas, Ontologies & Fuzzy Types](https://getkompile.github.io/kompile/concepts/ontologies-and-type-schemas)), run **multi-hop reasoning** across linked items, POs, invoices, and policies, and leave walkable **[Reasoning Traces](https://getkompile.github.io/kompile/concepts/reasoning-traces)** so every agent proves its answer with exact references. See **[Data Wrangling & Messy Catalogs](https://getkompile.github.io/kompile/getting-started/data-wrangling-and-logistics)** and **[Worked Examples](https://getkompile.github.io/kompile/getting-started/worked-examples)**.
+- **Consistent Control for Smaller & Multi-Model Coding Fleets (*CLI & Web Harness* + *Coding Tools*):** Give smaller, open-weight, local, and frontier models the same deterministic rails across laptops, build boxes, and GPU workstations — pre-tool [Enforcer](https://getkompile.github.io/kompile/concepts/enforcer) rules, edit locks, resource lanes, subagent budgets, failover, staged [Drafts](https://getkompile.github.io/kompile/coding/draft-workflow), attributable [Diff Index](https://getkompile.github.io/kompile/coding/diff-index), fail-closed [LSP Checks](https://getkompile.github.io/kompile/coding/lsp), and automatic [Test Milestones](https://getkompile.github.io/kompile/coding/test-milestones). See **[24/7 Software Factories](https://getkompile.github.io/kompile/getting-started/software-factories)**.
 
 ---
 

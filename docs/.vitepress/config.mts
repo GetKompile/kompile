@@ -7,7 +7,7 @@ export default defineConfig({
   lang: 'en-US',
   title: 'Kompile',
   description:
-    'A federated agent runtime for 24/7 software factories and large-scale data wrangling — coordinating diverse agents across systems with built-in code control, type sorting, multi-hop reasoning, and inspectable reasoning traces.',
+    'The open-source, local-first agent control plane — keep Claude Code, Codex, OpenCode, or local models while adding consistent guardrails for smaller and multi-model fleets, verifiable reasoning over messy real-world data, and separate modular apps.',
   base,
   cleanUrls: true,
   lastUpdated: true,
@@ -98,6 +98,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Quick Start', link: '/getting-started/' },
+          { text: 'Why Kompile (vs. Alternatives)', link: '/concepts/why-kompile' },
           { text: '24/7 Software Factories', link: '/getting-started/software-factories' },
           { text: 'Data Wrangling & Messy Catalogs', link: '/getting-started/data-wrangling-and-logistics' },
           { text: 'SKUs, Logistics & Type Hierarchies', link: '/getting-started/sku-catalog-type-hierarchies' },
