@@ -1180,6 +1180,63 @@
             </div>
           </details>
 
+          <details class="runtime-sizing-details" style="margin-top: 10px;"
+                   (toggle)="$any($event.target).open && refreshLocalAdapters(true)"
+                   data-testid="local-lora-adapters-details">
+            <summary class="muted small" style="cursor: pointer;">
+              <strong>Runtime Multi-LoRA Adapters</strong> —
+              {{ localAdapters.length === 0 ? 'None loaded' : localAdapters.length + ' loaded' }}
+              <span *ngIf="localAdaptersModelId"> on <code>{{ localAdaptersModelId }}</code></span>
+              · hot-load PEFT SafeTensors without restarting
+            </summary>
+            <div style="margin-top: 10px;">
+              <p class="muted small" style="margin-bottom: 8px;">
+                Hot-load HuggingFace PEFT LoRA adapters (<code>adapter_config.json</code> + <code>adapter_model.safetensors</code>)
+                onto a running local model server. Callers can target an adapter via <code>adapter_id</code> or
+                OpenAI <code>model="{{ localAdaptersModelId || 'base' }}:&lt;adapter_id&gt;"</code> syntax.
+              </p>
+              <div class="toolbar-row">
+                <mat-form-field appearance="outline" style="width: 170px;">
+                  <mat-label>Adapter ID</mat-label>
+                  <input matInput [(ngModel)]="localAdapterIdInput" placeholder="e.g. finance-v1">
+                </mat-form-field>
+                <mat-form-field appearance="outline" class="grow-field" style="min-width: 240px;">
+                  <mat-label>PEFT Adapter Directory</mat-label>
+                  <input matInput [(ngModel)]="localAdapterPathInput" placeholder="/path/to/peft-adapter-dir">
+                </mat-form-field>
+                <button mat-flat-button color="primary" type="button" (click)="loadLocalAdapter()"
+                        [disabled]="localAdaptersBusy || !localAdapterIdInput.trim() || !localAdapterPathInput.trim()"
+                        data-testid="load-local-adapter-btn">
+                  {{ localAdaptersBusy ? 'Loading…' : 'Hot-Load' }}
+                </button>
+                <button mat-stroked-button type="button" (click)="refreshLocalAdapters(false)"
+                        [disabled]="localAdaptersBusy">
+                  Refresh
+                </button>
+              </div>
+              <div *ngIf="!localAdaptersRunning && localAdaptersMessage" class="muted small" style="margin-top: 6px;">
+                {{ localAdaptersMessage }}
+              </div>
+              <div *ngIf="localAdapters.length > 0" style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px;">
+                <div *ngFor="let ad of localAdapters" class="row-title"
+                     style="justify-content: space-between; padding: 6px 10px; border: 1px solid rgba(128,128,128,0.22); border-radius: 4px;">
+                  <span class="small">
+                    <strong>{{ ad.adapterId }}</strong>
+                    · rank {{ ad.rank }} · alpha {{ ad.alpha }}
+                    <span *ngIf="ad.projectionTargets?.length"> · {{ ad.projectionTargets?.length }} layer target(s)</span>
+                    <span *ngIf="ad.hasLmHead"> · lm_head</span>
+                  </span>
+                  <button mat-stroked-button color="warn" type="button"
+                          (click)="unloadLocalAdapter(ad.adapterId)"
+                          [disabled]="localAdaptersBusy"
+                          style="min-width: auto; line-height: 24px; height: 24px; padding: 0 8px; font-size: 12px;">
+                    Unload
+                  </button>
+                </div>
+              </div>
+            </div>
+          </details>
+
           <details #localDiagDetails class="runtime-sizing-details" style="margin-top: 10px;"
                    [open]="localDiagDetailsOpen" (toggle)="onLocalDiagDetailsToggle($event)"
                    data-testid="local-diagnostics-details">

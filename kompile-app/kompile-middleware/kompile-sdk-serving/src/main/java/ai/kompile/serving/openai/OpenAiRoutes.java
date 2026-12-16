@@ -298,6 +298,10 @@ public class OpenAiRoutes {
                 sendError(ctx, 400, "prompt field is required");
                 return;
             }
+            if (Boolean.TRUE.equals(request.getStream())) {
+                handleStreamingLegacyCompletion(ctx, request);
+                return;
+            }
             ctx.vertx().executeBlocking(promise -> {
                 try {
                     promise.complete(modelBridge.generateCompletion(request, defaultConfig));
@@ -331,6 +335,53 @@ public class OpenAiRoutes {
             log.error("Error handling completion request", e);
             sendError(ctx, 400, "Invalid completion request: " + e.getMessage());
         }
+    }
+
+    private void handleStreamingLegacyCompletion(RoutingContext ctx, CompletionRequest request) {
+        HttpServerResponse response = ctx.response();
+        response.putHeader("Content-Type", "text/event-stream");
+        response.putHeader("Cache-Control", "no-cache");
+        response.putHeader("Connection", "keep-alive");
+        response.setChunked(true);
+
+        AtomicBoolean clientCancelled = new AtomicBoolean(false);
+        response.closeHandler(v -> clientCancelled.set(true));
+        response.exceptionHandler(err -> clientCancelled.set(true));
+
+        ctx.vertx().executeBlocking(promise -> {
+            try {
+                modelBridge.generateCompletionStreaming(request, defaultConfig,
+                        chunk -> {
+                            if (clientCancelled.get() || response.closed() || response.ended()) {
+                                clientCancelled.set(true);
+                                return;
+                            }
+                            try {
+                                response.write("data: " + objectMapper.writeValueAsString(chunk) + "\n\n");
+                            } catch (Exception e) {
+                                clientCancelled.set(true);
+                                log.error("Failed to serialize completion chunk", e);
+                            }
+                        },
+                        () -> {
+                            if (!clientCancelled.get() && !response.closed() && !response.ended()) {
+                                response.write("data: [DONE]\n\n");
+                                response.end();
+                            }
+                        },
+                        clientCancelled);
+                promise.complete();
+            } catch (Exception e) {
+                promise.fail(e);
+            }
+        }, false, ar -> {
+            if (ar.failed()) {
+                log.error("Streaming legacy completion failed", ar.cause());
+                if (!response.ended() && !response.closed()) {
+                    response.end();
+                }
+            }
+        });
     }
 
     private void handleEmbeddings(RoutingContext ctx) {

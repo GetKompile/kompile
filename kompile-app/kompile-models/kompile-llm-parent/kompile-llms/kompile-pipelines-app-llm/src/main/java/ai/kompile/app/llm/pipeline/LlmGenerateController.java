@@ -21,6 +21,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
 import org.eclipse.deeplearning4j.llm.generation.constraint.JsonObjectConstraint;
+import org.eclipse.deeplearning4j.llm.generation.constraint.JsonSchemaConstraint;
 import org.eclipse.deeplearning4j.llm.generation.constraint.TextConstraint;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -438,10 +439,31 @@ public class LlmGenerateController {
         }
         String adapterId = optionalString(request, "adapterId", "adapter_id", "loraAdapter");
         TextConstraint constraint = null;
-        String responseFormat = optionalString(request, "responseFormat", "response_format");
-        if (responseFormat != null
-                && (responseFormat.equalsIgnoreCase("json_object") || responseFormat.equalsIgnoreCase("json_schema"))) {
-            constraint = new JsonObjectConstraint();
+        Object rawJsonSchema = request.get("jsonSchema") != null ? request.get("jsonSchema") : request.get("json_schema");
+        Object rawRespFmt = request.get("responseFormat") != null ? request.get("responseFormat") : request.get("response_format");
+        if (rawRespFmt instanceof Map<?, ?> fmtMap) {
+            Object nestedSchema = fmtMap.get("json_schema") != null ? fmtMap.get("json_schema") : fmtMap.get("jsonSchema");
+            if (nestedSchema instanceof Map<?, ?> schemaMap && !schemaMap.isEmpty()) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> typed = (Map<String, Object>) schemaMap;
+                constraint = new JsonSchemaConstraint(typed);
+            } else {
+                Object fmtType = fmtMap.get("type");
+                String typeStr = fmtType != null ? String.valueOf(fmtType) : "";
+                if ("json_object".equalsIgnoreCase(typeStr) || "json_schema".equalsIgnoreCase(typeStr)) {
+                    constraint = new JsonObjectConstraint();
+                }
+            }
+        } else if (rawJsonSchema instanceof Map<?, ?> schemaMap && !schemaMap.isEmpty()) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> typed = (Map<String, Object>) schemaMap;
+            constraint = new JsonSchemaConstraint(typed);
+        } else {
+            String responseFormat = optionalString(request, "responseFormat", "response_format");
+            if (responseFormat != null
+                    && (responseFormat.equalsIgnoreCase("json_object") || responseFormat.equalsIgnoreCase("json_schema"))) {
+                constraint = new JsonObjectConstraint();
+            }
         }
         if (priority == null && resolvedDeadline == 0L && adapterId == null && constraint == null) {
             return BatchRequestOptions.DEFAULT;

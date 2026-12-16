@@ -132,6 +132,18 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For config: emit in-graph per-layer Q/K/V runtime LoRA hooks in paged decode graph (on | off | auto).")
     private String runtimeLoraHooks;
 
+    @CommandLine.Option(names = "--adapter-id",
+            description = "For adapters: runtime LoRA adapter identifier to hot-load.")
+    private String adapterId;
+
+    @CommandLine.Option(names = "--adapter-path",
+            description = "For adapters: path to PEFT SafeTensors LoRA adapter directory.")
+    private String adapterPath;
+
+    @CommandLine.Option(names = "--unload-adapter",
+            description = "For adapters: runtime LoRA adapter identifier to hot-unload.")
+    private String unloadAdapterId;
+
     @CommandLine.Option(names = "--reset",
             description = "For config/diagnostics: reset overrides back to defaults.")
     private boolean resetConfig;
@@ -210,6 +222,7 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 }
                 case "config", "sizing" -> handleConfig(home);
                 case "diagnostics", "diag" -> handleDiagnostics(home);
+                case "adapters", "lora" -> handleAdapters(home);
                 case "restart" -> LocalModelManagerService.restartServers(home, installRoot, target, timeoutSeconds);
                 case "stop" -> {
                     if (target == null || target.isBlank()) {
@@ -371,6 +384,22 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 + (recycled > 0 ? " (recycled " + recycled + " running server(s))." : ".")
                 : "Local runtime sizing (" + scope + "): " + updated.resolveForModel(modelTarget).signature()));
         return out;
+    }
+
+    private ObjectNode handleAdapters(Path home) throws Exception {
+        String modelTarget = (target == null || target.isBlank() || "global".equalsIgnoreCase(target.trim()))
+                ? null : target.trim();
+        if (unloadAdapterId != null && !unloadAdapterId.isBlank()) {
+            return LocalModelManagerService.unloadRuntimeAdapter(home, modelTarget, unloadAdapterId.trim());
+        }
+        if ((adapterId != null && !adapterId.isBlank()) || (adapterPath != null && !adapterPath.isBlank())) {
+            if (adapterId == null || adapterId.isBlank() || adapterPath == null || adapterPath.isBlank()) {
+                throw new IllegalArgumentException(
+                        "Usage: kompile local-models adapters [model-id] --adapter-id <id> --adapter-path <dir>");
+            }
+            return LocalModelManagerService.loadRuntimeAdapter(home, modelTarget, adapterId.trim(), adapterPath.trim());
+        }
+        return LocalModelManagerService.listRuntimeAdapters(home, modelTarget);
     }
 
     private ObjectNode handleDiagnostics(Path home) throws Exception {

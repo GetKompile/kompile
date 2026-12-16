@@ -278,6 +278,27 @@ class ModelBridgeContinuousBatchTest {
             assertEquals("explicit-lora", bridge.resolveAdapterId("explicit-lora", "test-model:finance-lora"));
             assertNull(bridge.resolveAdapterId(null, "test-model"));
             assertNull(bridge.resolveAdapterId(null, "other-model:unregistered-tag"));
+
+            // 6. Streaming legacy POST /v1/completions emits incremental text chunks + final finish_reason
+            doAnswer(inv -> {
+                @SuppressWarnings("unchecked")
+                Consumer<String> cb = (Consumer<String>) inv.getArgument(2);
+                cb.accept("Hello ");
+                cb.accept("world!");
+                return null;
+            }).when(pipeline).generateStream(anyString(), anyInt(), any());
+            List<CompletionResponse> streamCmplChunks = new CopyOnWriteArrayList<>();
+            AtomicBoolean streamCmplDone = new AtomicBoolean(false);
+            bridge.generateCompletionStreaming(
+                    CompletionRequest.builder().prompt("hi").maxTokens(4).stream(true).build(),
+                    defaults, streamCmplChunks::add, () -> streamCmplDone.set(true), new AtomicBoolean(false));
+            assertTrue(streamCmplDone.get());
+            assertTrue(streamCmplChunks.size() >= 2);
+            String joined = streamCmplChunks.stream()
+                    .map(c -> c.getChoices().get(0).getText())
+                    .reduce("", String::concat);
+            assertEquals("Hello world!", joined);
+            assertEquals("stop", streamCmplChunks.get(streamCmplChunks.size() - 1).getChoices().get(0).getFinishReason());
         }
     }
 }

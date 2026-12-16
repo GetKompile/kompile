@@ -818,6 +818,39 @@ public class HarnessSourcesWebService {
         return trimmed;
     }
 
+    public ObjectNode listLocalModelAdapters(String modelId) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "adapters"));
+        if (modelId != null && !modelId.isBlank()) {
+            args.add(cleanValue(modelId, "modelId"));
+        }
+        args.add("--json");
+        return runJson(args);
+    }
+
+    public ObjectNode loadLocalModelAdapter(String modelId, String adapterId, String path) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "adapters"));
+        if (modelId != null && !modelId.isBlank()) {
+            args.add(cleanValue(modelId, "modelId"));
+        }
+        args.add("--adapter-id");
+        args.add(cleanValue(adapterId, "adapterId"));
+        args.add("--adapter-path");
+        args.add(cleanValue(path, "path"));
+        args.add("--json");
+        return runJson(args);
+    }
+
+    public ObjectNode unloadLocalModelAdapter(String modelId, String adapterId) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "adapters"));
+        if (modelId != null && !modelId.isBlank()) {
+            args.add(cleanValue(modelId, "modelId"));
+        }
+        args.add("--unload-adapter");
+        args.add(cleanValue(adapterId, "adapterId"));
+        args.add("--json");
+        return runJson(args);
+    }
+
     public ObjectNode getLocalModelDiagnostics() throws IOException {
         return runJson(List.of("local-models", "diagnostics", "--json"));
     }

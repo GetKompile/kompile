@@ -512,6 +512,26 @@ export interface LocalModelDiagnosticsState {
   anyEnabled?: boolean;
 }
 
+export interface LocalModelAdapterDescriptor {
+  adapterId: string;
+  rank: number;
+  alpha: number;
+  hasLmHead?: boolean;
+  hasLogits?: boolean;
+  projectionTargets?: string[];
+}
+
+export interface LocalModelAdaptersResponse {
+  ok: boolean;
+  running: boolean;
+  modelId?: string;
+  baseUrl?: string;
+  count: number;
+  adapters: LocalModelAdapterDescriptor[];
+  message?: string;
+  error?: string;
+}
+
 export interface LocalModelDiagnosticsLogRef {
   label: string;
   logId: string;
@@ -785,6 +805,23 @@ export class HarnessSourcesService {
     reset?: boolean;
   }): Observable<any> {
     return this.http.post(`${this.base}/local-models/config`, body);
+  }
+
+  getLocalModelAdapters(modelId?: string, silent = false): Observable<LocalModelAdaptersResponse> {
+    const q = modelId ? `?modelId=${encodeURIComponent(modelId)}` : '';
+    return this.http.get<LocalModelAdaptersResponse>(
+      `${this.base}/local-models/adapters${q}`,
+      this.opts(silent)
+    );
+  }
+
+  loadLocalModelAdapter(body: { modelId?: string; adapterId: string; path: string }): Observable<any> {
+    return this.http.post(`${this.base}/local-models/adapters`, body);
+  }
+
+  unloadLocalModelAdapter(adapterId: string, modelId?: string): Observable<any> {
+    const q = modelId ? `?modelId=${encodeURIComponent(modelId)}` : '';
+    return this.http.delete(`${this.base}/local-models/adapters/${encodeURIComponent(adapterId)}${q}`);
   }
 
   getLocalModelsDiagnostics(silent = false): Observable<LocalModelDiagnosticsResponse> {

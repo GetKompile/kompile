@@ -17,6 +17,7 @@ import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
 import org.eclipse.deeplearning4j.llm.generation.batch.MultiLoraAdapterRegistry;
 import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
 import org.eclipse.deeplearning4j.llm.generation.constraint.JsonObjectConstraint;
+import org.eclipse.deeplearning4j.llm.generation.constraint.JsonSchemaConstraint;
 import org.eclipse.deeplearning4j.llm.generation.constraint.TextConstraint;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
@@ -312,6 +313,130 @@ public class ModelBridge implements AutoCloseable {
                         .totalTokens(promptTokens + completionTokens)
                         .build())
                 .build();
+    }
+
+    /**
+     * Streaming OpenAI-compatible {@code POST /v1/completions} SSE support with per-request
+     * stop-sequence filtering, colon {@code model:adapter} routing, and disconnect cancellation.
+     */
+    public void generateCompletionStreaming(
+            CompletionRequest request,
+            SamplingConfig defaults,
+            Consumer<CompletionResponse> chunkCallback,
+            Runnable doneCallback,
+            AtomicBoolean clientCancelled) {
+        List<String> prompts = extractStringList(request.getPrompt());
+        if (prompts.isEmpty()) {
+            throw new IllegalArgumentException("prompt must not be empty");
+        }
+        AtomicBoolean cancelFlag = clientCancelled != null ? clientCancelled : new AtomicBoolean(false);
+        String prompt = prompts.get(0);
+        String model = request.getModel() != null ? request.getModel() : modelId;
+        String completionId = "cmpl-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
+        long created = System.currentTimeMillis() / 1000;
+
+        SamplingConfig base = defaults != null ? defaults : SamplingConfig.defaultConfig();
+        double temp = request.getTemperature() != null ? request.getTemperature() : base.getTemperature();
+        boolean doSample = request.getTemperature() != null ? temp > 0.0 : base.isDoSample() && temp > 0.0;
+        int maxTokens = request.getMaxTokens() != null ? request.getMaxTokens() : base.getMaxNewTokens();
+        SamplingConfig sampling = base.toBuilder()
+                .temperature(temp)
+                .doSample(doSample)
+                .topP(request.getTopP() != null ? request.getTopP() : base.getTopP())
+                .maxNewTokens(maxTokens)
+                .seed(request.getSeed() != null ? request.getSeed() : base.getSeed())
+                .frequencyPenalty(request.getFrequencyPenalty() != null
+                        ? request.getFrequencyPenalty() : base.getFrequencyPenalty())
+                .presencePenalty(request.getPresencePenalty() != null
+                        ? request.getPresencePenalty() : base.getPresencePenalty())
+                .build();
+
+        String resolvedAdapterId = resolveAdapterId(request.getAdapterId(), request.getModel());
+        List<String> stops = request.getStop() != null ? request.getStop() : Collections.emptyList();
+        BatchRequestOptions batchOptions = BatchRequestOptions.builder()
+                .priority(request.getPriority() != null ? request.getPriority() : 0)
+                .deadlineEpochMs(request.getTimeoutMs() != null && request.getTimeoutMs() > 0L
+                        ? System.currentTimeMillis() + request.getTimeoutMs() : 0L)
+                .adapterId(resolvedAdapterId)
+                .stopSequences(stops)
+                .logitBias(parseLogitBias(request.getLogitBias()))
+                .build();
+
+        StreamingStopFilter stopFilter = new StreamingStopFilter(stops);
+        Consumer<String> emitSafe = token -> {
+            if (cancelFlag.get() || stopFilter.isStopped()) {
+                return;
+            }
+            String safe = stopFilter.push(token);
+            if (!safe.isEmpty()) {
+                chunkCallback.accept(CompletionResponse.builder()
+                        .id(completionId)
+                        .object("text_completion")
+                        .created(created)
+                        .model(model)
+                        .choices(Collections.singletonList(CompletionResponse.Choice.builder()
+                                .index(0)
+                                .text(safe)
+                                .finishReason(null)
+                                .build()))
+                        .build());
+            }
+        };
+
+        String finishReason = "stop";
+        if (batchEngine != null) {
+            GenerationResult res = submitToBatchEngine(
+                    prompt, maxTokens, sampling, batchOptions, emitSafe, cancelFlag);
+            finishReason = mapFinishReason(res.getFinishReason());
+        } else {
+            synchronized (singleStreamLock) {
+                SamplingConfig prev = pipeline.getSamplingConfig();
+                pipeline.setSamplingConfig(sampling);
+                try {
+                    pipeline.generateStream(prompt, maxTokens, token -> {
+                        if (cancelFlag.get() || stopFilter.isStopped()) {
+                            pipeline.cancelActiveGeneration();
+                            return;
+                        }
+                        emitSafe.accept(token);
+                        if (stopFilter.isStopped()) {
+                            pipeline.cancelActiveGeneration();
+                        }
+                    });
+                } finally {
+                    pipeline.setSamplingConfig(prev);
+                }
+            }
+        }
+
+        if (!cancelFlag.get()) {
+            String trailing = stopFilter.flush();
+            if (!trailing.isEmpty()) {
+                chunkCallback.accept(CompletionResponse.builder()
+                        .id(completionId)
+                        .object("text_completion")
+                        .created(created)
+                        .model(model)
+                        .choices(Collections.singletonList(CompletionResponse.Choice.builder()
+                                .index(0)
+                                .text(trailing)
+                                .finishReason(null)
+                                .build()))
+                        .build());
+            }
+            chunkCallback.accept(CompletionResponse.builder()
+                    .id(completionId)
+                    .object("text_completion")
+                    .created(created)
+                    .model(model)
+                    .choices(Collections.singletonList(CompletionResponse.Choice.builder()
+                            .index(0)
+                            .text("")
+                            .finishReason(finishReason)
+                            .build()))
+                    .build());
+            doneCallback.run();
+        }
     }
 
     /**
@@ -641,7 +766,11 @@ public class ModelBridge implements AutoCloseable {
         TextConstraint constraint = null;
         if (request.getResponseFormat() != null && request.getResponseFormat().getType() != null) {
             String fmt = request.getResponseFormat().getType();
-            if ("json_object".equalsIgnoreCase(fmt) || "json_schema".equalsIgnoreCase(fmt)) {
+            if ("json_schema".equalsIgnoreCase(fmt)
+                    && request.getResponseFormat().getJsonSchema() != null
+                    && !request.getResponseFormat().getJsonSchema().isEmpty()) {
+                constraint = new JsonSchemaConstraint(request.getResponseFormat().getJsonSchema());
+            } else if ("json_object".equalsIgnoreCase(fmt) || "json_schema".equalsIgnoreCase(fmt)) {
                 constraint = new JsonObjectConstraint();
             }
         }
@@ -986,6 +1115,8 @@ public class ModelBridge implements AutoCloseable {
                     + "kompile_openai_continuous_batching{model=\"" + label + "\"} 0\n";
         }
         ContinuousBatchEngine.EngineStats stats = batchEngine.getStats();
+        MultiLoraAdapterRegistry adapterReg = batchEngine.getAdapterRegistry();
+        int registeredAdapters = adapterReg == null ? 0 : adapterReg.size();
         return "# HELP kompile_openai_active_streams Active concurrent streams\n"
                 + "# TYPE kompile_openai_active_streams gauge\n"
                 + "kompile_openai_active_streams{model=\"" + label + "\"} "
@@ -998,6 +1129,34 @@ public class ModelBridge implements AutoCloseable {
                 + "# TYPE kompile_openai_kv_pool_utilization gauge\n"
                 + "kompile_openai_kv_pool_utilization{model=\"" + label + "\"} "
                 + batchEngine.getKvPoolUtilization() + "\n"
+                + "# HELP kompile_openai_active_kv_memory_bytes Active paged KV block memory footprint in bytes\n"
+                + "# TYPE kompile_openai_active_kv_memory_bytes gauge\n"
+                + "kompile_openai_active_kv_memory_bytes{model=\"" + label + "\"} "
+                + batchEngine.getActiveKvMemoryBytes() + "\n"
+                + "# HELP kompile_openai_kv_compression_ratio Effective active KV compression ratio vs FP16/FP32\n"
+                + "# TYPE kompile_openai_kv_compression_ratio gauge\n"
+                + "kompile_openai_kv_compression_ratio{model=\"" + label + "\"} "
+                + batchEngine.getKvMemoryCompressionRatio() + "\n"
+                + "# HELP kompile_openai_co_batched_steps_total Co-batched ragged prefill+decode steps\n"
+                + "# TYPE kompile_openai_co_batched_steps_total counter\n"
+                + "kompile_openai_co_batched_steps_total{model=\"" + label + "\"} "
+                + stats.getCoBatchedSteps() + "\n"
+                + "# HELP kompile_openai_adapter_routed_tokens_total Tokens decoded through runtime LoRA adapters\n"
+                + "# TYPE kompile_openai_adapter_routed_tokens_total counter\n"
+                + "kompile_openai_adapter_routed_tokens_total{model=\"" + label + "\"} "
+                + stats.getAdapterRoutedTokens() + "\n"
+                + "# HELP kompile_openai_registered_adapters Currently loaded runtime LoRA adapters\n"
+                + "# TYPE kompile_openai_registered_adapters gauge\n"
+                + "kompile_openai_registered_adapters{model=\"" + label + "\"} "
+                + registeredAdapters + "\n"
+                + "# HELP kompile_openai_speculative_tokens_accepted_total Speculative draft tokens accepted\n"
+                + "# TYPE kompile_openai_speculative_tokens_accepted_total counter\n"
+                + "kompile_openai_speculative_tokens_accepted_total{model=\"" + label + "\"} "
+                + stats.getSpeculativeTokensAccepted() + "\n"
+                + "# HELP kompile_openai_preemptions_total KV-pressure preemptions executed\n"
+                + "# TYPE kompile_openai_preemptions_total counter\n"
+                + "kompile_openai_preemptions_total{model=\"" + label + "\"} "
+                + stats.getPreemptionsExecuted() + "\n"
                 + "# HELP kompile_openai_ttft_ms Time-to-first-token latency quantiles in ms\n"
                 + "# TYPE kompile_openai_ttft_ms summary\n"
                 + "kompile_openai_ttft_ms{model=\"" + label + "\",quantile=\"0.5\"} " + stats.getTtftP50Ms() + "\n"

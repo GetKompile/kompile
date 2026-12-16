@@ -27,11 +27,13 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -1327,6 +1329,151 @@ public final class LocalModelManagerService {
                 if (Files.isRegularFile(p)) {
                     return p;
                 }
+            }
+        }
+        return null;
+    }
+
+    /** List hot-loaded runtime LoRA adapters on a running local model server (or first running server). */
+    public static ObjectNode listRuntimeAdapters(Path kompileHome, String modelId) throws IOException {
+        RunningServer server = resolveRunningServer(kompileHome, modelId);
+        ObjectNode out = MAPPER.createObjectNode();
+        if (server == null) {
+            out.put("ok", true);
+            out.put("running", false);
+            out.put("count", 0);
+            out.putArray("adapters");
+            out.put("message", "No running local model server found"
+                    + (modelId != null && !modelId.isBlank() ? " for '" + modelId + "'" : ""));
+            return out;
+        }
+        String url = stripTrailingSlash(server.baseUrl()) + "/api/llm/adapters";
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(10))
+                .GET()
+                .build();
+        try {
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            JsonNode parsed = resp.body() != null && !resp.body().isBlank() ? MAPPER.readTree(resp.body()) : null;
+            out.put("ok", resp.statusCode() >= 200 && resp.statusCode() < 300);
+            out.put("running", true);
+            out.put("modelId", server.modelId());
+            out.put("baseUrl", server.baseUrl());
+            if (parsed != null && parsed.has("adapters") && parsed.get("adapters").isArray()) {
+                out.set("adapters", parsed.get("adapters"));
+                out.put("count", parsed.get("adapters").size());
+            } else {
+                out.putArray("adapters");
+                out.put("count", 0);
+            }
+            if (parsed != null && parsed.has("error")) {
+                out.put("error", parsed.path("error").asText());
+            }
+            return out;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted querying runtime adapters on " + url, e);
+        }
+    }
+
+    /** Hot-load a PEFT SafeTensors LoRA adapter directory onto a running local model server without restart. */
+    public static ObjectNode loadRuntimeAdapter(
+            Path kompileHome, String modelId, String adapterId, String adapterPath) throws IOException {
+        if (adapterId == null || adapterId.isBlank() || adapterPath == null || adapterPath.isBlank()) {
+            throw new IllegalArgumentException("adapterId and path are required");
+        }
+        RunningServer server = resolveRunningServer(kompileHome, modelId);
+        if (server == null) {
+            throw new IllegalStateException("No running local model server found"
+                    + (modelId != null && !modelId.isBlank() ? " for '" + modelId + "'" : ""));
+        }
+        String url = stripTrailingSlash(server.baseUrl()) + "/api/llm/adapters";
+        ObjectNode payload = MAPPER.createObjectNode();
+        payload.put("adapterId", adapterId.trim());
+        payload.put("path", adapterPath.trim());
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(30))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(payload)))
+                .build();
+        try {
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            JsonNode parsed = resp.body() != null && !resp.body().isBlank() ? MAPPER.readTree(resp.body()) : null;
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                String err = parsed != null && parsed.has("error")
+                        ? parsed.path("error").asText() : ("HTTP " + resp.statusCode());
+                throw new IOException("Failed to load adapter '" + adapterId + "': " + err);
+            }
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("ok", true);
+            out.put("modelId", server.modelId());
+            out.put("baseUrl", server.baseUrl());
+            if (parsed != null && parsed.isObject()) {
+                out.setAll((ObjectNode) parsed);
+            }
+            out.put("message", "Loaded runtime LoRA adapter '" + adapterId.trim() + "' on " + server.modelId());
+            return out;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted loading runtime adapter on " + url, e);
+        }
+    }
+
+    /** Hot-unload and close a registered runtime LoRA adapter on a running local model server. */
+    public static ObjectNode unloadRuntimeAdapter(
+            Path kompileHome, String modelId, String adapterId) throws IOException {
+        if (adapterId == null || adapterId.isBlank()) {
+            throw new IllegalArgumentException("adapterId is required");
+        }
+        RunningServer server = resolveRunningServer(kompileHome, modelId);
+        if (server == null) {
+            throw new IllegalStateException("No running local model server found"
+                    + (modelId != null && !modelId.isBlank() ? " for '" + modelId + "'" : ""));
+        }
+        String encoded = URLEncoder.encode(adapterId.trim(), StandardCharsets.UTF_8);
+        String url = stripTrailingSlash(server.baseUrl()) + "/api/llm/adapters/" + encoded;
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(15))
+                .DELETE()
+                .build();
+        try {
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            JsonNode parsed = resp.body() != null && !resp.body().isBlank() ? MAPPER.readTree(resp.body()) : null;
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                String err = parsed != null && parsed.has("error")
+                        ? parsed.path("error").asText() : ("HTTP " + resp.statusCode());
+                throw new IOException("Failed to unload adapter '" + adapterId + "': " + err);
+            }
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("ok", true);
+            out.put("modelId", server.modelId());
+            out.put("adapterId", adapterId.trim());
+            out.put("removed", parsed != null && parsed.path("removed").asBoolean(true));
+            out.put("message", "Unloaded runtime LoRA adapter '" + adapterId.trim() + "' from " + server.modelId());
+            return out;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted unloading runtime adapter on " + url, e);
+        }
+    }
+
+    private static RunningServer resolveRunningServer(Path kompileHome, String modelId) {
+        List<RunningServer> servers = activeRunningServers(kompileHome);
+        if (servers.isEmpty()) {
+            return null;
+        }
+        if (modelId == null || modelId.isBlank()) {
+            return servers.get(0);
+        }
+        String needle = modelId.trim();
+        for (RunningServer srv : servers) {
+            if (needle.equalsIgnoreCase(srv.modelId())) {
+                return srv;
+            }
+        }
+        for (RunningServer srv : servers) {
+            if (srv.modelId() != null && srv.modelId().toLowerCase(Locale.ROOT).endsWith("/" + needle.toLowerCase(Locale.ROOT))) {
+                return srv;
             }
         }
         return null;

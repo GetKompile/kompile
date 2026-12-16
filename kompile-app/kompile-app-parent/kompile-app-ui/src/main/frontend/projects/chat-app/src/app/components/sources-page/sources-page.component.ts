@@ -35,6 +35,7 @@ import {
   HarnessSourceEntry,
   HarnessSourcesService,
   HuggingFaceModelEntry,
+  LocalModelAdapterDescriptor,
   LocalModelDiagnosticsLogRef,
   LocalModelDiagnosticsResponse,
   LocalModelEntry,
@@ -247,6 +248,13 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localRuntimeAsyncDetokInput = 'auto';
   localRuntimeLoraHooksInput = 'auto';
   localRuntimeSaving = false;
+  localAdapters: LocalModelAdapterDescriptor[] = [];
+  localAdaptersModelId = '';
+  localAdaptersRunning = false;
+  localAdaptersMessage = '';
+  localAdaptersBusy = false;
+  localAdapterIdInput = '';
+  localAdapterPathInput = '';
   localDiagDspInput = '';
   localDiagDspLevel = 'full';
   localDiagServingLogLevel = 'WARN';
@@ -1526,6 +1534,63 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
           this.refreshLocalModels(true);
         },
         error: err => this.error = this.errMsg(err, 'Could not update local runtime sizing.')
+      });
+  }
+
+  refreshLocalAdapters(silent = false): void {
+    const modelId = this.localRuntimeConfigModel.trim() || undefined;
+    this.api.getLocalModelAdapters(modelId, silent).subscribe({
+      next: res => {
+        this.localAdapters = res.adapters || [];
+        this.localAdaptersRunning = !!res.running;
+        this.localAdaptersModelId = res.modelId || '';
+        this.localAdaptersMessage = res.message || res.error || '';
+      },
+      error: err => {
+        if (!silent) {
+          this.error = this.errMsg(err, 'Could not query runtime LoRA adapters.');
+        }
+      }
+    });
+  }
+
+  loadLocalAdapter(): void {
+    const adapterId = this.localAdapterIdInput.trim();
+    const path = this.localAdapterPathInput.trim();
+    if (!adapterId || !path) {
+      return;
+    }
+    this.localAdaptersBusy = true;
+    this.error = '';
+    const modelId = this.localRuntimeConfigModel.trim() || undefined;
+    this.api.loadLocalModelAdapter({ modelId, adapterId, path })
+      .pipe(finalize(() => this.localAdaptersBusy = false))
+      .subscribe({
+        next: res => {
+          this.notify(res.message || `Loaded LoRA adapter '${adapterId}'`);
+          this.localAdapterIdInput = '';
+          this.localAdapterPathInput = '';
+          this.refreshLocalAdapters(true);
+        },
+        error: err => this.error = this.errMsg(err, `Could not load LoRA adapter '${adapterId}'.`)
+      });
+  }
+
+  unloadLocalAdapter(adapterId: string): void {
+    if (!adapterId) {
+      return;
+    }
+    this.localAdaptersBusy = true;
+    this.error = '';
+    const modelId = this.localRuntimeConfigModel.trim() || undefined;
+    this.api.unloadLocalModelAdapter(adapterId, modelId)
+      .pipe(finalize(() => this.localAdaptersBusy = false))
+      .subscribe({
+        next: res => {
+          this.notify(res.message || `Unloaded LoRA adapter '${adapterId}'`);
+          this.refreshLocalAdapters(true);
+        },
+        error: err => this.error = this.errMsg(err, `Could not unload LoRA adapter '${adapterId}'.`)
       });
   }
 

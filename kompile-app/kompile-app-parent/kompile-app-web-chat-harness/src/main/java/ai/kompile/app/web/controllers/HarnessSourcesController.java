@@ -473,6 +473,25 @@ public class HarnessSourcesController {
                 req.enableAsyncDetokenization(), req.enableRuntimeLoraHooks()));
     }
 
+    public record LocalModelAdapterLoadRequest(String modelId, String adapterId, String path) {}
+
+    @GetMapping("/local-models/adapters")
+    public ObjectNode listLocalModelAdapters(@RequestParam(required = false) String modelId) {
+        return invoke(() -> service.listLocalModelAdapters(modelId));
+    }
+
+    @PostMapping("/local-models/adapters")
+    public ObjectNode loadLocalModelAdapter(@RequestBody LocalModelAdapterLoadRequest req) {
+        if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
+        return invoke(() -> service.loadLocalModelAdapter(req.modelId(), req.adapterId(), req.path()));
+    }
+
+    @DeleteMapping("/local-models/adapters/{adapterId}")
+    public ObjectNode unloadLocalModelAdapter(@PathVariable("adapterId") String adapterId,
+                                              @RequestParam(required = false) String modelId) {
+        return invoke(() -> service.unloadLocalModelAdapter(modelId, adapterId));
+    }
+
     @GetMapping("/local-models/diagnostics")
     public ObjectNode localModelsDiagnostics() {
         return invoke(service::getLocalModelDiagnostics);
