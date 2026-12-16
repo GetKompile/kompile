@@ -78,7 +78,7 @@ Every Kompile agent uses **`resolve_model`** (`action=providers|families|models`
 The audience quickstarts above run purely on the slim `cli-harness` with zero server setup. Add optional companions on demand — without installing the full server:
 
 - **[Modular Companion Apps Quickstart](./companion-modules.md)** — add **Contextual Intelligence** (`:8083` — Graph Explorer, Fact Sheets, GraphRAG QA, OWL RL entailment, extraction controls), **Crawl Manager** (`:8082`), **Model Staging** (`:8090`), **Pipeline Serving**, or **`local-runtime`** individually via `kompile install <component>`
-- **[Quick Start Scenarios](./README.md)** — progressive walkthrough from solo coding to folder-local `.kgraph` reasoning and peer sync
+- **[Quick Start Scenarios](/getting-started/)** — progressive walkthrough from solo coding to folder-local `.kgraph` reasoning and peer sync
 
 ## Go deeper after your first session
 
@@ -86,4 +86,4 @@ The audience quickstarts above run purely on the slim `cli-harness` with zero se
 - [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md) — import sessions from 11 external CLIs/IDEs (`claude-code`, `codex`, `agy`, `opencode`, `cursor`, `aider`, `cline`, `continue`, …), resume across vendors with target-aware compaction, and batch-recover windows with `kompile resume-all`
 - [Why Kompile Is Opinionated](../concepts/opinionated-harness.md) — how the harness layers the [Enforcer](../concepts/enforcer.md), [Judge](../concepts/judge.md), [Subagents](../concepts/subagents.md), [Auditing](../concepts/auditing.md), and [Cost & Quota Estimation](../concepts/cost-estimation.md)
 - [Slash Commands (`/`)](../cli/slash-commands.md) and [Interactive Workflows](../cli/workflows.md)
-- [MCP Integration](../mcp/README.md) and [MCP Tool Reference](../mcp/tools.md)
+- [MCP Integration](/mcp/) and [MCP Tool Reference](../mcp/tools.md)

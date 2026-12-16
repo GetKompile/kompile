@@ -100,7 +100,7 @@ Code Projects screen in the web UI. Register repositories, trigger indexing, bro
 
 ## Deep dives
 
-- **[Coding Tools Overview](../coding/README.md)** — how the code index, file context, and LSP work together
+- **[Coding Tools Overview](/coding/)** — how the code index, file context, and LSP work together
 - **[Local Code Index & Code Graph](../coding/code-index.md)** — SQLite WAL + FTS5 internals, background watchers, KGraph projection, and all `local_code_index` MCP actions
 - **[File Context, Notes & Activity](../coding/file-context.md)** — bounded file dossiers (`file_context`), durable `file_note` annotations, and `file_activity`
 - **[LSP & Edit Verification Gate](../coding/lsp.md)** — compiler-exact navigation, safe `rename`, and fail-closed `lsp action=check`
@@ -242,5 +242,5 @@ about that function — both from the same MCP tool set.
 - **[Information Retrieval](information-retrieval.md)** — code search is
   one of several retrieval mechanisms, alongside vector search and Graph RAG
 - **[Agents](agents.md)** — agents access code search through MCP tools
-- **[MCP Integration](../mcp/README.md)** — tool profiles control which
+- **[MCP Integration](/mcp/)** — tool profiles control which
   code tools are exposed to agents

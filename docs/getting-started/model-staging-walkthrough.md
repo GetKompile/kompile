@@ -119,6 +119,6 @@ To use your staged embedding, OCR/VLM, or LLM models in **Crawl Manager (`:8082`
 
 ## Next steps
 
-- **[Model Staging Full Reference](../model-staging/README.md)** — full REST API, PEFT/alignment/abliteration workflows, `.karch` archives, and `staging_*` MCP tools
+- **[Model Staging Full Reference](/model-staging/)** — full REST API, PEFT/alignment/abliteration workflows, `.karch` archives, and `staging_*` MCP tools
 - **[Import, Optimization, Fine-Tuning & Abliteration](../local-models/model-engineering.md)** — 23-pass `GraphOptimizer` and training details
 - **[Walkthrough: Pipeline Serving](./pipeline-serving-walkthrough.md)** — chain converted models into multi-step OCR, embedding, and extraction pipelines

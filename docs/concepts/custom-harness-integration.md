@@ -81,7 +81,7 @@ kompile local-models peers --json
 
 - **OpenAI-compatible serving:** Point your harness's OpenAI client at `http://127.0.0.1:8090/v1` (`/v1/models`, `/v1/chat/completions`) for offline chat, background summarization, or cheap subagent workers.
 - **Inline folder-local ML pipelines:** Call the `model_runtime` and `pipeline` MCP tools to convert, optimize, and execute local OCR, VLM, embedding, or custom SameDiff pipelines inside a project directory.
-- **Compiler-first cross-backend runtime:** One unified engine across NVIDIA CUDA/Triton, AMD ROCm/ZLUDA, Vulkan, Apple Silicon, and CPU supporting both inference and local LoRA/QLoRA training. See **[Local Models & `local-runtime`](../local-models/README.md)** and **[How the Local Runtime Works](../local-models/runtime-architecture.md)**.
+- **Compiler-first cross-backend runtime:** One unified engine across NVIDIA CUDA/Triton, AMD ROCm/ZLUDA, Vulkan, Apple Silicon, and CPU supporting both inference and local LoRA/QLoRA training. See **[Local Models & `local-runtime`](/local-models/)** and **[How the Local Runtime Works](../local-models/runtime-architecture.md)**.
 
 ### D. Bounded coding tools, verification & multi-agent coordination
 
@@ -128,4 +128,4 @@ Let Kompile own secret storage (`0600` `~/.kompile/auth.json` and pinned-TLS `~/
 - **[ACP v1 (Server & Client)](./acp.md)** — integrating over standard Agent Client Protocol v1
 - **[Embeddable Mobile Harness (C ABI)](./mobile-embeddable-harness.md)** — embedding `libkompile_harness_android.so` via `kompile_harness.h` (`kmh_*`)
 - **[Anatomy of a `.kompile` Folder](./anatomy-of-a-kompile-folder.md)** — exact on-disk layout, syncable families, and secret exclusions
-- **[Local Models & `local-runtime`](../local-models/README.md)** — `kompile local-models`, OpenAI `/v1` serving, sizing, and diagnostics
+- **[Local Models & `local-runtime`](/local-models/)** — `kompile local-models`, OpenAI `/v1` serving, sizing, and diagnostics

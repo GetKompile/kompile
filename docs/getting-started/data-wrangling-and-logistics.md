@@ -125,8 +125,8 @@ Then ask your agent in plain English:
 ## Where to go next
 
 - **[Vertical Guide: SKUs, Logistics, E-Commerce & Type Hierarchies](./sku-catalog-type-hierarchies.md)** — how item category hierarchies, subclass inheritance, multi-typing, and fuzzy memberships let agents classify messy SKUs and answer compliance/fulfillment questions
-- **[Worked Example 1: Large-SKU Catalog & Logistics Test Case](./worked-examples.md#example-1-large-sku-catalog--logistics-test-case)** — concrete 1,870-SKU fixture layout, exact MCP tool calls, observed trace output, and pass/fail test assertions
-- **[Worked Example 2: Invoices, Transactions & Reconciliation Test Case](./worked-examples.md#example-2-invoices-transactions--reconciliation-test-case)** — concrete 2,400-row ledger + PDF invoice + bank settlement fixture, 3-way matching, duplicate/superseded exclusion, and stated-vs-computed reconciliation trace
+- **[Worked Example 1: Large-SKU Catalog & Logistics Test Case](./worked-examples.md#example-1-large-sku-catalog-logistics-test-case)** — concrete 1,870-SKU fixture layout, exact MCP tool calls, observed trace output, and pass/fail test assertions
+- **[Worked Example 2: Invoices, Transactions & Reconciliation Test Case](./worked-examples.md#example-2-invoices-transactions-reconciliation-test-case)** — concrete 2,400-row ledger + PDF invoice + bank settlement fixture, 3-way matching, duplicate/superseded exclusion, and stated-vs-computed reconciliation trace
 - **[Ontologies, Type Schemas & Fuzzy Types](../concepts/ontologies-and-type-schemas.md)** — how `GraphSchema`, hierarchies, and graded fuzzy memberships handle messy, overlapping types
 - **[Knowledge Graphs & Grounded Reasoning](../concepts/graphs-and-reasoning.md)** — the 5-step golden path and all 21 `graph_reasoning_query` operations
 - **[Reasoning Traces & Explainability](../concepts/reasoning-traces.md)** — step kinds, rebuttals, gap analysis, `.kgraph` trace storage, and W3C PROV export

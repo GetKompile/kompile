@@ -84,4 +84,4 @@ kompile pipeline list-steps --verbose
 
 - **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs](../getting-started/pdf-crawl-graph-walkthrough.md)** — End-to-end local and remote PDF OCR & graph workflows
 - **[Ingestion Pipeline](../concepts/ingestion-pipeline.md)** — How crawl jobs route documents through loading, chunking, graph extraction, and indexing
-- **[Local Models & `local-runtime`](../local-models/README.md)** — Downloading, converting, and running local models
+- **[Local Models & `local-runtime`](/local-models/)** — Downloading, converting, and running local models

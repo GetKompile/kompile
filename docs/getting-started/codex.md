@@ -185,4 +185,4 @@ See [Import & Resume](../concepts/import-and-resume.md) for cross-agent compacti
 - [Quickstarts by Audience](./quickstarts.md)
 - [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [Harness Deep Dive: Why Kompile Is Opinionated](../concepts/opinionated-harness.md)
-- [Slash Commands (`/`)](../cli/slash-commands.md) and [MCP Integration](../mcp/README.md)
+- [Slash Commands (`/`)](../cli/slash-commands.md) and [MCP Integration](/mcp/)

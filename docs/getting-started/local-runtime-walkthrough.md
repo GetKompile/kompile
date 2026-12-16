@@ -121,6 +121,6 @@ kompile web --app contextual-intelligence
 
 ## Next steps
 
-- **[Local Models & `local-runtime` Reference](../local-models/README.md)** — hardware backends, DynamicShapePlan (DSP), and `kompile local-models` commands
+- **[Local Models & `local-runtime` Reference](/local-models/)** — hardware backends, DynamicShapePlan (DSP), and `kompile local-models` commands
 - **[Walkthrough: Crawling PDFs & Querying Knowledge Graphs](./pdf-crawl-graph-walkthrough.md)** — step-by-step text + scanned-PDF VLM OCR workflow
 - **[Walkthrough: Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)** — add the browser Graph Explorer, Fact Sheets, and OWL RL workspace on top of `local-runtime`

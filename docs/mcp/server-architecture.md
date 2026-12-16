@@ -138,7 +138,7 @@ Kompile also acts in reverse as an **MCP client & aggregator** (`McpStdioClient`
 
 ## Related guides
 
-- [MCP Integration & Pipelines](./README.md) — Offline crawl pipelines, connectors, and model/pipeline MCP contracts
+- [MCP Integration & Pipelines](/mcp/) — Offline crawl pipelines, connectors, and model/pipeline MCP contracts
 - [MCP Tool Reference](./tools.md) — Complete catalog of MCP tools by category
 - [Custom MCP Servers](./custom-servers.md) — Connecting third-party stdio and HTTP MCP servers into Kompile
 - [Why Kompile Is Opinionated](../concepts/opinionated-harness.md) — The Enforcer, Judge, and Evidence planes running inside every MCP call

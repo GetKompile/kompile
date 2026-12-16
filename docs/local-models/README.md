@@ -9,11 +9,12 @@ By default, Kompile installs as a tiny, backend-agnostic **`cli-harness`**. When
 | Order | Page | What it covers |
 |---|---|---|
 | **1** | **Local Models & `local-runtime`** *(this page)* | Installing the `local-runtime` overlay, hardware detection, `kompile local-models`, and lease-pooled local chat |
-| **2** | **[How the Local Runtime Works](./runtime-architecture.md)** | Platform spins, hardware/compiler backends (Triton, Vulkan, CPU-MLIR, MLX, OpenVINO, ZLUDA), and DynamicShapePlan (DSP) |
-| **3** | **[Embeddings, Serving & Pipelines](./workloads.md)** | How Kompile uses the runtime for RAG embeddings, semantic memory, local LLM serving, OCR/VLMs, and subprocess isolation |
-| **4** | **[Import, Optimization, Fine-Tuning & Abliteration](./model-engineering.md)** | Inline `model_runtime` MCP workflows + 23-pass `GraphOptimizer`, Triton compiler, 8 PEFT methods (LoRA/QLoRA/DoRA/IA³), distillation, 6 alignment algorithms, and training-free abliteration |
-| **5** | **[Model Staging](/model-staging/)** | Dedicated model lifecycle service (`:8090`) with Angular UI, REST API, `.karch` archives, and 90+ `staging_*` MCP tools |
-| **6** | **[Kompile Server](/server/)** · **[Web UI](/server/web-ui)** · **[REST API](/server/rest-api)** | Full multi-process web application (`:8080` / `:8081` / `:8082`) for teams and persistent document search |
+| **2** | **[How the Local Runtime Works](./runtime-architecture.md)** | Platform spins, hardware/compiler backends (Triton, Vulkan, CPU-MLIR, MLX, OpenVINO, ZLUDA), and DynamicShapePlan (DSP) overview |
+| **3** | **[DSP & Underlying Compilation](./dsp-compilation.md)** | Deep dive into `NativeDynamicShapePlan` phases, segment lifecycles, buffer coloring, `KernelSpec` lowering, `ModeContract`, persistent caches, `-compile` lanes, and SDX |
+| **4** | **[Embeddings, Serving & Pipelines](./workloads.md)** | How Kompile uses the runtime for RAG embeddings, semantic memory, local LLM serving, OCR/VLMs, and subprocess isolation |
+| **5** | **[Import, Optimization, Fine-Tuning & Abliteration](./model-engineering.md)** | Inline `model_runtime` MCP workflows + 23-pass `GraphOptimizer`, Triton compiler, 8 PEFT methods (LoRA/QLoRA/DoRA/IA³), distillation, 6 alignment algorithms, and training-free abliteration |
+| **6** | **[Model Staging](/model-staging/)** | Dedicated model lifecycle service (`:8090`) with Angular UI, REST API, `.karch` archives, and 90+ `staging_*` MCP tools |
+| **7** | **[Kompile Server](/server/)** · **[Web UI](/server/web-ui)** · **[REST API](/server/rest-api)** | Full multi-process web application (`:8080` / `:8081` / `:8082`) for teams and persistent document search |
 
 ---
 
@@ -201,7 +202,7 @@ See [Peer Sync](../cli-peer-sync.md) for pairing devices over pinned TLS and syn
 | Approach | Best For | How to Start |
 |---|---|---|
 | **1. `kompile-local` + `local-runtime` (standalone)** | Local chat, embeddings, crawls, and graph reasoning directly from the CLI with zero background server setup | `kompile install local-runtime` → `kompile chat --provider kompile-local` |
-| **2. `kompile-model-staging` (`:8090` / `--via-staging`)** | Full model lifecycle: converting GGUF/ONNX/TF → SameDiff (`.sdnb`/`.sdz`), LoRA/PEFT training, Triton graph optimization, `.karch` archives, hot-swapping production models | [Model Staging Guide](../model-staging/README.md) |
+| **2. `kompile-model-staging` (`:8090` / `--via-staging`)** | Full model lifecycle: converting GGUF/ONNX/TF → SameDiff (`.sdnb`/`.sdz`), LoRA/PEFT training, Triton graph optimization, `.karch` archives, hot-swapping production models | [Model Staging Guide](/model-staging/) |
 | **3. External OpenAI-compatible local server** | Existing **Ollama**, **vLLM**, **llama.cpp**, or **LM Studio** servers you already run | `kompile chat --provider custom --base-url http://127.0.0.1:11434/v1 --auth none --model <model>` |
 
 > [!TIP]
@@ -209,7 +210,7 @@ See [Peer Sync](../cli-peer-sync.md) for pairing devices over pinned TLS and syn
 
 ## Next steps
 
-- **[Model Staging](../model-staging/README.md)** — conversion pipelines, `.karch` archives, LoRA fine-tuning, and REST serving on `:8090`
+- **[Model Staging](/model-staging/)** — conversion pipelines, `.karch` archives, LoRA fine-tuning, and REST serving on `:8090`
 - **[Model Management CLI](../cli/models.md)** — `kompile model download/convert/export/import` and built-in embedding/reranker/VLM catalogs
 - **[Peer Sync](../cli-peer-sync.md)** — sharing `local-runtime` artifacts and peer-hosted GPU models across machines
 - **[Quickstarts by Audience](../getting-started/quickstarts.md)** — pairing local models with Codex, Claude, Antigravity, OpenRouter, Fireworks, or Together AI

@@ -516,6 +516,6 @@ pending notes.
 - **[Guardrails and Evaluation](guardrails-and-evaluation.md)** — input/output
   filters that wrap the retrieval pipeline, and the evaluation harness that
   measures retrieval quality
-- **[Configuration](../configuration/README.md)** — `model-roles-config.json`
+- **[Configuration](/configuration/)** — `model-roles-config.json`
   for embedding and reranking models, `feature-flags-config.json` for
   toggling retrieval features

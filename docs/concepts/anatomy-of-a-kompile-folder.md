@@ -158,18 +158,18 @@ Every `.kompile` folder task has matching CLI commands, MCP tools, and Web Harne
 | **Pair encrypted TLS peers, sync state & push runtime artifacts** | `kompile peer`, `kompile sync`, `peer` MCP | **`/#/sources`** (*Peers & Stores*, *Backends & Plugins*) | [CLI Peer Sync Reference](../cli-peer-sync.md) |
 | **Guided machine-to-machine migration** | `kompile migrate`, `/migrate` | **`/#/chat`** (`/migrate`) | [Peers & Sources](./peers-and-sources.md) |
 | **Sync external Codex / Claude / Gemini / OpenCode / Agy settings & transcripts** | `kompile peer sync --only harnesses`, `kompile resume`, `resume` MCP | **`/#/chat`** (bidirectional native session browser) & **`/#/sources`** | [Harness Sync](../cli-harness-sync.md) · [Import & Resume](./import-and-resume.md) |
-| **Install, list, update, or remove companion overlays & manage local/peer models** | `kompile list`, `kompile install`, `kompile update`, `kompile uninstall`, `kompile local-models` | **`/#/sources`** (*Local & Peer Models* sizing, diagnostics, stale **Restart**) & top-bar **Start** pills | [Modular Companion Apps](../getting-started/companion-modules.md) · [Local Models](../local-models/README.md) |
+| **Install, list, update, or remove companion overlays & manage local/peer models** | `kompile list`, `kompile install`, `kompile update`, `kompile uninstall`, `kompile local-models` | **`/#/sources`** (*Local & Peer Models* sizing, diagnostics, stale **Restart**) & top-bar **Start** pills | [Modular Companion Apps](../getting-started/companion-modules.md) · [Local Models](/local-models/) |
 | **Audit disk usage, archive/pin/restore sessions & edit GC policies** | `kompile gc`, `/gc`, `gc` MCP | **`/#/storage`** (per-home & per-project breakdown, interactive browser, `gc-config.json` editor) | [Disk Space, Storage & GC](./gc-and-storage.md) |
 | **Browse, search & download local and remote mTLS peer logs** | `/process-logs`, `kompile peer logs` / `log`, `peer` MCP (`logs`, `log`) | **`/#/logs`** (local + peer selector, chunked raw download) & **`/#/processes`** | [The Web Harness](./web-harness.md) |
 | **Manage workspace connectors (Obsidian/NoteSync, Notion, ERP) & messaging channels** | `kompile auth source`, `/integrations`, `integrations` MCP, `kompile auth channel`, `channel` MCP | **`/#/integrations`** & **`/#/channels`** | [Integrations](./integrations.md) · [Channels](./channels.md) |
-| **Inspect & edit project config, guardrails, hooks, skills & auth** | `kompile explain`, `kompile configure`, `/enforcer`, `/hooks`, `/resources`, `/subagent-config`, `project_config` & `skill_manager` MCP | **`/#/chat`** (settings gear dialog) & **`/#/settings`** (*Connections*) | [Configuration Reference](../configuration/README.md) · [Projects](../getting-started/projects.md) |
+| **Inspect & edit project config, guardrails, hooks, skills & auth** | `kompile explain`, `kompile configure`, `/enforcer`, `/hooks`, `/resources`, `/subagent-config`, `project_config` & `skill_manager` MCP | **`/#/chat`** (settings gear dialog) & **`/#/settings`** (*Connections*) | [Configuration Reference](/configuration/) · [Projects](../getting-started/projects.md) |
 
 ---
 
 ## Related guides
 
 - **[Projects](../getting-started/projects.md)** — Zero-ceremony `.kompile/` repos vs. `kompile.project.json` manifests
-- **[Configuration Reference](../configuration/README.md)** — Complete file-by-file schema reference for `~/.kompile/` and `<project>/.kompile/`
+- **[Configuration Reference](/configuration/)** — Complete file-by-file schema reference for `~/.kompile/` and `<project>/.kompile/`
 - **[Disk Space, Storage & GC (`/gc`)](./gc-and-storage.md)** — Retention defaults, reversible `.trash/` archiving, and `/#/storage`
 - **[Peers & Sources](./peers-and-sources.md)** — Federated search, pinned-TLS peers, blob stores, and `/#/sources`
 - **[The Web Harness](./web-harness.md)** — Full tour of `/chat`, `/insights`, `/processes`, `/logs`, `/sources`, `/integrations`, `/channels`, `/storage`, and `/settings`

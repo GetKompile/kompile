@@ -181,7 +181,7 @@ When `kompile-model-staging` is running on `:8090`, it exposes an **MCP SSE serv
 
 ## Related Pages
 
-- **[Local Models & `local-runtime`](./README.md)** — Installing `local-runtime`, `kompile local-models`, and lease-pooled local chat.
+- **[Local Models & `local-runtime`](/local-models/)** — Installing `local-runtime`, `kompile local-models`, and lease-pooled local chat.
 - **[How the Local Runtime Works](./runtime-architecture.md)** — Platform spins, DynamicShapePlan (DSP), compiler backends (Triton, Vulkan, CPU-MLIR, MLX, OpenVINO, ZLUDA), and disk caches.
 - **[Embeddings, Serving & Pipelines](./workloads.md)** — Subprocess isolation, dense embeddings, local LLM serving, and OCR/VLM pipelines.
 - **[Model Staging](/model-staging/)** — `:8090` staging lifecycle, OpenAI-compatible serving, and `.karch` archives.

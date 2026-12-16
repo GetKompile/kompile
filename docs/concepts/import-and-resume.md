@@ -229,7 +229,7 @@ How automatic mid-conversation failover stays safe (`SessionModelLadder` + `Mode
 - **Volatile by design**: Automatic failover switches the live session via `updateChatConfigForFailover(...)` **without overwriting your saved primary provider/model** — your next session (or an explicit `/model` / `/auth` choice) returns to your preferred primary.
 - **Replay-safe request boundaries only**: Failover only retries when the failed request produced no partial output or provider-native tool side effects. Completed Kompile tool calls/results stay in the transcript once; model refusals **never** trigger failover. If every rung in the ladder is exhausted, Kompile falls back to its existing wait-for-reset watchdog (`UsageLimitAutoContinue`).
 
-See [Session Model Failover Ladder](../architecture/chat-session-model-failover.md) for the full ladder schema and cooldown rules.
+See [Session Model Failover Ladder](https://github.com/GetKompile/kompile/blob/main/docs/architecture/chat-session-model-failover.md) for the full ladder schema and cooldown rules.
 
 ---
 

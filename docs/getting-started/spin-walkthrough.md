@@ -501,7 +501,7 @@ When you are building a custom Kompile distribution or native image and want tru
 - **`kompile-cli-plugin-api`** (JDK + Picocli only): implement `CliExtension` via `ServiceLoader`, returning a `CliExtensionDescriptor` and Picocli subcommands.
 - **`kompile-cli-tool-api`** (plugin-api + Jackson only): implement `CliToolProvider` and `ExtensionTool<C>` to contribute native chat and MCP tools with permission checks and safe path resolution.
 
-See **[Extensions & Plugins](../cli/extensions.md#2-compiled-java-plugin-spi-kompile-cli-plugin-api-kompile-cli-tool-api)** and **[CLI Extension Composition](../architecture/cli-extensions.md)** for the full SPI contract and native-image registration guide.
+See **[Extensions & Plugins](../cli/extensions.md#_2-java-plugin-spi-kompile-cli-plugin-api-kompile-cli-tool-api)** and **[CLI Extension Composition](../architecture/cli-extensions.md)** for the full SPI contract and native-image registration guide.
 
 ---
 

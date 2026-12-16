@@ -622,7 +622,7 @@ mvn -o -pl :kompile-cli-main \
 
 ## 6. Quick Alternatives When You Don't Need a Full Extension
 
-- **One-off shell or HTTP tool:** Drop a `.json` file into `.kompile/tools/` (project) or `~/.kompile/tools/` (user) and enable it with `activate_tools(["custom"])`. See **[Declarative Custom Tools](../cli/extensions.md#4-declarative-custom-tools-kompile-tools-kompile-tools)**.
+- **One-off shell or HTTP tool:** Drop a `.json` file into `.kompile/tools/` (project) or `~/.kompile/tools/` (user) and enable it with `activate_tools(["custom"])`. See **[Declarative Custom Tools](../cli/extensions.md#_4-declarative-custom-tools-kompile-tools-kompile-tools)**.
 - **Existing MCP server:** Connect any stdio, HTTP, or SSE server with `kompile mcp add`. See **[Custom MCP Servers](../mcp/custom-servers.md)**.
 - **Complete installable persona:** Bundle prompts, skills, bundled MCP tools, hooks, and optional local models into a signed `.kspin` with **[Building a Kompile Spin](./spin-walkthrough.md)**.
 

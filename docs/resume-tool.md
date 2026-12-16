@@ -484,4 +484,4 @@ ToolResult result = tool.execute(params, context);
 - `kompile chat --help` - Chat command help
 - `kompile passthrough --help` - Passthrough command help
 - `kompile session --help` - Session management help
-- [AGENTS.md](../../AGENTS.md) - Main project documentation
+- [Import, Resume & Vendor Switching](/concepts/import-and-resume) - Current session import and resume documentation

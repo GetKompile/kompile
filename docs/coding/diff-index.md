@@ -158,9 +158,9 @@ When running the distributed admin server (`kompile-app-main` on `:8080`, or whe
 
 ## Related guides
 
-- **[Coding Tools Overview](./README.md)** — How all coding tools fit together
+- **[Coding Tools Overview](/coding/)** — How all coding tools fit together
 - **[Draft Workflow (`draft` & `draft_batch`)](./draft-workflow.md)** — How draft revisions, applies, and reverts feed `diff_index` (`source=kompile-draft`)
 - **[File Context, Notes & Activity](./file-context.md)** — Live per-file context dossiers and multi-agent read/write notifications
 - **[Automatic Test Milestone Recording](./test-milestones.md)** — Pairing historical edits with observed test milestones
 - **[Auditing & Provenance](../concepts/auditing.md)** — How `diff_index` fits into Kompile's compaction-safe audit trail
-- **[CLI Transcript Storage](../architecture/cli-transcript-storage.md)** — Low-level storage, deduplication, and retention invariants
+- **[CLI Transcript Storage](https://github.com/GetKompile/kompile/blob/main/docs/architecture/cli-transcript-storage.md)** — Low-level storage, deduplication, and retention invariants

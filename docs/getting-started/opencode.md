@@ -142,4 +142,4 @@ See [Import & Resume](../concepts/import-and-resume.md) for full CLI, `/resume`,
 - [Quickstarts by Audience](./quickstarts.md)
 - [Import & Resume: Cross-Agent Continuity](../concepts/import-and-resume.md)
 - [Subagents & Orchestration](../concepts/subagents.md) and [Cost & Quota Estimation](../concepts/cost-estimation.md)
-- [The Enforcer](../concepts/enforcer.md) and [MCP Integration](../mcp/README.md)
+- [The Enforcer](../concepts/enforcer.md) and [MCP Integration](/mcp/)

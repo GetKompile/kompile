@@ -15,9 +15,9 @@ Instead, every capability ships as an independent **companion add-on** that you 
 | **Coding Tools** | `kompile install coding-tools` | `:8084` (`kompile web --app coding-tools`) | Lightweight PR/diff browser and code-review UI over [Diff Index](../coding/diff-index.md), staged [Drafts](../coding/draft-workflow.md), conversation diffs, [Code Index](../coding/code-index.md), builds, scripts, and [Test Milestones](../coding/test-milestones.md) — participates in `/api/interop` ([App Interop Framework](../architecture/app-interop-framework.md)) |
 | **Crawl Manager** | `kompile install crawl-manager` | `:8082` (`kompile web --app crawl-manager`) | Managed document & connector [Crawl Jobs](../concepts/crawl-jobs.md), ingestion/indexing UI, schedules, chunk/vector inspection, and live Graph-Matrix authority (`:8096`) — **[Walkthrough](./crawl-manager-walkthrough.md)** |
 | **Local Runtime** | `kompile install local-runtime` | Built-in local engine | Folder-local embeddings, hybrid search, document OCR, local `.kgraph` [Knowledge Graphs](../concepts/graphs-and-reasoning.md), and local open-weight models (`kompile local-models`) — **[Walkthrough](./local-runtime-walkthrough.md)** |
-| **Model Staging** | `kompile install model-staging` | `:8090` (`bin/kompile-model-staging`) | Standalone model download, format conversion (`ONNX`/`TF`/`Keras`/`GGUF`/`SafeTensors` → `.sdz`), quantization, and [Model Staging](../model-staging/README.md) UI/API — **[Walkthrough](./model-staging-walkthrough.md)** |
+| **Model Staging** | `kompile install model-staging` | `:8090` (`bin/kompile-model-staging`) | Standalone model download, format conversion (`ONNX`/`TF`/`Keras`/`GGUF`/`SafeTensors` → `.sdz`), quantization, and [Model Staging](/model-staging/) UI/API — **[Walkthrough](./model-staging-walkthrough.md)** |
 | **Pipeline Serving** | `kompile install pipeline-serving` *(alias: `model-serving`)* | `bin/kompile-pipeline-serving` | Isolated execution worker for versioned [Unified Pipelines](../cli/pipelines.md) (`pipeline` MCP tool) — **[Walkthrough](./pipeline-serving-walkthrough.md)** |
-| **Full Platform (`kompile-server`)** | `install.sh --variant full` | `:8080` (`bin/kompile-server`) + all personas | Full [Kompile Server](../server/README.md) admin console, team channels, and external DB connectors (`pgvector`, Neo4j, Vespa) |
+| **Full Platform (`kompile-server`)** | `install.sh --variant full` | `:8080` (`bin/kompile-server`) + all personas | Full [Kompile Server](/server/) admin console, team channels, and external DB connectors (`pgvector`, Neo4j, Vespa) |
 
 > [!TIP]
 > **Every companion can also be added directly via `install.sh`:**
@@ -132,7 +132,7 @@ bin/kompile-model-staging
 curl http://localhost:8090/api/staging/models
 ```
 
-See the full **[Model Staging Guide](../model-staging/README.md)** for conversion pipelines, REST endpoints, and UI workflows.
+See the full **[Model Staging Guide](/model-staging/)** for conversion pipelines, REST endpoints, and UI workflows.
 
 ### Pipeline Serving (`pipeline-serving`)
 

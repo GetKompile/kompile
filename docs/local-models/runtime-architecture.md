@@ -131,12 +131,13 @@ Every local AI feature in Kompile flows through the same runtime stack:
         Host Hardware (CUDA · ROCm/ZLUDA · Vulkan · Metal · CPU · NPU)
 ```
 
-- **Slim by default, heavy only where needed**: Keep `cli-harness` lightweight on laptops, install `local-runtime` on workstations or servers that have compute, and share GPU models across machines via [`kompile-peer`](./README.md#sharing-local-models-across-machines-kompile-peer).
+- **Slim by default, heavy only where needed**: Keep `cli-harness` lightweight on laptops, install `local-runtime` on workstations or servers that have compute, and share GPU models across machines via [`kompile-peer`](/local-models/#sharing-local-models-across-machines-kompile-peer).
 - **Same models for agents and pipelines**: Whether a model is answering a `kompile chat` turn, acting as a local subagent worker (`auth=none`), embedding documents during a crawl, or running a LoRA fine-tune in `kompile-model-staging`, it runs on the exact same compiled execution engine.
 
 ## Next steps
 
+- **[DSP & Underlying Compilation Architecture](./dsp-compilation.md)** — deep dive into `NativeDynamicShapePlan` phases, segment lifecycles, interval-graph buffer coloring, `KernelSpec` & `DelegationBackend` lowering, `ModeContract`, persistent caches, `-compile` lanes, and SDX AOT deployment
 - **[Embeddings, Serving & Pipelines](./workloads.md)** — how Kompile runs dense embeddings, semantic memory, local LLM serving, OCR/VLM pipelines, KGE learning, and QLoRA training across isolated subprocesses
-- **[Local Models & `local-runtime` Overview](./README.md)** — install commands, `kompile local-models`, VRAM lease pooling, and `kompile-peer`
-- **[Model Staging](../model-staging/README.md)** — GGUF/ONNX/TF conversion, `.karch` archives, LoRA/QLoRA training, and `:8090` REST serving
+- **[Local Models & `local-runtime` Overview](/local-models/)** — install commands, `kompile local-models`, VRAM lease pooling, and `kompile-peer`
+- **[Model Staging](/model-staging/)** — GGUF/ONNX/TF conversion, `.karch` archives, LoRA/QLoRA training, and `:8090` REST serving
 - **[Kompile Spins](../cli/spins.md)** — packaging prompts, MCP tools, and local GGUF models into installable `.kspin` personas

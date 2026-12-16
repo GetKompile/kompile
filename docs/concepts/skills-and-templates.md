@@ -92,7 +92,7 @@ do, the template defines the prompt structure.
 
 - **[Agents](agents.md)** — agents discover skills through MCP and use
   them as capabilities
-- **[MCP Integration](../mcp/README.md)** — skills are exposed as MCP
+- **[MCP Integration](/mcp/)** — skills are exposed as MCP
   prompts via the `skill_manager` tool
 - **[Fact Sheets](fact-sheets.md)** — fact sheet data can be injected
   into prompt templates as variables
