@@ -128,14 +128,36 @@ Alongside Kompile's core `memory`, `semantic_memory`, `ambient_garden`, `dictati
 
 ## 6. Benchmark-Backed Graph Workload Design
 
-Kronicle's default graph and retrieval settings directly encode lessons from Kompile's 37-benchmark frontier-model evaluation (`evals/GRAPH_BENCHMARK_FINDINGS.md`):
+Kronicle's default graph and retrieval settings are informed by Kompile's controlled evaluation across **37 public and enterprise benchmarks** (`evals/GRAPH_BENCHMARK_FINDINGS.md`), testing the underlying Kompile graph and retrieval stack that Kronicle runs on.
+
+> [!NOTE]
+> **Evaluation Setup & Disclaimer**
+> - **Model & thinking budget:** Every paired arm below was evaluated using **Claude Opus 5.5 on low thinking (`--effort low`)** as the reasoning model (with **Claude Haiku** as the graph extractor on crawled semantic graph runs).
+> - **How it was evaluated:** Paired cases ran through Kompile's evaluation harness (`evals/run.sh`, zero synthetic mocks, `0` runtime errors across `424+` live cases) comparing the exact same model across five arms: **Raw (`no-kb`)** (question only), **Chunk RAG (`rag`)** (BM25 lexical chunks), **Semantic Graph RAG / Symbolic Verification (`graph-rag` / `symbolic-kb`)** (2-hop hub-isolated graph traversal or symbolic verification), **Agentic Graph Tools (`kompile-kb-agent`)** (autonomous MCP tool calls with direct disk access forbidden), and **Oracle Docs (`oracle-docs`)** (ground-truth source documents pasted directly into the prompt).
+> - **Benchmarks are not perfect:** Most live suites used **stratified sample sizes of `N = 8–20` cases** on a single model at low thinking so we could iterate rapidly on root causes across many domains. Public benchmarks never perfectly mirror your own notes, voice memos, or workflow — treat these scores as **transparent initial numbers to help you decide** where graphs and Kompile's retrieval tools are worth enabling, not as a guaranteed score on every corpus.
+
+### Initial Headline Scores (Claude Opus 5.5, Low Thinking)
+
+| Benchmark | What It Tests | Cases | Opus 5.5 Raw (`no-kb`) | Chunk RAG (`rag`) | Graph RAG / Symbolic KB | Agentic Graph Tools (`kb-agent`) | Oracle Docs (`oracle-docs`) | Key Context |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Multi-Domain Grounding** | Unanswerable abstention + multi-hop grounding | 20 | `0.100` *(16.7% abstain)* | — | **`0.863`** *(symbolic)* | — | — | **`100%` abstention (12/12)**, **`0.0%` fabrication** (`+76.3 pp` vs raw) |
+| **MuSiQue** | 2–4 hop entity bridging (F1) | 8 | `0.000` | `0.425` | **`0.675`** | **`0.883`** | `0.883` | 2-hop graph beats chunk RAG by **`+25.0 pp`**; agentic graph tools match oracle (`+45.8 pp`) |
+| **2WikiMultiHopQA** | 4-type multi-hop + bridge comparison (F1) | 8 | `0.500` | `0.625` | **`0.750`** | **`0.875`** | `0.875` | Hub isolation lifted bridge comparison `0.000 → 0.500`; agentic tools match oracle (`+25.0 pp` vs RAG) |
+| **HotpotQA** | Bridge + comparison QA (F1) | 10 | `0.100` | `0.900` | **`0.938`** | — | `0.833` | Beats `oracle-docs` by **`+10.5 pp`** (`1.000` GoldDocCov, `0.967` MAP@10) |
+| **WikiTableQuestions** | Counting & rollups over unseen tables (Acc@1%) | 12 | `0.167` *(2/12)* | `0.917` | — | **`1.000`** *(12/12)* | `0.917` | Deterministic table-to-graph + live `graph_aggregate` beats even `oracle-docs` (`+83.3 pp` vs raw) |
+| **HybridQA** | Table + linked-entity multi-hop (F1) | 8 | `0.125` | `0.375` | — | **`0.625`** | `0.625` | **`+25.0 pp`** over chunk RAG, matching `oracle-docs` |
+| **NarrativeQA** | Full 370 KB book/play comprehension (F1) | 10 | `0.435` | `0.271` | — | **`0.521`** | `0.418` | Targeted retrieval beats full-document `oracle-docs` by **`+10.3 pp`** |
+| **TAT-QA / FinQA** | Hybrid table + text & 10-K math (Acc@1%) | 20 / 12 | `0.000` / `0.083` | **`0.850`** / **`0.917`** | — | — | `0.800` / `0.833` | IDF-weighted BM25 + clean chunking beats `oracle-docs` on both suites |
+| **RAGBench (8-Domain Mean)** | Enterprise adherence (`SUPPORTED` vs `HALLUCINATED`) | 96 | `0.427` | **`0.802`** | — | — | `0.781` | **`+37.5 pp`** vs raw Opus 5.5 and **`+2.1 pp`** above `oracle-docs` across all 8 verticals |
+
+### How Those Findings Map to Kronicle's Defaults
 
 | Graph Mechanism | Why Kronicle Uses It | Default Setting in Kronicle |
 |---|---|---|
-| **2-hop hub-isolated semantic bridging + relation-first paths** | Naive graph expansion collapses when degree-100+ container hubs (`DOCUMENT`, `CHUNK`, `FOLDER`, `TOPIC`, `KNOWLEDGE_BASE`, or generic tags like `daily` / `voice-memo` / `clip`) flood 2-hop results. Isolating container hubs and serializing relation-first paths delivered **`+12.5 to +45.8 pp`** over chunk-only RAG on multi-hop bridging (`MuSiQue`, `2WikiMultiHopQA`, `HotpotQA`). | `semanticPprHops: 2`, `serializeRelationFirst: true`, `excludeHubTypes` + container tag exclusion in `PersonalBrainService` |
-| **IDF-weighted BM25 + heading/table-preserving chunking** | Flat term-overlap misses rare entity names, and splitting Markdown headings/tables across chunks causes counting drift. BM25 + heading/table-header preservation lifted rare-term & long-document QA by **`+14.3 to +40.0 pp`** and beat full-document injection on long corpora. | Embedded SQLite FTS5 BM25 (`brain-index.sqlite`) + `preserveHeadings`, `preserveTableHeaders`, `newlineAlignedOverlap` |
-| **Zero-LLM deterministic table projection + `graph_aggregate`** | Personal vaults frequently store Markdown/CSV tables (reading lists, expense logs, workout trackers, vendor quotes). Projecting raw tables deterministically into row entities and counting via `graph_aggregate` eliminates LLM counting errors (`12/12 = 1.000` on `WikiTableQuestions`). | `preserveRawTextForTables: true`, `deterministicTableGraphExtraction: true`, `graph_aggregate` enabled in `product-chat-policy.json` |
-| **Open-schema grounded verification & abstention** | Enforcing open-schema verification (`ask_graph_verify`, `ask_graph_query`) and explicit `NO_RECORD` abstention eliminates fabrication (**`0.0%` fabrication, `100%` abstention** on multi-domain grounding) without requiring users to maintain a rigid ontology. | `enforceStrictOntology: false`, `openSchemaVerification: true`, `supersede_entry` + `trustLevel` labels |
+| **2-hop hub-isolated semantic bridging + relation-first paths** | Naive graph expansion collapses when degree-100+ container hubs (`DOCUMENT`, `CHUNK`, `FOLDER`, `TOPIC`, `KNOWLEDGE_BASE`, or generic tags like `daily` / `voice-memo` / `clip`) flood 2-hop results. Isolating container hubs and serializing relation-first paths drove the **`+12.5 to +45.8 pp`** multi-hop gains above. | `semanticPprHops: 2`, `serializeRelationFirst: true`, `excludeHubTypes` + container tag exclusion in `PersonalBrainService` |
+| **IDF-weighted BM25 + heading/table-preserving chunking** | Flat term-overlap misses rare entity names, and splitting Markdown headings/tables across chunks causes counting drift (`14` vs `17` on WTQ `nu-4` before fixing chunk headers). BM25 + heading/table preservation lifted rare-term & long-document QA by **`+14.3 to +40.0 pp`**. | Embedded SQLite FTS5 BM25 (`brain-index.sqlite`) + `preserveHeadings`, `preserveTableHeaders`, `newlineAlignedOverlap` |
+| **Zero-LLM deterministic table projection + `graph_aggregate`** | Personal vaults frequently store Markdown/CSV tables (reading lists, expense logs, workout trackers, vendor quotes). Projecting raw tables deterministically into row entities and counting via `graph_aggregate` eliminated LLM counting errors (`12/12 = 1.000` on `WikiTableQuestions`). | `preserveRawTextForTables: true`, `deterministicTableGraphExtraction: true`, `graph_aggregate` enabled in `product-chat-policy.json` |
+| **Open-schema grounded verification & abstention** | Enforcing open-schema verification (`ask_graph_verify`, `ask_graph_query`) and explicit `NO_RECORD` abstention eliminated fabrication (**`0.0%` fabrication, `100%` abstention**) without requiring users to maintain a rigid ontology. | `enforceStrictOntology: false`, `openSchemaVerification: true`, `supersede_entry` + `trustLevel` labels |
 
 ---
 
