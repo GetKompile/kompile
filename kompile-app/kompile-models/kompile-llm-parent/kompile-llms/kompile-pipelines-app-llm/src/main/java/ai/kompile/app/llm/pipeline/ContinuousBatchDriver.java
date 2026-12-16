@@ -21,6 +21,7 @@ import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
+import org.eclipse.deeplearning4j.llm.generation.batch.MultiLoraAdapterRegistry;
 import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
@@ -28,7 +29,8 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.nd4j.ggml.architecture.ArchitectureConfig;
-import org.nd4j.ggml.architecture.LLaMAArchitecture;
+import org.nd4j.ggml.architecture.ArchitectureRegistry;
+import org.nd4j.ggml.architecture.ModelArchitecture;
 import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -43,6 +45,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -263,10 +266,28 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         return any;
     }
 
+    /** Runtime multi-LoRA adapter registry backing this engine (nullable if unsupported). */
+    public MultiLoraAdapterRegistry getAdapterRegistry() {
+        return engine.getAdapterRegistry();
+    }
+
+    /** Unmodifiable snapshot of currently registered runtime LoRA adapter IDs. */
+    public Set<String> listAdapters() {
+        MultiLoraAdapterRegistry registry = engine.getAdapterRegistry();
+        return registry == null ? Collections.emptySet() : registry.listAdapterIds();
+    }
+
+    /** Unregister and close a runtime LoRA adapter by ID. */
+    public boolean unregisterAdapter(String adapterId) {
+        MultiLoraAdapterRegistry registry = engine.getAdapterRegistry();
+        return registry != null && adapterId != null && registry.unregister(adapterId);
+    }
+
     /** Live continuous-batching telemetry map for status/health endpoints. */
     public Map<String, Object> toStatsMap() {
         ContinuousBatchEngine.EngineStats stats = engine.getStats();
         ContinuousBatchScheduler scheduler = engine.getScheduler();
+        MultiLoraAdapterRegistry adapterRegistry = engine.getAdapterRegistry();
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("enabled", true);
         map.put("maxStreams", engine.getConfig().getMaxStreams());
@@ -275,6 +296,10 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         map.put("prefillChunkSize", engine.getConfig().getPrefillChunkSize());
         map.put("prefixSharingEnabled", engine.getConfig().isEnablePrefixSharing());
         map.put("decodePipelineDepth", engine.getConfig().getDecodePipelineDepth());
+        map.put("asyncDetokenizationEnabled", engine.getConfig().isEnableAsyncDetokenization());
+        if (engine.getConfig().getKvCacheQuantFormat() != null) {
+            map.put("kvCacheQuantFormat", engine.getConfig().getKvCacheQuantFormat().name());
+        }
         map.put("activeStreams", scheduler.getActiveCount());
         map.put("queuedStreams", scheduler.getWaitingCount() + pendingQueue.size());
         long preCancelled = preDispatchCancelled.get();
@@ -283,13 +308,21 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         map.put("requestsCancelled", stats.getRequestsCancelled() + preCancelled);
         map.put("prefillChunksExecuted", stats.getPrefillChunksExecuted());
         map.put("batchedDecodeSteps", stats.getBatchedDecodeSteps());
+        map.put("coBatchedSteps", stats.getCoBatchedSteps());
+        map.put("coBatchedPrefillTokens", stats.getCoBatchedPrefillTokens());
         map.put("totalDecodeTokens", stats.getTotalDecodeTokens());
         map.put("averageDecodeBatchSize", stats.averageDecodeBatchSize());
+        map.put("adapterRoutedTokens", stats.getAdapterRoutedTokens());
+        map.put("registeredAdapters", adapterRegistry == null ? 0 : adapterRegistry.size());
+        map.put("multimodalRequestsSubmitted", stats.getMultimodalRequestsSubmitted());
         map.put("prefixBlocksShared", stats.getPrefixBlocksShared());
         map.put("prefixTokensSkipped", stats.getPrefixTokensSkipped());
         map.put("persistentPrefixHits", stats.getPersistentPrefixHits());
         map.put("residentPrefixBlocks", engine.getResidentPrefixBlockCount());
         map.put("evictablePrefixBlocks", engine.getEvictablePrefixBlockCount());
+        map.put("quantizedPrefixBlocks", engine.getQuantizedPrefixBlockCount());
+        map.put("quantizedBlockCompressions", engine.getQuantizedBlockCompressions());
+        map.put("quantizedBlockDecompressions", engine.getQuantizedBlockDecompressions());
         map.put("kvPoolUtilization", engine.getKvPoolUtilization());
         map.put("preemptionsExecuted", stats.getPreemptionsExecuted());
         map.put("kvSwapOuts", stats.getKvSwapOuts());
@@ -382,6 +415,27 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         sb.append("# TYPE kompile_llm_prefix_tokens_skipped_total counter\n");
         sb.append("kompile_llm_prefix_tokens_skipped_total{model=\"").append(label).append("\"} ")
                 .append(stats.getPrefixTokensSkipped()).append('\n');
+        sb.append("# HELP kompile_llm_cobatched_steps_total Forward steps co-batching prefill and decode lanes\n");
+        sb.append("# TYPE kompile_llm_cobatched_steps_total counter\n");
+        sb.append("kompile_llm_cobatched_steps_total{model=\"").append(label).append("\"} ")
+                .append(stats.getCoBatchedSteps()).append('\n');
+        sb.append("# HELP kompile_llm_cobatched_prefill_tokens_total Prefill tokens executed in co-batched steps\n");
+        sb.append("# TYPE kompile_llm_cobatched_prefill_tokens_total counter\n");
+        sb.append("kompile_llm_cobatched_prefill_tokens_total{model=\"").append(label).append("\"} ")
+                .append(stats.getCoBatchedPrefillTokens()).append('\n');
+        sb.append("# HELP kompile_llm_adapter_routed_tokens_total Decode tokens routed through active LoRA adapters\n");
+        sb.append("# TYPE kompile_llm_adapter_routed_tokens_total counter\n");
+        sb.append("kompile_llm_adapter_routed_tokens_total{model=\"").append(label).append("\"} ")
+                .append(stats.getAdapterRoutedTokens()).append('\n');
+        sb.append("# HELP kompile_llm_quantized_prefix_blocks Cold prefix KV blocks held in quantized tier\n");
+        sb.append("# TYPE kompile_llm_quantized_prefix_blocks gauge\n");
+        sb.append("kompile_llm_quantized_prefix_blocks{model=\"").append(label).append("\"} ")
+                .append(engine.getQuantizedPrefixBlockCount()).append('\n');
+        MultiLoraAdapterRegistry adapterRegistry = engine.getAdapterRegistry();
+        sb.append("# HELP kompile_llm_registered_adapters Currently registered runtime LoRA adapters\n");
+        sb.append("# TYPE kompile_llm_registered_adapters gauge\n");
+        sb.append("kompile_llm_registered_adapters{model=\"").append(label).append("\"} ")
+                .append(adapterRegistry == null ? 0 : adapterRegistry.size()).append('\n');
         return sb.toString();
     }
 
@@ -425,8 +479,14 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             return null;
         }
         try {
-            LLaMAArchitecture llama = new LLaMAArchitecture();
-            ArchitectureConfig archConfig = llama.getConfig(ggmlMetadata);
+            ModelArchitecture arch = ArchitectureRegistry.detectArchitecture(ggmlMetadata);
+            if (arch == null || !arch.supportsPagedDecodeGraph(ggmlMetadata)) {
+                logger.info("Architecture '{}' does not advertise native paged decode graph support; "
+                                + "using universal continuous batching engine",
+                        ggmlMetadata.getArchitecture());
+                return null;
+            }
+            ArchitectureConfig archConfig = arch.getConfig(ggmlMetadata);
             if (archConfig.getNumLayers() <= 0 || archConfig.getNumKVHeads() <= 0) {
                 return null;
             }
@@ -443,8 +503,8 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             boolean hasStandardQkv = sharedWeights.containsKey("blk.0.attn_q.weight")
                     || sharedWeights.containsKey("blk.0.attn_qkv.weight");
             if (!sharedWeights.containsKey("token_embd.weight") || !hasStandardQkv) {
-                logger.info("Skipping ContinuousBatchEngine paged graph: decoder weights do not expose standard "
-                        + "LLaMA-family QKV projections");
+                logger.info("Skipping ContinuousBatchEngine paged graph for '{}': decoder weights do not expose "
+                        + "standard paged-attention QKV projections", arch.getName());
                 return null;
             }
 
@@ -456,7 +516,10 @@ public final class ContinuousBatchDriver implements AutoCloseable {
                     .pagedKvBlockSize(effectiveBlockSize)
                     .build();
 
-            SameDiff pagedDecodeGraph = llama.buildPagedDecodeGraph(archConfig, sharedWeights, pagedOpts);
+            SameDiff pagedDecodeGraph = arch.buildPagedDecodeGraph(ggmlMetadata, sharedWeights, pagedOpts);
+            if (pagedDecodeGraph == null) {
+                return null;
+            }
             ContinuousBatchConfig resolvedConfig = batchConfig.toBuilder()
                     .blockSize(effectiveBlockSize)
                     .ropeFreqBase(archConfig.getRopeFreqBase() > 0.0 ? archConfig.getRopeFreqBase() : 10000.0)
@@ -504,6 +567,9 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             String ggufLayer = "blk." + layer + ".";
             mapVar(decoder, sdLayer + "input_layernorm.weight", ggufLayer + "attn_norm.weight", weights);
             mapVar(decoder, sdLayer + "post_attention_layernorm.weight", ggufLayer + "ffn_norm.weight", weights);
+            mapVar(decoder, sdLayer + "post_attention_norm.weight", ggufLayer + "post_attention_norm.weight", weights);
+            mapVar(decoder, sdLayer + "post_feedforward_layernorm.weight", ggufLayer + "post_ffw_norm.weight", weights);
+            mapVar(decoder, sdLayer + "ple.weight", ggufLayer + "ple.weight", weights);
             mapVar(decoder, sdLayer + "self_attn.q_proj.weight", ggufLayer + "attn_q.weight", weights);
             mapVar(decoder, sdLayer + "self_attn.k_proj.weight", ggufLayer + "attn_k.weight", weights);
             mapVar(decoder, sdLayer + "self_attn.v_proj.weight", ggufLayer + "attn_v.weight", weights);
@@ -515,6 +581,8 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             mapVar(decoder, sdLayer + "self_attn.v_proj.bias", ggufLayer + "attn_v.bias", weights);
             mapVar(decoder, sdLayer + "self_attn.q_norm.weight", ggufLayer + "attn_q_norm.weight", weights);
             mapVar(decoder, sdLayer + "self_attn.k_norm.weight", ggufLayer + "attn_k_norm.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.q_norm_" + layer + ".weight", ggufLayer + "attn_q_norm.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.k_norm_" + layer + ".weight", ggufLayer + "attn_k_norm.weight", weights);
             mapVar(decoder, sdLayer + "mlp.gate_proj.weight", ggufLayer + "ffn_gate.weight", weights);
             mapVar(decoder, sdLayer + "mlp.up_proj.weight", ggufLayer + "ffn_up.weight", weights);
             mapVar(decoder, sdLayer + "mlp.down_proj.weight", ggufLayer + "ffn_down.weight", weights);

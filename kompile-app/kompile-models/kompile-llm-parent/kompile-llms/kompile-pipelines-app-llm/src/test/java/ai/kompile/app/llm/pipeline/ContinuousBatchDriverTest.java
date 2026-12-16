@@ -146,6 +146,12 @@ class ContinuousBatchDriverTest {
             assertEquals(4, stats.get("maxStreams"));
             assertTrue(((Number) stats.get("requestsCompleted")).longValue() >= 2L);
             assertTrue(((Number) stats.get("requestsCancelled")).longValue() >= 1L);
+            assertNotNull(stats.get("coBatchedSteps"));
+            assertNotNull(stats.get("coBatchedPrefillTokens"));
+            assertNotNull(stats.get("adapterRoutedTokens"));
+            assertNotNull(stats.get("quantizedPrefixBlocks"));
+            assertNotNull(stats.get("multimodalRequestsSubmitted"));
+            assertEquals(0, stats.get("registeredAdapters"));
 
             Map<String, Object> receipt = ContinuousBatchDriver.toAdmissionReceiptMap(engine.getAdmissionReceipt());
             assertNotNull(receipt.get("admitted"));
@@ -156,6 +162,9 @@ class ContinuousBatchDriverTest {
             assertTrue(prom.contains("kompile_llm_ttft_ms{model=\"test-model\",quantile=\"0.95\"}"), prom);
             assertTrue(prom.contains("kompile_llm_itl_ms{model=\"test-model\",quantile=\"0.95\"}"), prom);
             assertTrue(prom.contains("kompile_llm_resident_prefix_blocks{model=\"test-model\"}"), prom);
+            assertTrue(prom.contains("kompile_llm_cobatched_steps_total{model=\"test-model\"}"), prom);
+            assertTrue(prom.contains("kompile_llm_adapter_routed_tokens_total{model=\"test-model\"}"), prom);
+            assertTrue(prom.contains("kompile_llm_quantized_prefix_blocks{model=\"test-model\"}"), prom);
         }
     }
 }

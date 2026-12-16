@@ -39,6 +39,7 @@ import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.QuantizedPagedKVCache;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.nd4j.ggml.format.GGMLMetadata;
@@ -71,6 +72,7 @@ import java.io.IOException;
 import java.io.ByteArrayInputStream;
 import java.nio.file.DirectoryStream;
 import java.util.Base64;
+import java.util.Locale;
 import javax.imageio.ImageIO;
 import org.nd4j.autodiff.samediff.serde.ModelSizeInfo;
 import org.nd4j.linalg.factory.Nd4j;
@@ -2017,6 +2019,10 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     boolean enableKvPreemption = booleanOpt(opts, "enableKvPreemption", true);
                     boolean enableKvHostSwap = booleanOpt(opts, "enableKvHostSwap", true);
                     boolean enablePersistentPrefixCache = booleanOpt(opts, "enablePersistentPrefixCache", true);
+                    boolean enableAsyncDetokenization = booleanOpt(opts, "enableAsyncDetokenization", true);
+                    QuantizedPagedKVCache.QuantFormat kvCacheQuantFormat = parseKvCacheQuantFormat(
+                            stringOpt(opts, "kvCacheQuantFormat",
+                                    System.getProperty("kompile.local.serving.kvCacheQuantFormat", "")));
                     ContinuousBatchConfig batchConfig = ContinuousBatchConfig.builder()
                             .maxStreams(maxStreams)
                             .maxContextLength(batchContextLen)
@@ -2026,6 +2032,8 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .decodePipelineDepth(decodePipelineDepth)
                             .enablePrefixSharing(prefixCache.enabled() || kvCacheStrategy == KvCacheStrategy.PAGED)
                             .enablePersistentPrefixCache(enablePersistentPrefixCache)
+                            .kvCacheQuantFormat(kvCacheQuantFormat)
+                            .enableAsyncDetokenization(enableAsyncDetokenization)
                             .enableKvPreemption(enableKvPreemption)
                             .enableKvHostSwap(enableKvHostSwap)
                             .enableNgramSpeculation(enableNgramSpeculation)
@@ -2457,12 +2465,29 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     private static KvCacheStrategy kvCacheStrategyOpt(Map<String, Object> opts) {
         String configured = stringOpt(opts, "kvCacheType", "STATIC");
         try {
-            return KvCacheStrategy.valueOf(configured.trim().toUpperCase(java.util.Locale.ROOT));
+            return KvCacheStrategy.valueOf(configured.trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException(
                     "Unsupported kvCacheType '" + configured + "'. Expected one of "
                             + java.util.Arrays.toString(KvCacheStrategy.values()),
                     e);
+        }
+    }
+
+    private static QuantizedPagedKVCache.QuantFormat parseKvCacheQuantFormat(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String normalized = raw.trim().toUpperCase(Locale.ROOT);
+        if ("NONE".equals(normalized) || "OFF".equals(normalized) || "FP16".equals(normalized)
+                || "FP32".equals(normalized) || "BF16".equals(normalized)) {
+            return null;
+        }
+        try {
+            return QuantizedPagedKVCache.QuantFormat.valueOf(normalized);
+        } catch (IllegalArgumentException e) {
+            logger.warn("Ignoring unsupported kvCacheQuantFormat '{}'; keeping unquantized cold prefix tier", raw);
+            return null;
         }
     }
 
