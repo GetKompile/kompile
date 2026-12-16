@@ -21,6 +21,7 @@ import ai.kompile.staging.conversion.ggml.GgmlImporter;
 import ai.kompile.staging.conversion.ggml.GgmlModelInfo;
 import ai.kompile.staging.web.dto.*;
 import ai.kompile.utils.LocalModelMetadata;
+import ai.kompile.utils.SameDiffMetadataReader;
 import ai.kompile.utils.inference.InferenceBatchPlanner;
 import jakarta.annotation.PreDestroy;
 import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.ModelFamily;
@@ -241,11 +242,13 @@ public class LlmExecutionService {
                     resolvedChatTemplate = null;
                 }
                 String architecture = null;
+                int probedHiddenSize = 0;
                 String artifactName = decoderPathObj.getFileName() != null
                         ? decoderPathObj.getFileName().toString() : "";
                 if (directGguf) {
                     try (GGUFReader reader = new GGUFReader(decoderPathObj.toFile())) {
                         architecture = reader.getHeader().getArchitecture();
+                        probedHiddenSize = reader.getHeader().getEmbeddingLength();
                         String declaredName = reader.getHeader().getModelName();
                         if (declaredName != null && !declaredName.isBlank()) {
                             artifactName = artifactName + " " + declaredName;
@@ -253,25 +256,23 @@ public class LlmExecutionService {
                     } catch (Exception e) {
                         log.debug("Could not read GGUF header metadata from '{}': {}", decoderPathObj, e.getMessage());
                     }
+                } else {
+                    Map<String, String> sdMeta = SameDiffMetadataReader.readMetadata(decoderPathObj);
+                    if (!sdMeta.isEmpty()) {
+                        architecture = SameDiffMetadataReader.extractArchitecture(sdMeta).orElse(null);
+                        probedHiddenSize = SameDiffMetadataReader.extractHiddenSize(sdMeta).orElse(0);
+                        String declaredName = SameDiffMetadataReader.extractModelName(sdMeta).orElse(null);
+                        if (declaredName != null && !declaredName.isBlank()) {
+                            artifactName = artifactName + " " + declaredName;
+                        }
+                    }
                 }
 
                 LlmModelSet modelSet = LlmModelSet.getModelSet(modelId);
-                int modelContextWindow;
-                int hiddenSize;
-                if (modelSet != null && modelSet.getMaxPositionEmbeddings() > 0) {
-                    modelContextWindow = modelSet.getMaxPositionEmbeddings();
-                    hiddenSize = modelSet.getHiddenSize();
-                } else if (inspected.contextLength() > 0) {
-                    modelContextWindow = inspected.contextLength();
-                    hiddenSize = modelSet != null ? modelSet.getHiddenSize() : 0;
-                } else {
-                    modelContextWindow = decoderConfig.getMaxContextLength() > 0
-                            ? decoderConfig.getMaxContextLength() : 2048;
-                    hiddenSize = 0;
-                }
-                if (decoderConfig.getMaxContextLength() > 0) {
-                    modelContextWindow = Math.min(modelContextWindow, decoderConfig.getMaxContextLength());
-                }
+                int[] dims = resolveModelContextAndHiddenSize(
+                        inspected.contextLength(), probedHiddenSize, modelSet, decoderConfig.getMaxContextLength());
+                int modelContextWindow = dims[0];
+                int hiddenSize = dims[1];
 
                 // Choose between hardware/model-aware auto-sizing (GenerationRuntimeBudget) and
                 // explicit bucket/context ceilings when configured by operator properties or decoderConfig.
@@ -1953,6 +1954,38 @@ public class LlmExecutionService {
 
     private static Map<String, Object> immutableMap(Map<String, Object> values) {
         return Collections.unmodifiableMap(new LinkedHashMap<>(values));
+    }
+
+    /**
+     * Resolve effective model context window and hidden size, preferring metadata probed directly
+     * from the model artifact ({@code .sdz}/{@code .sdnb} FlatGraph metadata, GGUF header, or
+     * sibling {@code config.json}) over static {@link LlmModelSet} fallbacks.
+     */
+    public static int[] resolveModelContextAndHiddenSize(
+            int probedContextLength,
+            int probedHiddenSize,
+            LlmModelSet modelSet,
+            int decoderMaxContextLength) {
+        int modelContextWindow;
+        if (probedContextLength > 0) {
+            modelContextWindow = probedContextLength;
+        } else if (modelSet != null && modelSet.getMaxPositionEmbeddings() > 0) {
+            modelContextWindow = modelSet.getMaxPositionEmbeddings();
+        } else {
+            modelContextWindow = decoderMaxContextLength > 0 ? decoderMaxContextLength : 2048;
+        }
+        if (decoderMaxContextLength > 0) {
+            modelContextWindow = Math.min(modelContextWindow, decoderMaxContextLength);
+        }
+        int hiddenSize;
+        if (probedHiddenSize > 0) {
+            hiddenSize = probedHiddenSize;
+        } else if (modelSet != null && modelSet.getHiddenSize() > 0) {
+            hiddenSize = modelSet.getHiddenSize();
+        } else {
+            hiddenSize = 0;
+        }
+        return new int[]{modelContextWindow, hiddenSize};
     }
 
     /**

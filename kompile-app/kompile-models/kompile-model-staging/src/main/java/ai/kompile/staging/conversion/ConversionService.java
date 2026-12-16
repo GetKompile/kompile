@@ -25,6 +25,13 @@ import org.nd4j.ggml.convert.ConversionOptions;
 import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
 import org.eclipse.deeplearning4j.safetensors.SafeTensorsPipelineLoader;
 import ai.kompile.staging.download.StagingCancellation;
+import ai.kompile.utils.GgufMetadataReader;
+import ai.kompile.utils.LocalModelMetadata;
+import ai.kompile.utils.SameDiffMetadataReader;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.nd4j.ggml.format.GGUFHeader;
+import org.nd4j.ggml.format.GGUFReader;
 import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 import org.nd4j.samediff.frameworkimport.tensorflow.importer.TensorflowFrameworkImporter;
 import org.slf4j.Logger;
@@ -40,8 +47,11 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 
@@ -175,13 +185,14 @@ public class ConversionService {
 
             // SDZSerializer is the canonical format owner. It creates the complete atomic
             // SDNB shard set internally and packages those shards into one runtime .sdz.
+            Map<String, String> modelMetadata = extractSourceModelMetadata(inputPath, resolvedFormat);
             pendingOutput = canonicalOutput.resolveSibling(
                     "." + UUID.randomUUID() + ".pending-" + canonicalOutput.getFileName());
             SDZSerializer.save(
                     sameDiff,
                     pendingOutput.toFile(),
                     true,
-                    Collections.emptyMap());
+                    modelMetadata);
             signal.checkpoint();
 
             SameDiff reloaded = SDZSerializer.load(pendingOutput.toFile(), true);
@@ -231,6 +242,168 @@ public class ConversionService {
                     log.warn("Could not remove partial canonical SDZ {}", pendingOutput, cleanupFailure);
                 }
             }
+        }
+    }
+
+    /**
+     * Extract durable model metadata (context window, architecture, dimensions, chat template)
+     * from the source artifact or sibling {@code config.json} so the converted {@code .sdz}
+     * carries its own authoritative metadata inside {@code FlatGraph.metadataKeys/Values}.
+     */
+    static Map<String, String> extractSourceModelMetadata(Path inputPath, String resolvedFormat) {
+        Map<String, String> metadata = new LinkedHashMap<>();
+        if (resolvedFormat != null && !resolvedFormat.isBlank()) {
+            metadata.put(SameDiffMetadataReader.KEY_SOURCE_FORMAT, resolvedFormat);
+        }
+        if (inputPath == null) {
+            return metadata;
+        }
+        boolean isGguf = "gguf".equalsIgnoreCase(resolvedFormat)
+                || "ggml".equalsIgnoreCase(resolvedFormat)
+                || (inputPath.getFileName() != null
+                && inputPath.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gguf"));
+        if (isGguf && Files.isRegularFile(inputPath)) {
+            extractGgufMetadata(inputPath, metadata);
+        }
+        Path parent = Files.isDirectory(inputPath) ? inputPath : inputPath.toAbsolutePath().getParent();
+        if (parent != null) {
+            Path configJson = parent.resolve("config.json");
+            if (Files.isRegularFile(configJson)) {
+                extractConfigJsonMetadata(configJson, metadata);
+            }
+        }
+        if (!metadata.containsKey(SameDiffMetadataReader.KEY_CONTEXT_LENGTH)) {
+            int fallbackCtx = LocalModelMetadata.readContextLength(inputPath);
+            if (fallbackCtx > 0) {
+                metadata.put(SameDiffMetadataReader.KEY_CONTEXT_LENGTH, Integer.toString(fallbackCtx));
+            }
+        }
+        if (!metadata.containsKey(SameDiffMetadataReader.KEY_CHAT_TEMPLATE)) {
+            String chatTemplate = LocalModelMetadata.readChatTemplate(inputPath);
+            if (chatTemplate != null && !chatTemplate.isBlank()) {
+                metadata.put(SameDiffMetadataReader.KEY_CHAT_TEMPLATE, chatTemplate);
+            }
+        }
+        return metadata;
+    }
+
+    private static void extractGgufMetadata(Path inputPath, Map<String, String> metadata) {
+        try (GGUFReader reader = new GGUFReader(inputPath.toFile())) {
+            GGUFHeader header = reader.getHeader();
+            if (header != null) {
+                String arch = header.getArchitecture();
+                if (arch != null && !arch.isBlank()) {
+                    metadata.put(SameDiffMetadataReader.KEY_ARCHITECTURE, arch.trim());
+                }
+                String name = header.getModelName();
+                if (name != null && !name.isBlank()) {
+                    metadata.put(SameDiffMetadataReader.KEY_MODEL_NAME, name.trim());
+                }
+                int contextLength = header.getContextLength();
+                if (contextLength > 0) {
+                    metadata.put(SameDiffMetadataReader.KEY_CONTEXT_LENGTH, Integer.toString(contextLength));
+                    if (arch != null && !arch.isBlank()) {
+                        metadata.put(arch.trim() + ".context_length", Integer.toString(contextLength));
+                    }
+                }
+                int hiddenSize = header.getEmbeddingLength();
+                if (hiddenSize > 0) {
+                    metadata.put(SameDiffMetadataReader.KEY_HIDDEN_SIZE, Integer.toString(hiddenSize));
+                }
+                int layers = header.getBlockCount();
+                if (layers > 0) {
+                    metadata.put(SameDiffMetadataReader.KEY_NUM_LAYERS, Integer.toString(layers));
+                }
+                int heads = header.getAttentionHeadCount();
+                if (heads > 0) {
+                    metadata.put(SameDiffMetadataReader.KEY_ATTENTION_HEADS, Integer.toString(heads));
+                }
+                int kvHeads = header.getAttentionHeadCountKV();
+                if (kvHeads > 0) {
+                    metadata.put(SameDiffMetadataReader.KEY_KV_HEADS, Integer.toString(kvHeads));
+                }
+                int vocabSize = header.getVocabSize();
+                if (vocabSize > 0) {
+                    metadata.put(SameDiffMetadataReader.KEY_VOCAB_SIZE, Integer.toString(vocabSize));
+                }
+                String chatTemplate = header.getChatTemplate();
+                if (chatTemplate != null && !chatTemplate.isBlank()) {
+                    metadata.put(SameDiffMetadataReader.KEY_CHAT_TEMPLATE, chatTemplate);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Falling back to streaming GGUF metadata reader for {}: {}", inputPath, e.getMessage());
+            Optional<Integer> ctx = GgufMetadataReader.readContextLength(inputPath);
+            ctx.filter(v -> v > 0).ifPresent(v ->
+                    metadata.put(SameDiffMetadataReader.KEY_CONTEXT_LENGTH, Integer.toString(v)));
+            GgufMetadataReader.readString(inputPath, GGUFHeader.KEY_GENERAL_ARCHITECTURE)
+                    .filter(s -> !s.isBlank())
+                    .ifPresent(s -> metadata.put(SameDiffMetadataReader.KEY_ARCHITECTURE, s.trim()));
+            GgufMetadataReader.readString(inputPath, GGUFHeader.KEY_GENERAL_NAME)
+                    .filter(s -> !s.isBlank())
+                    .ifPresent(s -> metadata.put(SameDiffMetadataReader.KEY_MODEL_NAME, s.trim()));
+            GgufMetadataReader.readString(inputPath, LocalModelMetadata.GGUF_CHAT_TEMPLATE_KEY)
+                    .filter(s -> !s.isBlank())
+                    .ifPresent(s -> metadata.put(SameDiffMetadataReader.KEY_CHAT_TEMPLATE, s));
+        }
+    }
+
+    private static void extractConfigJsonMetadata(Path configJson, Map<String, String> metadata) {
+        try {
+            JsonNode root = new ObjectMapper().readTree(configJson.toFile());
+            JsonNode textConfig = root.has("text_config") && root.get("text_config").isObject()
+                    ? root.get("text_config")
+                    : root;
+            putIfAbsentText(metadata, SameDiffMetadataReader.KEY_ARCHITECTURE,
+                    firstNonBlankText(textConfig, root, "model_type"));
+            putIfAbsentPositiveInt(metadata, SameDiffMetadataReader.KEY_CONTEXT_LENGTH,
+                    firstPositiveInt(textConfig, root,
+                            "max_position_embeddings", "max_seq_len", "seq_length", "n_ctx",
+                            "model_max_length", "context_length"));
+            putIfAbsentPositiveInt(metadata, SameDiffMetadataReader.KEY_HIDDEN_SIZE,
+                    firstPositiveInt(textConfig, root, "hidden_size", "n_embd", "d_model"));
+            putIfAbsentPositiveInt(metadata, SameDiffMetadataReader.KEY_NUM_LAYERS,
+                    firstPositiveInt(textConfig, root, "num_hidden_layers", "n_layer", "num_layers"));
+            putIfAbsentPositiveInt(metadata, SameDiffMetadataReader.KEY_ATTENTION_HEADS,
+                    firstPositiveInt(textConfig, root, "num_attention_heads", "n_head"));
+            putIfAbsentPositiveInt(metadata, SameDiffMetadataReader.KEY_KV_HEADS,
+                    firstPositiveInt(textConfig, root, "num_key_value_heads", "num_kv_heads"));
+            putIfAbsentPositiveInt(metadata, SameDiffMetadataReader.KEY_VOCAB_SIZE,
+                    firstPositiveInt(textConfig, root, "vocab_size"));
+        } catch (Exception e) {
+            log.debug("Could not extract metadata from {}: {}", configJson, e.getMessage());
+        }
+    }
+
+    private static String firstNonBlankText(JsonNode primary, JsonNode fallback, String... keys) {
+        for (String key : keys) {
+            String value = primary.path(key).asText("");
+            if (!value.isBlank()) return value.trim();
+            value = fallback.path(key).asText("");
+            if (!value.isBlank()) return value.trim();
+        }
+        return null;
+    }
+
+    private static int firstPositiveInt(JsonNode primary, JsonNode fallback, String... keys) {
+        for (String key : keys) {
+            int v = primary.path(key).asInt(0);
+            if (v > 0) return v;
+            v = fallback.path(key).asInt(0);
+            if (v > 0) return v;
+        }
+        return 0;
+    }
+
+    private static void putIfAbsentText(Map<String, String> metadata, String key, String value) {
+        if (value != null && !value.isBlank() && !metadata.containsKey(key)) {
+            metadata.put(key, value);
+        }
+    }
+
+    private static void putIfAbsentPositiveInt(Map<String, String> metadata, String key, int value) {
+        if (value > 0 && !metadata.containsKey(key)) {
+            metadata.put(key, Integer.toString(value));
         }
     }
 

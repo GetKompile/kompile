@@ -19,6 +19,7 @@ package ai.kompile.staging.optimization;
 import ai.kompile.staging.config.StagingSettingsService;
 import ai.kompile.modelmanager.registry.ModelMetadata;
 import ai.kompile.modelmanager.registry.RegistryService;
+import ai.kompile.utils.SameDiffMetadataReader;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
@@ -340,11 +341,14 @@ public class OptimizationService {
             int opsAfter = optimizedSd.ops().length;
             int varsAfter = optimizedSd.variables().size();
 
+            // Preserve embedded FlatGraph metadata before overwriting the artifact.
+            Map<String, String> preservedMetadata = SameDiffMetadataReader.readPreservableMetadata(modelPath);
+
             // Save optimized model first
             if (isZipFormat) {
-                SDZSerializer.save(optimizedSd, modelPath.toFile(), true, Collections.emptyMap());
+                SDZSerializer.save(optimizedSd, modelPath.toFile(), true, preservedMetadata);
             } else {
-                SameDiffSerializer.saveAutoShard(optimizedSd, modelPath.toFile(), true, Collections.emptyMap());
+                SameDiffSerializer.saveAutoShard(optimizedSd, modelPath.toFile(), true, preservedMetadata);
             }
 
             // Validate by loading the saved model back and running inference

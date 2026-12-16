@@ -649,7 +649,7 @@ public class StagingService implements ai.kompile.core.staging.StagingServiceApi
             }
             if (type.isLlm()
                     && (metadata.getMaxSequenceLength() == null || metadata.getMaxSequenceLength() <= 0)) {
-                enrichLlmContextFromGguf(artifactDir, modelFile, metadata);
+                enrichLlmContextFromArtifact(artifactDir, modelFile, metadata);
             }
 
             // Use LLM-style tokenizer config for LLM models (no BERT lowercasing)
@@ -708,37 +708,26 @@ public class StagingService implements ai.kompile.core.staging.StagingServiceApi
     }
 
     /**
-     * Persist the GGUF-declared context window ({@code <arch>.context_length}) into the registry
-     * entry's metadata at promotion time, so every registry consumer budgets from the model's real
-     * window instead of a small default (LFM2.5 declares 128k; the old default budgeted 2k).
-     * Prefers the promoted model file; falls back to the first {@code .gguf} in the production dir
-     * (sharded promotions register a marker as the model file).
+     * Persist the model-declared context window into the registry entry's metadata at promotion
+     * time, probing the promoted artifact itself ({@code .sdz}/{@code .sdnb} FlatGraph metadata,
+     * GGUF header, or sibling {@code config.json}) so every registry consumer budgets from the
+     * model's real window instead of a small default.
      */
-    private void enrichLlmContextFromGguf(Path productionDir, Path modelFile, ModelMetadata metadata) {
+    private void enrichLlmContextFromArtifact(Path productionDir, Path modelFile, ModelMetadata metadata) {
         try {
-            Path gguf = null;
-            if (modelFile != null
-                    && modelFile.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".gguf")) {
-                gguf = modelFile;
-            } else if (productionDir != null && Files.isDirectory(productionDir)) {
-                try (DirectoryStream<Path> ds = Files.newDirectoryStream(productionDir, "*.gguf")) {
-                    for (Path p : ds) {
-                        gguf = p;
-                        break;
-                    }
-                }
+            int context = modelFile != null
+                    ? ai.kompile.utils.LocalModelMetadata.readContextLength(modelFile)
+                    : 0;
+            if (context <= 0 && productionDir != null) {
+                context = ai.kompile.utils.LocalModelMetadata.readContextLength(productionDir);
             }
-            if (gguf == null) {
-                return;
-            }
-            Integer context = ai.kompile.utils.GgufMetadataReader.readContextLength(gguf).orElse(null);
-            if (context != null && context > 0) {
+            if (context > 0) {
                 metadata.setMaxSequenceLength(context);
-                log.info("Registry metadata: context window {} read from GGUF header {} at promotion",
-                        context, gguf.getFileName());
+                log.info("Registry metadata: context window {} read from model artifact {} at promotion",
+                        context, modelFile != null ? modelFile.getFileName() : productionDir);
             }
         } catch (Exception e) {
-            log.debug("GGUF context enrichment skipped: {}", e.getMessage());
+            log.debug("Model artifact context enrichment skipped: {}", e.getMessage());
         }
     }
 

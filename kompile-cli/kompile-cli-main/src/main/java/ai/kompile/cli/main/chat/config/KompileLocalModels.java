@@ -5,12 +5,17 @@
  */
 package ai.kompile.cli.main.chat.config;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.auth.ManagedCredential;
+import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
 import ai.kompile.cli.main.models.LocalModelManagerService;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import ai.kompile.modelmanager.KompileModelManager;
+import ai.kompile.modelmanager.registry.ModelEntry;
+import ai.kompile.modelmanager.registry.ModelMetadata;
+import ai.kompile.modelmanager.registry.ModelRegistry;
 import ai.kompile.project.KompileProjectStore;
 import ai.kompile.utils.LocalModelMetadata;
 
@@ -106,6 +111,9 @@ public final class KompileLocalModels {
         String defaultValue = controls.defaultValue();
         String source = variants.isEmpty() ? "" : LocalModelThinking.CAPABILITY_SOURCE;
         int contextWindow = info.contextLength();
+        if (contextWindow <= 0) {
+            contextWindow = registryContextLength(modelId);
+        }
         int maxOutput = 0;
 
         if (stagingStatus != null && stagingStatus.modelId() != null
@@ -137,32 +145,117 @@ public final class KompileLocalModels {
         }
     }
 
-    /** Local disk context length (config.json or GGUF header) for a kompile-local model, or 0 if unknown. */
+    /**
+     * Local disk context length probed from the model artifact ({@code .sdz}/{@code .sdnb}
+     * FlatGraph metadata, GGUF header, or {@code config.json}) or the promoted model registry's
+     * {@code metadata.max_sequence_length}, or 0 if unknown.
+     */
     public static int localContextLength(String modelId) {
         if (modelId == null || modelId.isBlank()) return 0;
-        return inspectModel(modelId, null).contextLength();
+        int fromArtifact = inspectModel(modelId, null).contextLength();
+        if (fromArtifact > 0) return fromArtifact;
+        return registryContextLength(modelId);
+    }
+
+    static int registryContextLength(String modelId) {
+        if (modelId == null || modelId.isBlank()) return 0;
+        List<Path> candidates = new ArrayList<>(2);
+        Path projectRoot = currentProjectRoot();
+        if (projectRoot != null) {
+            candidates.add(projectRoot.resolve("data").resolve("models").resolve("registry.json"));
+        }
+        try {
+            candidates.add(KompileHome.homeDirectory().toPath().resolve("models").resolve("registry.json"));
+        } catch (RuntimeException ignored) {
+            // Unresolved home directory
+        }
+        for (Path registryFile : candidates) {
+            int ctx = readRegistryContextLength(registryFile, modelId);
+            if (ctx > 0) return ctx;
+        }
+        return 0;
+    }
+
+    static int readRegistryContextLength(Path registryFile, String modelId) {
+        if (registryFile == null || !Files.isRegularFile(registryFile) || modelId == null || modelId.isBlank()) {
+            return 0;
+        }
+        try {
+            ModelRegistry registry = JsonUtils.standardMapper().readValue(registryFile.toFile(), ModelRegistry.class);
+            if (registry == null || registry.getModels() == null) return 0;
+            String needle = modelId.trim();
+            ModelEntry entry = registry.getModels().get(needle);
+            if (entry == null) {
+                for (Map.Entry<String, ModelEntry> candidate : registry.getModels().entrySet()) {
+                    if (candidate.getKey() != null && candidate.getKey().equalsIgnoreCase(needle)) {
+                        entry = candidate.getValue();
+                        break;
+                    }
+                }
+            }
+            if (entry == null) return 0;
+            ModelMetadata meta = entry.getMetadata();
+            if (meta != null && meta.getMaxSequenceLength() != null && meta.getMaxSequenceLength() > 0) {
+                return meta.getMaxSequenceLength();
+            }
+            // If registry entry lacks max_sequence_length, try probing the registered artifact directly.
+            if (entry.getPath() != null && !entry.getPath().isBlank()) {
+                Path modelsDir = registryFile.getParent();
+                if (modelsDir != null) {
+                    Path entryDir = modelsDir.resolve(entry.getPath());
+                    Path modelFile = (entry.getModelFile() != null && !entry.getModelFile().isBlank())
+                            ? entryDir.resolve(entry.getModelFile())
+                            : entryDir;
+                    int probed = LocalModelMetadata.readContextLength(modelFile);
+                    if (probed > 0) return probed;
+                }
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Best-effort registry lookup
+        }
+        return 0;
     }
 
     /** Chat-template arguments for the configured local model and thinking choice. */
     public static Map<String, Object> templateArguments(String modelId, String thinking) {
+        return templateArguments(modelId, thinking, null);
+    }
+
+    /**
+     * Chat-template arguments for the configured local model and thinking choice, probing an
+     * active local serving endpoint before falling back to the staging server when artifacts are
+     * not on standard local disk paths.
+     */
+    public static Map<String, Object> templateArguments(
+            String modelId, String thinking, String activeBaseUrl) {
         if (thinking == null || thinking.isBlank()) return Map.of();
         LocalModelMetadata.ThinkingControls controls = inspectModel(modelId, null).thinking();
         if (controls.supported()) {
             return controls.templateArguments(thinking);
         }
-        // Fallback when the model is served remotely/by staging and not on standard local disk paths:
-        LocalRunnerMetadataProber.KompileStatusMetadata status =
-                LocalRunnerMetadataProber.probeKompileStatus(LocalModelManagerService.stagingBaseUrl()).orElse(null);
-        if (status != null && status.modelId() != null && status.modelId().equalsIgnoreCase(modelId)
-                && !status.thinkingVariants().isEmpty()) {
-            String toggle = status.thinkingToggleArgument();
-            String effort = status.thinkingEffortArgument();
-            List<String> efforts = status.thinkingVariants().stream()
-                    .filter(v -> !LocalModelMetadata.ENABLED.equalsIgnoreCase(v)
-                            && !LocalModelMetadata.DISABLED.equalsIgnoreCase(v))
-                    .toList();
-            return new LocalModelMetadata.ThinkingControls(toggle, effort, efforts, status.defaultThinking())
-                    .templateArguments(thinking);
+        // Fallback when the model is served on an active local serving child or staging server:
+        List<String> probeUrls = new ArrayList<>(2);
+        if (activeBaseUrl != null && !activeBaseUrl.isBlank()) {
+            probeUrls.add(activeBaseUrl);
+        }
+        String stagingUrl = LocalModelManagerService.stagingBaseUrl();
+        if (stagingUrl != null && !stagingUrl.isBlank() && !probeUrls.contains(stagingUrl)) {
+            probeUrls.add(stagingUrl);
+        }
+        for (String url : probeUrls) {
+            LocalRunnerMetadataProber.KompileStatusMetadata status =
+                    LocalRunnerMetadataProber.probeKompileStatus(url).orElse(null);
+            if (status != null && status.modelId() != null && status.modelId().equalsIgnoreCase(modelId)
+                    && !status.thinkingVariants().isEmpty()) {
+                String toggle = status.thinkingToggleArgument();
+                String effort = status.thinkingEffortArgument();
+                List<String> efforts = status.thinkingVariants().stream()
+                        .filter(v -> !LocalModelMetadata.ENABLED.equalsIgnoreCase(v)
+                                && !LocalModelMetadata.DISABLED.equalsIgnoreCase(v))
+                        .toList();
+                return new LocalModelMetadata.ThinkingControls(toggle, effort, efforts, status.defaultThinking())
+                        .templateArguments(thinking);
+            }
         }
         return LocalModelThinking.templateArguments(modelId, thinking);
     }

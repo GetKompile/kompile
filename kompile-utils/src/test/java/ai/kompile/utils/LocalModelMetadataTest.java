@@ -98,4 +98,35 @@ class LocalModelMetadataTest {
         assertEquals("disabled", controls.defaultValue());
         assertEquals(Map.of("thinking", true), controls.templateArguments("enabled"));
     }
+
+    @Test
+    void readChatTemplateReadsFromTokenizerConfigAndJinjaFallback(@TempDir Path dir) throws Exception {
+        Path jinja = dir.resolve("chat_template.jinja");
+        Files.writeString(jinja, "{%- for m in messages %}{{ m.content }}{%- endfor %}");
+        assertEquals("{%- for m in messages %}{{ m.content }}{%- endfor %}",
+                LocalModelMetadata.readChatTemplate(dir));
+
+        Files.writeString(dir.resolve("tokenizer_config.json"),
+                "{\"chat_template\": \"<|im_start|>{{ messages[0].content }}\"}");
+        assertEquals("<|im_start|>{{ messages[0].content }}",
+                LocalModelMetadata.readChatTemplate(dir));
+    }
+
+    @Test
+    void inspectsContextLengthAndTemplateDirectlyFromSameDiffSdzWithoutConfigJson(@TempDir Path dir) throws Exception {
+        Path sdz = dir.resolve("lfm2.5-1.2b-instruct.sdz");
+        byte[] sdnb = SameDiffMetadataReaderTest.buildSdnbBytes(Map.of(
+                "general.architecture", "lfm2",
+                "lfm2.context_length", "32768",
+                "tokenizer.chat_template", "{% if enable_thinking is defined and enable_thinking %}think{% endif %}"),
+                4096);
+        SameDiffMetadataReaderTest.writeSdz(sdz, "model.sdnb", sdnb, java.util.zip.ZipEntry.STORED);
+
+        LocalModelMetadata.ModelInfo fromFile = LocalModelMetadata.inspectLocation(sdz);
+        assertEquals(32768, fromFile.contextLength());
+        assertEquals(List.of("enabled", "disabled"), fromFile.thinking().values());
+
+        LocalModelMetadata.ModelInfo fromDir = LocalModelMetadata.inspectLocation(dir);
+        assertEquals(32768, fromDir.contextLength());
+    }
 }

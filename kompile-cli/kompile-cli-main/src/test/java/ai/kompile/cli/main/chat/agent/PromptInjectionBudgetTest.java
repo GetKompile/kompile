@@ -23,13 +23,20 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -46,7 +53,8 @@ class PromptInjectionBudgetTest {
         assertEquals(8.0d, PromptInjectionBudget.parseParameterBillions("llama-3.1-8b-instant").orElseThrow(), 1e-6);
         assertTrue(PromptInjectionBudget.parseParameterBillions("claude-sonnet-4").isEmpty());
 
-        assertEquals(32_768, ModelContextWindows.getContextWindow("lfm2.5-1.2b-instruct"));
+        assertFalse(ModelContextWindows.isKnown("lfm2.5-1.2b-instruct"),
+                "Local model context windows must be probed from the model artifact, not hardcoded in ModelContextWindows");
 
         PromptInjectionBudget.Policy small = PromptInjectionBudget.resolvePolicy(true, "lfm2.5-1.2b-instruct", 32_768);
         assertEquals(PromptInjectionBudget.Profile.COMPACT_SMALL, small.profile());
@@ -66,6 +74,17 @@ class PromptInjectionBudgetTest {
 
     @Test
     void smallLocalModelRightSizesCoderPromptAndEmitsPromptContextNotice() throws Exception {
+        // Install a real SameDiff .sdz model under temporary ~/.kompile/models/llm/<id>/
+        // with embedded FlatGraph metadata (no config.json, no GGUF, no hardcoded catalog entry)
+        // so ModelContextResolver probes 32,768 directly from the SameDiff artifact itself.
+        Path modelDir = Path.of(System.getProperty("user.home"))
+                .resolve(".kompile").resolve("models").resolve("llm").resolve("lfm2.5-1.2b-instruct");
+        Files.createDirectories(modelDir);
+        Files.writeString(modelDir.resolve("tokenizer.json"), "{\"type\":\"BPE\"}", StandardCharsets.UTF_8);
+        writeMinimalSdz(modelDir.resolve("model.sdz"), Map.of(
+                "general.architecture", "lfm2",
+                "lfm2.context_length", "32768"));
+
         Files.writeString(workingDirectory.resolve("AGENTS.md"),
                 "# Project Rules\n" + "Detailed repo architecture rule line.\n".repeat(200),
                 StandardCharsets.UTF_8);
@@ -135,5 +154,88 @@ class PromptInjectionBudgetTest {
         assertEquals("lfm2.5-1.2b-instruct", parsed.path("data").path("model").asText());
         assertEquals(32_768, parsed.path("data").path("contextWindow").asInt());
         assertTrue(parsed.path("data").path("summary").asText().contains("32k ctx"));
+    }
+
+    private static void writeMinimalSdz(Path sdzPath, Map<String, String> metadata) throws Exception {
+        List<String> keys = new ArrayList<>(metadata.keySet());
+        List<String> vals = new ArrayList<>(metadata.values());
+        int n = keys.size();
+        int vtablePos = 4;
+        int rootTablePos = 32;
+        int keysFieldPos = rootTablePos + 4;
+        int valsFieldPos = rootTablePos + 8;
+        int keysVecPos = rootTablePos + 12;
+        int valsVecPos = keysVecPos + 4 + n * 4;
+        int stringsStart = valsVecPos + 4 + n * 4;
+
+        ByteArrayOutputStream strings = new ByteArrayOutputStream();
+        int[] keyStrPos = new int[n];
+        int[] valStrPos = new int[n];
+        for (int i = 0; i < n; i++) {
+            keyStrPos[i] = stringsStart + strings.size();
+            writeFbString(strings, keys.get(i));
+        }
+        for (int i = 0; i < n; i++) {
+            valStrPos[i] = stringsStart + strings.size();
+            writeFbString(strings, vals.get(i));
+        }
+
+        ByteBuffer fb = ByteBuffer.allocate(stringsStart + strings.size()).order(ByteOrder.LITTLE_ENDIAN);
+        fb.putInt(0, rootTablePos);
+        fb.putShort(vtablePos, (short) 26);
+        fb.putShort(vtablePos + 2, (short) 12);
+        fb.putShort(vtablePos + 22, (short) 4);
+        fb.putShort(vtablePos + 24, (short) 8);
+        fb.putInt(rootTablePos, rootTablePos - vtablePos);
+        fb.putInt(keysFieldPos, keysVecPos - keysFieldPos);
+        fb.putInt(valsFieldPos, valsVecPos - valsFieldPos);
+        fb.putInt(keysVecPos, n);
+        for (int i = 0; i < n; i++) {
+            int elemPos = keysVecPos + 4 + i * 4;
+            fb.putInt(elemPos, keyStrPos[i] - elemPos);
+        }
+        fb.putInt(valsVecPos, n);
+        for (int i = 0; i < n; i++) {
+            int elemPos = valsVecPos + 4 + i * 4;
+            fb.putInt(elemPos, valStrPos[i] - elemPos);
+        }
+        fb.position(stringsStart);
+        fb.put(strings.toByteArray());
+        byte[] fbBytes = fb.array();
+
+        long manifestOffset = 32L + fbBytes.length;
+        ByteBuffer sdnb = ByteBuffer.allocate((int) manifestOffset).order(ByteOrder.BIG_ENDIAN);
+        sdnb.put(new byte[]{'S', 'D', 'N', 'B'});
+        sdnb.putInt(1);
+        sdnb.putLong(manifestOffset);
+        sdnb.putLong(0L);
+        sdnb.putLong(32L);
+        sdnb.put(fbBytes);
+        byte[] sdnbBytes = sdnb.array();
+
+        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(sdzPath))) {
+            ZipEntry entry = new ZipEntry("model.sdnb");
+            entry.setMethod(ZipEntry.STORED);
+            entry.setSize(sdnbBytes.length);
+            entry.setCompressedSize(sdnbBytes.length);
+            CRC32 crc = new CRC32();
+            crc.update(sdnbBytes);
+            entry.setCrc(crc.getValue());
+            zos.putNextEntry(entry);
+            zos.write(sdnbBytes);
+            zos.closeEntry();
+        }
+    }
+
+    private static void writeFbString(ByteArrayOutputStream out, String value) {
+        byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer lenBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+        lenBuf.putInt(utf8.length);
+        out.writeBytes(lenBuf.array());
+        out.writeBytes(utf8);
+        out.write(0);
+        while (out.size() % 4 != 0) {
+            out.write(0);
+        }
     }
 }
