@@ -5551,9 +5551,25 @@ public class DirectLlmClient implements AutoCloseable {
 
             JsonNode payload = objectMapper.readTree(responseBody);
             String finishReason = payload.path("finishReason").asText("");
-            if (finishReason.startsWith("error")) {
+            if (finishReason.toLowerCase(Locale.ROOT).startsWith("error")) {
                 appendProtocolError(result, finishReason);
                 return result;
+            }
+            if ("cancelled".equalsIgnoreCase(finishReason)) {
+                result.cancelled = true;
+            }
+            long promptTokens = Math.max(0L, payload.path("promptTokens").asLong(0L));
+            long completionTokens = Math.max(0L, payload.path("completionTokens").asLong(0L));
+            if (promptTokens > 0L) {
+                result.inputTokens = promptTokens;
+                result.lastRequestInputTokens = promptTokens;
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null) {
+                    listener.onContextUsage(promptTokens);
+                }
+            }
+            if (completionTokens > 0L) {
+                result.outputTokens = completionTokens;
             }
 
             String rawText = payload.path("rawText").asText("");

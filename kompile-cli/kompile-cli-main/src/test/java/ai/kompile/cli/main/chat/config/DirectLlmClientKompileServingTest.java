@@ -105,6 +105,38 @@ class DirectLlmClientKompileServingTest {
     }
 
     @Test
+    void recordsPromptAndCompletionTokenUsageFromServingChatResponse() throws Exception {
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/chat", exchange -> {
+            try {
+                byte[] response = """
+                        {"rawText":"hi","content":"hi","toolCalls":[],"parseErrors":[],
+                         "finishReason":"completed","totalTimeMs":12,
+                         "promptTokens":120,"completionTokens":35,"totalTokens":155}
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try {
+            DirectLlmClient client = new DirectLlmClient(preparedConfig(server), mapper);
+            client.setOutputConsumer(ignored -> { });
+            DirectLlmClient.StreamResult result = client.streamChat("hello", null, null, null);
+            assertEquals("hi", result.text);
+            assertEquals(120L, result.inputTokens);
+            assertEquals(35L, result.outputTokens);
+            assertEquals(120L, result.lastRequestInputTokens);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void sendsTheChosenThinkingLevelAsTheModelsOwnTemplateArguments(@TempDir Path modelDir)
             throws Exception {
         Files.writeString(modelDir.resolve("chat_template.jinja"),
