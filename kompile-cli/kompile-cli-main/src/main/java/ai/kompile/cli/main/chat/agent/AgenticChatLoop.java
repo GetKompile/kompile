@@ -2860,19 +2860,29 @@ public class AgenticChatLoop {
     }
 
     /**
-     * Adaptive prompt defense for tight local context windows ({@code <= 8192} tokens):
-     * when system prompt + tool definitions consume &gt;50% of the active ceiling, trim verbose
-     * prose descriptions inside a copy of {@code toolDefs} while preserving every tool name,
-     * parameter name, type, and required list so Turn-1 tool calling remains functional.
+     * Compact verbose local-model tool schemas when they exceed this token budget even if the
+     * model advertises a large context window (e.g. 128k small GGUFs where multi-thousand-token
+     * tool prose slows prefill and degrades tool-calling quality).
+     */
+    static final long LOCAL_TOOL_COMPACTION_THRESHOLD_TOKENS = 2_000L;
+
+    /**
+     * Adaptive prompt defense for local provider routes: trims verbose prose descriptions inside
+     * a copy of {@code toolDefs} while preserving every tool name, parameter name, type, and
+     * required list whenever either (a) a tight window ({@code <= 8192} tokens) would exceed 50%
+     * utilization on system + tool tokens, or (b) tool schemas alone exceed
+     * {@link #LOCAL_TOOL_COMPACTION_THRESHOLD_TOKENS}.
      */
     ArrayNode adaptToolDefinitionsForLocalWindow(ArrayNode toolDefs, String systemPrompt) {
-        int window = compactionService.getMaxTokens();
-        if (toolDefs == null || toolDefs.isEmpty() || window <= 0 || window > 8_192) {
+        if (toolDefs == null || toolDefs.isEmpty()) {
             return toolDefs;
         }
-        long systemTokens = compactionService.estimateTextTokens(systemPrompt);
+        int window = compactionService.getMaxTokens();
         long toolTokens = compactionService.estimateTextTokens(toolDefs.toString());
-        if (systemTokens + toolTokens <= (long) Math.floor(window * 0.50d)) {
+        boolean tightWindowExceeded = window > 0 && window <= 8_192
+                && compactionService.estimateTextTokens(systemPrompt) + toolTokens
+                > (long) Math.floor(window * 0.50d);
+        if (!tightWindowExceeded && toolTokens <= LOCAL_TOOL_COMPACTION_THRESHOLD_TOKENS) {
             return toolDefs;
         }
         return compactToolDefinitionsForTightWindow(toolDefs, 120, 64);
@@ -6633,7 +6643,8 @@ public class AgenticChatLoop {
                 + directResult.compactionCacheReadTokens - reportedCacheRead.get());
         long remainingCacheCreation = Math.max(0, directResult.cacheCreationTokens
                 + directResult.compactionCacheCreationTokens - reportedCacheCreation.get());
-        if (sessionMetrics != null) {
+        if (sessionMetrics != null && (remainingInput > 0 || remainingOutput > 0
+                || remainingCacheRead > 0 || remainingCacheCreation > 0)) {
             sessionMetrics.recordTokenUsage(remainingInput, remainingOutput,
                     remainingCacheRead, remainingCacheCreation);
         }

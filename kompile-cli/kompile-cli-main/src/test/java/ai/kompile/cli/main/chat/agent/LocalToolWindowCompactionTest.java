@@ -1,0 +1,125 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ */
+package ai.kompile.cli.main.chat.agent;
+
+import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.ChatSessionMetrics;
+import ai.kompile.cli.main.chat.config.AttachmentInput;
+import ai.kompile.cli.main.chat.config.ChatConfig;
+import ai.kompile.cli.main.chat.config.DirectLlmClient;
+import ai.kompile.cli.main.chat.config.ProviderActivityListener;
+import ai.kompile.cli.main.chat.config.ToolCallResultInput;
+import ai.kompile.cli.main.chat.permission.PermissionService;
+import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
+import ai.kompile.cli.main.chat.tools.ToolRegistry;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.function.Consumer;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@TemporaryUserHome
+class LocalToolWindowCompactionTest {
+
+    @TempDir
+    Path workingDirectory;
+
+    @Test
+    void adaptToolDefinitionsCompactsVerboseSchemasEvenOnLargeLocalWindows() {
+        ObjectMapper mapper = JsonUtils.standardMapper();
+        AgenticChatLoop loop = new AgenticChatLoop(
+                null, mapper, new ToolRegistry(mapper), new PermissionService(),
+                new AgentRegistry(), workingDirectory, null, null);
+
+        ArrayNode verboseTools = mapper.createArrayNode();
+        String longProse = "Detailed operational manual explaining every edge case and fallback rule. ".repeat(15);
+        for (int i = 0; i < 16; i++) {
+            ObjectNode tool = verboseTools.addObject();
+            tool.put("name", "tool_" + i);
+            tool.put("description", longProse);
+            ObjectNode schema = tool.putObject("input_schema");
+            schema.put("type", "object");
+            ObjectNode props = schema.putObject("properties");
+            props.putObject("path").put("type", "string").put("description", longProse);
+        }
+
+        ArrayNode compacted = loop.adaptToolDefinitionsForLocalWindow(verboseTools, "You are a coder.");
+
+        assertNotSame(verboseTools, compacted,
+                "verbose tool schemas (>2000 tokens) must be compacted even when window > 8192");
+        assertTrue(compacted.toString().length() < verboseTools.toString().length() / 2,
+                "compacted schemas should be significantly smaller");
+        assertEquals("tool_0", compacted.get(0).path("name").asText());
+        assertTrue(compacted.get(0).path("description").asText().length() <= 120);
+
+        ArrayNode tinyTools = mapper.createArrayNode();
+        tinyTools.addObject().put("name", "read").put("description", "Read a file.");
+        assertSame(tinyTools, loop.adaptToolDefinitionsForLocalWindow(tinyTools, "You are a coder."),
+                "compact tool schemas under threshold should remain untouched on large windows");
+    }
+
+    @Test
+    void settledLiveUsageDoesNotTriggerTrailingZeroUsageRecord() {
+        ObjectMapper mapper = JsonUtils.standardMapper();
+        List<long[]> recordedCalls = new ArrayList<>();
+        ChatSessionMetrics spyMetrics = new ChatSessionMetrics("usage-test") {
+            @Override
+            public void recordTokenUsage(long input, long output, long cacheRead, long cacheCreation) {
+                recordedCalls.add(new long[]{input, output, cacheRead, cacheCreation});
+                super.recordTokenUsage(input, output, cacheRead, cacheCreation);
+            }
+        };
+
+        DirectLlmClient liveUsageClient = new DirectLlmClient(
+                new ChatConfig("kompile-local", null, "lfm2.5-1.2b-instruct", "http://127.0.0.1:18090"),
+                mapper) {
+            @Override
+            public StreamResult streamChat(
+                    String userMessage,
+                    String systemPrompt,
+                    ArrayNode toolDefs,
+                    List<ToolCallResultInput> toolResults,
+                    String modelOverride,
+                    List<AttachmentInput> attachments) {
+                ProviderActivityListener listener = getProviderActivityListener();
+                if (listener != null) {
+                    listener.onTokenUsage(128, 24, 0, 0);
+                }
+                Consumer<String> output = getOutputConsumer();
+                if (output != null) {
+                    output.accept("Hello!");
+                }
+                StreamResult out = new StreamResult();
+                out.text = "Hello!";
+                out.inputTokens = 128;
+                out.outputTokens = 24;
+                return out;
+            }
+        };
+
+        AgenticChatLoop loop = new AgenticChatLoop(
+                null, mapper, new ToolRegistry(mapper), new PermissionService(),
+                new AgentRegistry(), workingDirectory, liveUsageClient, null);
+        loop.setSessionMetrics(spyMetrics);
+        loop.setMemoryMandateAllowed(false);
+
+        String reply = loop.chat("hi", "usage-guard-" + UUID.randomUUID(), "coder", "default", false);
+
+        assertEquals("Hello!", reply);
+        assertEquals(1, recordedCalls.size(),
+                "already-reported turn usage must not emit a trailing 0/0 remainder call");
+        assertArrayEquals(new long[]{128, 24, 0, 0}, recordedCalls.get(0));
+    }
+}

@@ -63,6 +63,8 @@ public class ChatMemory {
      * ever trims retrieval.
      */
     private static final int MAX_MEMORY_CONTEXT_CHARS = 6000;
+    /** Tighter memory envelope for single-tenant local models (e.g. small 1B-8B GGUFs). */
+    public static final int LOCAL_MODEL_MEMORY_CONTEXT_CHARS = 2000;
     private static final int MAX_INCIDENT_CONTEXT_CHARS = 1800;
     /** Below this, retrieval would deliver only a fragment of its top snippet. */
     private static final int MIN_RETRIEVAL_ROOM = 500;
@@ -203,16 +205,28 @@ public class ChatMemory {
      * relevant previous transcripts, and (when connected) RAG results.
      */
     public String buildMemoryContext(String query) {
-        if (!enabled) {
+        return buildMemoryContext(query, MAX_MEMORY_CONTEXT_CHARS);
+    }
+
+    /**
+     * Builds the memory context block bounded to at most {@code maxContextChars}.
+     * Callers serving compact local models pass {@link #LOCAL_MODEL_MEMORY_CONTEXT_CHARS}
+     * so Turn-1 prompts are not flooded with multi-thousand-character boilerplate.
+     */
+    public String buildMemoryContext(String query, int maxContextChars) {
+        if (!enabled || maxContextChars <= 0) {
             return null;
         }
+        boolean compactBudget = maxContextChars < MAX_MEMORY_CONTEXT_CHARS;
+        int effectiveBudget = Math.min(maxContextChars, MAX_MEMORY_CONTEXT_CHARS);
+        int incidentBudget = Math.min(MAX_INCIDENT_CONTEXT_CHARS, effectiveBudget / 3);
 
         StringBuilder context = new StringBuilder();
 
         // Reserve a bounded leading block so long MEMORY.md content cannot hide relevant incidents.
         // Uses the existing memory controls; never launches a model or executes linked checks.
-        if (persistentMemoryEnabled) {
-            context.append(new IncidentStore(workDir).context(query, null, MAX_INCIDENT_CONTEXT_CHARS));
+        if (persistentMemoryEnabled && incidentBudget > 0) {
+            context.append(new IncidentStore(workDir).context(query, null, incidentBudget));
         }
 
         // 1. Stable project/global memory, already selected to its own budget so the
@@ -229,8 +243,9 @@ public class ChatMemory {
         }
         String taskMemory = persistentMemoryEnabled ? MemoryTool.taskMemoryContext(workDir, query) : "";
         context.append(taskMemory);
-        int contextLimit = MAX_MEMORY_CONTEXT_CHARS + taskMemory.length();
-        int retrievalLimit = contextLimit - MIN_RETRIEVAL_ROOM;
+        int contextLimit = compactBudget ? effectiveBudget : MAX_MEMORY_CONTEXT_CHARS + taskMemory.length();
+        int retrievalRoom = compactBudget ? Math.min(MIN_RETRIEVAL_ROOM, effectiveBudget / 4) : MIN_RETRIEVAL_ROOM;
+        int retrievalLimit = Math.max(0, contextLimit - retrievalRoom);
 
         // 2. Search previous conversation transcripts. Skipped once the leading
         // sections fill the budget: the result would be truncated away unseen.
@@ -296,6 +311,10 @@ public class ChatMemory {
                 ChatHistory.Turn turn = turns.get(i);
                 int score = scoreTurn(turn, keywords);
                 if (score > 0) {
+                    String turnText = stripInjectedWrappers(turn.content());
+                    if (turnText.isEmpty()) {
+                        continue;
+                    }
                     // Build a snippet: include the turn and its context (adjacent turn)
                     StringBuilder snippet = new StringBuilder();
                     snippet.append("[").append(sid).append("]\n");
@@ -304,22 +323,28 @@ public class ChatMemory {
                     if (turn.role().equals("assistant") && i > 0) {
                         ChatHistory.Turn prev = turns.get(i - 1);
                         if (prev.role().equals("user")) {
-                            snippet.append("> ").append(truncateLines(prev.content(), 2)).append("\n");
+                            String prevText = stripInjectedWrappers(prev.content());
+                            if (!prevText.isEmpty()) {
+                                snippet.append("> ").append(truncateLines(prevText, 2)).append("\n");
+                            }
                         }
                     }
 
                     // The matching turn itself
                     if (turn.role().equals("user")) {
-                        snippet.append("> ").append(truncateLines(turn.content(), MAX_SNIPPET_LINES)).append("\n");
+                        snippet.append("> ").append(truncateLines(turnText, MAX_SNIPPET_LINES)).append("\n");
                         // Include the following assistant response
                         if (i + 1 < turns.size() && turns.get(i + 1).role().equals("assistant")) {
-                            snippet.append(truncateLines(turns.get(i + 1).content(), MAX_SNIPPET_LINES)).append("\n");
+                            String nextText = stripInjectedWrappers(turns.get(i + 1).content());
+                            if (!nextText.isEmpty()) {
+                                snippet.append(truncateLines(nextText, MAX_SNIPPET_LINES)).append("\n");
+                            }
                         }
                     } else {
-                        snippet.append(truncateLines(turn.content(), MAX_SNIPPET_LINES)).append("\n");
+                        snippet.append(truncateLines(turnText, MAX_SNIPPET_LINES)).append("\n");
                     }
 
-                    scored.add(new ScoredSnippet(score, snippet.toString()));
+                    scored.add(new ScoredSnippet(sid, score, snippet.toString()));
                 }
             }
         }
@@ -328,12 +353,20 @@ public class ChatMemory {
             return null;
         }
 
-        // Sort by score descending, take top N
+        // Sort by score descending, keeping at most one top snippet per prior session
         scored.sort((a, b) -> Integer.compare(b.score, a.score));
-        return scored.stream()
-                .limit(MAX_TRANSCRIPT_SNIPPETS)
-                .map(s -> s.text)
-                .collect(Collectors.joining("\n"));
+        Set<String> seenSessions = new HashSet<>();
+        List<String> selected = new ArrayList<>(MAX_TRANSCRIPT_SNIPPETS);
+        for (ScoredSnippet snippet : scored) {
+            if (!seenSessions.add(snippet.sessionId())) {
+                continue;
+            }
+            selected.add(snippet.text());
+            if (selected.size() >= MAX_TRANSCRIPT_SNIPPETS) {
+                break;
+            }
+        }
+        return selected.isEmpty() ? null : String.join("\n", selected);
     }
 
     /**
@@ -690,6 +723,36 @@ public class ChatMemory {
     }
 
     /**
+     * Removes injected {@code <memory_context>} and {@code <kompile_reminders>} wrapper blocks
+     * (including unterminated blocks truncated at {@link #MAX_CACHED_TURN_CHARS}) so transcript
+     * keyword scoring and snippets operate only on real conversation content.
+     */
+    static String stripInjectedWrappers(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        String stripped = stripXmlBlockOrTail(text, "<memory_context>", "</memory_context>");
+        stripped = ReminderManager.stripReminderBlock(stripped);
+        stripped = stripXmlBlockOrTail(stripped, "<memory_context>", "</memory_context>");
+        return stripped.trim();
+    }
+
+    private static String stripXmlBlockOrTail(String text, String openTag, String closeTag) {
+        String current = text;
+        while (true) {
+            int start = current.indexOf(openTag);
+            if (start < 0) {
+                return current;
+            }
+            int end = current.indexOf(closeTag, start + openTag.length());
+            if (end < 0) {
+                return current.substring(0, start);
+            }
+            current = current.substring(0, start) + current.substring(end + closeTag.length());
+        }
+    }
+
+    /**
      * Scores a turn based on keyword matches without allocating a lowercased copy
      * of the entire turn payload.
      */
@@ -698,7 +761,7 @@ public class ChatMemory {
         if (raw == null || raw.isEmpty()) {
             return 0;
         }
-        String text = ReminderManager.stripReminderBlock(raw);
+        String text = stripInjectedWrappers(raw);
         if (text.isEmpty()) {
             return 0;
         }
@@ -779,7 +842,7 @@ public class ChatMemory {
         return text.substring(0, maxChars) + "...";
     }
 
-    private record ScoredSnippet(int score, String text) {}
+    private record ScoredSnippet(String sessionId, int score, String text) {}
 
     private record FileStamp(long size, long modifiedMillis) {}
 

@@ -167,7 +167,9 @@ public class KompileAdapter implements ChatSourceAdapter {
 
     @Override
     public List<RichTurn> readRichTurns(String sessionId) throws IOException {
-        List<RichTurn> turns = new ArrayList<>(readTurns(sessionId).stream().map(RichTurn::fromChatTurn).toList());
+        List<RichTurn> turns = new ArrayList<>(readTurns(sessionId).stream()
+                .map(KompileAdapter::toDisplayRichTurn)
+                .toList());
         boolean liveOwner = ChatTranscriptRetention.isLiveCliSession(conversationsDirectory, sessionId);
         Optional<CliLiveEventLog.LiveTurnSnapshot> snapOpt =
                 CliLiveEventLog.readSnapshot(conversationsDirectory, sessionId, liveOwner);
@@ -204,6 +206,17 @@ public class KompileAdapter implements ChatSourceAdapter {
                     false));
         }
         return turns;
+    }
+
+    private static RichTurn toDisplayRichTurn(ChatTurn turn) {
+        if (turn == null || !"user".equalsIgnoreCase(turn.role())) {
+            return RichTurn.fromChatTurn(turn);
+        }
+        String cleaned = CliLiveEventLog.stripPromptWrappers(turn.content());
+        if (cleaned == null || cleaned.equals(turn.content())) {
+            return RichTurn.fromChatTurn(turn);
+        }
+        return new RichTurn(turn.role(), cleaned, null, List.of(), turn.timestamp(), false);
     }
 
     @Override
