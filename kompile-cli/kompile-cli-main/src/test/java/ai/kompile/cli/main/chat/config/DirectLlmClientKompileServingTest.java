@@ -263,6 +263,29 @@ class DirectLlmClientKompileServingTest {
         }
     }
 
+    @Test
+    void estimateInputTokensSupportsKompileLocalRoute() {
+        ChatConfig cfg = new ChatConfig(
+                "kompile-local", null, "lfm2.5-1.2b-instruct", "http://127.0.0.1:41397");
+        DirectLlmClient client = new DirectLlmClient(cfg, mapper);
+        com.fasterxml.jackson.databind.node.ArrayNode toolDefs = mapper.createArrayNode();
+        com.fasterxml.jackson.databind.node.ObjectNode tool = toolDefs.addObject();
+        tool.put("name", "read");
+        tool.put("description", "Read a file from disk");
+        tool.putObject("inputSchema").put("type", "object");
+
+        TokenCountResult estimate = client.estimateInputTokens(
+                "hello world ".repeat(40),
+                "You are a helpful coding assistant. ".repeat(20),
+                toolDefs,
+                null,
+                null,
+                List.of());
+
+        assertTrue(estimate.supported(), "kompile-local must support input token estimation for Tier 1 pruning/compaction");
+        assertTrue(estimate.inputTokens() > 200L, "expected non-trivial token estimate, got " + estimate.inputTokens());
+    }
+
     private int countRole(JsonNode request, String role) {
         int count = 0;
         for (JsonNode message : request.path("request").path("messages")) {

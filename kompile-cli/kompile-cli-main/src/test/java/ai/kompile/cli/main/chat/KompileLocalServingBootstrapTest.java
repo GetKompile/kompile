@@ -697,6 +697,45 @@ class KompileLocalServingBootstrapTest {
                 convertCp);
     }
 
+    @Test
+    void managedDiagnosticsOffStripsInheritedEnvVarsAndSuppressesParentJvmFlags() {
+        Map<String, String> env = new java.util.LinkedHashMap<>();
+        env.put("ND4J_DSP_DIAGNOSTICS", "ALL");
+        env.put("ND4J_DSP_DIAGNOSTICS_LEVEL", "full");
+        env.put("ND4J_OP_TIMING", "true");
+        env.put("PATH", "/usr/bin");
+
+        Map<String, Object> optsOff = Map.of(
+                "nd4jConfigJson",
+                "{\"dspDiagnostics\":null,\"opTiming\":false,\"servingLogLevel\":\"WARN\"}");
+        KompileLocalServingBootstrap.applyManagedDiagnosticsEnvironment(env, optsOff);
+
+        assertFalse(env.containsKey("ND4J_DSP_DIAGNOSTICS"), "diagnostics off must strip inherited ND4J_DSP_DIAGNOSTICS");
+        assertFalse(env.containsKey("ND4J_DSP_DIAGNOSTICS_LEVEL"), "diagnostics off must strip inherited ND4J_DSP_DIAGNOSTICS_LEVEL");
+        assertFalse(env.containsKey("ND4J_OP_TIMING"), "opTiming=false must strip inherited ND4J_OP_TIMING");
+        assertEquals("/usr/bin", env.get("PATH"));
+
+        String prevDsp = System.getProperty("nd4j.dsp.diagnostics");
+        String prevOpTiming = System.getProperty("nd4j.op.timing");
+        try {
+            System.setProperty("nd4j.dsp.diagnostics", "ALL");
+            System.setProperty("nd4j.op.timing", "true");
+            List<String> cmd = new java.util.ArrayList<>();
+            KompileLocalServingBootstrap.appendManagedDiagnosticsJvmFlags(cmd, optsOff);
+            KompileLocalServingBootstrap.appendForwardedNd4jProperties(cmd, optsOff);
+
+            assertTrue(cmd.stream().noneMatch(a -> a.startsWith("-Dnd4j.dsp.diagnostics=")),
+                    "managed diagnostics off must not forward parent -Dnd4j.dsp.diagnostics: " + cmd);
+            assertTrue(cmd.stream().noneMatch(a -> a.startsWith("-Dnd4j.op.timing=")),
+                    "managed diagnostics off must not forward parent -Dnd4j.op.timing: " + cmd);
+        } finally {
+            if (prevDsp == null) System.clearProperty("nd4j.dsp.diagnostics");
+            else System.setProperty("nd4j.dsp.diagnostics", prevDsp);
+            if (prevOpTiming == null) System.clearProperty("nd4j.op.timing");
+            else System.setProperty("nd4j.op.timing", prevOpTiming);
+        }
+    }
+
     /** A SmolDocling-shaped ONNX package: vision encoder, merged decoder, embed tokens, tokenizer. */
     private static Path visionPackage(Path directory) throws Exception {
         Files.createDirectories(directory);

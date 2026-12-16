@@ -1424,7 +1424,9 @@ public class DirectLlmClient implements AutoCloseable {
         ResolvedRoute route = resolveRoute(modelOverride);
         boolean chatShaped = route.protocol() == WireProtocol.OPENAI_CHAT
                 || route.protocol() == WireProtocol.CODE_ASSIST;
-        if (!chatShaped && route.protocol() != WireProtocol.OPENAI_RESPONSES) {
+        boolean kompileServing = route.protocol() == WireProtocol.KOMPILE_LOCAL
+                || route.protocol() == WireProtocol.KOMPILE_PEER;
+        if (!chatShaped && !kompileServing && route.protocol() != WireProtocol.OPENAI_RESPONSES) {
             return TokenCountResult.unsupported();
         }
         List<AttachmentInput> media = attachments == null ? List.of() : attachments;
@@ -1435,7 +1437,10 @@ public class DirectLlmClient implements AutoCloseable {
                 ArrayNode input;
                 ArrayNode tools = null;
                 long instructions = 0L;
-                if (chatShaped) {
+                if (kompileServing) {
+                    input = buildKompileServingMessages(userMessage, systemPrompt, toolResults, media);
+                    if (toolDefs != null) tools = buildKompileServingTools(toolDefs);
+                } else if (chatShaped) {
                     input = buildOpenAiMessages(userMessage, systemPrompt, toolResults, media);
                     if (toolDefs != null) tools = convertToolDefsToOpenAi(toolDefs);
                 } else {
