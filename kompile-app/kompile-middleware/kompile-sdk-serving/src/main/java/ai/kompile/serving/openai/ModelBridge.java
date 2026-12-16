@@ -3,6 +3,10 @@ package ai.kompile.serving.openai;
 import ai.kompile.serving.openai.dto.ChatCompletionRequest;
 import ai.kompile.serving.openai.dto.ChatCompletionResponse;
 import ai.kompile.serving.openai.dto.ChatCompletionChunk;
+import ai.kompile.serving.openai.dto.CompletionRequest;
+import ai.kompile.serving.openai.dto.CompletionResponse;
+import ai.kompile.serving.openai.dto.EmbeddingRequest;
+import ai.kompile.serving.openai.dto.EmbeddingResponse;
 import io.vertx.core.json.JsonObject;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
@@ -16,7 +20,10 @@ import org.eclipse.deeplearning4j.llm.generation.constraint.TextConstraint;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
+import org.nd4j.linalg.api.ndarray.INDArray;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -148,12 +155,15 @@ public class ModelBridge implements AutoCloseable {
                 ? temperature > 0.0
                 : base.isDoSample() && temperature > 0.0;
 
+        int resolvedMaxTokens = request.getMaxCompletionTokens() != null
+                ? request.getMaxCompletionTokens()
+                : (request.getMaxTokens() != null ? request.getMaxTokens() : base.getMaxNewTokens());
+
         return base.toBuilder()
                 .temperature(temperature)
                 .doSample(doSample)
                 .topP(request.getTopP() != null ? request.getTopP() : base.getTopP())
-                .maxNewTokens(request.getMaxTokens() != null
-                        ? request.getMaxTokens() : base.getMaxNewTokens())
+                .maxNewTokens(resolvedMaxTokens)
                 .seed(request.getSeed() != null ? request.getSeed() : base.getSeed())
                 .frequencyPenalty(request.getFrequencyPenalty() != null
                         ? request.getFrequencyPenalty() : base.getFrequencyPenalty())
@@ -164,28 +174,250 @@ public class ModelBridge implements AutoCloseable {
 
     /**
      * Performs non-streaming generation and returns an OpenAI-compatible response.
-     * Runs concurrently through {@link ContinuousBatchEngine} when configured; otherwise
-     * serializes onto the single-stream {@link GenerationPipeline}.
+     * Supports {@code n > 1} parallel completions sharing one prompt prefix via {@link ContinuousBatchEngine}
+     * when configured; otherwise serializes onto the single-stream {@link GenerationPipeline}.
      */
     public ChatCompletionResponse generate(
             ChatCompletionRequest request,
             SamplingConfig defaults) {
         String prompt = buildPrompt(request.getMessages());
-        int maxTokens = request.getMaxTokens() != null ? request.getMaxTokens() : defaults.getMaxNewTokens();
+        int maxTokens = request.getMaxCompletionTokens() != null
+                ? request.getMaxCompletionTokens()
+                : (request.getMaxTokens() != null ? request.getMaxTokens() : defaults.getMaxNewTokens());
+        int n = request.getN() != null ? Math.max(1, request.getN()) : 1;
 
-        log.debug("Generating with prompt length={}, maxTokens={}", prompt.length(), maxTokens);
+        log.debug("Generating with prompt length={}, maxTokens={}, n={}", prompt.length(), maxTokens, n);
 
         SamplingConfig requestSampling = buildSamplingConfig(request, defaults);
         BatchRequestOptions batchOptions = buildBatchRequestOptions(request);
         if (batchEngine != null) {
-            GenerationResult result = submitToBatchEngine(
-                    prompt, maxTokens, requestSampling, batchOptions, null, new AtomicBoolean(false));
-            return toResponse(result, request);
+            if (n == 1) {
+                GenerationResult result = submitToBatchEngine(
+                        prompt, maxTokens, requestSampling, batchOptions, null, new AtomicBoolean(false));
+                return toResponse(Collections.singletonList(result), request);
+            }
+            List<PendingBatchRequest> pendingList = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                SamplingConfig laneSampling = (requestSampling.getSeed() != null && requestSampling.getSeed() >= 0L)
+                        ? requestSampling.toBuilder().seed(requestSampling.getSeed() + i).build()
+                        : requestSampling;
+                pendingList.add(enqueueBatchRequest(
+                        prompt, maxTokens, laneSampling, batchOptions, null, new AtomicBoolean(false)));
+            }
+            List<GenerationResult> results = awaitBatchRequests(pendingList);
+            return toResponse(results, request);
         }
+        List<GenerationResult> results = new ArrayList<>(n);
         synchronized (singleStreamLock) {
-            GenerationResult result = pipeline.generate(prompt, maxTokens, requestSampling);
-            return toResponse(result, request);
+            for (int i = 0; i < n; i++) {
+                SamplingConfig laneSampling = (requestSampling.getSeed() != null && requestSampling.getSeed() >= 0L)
+                        ? requestSampling.toBuilder().seed(requestSampling.getSeed() + i).build()
+                        : requestSampling;
+                results.add(pipeline.generate(prompt, maxTokens, laneSampling));
+            }
         }
+        return toResponse(results, request);
+    }
+
+    /** OpenAI legacy {@code POST /v1/completions} supporting single or batched prompts and {@code n >= 1}. */
+    public CompletionResponse generateCompletion(
+            CompletionRequest request,
+            SamplingConfig defaults) {
+        List<String> prompts = extractStringList(request.getPrompt());
+        if (prompts.isEmpty()) {
+            throw new IllegalArgumentException("prompt must not be empty");
+        }
+        SamplingConfig base = defaults != null ? defaults : SamplingConfig.defaultConfig();
+        int maxTokens = request.getMaxTokens() != null ? request.getMaxTokens() : base.getMaxNewTokens();
+        int n = request.getN() != null ? Math.max(1, request.getN()) : 1;
+        double temperature = request.getTemperature() != null ? request.getTemperature() : base.getTemperature();
+        boolean doSample = request.getTemperature() != null ? temperature > 0.0 : base.isDoSample() && temperature > 0.0;
+        SamplingConfig sampling = base.toBuilder()
+                .temperature(temperature)
+                .doSample(doSample)
+                .topP(request.getTopP() != null ? request.getTopP() : base.getTopP())
+                .maxNewTokens(maxTokens)
+                .seed(request.getSeed() != null ? request.getSeed() : base.getSeed())
+                .frequencyPenalty(request.getFrequencyPenalty() != null
+                        ? request.getFrequencyPenalty() : base.getFrequencyPenalty())
+                .presencePenalty(request.getPresencePenalty() != null
+                        ? request.getPresencePenalty() : base.getPresencePenalty())
+                .build();
+
+        BatchRequestOptions.BatchRequestOptionsBuilder optsBuilder = BatchRequestOptions.builder()
+                .priority(request.getPriority() != null ? request.getPriority() : 0)
+                .deadlineEpochMs(request.getTimeoutMs() != null && request.getTimeoutMs() > 0L
+                        ? System.currentTimeMillis() + request.getTimeoutMs() : 0L)
+                .adapterId(request.getAdapterId())
+                .stopSequences(request.getStop() != null ? request.getStop() : Collections.emptyList())
+                .logitBias(parseLogitBias(request.getLogitBias()));
+        if (request.getLogprobs() != null && request.getLogprobs() > 0) {
+            optsBuilder.includeLogprobs(true).topLogprobs(Math.min(20, request.getLogprobs()));
+        }
+        BatchRequestOptions batchOptions = optsBuilder.build();
+
+        List<GenerationResult> allResults;
+        if (batchEngine != null) {
+            List<PendingBatchRequest> pending = new ArrayList<>(prompts.size() * n);
+            for (String p : prompts) {
+                for (int i = 0; i < n; i++) {
+                    SamplingConfig laneSampling = (sampling.getSeed() != null && sampling.getSeed() >= 0L)
+                            ? sampling.toBuilder().seed(sampling.getSeed() + i).build()
+                            : sampling;
+                    pending.add(enqueueBatchRequest(
+                            p, maxTokens, laneSampling, batchOptions, null, new AtomicBoolean(false)));
+                }
+            }
+            allResults = awaitBatchRequests(pending);
+        } else {
+            allResults = new ArrayList<>(prompts.size() * n);
+            synchronized (singleStreamLock) {
+                for (String p : prompts) {
+                    for (int i = 0; i < n; i++) {
+                        allResults.add(pipeline.generate(p, maxTokens, sampling));
+                    }
+                }
+            }
+        }
+
+        List<CompletionResponse.Choice> choices = new ArrayList<>(allResults.size());
+        int promptTokens = 0;
+        int completionTokens = 0;
+        for (int i = 0; i < allResults.size(); i++) {
+            GenerationResult r = allResults.get(i);
+            promptTokens += r.getPromptTokenCount();
+            completionTokens += r.getGeneratedTokenCount();
+            choices.add(CompletionResponse.Choice.builder()
+                    .index(i)
+                    .text(r.getText())
+                    .logprobs(toOpenAiLogprobs(r))
+                    .finishReason(mapFinishReason(r.getFinishReason()))
+                    .build());
+        }
+        String model = request.getModel() != null ? request.getModel() : modelId;
+        return CompletionResponse.builder()
+                .id("cmpl-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24))
+                .object("text_completion")
+                .created(System.currentTimeMillis() / 1000)
+                .model(model)
+                .choices(choices)
+                .usage(ChatCompletionResponse.Usage.builder()
+                        .promptTokens(promptTokens)
+                        .completionTokens(completionTokens)
+                        .totalTokens(promptTokens + completionTokens)
+                        .build())
+                .build();
+    }
+
+    /**
+     * OpenAI-compatible batched {@code POST /v1/embeddings} endpoint using the loaded decoder's
+     * token embedding table (mean-pooled + L2-normalized, with optional Matryoshka dimension truncation).
+     */
+    public EmbeddingResponse createEmbeddings(EmbeddingRequest request) {
+        List<String> inputs = extractStringList(request.getInput());
+        if (inputs.isEmpty()) {
+            throw new IllegalArgumentException("input must not be empty");
+        }
+        Tokenizer activeTok = tokenizer;
+        INDArray embedWeight = findEmbeddingTable();
+        if (activeTok == null || embedWeight == null) {
+            throw new UnsupportedOperationException(
+                    "Loaded model does not expose a tokenizer and token embedding table for /v1/embeddings");
+        }
+        int totalTokens = 0;
+        List<EmbeddingResponse.EmbeddingData> data = new ArrayList<>(inputs.size());
+        int hiddenSize = (int) embedWeight.size(1);
+        int dims = request.getDimensions() != null && request.getDimensions() > 0
+                ? Math.min(request.getDimensions(), hiddenSize) : hiddenSize;
+        long vocabSize = embedWeight.size(0);
+        for (int idx = 0; idx < inputs.size(); idx++) {
+            int[] ids = activeTok.encode(inputs.get(idx), true).getIds();
+            if (ids == null || ids.length == 0) {
+                ids = new int[]{0};
+            }
+            totalTokens += ids.length;
+            double[] vec = new double[dims];
+            for (int rawId : ids) {
+                long clampedId = Math.max(0L, Math.min(vocabSize - 1L, rawId));
+                for (int d = 0; d < dims; d++) {
+                    vec[d] += embedWeight.getDouble(clampedId, d);
+                }
+            }
+            double invCount = 1.0 / ids.length;
+            double normSq = 0.0;
+            for (int d = 0; d < dims; d++) {
+                vec[d] *= invCount;
+                normSq += vec[d] * vec[d];
+            }
+            double invNorm = normSq > 1e-12 ? 1.0 / Math.sqrt(normSq) : 1.0;
+            List<Double> outVec = new ArrayList<>(dims);
+            for (int d = 0; d < dims; d++) {
+                outVec.add(vec[d] * invNorm);
+            }
+            data.add(EmbeddingResponse.EmbeddingData.builder()
+                    .object("embedding")
+                    .index(idx)
+                    .embedding(outVec)
+                    .build());
+        }
+        String model = request.getModel() != null ? request.getModel() : modelId;
+        return EmbeddingResponse.builder()
+                .object("list")
+                .data(data)
+                .model(model)
+                .usage(EmbeddingResponse.Usage.builder()
+                        .promptTokens(totalTokens)
+                        .totalTokens(totalTokens)
+                        .build())
+                .build();
+    }
+
+    private INDArray findEmbeddingTable() {
+        if (pipeline == null || pipeline.getDecoder() == null) {
+            return null;
+        }
+        SameDiff decoder = pipeline.getDecoder();
+        String[] candidates = new String[]{
+                "token_embd.weight", "model.embed_tokens.weight", "embed_tokens.weight",
+                "transformer.wte.weight", "wte.weight", "embeddings.word_embeddings.weight"
+        };
+        for (String name : candidates) {
+            if (decoder.hasVariable(name)) {
+                INDArray arr = decoder.getArrForVarName(name);
+                if (arr != null && arr.rank() == 2) {
+                    return arr;
+                }
+            }
+        }
+        for (SDVariable var : decoder.variables()) {
+            String n = var.name();
+            if (n != null && (n.contains("embed_tokens") || n.contains("token_embd") || n.endsWith("wte.weight"))) {
+                INDArray arr = var.getArr();
+                if (arr != null && arr.rank() == 2) {
+                    return arr;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static List<String> extractStringList(Object raw) {
+        if (raw == null) {
+            return Collections.emptyList();
+        }
+        if (raw instanceof String s) {
+            return Collections.singletonList(s);
+        }
+        if (raw instanceof Iterable<?> it) {
+            List<String> out = new ArrayList<>();
+            for (Object item : it) {
+                if (item != null) {
+                    out.add(String.valueOf(item));
+                }
+            }
+            return out;
+        }
+        return Collections.singletonList(String.valueOf(raw));
     }
 
     /**
@@ -235,12 +467,27 @@ public class ModelBridge implements AutoCloseable {
         SamplingConfig requestSampling = buildSamplingConfig(request, defaults);
         BatchRequestOptions batchOptions = buildBatchRequestOptions(request);
         StreamingStopFilter stopFilter = new StreamingStopFilter(batchOptions.getStopSequences());
+        boolean toolsRequested = request.getTools() != null && !request.getTools().isEmpty();
+        StringBuilder rawToolStreamBuf = toolsRequested ? new StringBuilder() : null;
+        AtomicBoolean holdingToolEnvelope = new AtomicBoolean(false);
         Consumer<String> emitSafeToken = token -> {
             if (cancelFlag.get() || stopFilter.isStopped()) {
                 return;
             }
             String safe = stopFilter.push(token);
             if (!safe.isEmpty()) {
+                if (toolsRequested) {
+                    rawToolStreamBuf.append(safe);
+                    String trimmed = rawToolStreamBuf.toString().stripLeading();
+                    if (trimmed.startsWith("<tool_call>") || trimmed.startsWith("{")
+                            || "<tool_call>".startsWith(trimmed)) {
+                        holdingToolEnvelope.set(true);
+                        return;
+                    }
+                    if (holdingToolEnvelope.get()) {
+                        return;
+                    }
+                }
                 ChatCompletionChunk chunk = ChatCompletionChunk.builder()
                         .id(completionId)
                         .object("chat.completion.chunk")
@@ -288,19 +535,63 @@ public class ModelBridge implements AutoCloseable {
         if (!cancelFlag.get()) {
             String trailing = stopFilter.flush();
             if (!trailing.isEmpty()) {
-                chunkCallback.accept(ChatCompletionChunk.builder()
-                        .id(completionId)
-                        .object("chat.completion.chunk")
-                        .created(created)
-                        .model(model)
-                        .choices(Collections.singletonList(
-                                ChatCompletionChunk.Choice.builder()
-                                        .index(0)
-                                        .delta(ChatCompletionChunk.Delta.builder()
-                                                .content(trailing)
-                                                .build())
-                                        .build()))
-                        .build());
+                if (toolsRequested) {
+                    rawToolStreamBuf.append(trailing);
+                }
+                if (!holdingToolEnvelope.get()) {
+                    chunkCallback.accept(ChatCompletionChunk.builder()
+                            .id(completionId)
+                            .object("chat.completion.chunk")
+                            .created(created)
+                            .model(model)
+                            .choices(Collections.singletonList(
+                                    ChatCompletionChunk.Choice.builder()
+                                            .index(0)
+                                            .delta(ChatCompletionChunk.Delta.builder()
+                                                    .content(trailing)
+                                                    .build())
+                                            .build()))
+                            .build());
+                }
+            }
+
+            if (toolsRequested) {
+                String rawToolText = rawToolStreamBuf.toString();
+                if (rawToolText.isEmpty() && finalResult != null && finalResult.getText() != null) {
+                    rawToolText = finalResult.getText();
+                }
+                List<ChatCompletionResponse.ToolCall> parsedToolCalls = parseToolCalls(rawToolText, request.getTools());
+                if (parsedToolCalls != null && !parsedToolCalls.isEmpty()) {
+                    chunkCallback.accept(ChatCompletionChunk.builder()
+                            .id(completionId)
+                            .object("chat.completion.chunk")
+                            .created(created)
+                            .model(model)
+                            .choices(Collections.singletonList(
+                                    ChatCompletionChunk.Choice.builder()
+                                            .index(0)
+                                            .delta(ChatCompletionChunk.Delta.builder()
+                                                    .toolCalls(parsedToolCalls)
+                                                    .build())
+                                            .build()))
+                            .build());
+                    finishReason = "tool_calls";
+                } else if (holdingToolEnvelope.get() && !rawToolText.isEmpty()) {
+                    // Looked like a tool prefix initially but wasn't a valid tool call: flush as normal content.
+                    chunkCallback.accept(ChatCompletionChunk.builder()
+                            .id(completionId)
+                            .object("chat.completion.chunk")
+                            .created(created)
+                            .model(model)
+                            .choices(Collections.singletonList(
+                                    ChatCompletionChunk.Choice.builder()
+                                            .index(0)
+                                            .delta(ChatCompletionChunk.Delta.builder()
+                                                    .content(rawToolText)
+                                                    .build())
+                                            .build()))
+                            .build());
+                }
             }
 
             boolean includeUsage = request.getStreamOptions() != null
@@ -349,7 +640,11 @@ public class ModelBridge implements AutoCloseable {
                 constraint = new JsonObjectConstraint();
             }
         }
-        if (priority == 0 && deadline == 0L && adapterId == null && stops.isEmpty() && constraint == null) {
+        Map<Integer, Float> logitBias = parseLogitBias(request.getLogitBias());
+        boolean includeLogprobs = Boolean.TRUE.equals(request.getLogprobs());
+        int topLogprobs = request.getTopLogprobs() != null ? Math.max(0, Math.min(20, request.getTopLogprobs())) : 0;
+        if (priority == 0 && deadline == 0L && adapterId == null && stops.isEmpty()
+                && constraint == null && logitBias.isEmpty() && !includeLogprobs && topLogprobs == 0) {
             return BatchRequestOptions.DEFAULT;
         }
         return BatchRequestOptions.builder()
@@ -358,45 +653,153 @@ public class ModelBridge implements AutoCloseable {
                 .adapterId(adapterId)
                 .stopSequences(stops)
                 .textConstraint(constraint)
+                .logitBias(logitBias)
+                .includeLogprobs(includeLogprobs)
+                .topLogprobs(topLogprobs)
                 .build();
     }
 
+    private static Map<Integer, Float> parseLogitBias(Map<String, Double> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Integer, Float> parsed = new LinkedHashMap<>();
+        for (Map.Entry<String, Double> e : raw.entrySet()) {
+            if (e.getKey() == null || e.getValue() == null) {
+                continue;
+            }
+            try {
+                int tokId = Integer.parseInt(e.getKey().trim());
+                if (tokId >= 0) {
+                    parsed.put(tokId, e.getValue().floatValue());
+                }
+            } catch (NumberFormatException ignored) {
+                // Ignore non-integer token keys
+            }
+        }
+        return parsed;
+    }
+
+    private static List<ChatTemplate.Tool> toDeclaredTools(List<ChatCompletionRequest.Tool> requestedTools) {
+        if (requestedTools == null || requestedTools.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<ChatTemplate.Tool> declared = new ArrayList<>(requestedTools.size());
+        for (ChatCompletionRequest.Tool t : requestedTools) {
+            if (t != null && t.getFunction() != null && t.getFunction().getName() != null
+                    && !t.getFunction().getName().isBlank()) {
+                ChatCompletionRequest.FunctionSpec fn = t.getFunction();
+                declared.add(ChatTemplate.Tool.function(fn.getName(), fn.getDescription(), fn.getParameters()));
+            }
+        }
+        return declared;
+    }
+
+    private ToolCallParser.ParseResult parseToolCallResult(
+            String rawText, List<ChatCompletionRequest.Tool> requestedTools) {
+        String normalizedText = chatTemplate != null
+                ? chatTemplate.parseAssistantOutput(rawText).getContent()
+                : rawText;
+        List<ChatTemplate.Tool> declared = toDeclaredTools(requestedTools);
+        ToolCallParser.Protocol protocol = normalizedText.contains("<tool_call>")
+                ? ToolCallParser.Protocol.XML
+                : ToolCallParser.Protocol.JSON;
+        return ToolCallParser.parse(normalizedText, declared, protocol);
+    }
+
+    private List<ChatCompletionResponse.ToolCall> parseToolCalls(
+            String rawText, List<ChatCompletionRequest.Tool> requestedTools) {
+        if (rawText == null || rawText.isBlank()) {
+            return null;
+        }
+        ToolCallParser.ParseResult parsed = parseToolCallResult(rawText, requestedTools);
+        if (!parsed.hasToolCalls()) {
+            return null;
+        }
+        List<ChatCompletionResponse.ToolCall> toolCalls = new ArrayList<>();
+        int idx = 0;
+        for (ChatTemplate.ToolCall tc : parsed.getToolCalls()) {
+            String argsJson = tc.getArguments() != null
+                    ? new JsonObject(tc.getArguments()).encode()
+                    : "{}";
+            toolCalls.add(ChatCompletionResponse.ToolCall.builder()
+                    .index(idx++)
+                    .id(tc.getId() != null ? tc.getId() : "call_" + idx)
+                    .type("function")
+                    .function(ChatCompletionResponse.ToolFunction.builder()
+                            .name(tc.getName())
+                            .arguments(argsJson)
+                            .build())
+                    .build());
+        }
+        return toolCalls;
+    }
+
+    private static ChatCompletionResponse.Logprobs toOpenAiLogprobs(GenerationResult result) {
+        if (result == null || result.getTokenLogprobs() == null || result.getTokenLogprobs().isEmpty()) {
+            return null;
+        }
+        List<ChatCompletionResponse.TokenLogprob> content = new ArrayList<>(result.getTokenLogprobs().size());
+        for (GenerationResult.TokenLogprob tlp : result.getTokenLogprobs()) {
+            List<ChatCompletionResponse.TopLogprob> tops = null;
+            if (tlp.getTopLogprobs() != null && !tlp.getTopLogprobs().isEmpty()) {
+                tops = new ArrayList<>(tlp.getTopLogprobs().size());
+                for (GenerationResult.TopLogprob top : tlp.getTopLogprobs()) {
+                    tops.add(ChatCompletionResponse.TopLogprob.builder()
+                            .token(top.getToken())
+                            .logprob(top.getLogprob())
+                            .build());
+                }
+            }
+            content.add(ChatCompletionResponse.TokenLogprob.builder()
+                    .token(tlp.getToken())
+                    .logprob(tlp.getLogprob())
+                    .topLogprobs(tops)
+                    .build());
+        }
+        return ChatCompletionResponse.Logprobs.builder().content(content).build();
+    }
+
     /**
-     * Converts a GenerationResult to an OpenAI-compatible response (including parsed tool_calls when tools are requested).
+     * Converts one or more GenerationResults ({@code n >= 1}) to an OpenAI-compatible response
+     * including parsed {@code tool_calls} and optional {@code logprobs}.
      */
-    private ChatCompletionResponse toResponse(GenerationResult result, ChatCompletionRequest request) {
+    private ChatCompletionResponse toResponse(List<GenerationResult> results, ChatCompletionRequest request) {
         String requestModel = request != null ? request.getModel() : null;
         String model = requestModel != null ? requestModel : modelId;
         String completionId = "chatcmpl-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
-        String text = result.getText();
-        List<ChatCompletionResponse.ToolCall> toolCalls = null;
-        String finishReason = mapFinishReason(result.getFinishReason());
-        if (request != null && request.getTools() != null && !request.getTools().isEmpty()
-                && text != null && !text.isBlank()) {
-            String normalizedText = chatTemplate != null
-                    ? chatTemplate.parseAssistantOutput(text).getContent()
-                    : text;
-            ToolCallParser.ParseResult parsed = ToolCallParser.parse(normalizedText);
-            if (parsed.hasToolCalls()) {
-                toolCalls = new ArrayList<>();
-                int idx = 0;
-                for (ChatTemplate.ToolCall tc : parsed.getToolCalls()) {
-                    String argsJson = tc.getArguments() != null
-                            ? new JsonObject(tc.getArguments()).encode()
-                            : "{}";
-                    toolCalls.add(ChatCompletionResponse.ToolCall.builder()
-                            .index(idx++)
-                            .id(tc.getId() != null ? tc.getId() : "call_" + idx)
-                            .type("function")
-                            .function(ChatCompletionResponse.ToolFunction.builder()
-                                    .name(tc.getName())
-                                    .arguments(argsJson)
-                                    .build())
-                            .build());
-                }
-                text = parsed.getContent();
-                finishReason = "tool_calls";
+        boolean toolsRequested = request != null && request.getTools() != null && !request.getTools().isEmpty();
+
+        List<ChatCompletionResponse.Choice> choices = new ArrayList<>(results.size());
+        int promptTokens = 0;
+        int completionTokens = 0;
+        for (int i = 0; i < results.size(); i++) {
+            GenerationResult result = results.get(i);
+            if (i == 0) {
+                promptTokens = result.getPromptTokenCount();
             }
+            completionTokens += result.getGeneratedTokenCount();
+            String text = result.getText();
+            List<ChatCompletionResponse.ToolCall> toolCalls = null;
+            String finishReason = mapFinishReason(result.getFinishReason());
+            if (toolsRequested && text != null && !text.isBlank()) {
+                ToolCallParser.ParseResult parsed = parseToolCallResult(text, request.getTools());
+                if (parsed.hasToolCalls()) {
+                    toolCalls = parseToolCalls(text, request.getTools());
+                    text = parsed.getContent();
+                    finishReason = "tool_calls";
+                }
+            }
+            choices.add(ChatCompletionResponse.Choice.builder()
+                    .index(i)
+                    .message(ChatCompletionResponse.Message.builder()
+                            .role("assistant")
+                            .content(text)
+                            .toolCalls(toolCalls)
+                            .build())
+                    .logprobs(toOpenAiLogprobs(result))
+                    .finishReason(finishReason)
+                    .build());
         }
 
         return ChatCompletionResponse.builder()
@@ -404,20 +807,11 @@ public class ModelBridge implements AutoCloseable {
                 .object("chat.completion")
                 .created(System.currentTimeMillis() / 1000)
                 .model(model)
-                .choices(Collections.singletonList(
-                        ChatCompletionResponse.Choice.builder()
-                                .index(0)
-                                .message(ChatCompletionResponse.Message.builder()
-                                        .role("assistant")
-                                        .content(text)
-                                        .toolCalls(toolCalls)
-                                        .build())
-                                .finishReason(finishReason)
-                                .build()))
+                .choices(choices)
                 .usage(ChatCompletionResponse.Usage.builder()
-                        .promptTokens(result.getPromptTokenCount())
-                        .completionTokens(result.getGeneratedTokenCount())
-                        .totalTokens(result.getTotalTokenCount())
+                        .promptTokens(promptTokens)
+                        .completionTokens(completionTokens)
+                        .totalTokens(promptTokens + completionTokens)
                         .build())
                 .build();
     }
@@ -529,7 +923,7 @@ public class ModelBridge implements AutoCloseable {
                 + "kompile_openai_itl_ms{model=\"" + label + "\",quantile=\"0.99\"} " + stats.getItlP99Ms() + "\n";
     }
 
-    private GenerationResult submitToBatchEngine(
+    private PendingBatchRequest enqueueBatchRequest(
             String prompt,
             int maxTokens,
             SamplingConfig sampling,
@@ -550,19 +944,41 @@ public class ModelBridge implements AutoCloseable {
                 prompt, maxTokens, sampling, batchOptions, deltaCallback, clientCancelled);
         pendingBatchQueue.add(pending);
         signalBatchLoop();
-        try {
-            return pending.future.get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            cancelPendingRequest(pending);
-            throw new IllegalStateException("Interrupted waiting for batched generation", e);
-        } catch (ExecutionException e) {
-            Throwable cause = e.getCause();
-            if (cause instanceof RuntimeException re) {
-                throw re;
+        return pending;
+    }
+
+    private List<GenerationResult> awaitBatchRequests(List<PendingBatchRequest> pendingList) {
+        List<GenerationResult> out = new ArrayList<>(pendingList.size());
+        for (PendingBatchRequest pending : pendingList) {
+            try {
+                out.add(pending.future.get());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                for (PendingBatchRequest rem : pendingList) {
+                    cancelPendingRequest(rem);
+                }
+                throw new IllegalStateException("Interrupted waiting for batched generation", e);
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new IllegalStateException("Batched generation failed", cause);
             }
-            throw new IllegalStateException("Batched generation failed", cause);
         }
+        return out;
+    }
+
+    private GenerationResult submitToBatchEngine(
+            String prompt,
+            int maxTokens,
+            SamplingConfig sampling,
+            BatchRequestOptions batchOptions,
+            Consumer<String> deltaCallback,
+            AtomicBoolean clientCancelled) {
+        PendingBatchRequest pending = enqueueBatchRequest(
+                prompt, maxTokens, sampling, batchOptions, deltaCallback, clientCancelled);
+        return awaitBatchRequests(Collections.singletonList(pending)).get(0);
     }
 
     private void cancelPendingRequest(PendingBatchRequest pending) {

@@ -48,6 +48,11 @@ public final class LocalServingRuntimePool {
             "kompile.local.serving.failClosedMemoryAdmission";
     public static final String DECODE_PIPELINE_DEPTH_PROPERTY = "kompile.local.serving.decodePipelineDepth";
     public static final String PAGED_KV_ATTENTION_PROPERTY = "kompile.local.serving.pagedKvAttention";
+    public static final String MAX_QUEUE_DEPTH_PROPERTY = "kompile.local.serving.maxQueueDepth";
+    public static final String NGRAM_SPECULATION_PROPERTY = "kompile.local.serving.speculativeNgram";
+    public static final String KV_PREEMPTION_PROPERTY = "kompile.local.serving.kvPreemption";
+    public static final String KV_HOST_SWAP_PROPERTY = "kompile.local.serving.kvHostSwap";
+    public static final String PERSISTENT_PREFIX_CACHE_PROPERTY = "kompile.local.serving.persistentPrefixCache";
 
     private static final long DEFAULT_IDLE_MILLIS = 120_000L;
     private static final int DEFAULT_MAX_RUNTIMES = 1;
@@ -340,6 +345,21 @@ public final class LocalServingRuntimePool {
         if (effective.pagedKvAttention() != null) {
             options.put("pagedKvAttention", effective.pagedKvAttention());
         }
+        if (effective.maxQueueDepth() != null) {
+            options.put("maxQueueDepth", effective.maxQueueDepth());
+        }
+        if (effective.enableNgramSpeculation() != null) {
+            options.put("enableNgramSpeculation", effective.enableNgramSpeculation());
+        }
+        if (effective.enableKvPreemption() != null) {
+            options.put("enableKvPreemption", effective.enableKvPreemption());
+        }
+        if (effective.enableKvHostSwap() != null) {
+            options.put("enableKvHostSwap", effective.enableKvHostSwap());
+        }
+        if (effective.enablePersistentPrefixCache() != null) {
+            options.put("enablePersistentPrefixCache", effective.enablePersistentPrefixCache());
+        }
     }
 
     /**
@@ -370,9 +390,25 @@ public final class LocalServingRuntimePool {
         Boolean pagedKvAttention = resolveNullableBoolean(
                 options, "pagedKvAttention", PAGED_KV_ATTENTION_PROPERTY,
                 persisted.pagedKvAttention());
+        Integer maxQueueDepth = resolveNullableNonNegativeInt(
+                options, "maxQueueDepth", MAX_QUEUE_DEPTH_PROPERTY, persisted.maxQueueDepth());
+        Boolean enableNgramSpeculation = resolveNullableBoolean(
+                options, "enableNgramSpeculation", NGRAM_SPECULATION_PROPERTY,
+                persisted.enableNgramSpeculation());
+        Boolean enableKvPreemption = resolveNullableBoolean(
+                options, "enableKvPreemption", KV_PREEMPTION_PROPERTY,
+                persisted.enableKvPreemption());
+        Boolean enableKvHostSwap = resolveNullableBoolean(
+                options, "enableKvHostSwap", KV_HOST_SWAP_PROPERTY,
+                persisted.enableKvHostSwap());
+        Boolean enablePersistentPrefixCache = resolveNullableBoolean(
+                options, "enablePersistentPrefixCache", PERSISTENT_PREFIX_CACHE_PROPERTY,
+                persisted.enablePersistentPrefixCache());
         return new LocalModelRuntimeConfig.RuntimeOverrides(
                 maxPrefill, maxKv, prefillChunk,
-                maxStreams, pagedKvBlockSize, failClosed, decodePipelineDepth, pagedKvAttention);
+                maxStreams, pagedKvBlockSize, failClosed, decodePipelineDepth, pagedKvAttention,
+                maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
+                enablePersistentPrefixCache);
     }
 
     /** Deterministic signature of effective sizing + diagnostics overrides for warm-server reuse matching. */

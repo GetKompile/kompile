@@ -27,6 +27,19 @@ public class ChatCompletionRequest {
     @JsonProperty("max_tokens")
     private Integer maxTokens;
 
+    @JsonProperty("max_completion_tokens")
+    private Integer maxCompletionTokens;
+
+    private Integer n;
+
+    private Boolean logprobs;
+
+    @JsonProperty("top_logprobs")
+    private Integer topLogprobs;
+
+    @JsonProperty("logit_bias")
+    private Map<String, Double> logitBias;
+
     private Boolean stream;
     private List<String> stop;
 

@@ -42,6 +42,8 @@ public class OpenAiRoutes {
         router.get("/metrics").handler(this::handleMetrics);
         router.get("/v1/models").handler(this::handleListModels);
         router.post("/v1/chat/completions").handler(this::handleChatCompletions);
+        router.post("/v1/completions").handler(this::handleCompletions);
+        router.post("/v1/embeddings").handler(this::handleEmbeddings);
     }
 
     private void handleMetrics(RoutingContext ctx) {
@@ -185,6 +187,91 @@ public class OpenAiRoutes {
                 }
             }
         });
+    }
+
+    private void handleCompletions(RoutingContext ctx) {
+        try {
+            String body = ctx.body().asString();
+            CompletionRequest request = objectMapper.readValue(body, CompletionRequest.class);
+            if (request.getPrompt() == null) {
+                sendError(ctx, 400, "prompt field is required");
+                return;
+            }
+            ctx.vertx().executeBlocking(promise -> {
+                try {
+                    promise.complete(modelBridge.generateCompletion(request, defaultConfig));
+                } catch (Exception e) {
+                    promise.fail(e);
+                }
+            }, false, ar -> {
+                if (ar.succeeded()) {
+                    try {
+                        CompletionResponse response = (CompletionResponse) ar.result();
+                        ctx.response()
+                                .putHeader("Content-Type", "application/json")
+                                .end(objectMapper.writeValueAsString(response));
+                    } catch (Exception e) {
+                        sendError(ctx, 500, "Failed to serialize completion response: " + e.getMessage());
+                    }
+                } else {
+                    Throwable cause = ar.cause();
+                    if (cause instanceof ContinuousBatchScheduler.QueueFullException qfe) {
+                        ctx.response().putHeader("Retry-After", String.valueOf(qfe.getRetryAfterSeconds()));
+                        sendError(ctx, 429, "Serving queue full (" + qfe.getQueueDepth() + "/" + qfe.getMaxQueueDepth() + "); retry later");
+                    } else if (cause instanceof IllegalArgumentException) {
+                        sendError(ctx, 400, cause.getMessage());
+                    } else {
+                        log.error("Completion generation failed", cause);
+                        sendError(ctx, 500, "Completion failed: " + cause.getMessage());
+                    }
+                }
+            });
+        } catch (Exception e) {
+            log.error("Error handling completion request", e);
+            sendError(ctx, 400, "Invalid completion request: " + e.getMessage());
+        }
+    }
+
+    private void handleEmbeddings(RoutingContext ctx) {
+        try {
+            String body = ctx.body().asString();
+            EmbeddingRequest request = objectMapper.readValue(body, EmbeddingRequest.class);
+            if (request.getInput() == null) {
+                sendError(ctx, 400, "input field is required");
+                return;
+            }
+            ctx.vertx().executeBlocking(promise -> {
+                try {
+                    promise.complete(modelBridge.createEmbeddings(request));
+                } catch (Exception e) {
+                    promise.fail(e);
+                }
+            }, false, ar -> {
+                if (ar.succeeded()) {
+                    try {
+                        EmbeddingResponse response = (EmbeddingResponse) ar.result();
+                        ctx.response()
+                                .putHeader("Content-Type", "application/json")
+                                .end(objectMapper.writeValueAsString(response));
+                    } catch (Exception e) {
+                        sendError(ctx, 500, "Failed to serialize embeddings response: " + e.getMessage());
+                    }
+                } else {
+                    Throwable cause = ar.cause();
+                    if (cause instanceof IllegalArgumentException) {
+                        sendError(ctx, 400, cause.getMessage());
+                    } else if (cause instanceof UnsupportedOperationException) {
+                        sendError(ctx, 501, cause.getMessage());
+                    } else {
+                        log.error("Embeddings generation failed", cause);
+                        sendError(ctx, 500, "Embeddings failed: " + cause.getMessage());
+                    }
+                }
+            });
+        } catch (Exception e) {
+            log.error("Error handling embeddings request", e);
+            sendError(ctx, 400, "Invalid embeddings request: " + e.getMessage());
+        }
     }
 
     private void sendError(RoutingContext ctx, int statusCode, String message) {

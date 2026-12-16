@@ -96,6 +96,26 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For config: enable paged KV attention graphs for GGUF imports (on | off | auto).")
     private String pagedKvAttention;
 
+    @CommandLine.Option(names = "--max-queue-depth",
+            description = "For config: max queued requests before HTTP 429 backpressure (e.g. 16, 0 for unbounded, or 'auto').")
+    private String maxQueueDepth;
+
+    @CommandLine.Option(names = "--ngram-speculation",
+            description = "For config: enable zero-VRAM N-gram speculative drafting (on | off | auto).")
+    private String ngramSpeculation;
+
+    @CommandLine.Option(names = "--kv-preemption",
+            description = "For config: enable KV-pressure preemption for active streams (on | off | auto).")
+    private String kvPreemption;
+
+    @CommandLine.Option(names = "--kv-host-swap",
+            description = "For config: swap preempted KV blocks to pinned host RAM instead of recomputing (on | off | auto).")
+    private String kvHostSwap;
+
+    @CommandLine.Option(names = "--persistent-prefix-cache",
+            description = "For config: keep idle prefix blocks in persistent LRU pool across turns (on | off | auto).")
+    private String persistentPrefixCache;
+
     @CommandLine.Option(names = "--reset",
             description = "For config/diagnostics: reset overrides back to defaults.")
     private boolean resetConfig;
@@ -247,7 +267,12 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 || pagedKvBlockSize != null
                 || failClosedAdmission != null
                 || decodePipelineDepth != null
-                || pagedKvAttention != null;
+                || pagedKvAttention != null
+                || maxQueueDepth != null
+                || ngramSpeculation != null
+                || kvPreemption != null
+                || kvHostSwap != null
+                || persistentPrefixCache != null;
         int recycled = 0;
         LocalModelRuntimeConfig updated;
         if (resetConfig) {
@@ -267,6 +292,16 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     ? LocalModelRuntimeConfig.parsePositiveIntSetting(decodePipelineDepth, "decodePipelineDepth") : null;
             Boolean reqPagedAttn = pagedKvAttention != null
                     ? LocalModelRuntimeConfig.parseBooleanSetting(pagedKvAttention, "pagedKvAttention") : null;
+            Integer reqMaxQueue = maxQueueDepth != null
+                    ? LocalModelRuntimeConfig.parseTokenSetting(maxQueueDepth) : null;
+            Boolean reqNgramSpec = ngramSpeculation != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(ngramSpeculation, "enableNgramSpeculation") : null;
+            Boolean reqKvPreempt = kvPreemption != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(kvPreemption, "enableKvPreemption") : null;
+            Boolean reqKvHostSwap = kvHostSwap != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(kvHostSwap, "enableKvHostSwap") : null;
+            Boolean reqPersistPrefix = persistentPrefixCache != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(persistentPrefixCache, "enablePersistentPrefixCache") : null;
             updated = LocalModelRuntimeConfig.applyPatch(home, modelTarget,
                     new LocalModelRuntimeConfig.RuntimePatch(
                             reqPrefill, maxPrefill != null,
@@ -276,7 +311,12 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             reqPagedBlock, pagedKvBlockSize != null,
                             reqFailClosed, failClosedAdmission != null,
                             reqDecodeDepth, decodePipelineDepth != null,
-                            reqPagedAttn, pagedKvAttention != null));
+                            reqPagedAttn, pagedKvAttention != null,
+                            reqMaxQueue, maxQueueDepth != null,
+                            reqNgramSpec, ngramSpeculation != null,
+                            reqKvPreempt, kvPreemption != null,
+                            reqKvHostSwap, kvHostSwap != null,
+                            reqPersistPrefix, persistentPrefixCache != null));
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
         } else {
             updated = LocalModelRuntimeConfig.load(home);

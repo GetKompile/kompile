@@ -2015,6 +2015,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     int speculativeNgramSize = Math.max(1, intOpt(opts, "speculativeNgramSize", 3));
                     int speculativeDraftTokens = Math.max(1, intOpt(opts, "speculativeDraftTokens", 4));
                     boolean enableKvPreemption = booleanOpt(opts, "enableKvPreemption", true);
+                    boolean enableKvHostSwap = booleanOpt(opts, "enableKvHostSwap", true);
                     boolean enablePersistentPrefixCache = booleanOpt(opts, "enablePersistentPrefixCache", true);
                     ContinuousBatchConfig batchConfig = ContinuousBatchConfig.builder()
                             .maxStreams(maxStreams)
@@ -2026,6 +2027,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .enablePrefixSharing(prefixCache.enabled() || kvCacheStrategy == KvCacheStrategy.PAGED)
                             .enablePersistentPrefixCache(enablePersistentPrefixCache)
                             .enableKvPreemption(enableKvPreemption)
+                            .enableKvHostSwap(enableKvHostSwap)
                             .enableNgramSpeculation(enableNgramSpeculation)
                             .speculativeNgramSize(speculativeNgramSize)
                             .speculativeDraftTokens(speculativeDraftTokens)

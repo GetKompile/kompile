@@ -657,6 +657,28 @@ public class HarnessSourcesWebService {
             String failClosedMemoryAdmission,
             String decodePipelineDepth,
             String pagedKvAttention) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth, pagedKvAttention,
+                null, null, null, null, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention,
+            String maxQueueDepth,
+            String enableNgramSpeculation,
+            String enableKvPreemption,
+            String enableKvHostSwap,
+            String enablePersistentPrefixCache) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "config"));
         if (modelId != null && !modelId.isBlank()) {
             args.add(cleanValue(modelId, "modelId"));
@@ -695,6 +717,26 @@ public class HarnessSourcesWebService {
             if (pagedKvAttention != null && !pagedKvAttention.isBlank()) {
                 args.add("--paged-kv-attention");
                 args.add(cleanBooleanOrAuto(pagedKvAttention, "pagedKvAttention"));
+            }
+            if (maxQueueDepth != null && !maxQueueDepth.isBlank()) {
+                args.add("--max-queue-depth");
+                args.add(cleanTokenLimit(maxQueueDepth, "maxQueueDepth"));
+            }
+            if (enableNgramSpeculation != null && !enableNgramSpeculation.isBlank()) {
+                args.add("--ngram-speculation");
+                args.add(cleanBooleanOrAuto(enableNgramSpeculation, "enableNgramSpeculation"));
+            }
+            if (enableKvPreemption != null && !enableKvPreemption.isBlank()) {
+                args.add("--kv-preemption");
+                args.add(cleanBooleanOrAuto(enableKvPreemption, "enableKvPreemption"));
+            }
+            if (enableKvHostSwap != null && !enableKvHostSwap.isBlank()) {
+                args.add("--kv-host-swap");
+                args.add(cleanBooleanOrAuto(enableKvHostSwap, "enableKvHostSwap"));
+            }
+            if (enablePersistentPrefixCache != null && !enablePersistentPrefixCache.isBlank()) {
+                args.add("--persistent-prefix-cache");
+                args.add(cleanBooleanOrAuto(enablePersistentPrefixCache, "enablePersistentPrefixCache"));
             }
         }
         args.add("--json");

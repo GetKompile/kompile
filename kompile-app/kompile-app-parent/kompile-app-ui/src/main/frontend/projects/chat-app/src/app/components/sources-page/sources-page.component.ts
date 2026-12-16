@@ -237,6 +237,11 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localRuntimeDecodeDepthInput = 'auto';
   localRuntimeFailClosedInput = 'auto';
   localRuntimePagedKvInput = 'auto';
+  localRuntimeMaxQueueInput = 'auto';
+  localRuntimeNgramSpecInput = 'auto';
+  localRuntimeKvPreemptInput = 'auto';
+  localRuntimeKvHostSwapInput = 'auto';
+  localRuntimePersistPrefixInput = 'auto';
   localRuntimeSaving = false;
   localDiagDspInput = '';
   localDiagDspLevel = 'full';
@@ -1466,6 +1471,15 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       ? 'auto' : (overrides.failClosedMemoryAdmission ? 'on' : 'off');
     this.localRuntimePagedKvInput = overrides?.pagedKvAttention == null
       ? 'auto' : (overrides.pagedKvAttention ? 'on' : 'off');
+    this.localRuntimeMaxQueueInput = overrides?.maxQueueDepth == null ? 'auto' : String(overrides.maxQueueDepth);
+    this.localRuntimeNgramSpecInput = overrides?.enableNgramSpeculation == null
+      ? 'auto' : (overrides.enableNgramSpeculation ? 'on' : 'off');
+    this.localRuntimeKvPreemptInput = overrides?.enableKvPreemption == null
+      ? 'auto' : (overrides.enableKvPreemption ? 'on' : 'off');
+    this.localRuntimeKvHostSwapInput = overrides?.enableKvHostSwap == null
+      ? 'auto' : (overrides.enableKvHostSwap ? 'on' : 'off');
+    this.localRuntimePersistPrefixInput = overrides?.enablePersistentPrefixCache == null
+      ? 'auto' : (overrides.enablePersistentPrefixCache ? 'on' : 'off');
   }
 
   saveLocalRuntimeConfig(reset = false): void {
@@ -1484,6 +1498,11 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
           decodePipelineDepth: this.localRuntimeDecodeDepthInput.trim() || 'auto',
           failClosedMemoryAdmission: this.localRuntimeFailClosedInput || 'auto',
           pagedKvAttention: this.localRuntimePagedKvInput || 'auto',
+          maxQueueDepth: this.localRuntimeMaxQueueInput.trim() || 'auto',
+          enableNgramSpeculation: this.localRuntimeNgramSpecInput || 'auto',
+          enableKvPreemption: this.localRuntimeKvPreemptInput || 'auto',
+          enableKvHostSwap: this.localRuntimeKvHostSwapInput || 'auto',
+          enablePersistentPrefixCache: this.localRuntimePersistPrefixInput || 'auto',
           reset: false
         })
       .pipe(finalize(() => this.localRuntimeSaving = false))

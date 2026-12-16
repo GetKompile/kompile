@@ -110,6 +110,14 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
             description = "Enable zero-VRAM N-gram speculative drafting in continuous batching (default: ${DEFAULT-VALUE})")
     private boolean speculativeNgram = false;
 
+    @CommandLine.Option(names = {"--kv-preemption"}, defaultValue = "true",
+            description = "Enable KV-pressure preemption in continuous batching (default: ${DEFAULT-VALUE})")
+    private boolean kvPreemption = true;
+
+    @CommandLine.Option(names = {"--kv-host-swap"}, defaultValue = "true",
+            description = "Swap preempted KV blocks to host RAM instead of recomputing (default: ${DEFAULT-VALUE})")
+    private boolean kvHostSwap = true;
+
     @Override
     public Integer call() throws Exception {
         File modelDir = new File(modelPath);
@@ -214,7 +222,8 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
                     .decodePipelineDepth(Math.max(1, decodePipelineDepth))
                     .enablePrefixSharing(prefixCacheEnabled)
                     .enablePersistentPrefixCache(prefixCacheEnabled)
-                    .enableKvPreemption(true)
+                    .enableKvPreemption(kvPreemption)
+                    .enableKvHostSwap(kvHostSwap)
                     .enableNgramSpeculation(speculativeNgram)
                     .failClosedMemoryAdmission(failClosedMemoryAdmission)
                     .build();

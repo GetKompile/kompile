@@ -67,6 +67,11 @@ class ServingSubprocessArgsRoundTripTest {
                 64,
                 Boolean.TRUE,
                 2,
+                Boolean.TRUE,
+                16,
+                Boolean.TRUE,
+                Boolean.TRUE,
+                Boolean.TRUE,
                 Boolean.TRUE);
 
         Path jsonFile = expected.writeToTempFile();

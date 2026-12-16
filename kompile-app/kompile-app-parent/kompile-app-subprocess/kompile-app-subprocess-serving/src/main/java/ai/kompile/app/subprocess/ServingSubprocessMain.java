@@ -833,6 +833,21 @@ public class ServingSubprocessMain {
         if (args.pagedKvAttention() != null) {
             opts.put("pagedKvAttention", args.pagedKvAttention());
         }
+        if (args.maxQueueDepth() != null) {
+            opts.put("maxQueueDepth", args.maxQueueDepth());
+        }
+        if (args.enableNgramSpeculation() != null) {
+            opts.put("enableNgramSpeculation", args.enableNgramSpeculation());
+        }
+        if (args.enableKvPreemption() != null) {
+            opts.put("enableKvPreemption", args.enableKvPreemption());
+        }
+        if (args.enableKvHostSwap() != null) {
+            opts.put("enableKvHostSwap", args.enableKvHostSwap());
+        }
+        if (args.enablePersistentPrefixCache() != null) {
+            opts.put("enablePersistentPrefixCache", args.enablePersistentPrefixCache());
+        }
 
         logger.info("Pre-loading model: {} from {}", args.modelId(), modelPath);
         try {

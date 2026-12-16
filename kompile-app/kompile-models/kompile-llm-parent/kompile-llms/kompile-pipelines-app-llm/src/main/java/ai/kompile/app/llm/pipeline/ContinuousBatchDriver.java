@@ -292,6 +292,10 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         map.put("evictablePrefixBlocks", engine.getEvictablePrefixBlockCount());
         map.put("kvPoolUtilization", engine.getKvPoolUtilization());
         map.put("preemptionsExecuted", stats.getPreemptionsExecuted());
+        map.put("kvSwapOuts", stats.getKvSwapOuts());
+        map.put("kvSwapIns", stats.getKvSwapIns());
+        map.put("kvBlocksSwappedOut", stats.getKvBlocksSwappedOut());
+        map.put("kvBlocksSwappedIn", stats.getKvBlocksSwappedIn());
         map.put("requestsExpired", stats.getRequestsExpired());
         map.put("speculativeTokensProposed", stats.getSpeculativeTokensProposed());
         map.put("speculativeTokensAccepted", stats.getSpeculativeTokensAccepted());
@@ -358,6 +362,14 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         sb.append("# TYPE kompile_llm_preemptions_total counter\n");
         sb.append("kompile_llm_preemptions_total{model=\"").append(label).append("\"} ")
                 .append(stats.getPreemptionsExecuted()).append('\n');
+        sb.append("# HELP kompile_llm_kv_swap_outs_total Total KV-pressure host RAM swap-outs\n");
+        sb.append("# TYPE kompile_llm_kv_swap_outs_total counter\n");
+        sb.append("kompile_llm_kv_swap_outs_total{model=\"").append(label).append("\"} ")
+                .append(stats.getKvSwapOuts()).append('\n');
+        sb.append("# HELP kompile_llm_kv_swap_ins_total Total host RAM swap-ins (zero-recompute resumes)\n");
+        sb.append("# TYPE kompile_llm_kv_swap_ins_total counter\n");
+        sb.append("kompile_llm_kv_swap_ins_total{model=\"").append(label).append("\"} ")
+                .append(stats.getKvSwapIns()).append('\n');
         sb.append("# HELP kompile_llm_requests_expired_total Total requests evicted due to deadline expiration\n");
         sb.append("# TYPE kompile_llm_requests_expired_total counter\n");
         sb.append("kompile_llm_requests_expired_total{model=\"").append(label).append("\"} ")

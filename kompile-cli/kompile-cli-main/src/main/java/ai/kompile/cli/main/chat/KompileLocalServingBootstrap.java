@@ -491,7 +491,7 @@ public final class KompileLocalServingBootstrap {
         command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
         command.add("-Dorg.bytedeco.javacpp.pathsFirst=true");
         command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
-        appendForwardedNd4jProperties(command);
+        appendForwardedNd4jProperties(command, runtimeOptions);
         command.add("-cp");
         command.add(conversionClasspath);
         command.add(STAGED_CONVERT_MAIN_CLASS);
@@ -1003,7 +1003,7 @@ public final class KompileLocalServingBootstrap {
             command.add("-Dorg.bytedeco.javacpp.pathsFirst=true");
             command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
             appendManagedDiagnosticsJvmFlags(command, runtimeOptions);
-            appendForwardedNd4jProperties(command);
+            appendForwardedNd4jProperties(command, runtimeOptions);
             appendPlacementJvmFlags(command, properties, runtimeOptions);
             appendIdleShutdownFlag(command, runtimeOptions);
             if (launcher.classpathMode()) {
@@ -1035,13 +1035,29 @@ public final class KompileLocalServingBootstrap {
         return new File(OSResolver.isWindows() ? "NUL" : "/dev/null");
     }
 
-    private static void appendForwardedNd4jProperties(List<String> command) {
+    private static final java.util.Set<String> MANAGED_DIAGNOSTIC_PROPERTIES = java.util.Set.of(
+            LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_PROP,
+            LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_LEVEL_PROP,
+            LocalModelDiagnosticsConfig.OP_TIMING_PROP,
+            LocalModelDiagnosticsConfig.JAVACPP_DEBUG_PROP,
+            LocalModelDiagnosticsConfig.SERVING_LOG_LEVEL_PROP);
+
+    static void appendForwardedNd4jProperties(
+            List<String> command,
+            Map<String, Object> runtimeOptions) {
+        String configJson = managedNd4jConfigJson(runtimeOptions);
+        boolean managedDiagnosticsPresent = configJson != null && !configJson.isBlank();
         Properties sysProps = System.getProperties();
         for (String prefix : FORWARDED_PROPERTY_PREFIXES) {
             for (String key : sysProps.stringPropertyNames()) {
                 if (!key.startsWith(prefix)) continue;
                 if ("org.bytedeco.javacpp.pathsFirst".equals(key)
                         || "org.bytedeco.javacpp.nopointergc".equals(key)) {
+                    continue;
+                }
+                // Managed diagnostics config is authoritative for diagnostic flags: when present,
+                // do not leak stale parent-JVM diagnostic system properties into the serving child.
+                if (managedDiagnosticsPresent && MANAGED_DIAGNOSTIC_PROPERTIES.contains(key)) {
                     continue;
                 }
                 String value = sysProps.getProperty(key);
@@ -1062,12 +1078,8 @@ public final class KompileLocalServingBootstrap {
         try {
             JsonNode parsed = MAPPER.readTree(configJson);
             LocalModelDiagnosticsConfig diag = LocalModelDiagnosticsConfig.fromJsonNode(parsed);
-            Properties sysProps = System.getProperties();
             for (Map.Entry<String, String> entry : diag.toJvmProperties().entrySet()) {
-                String existing = sysProps.getProperty(entry.getKey());
-                if (existing == null || existing.isBlank()) {
-                    command.add("-D" + entry.getKey() + "=" + entry.getValue());
-                }
+                command.add("-D" + entry.getKey() + "=" + entry.getValue());
             }
         } catch (IOException | RuntimeException ignored) {
             // Invalid config JSON will be reported cleanly by ServingSubprocessMain.
@@ -1124,10 +1136,32 @@ public final class KompileLocalServingBootstrap {
         try {
             JsonNode parsed = MAPPER.readTree(configJson);
             LocalModelDiagnosticsConfig diag = LocalModelDiagnosticsConfig.fromJsonNode(parsed);
-            for (Map.Entry<String, String> entry : diag.toEnvironmentVariables().entrySet()) {
-                String existing = env.get(entry.getKey());
-                if (existing == null || existing.isBlank()) {
-                    env.put(entry.getKey(), entry.getValue());
+            // When managed config explicitly turns diagnostics OFF (e.g. dspDiagnostics: null/""
+            // or opTiming: false), strip inherited parent-shell env vars so libnd4j does not keep
+            // emitting [DSP_DIAG]. When enabled, respect explicit non-blank caller overrides.
+            if (diag.dspDiagnostics().isEmpty()) {
+                if (parsed.has("dspDiagnostics")) {
+                    env.remove(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_ENV);
+                    env.remove(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_LEVEL_ENV);
+                }
+            } else {
+                String existingDsp = env.get(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_ENV);
+                if (existingDsp == null || existingDsp.isBlank()) {
+                    env.put(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_ENV, diag.dspDiagnostics());
+                }
+                String existingLevel = env.get(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_LEVEL_ENV);
+                if (existingLevel == null || existingLevel.isBlank()) {
+                    env.put(LocalModelDiagnosticsConfig.DSP_DIAGNOSTICS_LEVEL_ENV, diag.dspDiagnosticsLevel());
+                }
+            }
+            if (!diag.opTiming()) {
+                if (parsed.has("opTiming")) {
+                    env.remove(LocalModelDiagnosticsConfig.OP_TIMING_ENV);
+                }
+            } else {
+                String existingTiming = env.get(LocalModelDiagnosticsConfig.OP_TIMING_ENV);
+                if (existingTiming == null || existingTiming.isBlank()) {
+                    env.put(LocalModelDiagnosticsConfig.OP_TIMING_ENV, "true");
                 }
             }
         } catch (IOException | RuntimeException ignored) {
@@ -1294,6 +1328,11 @@ public final class KompileLocalServingBootstrap {
         putOptionalBoolean(root, options, "failClosedMemoryAdmission");
         putOptionalInteger(root, options, "decodePipelineDepth");
         putOptionalBoolean(root, options, "pagedKvAttention");
+        putOptionalInteger(root, options, "maxQueueDepth");
+        putOptionalBoolean(root, options, "enableNgramSpeculation");
+        putOptionalBoolean(root, options, "enableKvPreemption");
+        putOptionalBoolean(root, options, "enableKvHostSwap");
+        putOptionalBoolean(root, options, "enablePersistentPrefixCache");
         JsonNode deviceLimits = MAPPER.valueToTree(options.get("deviceMemoryLimitsBytes"));
         if (!deviceLimits.isNull()) {
             if (!deviceLimits.isArray() || deviceLimits.isEmpty()) {

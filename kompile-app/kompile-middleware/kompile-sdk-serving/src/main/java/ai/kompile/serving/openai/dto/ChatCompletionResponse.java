@@ -26,12 +26,45 @@ public class ChatCompletionResponse {
     @NoArgsConstructor
     @AllArgsConstructor
     @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class Choice {
         private int index;
         private Message message;
+        private Logprobs logprobs;
 
         @JsonProperty("finish_reason")
         private String finishReason;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class Logprobs {
+        private List<TokenLogprob> content;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class TokenLogprob {
+        private String token;
+        private double logprob;
+        @JsonProperty("top_logprobs")
+        private List<TopLogprob> topLogprobs;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public static class TopLogprob {
+        private String token;
+        private double logprob;
     }
 
     @Data

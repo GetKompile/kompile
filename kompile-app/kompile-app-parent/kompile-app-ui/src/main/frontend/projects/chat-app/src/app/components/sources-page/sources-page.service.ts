@@ -374,6 +374,11 @@ export interface LocalModelRuntimeOverrides {
   failClosedMemoryAdmission?: boolean | null;
   decodePipelineDepth?: number | null;
   pagedKvAttention?: boolean | null;
+  maxQueueDepth?: number | null;
+  enableNgramSpeculation?: boolean | null;
+  enableKvPreemption?: boolean | null;
+  enableKvHostSwap?: boolean | null;
+  enablePersistentPrefixCache?: boolean | null;
 }
 
 export interface LocalModelRuntimeConfigPayload {
@@ -764,6 +769,11 @@ export class HarnessSourcesService {
     failClosedMemoryAdmission?: string;
     decodePipelineDepth?: string;
     pagedKvAttention?: string;
+    maxQueueDepth?: string;
+    enableNgramSpeculation?: string;
+    enableKvPreemption?: string;
+    enableKvHostSwap?: string;
+    enablePersistentPrefixCache?: string;
     reset?: boolean;
   }): Observable<any> {
     return this.http.post(`${this.base}/local-models/config`, body);

@@ -348,7 +348,14 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
                 output.flush();
             }
         } catch (IOException disconnected) {
-            logger.debug("SSE response stream closed by client: {}", disconnected.getMessage());
+            if (clientDisconnected.compareAndSet(false, true)) {
+                try {
+                    api.cancel(streamRequestId);
+                } catch (Exception ignored) {
+                    // Best-effort cancellation on disconnect.
+                }
+            }
+            logger.debug("SSE response stream closed by client for {}: {}", streamRequestId, disconnected.getMessage());
         }
     }
 

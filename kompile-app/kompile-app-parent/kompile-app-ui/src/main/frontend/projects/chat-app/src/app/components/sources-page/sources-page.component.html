@@ -1098,6 +1098,42 @@
                     <mat-option value="off">Off</mat-option>
                   </mat-select>
                 </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 130px;">
+                  <mat-label>Max Queue</mat-label>
+                  <input matInput [(ngModel)]="localRuntimeMaxQueueInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 145px;">
+                  <mat-label>N-gram Speculation</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeNgramSpecInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 140px;">
+                  <mat-label>KV Preemption</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeKvPreemptInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 140px;">
+                  <mat-label>KV Host Swap</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeKvHostSwapInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 150px;">
+                  <mat-label>Persistent Prefix</mat-label>
+                  <mat-select [(ngModel)]="localRuntimePersistPrefixInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
                 <button mat-flat-button color="primary" type="button" (click)="saveLocalRuntimeConfig(false)"
                         [disabled]="localRuntimeSaving" data-testid="save-local-runtime-config-btn">
                   {{ localRuntimeSaving ? 'Saving…' : 'Save' }}
