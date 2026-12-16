@@ -387,7 +387,7 @@ export default defineConfig({
         items: [
           { text: 'Local Models & local-runtime', link: '/local-models/' },
           { text: 'How the Local Runtime Works', link: '/local-models/runtime-architecture' },
-          { text: 'DSP & Underlying Compilation', link: '/local-models/dsp-compilation' },
+          { text: 'Compilation & Backends by OS', link: '/local-models/dsp-compilation' },
           { text: 'Embeddings, Serving & Pipelines', link: '/local-models/workloads' },
           { text: 'Import, Optimization, Fine-Tuning & Abliteration', link: '/local-models/model-engineering' },
           { text: 'Model Staging', link: '/model-staging/' },

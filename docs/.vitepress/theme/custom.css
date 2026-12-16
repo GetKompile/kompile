@@ -391,3 +391,125 @@ h3,
   color: var(--vp-c-brand-1);
   box-shadow: 0 0 0 2px var(--vp-c-brand-1);
 }
+
+/* Per-OS Backend Visualization Cards */
+.kompile-os-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  margin: 20px 0 24px;
+}
+
+.kompile-os-card {
+  border: 1px solid var(--vp-c-border);
+  border-radius: 12px;
+  background: var(--vp-c-bg-elv);
+  overflow: hidden;
+  box-shadow: 0 6px 20px -14px rgba(15, 23, 42, 0.2);
+}
+
+.dark .kompile-os-card {
+  box-shadow: 0 8px 24px -14px rgba(0, 0, 0, 0.5);
+}
+
+.kompile-os-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--vp-c-bg-soft);
+  border-bottom: 1px solid var(--vp-c-divider);
+}
+
+.kompile-os-title {
+  font-family: var(--vp-font-family-display);
+  font-size: 0.98rem;
+  font-weight: 700;
+  color: var(--vp-c-text-1);
+}
+
+.kompile-os-arch {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--vp-c-text-2);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--vp-c-bg);
+  border: 1px solid var(--vp-c-border);
+}
+
+.kompile-os-rows {
+  display: flex;
+  flex-direction: column;
+  padding: 10px 16px;
+  gap: 10px;
+}
+
+.kompile-os-row {
+  display: grid;
+  grid-template-columns: 155px 1fr;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 0;
+}
+
+.kompile-os-row + .kompile-os-row {
+  border-top: 1px dashed var(--vp-c-divider);
+  padding-top: 10px;
+}
+
+.kompile-hw-label {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--vp-c-text-2);
+}
+
+.kompile-chain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.kompile-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.35;
+  border: 1px solid var(--vp-c-border);
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-1);
+}
+
+.kompile-pill.primary {
+  border-color: rgba(37, 99, 235, 0.35);
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
+}
+
+.kompile-pill.muted {
+  color: var(--vp-c-text-2);
+  background: transparent;
+}
+
+.kompile-arrow {
+  color: var(--vp-c-text-3);
+  font-weight: 700;
+  font-size: 0.82rem;
+}
+
+.kompile-note {
+  font-size: 0.83rem;
+  color: var(--vp-c-text-2);
+}
+
+@media (max-width: 640px) {
+  .kompile-os-row {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+}

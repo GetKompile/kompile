@@ -76,7 +76,7 @@ DSP eliminates that overhead in three clean phases:
 ```
 
 - **Works for both inference and training**: DSP accelerates token decoding (including INT8 KV cache and constrained JSON/tool-call decoding), embedding batches, and training loops (such as QLoRA forward/backward passes).
-- **Zero-copy buffer reuse**: After freeze, buffer coloring reuses intermediate memory slots safely across steps instead of allocating and freeing GPU buffers per token.
+- **Automatic memory reuse**: Once shapes stabilize, intermediate memory is safely reused across layers instead of allocating and freeing GPU memory on every token.
 
 ### 2. Unified compiler lowering ("One Meta Emitter")
 
@@ -136,7 +136,7 @@ Every local AI feature in Kompile flows through the same runtime stack:
 
 ## Next steps
 
-- **[DSP & Underlying Compilation Architecture](./dsp-compilation.md)** — deep dive into `NativeDynamicShapePlan` phases, segment lifecycles, interval-graph buffer coloring, `KernelSpec` & `DelegationBackend` lowering, `ModeContract`, persistent caches, `-compile` lanes, and SDX AOT deployment
+- **[How Compilation & `local-runtime` Work](./dsp-compilation.md)** — how Kompile's compiler optimizes local models, reduces memory usage, and maps hardware backends across Linux, macOS, Windows, Android, and Cloud
 - **[Embeddings, Serving & Pipelines](./workloads.md)** — how Kompile runs dense embeddings, semantic memory, local LLM serving, OCR/VLM pipelines, KGE learning, and QLoRA training across isolated subprocesses
 - **[Local Models & `local-runtime` Overview](/local-models/)** — install commands, `kompile local-models`, VRAM lease pooling, and `kompile-peer`
 - **[Model Staging](/model-staging/)** — GGUF/ONNX/TF conversion, `.karch` archives, LoRA/QLoRA training, and `:8090` REST serving
