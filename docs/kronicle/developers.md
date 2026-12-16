@@ -103,28 +103,43 @@ Alongside Kompile's core `memory`, `semantic_memory`, `ambient_garden`, `dictati
 
 ### Light Graph & Background Gardening
 - `link_entries` — add or inspect lightweight relationships (`mentions`, `relates_to`, `follows_up`, `supersedes`, `inspired_by`) without requiring a formal ontology
+- `supersede_entry` — record a correction or updated decision that supersedes an older entry so recall automatically promotes the newest version and suppresses stale TODOs
 - `tag_entry` / `list_topics` — inspect emergent topics, people, projects, and soft tags across the brain
-- `find_related_entries` — hybrid BM25 + BGE vector + 1–2 hop graph neighborhood lookup around any note or thought
+- `find_related_entries` — embedded SQLite FTS5 BM25 + 2-hop hub-isolated semantic bridge traversal with relation-first `bridgePath` trails and `author` / `synced` / `external_clip` trust weighting
 - `garden_inbox` — triage raw inbox notes and voice dumps: propose clean titles, `[[wikilinks]]`, duplicate merges, and extracted open tasks (preview or apply)
-- `list_open_threads` — surface unfinished questions, recurring ideas, and unchecked follow-ups across notes and meeting transcripts
+- `list_open_threads` — surface unfinished questions, recurring ideas, and unchecked follow-ups across current (non-superseded) notes and meeting transcripts
 
 ### Chronological Recall & Synthesis
 - `recall_timeline` — build a chronological view of everything recorded about a topic, person, or project across a date window
-- `ask_personal_brain` — grounded Q&A over your personal graph and notes with exact file, line, and audio-timestamp citations (explicitly flags when your notes have no record instead of inventing memories)
+- `ask_personal_brain` — grounded Q&A over your personal graph and notes with exact file, line, and audio-timestamp citations, relation-first `graphPaths`, `supersededCount`, `trustNotice` for external clips, and explicit `NO_RECORD` abstention
 - `summarize_period` — generate daily, weekly, monthly, or project digests linked back to underlying entries
 
 ### Workspace, Sync & Profile
-- `kronicle_dashboard` — live snapshot of recent captures, inbox count, connected vaults/integrations, active model slots, and local graph status
+- `kronicle_dashboard` — live snapshot of recent captures, inbox count, connected vaults/integrations, active model slots, SQLite FTS5 index count, and local graph status
 - `sync_brain_source` — trigger dry-run preview or sync for Obsidian, Notion, Google, Email, Slack, Discord, or watched folders
 - `kronicle_profile` / `kronicle_models` — inspect or toggle enabled loaders, BGE English/multilingual variants, Whisper settings, and the Vision/OCR slot
 - `load_starter_notebook` — load lightweight sample notebooks (e.g., *Reading & Research Notes*, *Voice Memos & Weekly Projects*) so first-time users can try Kronicle in under 2 minutes
 
-### Planned Resources (`kronicle://...`)
-- `kronicle://dashboard` · `kronicle://inbox` · `kronicle://timeline/recent` · `kronicle://topics` · `kronicle://profile` · `kronicle://integrations`
+### Bundled Resources (`kronicle://...`) & One-Command Client Setup
+- **Resources:** `kronicle://dashboard` · `kronicle://inbox` · `kronicle://timeline/recent` · `kronicle://topics` · `kronicle://profile` · `kronicle://integrations`
+- **External AI Client Wiring:** `kronicle setup <claude-code|codex|cursor|all> [--dry-run] [--uninstall]` wires `mcpServers.kronicle` and fenced brain-first instructions cleanly without disturbing existing client settings.
 
 ---
 
-## 6. How Kronicle Compares to Existing Personal Knowledge Tools
+## 6. Benchmark-Backed Graph Workload Design
+
+Kronicle's default graph and retrieval settings directly encode lessons from Kompile's 37-benchmark frontier-model evaluation (`evals/GRAPH_BENCHMARK_FINDINGS.md`):
+
+| Graph Mechanism | Why Kronicle Uses It | Default Setting in Kronicle |
+|---|---|---|
+| **2-hop hub-isolated semantic bridging + relation-first paths** | Naive graph expansion collapses when degree-100+ container hubs (`DOCUMENT`, `CHUNK`, `FOLDER`, `TOPIC`, `KNOWLEDGE_BASE`, or generic tags like `daily` / `voice-memo` / `clip`) flood 2-hop results. Isolating container hubs and serializing relation-first paths delivered **`+12.5 to +45.8 pp`** over chunk-only RAG on multi-hop bridging (`MuSiQue`, `2WikiMultiHopQA`, `HotpotQA`). | `semanticPprHops: 2`, `serializeRelationFirst: true`, `excludeHubTypes` + container tag exclusion in `PersonalBrainService` |
+| **IDF-weighted BM25 + heading/table-preserving chunking** | Flat term-overlap misses rare entity names, and splitting Markdown headings/tables across chunks causes counting drift. BM25 + heading/table-header preservation lifted rare-term & long-document QA by **`+14.3 to +40.0 pp`** and beat full-document injection on long corpora. | Embedded SQLite FTS5 BM25 (`brain-index.sqlite`) + `preserveHeadings`, `preserveTableHeaders`, `newlineAlignedOverlap` |
+| **Zero-LLM deterministic table projection + `graph_aggregate`** | Personal vaults frequently store Markdown/CSV tables (reading lists, expense logs, workout trackers, vendor quotes). Projecting raw tables deterministically into row entities and counting via `graph_aggregate` eliminates LLM counting errors (`12/12 = 1.000` on `WikiTableQuestions`). | `preserveRawTextForTables: true`, `deterministicTableGraphExtraction: true`, `graph_aggregate` enabled in `product-chat-policy.json` |
+| **Open-schema grounded verification & abstention** | Enforcing open-schema verification (`ask_graph_verify`, `ask_graph_query`) and explicit `NO_RECORD` abstention eliminates fabrication (**`0.0%` fabrication, `100%` abstention** on multi-domain grounding) without requiring users to maintain a rigid ontology. | `enforceStrictOntology: false`, `openSchemaVerification: true`, `supersede_entry` + `trustLevel` labels |
+
+---
+
+## 7. How Kronicle Compares to Existing Personal Knowledge Tools
 
 | Category | Examples | What They Do | How Kronicle Differs |
 |---|---|---|---|
