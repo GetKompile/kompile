@@ -179,7 +179,7 @@ JSON config files always take precedence at runtime. This is intentional:
 config should be manageable through the UI and CLI, not buried in properties
 files.
 
-See [Configuration](../configuration/README.md) for the full config
+See [Configuration](/configuration/) for the full config
 reference.
 
 ## Native image compilation
@@ -225,11 +225,11 @@ and works naturally with native image compilation.
 
 ## Related pages
 
-- **[How It All Fits Together](../concepts/README.md)** — the big picture
+- **[How It All Fits Together](/concepts/)** — the big picture
   from a user's perspective
-- **[Getting Started](../getting-started/README.md)** — practical
+- **[Getting Started](/getting-started/)** — practical
   walkthroughs for common scenarios
-- **[Configuration](../configuration/README.md)** — the JSON config system
+- **[Configuration](/configuration/)** — the JSON config system
 - **[Crawl Jobs](../concepts/crawl-jobs.md)** — the ingestion system
   in detail
 - **[Distributed Crawl Cluster](distributed-crawl-cluster.md)** — running

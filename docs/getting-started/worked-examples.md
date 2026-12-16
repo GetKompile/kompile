@@ -2,9 +2,9 @@
 
 These four worked examples show how teams use Kompile as a **federated agent runtime** in practice — with exact prompts, CLI commands, [MCP tool](../mcp/tools.md) calls, expected outputs, and verification checks:
 
-1. **[Example 1: Large-SKU Catalog & Logistics Test Case](#example-1-large-sku-catalog--logistics-test-case)** — Wrangling messy multi-source catalog data (e-commerce listings, bundles, vendor feeds, warehouse specs, and email advisories), sorting ambiguous types, running multi-hop reasoning, inspecting reasoning traces with references, and defining concrete pass/fail test assertions *(designed as a blueprint for an upcoming runnable tutorial)*.
-2. **[Example 2: Invoices, Transactions & Reconciliation Test Case](#example-2-invoices-transactions--reconciliation-test-case)** — Reconciling messy vendor PDF invoices, ERP/AP ledgers, payment/bank transaction feeds, purchase orders, and dispute emails — catching duplicate or superseded invoices, sorting ambiguous spend categories with fuzzy types, running 3-way matching, and auditing stated-vs-computed discrepancies with full reasoning traces.
-3. **[Example 3: 24/7 Federated Software Factory](#example-3-247-federated-software-factory)** — Coordinating diverse agents across a laptop and build workstation to ship a multi-module change with mechanical guardrails, staged drafts, fail-closed LSP verification, quorum code review, and test milestones.
+1. **[Example 1: Large-SKU Catalog & Logistics Test Case](#example-1-large-sku-catalog-logistics-test-case)** — Wrangling messy multi-source catalog data (e-commerce listings, bundles, vendor feeds, warehouse specs, and email advisories), sorting ambiguous types, running multi-hop reasoning, inspecting reasoning traces with references, and defining concrete pass/fail test assertions *(designed as a blueprint for an upcoming runnable tutorial)*.
+2. **[Example 2: Invoices, Transactions & Reconciliation Test Case](#example-2-invoices-transactions-reconciliation-test-case)** — Reconciling messy vendor PDF invoices, ERP/AP ledgers, payment/bank transaction feeds, purchase orders, and dispute emails — catching duplicate or superseded invoices, sorting ambiguous spend categories with fuzzy types, running 3-way matching, and auditing stated-vs-computed discrepancies with full reasoning traces.
+3. **[Example 3: 24/7 Federated Software Factory](#example-3-24-7-federated-software-factory)** — Coordinating diverse agents across a laptop and build workstation to ship a multi-module change with mechanical guardrails, staged drafts, fail-closed LSP verification, quorum code review, and test milestones.
 4. **[Example 4: Cross-System Incident — Joining Messy Operational Data With Code](#example-4-cross-system-incident-joining-messy-operational-data-with-code)** — Tracing a live e-commerce shipping-policy bug from a reasoning trace in a `.kgraph` knowledge graph directly to a code fix, then sharing the learned skill across paired machines.
 
 > [!NOTE]
@@ -366,7 +366,7 @@ Inside chat, lock in team guardrails with the interactive wizards (or ask your a
 
 ---
 
-## Example 4: Cross-System Incident — Joining Messy Operational Data With Code
+## Example 4: Cross-System Incident — Joining Messy Operational Data With Code {#example-4-cross-system-incident-joining-messy-operational-data-with-code}
 
 Kompile's federated runtime shines when **messy operational data and production code collide** — for example, when an e-commerce team discovers that cold-chain bundles (`HolidayBox-12` from Example 1) are being offered 2-day standard shipping at checkout, or when a billing bug double-posts invoice revisions (`INV-8841-R1` from Example 2).
 

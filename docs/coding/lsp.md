@@ -109,6 +109,6 @@ Need a custom language-server binary or want to disable one? Ask the agent in ch
 
 ## Next steps
 
-- **[Coding Tools Overview](./README.md)**
+- **[Coding Tools Overview](/coding/)**
 - **[Local Code Index & Code Graph](./code-index.md)** — the offline structural index that powers `lsp` symbol lookup
 - **[File Context, Notes & Multi-Agent Activity](./file-context.md)**

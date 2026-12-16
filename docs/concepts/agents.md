@@ -164,7 +164,7 @@ kompile edit-coordinator clean         # Clean up stale state
 
 ## Related concepts
 
-- **[MCP Integration](../mcp/README.md)** — how agents connect to
+- **[MCP Integration](/mcp/)** — how agents connect to
   Kompile's tools via stdio or SSE transport, tool profiles, auto-discovery
 - **[Information Retrieval](information-retrieval.md)** — the retrieval
   mechanisms agents use through `rag_search`, `knowledge_search`, and

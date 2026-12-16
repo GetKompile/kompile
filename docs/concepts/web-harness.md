@@ -213,7 +213,7 @@ The Web Harness shares its slash-command catalog and parsers directly with termi
 - [Peers & Sources](./peers-and-sources.md) — Multi-machine TLS peers, remote peer log browsing, blob stores, GitHub Releases, and the `/#/sources` tab
 - [Channels (Messaging Surfaces)](./channels.md) — Connecting Telegram, Slack, Discord, WhatsApp, and Email via `/#/channels`
 - [Integrations (Workspace, Obsidian & ERP)](./integrations.md) — Read-only connectors and NoteSync controls via `/#/integrations`
-- [Local Models & `local-runtime`](../local-models/README.md) — Local model sizing, live load status, ND4J/DSP diagnostics, and template-derived thinking levels
+- [Local Models & `local-runtime`](/local-models/) — Local model sizing, live load status, ND4J/DSP diagnostics, and template-derived thinking levels
 - [Subagents & Orchestration](./subagents.md) — Durable subagents, admission caps, and failover
 - [Cost & Quota Estimation](./cost-estimation.md) — `/cost`, `/usage alarms`, and session metrics
 - [App Persona Boundary](../architecture/app-persona-boundary.md) — How `:8080`, `:8081`, `:8082`, `:8083`, and `:8084` stay isolated

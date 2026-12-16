@@ -100,7 +100,7 @@ See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.m
 
 ## Next steps
 
-- **[Quick Start](../getting-started/README.md)** — Install in one command (or follow the **[Step-by-Step Manual Install](../getting-started/manual-install.md)**)
+- **[Quick Start](/getting-started/)** — Install in one command (or follow the **[Step-by-Step Manual Install](../getting-started/manual-install.md)**)
 - **[Data Wrangling & Messy Catalogs](../getting-started/data-wrangling-and-logistics.md)** — See how Kompile tackles ambiguous types and multi-hop reasoning
 - **[24/7 Software Factories](../getting-started/software-factories.md)** — Governed multi-agent coding across machines and models
 - **[Why Kompile Is Opinionated](./opinionated-harness.md)** — Deep dive on mechanical guardrails vs. prompt-only supervision

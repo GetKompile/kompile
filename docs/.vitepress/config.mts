@@ -13,7 +13,7 @@ export default defineConfig({
   base,
   cleanUrls: true,
   lastUpdated: true,
-  ignoreDeadLinks: true,
+  ignoreDeadLinks: false,
 
   sitemap: {
     hostname: siteUrl
@@ -72,6 +72,7 @@ export default defineConfig({
     'mcp-token-metrics/**',
     'visualizations/**',
     'architecture/!(README|app-interop-framework|app-persona-boundary|release-distribution-unification|distributed-crawl-cluster|distributed-crawl-hardening|kompile-local-sdk|kgraph-portability|cli-extensions|curated-spin-distributions).md',
+    'public/**',
     'node_modules/**'
   ],
 
@@ -133,6 +134,7 @@ export default defineConfig({
     },
 
     nav: [
+      { text: 'Home', link: '/' },
       { text: 'Start Here', link: '/getting-started/' },
       { text: 'Quickstarts', link: '/getting-started/quickstarts' },
       { text: 'Walkthroughs', link: '/getting-started/walkthroughs' },
@@ -162,6 +164,7 @@ export default defineConfig({
         text: 'Start Here',
         collapsed: false,
         items: [
+          { text: '← Home', link: '/' },
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'Peer-Synced Recall & Search', link: '/concepts/memory-layer-for-other-harnesses' },
           { text: '24/7 Software Factories', link: '/getting-started/software-factories' },
@@ -384,6 +387,7 @@ export default defineConfig({
         items: [
           { text: 'Local Models & local-runtime', link: '/local-models/' },
           { text: 'How the Local Runtime Works', link: '/local-models/runtime-architecture' },
+          { text: 'DSP & Underlying Compilation', link: '/local-models/dsp-compilation' },
           { text: 'Embeddings, Serving & Pipelines', link: '/local-models/workloads' },
           { text: 'Import, Optimization, Fine-Tuning & Abliteration', link: '/local-models/model-engineering' },
           { text: 'Model Staging', link: '/model-staging/' },

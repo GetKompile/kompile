@@ -247,4 +247,4 @@ kompile chat --prompt "Summarize uncommitted changes" --output-format stream-jso
 - [Interactive Workflows](../cli/workflows.md) — Multi-model workflow teams, loops, and resource policies
 - [Import & Resume](./import-and-resume.md) — Resuming and migrating sessions across 11 external CLIs/IDEs
 - [Peers & Sources](./peers-and-sources.md) — Multi-machine TLS peers, unified `/sources`, federated search, and remote GPU sharing
-- [Configuration Reference](../configuration/README.md) — Full schema and environment variable reference
+- [Configuration Reference](/configuration/) — Full schema and environment variable reference

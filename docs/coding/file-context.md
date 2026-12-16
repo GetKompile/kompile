@@ -94,6 +94,6 @@ When parallel subagents or peer sessions work in the same repository, **`file_ac
 
 ## Next steps
 
-- **[Coding Tools Overview](./README.md)**
+- **[Coding Tools Overview](/coding/)**
 - **[Local Code Index & Code Graph](./code-index.md)** — powers the indexed symbols and KGraph projection behind `file_context`
 - **[LSP: Language-Server Intelligence & Edit Gate](./lsp.md)** — compiler-grade navigation and fail-closed verification

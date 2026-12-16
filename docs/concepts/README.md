@@ -283,7 +283,7 @@ output against rules (banned commands, diff patterns, LLM judge) and can
 interrupt, rollback, and retry.
 
 See [Agents](agents.md) for all agent modes and
-[MCP Integration](../mcp/README.md) for the tool catalog.
+[MCP Integration](/mcp/) for the tool catalog.
 
 ## How code projects integrate
 
@@ -332,7 +332,7 @@ Graph RAG, multi-modal. Enable what you need.
 hardware and sets optimal values for subprocess counts, ND4J threads,
 batch sizes, and memory limits.
 
-See [Configuration](../configuration/README.md) for the full config
+See [Configuration](/configuration/) for the full config
 reference.
 
 ## What's in each concept page

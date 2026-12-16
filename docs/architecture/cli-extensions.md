@@ -393,7 +393,7 @@ verified trusted HTTPS with an explicit per-fixture trust store, untrusted-CA an
 hostname-mismatch rejection before any HTTP delivery, and body-deadline
 cancellation that closes the peer connection — both processes green, no global
 trust changes. Persistent model lifetimes and agent execution remain unqualified
-by these receipts. See [request CLI usage](../../kompile-cli/kompile-cli-remote/README.md).
+by these receipts. See [request CLI usage](https://github.com/GetKompile/kompile/blob/main/kompile-cli/kompile-cli-remote/README.md).
 
 The compatibility gate exposed missing actual-output flags in common stream and
 protocol failure handling (including the unchanged Codex route). History was

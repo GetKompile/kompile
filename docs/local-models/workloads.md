@@ -80,7 +80,7 @@ See **[Model Import, Optimization, Fine-Tuning & Abliteration](./model-engineeri
 
 ## Next steps
 
-- **[Local Models & `local-runtime` Overview](./README.md)** — installing `local-runtime`, `kompile local-models`, and `kompile-peer` GPU sharing
+- **[Local Models & `local-runtime` Overview](/local-models/)** — installing `local-runtime`, `kompile local-models`, and `kompile-peer` GPU sharing
 - **[How the Local Runtime Works](./runtime-architecture.md)** — platform spins, DSP phases, unified compiler engines, and persistent disk caches
-- **[Model Staging](../model-staging/README.md)** — full conversion, training, and `:8090` REST serving workflows
+- **[Model Staging](/model-staging/)** — full conversion, training, and `:8090` REST serving workflows
 - **[Pipelines CLI](../cli/pipelines.md)** — building and running unified ML pipelines

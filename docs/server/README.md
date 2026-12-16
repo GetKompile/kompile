@@ -112,7 +112,7 @@ cd kompile-rag-builds/myapp/project/
 mvn clean package -DskipTests -Pnative
 ```
 
-See **[Build Applications](../cli/build-app.md)** and **[Model Staging](../model-staging/README.md)** (the optional `:8090` service for ONNX/GGUF/TensorFlow conversion, LoRA/PEFT fine-tuning, and multi-node hot-reload serving).
+See **[Build Applications](../cli/build-app.md)** and **[Model Staging](/model-staging/)** (the optional `:8090` service for ONNX/GGUF/TensorFlow conversion, LoRA/PEFT fine-tuning, and multi-node hot-reload serving).
 
 ## Server ingestion & query flow
 

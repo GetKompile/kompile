@@ -663,5 +663,5 @@ THREADS_REDUCED, MANUAL_RESTART, and extraction-specific events.
   data is searched and retrieved during queries
 - **[Fact Sheets](fact-sheets.md)** — how crawl jobs scope to fact sheets
   with `--fact-sheet`
-- **[Configuration](../configuration/README.md)** — `pipeline-config.json`
+- **[Configuration](/configuration/)** — `pipeline-config.json`
   and `subprocess-ingest-config.json` control crawl and pipeline settings
