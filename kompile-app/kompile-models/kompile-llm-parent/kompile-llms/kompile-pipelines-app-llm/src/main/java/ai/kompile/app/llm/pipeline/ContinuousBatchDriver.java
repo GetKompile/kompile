@@ -1,0 +1,558 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+package ai.kompile.app.llm.pipeline;
+
+import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
+import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
+import org.nd4j.ggml.architecture.ArchitectureConfig;
+import org.nd4j.ggml.architecture.LLaMAArchitecture;
+import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+
+/**
+ * Thread-safe concurrent serving driver around DL4J's {@link ContinuousBatchEngine}.
+ *
+ * <p>Multiple HTTP/SSE request threads submit prompts concurrently without serializing on a
+ * global lock. A single dedicated engine thread (optionally bound to the model's GPU device)
+ * drains pending submissions, executes interleaved chunked prefill and batched paged decode
+ * ticks, delivers incremental UTF-8 token deltas, and reclaims individually cancelled slots
+ * without disturbing other active streams.</p>
+ */
+public final class ContinuousBatchDriver implements AutoCloseable {
+
+    private static final Logger logger = LoggerFactory.getLogger(ContinuousBatchDriver.class);
+
+    /** Handle returned per submitted stream, supporting independent per-request cancellation. */
+    public static final class BatchSubmission {
+        private final String submissionId;
+        private final CompletableFuture<GenerationResult> future;
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final ContinuousBatchDriver owner;
+        private volatile int engineRequestId = -1;
+
+        BatchSubmission(String submissionId, ContinuousBatchDriver owner) {
+            this.submissionId = submissionId;
+            this.owner = owner;
+            this.future = new CompletableFuture<>();
+        }
+
+        public String submissionId() {
+            return submissionId;
+        }
+
+        public CompletableFuture<GenerationResult> future() {
+            return future;
+        }
+
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        /** Cancel only this stream without affecting other concurrent streams. */
+        public boolean cancel() {
+            boolean newlyCancelled = cancelled.compareAndSet(false, true);
+            int reqId = engineRequestId;
+            if (reqId > 0) {
+                owner.engine.cancel(reqId);
+                owner.signalLoop();
+            } else if (newlyCancelled) {
+                owner.signalLoop();
+            }
+            return newlyCancelled || reqId > 0;
+        }
+    }
+
+    private static final class PendingSubmission {
+        final BatchSubmission handle;
+        final String prompt;
+        final int[] promptTokenIds;
+        final int maxNewTokens;
+        final SamplingConfig sampling;
+        final Consumer<String> deltaCallback;
+
+        PendingSubmission(
+                BatchSubmission handle,
+                String prompt,
+                int[] promptTokenIds,
+                int maxNewTokens,
+                SamplingConfig sampling,
+                Consumer<String> deltaCallback) {
+            this.handle = handle;
+            this.prompt = prompt;
+            this.promptTokenIds = promptTokenIds;
+            this.maxNewTokens = maxNewTokens;
+            this.sampling = sampling;
+            this.deltaCallback = deltaCallback;
+        }
+    }
+
+    private final ContinuousBatchEngine engine;
+    private final Tokenizer tokenizer;
+    private final Runnable deviceBinder;
+    private final Runnable postDrainHook;
+    private final ConcurrentLinkedQueue<PendingSubmission> pendingQueue = new ConcurrentLinkedQueue<>();
+    private final Map<String, BatchSubmission> activeSubmissions = new ConcurrentHashMap<>();
+    private final ReentrantLock wakeLock = new ReentrantLock();
+    private final Condition wakeCondition = wakeLock.newCondition();
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicInteger expectedEngineRequestId = new AtomicInteger(1);
+    private final AtomicLong preDispatchCancelled = new AtomicLong(0L);
+    private final Thread loopThread;
+
+    public ContinuousBatchDriver(
+            ContinuousBatchEngine engine,
+            Tokenizer tokenizer,
+            Runnable deviceBinder,
+            Runnable postDrainHook,
+            String threadName) {
+        this.engine = Objects.requireNonNull(engine, "engine");
+        this.tokenizer = tokenizer;
+        this.deviceBinder = deviceBinder;
+        this.postDrainHook = postDrainHook;
+        this.loopThread = new Thread(this::runLoop, threadName == null ? "kompile-continuous-batch" : threadName);
+        this.loopThread.setDaemon(true);
+        this.loopThread.start();
+    }
+
+    public ContinuousBatchEngine engine() {
+        return engine;
+    }
+
+    public int maxStreams() {
+        return engine.getConfig().getMaxStreams();
+    }
+
+    public int activeSubmissionCount() {
+        return activeSubmissions.size();
+    }
+
+    /** Submit a text prompt for concurrent batched generation. */
+    public BatchSubmission submit(
+            String requestId,
+            String prompt,
+            int maxNewTokens,
+            SamplingConfig sampling,
+            Consumer<String> deltaCallback) {
+        requireOpen();
+        String id = (requestId == null || requestId.isBlank()) ? UUID.randomUUID().toString() : requestId;
+        BatchSubmission handle = new BatchSubmission(id, this);
+        activeSubmissions.put(id, handle);
+        pendingQueue.add(new PendingSubmission(handle, prompt, null, maxNewTokens, sampling, deltaCallback));
+        signalLoop();
+        return handle;
+    }
+
+    /** Submit pre-tokenized prompt IDs for concurrent batched generation. */
+    public BatchSubmission submitTokenIds(
+            String requestId,
+            int[] promptTokenIds,
+            int maxNewTokens,
+            SamplingConfig sampling,
+            Consumer<String> deltaCallback) {
+        requireOpen();
+        String id = (requestId == null || requestId.isBlank()) ? UUID.randomUUID().toString() : requestId;
+        BatchSubmission handle = new BatchSubmission(id, this);
+        activeSubmissions.put(id, handle);
+        pendingQueue.add(new PendingSubmission(
+                handle, null, promptTokenIds.clone(), maxNewTokens, sampling, deltaCallback));
+        signalLoop();
+        return handle;
+    }
+
+    /** Cancel a specific active or queued stream by caller-visible submission ID. */
+    public boolean cancel(String submissionId) {
+        if (submissionId == null || submissionId.isBlank()) {
+            return false;
+        }
+        BatchSubmission handle = activeSubmissions.get(submissionId);
+        return handle != null && handle.cancel();
+    }
+
+    /** Cancel every currently active or queued stream. */
+    public boolean cancelAll() {
+        boolean any = false;
+        for (BatchSubmission handle : activeSubmissions.values()) {
+            if (handle.cancel()) {
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    /** Live continuous-batching telemetry map for status/health endpoints. */
+    public Map<String, Object> toStatsMap() {
+        ContinuousBatchEngine.EngineStats stats = engine.getStats();
+        ContinuousBatchScheduler scheduler = engine.getScheduler();
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("enabled", true);
+        map.put("maxStreams", engine.getConfig().getMaxStreams());
+        map.put("maxContextLength", engine.getConfig().getMaxContextLength());
+        map.put("blockSize", engine.getConfig().getBlockSize());
+        map.put("prefillChunkSize", engine.getConfig().getPrefillChunkSize());
+        map.put("prefixSharingEnabled", engine.getConfig().isEnablePrefixSharing());
+        map.put("decodePipelineDepth", engine.getConfig().getDecodePipelineDepth());
+        map.put("activeStreams", scheduler.getActiveCount());
+        map.put("queuedStreams", scheduler.getWaitingCount() + pendingQueue.size());
+        long preCancelled = preDispatchCancelled.get();
+        map.put("requestsSubmitted", stats.getRequestsSubmitted() + preCancelled);
+        map.put("requestsCompleted", stats.getRequestsCompleted());
+        map.put("requestsCancelled", stats.getRequestsCancelled() + preCancelled);
+        map.put("prefillChunksExecuted", stats.getPrefillChunksExecuted());
+        map.put("batchedDecodeSteps", stats.getBatchedDecodeSteps());
+        map.put("totalDecodeTokens", stats.getTotalDecodeTokens());
+        map.put("averageDecodeBatchSize", stats.averageDecodeBatchSize());
+        map.put("prefixBlocksShared", stats.getPrefixBlocksShared());
+        map.put("prefixTokensSkipped", stats.getPrefixTokensSkipped());
+        return map;
+    }
+
+    /** Format a DL4J {@link AutoFitAdmissionPlanner.AdmissionReceipt} for REST status/health responses. */
+    public static Map<String, Object> toAdmissionReceiptMap(AutoFitAdmissionPlanner.AdmissionReceipt receipt) {
+        if (receipt == null) {
+            return Collections.emptyMap();
+        }
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("admitted", receipt.isAdmitted());
+        if (receipt.getRefusalReason() != null && !receipt.getRefusalReason().isBlank()) {
+            map.put("refusalReason", receipt.getRefusalReason());
+        }
+        map.put("contextTokens", receipt.getContextTokens());
+        map.put("parallelStreams", receipt.getParallelStreams());
+        map.put("promptCacheBytes", receipt.getPromptCacheBytes());
+        map.put("totalRequiredBytes", receipt.getTotalRequiredBytes());
+        map.put("availableDeviceBytes", receipt.getAvailableDeviceBytes());
+        map.put("headroomBytes", receipt.getHeadroomBytes());
+        return map;
+    }
+
+    /**
+     * Build a zero-copy paged decode graph sharing weight {@link INDArray}s from {@code pipeline.getDecoder()}
+     * and construct a {@link ContinuousBatchEngine} backed by {@link ContinuousBatchEngine.PagedSameDiffStepBackend}.
+     *
+     * <p>Returns {@code null} when the loaded model is not a LLaMA-compatible paged-attention GGUF
+     * (for example, a hybrid linear-attention model or a serialized graph missing GGUF metadata),
+     * allowing callers to fall back cleanly to single-stream {@link GenerationPipeline}.</p>
+     */
+    public static ContinuousBatchEngine tryCreatePagedEngine(
+            GenerationPipeline pipeline,
+            GGMLMetadata ggmlMetadata,
+            ContinuousBatchConfig batchConfig,
+            int pagedKvBlockSize) {
+        if (pipeline == null || ggmlMetadata == null || batchConfig == null) {
+            return null;
+        }
+        SameDiff decoder = pipeline.getDecoder();
+        if (decoder == null) {
+            return null;
+        }
+        try {
+            LLaMAArchitecture llama = new LLaMAArchitecture();
+            ArchitectureConfig archConfig = llama.getConfig(ggmlMetadata);
+            if (archConfig.getNumLayers() <= 0 || archConfig.getNumKVHeads() <= 0) {
+                return null;
+            }
+            int headDim = archConfig.getHeadDim() > 0
+                    ? archConfig.getHeadDim()
+                    : (archConfig.getNumAttentionHeads() > 0
+                            ? archConfig.getHiddenSize() / archConfig.getNumAttentionHeads()
+                            : 0);
+            if (headDim <= 0) {
+                return null;
+            }
+
+            Map<String, INDArray> sharedWeights = extractSharedGgufWeights(decoder, archConfig.getNumLayers());
+            if (!sharedWeights.containsKey("token_embd.weight")
+                    || !sharedWeights.containsKey("blk.0.attn_q.weight")) {
+                logger.info("Skipping ContinuousBatchEngine paged graph: decoder weights do not expose standard "
+                        + "LLaMA-family separate QKV projections");
+                return null;
+            }
+
+            DataType targetDtype = inferComputeDtype(decoder);
+            int effectiveBlockSize = pagedKvBlockSize > 0 ? pagedKvBlockSize : batchConfig.getBlockSize();
+            ConversionOptions pagedOpts = ConversionOptions.builder()
+                    .targetDataType(targetDtype)
+                    .pagedKvAttention(true)
+                    .pagedKvBlockSize(effectiveBlockSize)
+                    .build();
+
+            SameDiff pagedDecodeGraph = llama.buildPagedDecodeGraph(archConfig, sharedWeights, pagedOpts);
+            ContinuousBatchConfig resolvedConfig = batchConfig.toBuilder()
+                    .blockSize(effectiveBlockSize)
+                    .ropeFreqBase(archConfig.getRopeFreqBase() > 0.0 ? archConfig.getRopeFreqBase() : 10000.0)
+                    .ropeRotaryDims(archConfig.getRopeDimensionCount())
+                    .build();
+
+            return pipeline.createPagedContinuousBatchEngine(
+                    resolvedConfig,
+                    pagedDecodeGraph,
+                    archConfig.getNumLayers(),
+                    archConfig.getNumKVHeads(),
+                    headDim,
+                    targetDtype);
+        } catch (UnsupportedOperationException unsupported) {
+            logger.info("Model architecture does not support paged continuous batching ({}); "
+                    + "using single-stream GenerationPipeline", unsupported.getMessage());
+            return null;
+        } catch (IllegalStateException admissionOrBuildError) {
+            if (batchConfig.isFailClosedMemoryAdmission()
+                    && admissionOrBuildError.getMessage() != null
+                    && admissionOrBuildError.getMessage().contains("fail-closed memory admission refused")) {
+                throw admissionOrBuildError;
+            }
+            logger.warn("Unable to initialize ContinuousBatchEngine paged decode graph ({}); "
+                    + "falling back to single-stream GenerationPipeline", admissionOrBuildError.getMessage());
+            return null;
+        } catch (Exception e) {
+            logger.warn("Unable to initialize ContinuousBatchEngine paged decode graph ({}); "
+                    + "falling back to single-stream GenerationPipeline", e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Map already-loaded SameDiff weight variables back to GGUF tensor keys without copying
+     * weight memory (including {@code .__q__} packed-quantization metadata companions).
+     */
+    static Map<String, INDArray> extractSharedGgufWeights(SameDiff decoder, int numLayers) {
+        Map<String, INDArray> weights = new HashMap<>();
+        mapVar(decoder, "model.embed_tokens.weight", "token_embd.weight", weights);
+        mapVar(decoder, "lm_head.weight", "output.weight", weights);
+        mapVar(decoder, "model.norm.weight", "output_norm.weight", weights);
+        for (int layer = 0; layer < numLayers; layer++) {
+            String sdLayer = "model.layers." + layer + ".";
+            String ggufLayer = "blk." + layer + ".";
+            mapVar(decoder, sdLayer + "input_layernorm.weight", ggufLayer + "attn_norm.weight", weights);
+            mapVar(decoder, sdLayer + "post_attention_layernorm.weight", ggufLayer + "ffn_norm.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.q_proj.weight", ggufLayer + "attn_q.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.k_proj.weight", ggufLayer + "attn_k.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.v_proj.weight", ggufLayer + "attn_v.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.o_proj.weight", ggufLayer + "attn_output.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.q_proj.bias", ggufLayer + "attn_q.bias", weights);
+            mapVar(decoder, sdLayer + "self_attn.k_proj.bias", ggufLayer + "attn_k.bias", weights);
+            mapVar(decoder, sdLayer + "self_attn.v_proj.bias", ggufLayer + "attn_v.bias", weights);
+            mapVar(decoder, sdLayer + "self_attn.q_norm.weight", ggufLayer + "attn_q_norm.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.k_norm.weight", ggufLayer + "attn_k_norm.weight", weights);
+            mapVar(decoder, sdLayer + "mlp.gate_proj.weight", ggufLayer + "ffn_gate.weight", weights);
+            mapVar(decoder, sdLayer + "mlp.up_proj.weight", ggufLayer + "ffn_up.weight", weights);
+            mapVar(decoder, sdLayer + "mlp.down_proj.weight", ggufLayer + "ffn_down.weight", weights);
+        }
+        return weights;
+    }
+
+    private static void mapVar(SameDiff sd, String sdName, String ggufKey, Map<String, INDArray> target) {
+        SDVariable var = sd.getVariable(sdName);
+        if (var != null && var.getArr() != null) {
+            target.put(ggufKey, var.getArr());
+        }
+        SDVariable qMeta = sd.getVariable(sdName + ".__q__");
+        if (qMeta != null && qMeta.getArr() != null) {
+            target.put(ggufKey + ".__q__", qMeta.getArr());
+        }
+    }
+
+    private static DataType inferComputeDtype(SameDiff decoder) {
+        SDVariable normVar = decoder.getVariable("model.norm.weight");
+        if (normVar != null && normVar.dataType() != null && normVar.dataType().isFPType()) {
+            return normVar.dataType();
+        }
+        return DataType.FLOAT;
+    }
+
+    private void runLoop() {
+        while (!closed.get()) {
+            waitForWork();
+            if (closed.get()) {
+                break;
+            }
+            if (deviceBinder != null) {
+                try {
+                    deviceBinder.run();
+                } catch (RuntimeException e) {
+                    logger.warn("Device bind failed on continuous batch thread: {}", e.getMessage());
+                }
+            }
+            boolean ranWork = false;
+            try {
+                while (!closed.get()) {
+                    drainPendingSubmissions();
+                    if (!engine.getScheduler().hasWork()) {
+                        break;
+                    }
+                    ranWork = true;
+                    engine.step();
+                }
+            } catch (Throwable failure) {
+                logger.error("ContinuousBatchEngine tick failed", failure);
+                failActiveSubmissions(failure);
+            } finally {
+                if (ranWork && postDrainHook != null) {
+                    try {
+                        postDrainHook.run();
+                    } catch (Exception ignored) {
+                        // Best-effort pool trim after batch drain.
+                    }
+                }
+            }
+        }
+    }
+
+    private void drainPendingSubmissions() {
+        PendingSubmission pending;
+        while ((pending = pendingQueue.poll()) != null) {
+            BatchSubmission handle = pending.handle;
+            if (handle.isCancelled()) {
+                preDispatchCancelled.incrementAndGet();
+                activeSubmissions.remove(handle.submissionId());
+                handle.future().complete(GenerationResult.builder()
+                        .text("")
+                        .finishReason(GenerationResult.FinishReason.CANCELLED)
+                        .build());
+                continue;
+            }
+            Consumer<Integer> tokenIdConsumer = buildTokenDeltaBridge(pending.deltaCallback, handle);
+            try {
+                int assignedId = expectedEngineRequestId.getAndIncrement();
+                CompletableFuture<GenerationResult> engineFuture = pending.promptTokenIds != null
+                        ? engine.submitTokenIds(pending.promptTokenIds, pending.maxNewTokens,
+                                pending.sampling, tokenIdConsumer)
+                        : engine.submit(pending.prompt, pending.maxNewTokens,
+                                pending.sampling, tokenIdConsumer);
+                handle.engineRequestId = assignedId;
+                if (handle.isCancelled()) {
+                    engine.cancel(assignedId);
+                }
+                engineFuture.whenComplete((result, err) -> {
+                    activeSubmissions.remove(handle.submissionId());
+                    if (err != null) {
+                        handle.future().completeExceptionally(err);
+                    } else {
+                        handle.future().complete(result);
+                    }
+                });
+            } catch (Throwable submitFailure) {
+                activeSubmissions.remove(handle.submissionId());
+                handle.future().completeExceptionally(submitFailure);
+            }
+        }
+    }
+
+    private Consumer<Integer> buildTokenDeltaBridge(Consumer<String> deltaCallback, BatchSubmission handle) {
+        if (deltaCallback == null || tokenizer == null) {
+            return null;
+        }
+        List<Integer> emittedIds = new ArrayList<>();
+        String[] previousText = new String[]{""};
+        return tokenId -> {
+            if (handle.isCancelled()) {
+                return;
+            }
+            emittedIds.add(tokenId);
+            int[] ids = new int[emittedIds.size()];
+            for (int i = 0; i < ids.length; i++) {
+                ids[i] = emittedIds.get(i);
+            }
+            String decoded = tokenizer.decode(ids, true);
+            if (decoded != null && decoded.length() > previousText[0].length()
+                    && decoded.startsWith(previousText[0])) {
+                String delta = decoded.substring(previousText[0].length());
+                previousText[0] = decoded;
+                if (!delta.isEmpty()) {
+                    deltaCallback.accept(delta);
+                }
+            }
+        };
+    }
+
+    private void waitForWork() {
+        wakeLock.lock();
+        try {
+            while (!closed.get() && pendingQueue.isEmpty() && !engine.getScheduler().hasWork()) {
+                wakeCondition.awaitUninterruptibly();
+            }
+        } finally {
+            wakeLock.unlock();
+        }
+    }
+
+    private void signalLoop() {
+        wakeLock.lock();
+        try {
+            wakeCondition.signalAll();
+        } finally {
+            wakeLock.unlock();
+        }
+    }
+
+    private void failActiveSubmissions(Throwable failure) {
+        for (Map.Entry<String, BatchSubmission> entry : activeSubmissions.entrySet()) {
+            entry.getValue().future().completeExceptionally(failure);
+        }
+        activeSubmissions.clear();
+    }
+
+    private void requireOpen() {
+        if (closed.get()) {
+            throw new IllegalStateException("ContinuousBatchDriver is closed");
+        }
+    }
+
+    @Override
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        cancelAll();
+        signalLoop();
+        try {
+            loopThread.join(5_000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        failActiveSubmissions(new IllegalStateException("ContinuousBatchDriver closed"));
+        engine.close();
+    }
+}

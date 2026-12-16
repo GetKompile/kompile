@@ -641,6 +641,22 @@ public class HarnessSourcesWebService {
             String maxKvCacheLength,
             String prefillChunkSize,
             boolean reset) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                null, null, null, null, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "config"));
         if (modelId != null && !modelId.isBlank()) {
             args.add(cleanValue(modelId, "modelId"));
@@ -660,9 +676,45 @@ public class HarnessSourcesWebService {
                 args.add("--prefill-chunk");
                 args.add(cleanTokenLimit(prefillChunkSize, "prefillChunkSize"));
             }
+            if (maxStreams != null && !maxStreams.isBlank()) {
+                args.add("--max-streams");
+                args.add(cleanPositiveOrAuto(maxStreams, "maxStreams"));
+            }
+            if (pagedKvBlockSize != null && !pagedKvBlockSize.isBlank()) {
+                args.add("--paged-kv-block-size");
+                args.add(cleanPositiveOrAuto(pagedKvBlockSize, "pagedKvBlockSize"));
+            }
+            if (failClosedMemoryAdmission != null && !failClosedMemoryAdmission.isBlank()) {
+                args.add("--fail-closed-admission");
+                args.add(cleanBooleanOrAuto(failClosedMemoryAdmission, "failClosedMemoryAdmission"));
+            }
+            if (decodePipelineDepth != null && !decodePipelineDepth.isBlank()) {
+                args.add("--decode-pipeline-depth");
+                args.add(cleanPositiveOrAuto(decodePipelineDepth, "decodePipelineDepth"));
+            }
+            if (pagedKvAttention != null && !pagedKvAttention.isBlank()) {
+                args.add("--paged-kv-attention");
+                args.add(cleanBooleanOrAuto(pagedKvAttention, "pagedKvAttention"));
+            }
         }
         args.add("--json");
         return runJson(args);
+    }
+
+    private static String cleanPositiveOrAuto(String raw, String field) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!trimmed.matches("(?i)(auto|default|[1-9][0-9]{0,5})")) {
+            throw new IllegalArgumentException(field + " must be 'auto' or a positive integer");
+        }
+        return trimmed;
+    }
+
+    private static String cleanBooleanOrAuto(String raw, String field) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!trimmed.matches("(?i)(auto|default|true|false|on|off|yes|no|0|1)")) {
+            throw new IllegalArgumentException(field + " must be 'auto', true/false, or on/off");
+        }
+        return trimmed;
     }
 
     private static String cleanTokenLimit(String raw, String field) {

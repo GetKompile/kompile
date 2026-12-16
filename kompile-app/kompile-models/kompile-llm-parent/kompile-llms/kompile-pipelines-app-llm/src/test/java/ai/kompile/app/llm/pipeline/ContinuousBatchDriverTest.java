@@ -1,0 +1,155 @@
+/*
+ *   Copyright 2025 Kompile Inc.
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+package ai.kompile.app.llm.pipeline;
+
+import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
+import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
+import org.junit.jupiter.api.Test;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class ContinuousBatchDriverTest {
+
+    private static final int VOCAB = 16;
+
+    @Test
+    void runsConcurrentStreamsAndCancelsSingleStreamIndependently() throws Exception {
+        Tokenizer tokenizer = mock(Tokenizer.class);
+        when(tokenizer.getEosTokenId()).thenReturn(15);
+        when(tokenizer.decode(any(int[].class), anyBoolean())).thenAnswer(inv -> {
+            int[] ids = inv.getArgument(0);
+            StringBuilder sb = new StringBuilder();
+            for (int id : ids) {
+                sb.append('t').append(id).append(' ');
+            }
+            return sb.toString();
+        });
+
+        AtomicInteger maxObservedBatch = new AtomicInteger(0);
+        ContinuousBatchEngine.BatchStepBackend stepBackend = new ContinuousBatchEngine.BatchStepBackend() {
+            @Override
+            public INDArray prefillChunk(
+                    int slotIdx, int[] chunkTokenIds, int startPosition, PagedKVCache[] layerCaches) {
+                INDArray k = Nd4j.zeros(DataType.FLOAT, chunkTokenIds.length, 1, 4);
+                INDArray v = Nd4j.zeros(DataType.FLOAT, chunkTokenIds.length, 1, 4);
+                try {
+                    layerCaches[0].append(slotIdx, k, v);
+                } finally {
+                    k.close();
+                    v.close();
+                }
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, VOCAB);
+                logits.putScalar(2 + (slotIdx % 4), 10.0f);
+                return logits;
+            }
+
+            @Override
+            public INDArray decodeBatch(
+                    int[] activeSlots, int[] inputTokenIds, int[] positions,
+                    int bucketBatchSize, PagedKVCache[] layerCaches) {
+                maxObservedBatch.accumulateAndGet(activeSlots.length, Math::max);
+                INDArray k = Nd4j.zeros(DataType.FLOAT, activeSlots.length, 1, 1, 4);
+                INDArray v = Nd4j.zeros(DataType.FLOAT, activeSlots.length, 1, 1, 4);
+                try {
+                    layerCaches[0].appendBatch(activeSlots, k, v);
+                } finally {
+                    k.close();
+                    v.close();
+                }
+                INDArray logits = Nd4j.zeros(DataType.FLOAT, activeSlots.length, VOCAB);
+                for (int i = 0; i < activeSlots.length; i++) {
+                    int next = (inputTokenIds[i] + 1) % 10;
+                    logits.putScalar(new int[]{i, next}, 10.0f);
+                }
+                return logits;
+            }
+        };
+
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(4)
+                .maxContextLength(64)
+                .blockSize(8)
+                .prefillChunkSize(8)
+                .availableMemoryBytesOverride(4L * 1024L * 1024L * 1024L)
+                .enablePrefixSharing(true)
+                .build();
+        ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg,
+                stepBackend,
+                tokenizer,
+                GenerationPipeline.ModelMetadata.empty().withGeometry(64, 1, 1, 4, 4, VOCAB, 0L, 0),
+                1,
+                1,
+                4,
+                DataType.FLOAT,
+                Set.of(15));
+
+        List<String> streamADeltas = new CopyOnWriteArrayList<>();
+        try (ContinuousBatchDriver driver = new ContinuousBatchDriver(
+                engine, tokenizer, null, null, "test-continuous-batch")) {
+            ContinuousBatchDriver.BatchSubmission subA = driver.submitTokenIds(
+                    "req-a", new int[]{1, 2, 3, 4}, 4, SamplingConfig.greedy(), streamADeltas::add);
+            ContinuousBatchDriver.BatchSubmission subB = driver.submitTokenIds(
+                    "req-b", new int[]{1, 2, 3, 4}, 4, SamplingConfig.greedy(), null);
+            ContinuousBatchDriver.BatchSubmission subC = driver.submitTokenIds(
+                    "req-c", new int[]{5, 6, 7, 8}, 20, SamplingConfig.greedy(), null);
+
+            // Cancel only req-c; req-a and req-b must complete normally.
+            assertTrue(driver.cancel("req-c"));
+
+            GenerationResult resA = subA.future().get(10, TimeUnit.SECONDS);
+            GenerationResult resB = subB.future().get(10, TimeUnit.SECONDS);
+            GenerationResult resC = subC.future().get(10, TimeUnit.SECONDS);
+
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, resA.getFinishReason());
+            assertEquals(GenerationResult.FinishReason.MAX_TOKENS, resB.getFinishReason());
+            assertEquals(GenerationResult.FinishReason.CANCELLED, resC.getFinishReason());
+            assertFalse(streamADeltas.isEmpty(), "streaming callback must receive incremental deltas");
+
+            Map<String, Object> stats = driver.toStatsMap();
+            assertEquals(true, stats.get("enabled"));
+            assertEquals(4, stats.get("maxStreams"));
+            assertTrue(((Number) stats.get("requestsCompleted")).longValue() >= 2L);
+            assertTrue(((Number) stats.get("requestsCancelled")).longValue() >= 1L);
+
+            Map<String, Object> receipt = ContinuousBatchDriver.toAdmissionReceiptMap(engine.getAdmissionReceipt());
+            assertNotNull(receipt.get("admitted"));
+            assertEquals(true, receipt.get("admitted"));
+        }
+    }
+}

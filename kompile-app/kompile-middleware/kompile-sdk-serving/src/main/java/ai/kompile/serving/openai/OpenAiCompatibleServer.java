@@ -8,6 +8,7 @@ import org.eclipse.deeplearning4j.llm.config.TokenizerConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.SameDiffMemoryUtils;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
@@ -62,6 +63,42 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
     @CommandLine.Option(names = {"--model-id"},
             description = "Model identifier returned in API responses (default: directory name)")
     private String modelId;
+
+    @CommandLine.Option(names = {"--max-streams"}, defaultValue = "1",
+            description = "Maximum concurrent generation streams (>1 selects PAGED KV strategy, default: ${DEFAULT-VALUE})")
+    private int maxStreams = 1;
+
+    @CommandLine.Option(names = {"--paged-kv-block-size"}, defaultValue = "64",
+            description = "Tokens per physical KV block when paged KV is active (default: ${DEFAULT-VALUE})")
+    private int pagedKvBlockSize = 64;
+
+    @CommandLine.Option(names = {"--max-kv-cache-length"}, defaultValue = "0",
+            description = "Maximum KV cache length in tokens (0 = auto-size, default: ${DEFAULT-VALUE})")
+    private int maxKvCacheLength = 0;
+
+    @CommandLine.Option(names = {"--max-prefill-length"}, defaultValue = "0",
+            description = "Maximum prefill length in tokens (0 = auto-size, default: ${DEFAULT-VALUE})")
+    private int maxPrefillLength = 0;
+
+    @CommandLine.Option(names = {"--prefill-chunk-size"}, defaultValue = "0",
+            description = "Prefill chunk size in tokens (0 = auto-size, default: ${DEFAULT-VALUE})")
+    private int prefillChunkSize = 0;
+
+    @CommandLine.Option(names = {"--auto-size"}, defaultValue = "true",
+            description = "Enable hardware/model-aware runtime envelope auto-sizing (default: ${DEFAULT-VALUE})")
+    private boolean autoSizeRuntimeEnvelope = true;
+
+    @CommandLine.Option(names = {"--fail-closed-admission"}, defaultValue = "false",
+            description = "Fail closed before KV allocation if AutoFitAdmissionPlanner rejects the budget (default: ${DEFAULT-VALUE})")
+    private boolean failClosedMemoryAdmission = false;
+
+    @CommandLine.Option(names = {"--decode-pipeline-depth"}, defaultValue = "1",
+            description = "Pipelined decode feedback depth (1 = synchronous, >1 = pipelined, default: ${DEFAULT-VALUE})")
+    private int decodePipelineDepth = 1;
+
+    @CommandLine.Option(names = {"--prefix-cache"}, defaultValue = "true",
+            description = "Enable cross-request KV prefix caching (default: ${DEFAULT-VALUE})")
+    private boolean prefixCacheEnabled = true;
 
     @Override
     public Integer call() throws Exception {
@@ -119,14 +156,27 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
         SamplingConfig defaultConfig = samplingBuilder.build();
 
         // Build GenerationPipeline
+        KvCacheStrategy kvStrategy = maxStreams > 1 ? KvCacheStrategy.PAGED : KvCacheStrategy.STATIC;
         GenerationPipelineConfig pipelineConfig = GenerationPipelineConfig.builder()
                 .decoder(model)
                 .tokenizer(tokenizer)
                 .samplingConfig(defaultConfig)
+                .kvCacheStrategy(kvStrategy)
+                .maxKvCacheLength(maxKvCacheLength)
+                .maxPrefillLength(maxPrefillLength)
+                .prefillChunkSize(prefillChunkSize)
+                .autoSizeRuntimeEnvelope(autoSizeRuntimeEnvelope)
+                .failClosedMemoryAdmission(failClosedMemoryAdmission)
+                .decodePipelineDepth(Math.max(1, decodePipelineDepth))
+                .prefixCacheEnabled(prefixCacheEnabled)
+                .prefixCacheBlockSize(Math.max(0, pagedKvBlockSize))
                 .prefillLastPositionLogitsEnabled(true)
                 .build();
         GenerationPipeline pipeline = GenerationPipeline.create(pipelineConfig);
-        log.info("GenerationPipeline initialized");
+        log.info("GenerationPipeline initialized (kvStrategy={}, maxStreams={}, autoSize={}, "
+                        + "failClosedAdmission={}, decodePipelineDepth={})",
+                kvStrategy, maxStreams, autoSizeRuntimeEnvelope,
+                failClosedMemoryAdmission, Math.max(1, decodePipelineDepth));
 
         // Load chat template
         ChatTemplate chatTemplate = loadChatTemplate(modelDir);
@@ -180,6 +230,11 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
                 vertx.close().toCompletionStage().toCompletableFuture().join();
             } catch (Exception e) {
                 log.warn("Error closing Vert.x: {}", e.getMessage());
+            }
+            try {
+                bridge.close();
+            } catch (Exception e) {
+                log.warn("Error closing model bridge: {}", e.getMessage());
             }
             try {
                 pipeline.close();

@@ -34,7 +34,11 @@ import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationRuntimeBudget;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults;
 import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults.GenerationMode;
@@ -80,6 +84,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -88,11 +93,16 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * In-process SameDiff-backed {@link LanguageModel} and {@link ChatModel} implementation.
@@ -188,12 +198,55 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
      * Generate with a request-scoped output-token budget without reloading or replacing the model.
      */
     public String generateResponse(String userQuery, List<String> context, int maxNewTokens) {
+        return generateResponse(userQuery, context, maxNewTokens, null);
+    }
+
+    /**
+     * Generate with a request-scoped output-token budget and optional per-request sampling
+     * overrides without reloading or replacing the model.
+     */
+    public String generateResponse(
+            String userQuery,
+            List<String> context,
+            int maxNewTokens,
+            SamplingOverrides overrides) {
+        return generateResponse(userQuery, context, maxNewTokens, overrides, null);
+    }
+
+    /**
+     * Generate with a request-scoped output-token budget, optional per-request sampling
+     * overrides, and optional {@code requestId} for independent per-stream cancellation when
+     * multi-stream continuous batching is active.
+     */
+    public String generateResponse(
+            String userQuery,
+            List<String> context,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            String requestId) {
         if (maxNewTokens <= 0) {
             throw new IllegalArgumentException("maxNewTokens must be positive");
         }
         String prompt = composePrompt(userQuery, context);
+        LoadedModel current = requireLoadedModel();
+        if (current.backend instanceof GenerationPipelineBackend pb && pb.hasContinuousBatchDriver()) {
+            this.inflightGenerationCount.incrementAndGet();
+            try {
+                String generated = pb.generateConcurrent(requestId, prompt, maxNewTokens, overrides, null);
+                if (generated != null && !generated.isBlank()) {
+                    return generated;
+                }
+                throw new IllegalStateException("SameDiff language model did not produce a textual response");
+            } catch (RuntimeException | Error failure) {
+                throw failure;
+            } catch (Exception failure) {
+                throw new IllegalStateException("SameDiff model execution failed", failure);
+            } finally {
+                this.inflightGenerationCount.decrementAndGet();
+            }
+        }
         return textualResponse(executeModelOperation(() ->
-                execDirect(requireLoadedModel(), prompt, maxNewTokens)));
+                execDirect(requireLoadedModel(), prompt, maxNewTokens, overrides)));
     }
 
     private static String textualResponse(ChatResponse response) {
@@ -243,14 +296,117 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     @Override
     public StructuredChatLanguageModel.Response generateChat(
             StructuredChatLanguageModel.Request request, int maxNewTokens) {
+        return generateChat(request, maxNewTokens, null);
+    }
+
+    /**
+     * Structured chat with optional per-request sampling overrides.
+     */
+    public StructuredChatLanguageModel.Response generateChat(
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens,
+            SamplingOverrides overrides) {
+        return generateChatInternal(request, maxNewTokens, overrides, null, null);
+    }
+
+    /**
+     * Structured chat with optional per-request sampling overrides and caller-visible requestId.
+     */
+    public StructuredChatLanguageModel.Response generateChat(
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            String requestId) {
+        return generateChatInternal(request, maxNewTokens, overrides, requestId, null);
+    }
+
+    /**
+     * Structured chat with incremental token-chunk streaming and optional per-request sampling
+     * overrides. Each decoded chunk is passed to {@code deltaCallback} as soon as its retained-KV
+     * decode step completes, and {@link #cancelActiveGeneration()} stops decoding at the next chunk
+     * boundary.
+     */
+    public StructuredChatLanguageModel.Response generateChatStreaming(
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            Consumer<String> deltaCallback) {
+        return generateChatInternal(request, maxNewTokens, overrides, null, deltaCallback);
+    }
+
+    /**
+     * Structured chat streaming with an explicit {@code requestId} so individual streams can be
+     * cancelled independently without disturbing concurrent streams in a continuous batch.
+     */
+    public StructuredChatLanguageModel.Response generateChatStreaming(
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            String requestId,
+            Consumer<String> deltaCallback) {
+        return generateChatInternal(request, maxNewTokens, overrides, requestId, deltaCallback);
+    }
+
+    /**
+     * Cooperatively cancel any active streaming/session generation on the loaded backend. Safe to
+     * invoke from any HTTP thread while a generation is running on the model lane.
+     */
+    public boolean cancelActiveGeneration() {
+        return cancelActiveGeneration(null);
+    }
+
+    /**
+     * Cooperatively cancel either a single stream identified by {@code requestId} (when
+     * continuous batching is active) or all active generations when {@code requestId} is null/blank.
+     */
+    public boolean cancelActiveGeneration(String requestId) {
+        LoadedModel current = this.loaded;
+        if (current == null) {
+            return false;
+        }
+        if (requestId != null && !requestId.isBlank()
+                && current.backend instanceof GenerationPipelineBackend pb
+                && pb.hasContinuousBatchDriver()) {
+            return pb.cancelRequest(requestId);
+        }
+        current.backend.cancelGeneration();
+        return this.inflightGenerationCount.get() > 0;
+    }
+
+    private StructuredChatLanguageModel.Response generateChatInternal(
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            String requestId,
+            Consumer<String> deltaCallback) {
         Objects.requireNonNull(request, "request");
         if (maxNewTokens <= 0) {
             throw new IllegalArgumentException("maxNewTokens must be positive");
         }
+        LoadedModel snapshot = this.loaded;
+        if (snapshot != null && !request.hasImages()
+                && snapshot.backend instanceof GenerationPipelineBackend pb
+                && pb.hasContinuousBatchDriver()) {
+            this.inflightGenerationCount.incrementAndGet();
+            try {
+                return generateTextChatConcurrent(snapshot, pb, request, maxNewTokens, overrides, requestId, deltaCallback);
+            } catch (RuntimeException | Error failure) {
+                throw failure;
+            } catch (Exception failure) {
+                throw new IllegalStateException("SameDiff model execution failed", failure);
+            } finally {
+                this.inflightGenerationCount.decrementAndGet();
+            }
+        }
         return executeModelOperation(() -> {
             LoadedModel current = requireLoadedModel();
             if (current.backend instanceof VisionLanguageBackend vision) {
-                return generateVisionChat(current, vision, request, maxNewTokens);
+                StructuredChatLanguageModel.Response response =
+                        generateVisionChat(current, vision, request, maxNewTokens);
+                if (deltaCallback != null && !response.content().isEmpty()) {
+                    deltaCallback.accept(response.content());
+                }
+                return response;
             }
             if (request.hasImages()) {
                 throw new StructuredChatLanguageModel.ImageInputUnsupportedException(
@@ -259,12 +415,82 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 + " tokenizer.json in one directory, e.g. SmolVLM) or switch to a"
                                 + " vision-capable provider (/model). Images are rejected, not dropped.");
             }
-            return generateTextChat(current, request, maxNewTokens);
+            return generateTextChat(current, request, maxNewTokens, overrides, deltaCallback);
         });
     }
 
+    private StructuredChatLanguageModel.Response generateTextChatConcurrent(
+            LoadedModel current,
+            GenerationPipelineBackend pb,
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            String requestId,
+            Consumer<String> deltaCallback) throws Exception {
+        ChatTemplate.Request nativeRequest = toNativeChatRequest(request);
+        ChatGenerationResult result = pb.generateChatConcurrent(
+                requestId, nativeRequest, maxNewTokens, overrides, deltaCallback);
+        return toStructuredChatResponse(result, overrides);
+    }
+
+    private ChatTemplate.Request toNativeChatRequest(StructuredChatLanguageModel.Request request) {
+        List<ChatTemplate.Message> messages = new ArrayList<>();
+        for (StructuredChatLanguageModel.Message message : request.messages()) {
+            messages.add(new ChatTemplate.Message(message.role(), message.content()));
+        }
+        List<ChatTemplate.Tool> tools = new ArrayList<>();
+        for (StructuredChatLanguageModel.Tool tool : request.tools()) {
+            tools.add(ChatTemplate.Tool.function(
+                    tool.name(), tool.description(), tool.parameters()));
+        }
+        return ChatTemplate.Request.builder()
+                .messages(messages)
+                .tools(tools)
+                .addGenerationPrompt(request.addGenerationPrompt())
+                .toolDefinitionFormat(resolveToolDefinitionFormat(request))
+                .toolCallFormat(switch (request.toolCallFormat()) {
+                    case MODEL -> null;
+                    case NATIVE -> ChatTemplate.ToolCallFormat.NATIVE;
+                    case JSON -> ChatTemplate.ToolCallFormat.JSON;
+                })
+                .toolChoice(request.toolChoice()
+                        == StructuredChatLanguageModel.ToolChoice.REQUIRED
+                        ? ChatTemplate.ToolChoice.REQUIRED
+                        : request.toolChoice() == StructuredChatLanguageModel.ToolChoice.NONE
+                        ? ChatTemplate.ToolChoice.NONE
+                        : ChatTemplate.ToolChoice.AUTO)
+                .templateArguments(request.templateArguments())
+                .build();
+    }
+
+    private static StructuredChatLanguageModel.Response toStructuredChatResponse(
+            ChatGenerationResult result, SamplingOverrides overrides) {
+        List<StructuredChatLanguageModel.ToolCall> calls = new ArrayList<>();
+        for (ChatTemplate.ToolCall call : result.getToolCalls()) {
+            calls.add(new StructuredChatLanguageModel.ToolCall(
+                    call.getId(), call.getName(), call.getArguments()));
+        }
+        List<StructuredChatLanguageModel.OutputBlock> outputBlocks = new ArrayList<>();
+        for (ChatTemplate.OutputBlock block : result.getOutputBlocks()) {
+            outputBlocks.add(new StructuredChatLanguageModel.OutputBlock(
+                    block.getType(), block.getContent()));
+        }
+        String rawText = result.getRawText();
+        String content = result.getContent();
+        if (overrides != null && overrides.hasStopSequences()) {
+            content = overrides.applyStopSequences(content);
+            rawText = overrides.applyStopSequences(rawText);
+        }
+        return new StructuredChatLanguageModel.Response(
+                rawText, content, result.getReasoningContent(), outputBlocks, calls, result.getParseErrors());
+    }
+
     private StructuredChatLanguageModel.Response generateTextChat(
-            LoadedModel current, StructuredChatLanguageModel.Request request, int maxNewTokens) {
+            LoadedModel current,
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            Consumer<String> deltaCallback) {
         List<ChatTemplate.Message> messages = new ArrayList<>();
         for (StructuredChatLanguageModel.Message message : request.messages()) {
             messages.add(new ChatTemplate.Message(message.role(), message.content()));
@@ -296,7 +522,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 .templateArguments(request.templateArguments())
                 .build();
         // Already on the model lane: call the lane-local generator, not the public entry point.
-        ChatGenerationResult result = generateChat(current, nativeRequest, maxNewTokens);
+        ChatGenerationResult result = generateChat(current, nativeRequest, maxNewTokens, overrides, deltaCallback);
         List<StructuredChatLanguageModel.ToolCall> calls = new ArrayList<>();
         for (ChatTemplate.ToolCall call : result.getToolCalls()) {
             calls.add(new StructuredChatLanguageModel.ToolCall(
@@ -307,9 +533,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             outputBlocks.add(new StructuredChatLanguageModel.OutputBlock(
                     block.getType(), block.getContent()));
         }
+        String rawText = result.getRawText();
+        String content = result.getContent();
+        if (overrides != null && overrides.hasStopSequences()) {
+            content = overrides.applyStopSequences(content);
+            rawText = overrides.applyStopSequences(rawText);
+        }
         return new StructuredChatLanguageModel.Response(
-                result.getRawText(),
-                result.getContent(),
+                rawText,
+                content,
                 result.getReasoningContent(),
                 outputBlocks,
                 calls,
@@ -333,6 +565,129 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     public int getMaxContextLength() {
         LoadedModel current = this.loaded;
         return current == null ? 0 : current.backend.contextWindow();
+    }
+
+    /**
+     * Default per-request output token ceiling configured for the loaded model, or 0 when unknown.
+     * Surfaces as {@code maxOutputTokens} in /api/llm/status.
+     */
+    public int getMaxOutputTokens() {
+        LoadedModel current = this.loaded;
+        return current == null ? 0 : current.backend.maxOutputTokens();
+    }
+
+    /**
+     * Token-usage, latency, and finish-reason snapshot from the most recent generation on the
+     * loaded model, or {@code null} when no generation has completed or the backend does not
+     * report metrics.
+     */
+    public LastGenerationMetrics getLastGenerationMetrics() {
+        LoadedModel current = this.loaded;
+        return current == null ? null : current.backend.lastGenerationMetrics();
+    }
+
+    /** Token counts, latency, and finish reason captured from one local generation call. */
+    public record LastGenerationMetrics(
+            int promptTokens,
+            int completionTokens,
+            int totalTokens,
+            double tokensPerSecond,
+            long firstTokenLatencyMs,
+            String finishReason) {
+        static LastGenerationMetrics from(GenerationResult result) {
+            if (result == null) {
+                return null;
+            }
+            int prompt = Math.max(0, result.getPromptTokenCount());
+            int completion = Math.max(0, result.getGeneratedTokenCount());
+            int total = result.getTotalTokenCount() > 0 ? result.getTotalTokenCount() : prompt + completion;
+            String finish = result.getFinishReason() == GenerationResult.FinishReason.MAX_TOKENS
+                    ? "length"
+                    : result.getFinishReason() == GenerationResult.FinishReason.CANCELLED
+                    ? "cancelled"
+                    : "completed";
+            return new LastGenerationMetrics(
+                    prompt,
+                    completion,
+                    total,
+                    Math.max(0.0, result.getTokensPerSecond()),
+                    Math.max(0L, result.getFirstTokenLatencyMs()),
+                    finish);
+        }
+    }
+
+    /** Optional per-request sampling overrides applied without reloading the model. */
+    public record SamplingOverrides(
+            Double temperature,
+            Integer topK,
+            Double topP,
+            Double minP,
+            Double repetitionPenalty,
+            Double frequencyPenalty,
+            Double presencePenalty,
+            Long seed,
+            Boolean doSample,
+            List<String> stopSequences) {
+        public static final SamplingOverrides EMPTY = new SamplingOverrides(
+                null, null, null, null, null, null, null, null, null, List.of());
+
+        public SamplingOverrides {
+            stopSequences = stopSequences == null ? List.of() : List.copyOf(stopSequences);
+        }
+
+        public boolean isEmpty() {
+            return temperature == null && topK == null && topP == null && minP == null
+                    && repetitionPenalty == null && frequencyPenalty == null && presencePenalty == null
+                    && seed == null && doSample == null && stopSequences.isEmpty();
+        }
+
+        public boolean hasSamplingOverrides() {
+            return temperature != null || topK != null || topP != null || minP != null
+                    || repetitionPenalty != null || frequencyPenalty != null || presencePenalty != null
+                    || seed != null || doSample != null;
+        }
+
+        public boolean hasStopSequences() {
+            return !stopSequences.isEmpty();
+        }
+
+        public SamplingConfig applyTo(SamplingConfig base, int maxNewTokens) {
+            SamplingConfig source = base != null ? base : SamplingConfig.defaultConfig();
+            SamplingConfig.SamplingConfigBuilder builder = source.toBuilder()
+                    .maxNewTokens(maxNewTokens);
+            double effectiveTemp = temperature != null ? temperature : source.getTemperature();
+            int effectiveTopK = topK != null ? topK : source.getTopK();
+            if (temperature != null) builder.temperature(effectiveTemp);
+            if (topK != null) builder.topK(effectiveTopK);
+            if (topP != null) builder.topP(topP);
+            if (minP != null) builder.minP(minP);
+            if (repetitionPenalty != null) builder.repetitionPenalty(repetitionPenalty);
+            if (frequencyPenalty != null) builder.frequencyPenalty(frequencyPenalty);
+            if (presencePenalty != null) builder.presencePenalty(presencePenalty);
+            if (seed != null) builder.seed(seed);
+            if (doSample != null) {
+                builder.doSample(doSample && effectiveTemp > 0.0d);
+            } else if (temperature != null || topK != null) {
+                builder.doSample(effectiveTemp > 0.0d && effectiveTopK != 1);
+            }
+            return builder.build();
+        }
+
+        public String applyStopSequences(String text) {
+            if (text == null || stopSequences.isEmpty()) {
+                return text;
+            }
+            int earliest = text.length();
+            for (String seq : stopSequences) {
+                if (seq != null && !seq.isEmpty()) {
+                    int idx = text.indexOf(seq);
+                    if (idx >= 0 && idx < earliest) {
+                        earliest = idx;
+                    }
+                }
+            }
+            return earliest < text.length() ? text.substring(0, earliest) : text;
+        }
     }
 
     /**
@@ -474,6 +829,14 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     private ChatGenerationResult generateChat(LoadedModel current,
                                               ChatTemplate.Request request,
                                               Integer maxNewTokens) {
+        return generateChat(current, request, maxNewTokens, null, null);
+    }
+
+    private ChatGenerationResult generateChat(LoadedModel current,
+                                              ChatTemplate.Request request,
+                                              Integer maxNewTokens,
+                                              SamplingOverrides overrides,
+                                              Consumer<String> deltaCallback) {
         if (request == null) {
             throw new IllegalArgumentException("Chat request must not be null");
         }
@@ -487,6 +850,14 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             }
             StructuredChatInferenceBackend backend =
                     (StructuredChatInferenceBackend) current.backend;
+            if (deltaCallback != null) {
+                int budget = maxNewTokens != null ? maxNewTokens : Math.max(1, backend.maxOutputTokens());
+                return backend.generateChatStream(request, budget, overrides, deltaCallback);
+            }
+            if (overrides != null && overrides.hasSamplingOverrides()) {
+                int budget = maxNewTokens != null ? maxNewTokens : Math.max(1, backend.maxOutputTokens());
+                return backend.generateChat(request, budget, overrides);
+            }
             return maxNewTokens == null
                     ? backend.generateChat(request)
                     : backend.generateChat(request, maxNewTokens);
@@ -505,17 +876,31 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     // ==================== Direct inference ====================
 
     private ChatResponse execDirect(LoadedModel current, String prompt) {
-        return execDirect(current, prompt, null);
+        return execDirect(current, prompt, null, null);
     }
 
     private ChatResponse execDirect(LoadedModel current, String prompt, Integer maxNewTokens) {
+        return execDirect(current, prompt, maxNewTokens, null);
+    }
+
+    private ChatResponse execDirect(LoadedModel current, String prompt, Integer maxNewTokens,
+                                    SamplingOverrides overrides) {
         // Same in-flight counter as structured chat: every live generation keeps
         // the DSP status poll meaningful during lazy warmup.
         this.inflightGenerationCount.incrementAndGet();
         try {
-            String text = maxNewTokens != null
-                    ? current.backend.generate(prompt, maxNewTokens)
-                    : current.backend.generate(prompt);
+            String text;
+            if (overrides != null && overrides.hasSamplingOverrides()) {
+                int budget = maxNewTokens != null ? maxNewTokens : Math.max(1, current.backend.maxOutputTokens());
+                text = current.backend.generate(prompt, budget, overrides);
+            } else {
+                text = maxNewTokens != null
+                        ? current.backend.generate(prompt, maxNewTokens)
+                        : current.backend.generate(prompt);
+            }
+            if (overrides != null && overrides.hasStopSequences()) {
+                text = overrides.applyStopSequences(text);
+            }
             if (text == null || text.isBlank()) {
                 throw new IllegalStateException("SameDiff LLM did not produce textual output");
             }
@@ -895,6 +1280,44 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         return Map.of("enabled", false);
     }
 
+    /** Pre-allocation memory admission receipt from AutoFitAdmissionPlanner, or null if unavailable. */
+    public Map<String, Object> getAdmissionReceipt() {
+        LoadedModel current = this.loaded;
+        if (current == null) return null;
+        if (current.backend instanceof GenerationPipelineBackend pipelineBackend) {
+            Map<String, Object> receipt = pipelineBackend.admissionReceiptMap();
+            return receipt.isEmpty() ? null : receipt;
+        }
+        return null;
+    }
+
+    /** Live multi-stream continuous batching telemetry snapshot, or {"enabled": false} when single-stream. */
+    public Map<String, Object> getContinuousBatchStats() {
+        LoadedModel current = this.loaded;
+        if (current == null) return null;
+        if (current.backend instanceof GenerationPipelineBackend pipelineBackend) {
+            return pipelineBackend.continuousBatchStats();
+        }
+        return Map.of("enabled", false, "maxStreams", 1);
+    }
+
+    /** True when the currently loaded model is backed by a multi-stream ContinuousBatchDriver. */
+    public boolean isContinuousBatchingEnabled() {
+        LoadedModel current = this.loaded;
+        return current != null
+                && current.backend instanceof GenerationPipelineBackend pipelineBackend
+                && pipelineBackend.hasContinuousBatchDriver();
+    }
+
+    /** Configured pipelined decode feedback depth (1 = synchronous, > 1 = pipelined). */
+    public int getDecodePipelineDepth() {
+        LoadedModel current = this.loaded;
+        if (current != null && current.backend instanceof GenerationPipelineBackend pipelineBackend) {
+            return pipelineBackend.decodePipelineDepth();
+        }
+        return 1;
+    }
+
     // ==================== DSP diagnostics polling ====================
 
     private void pollDspPhase() {
@@ -1196,20 +1619,42 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
 
     private static GenerationPipeline.ModelLoader directGgufModelLoader(
             Path modelFile, int executionDevice) {
+        return directGgufModelLoader(modelFile, executionDevice, false, 0, null);
+    }
+
+    private static GenerationPipeline.ModelLoader directGgufModelLoader(
+            Path modelFile,
+            int executionDevice,
+            boolean pagedKvAttention,
+            int pagedKvBlockSize,
+            AtomicReference<GGMLMetadata> capturedMetadata) {
         if (!isDirectGgufDecoder(modelFile)) {
             return null;
         }
         Map<String, GenerationPipeline.ModelMetadata> metadataByPath =
-                new java.util.concurrent.ConcurrentHashMap<>();
+                new ConcurrentHashMap<>();
         return new GenerationPipeline.ModelLoader() {
             @Override
-            public org.nd4j.autodiff.samediff.SameDiff load(String path) throws IOException {
+            public SameDiff load(String path) throws IOException {
                 try {
+                    ConversionOptions base = ConversionOptions.forInference();
+                    ConversionOptions options = ConversionOptions.builder()
+                            .quantizationMode(base.getQuantizationMode())
+                            .targetDataType(base.getTargetDataType())
+                            .embeddingDataType(base.getEmbeddingDataType())
+                            .preserveTokenizerInfo(base.isPreserveTokenizerInfo())
+                            .useMemoryMapping(base.isUseMemoryMapping())
+                            .pagedKvAttention(pagedKvAttention)
+                            .pagedKvBlockSize(pagedKvBlockSize > 0 ? pagedKvBlockSize : 64)
+                            .build();
                     GGMLModelImport.ImportedModel imported =
                             GGMLModelImport.importModelWithMetadata(
                                     Path.of(path).toFile(),
-                                    ConversionOptions.forInference(),
+                                    options,
                                     Nd4j.getAffinityManager().getDeviceDescriptor(executionDevice));
+                    if (capturedMetadata != null) {
+                        capturedMetadata.set(imported.getMetadata());
+                    }
                     long modelBytes = 0L;
                     try {
                         modelBytes = Files.size(Path.of(path));
@@ -1356,6 +1801,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 int prefillChunkSize = intOpt(opts, "prefillChunkSize", 0);
                 boolean autoSizeRuntimeEnvelope = booleanOpt(
                         opts, "autoSizeRuntimeEnvelope", false);
+                boolean failClosedMemoryAdmission = booleanOpt(
+                        opts, "failClosedMemoryAdmission", false);
+                int decodePipelineDepth = Math.max(1, intOpt(opts, "decodePipelineDepth", 1));
+                int maxStreams = Math.max(1, intOpt(opts, "maxStreams", 1));
+                int pagedKvBlockSize = Math.max(0, intOpt(opts, "pagedKvBlockSize", 0));
+                boolean pagedKvAttention = booleanOpt(
+                        opts, "pagedKvAttention",
+                        maxStreams > 1 || kvCacheStrategy == KvCacheStrategy.PAGED);
+                AtomicReference<GGMLMetadata> capturedGgmlMetadata = new AtomicReference<>();
                 int declaredContextHint = LocalModelMetadata.readContextLength(modelFile);
                 long fileBytesHint = 0L;
                 try {
@@ -1376,6 +1830,8 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 .maxKvCacheLength(maxKvCacheLength)
                                 .prefillChunkSize(prefillChunkSize)
                                 .autoSizeRuntimeEnvelope(autoSizeRuntimeEnvelope)
+                                .failClosedMemoryAdmission(failClosedMemoryAdmission)
+                                .decodePipelineDepth(decodePipelineDepth)
                                 .kvCacheStrategy(kvCacheStrategy)
                                 .prefixCacheEnabled(prefixCache.enabled())
                                 .prefixCacheMaxBytes(prefixCache.maxBytes())
@@ -1383,7 +1839,9 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 .graphOptimizerEnabled(booleanOpt(opts, "graphOptimizerEnabled", true))
                                 .dspEnabled(booleanOpt(opts, "dspEnabled", true))
                                 .prefillLastPositionLogitsEnabled(prefillLastPositionLogitsEnabled(opts))
-                                .modelLoader(directGgufModelLoader(modelFile, executionDevice))
+                                .modelLoader(directGgufModelLoader(
+                                        modelFile, executionDevice, pagedKvAttention,
+                                        pagedKvBlockSize, capturedGgmlMetadata))
                                 .chatTemplate(effectiveChatTemplate)
                                 .toolDefinitionFormat(toolDefinitionFormatOpt(opts))
                                 .toolCallFormat(toolCallFormatOpt(opts));
@@ -1458,10 +1916,43 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                     + "multi-round tool loops) will re-prefill from scratch each call",
                             modelId);
                 }
+                ContinuousBatchDriver continuousBatchDriver = null;
+                if (maxStreams > 1 && pagedKvAttention) {
+                    int batchContextLen = effectiveMaxKv > 0
+                            ? effectiveMaxKv
+                            : (declaredContextHint > 0 ? Math.min(declaredContextHint, 8192) : 4096);
+                    int batchBlockSize = pagedKvBlockSize > 0
+                            ? pagedKvBlockSize
+                            : (prefixCache.blockSize() > 0 ? prefixCache.blockSize() : 64);
+                    int batchPrefillChunk = effectivePrefillChunk > 0 ? effectivePrefillChunk : 512;
+                    ContinuousBatchConfig batchConfig = ContinuousBatchConfig.builder()
+                            .maxStreams(maxStreams)
+                            .maxContextLength(batchContextLen)
+                            .blockSize(batchBlockSize)
+                            .prefillChunkSize(batchPrefillChunk)
+                            .decodePipelineDepth(decodePipelineDepth)
+                            .enablePrefixSharing(prefixCache.enabled() || kvCacheStrategy == KvCacheStrategy.PAGED)
+                            .failClosedMemoryAdmission(failClosedMemoryAdmission)
+                            .build();
+                    ContinuousBatchEngine batchEngine = ContinuousBatchDriver.tryCreatePagedEngine(
+                            pipeline, capturedGgmlMetadata.get(), batchConfig, batchBlockSize);
+                    if (batchEngine != null) {
+                        continuousBatchDriver = new ContinuousBatchDriver(
+                                batchEngine,
+                                tokenizer,
+                                () -> restoreModelExecutionDevice("continuous-batch-tick", false),
+                                SameDiffLanguageModelImpl::trimGpuMemoryPoolsAfterOperation,
+                                "kompile-continuous-batch-" + modelId);
+                        logger.info("Continuous batching ENABLED for '{}': maxStreams={}, maxContext={}, "
+                                        + "blockSize={}, prefillChunk={}, prefixSharing={}, decodePipelineDepth={}",
+                                modelId, maxStreams, batchContextLen, batchBlockSize,
+                                batchPrefillChunk, batchConfig.isEnablePrefixSharing(), decodePipelineDepth);
+                    }
+                }
                 return new GenerationPipelineBackend(
                         pipeline, tokenizer, effectiveChatTemplate, maxNewTokens,
                         continuationEnabled, continuationChunkTokens, thinkingSampling,
-                        toolDefinitionFormatOpt(opts));
+                        toolDefinitionFormatOpt(opts), continuousBatchDriver, decodePipelineDepth);
             } catch (Exception e) {
                 try {
                     tokenizer.close();
@@ -1884,9 +2375,9 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         if (blockSize < 0) {
             throw new IllegalArgumentException("prefixCacheBlockSize must be >= 0: " + blockSize);
         }
-        if (enabled && kvCacheStrategy != KvCacheStrategy.STATIC) {
+        if (enabled && kvCacheStrategy != KvCacheStrategy.STATIC && kvCacheStrategy != KvCacheStrategy.PAGED) {
             throw new IllegalArgumentException(
-                    "prefixCacheEnabled requires kvCacheType=STATIC, got " + kvCacheStrategy);
+                    "prefixCacheEnabled requires kvCacheType=STATIC or PAGED, got " + kvCacheStrategy);
         }
         return new PrefixCacheOptions(enabled, maxBytes, blockSize);
     }
@@ -1974,6 +2465,14 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             return generate(prompt);
         }
 
+        default String generate(String prompt, int maxNewTokens, SamplingOverrides overrides) throws Exception {
+            return generate(prompt, maxNewTokens);
+        }
+
+        /** Cooperatively cancel any active generation on this backend; lock-free. */
+        default void cancelGeneration() {
+        }
+
         default int countPromptTokens(String prompt) {
             throw new UnsupportedOperationException(
                     "Loaded inference backend does not expose prompt token counting"
@@ -1987,6 +2486,16 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         /** The context window generation enforces, in tokens; 0 when the backend doesn't know it. */
         default int contextWindow() {
             return 0;
+        }
+
+        /** Default per-request output token budget; 0 when unknown. */
+        default int maxOutputTokens() {
+            return 0;
+        }
+
+        /** Metrics from the most recent generation on this backend, or null when unavailable. */
+        default LastGenerationMetrics lastGenerationMetrics() {
+            return null;
         }
 
         /** Resolved hardware- and model-aware runtime sizing envelope, or null if unsupported. */
@@ -2003,6 +2512,23 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         default ChatGenerationResult generateChat(
                 ChatTemplate.Request request, int maxNewTokens) throws Exception {
             return generateChat(request);
+        }
+
+        default ChatGenerationResult generateChat(
+                ChatTemplate.Request request, int maxNewTokens, SamplingOverrides overrides) throws Exception {
+            return generateChat(request, maxNewTokens);
+        }
+
+        default ChatGenerationResult generateChatStream(
+                ChatTemplate.Request request,
+                int maxNewTokens,
+                SamplingOverrides overrides,
+                Consumer<String> deltaCallback) throws Exception {
+            ChatGenerationResult result = generateChat(request, maxNewTokens, overrides);
+            if (deltaCallback != null && result != null && result.getRawText() != null && !result.getRawText().isEmpty()) {
+                deltaCallback.accept(result.getRawText());
+            }
+            return result;
         }
     }
 
@@ -2039,6 +2565,16 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         public GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope() {
             return pipeline == null ? null : pipeline.getRuntimeEnvelope();
         }
+
+        @Override
+        public int maxOutputTokens() {
+            return maxNewTokens;
+        }
+
+        @Override
+        public LastGenerationMetrics lastGenerationMetrics() {
+            return lastMetrics;
+        }
         private final int continuationChunkTokens;
         private final SamplingConfig thinkingSampling;
         private final LocalModelMetadata.ThinkingControls thinkingControls;
@@ -2049,6 +2585,10 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
          * shape; flat templates tolerate both because they just dump the JSON).
          */
         private final ChatTemplate.ToolDefinitionFormat modelToolDefinitionFormat;
+        private final ContinuousBatchDriver continuousBatchDriver;
+        private final int decodePipelineDepth;
+        private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
+        private volatile LastGenerationMetrics lastMetrics;
         private boolean closed;
 
         private GenerationPipelineBackend(
@@ -2059,7 +2599,9 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 boolean continuationEnabled,
                 int continuationChunkTokens,
                 SamplingConfig thinkingSampling,
-                ChatTemplate.ToolDefinitionFormat modelToolDefinitionFormat) {
+                ChatTemplate.ToolDefinitionFormat modelToolDefinitionFormat,
+                ContinuousBatchDriver continuousBatchDriver,
+                int decodePipelineDepth) {
             this.pipeline = pipeline;
             this.tokenizer = tokenizer;
             this.chatTemplate = chatTemplate;
@@ -2071,6 +2613,79 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     thinkingSampling, "thinkingSampling");
             this.thinkingControls = LocalModelMetadata.parseChatTemplate(chatTemplate);
             this.modelToolDefinitionFormat = modelToolDefinitionFormat;
+            this.continuousBatchDriver = continuousBatchDriver;
+            this.decodePipelineDepth = Math.max(1, decodePipelineDepth);
+        }
+
+        boolean hasContinuousBatchDriver() {
+            return continuousBatchDriver != null;
+        }
+
+        int decodePipelineDepth() {
+            return decodePipelineDepth;
+        }
+
+        Map<String, Object> admissionReceiptMap() {
+            AutoFitAdmissionPlanner.AdmissionReceipt receipt = continuousBatchDriver != null
+                    ? continuousBatchDriver.engine().getAdmissionReceipt()
+                    : (pipeline != null ? pipeline.getAdmissionReceipt() : null);
+            return ContinuousBatchDriver.toAdmissionReceiptMap(receipt);
+        }
+
+        Map<String, Object> continuousBatchStats() {
+            if (continuousBatchDriver != null) {
+                return continuousBatchDriver.toStatsMap();
+            }
+            return Map.of("enabled", false, "maxStreams", 1);
+        }
+
+        boolean cancelRequest(String requestId) {
+            return continuousBatchDriver != null && continuousBatchDriver.cancel(requestId);
+        }
+
+        String generateConcurrent(
+                String requestId,
+                String prompt,
+                int requestedMaxNewTokens,
+                SamplingOverrides overrides,
+                Consumer<String> deltaCallback) throws Exception {
+            requireOpen();
+            SamplingConfig baseSampling = pipeline.getSamplingConfig();
+            SamplingConfig effectiveSampling = overrides != null && overrides.hasSamplingOverrides()
+                    ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                    : baseSampling;
+            ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submit(
+                    requestId, prompt, requestedMaxNewTokens, effectiveSampling, deltaCallback);
+            GenerationResult result = submission.future().get();
+            validateGenerationResult(result);
+            this.lastMetrics = LastGenerationMetrics.from(result);
+            String text = result.getText();
+            if (overrides != null && overrides.hasStopSequences() && text != null) {
+                text = overrides.applyStopSequences(text);
+            }
+            return text;
+        }
+
+        ChatGenerationResult generateChatConcurrent(
+                String requestId,
+                ChatTemplate.Request request,
+                int requestedMaxNewTokens,
+                SamplingOverrides overrides,
+                Consumer<String> deltaCallback) throws Exception {
+            requireOpen();
+            SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
+                    ? thinkingSampling : pipeline.getSamplingConfig();
+            SamplingConfig effectiveSampling = overrides != null && overrides.hasSamplingOverrides()
+                    ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                    : baseSampling;
+            String prompt = tokenizer.applyChatTemplate(request, chatTemplate);
+            ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submit(
+                    requestId, prompt, requestedMaxNewTokens, effectiveSampling, deltaCallback);
+            GenerationResult result = submission.future().get();
+            validateGenerationResult(result);
+            this.lastMetrics = LastGenerationMetrics.from(result);
+            String rawText = result.getText() == null ? "" : result.getText();
+            return pipeline.parseChatOutput(request, rawText);
         }
 
         @Override
@@ -2107,52 +2722,137 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         }
 
         @Override
+        public void cancelGeneration() {
+            cancelRequested.set(true);
+            if (continuousBatchDriver != null) {
+                continuousBatchDriver.cancelAll();
+            }
+            if (pipeline != null) {
+                pipeline.cancelActiveGeneration();
+            }
+        }
+
+        @Override
         public synchronized String generate(String prompt, int requestedMaxNewTokens) {
+            return generate(prompt, requestedMaxNewTokens, null);
+        }
+
+        @Override
+        public synchronized String generate(
+                String prompt, int requestedMaxNewTokens, SamplingOverrides overrides) {
             requireOpen();
             if (requestedMaxNewTokens <= 0) {
                 throw new IllegalArgumentException(
                         "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
             }
-            if (continuationEnabled
-                    && requestedMaxNewTokens > continuationChunkTokens) {
-                return generateWithContinuation(prompt, requestedMaxNewTokens);
+            cancelRequested.set(false);
+            SamplingConfig previousSampling = pipeline.getSamplingConfig();
+            boolean overridden = overrides != null && overrides.hasSamplingOverrides();
+            SamplingConfig effectiveSampling = overridden
+                    ? overrides.applyTo(previousSampling, requestedMaxNewTokens)
+                    : previousSampling;
+            if (overridden) {
+                pipeline.setSamplingConfig(effectiveSampling);
             }
+            try {
+                if (continuationEnabled
+                        && requestedMaxNewTokens > continuationChunkTokens) {
+                    return generateWithContinuation(prompt, requestedMaxNewTokens);
+                }
 
-            GenerationResult result = pipeline.generate(prompt, requestedMaxNewTokens);
-            validateGenerationResult(result);
-            return result.getText();
+                GenerationResult result = overridden
+                        ? pipeline.generate(prompt, requestedMaxNewTokens, effectiveSampling)
+                        : pipeline.generate(prompt, requestedMaxNewTokens);
+                validateGenerationResult(result);
+                this.lastMetrics = LastGenerationMetrics.from(result);
+                return result.getText();
+            } finally {
+                if (overridden) {
+                    pipeline.setSamplingConfig(previousSampling);
+                }
+                cancelRequested.set(false);
+            }
         }
 
         @Override
         public synchronized ChatGenerationResult generateChat(ChatTemplate.Request request) {
-            return generateChat(request, maxNewTokens);
+            return generateChat(request, maxNewTokens, null);
         }
 
         @Override
         public synchronized ChatGenerationResult generateChat(
                 ChatTemplate.Request request, int requestedMaxNewTokens) {
+            return generateChat(request, requestedMaxNewTokens, null);
+        }
+
+        @Override
+        public synchronized ChatGenerationResult generateChat(
+                ChatTemplate.Request request,
+                int requestedMaxNewTokens,
+                SamplingOverrides overrides) {
             requireOpen();
             if (requestedMaxNewTokens <= 0) {
                 throw new IllegalArgumentException(
                         "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
             }
-            SamplingConfig requestSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
-                    ? thinkingSampling : pipeline.getSamplingConfig();
-            return pipeline.generateChat(
-                    request, requestedMaxNewTokens, requestSampling);
+            cancelRequested.set(false);
+            try {
+                SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
+                        ? thinkingSampling : pipeline.getSamplingConfig();
+                SamplingConfig requestSampling = overrides != null && overrides.hasSamplingOverrides()
+                        ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                        : baseSampling;
+                ChatGenerationResult result = pipeline.generateChat(
+                        request, requestedMaxNewTokens, requestSampling);
+                this.lastMetrics = result == null ? null : LastGenerationMetrics.from(result.getGeneration());
+                return result;
+            } finally {
+                cancelRequested.set(false);
+            }
+        }
+
+        @Override
+        public synchronized ChatGenerationResult generateChatStream(
+                ChatTemplate.Request request,
+                int requestedMaxNewTokens,
+                SamplingOverrides overrides,
+                Consumer<String> deltaCallback) {
+            requireOpen();
+            if (requestedMaxNewTokens <= 0) {
+                throw new IllegalArgumentException(
+                        "requestedMaxNewTokens must be positive: " + requestedMaxNewTokens);
+            }
+            cancelRequested.set(false);
+            try {
+                SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
+                        ? thinkingSampling : pipeline.getSamplingConfig();
+                SamplingConfig requestSampling = overrides != null && overrides.hasSamplingOverrides()
+                        ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
+                        : baseSampling;
+                BooleanSupplier cancelled = cancelRequested::get;
+                ChatGenerationResult result = pipeline.generateChatStream(
+                        request, requestedMaxNewTokens, requestSampling, deltaCallback, cancelled);
+                this.lastMetrics = result == null ? null : LastGenerationMetrics.from(result.getGeneration());
+                return result;
+            } finally {
+                cancelRequested.set(false);
+            }
         }
 
         private String generateWithContinuation(
                 String prompt,
                 int requestedMaxNewTokens) {
+            long startedAt = System.currentTimeMillis();
             try (GenerationPipeline.GenerationSession session =
                          pipeline.startSession(prompt, requestedMaxNewTokens)) {
                 int firstBudget = Math.min(
                         continuationChunkTokens, session.getRemainingCapacity());
-                GenerationResult result = session.generate(firstBudget);
+                GenerationResult first = session.generate(firstBudget);
+                GenerationResult result = first;
                 int chunks = 1;
                 while (result.isTruncated()
                         && !session.isEosReached()
+                        && !cancelRequested.get()
                         && session.getRemainingCapacity() > 0) {
                     int nextBudget = Math.min(
                             continuationChunkTokens,
@@ -2161,10 +2861,25 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     chunks++;
                 }
                 validateGenerationResult(result);
+                int generatedCount = session.getAllTokens().length;
+                int promptCount = Math.max(0, first.getPromptTokenCount());
+                long elapsedMs = System.currentTimeMillis() - startedAt;
+                double tps = elapsedMs > 0 ? generatedCount * 1000.0 / elapsedMs : 0.0;
+                String finish = cancelRequested.get()
+                        ? "cancelled"
+                        : result.getFinishReason() == GenerationResult.FinishReason.MAX_TOKENS
+                        ? "length" : "completed";
+                this.lastMetrics = new LastGenerationMetrics(
+                        promptCount,
+                        generatedCount,
+                        promptCount + generatedCount,
+                        tps,
+                        Math.max(0L, first.getFirstTokenLatencyMs()),
+                        finish);
                 logger.info(
                         "Retained-KV generation completed in {} chunk(s): "
                                 + "generatedTokens={}, finishReason={}, remainingCapacity={}",
-                        chunks, session.getAllTokens().length,
+                        chunks, generatedCount,
                         result.getFinishReason(), session.getRemainingCapacity());
                 return session.getFullText();
             }
@@ -2184,10 +2899,18 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             if (closed) return;
             closed = true;
             Exception failure = null;
+            if (continuousBatchDriver != null) {
+                try {
+                    continuousBatchDriver.close();
+                } catch (Exception e) {
+                    failure = e;
+                }
+            }
             try {
                 pipeline.close();
             } catch (Exception e) {
-                failure = e;
+                if (failure == null) failure = e;
+                else failure.addSuppressed(e);
             }
             try {
                 tokenizer.close();
@@ -2255,6 +2978,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         private final VisionLanguageModel model;
         private final int maxNewTokens;
         private final int eosTokenId;
+        private volatile LastGenerationMetrics lastMetrics;
         private boolean closed;
 
         VisionLanguageBackend(VisionLanguageModel model, int maxNewTokens, int eosTokenId) {
@@ -2267,7 +2991,19 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                                    List<BufferedImage> images,
                                                    int maxNewTokens) {
             requireOpen();
-            return model.generateChat(messages, images, sampling(maxNewTokens));
+            GenerationResult result = model.generateChat(messages, images, sampling(maxNewTokens));
+            this.lastMetrics = LastGenerationMetrics.from(result);
+            return result;
+        }
+
+        @Override
+        public int maxOutputTokens() {
+            return maxNewTokens;
+        }
+
+        @Override
+        public LastGenerationMetrics lastGenerationMetrics() {
+            return lastMetrics;
         }
 
         /** Greedy decoding. The package's config EOS ids end generation ahead of this one. */

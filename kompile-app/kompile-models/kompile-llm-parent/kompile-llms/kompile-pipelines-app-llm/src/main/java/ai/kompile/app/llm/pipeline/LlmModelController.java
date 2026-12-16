@@ -296,6 +296,10 @@ public class LlmModelController {
             // Omitted when unknown, so a client falls back to its own default window.
             response.put("maxContextLength", maxContextLength);
         }
+        int maxOutputTokens = languageModel.getMaxOutputTokens();
+        if (maxOutputTokens > 0) {
+            response.put("maxOutputTokens", maxOutputTokens);
+        }
         GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope = languageModel.getRuntimeEnvelope();
         if (runtimeEnvelope != null) {
             if (runtimeEnvelope.getDeclaredContextLength() > 0) {
@@ -354,6 +358,12 @@ public class LlmModelController {
         response.put("dspPlanReport", languageModel.getDspPlanReport());
         response.put("dspCompilationStats", languageModel.getDspCompilationStats());
         response.put("prefixCacheStats", languageModel.getPrefixCacheStats());
+        Map<String, Object> admissionReceipt = languageModel.getAdmissionReceipt();
+        if (admissionReceipt != null && !admissionReceipt.isEmpty()) {
+            response.put("admissionReceipt", admissionReceipt);
+        }
+        response.put("continuousBatchStats", languageModel.getContinuousBatchStats());
+        response.put("decodePipelineDepth", languageModel.getDecodePipelineDepth());
         response.put("stagingUrl", defaultStagingUrl());
         response.put("cacheDir", cacheDir.toString());
         return ResponseEntity.ok(response);

@@ -232,6 +232,11 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localRuntimePrefillInput = 'auto';
   localRuntimeKvInput = 'auto';
   localRuntimeChunkInput = 'auto';
+  localRuntimeStreamsInput = 'auto';
+  localRuntimePagedBlockInput = 'auto';
+  localRuntimeDecodeDepthInput = 'auto';
+  localRuntimeFailClosedInput = 'auto';
+  localRuntimePagedKvInput = 'auto';
   localRuntimeSaving = false;
   localDiagDspInput = '';
   localDiagDspLevel = 'full';
@@ -1454,6 +1459,13 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     this.localRuntimePrefillInput = overrides?.maxPrefillLength == null ? 'auto' : String(overrides.maxPrefillLength);
     this.localRuntimeKvInput = overrides?.maxKvCacheLength == null ? 'auto' : String(overrides.maxKvCacheLength);
     this.localRuntimeChunkInput = overrides?.prefillChunkSize == null ? 'auto' : String(overrides.prefillChunkSize);
+    this.localRuntimeStreamsInput = overrides?.maxStreams == null ? 'auto' : String(overrides.maxStreams);
+    this.localRuntimePagedBlockInput = overrides?.pagedKvBlockSize == null ? 'auto' : String(overrides.pagedKvBlockSize);
+    this.localRuntimeDecodeDepthInput = overrides?.decodePipelineDepth == null ? 'auto' : String(overrides.decodePipelineDepth);
+    this.localRuntimeFailClosedInput = overrides?.failClosedMemoryAdmission == null
+      ? 'auto' : (overrides.failClosedMemoryAdmission ? 'on' : 'off');
+    this.localRuntimePagedKvInput = overrides?.pagedKvAttention == null
+      ? 'auto' : (overrides.pagedKvAttention ? 'on' : 'off');
   }
 
   saveLocalRuntimeConfig(reset = false): void {
@@ -1467,6 +1479,11 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
           maxPrefillLength: this.localRuntimePrefillInput.trim() || 'auto',
           maxKvCacheLength: this.localRuntimeKvInput.trim() || 'auto',
           prefillChunkSize: this.localRuntimeChunkInput.trim() || 'auto',
+          maxStreams: this.localRuntimeStreamsInput.trim() || 'auto',
+          pagedKvBlockSize: this.localRuntimePagedBlockInput.trim() || 'auto',
+          decodePipelineDepth: this.localRuntimeDecodeDepthInput.trim() || 'auto',
+          failClosedMemoryAdmission: this.localRuntimeFailClosedInput || 'auto',
+          pagedKvAttention: this.localRuntimePagedKvInput || 'auto',
           reset: false
         })
       .pipe(finalize(() => this.localRuntimeSaving = false))

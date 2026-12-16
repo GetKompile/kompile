@@ -468,7 +468,9 @@ public class ServingSubprocessLauncher implements RestartableSubprocess, Backend
                 null, null, null, null, null, Boolean.TRUE, null, null,
                 null, null, null,
                 // Existing device limits continue through ND4J config and placement.
-                null
+                null,
+                // Multi-stream / paged KV / fail-closed admission / pipelined decode defaults.
+                null, null, null, null, null
         );
 
         Path argsFileTmp = Files.createTempFile("serving-subprocess-args-", ".json");

@@ -1070,6 +1070,34 @@
                   <mat-label>Prefill Chunk</mat-label>
                   <input matInput [(ngModel)]="localRuntimeChunkInput" placeholder="auto">
                 </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 120px;">
+                  <mat-label>Max Streams</mat-label>
+                  <input matInput [(ngModel)]="localRuntimeStreamsInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 125px;">
+                  <mat-label>Paged Block</mat-label>
+                  <input matInput [(ngModel)]="localRuntimePagedBlockInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 125px;">
+                  <mat-label>Decode Depth</mat-label>
+                  <input matInput [(ngModel)]="localRuntimeDecodeDepthInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 150px;">
+                  <mat-label>Fail-Closed Admission</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeFailClosedInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 130px;">
+                  <mat-label>Paged KV</mat-label>
+                  <mat-select [(ngModel)]="localRuntimePagedKvInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
                 <button mat-flat-button color="primary" type="button" (click)="saveLocalRuntimeConfig(false)"
                         [disabled]="localRuntimeSaving" data-testid="save-local-runtime-config-btn">
                   {{ localRuntimeSaving ? 'Saving…' : 'Save' }}

@@ -369,6 +369,11 @@ export interface LocalModelRuntimeOverrides {
   maxPrefillLength?: number | null;
   maxKvCacheLength?: number | null;
   prefillChunkSize?: number | null;
+  maxStreams?: number | null;
+  pagedKvBlockSize?: number | null;
+  failClosedMemoryAdmission?: boolean | null;
+  decodePipelineDepth?: number | null;
+  pagedKvAttention?: boolean | null;
 }
 
 export interface LocalModelRuntimeConfigPayload {
@@ -754,6 +759,11 @@ export class HarnessSourcesService {
     maxPrefillLength?: string;
     maxKvCacheLength?: string;
     prefillChunkSize?: string;
+    maxStreams?: string;
+    pagedKvBlockSize?: string;
+    failClosedMemoryAdmission?: string;
+    decodePipelineDepth?: string;
+    pagedKvAttention?: string;
     reset?: boolean;
   }): Observable<any> {
     return this.http.post(`${this.base}/local-models/config`, body);

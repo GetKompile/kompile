@@ -1289,6 +1289,11 @@ public final class KompileLocalServingBootstrap {
         putOptionalBoolean(root, options, "prefixCacheEnabled");
         putOptionalLong(root, options, "prefixCacheMaxBytes");
         putOptionalInteger(root, options, "prefixCacheBlockSize");
+        putOptionalInteger(root, options, "maxStreams");
+        putOptionalInteger(root, options, "pagedKvBlockSize");
+        putOptionalBoolean(root, options, "failClosedMemoryAdmission");
+        putOptionalInteger(root, options, "decodePipelineDepth");
+        putOptionalBoolean(root, options, "pagedKvAttention");
         JsonNode deviceLimits = MAPPER.valueToTree(options.get("deviceMemoryLimitsBytes"));
         if (!deviceLimits.isNull()) {
             if (!deviceLimits.isArray() || deviceLimits.isEmpty()) {

@@ -157,7 +157,22 @@ public class HarnessSourcesController {
             String maxPrefillLength,
             String maxKvCacheLength,
             String prefillChunkSize,
-            boolean reset) { }
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention) {
+        public LocalModelRuntimeConfigRequest(
+                String modelId,
+                String maxPrefillLength,
+                String maxKvCacheLength,
+                String prefillChunkSize,
+                boolean reset) {
+            this(modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                    null, null, null, null, null);
+        }
+    }
 
     public record LocalModelDiagnosticsRequest(
             String dspDiagnostics,
@@ -439,7 +454,9 @@ public class HarnessSourcesController {
         if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
         return invoke(() -> service.updateLocalModelRuntimeConfig(
                 req.modelId(), req.maxPrefillLength(), req.maxKvCacheLength(),
-                req.prefillChunkSize(), req.reset()));
+                req.prefillChunkSize(), req.reset(),
+                req.maxStreams(), req.pagedKvBlockSize(), req.failClosedMemoryAdmission(),
+                req.decodePipelineDepth(), req.pagedKvAttention()));
     }
 
     @GetMapping("/local-models/diagnostics")

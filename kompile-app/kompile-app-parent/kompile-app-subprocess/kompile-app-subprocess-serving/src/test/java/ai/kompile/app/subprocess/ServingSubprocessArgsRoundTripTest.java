@@ -62,7 +62,12 @@ class ServingSubprocessArgsRoundTripTest {
                 Boolean.TRUE,
                 268_435_456L,
                 32,
-                List.of(15_032_385_536L, 4_294_967_296L));
+                List.of(15_032_385_536L, 4_294_967_296L),
+                4,
+                64,
+                Boolean.TRUE,
+                2,
+                Boolean.TRUE);
 
         Path jsonFile = expected.writeToTempFile();
         try {
@@ -84,6 +89,11 @@ class ServingSubprocessArgsRoundTripTest {
         assertNull(defaults.prefixCacheMaxBytes());
         assertNull(defaults.prefixCacheBlockSize());
         assertNull(defaults.deviceMemoryLimitsBytes());
+        assertNull(defaults.maxStreams());
+        assertNull(defaults.pagedKvBlockSize());
+        assertNull(defaults.failClosedMemoryAdmission());
+        assertNull(defaults.decodePipelineDepth());
+        assertNull(defaults.pagedKvAttention());
     }
 
     @Test

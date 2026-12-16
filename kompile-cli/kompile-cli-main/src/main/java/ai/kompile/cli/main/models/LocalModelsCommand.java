@@ -76,6 +76,26 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For start/config: prefillChunkSize token limit (e.g. 2048, 1024, 0 for monolithic, or 'auto').")
     private String prefillChunk;
 
+    @CommandLine.Option(names = "--max-streams",
+            description = "For config: maxStreams concurrent continuous-batching slots (e.g. 4, 8, or 'auto').")
+    private String maxStreams;
+
+    @CommandLine.Option(names = "--paged-kv-block-size",
+            description = "For config: tokens per physical paged KV block (e.g. 64, 32, or 'auto').")
+    private String pagedKvBlockSize;
+
+    @CommandLine.Option(names = "--fail-closed-admission",
+            description = "For config: enforce fail-closed pre-allocation memory admission (on | off | auto).")
+    private String failClosedAdmission;
+
+    @CommandLine.Option(names = "--decode-pipeline-depth",
+            description = "For config: pipelined decode feedback depth (e.g. 1, 2, or 'auto').")
+    private String decodePipelineDepth;
+
+    @CommandLine.Option(names = "--paged-kv-attention",
+            description = "For config: enable paged KV attention graphs for GGUF imports (on | off | auto).")
+    private String pagedKvAttention;
+
     @CommandLine.Option(names = "--reset",
             description = "For config/diagnostics: reset overrides back to defaults.")
     private boolean resetConfig;
@@ -219,7 +239,15 @@ public final class LocalModelsCommand implements Callable<Integer> {
     private ObjectNode handleConfig(Path home) throws Exception {
         String modelTarget = (target == null || target.isBlank() || "global".equalsIgnoreCase(target.trim()))
                 ? null : target.trim();
-        boolean hasMutation = resetConfig || maxPrefill != null || maxKvCache != null || prefillChunk != null;
+        boolean hasMutation = resetConfig
+                || maxPrefill != null
+                || maxKvCache != null
+                || prefillChunk != null
+                || maxStreams != null
+                || pagedKvBlockSize != null
+                || failClosedAdmission != null
+                || decodePipelineDepth != null
+                || pagedKvAttention != null;
         int recycled = 0;
         LocalModelRuntimeConfig updated;
         if (resetConfig) {
@@ -229,13 +257,26 @@ public final class LocalModelsCommand implements Callable<Integer> {
             Integer reqPrefill = maxPrefill != null ? LocalModelRuntimeConfig.parseTokenSetting(maxPrefill) : null;
             Integer reqKv = maxKvCache != null ? LocalModelRuntimeConfig.parseTokenSetting(maxKvCache) : null;
             Integer reqChunk = prefillChunk != null ? LocalModelRuntimeConfig.parseTokenSetting(prefillChunk) : null;
-            if (modelTarget == null) {
-                updated = LocalModelRuntimeConfig.updateGlobal(
-                        home, reqPrefill, maxPrefill != null, reqKv, maxKvCache != null, reqChunk, prefillChunk != null);
-            } else {
-                updated = LocalModelRuntimeConfig.updateModel(
-                        home, modelTarget, reqPrefill, maxPrefill != null, reqKv, maxKvCache != null, reqChunk, prefillChunk != null);
-            }
+            Integer reqStreams = maxStreams != null
+                    ? LocalModelRuntimeConfig.parsePositiveIntSetting(maxStreams, "maxStreams") : null;
+            Integer reqPagedBlock = pagedKvBlockSize != null
+                    ? LocalModelRuntimeConfig.parsePositiveIntSetting(pagedKvBlockSize, "pagedKvBlockSize") : null;
+            Boolean reqFailClosed = failClosedAdmission != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(failClosedAdmission, "failClosedMemoryAdmission") : null;
+            Integer reqDecodeDepth = decodePipelineDepth != null
+                    ? LocalModelRuntimeConfig.parsePositiveIntSetting(decodePipelineDepth, "decodePipelineDepth") : null;
+            Boolean reqPagedAttn = pagedKvAttention != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(pagedKvAttention, "pagedKvAttention") : null;
+            updated = LocalModelRuntimeConfig.applyPatch(home, modelTarget,
+                    new LocalModelRuntimeConfig.RuntimePatch(
+                            reqPrefill, maxPrefill != null,
+                            reqKv, maxKvCache != null,
+                            reqChunk, prefillChunk != null,
+                            reqStreams, maxStreams != null,
+                            reqPagedBlock, pagedKvBlockSize != null,
+                            reqFailClosed, failClosedAdmission != null,
+                            reqDecodeDepth, decodePipelineDepth != null,
+                            reqPagedAttn, pagedKvAttention != null));
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
         } else {
             updated = LocalModelRuntimeConfig.load(home);

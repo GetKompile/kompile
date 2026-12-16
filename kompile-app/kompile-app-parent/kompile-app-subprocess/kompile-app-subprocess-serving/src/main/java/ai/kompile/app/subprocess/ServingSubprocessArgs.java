@@ -89,7 +89,14 @@ public record ServingSubprocessArgs(
         Integer prefixCacheBlockSize,
 
         // Optional positive byte ceilings in logical visible-device order; null preserves limits.
-        List<Long> deviceMemoryLimitsBytes
+        List<Long> deviceMemoryLimitsBytes,
+
+        // Multi-stream continuous batching, paged KV, fail-closed memory admission, and pipelined decode.
+        Integer maxStreams,
+        Integer pagedKvBlockSize,
+        Boolean failClosedMemoryAdmission,
+        Integer decodePipelineDepth,
+        Boolean pagedKvAttention
 ) {
     public ServingSubprocessArgs {
         if (deviceMemoryLimitsBytes != null) {
@@ -98,6 +105,15 @@ public record ServingSubprocessArgs(
                 throw new IllegalArgumentException("deviceMemoryLimitsBytes must contain positive byte limits");
             }
             deviceMemoryLimitsBytes = List.copyOf(deviceMemoryLimitsBytes);
+        }
+        if (maxStreams != null && maxStreams <= 0) {
+            throw new IllegalArgumentException("maxStreams must be positive, got " + maxStreams);
+        }
+        if (pagedKvBlockSize != null && pagedKvBlockSize <= 0) {
+            throw new IllegalArgumentException("pagedKvBlockSize must be positive, got " + pagedKvBlockSize);
+        }
+        if (decodePipelineDepth != null && decodePipelineDepth <= 0) {
+            throw new IllegalArgumentException("decodePipelineDepth must be positive, got " + decodePipelineDepth);
         }
     }
 
@@ -144,7 +160,8 @@ public record ServingSubprocessArgs(
                 256, null, null,
                 null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null
+                null, null, null, null,
+                null, null, null, null, null
         );
     }
 }

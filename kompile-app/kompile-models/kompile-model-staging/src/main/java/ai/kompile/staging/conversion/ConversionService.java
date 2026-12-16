@@ -352,12 +352,16 @@ public class ConversionService {
     private SameDiff importGgml(Path inputPath) throws Exception {
         log.debug("Importing GGML/GGUF model from: {}", inputPath);
         String weightDtype = this.pendingWeightDtype.get();
+        boolean pagedKvAttention = Boolean.getBoolean("kompile.conversion.pagedKvAttention");
+        int pagedKvBlockSize = Math.max(1, Integer.getInteger("kompile.conversion.pagedKvBlockSize", 64));
         ConversionOptions options;
         if (weightDtype == null) {
             options = ConversionOptions.builder()
                     .quantizationMode(ConversionOptions.QuantizationMode.DEQUANTIZE_TO_FLOAT16)
                     .preserveTokenizerInfo(true)
                     .useMemoryMapping(true)
+                    .pagedKvAttention(pagedKvAttention)
+                    .pagedKvBlockSize(pagedKvBlockSize)
                     .build();
         } else {
             ND4JInferenceWeightDataType resolved =
@@ -368,6 +372,8 @@ public class ConversionService {
                     .targetDataType(base.getTargetDataType())
                     .preserveTokenizerInfo(true)
                     .useMemoryMapping(true)
+                    .pagedKvAttention(pagedKvAttention)
+                    .pagedKvBlockSize(pagedKvBlockSize)
                     .build();
         }
         log.info("GGUF conversion weight dtype: {}",

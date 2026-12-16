@@ -12,6 +12,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Registers OpenAI-compatible HTTP routes on a Vert.x Router.
@@ -42,9 +43,15 @@ public class OpenAiRoutes {
     }
 
     private void handleHealth(RoutingContext ctx) {
-        ctx.response()
-                .putHeader("Content-Type", "application/json")
-                .end("{\"status\":\"ok\"}");
+        try {
+            ctx.response()
+                    .putHeader("Content-Type", "application/json")
+                    .end(objectMapper.writeValueAsString(modelBridge.getHealthStatus()));
+        } catch (Exception e) {
+            ctx.response()
+                    .putHeader("Content-Type", "application/json")
+                    .end("{\"status\":\"ok\"}");
+        }
     }
 
     private void handleListModels(RoutingContext ctx) {
@@ -124,22 +131,34 @@ public class OpenAiRoutes {
         response.putHeader("Connection", "keep-alive");
         response.setChunked(true);
 
+        AtomicBoolean clientCancelled = new AtomicBoolean(false);
+        response.closeHandler(v -> clientCancelled.set(true));
+        response.exceptionHandler(err -> clientCancelled.set(true));
+
         // Run generation on a worker thread
         ctx.vertx().executeBlocking(promise -> {
             try {
                 modelBridge.generateStreaming(request, defaultConfig,
                         chunk -> {
+                            if (clientCancelled.get() || response.closed() || response.ended()) {
+                                clientCancelled.set(true);
+                                return;
+                            }
                             try {
                                 String json = objectMapper.writeValueAsString(chunk);
                                 response.write("data: " + json + "\n\n");
                             } catch (Exception e) {
+                                clientCancelled.set(true);
                                 log.error("Failed to serialize chunk", e);
                             }
                         },
                         () -> {
-                            response.write("data: [DONE]\n\n");
-                            response.end();
-                        });
+                            if (!clientCancelled.get() && !response.closed() && !response.ended()) {
+                                response.write("data: [DONE]\n\n");
+                                response.end();
+                            }
+                        },
+                        clientCancelled);
                 promise.complete();
             } catch (Exception e) {
                 promise.fail(e);
@@ -147,7 +166,7 @@ public class OpenAiRoutes {
         }, false, ar -> {
             if (ar.failed()) {
                 log.error("Streaming generation failed", ar.cause());
-                if (!response.ended()) {
+                if (!response.ended() && !response.closed()) {
                     response.end();
                 }
             }

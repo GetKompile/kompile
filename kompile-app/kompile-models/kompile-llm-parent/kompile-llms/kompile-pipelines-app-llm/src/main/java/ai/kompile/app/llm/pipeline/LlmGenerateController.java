@@ -31,9 +31,11 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * Serving subprocess endpoint for synchronous text generation.
@@ -103,8 +105,10 @@ public class LlmGenerateController {
         }
 
         Integer maxTokens;
+        SameDiffLanguageModelImpl.SamplingOverrides overrides;
         try {
-            maxTokens = requestedMaxTokens(request.get("maxTokens"));
+            maxTokens = requestedMaxTokens(request.get("maxTokens"), effectiveMaxTokensCeiling());
+            overrides = parseSamplingOverrides(request);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.ok(errorResponse(e.getMessage()));
         }
@@ -115,14 +119,24 @@ public class LlmGenerateController {
         }
 
         long startMs = System.currentTimeMillis();
+        String requestId = optionalString(request, "requestId", "request_id");
         try {
-            String generatedText = maxTokens != null
-                    ? languageModel.generateResponse(prompt, List.of(), maxTokens)
-                    : languageModel.generateResponse(prompt, List.of());
+            String generatedText;
+            if (requestId != null || !overrides.isEmpty()) {
+                int budget = maxTokens != null ? maxTokens
+                        : Math.max(256, languageModel.getMaxOutputTokens());
+                generatedText = languageModel.generateResponse(
+                        prompt, List.of(), budget, overrides.isEmpty() ? null : overrides, requestId);
+            } else {
+                generatedText = maxTokens != null
+                        ? languageModel.generateResponse(prompt, List.of(), maxTokens)
+                        : languageModel.generateResponse(prompt, List.of());
+            }
             long totalTimeMs = System.currentTimeMillis() - startMs;
             logger.debug("POST /api/llm/generate: generated {} chars in {} ms",
                     generatedText.length(), totalTimeMs);
-            return ResponseEntity.ok(successResponse(generatedText, totalTimeMs));
+            return ResponseEntity.ok(successResponse(
+                    generatedText, totalTimeMs, languageModel.getLastGenerationMetrics()));
         } catch (Exception e) {
             logger.error("POST /api/llm/generate: generation failed for model '{}'",
                     languageModel.getLoadedModelId(), e);
@@ -131,17 +145,57 @@ public class LlmGenerateController {
     }
 
     /**
-     * Structured chat endpoint used by graph extraction. Messages and function schemas reach the
-     * SameDiff chat template unchanged, and the parsed native calls are returned as structured data.
+     * Structured chat endpoint used by graph extraction and local CLI chat. Messages and function
+     * schemas reach the SameDiff chat template unchanged, and the parsed native calls are returned
+     * as structured data.
      */
     @PostMapping("/chat")
     public ResponseEntity<Map<String, Object>> chat(@RequestBody Map<String, Object> request) {
+        return chatInternal(request, null);
+    }
+
+    /**
+     * Streaming structured chat helper driven by the serving subprocess HTTP adapter. Invokes
+     * {@code deltaConsumer} with each incrementally decoded text chunk as it is produced, then
+     * returns the same final structured response envelope as {@link #chat(Map)}.
+     */
+    public ResponseEntity<Map<String, Object>> chatStream(
+            Map<String, Object> request,
+            Consumer<String> deltaConsumer) {
+        return chatInternal(request, deltaConsumer);
+    }
+
+    /**
+     * Cooperatively cancel any active streaming/session generation on the loaded model, or a
+     * single stream when {@code requestId} is provided.
+     */
+    @PostMapping("/cancel")
+    public ResponseEntity<Map<String, Object>> cancel() {
+        return cancel((String) null);
+    }
+
+    public ResponseEntity<Map<String, Object>> cancel(String requestId) {
+        boolean hadActive = languageModel.cancelActiveGeneration(requestId);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("success", true);
+        body.put("cancelled", hadActive);
+        if (requestId != null && !requestId.isBlank()) {
+            body.put("requestId", requestId);
+        }
+        return ResponseEntity.ok(body);
+    }
+
+    private ResponseEntity<Map<String, Object>> chatInternal(
+            Map<String, Object> request,
+            Consumer<String> deltaConsumer) {
         if (request == null || request.get("request") == null) {
             return ResponseEntity.ok(structuredErrorResponse("request field is required"));
         }
         Integer maxTokens;
+        SameDiffLanguageModelImpl.SamplingOverrides overrides;
         try {
-            maxTokens = requestedMaxTokens(request.get("maxTokens"));
+            maxTokens = requestedMaxTokens(request.get("maxTokens"), effectiveMaxTokensCeiling());
+            overrides = parseSamplingOverrides(request);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.ok(structuredErrorResponse(e.getMessage()));
         }
@@ -153,11 +207,22 @@ public class LlmGenerateController {
                     "no model loaded; POST /api/llm/load first"));
         }
         long startMs = System.currentTimeMillis();
+        String requestId = optionalString(request, "requestId", "request_id");
         try {
             StructuredChatLanguageModel.Request chatRequest = MAPPER.convertValue(
                     request.get("request"), StructuredChatLanguageModel.Request.class);
-            StructuredChatLanguageModel.Response response =
-                    languageModel.generateChat(chatRequest, maxTokens);
+            StructuredChatLanguageModel.Response response;
+            if (deltaConsumer != null) {
+                response = languageModel.generateChatStreaming(
+                        chatRequest, maxTokens, overrides.isEmpty() ? null : overrides, requestId, deltaConsumer);
+            } else if (requestId != null || !overrides.isEmpty()) {
+                response = languageModel.generateChat(
+                        chatRequest, maxTokens, overrides.isEmpty() ? null : overrides, requestId);
+            } else {
+                response = languageModel.generateChat(chatRequest, maxTokens);
+            }
+            SameDiffLanguageModelImpl.LastGenerationMetrics metrics =
+                    languageModel.getLastGenerationMetrics();
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("rawText", response.rawText());
             body.put("content", response.content());
@@ -165,8 +230,16 @@ public class LlmGenerateController {
             body.put("outputBlocks", response.outputBlocks());
             body.put("toolCalls", response.toolCalls());
             body.put("parseErrors", response.parseErrors());
-            body.put("finishReason", "completed");
+            body.put("finishReason", metrics != null && metrics.finishReason() != null
+                    ? metrics.finishReason() : "completed");
             body.put("totalTimeMs", System.currentTimeMillis() - startMs);
+            if (metrics != null) {
+                body.put("promptTokens", metrics.promptTokens());
+                body.put("completionTokens", metrics.completionTokens());
+                body.put("totalTokens", metrics.totalTokens());
+                body.put("tokensPerSecond", metrics.tokensPerSecond());
+                body.put("firstTokenLatencyMs", metrics.firstTokenLatencyMs());
+            }
             if (request.get("correlation") != null) {
                 body.put("correlation", request.get("correlation"));
             }
@@ -194,7 +267,11 @@ public class LlmGenerateController {
 
     // ── helpers ───────────────────────────────────────────────────────────────
 
-    private static Integer requestedMaxTokens(Object rawMaxTokens) {
+    private int effectiveMaxTokensCeiling() {
+        return Math.max(MAX_REQUEST_MAX_TOKENS, languageModel.getMaxOutputTokens());
+    }
+
+    private static Integer requestedMaxTokens(Object rawMaxTokens, int safetyCeiling) {
         if (rawMaxTokens == null) {
             return null;
         }
@@ -213,18 +290,133 @@ public class LlmGenerateController {
         if (parsed.signum() <= 0) {
             throw new IllegalArgumentException("maxTokens must be a positive integer");
         }
-        BigInteger safetyLimit = BigInteger.valueOf(MAX_REQUEST_MAX_TOKENS);
-        return parsed.compareTo(safetyLimit) > 0 ? MAX_REQUEST_MAX_TOKENS : parsed.intValueExact();
+        int limit = Math.max(MAX_REQUEST_MAX_TOKENS, safetyCeiling);
+        BigInteger safetyLimit = BigInteger.valueOf(limit);
+        return parsed.compareTo(safetyLimit) > 0 ? limit : parsed.intValueExact();
     }
 
-    private static Map<String, Object> successResponse(String text, long totalTimeMs) {
+    static SameDiffLanguageModelImpl.SamplingOverrides parseSamplingOverrides(Map<String, Object> request) {
+        if (request == null || request.isEmpty()) {
+            return SameDiffLanguageModelImpl.SamplingOverrides.EMPTY;
+        }
+        Double temperature = optionalDouble(request, "temperature");
+        Integer topK = optionalInt(request, "topK", "top_k");
+        Double topP = optionalDouble(request, "topP", "top_p");
+        Double minP = optionalDouble(request, "minP", "min_p");
+        Double repetitionPenalty = optionalDouble(request, "repetitionPenalty", "repetition_penalty");
+        Double frequencyPenalty = optionalDouble(request, "frequencyPenalty", "frequency_penalty");
+        Double presencePenalty = optionalDouble(request, "presencePenalty", "presence_penalty");
+        Long seed = optionalLong(request, "seed");
+        Boolean doSample = optionalBoolean(request, "doSample", "do_sample");
+        List<String> stops = optionalStringList(request, "stopSequences", "stop");
+        return new SameDiffLanguageModelImpl.SamplingOverrides(
+                temperature, topK, topP, minP, repetitionPenalty, frequencyPenalty,
+                presencePenalty, seed, doSample, stops);
+    }
+
+    private static String optionalString(Map<String, Object> map, String... keys) {
+        if (map == null) {
+            return null;
+        }
+        for (String key : keys) {
+            Object raw = map.get(key);
+            if (raw != null) {
+                String s = String.valueOf(raw).trim();
+                if (!s.isEmpty()) {
+                    return s;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Double optionalDouble(Map<String, Object> map, String... keys) {
+        for (String key : keys) {
+            Object raw = map.get(key);
+            if (raw == null) continue;
+            if (raw instanceof Number n) return n.doubleValue();
+            try {
+                return Double.parseDouble(String.valueOf(raw).trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException(key + " must be a number");
+            }
+        }
+        return null;
+    }
+
+    private static Integer optionalInt(Map<String, Object> map, String... keys) {
+        for (String key : keys) {
+            Object raw = map.get(key);
+            if (raw == null) continue;
+            if (raw instanceof Number n) return n.intValue();
+            try {
+                return Integer.parseInt(String.valueOf(raw).trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException(key + " must be an integer");
+            }
+        }
+        return null;
+    }
+
+    private static Long optionalLong(Map<String, Object> map, String key) {
+        Object raw = map.get(key);
+        if (raw == null) return null;
+        if (raw instanceof Number n) return n.longValue();
+        try {
+            return Long.parseLong(String.valueOf(raw).trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(key + " must be an integer");
+        }
+    }
+
+    private static Boolean optionalBoolean(Map<String, Object> map, String... keys) {
+        for (String key : keys) {
+            Object raw = map.get(key);
+            if (raw == null) continue;
+            if (raw instanceof Boolean b) return b;
+            String s = String.valueOf(raw).trim();
+            if ("true".equalsIgnoreCase(s)) return Boolean.TRUE;
+            if ("false".equalsIgnoreCase(s)) return Boolean.FALSE;
+            throw new IllegalArgumentException(key + " must be a boolean");
+        }
+        return null;
+    }
+
+    private static List<String> optionalStringList(Map<String, Object> map, String... keys) {
+        for (String key : keys) {
+            Object raw = map.get(key);
+            if (raw == null) continue;
+            if (raw instanceof String s) {
+                return s.isEmpty() ? List.of() : List.of(s);
+            }
+            if (raw instanceof Iterable<?> items) {
+                List<String> out = new ArrayList<>();
+                for (Object item : items) {
+                    if (item != null) {
+                        String str = String.valueOf(item);
+                        if (!str.isEmpty()) out.add(str);
+                    }
+                }
+                return out;
+            }
+        }
+        return List.of();
+    }
+
+    private static Map<String, Object> successResponse(
+            String text,
+            long totalTimeMs,
+            SameDiffLanguageModelImpl.LastGenerationMetrics metrics) {
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("generatedText", text);
-        resp.put("finishReason", "completed");
+        resp.put("finishReason", metrics != null && metrics.finishReason() != null
+                ? metrics.finishReason() : "completed");
         resp.put("totalTimeMs", totalTimeMs);
-        resp.put("tokensPerSecond", 0.0);
-        resp.put("firstTokenLatencyMs", 0);
-        resp.put("totalTokens", 0);
+        resp.put("tokensPerSecond", metrics != null ? metrics.tokensPerSecond() : 0.0);
+        resp.put("firstTokenLatencyMs", metrics != null ? metrics.firstTokenLatencyMs() : 0L);
+        resp.put("promptTokens", metrics != null ? metrics.promptTokens() : 0);
+        resp.put("completionTokens", metrics != null ? metrics.completionTokens() : 0);
+        resp.put("totalTokens", metrics != null ? metrics.totalTokens() : 0);
         return resp;
     }
 

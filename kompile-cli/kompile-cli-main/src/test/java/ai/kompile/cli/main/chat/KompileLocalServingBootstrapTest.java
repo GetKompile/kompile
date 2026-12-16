@@ -182,6 +182,11 @@ class KompileLocalServingBootstrapTest {
             assertTrue(json.path("prefixCacheEnabled").isNull());
             assertTrue(json.path("prefixCacheMaxBytes").isNull());
             assertTrue(json.path("prefixCacheBlockSize").isNull());
+            assertTrue(json.path("maxStreams").isNull());
+            assertTrue(json.path("pagedKvBlockSize").isNull());
+            assertTrue(json.path("failClosedMemoryAdmission").isNull());
+            assertTrue(json.path("decodePipelineDepth").isNull());
+            assertTrue(json.path("pagedKvAttention").isNull());
             assertTrue(json.path("deviceMemoryLimitsBytes").isNull());
         } finally {
             Files.deleteIfExists(args);
@@ -213,6 +218,11 @@ class KompileLocalServingBootstrapTest {
                         Map.entry("prefixCacheEnabled", true),
                         Map.entry("prefixCacheMaxBytes", 268_435_456L),
                         Map.entry("prefixCacheBlockSize", 32),
+                        Map.entry("maxStreams", 4),
+                        Map.entry("pagedKvBlockSize", 64),
+                        Map.entry("failClosedMemoryAdmission", true),
+                        Map.entry("decodePipelineDepth", 2),
+                        Map.entry("pagedKvAttention", true),
                         Map.entry("deviceMemoryLimitsBytes", List.of(15_032_385_536L, 4_294_967_296L))));
         try {
             JsonNode json = JsonUtils.standardMapper().readTree(args.toFile());
@@ -227,6 +237,11 @@ class KompileLocalServingBootstrapTest {
             assertTrue(json.path("prefixCacheEnabled").asBoolean());
             assertEquals(268_435_456L, json.path("prefixCacheMaxBytes").asLong());
             assertEquals(32, json.path("prefixCacheBlockSize").asInt());
+            assertEquals(4, json.path("maxStreams").asInt());
+            assertEquals(64, json.path("pagedKvBlockSize").asInt());
+            assertTrue(json.path("failClosedMemoryAdmission").asBoolean());
+            assertEquals(2, json.path("decodePipelineDepth").asInt());
+            assertTrue(json.path("pagedKvAttention").asBoolean());
             assertEquals(2, json.path("deviceMemoryLimitsBytes").size());
             assertEquals(15_032_385_536L, json.path("deviceMemoryLimitsBytes").get(0).longValue());
             assertEquals(4_294_967_296L, json.path("deviceMemoryLimitsBytes").get(1).longValue());

@@ -5,32 +5,96 @@ import ai.kompile.serving.openai.dto.ChatCompletionResponse;
 import ai.kompile.serving.openai.dto.ChatCompletionChunk;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
+import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /**
- * Bridges between OpenAI-compatible request/response DTOs and the DL4J GenerationPipeline API.
+ * Bridges between OpenAI-compatible request/response DTOs and the DL4J GenerationPipeline /
+ * ContinuousBatchEngine APIs.
  */
-public class ModelBridge {
+public class ModelBridge implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(ModelBridge.class);
+
+    private static final class PendingBatchRequest {
+        final String prompt;
+        final int maxTokens;
+        final SamplingConfig sampling;
+        final Consumer<String> deltaCallback;
+        final AtomicBoolean clientCancelled;
+        final CompletableFuture<GenerationResult> future = new CompletableFuture<>();
+        volatile int engineRequestId = -1;
+
+        PendingBatchRequest(
+                String prompt,
+                int maxTokens,
+                SamplingConfig sampling,
+                Consumer<String> deltaCallback,
+                AtomicBoolean clientCancelled) {
+            this.prompt = prompt;
+            this.maxTokens = maxTokens;
+            this.sampling = sampling;
+            this.deltaCallback = deltaCallback;
+            this.clientCancelled = clientCancelled;
+        }
+    }
 
     private final GenerationPipeline pipeline;
     private final ChatTemplate chatTemplate;
     private final String modelId;
+    private final ContinuousBatchEngine batchEngine;
+    private final Tokenizer tokenizer;
+    private final Object singleStreamLock = new Object();
+    private final ConcurrentLinkedQueue<PendingBatchRequest> pendingBatchQueue = new ConcurrentLinkedQueue<>();
+    private final ReentrantLock wakeLock = new ReentrantLock();
+    private final Condition wakeCondition = wakeLock.newCondition();
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicInteger nextExpectedRequestId = new AtomicInteger(1);
+    private final Thread batchLoopThread;
 
     public ModelBridge(GenerationPipeline pipeline, ChatTemplate chatTemplate, String modelId) {
+        this(pipeline, chatTemplate, modelId, null, null);
+    }
+
+    public ModelBridge(
+            GenerationPipeline pipeline,
+            ChatTemplate chatTemplate,
+            String modelId,
+            ContinuousBatchEngine batchEngine,
+            Tokenizer tokenizer) {
         this.pipeline = pipeline;
         this.chatTemplate = chatTemplate;
         this.modelId = modelId;
+        this.batchEngine = batchEngine;
+        this.tokenizer = tokenizer;
+        if (batchEngine != null) {
+            this.batchLoopThread = new Thread(this::runBatchLoop, "kompile-openai-continuous-batch");
+            this.batchLoopThread.setDaemon(true);
+            this.batchLoopThread.start();
+        } else {
+            this.batchLoopThread = null;
+        }
     }
 
     /**
@@ -90,8 +154,10 @@ public class ModelBridge {
 
     /**
      * Performs non-streaming generation and returns an OpenAI-compatible response.
+     * Runs concurrently through {@link ContinuousBatchEngine} when configured; otherwise
+     * serializes onto the single-stream {@link GenerationPipeline}.
      */
-    public synchronized ChatCompletionResponse generate(
+    public ChatCompletionResponse generate(
             ChatCompletionRequest request,
             SamplingConfig defaults) {
         String prompt = buildPrompt(request.getMessages());
@@ -100,19 +166,38 @@ public class ModelBridge {
         log.debug("Generating with prompt length={}, maxTokens={}", prompt.length(), maxTokens);
 
         SamplingConfig requestSampling = buildSamplingConfig(request, defaults);
-        GenerationResult result = pipeline.generate(prompt, maxTokens, requestSampling);
-
-        return toResponse(result, request.getModel());
+        if (batchEngine != null) {
+            GenerationResult result = submitToBatchEngine(
+                    prompt, maxTokens, requestSampling, null, new AtomicBoolean(false));
+            return toResponse(result, request.getModel());
+        }
+        synchronized (singleStreamLock) {
+            GenerationResult result = pipeline.generate(prompt, maxTokens, requestSampling);
+            return toResponse(result, request.getModel());
+        }
     }
 
     /**
      * Performs streaming generation, calling the chunk callback for each token.
      */
-    public synchronized void generateStreaming(
+    public void generateStreaming(
             ChatCompletionRequest request,
             SamplingConfig defaults,
             Consumer<ChatCompletionChunk> chunkCallback,
             Runnable doneCallback) {
+        generateStreaming(request, defaults, chunkCallback, doneCallback, new AtomicBoolean(false));
+    }
+
+    /**
+     * Performs streaming generation with independent per-stream cancellation when the client disconnects.
+     */
+    public void generateStreaming(
+            ChatCompletionRequest request,
+            SamplingConfig defaults,
+            Consumer<ChatCompletionChunk> chunkCallback,
+            Runnable doneCallback,
+            AtomicBoolean clientCancelled) {
+        AtomicBoolean cancelFlag = clientCancelled != null ? clientCancelled : new AtomicBoolean(false);
         String prompt = buildPrompt(request.getMessages());
         int maxTokens = request.getMaxTokens() != null ? request.getMaxTokens() : defaults.getMaxNewTokens();
         String completionId = "chatcmpl-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
@@ -135,49 +220,67 @@ public class ModelBridge {
                 .build();
         chunkCallback.accept(roleChunk);
 
-        // Streaming currently decodes post-hoc inside GenerationPipeline. Apply the
-        // request sampling config for that call, then restore defaults before releasing
-        // the bridge monitor so no request can observe another request's decode options.
         SamplingConfig requestSampling = buildSamplingConfig(request, defaults);
-        SamplingConfig previousSampling = pipeline.getSamplingConfig();
-        pipeline.setSamplingConfig(requestSampling);
-        try {
-            pipeline.generateStream(prompt, maxTokens, token -> {
-                ChatCompletionChunk chunk = ChatCompletionChunk.builder()
-                        .id(completionId)
-                        .object("chat.completion.chunk")
-                        .created(created)
-                        .model(model)
-                        .choices(Collections.singletonList(
-                                ChatCompletionChunk.Choice.builder()
-                                        .index(0)
-                                        .delta(ChatCompletionChunk.Delta.builder()
-                                                .content(token)
-                                                .build())
-                                        .build()))
-                        .build();
-                chunkCallback.accept(chunk);
-            });
-        } finally {
-            pipeline.setSamplingConfig(previousSampling);
+        Consumer<String> emitTokenChunk = token -> {
+            if (cancelFlag.get()) {
+                return;
+            }
+            ChatCompletionChunk chunk = ChatCompletionChunk.builder()
+                    .id(completionId)
+                    .object("chat.completion.chunk")
+                    .created(created)
+                    .model(model)
+                    .choices(Collections.singletonList(
+                            ChatCompletionChunk.Choice.builder()
+                                    .index(0)
+                                    .delta(ChatCompletionChunk.Delta.builder()
+                                            .content(token)
+                                            .build())
+                                    .build()))
+                    .build();
+            chunkCallback.accept(chunk);
+        };
+
+        String finishReason = "stop";
+        if (batchEngine != null) {
+            GenerationResult result = submitToBatchEngine(
+                    prompt, maxTokens, requestSampling, emitTokenChunk, cancelFlag);
+            finishReason = mapFinishReason(result.getFinishReason());
+        } else {
+            synchronized (singleStreamLock) {
+                SamplingConfig previousSampling = pipeline.getSamplingConfig();
+                pipeline.setSamplingConfig(requestSampling);
+                try {
+                    pipeline.generateStream(prompt, maxTokens, token -> {
+                        if (cancelFlag.get()) {
+                            pipeline.cancelActiveGeneration();
+                            return;
+                        }
+                        emitTokenChunk.accept(token);
+                    });
+                } finally {
+                    pipeline.setSamplingConfig(previousSampling);
+                }
+            }
         }
 
-        // Send final chunk with finish_reason
-        ChatCompletionChunk finalChunk = ChatCompletionChunk.builder()
-                .id(completionId)
-                .object("chat.completion.chunk")
-                .created(created)
-                .model(model)
-                .choices(Collections.singletonList(
-                        ChatCompletionChunk.Choice.builder()
-                                .index(0)
-                                .delta(ChatCompletionChunk.Delta.builder().build())
-                                .finishReason("stop")
-                                .build()))
-                .build();
-        chunkCallback.accept(finalChunk);
-
-        doneCallback.run();
+        if (!cancelFlag.get()) {
+            // Send final chunk with finish_reason
+            ChatCompletionChunk finalChunk = ChatCompletionChunk.builder()
+                    .id(completionId)
+                    .object("chat.completion.chunk")
+                    .created(created)
+                    .model(model)
+                    .choices(Collections.singletonList(
+                            ChatCompletionChunk.Choice.builder()
+                                    .index(0)
+                                    .delta(ChatCompletionChunk.Delta.builder().build())
+                                    .finishReason(finishReason)
+                                    .build()))
+                    .build();
+            chunkCallback.accept(finalChunk);
+            doneCallback.run();
+        }
     }
 
     /**
@@ -231,5 +334,202 @@ public class ModelBridge {
 
     public String getModelId() {
         return modelId;
+    }
+
+    /** Health & telemetry payload for GET /health. */
+    public Map<String, Object> getHealthStatus() {
+        Map<String, Object> status = new LinkedHashMap<>();
+        status.put("status", "ok");
+        status.put("modelId", modelId);
+        status.put("continuousBatching", batchEngine != null);
+        AutoFitAdmissionPlanner.AdmissionReceipt receipt = batchEngine != null
+                ? batchEngine.getAdmissionReceipt()
+                : (pipeline != null ? pipeline.getAdmissionReceipt() : null);
+        if (receipt != null) {
+            Map<String, Object> receiptMap = new LinkedHashMap<>();
+            receiptMap.put("admitted", receipt.isAdmitted());
+            if (receipt.getRefusalReason() != null && !receipt.getRefusalReason().isBlank()) {
+                receiptMap.put("refusalReason", receipt.getRefusalReason());
+            }
+            receiptMap.put("contextTokens", receipt.getContextTokens());
+            receiptMap.put("parallelStreams", receipt.getParallelStreams());
+            receiptMap.put("totalRequiredBytes", receipt.getTotalRequiredBytes());
+            receiptMap.put("availableDeviceBytes", receipt.getAvailableDeviceBytes());
+            receiptMap.put("headroomBytes", receipt.getHeadroomBytes());
+            status.put("admissionReceipt", receiptMap);
+        }
+        if (batchEngine != null) {
+            ContinuousBatchEngine.EngineStats stats = batchEngine.getStats();
+            Map<String, Object> batchStats = new LinkedHashMap<>();
+            batchStats.put("maxStreams", batchEngine.getConfig().getMaxStreams());
+            batchStats.put("activeStreams", batchEngine.getScheduler().getActiveCount());
+            batchStats.put("queuedStreams", batchEngine.getScheduler().getWaitingCount() + pendingBatchQueue.size());
+            batchStats.put("requestsSubmitted", stats.getRequestsSubmitted());
+            batchStats.put("requestsCompleted", stats.getRequestsCompleted());
+            batchStats.put("requestsCancelled", stats.getRequestsCancelled());
+            batchStats.put("averageDecodeBatchSize", stats.averageDecodeBatchSize());
+            batchStats.put("prefixBlocksShared", stats.getPrefixBlocksShared());
+            batchStats.put("prefixTokensSkipped", stats.getPrefixTokensSkipped());
+            status.put("batchStats", batchStats);
+        }
+        return status;
+    }
+
+    private GenerationResult submitToBatchEngine(
+            String prompt,
+            int maxTokens,
+            SamplingConfig sampling,
+            Consumer<String> deltaCallback,
+            AtomicBoolean clientCancelled) {
+        if (closed.get()) {
+            throw new IllegalStateException("ModelBridge is closed");
+        }
+        PendingBatchRequest pending = new PendingBatchRequest(
+                prompt, maxTokens, sampling, deltaCallback, clientCancelled);
+        pendingBatchQueue.add(pending);
+        signalBatchLoop();
+        try {
+            return pending.future.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            cancelPendingRequest(pending);
+            throw new IllegalStateException("Interrupted waiting for batched generation", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new IllegalStateException("Batched generation failed", cause);
+        }
+    }
+
+    private void cancelPendingRequest(PendingBatchRequest pending) {
+        pending.clientCancelled.set(true);
+        int reqId = pending.engineRequestId;
+        if (reqId > 0 && batchEngine != null) {
+            batchEngine.cancel(reqId);
+            signalBatchLoop();
+        }
+    }
+
+    private void runBatchLoop() {
+        List<PendingBatchRequest> inFlight = new ArrayList<>();
+        while (!closed.get()) {
+            wakeLock.lock();
+            try {
+                while (!closed.get() && pendingBatchQueue.isEmpty() && !batchEngine.getScheduler().hasWork()) {
+                    wakeCondition.awaitUninterruptibly();
+                }
+            } finally {
+                wakeLock.unlock();
+            }
+            if (closed.get()) {
+                break;
+            }
+            try {
+                while (!closed.get()) {
+                    PendingBatchRequest pending;
+                    while ((pending = pendingBatchQueue.poll()) != null) {
+                        if (pending.clientCancelled.get()) {
+                            pending.future.complete(GenerationResult.builder()
+                                    .text("")
+                                    .finishReason(GenerationResult.FinishReason.CANCELLED)
+                                    .build());
+                            continue;
+                        }
+                        int reqId = nextExpectedRequestId.getAndIncrement();
+                        pending.engineRequestId = reqId;
+                        Consumer<Integer> tokenConsumer = buildTokenDeltaConsumer(pending);
+                        inFlight.add(pending);
+                        PendingBatchRequest ref = pending;
+                        CompletableFuture<GenerationResult> engineFuture = batchEngine.submit(
+                                pending.prompt, pending.maxTokens, pending.sampling, tokenConsumer);
+                        engineFuture.whenComplete((res, err) -> {
+                            if (err != null) {
+                                ref.future.completeExceptionally(err);
+                            } else {
+                                ref.future.complete(res);
+                            }
+                        });
+                    }
+                    inFlight.removeIf(req -> {
+                        if (req.future.isDone()) {
+                            return true;
+                        }
+                        if (req.clientCancelled.get() && req.engineRequestId > 0) {
+                            batchEngine.cancel(req.engineRequestId);
+                        }
+                        return false;
+                    });
+                    if (!batchEngine.getScheduler().hasWork()) {
+                        break;
+                    }
+                    batchEngine.step();
+                }
+            } catch (Throwable t) {
+                log.error("ContinuousBatchEngine loop failure", t);
+                for (PendingBatchRequest req : inFlight) {
+                    req.future.completeExceptionally(t);
+                }
+                inFlight.clear();
+            }
+        }
+    }
+
+    private Consumer<Integer> buildTokenDeltaConsumer(PendingBatchRequest req) {
+        if (req.deltaCallback == null || tokenizer == null) {
+            return null;
+        }
+        List<Integer> emitted = new ArrayList<>();
+        String[] prevText = new String[]{""};
+        return tokenId -> {
+            if (req.clientCancelled.get()) {
+                if (req.engineRequestId > 0) {
+                    batchEngine.cancel(req.engineRequestId);
+                }
+                return;
+            }
+            emitted.add(tokenId);
+            int[] ids = new int[emitted.size()];
+            for (int i = 0; i < ids.length; i++) {
+                ids[i] = emitted.get(i);
+            }
+            String decoded = tokenizer.decode(ids, true);
+            if (decoded != null && decoded.length() > prevText[0].length()
+                    && decoded.startsWith(prevText[0])) {
+                String delta = decoded.substring(prevText[0].length());
+                prevText[0] = decoded;
+                if (!delta.isEmpty()) {
+                    req.deltaCallback.accept(delta);
+                }
+            }
+        };
+    }
+
+    private void signalBatchLoop() {
+        wakeLock.lock();
+        try {
+            wakeCondition.signalAll();
+        } finally {
+            wakeLock.unlock();
+        }
+    }
+
+    @Override
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        signalBatchLoop();
+        if (batchLoopThread != null) {
+            try {
+                batchLoopThread.join(5_000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (batchEngine != null) {
+            batchEngine.close();
+        }
     }
 }
