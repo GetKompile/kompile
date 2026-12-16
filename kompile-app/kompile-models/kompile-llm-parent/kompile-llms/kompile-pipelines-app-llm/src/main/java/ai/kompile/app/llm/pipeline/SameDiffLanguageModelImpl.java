@@ -34,8 +34,10 @@ import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationRuntimeBudget;
+import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
+import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
@@ -224,6 +226,20 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             int maxNewTokens,
             SamplingOverrides overrides,
             String requestId) {
+        return generateResponse(userQuery, context, maxNewTokens, overrides, requestId, BatchRequestOptions.DEFAULT);
+    }
+
+    /**
+     * Generate with request-scoped output budget, sampling overrides, requestId, and real-time
+     * {@link BatchRequestOptions} (priority, deadline, LoRA adapterId, stop sequences, constraint).
+     */
+    public String generateResponse(
+            String userQuery,
+            List<String> context,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            String requestId,
+            BatchRequestOptions batchOptions) {
         if (maxNewTokens <= 0) {
             throw new IllegalArgumentException("maxNewTokens must be positive");
         }
@@ -232,7 +248,8 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         if (current.backend instanceof GenerationPipelineBackend pb && pb.hasContinuousBatchDriver()) {
             this.inflightGenerationCount.incrementAndGet();
             try {
-                String generated = pb.generateConcurrent(requestId, prompt, maxNewTokens, overrides, null);
+                String generated = pb.generateConcurrent(
+                        requestId, prompt, maxNewTokens, overrides, batchOptions, null);
                 if (generated != null && !generated.isBlank()) {
                     return generated;
                 }
@@ -306,7 +323,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             StructuredChatLanguageModel.Request request,
             int maxNewTokens,
             SamplingOverrides overrides) {
-        return generateChatInternal(request, maxNewTokens, overrides, null, null);
+        return generateChatInternal(request, maxNewTokens, overrides, null, BatchRequestOptions.DEFAULT, null);
     }
 
     /**
@@ -317,7 +334,16 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             int maxNewTokens,
             SamplingOverrides overrides,
             String requestId) {
-        return generateChatInternal(request, maxNewTokens, overrides, requestId, null);
+        return generateChatInternal(request, maxNewTokens, overrides, requestId, BatchRequestOptions.DEFAULT, null);
+    }
+
+    public StructuredChatLanguageModel.Response generateChat(
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            String requestId,
+            BatchRequestOptions batchOptions) {
+        return generateChatInternal(request, maxNewTokens, overrides, requestId, batchOptions, null);
     }
 
     /**
@@ -331,7 +357,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             int maxNewTokens,
             SamplingOverrides overrides,
             Consumer<String> deltaCallback) {
-        return generateChatInternal(request, maxNewTokens, overrides, null, deltaCallback);
+        return generateChatInternal(request, maxNewTokens, overrides, null, BatchRequestOptions.DEFAULT, deltaCallback);
     }
 
     /**
@@ -344,7 +370,21 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             SamplingOverrides overrides,
             String requestId,
             Consumer<String> deltaCallback) {
-        return generateChatInternal(request, maxNewTokens, overrides, requestId, deltaCallback);
+        return generateChatInternal(request, maxNewTokens, overrides, requestId, BatchRequestOptions.DEFAULT, deltaCallback);
+    }
+
+    /**
+     * Structured chat streaming with requestId and full {@link BatchRequestOptions}
+     * (priority, deadline, LoRA adapterId, streaming stop holdback, and grammar constraint).
+     */
+    public StructuredChatLanguageModel.Response generateChatStreaming(
+            StructuredChatLanguageModel.Request request,
+            int maxNewTokens,
+            SamplingOverrides overrides,
+            String requestId,
+            BatchRequestOptions batchOptions,
+            Consumer<String> deltaCallback) {
+        return generateChatInternal(request, maxNewTokens, overrides, requestId, batchOptions, deltaCallback);
     }
 
     /**
@@ -378,6 +418,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             int maxNewTokens,
             SamplingOverrides overrides,
             String requestId,
+            BatchRequestOptions batchOptions,
             Consumer<String> deltaCallback) {
         Objects.requireNonNull(request, "request");
         if (maxNewTokens <= 0) {
@@ -389,7 +430,8 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 && pb.hasContinuousBatchDriver()) {
             this.inflightGenerationCount.incrementAndGet();
             try {
-                return generateTextChatConcurrent(snapshot, pb, request, maxNewTokens, overrides, requestId, deltaCallback);
+                return generateTextChatConcurrent(
+                        snapshot, pb, request, maxNewTokens, overrides, requestId, batchOptions, deltaCallback);
             } catch (RuntimeException | Error failure) {
                 throw failure;
             } catch (Exception failure) {
@@ -398,13 +440,34 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 this.inflightGenerationCount.decrementAndGet();
             }
         }
-        return executeModelOperation(() -> {
+        // Apply sliding stop-sequence holdback on single-stream SSE callbacks too so partial stops never leak.
+        Consumer<String> effectiveDeltaCallback = deltaCallback;
+        StreamingStopFilter singleStreamStopFilter = null;
+        if (deltaCallback != null && overrides != null && overrides.hasStopSequences()) {
+            singleStreamStopFilter = new StreamingStopFilter(overrides.stopSequences());
+            StreamingStopFilter filterRef = singleStreamStopFilter;
+            effectiveDeltaCallback = delta -> {
+                if (filterRef.isStopped()) {
+                    return;
+                }
+                String safe = filterRef.push(delta);
+                if (!safe.isEmpty()) {
+                    deltaCallback.accept(safe);
+                }
+                if (filterRef.isStopped()) {
+                    cancelActiveGeneration();
+                }
+            };
+        }
+        Consumer<String> finalDeltaCallback = effectiveDeltaCallback;
+        StreamingStopFilter finalStopFilter = singleStreamStopFilter;
+        StructuredChatLanguageModel.Response result = executeModelOperation(() -> {
             LoadedModel current = requireLoadedModel();
             if (current.backend instanceof VisionLanguageBackend vision) {
                 StructuredChatLanguageModel.Response response =
                         generateVisionChat(current, vision, request, maxNewTokens);
-                if (deltaCallback != null && !response.content().isEmpty()) {
-                    deltaCallback.accept(response.content());
+                if (finalDeltaCallback != null && !response.content().isEmpty()) {
+                    finalDeltaCallback.accept(response.content());
                 }
                 return response;
             }
@@ -415,8 +478,15 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 + " tokenizer.json in one directory, e.g. SmolVLM) or switch to a"
                                 + " vision-capable provider (/model). Images are rejected, not dropped.");
             }
-            return generateTextChat(current, request, maxNewTokens, overrides, deltaCallback);
+            return generateTextChat(current, request, maxNewTokens, overrides, finalDeltaCallback);
         });
+        if (finalStopFilter != null && deltaCallback != null && !finalStopFilter.isStopped()) {
+            String tail = finalStopFilter.flush();
+            if (!tail.isEmpty()) {
+                deltaCallback.accept(tail);
+            }
+        }
+        return result;
     }
 
     private StructuredChatLanguageModel.Response generateTextChatConcurrent(
@@ -426,10 +496,11 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             int maxNewTokens,
             SamplingOverrides overrides,
             String requestId,
+            BatchRequestOptions batchOptions,
             Consumer<String> deltaCallback) throws Exception {
         ChatTemplate.Request nativeRequest = toNativeChatRequest(request);
         ChatGenerationResult result = pb.generateChatConcurrent(
-                requestId, nativeRequest, maxNewTokens, overrides, deltaCallback);
+                requestId, nativeRequest, maxNewTokens, overrides, batchOptions, deltaCallback);
         return toStructuredChatResponse(result, overrides);
     }
 
@@ -1309,6 +1380,18 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 && pipelineBackend.hasContinuousBatchDriver();
     }
 
+    /** Prometheus exposition metrics for GET /metrics. */
+    public String getPrometheusMetrics() {
+        LoadedModel current = this.loaded;
+        if (current != null && current.backend instanceof GenerationPipelineBackend pb && pb.hasContinuousBatchDriver()) {
+            return pb.prometheusMetrics(current.modelId);
+        }
+        String label = (current != null && current.modelId != null ? current.modelId : "none").replace("\"", "\\\"");
+        return "# HELP kompile_llm_active_streams Currently active generation streams\n"
+                + "# TYPE kompile_llm_active_streams gauge\n"
+                + "kompile_llm_active_streams{model=\"" + label + "\"} " + this.inflightGenerationCount.get() + "\n";
+    }
+
     /** Configured pipelined decode feedback depth (1 = synchronous, > 1 = pipelined). */
     public int getDecodePipelineDepth() {
         LoadedModel current = this.loaded;
@@ -1917,7 +2000,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             modelId);
                 }
                 ContinuousBatchDriver continuousBatchDriver = null;
-                if (maxStreams > 1 && pagedKvAttention) {
+                if (maxStreams > 1) {
                     int batchContextLen = effectiveMaxKv > 0
                             ? effectiveMaxKv
                             : (declaredContextHint > 0 ? Math.min(declaredContextHint, 8192) : 4096);
@@ -1925,17 +2008,36 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             ? pagedKvBlockSize
                             : (prefixCache.blockSize() > 0 ? prefixCache.blockSize() : 64);
                     int batchPrefillChunk = effectivePrefillChunk > 0 ? effectivePrefillChunk : 512;
+                    int maxQueueDepth = Math.max(0, intOpt(opts, "maxQueueDepth",
+                            Integer.getInteger("kompile.local.serving.maxQueueDepth", 0)));
+                    boolean enableNgramSpeculation = booleanOpt(opts, "enableNgramSpeculation",
+                            Boolean.getBoolean("kompile.local.serving.speculativeNgram"));
+                    int speculativeNgramSize = Math.max(1, intOpt(opts, "speculativeNgramSize", 3));
+                    int speculativeDraftTokens = Math.max(1, intOpt(opts, "speculativeDraftTokens", 4));
+                    boolean enableKvPreemption = booleanOpt(opts, "enableKvPreemption", true);
+                    boolean enablePersistentPrefixCache = booleanOpt(opts, "enablePersistentPrefixCache", true);
                     ContinuousBatchConfig batchConfig = ContinuousBatchConfig.builder()
                             .maxStreams(maxStreams)
                             .maxContextLength(batchContextLen)
                             .blockSize(batchBlockSize)
                             .prefillChunkSize(batchPrefillChunk)
+                            .maxQueueDepth(maxQueueDepth)
                             .decodePipelineDepth(decodePipelineDepth)
                             .enablePrefixSharing(prefixCache.enabled() || kvCacheStrategy == KvCacheStrategy.PAGED)
+                            .enablePersistentPrefixCache(enablePersistentPrefixCache)
+                            .enableKvPreemption(enableKvPreemption)
+                            .enableNgramSpeculation(enableNgramSpeculation)
+                            .speculativeNgramSize(speculativeNgramSize)
+                            .speculativeDraftTokens(speculativeDraftTokens)
                             .failClosedMemoryAdmission(failClosedMemoryAdmission)
                             .build();
-                    ContinuousBatchEngine batchEngine = ContinuousBatchDriver.tryCreatePagedEngine(
-                            pipeline, capturedGgmlMetadata.get(), batchConfig, batchBlockSize);
+                    ContinuousBatchEngine batchEngine = pagedKvAttention
+                            ? ContinuousBatchDriver.tryCreatePagedEngine(
+                                    pipeline, capturedGgmlMetadata.get(), batchConfig, batchBlockSize)
+                            : null;
+                    if (batchEngine == null) {
+                        batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);
+                    }
                     if (batchEngine != null) {
                         continuousBatchDriver = new ContinuousBatchDriver(
                                 batchEngine,
@@ -1944,9 +2046,11 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 SameDiffLanguageModelImpl::trimGpuMemoryPoolsAfterOperation,
                                 "kompile-continuous-batch-" + modelId);
                         logger.info("Continuous batching ENABLED for '{}': maxStreams={}, maxContext={}, "
-                                        + "blockSize={}, prefillChunk={}, prefixSharing={}, decodePipelineDepth={}",
-                                modelId, maxStreams, batchContextLen, batchBlockSize,
-                                batchPrefillChunk, batchConfig.isEnablePrefixSharing(), decodePipelineDepth);
+                                        + "blockSize={}, prefillChunk={}, maxQueueDepth={}, prefixSharing={}, "
+                                        + "persistentPrefix={}, ngramSpeculation={}, decodePipelineDepth={}",
+                                modelId, maxStreams, batchContextLen, batchBlockSize, batchPrefillChunk,
+                                maxQueueDepth, batchConfig.isEnablePrefixSharing(), enablePersistentPrefixCache,
+                                enableNgramSpeculation, decodePipelineDepth);
                     }
                 }
                 return new GenerationPipelineBackend(
@@ -2643,19 +2747,25 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             return continuousBatchDriver != null && continuousBatchDriver.cancel(requestId);
         }
 
+        String prometheusMetrics(String modelId) {
+            return continuousBatchDriver != null ? continuousBatchDriver.toPrometheusMetrics(modelId) : "";
+        }
+
         String generateConcurrent(
                 String requestId,
                 String prompt,
                 int requestedMaxNewTokens,
                 SamplingOverrides overrides,
+                BatchRequestOptions batchOptions,
                 Consumer<String> deltaCallback) throws Exception {
             requireOpen();
             SamplingConfig baseSampling = pipeline.getSamplingConfig();
             SamplingConfig effectiveSampling = overrides != null && overrides.hasSamplingOverrides()
                     ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
                     : baseSampling;
+            BatchRequestOptions effectiveOpts = mergeStopSequences(batchOptions, overrides);
             ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submit(
-                    requestId, prompt, requestedMaxNewTokens, effectiveSampling, deltaCallback);
+                    requestId, prompt, requestedMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
             GenerationResult result = submission.future().get();
             validateGenerationResult(result);
             this.lastMetrics = LastGenerationMetrics.from(result);
@@ -2671,6 +2781,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 ChatTemplate.Request request,
                 int requestedMaxNewTokens,
                 SamplingOverrides overrides,
+                BatchRequestOptions batchOptions,
                 Consumer<String> deltaCallback) throws Exception {
             requireOpen();
             SamplingConfig baseSampling = thinkingEnabled(request, thinkingControls.defaultThinkingEnabled())
@@ -2678,14 +2789,25 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             SamplingConfig effectiveSampling = overrides != null && overrides.hasSamplingOverrides()
                     ? overrides.applyTo(baseSampling, requestedMaxNewTokens)
                     : baseSampling;
+            BatchRequestOptions effectiveOpts = mergeStopSequences(batchOptions, overrides);
             String prompt = tokenizer.applyChatTemplate(request, chatTemplate);
             ContinuousBatchDriver.BatchSubmission submission = continuousBatchDriver.submit(
-                    requestId, prompt, requestedMaxNewTokens, effectiveSampling, deltaCallback);
+                    requestId, prompt, requestedMaxNewTokens, effectiveSampling, effectiveOpts, deltaCallback);
             GenerationResult result = submission.future().get();
             validateGenerationResult(result);
             this.lastMetrics = LastGenerationMetrics.from(result);
             String rawText = result.getText() == null ? "" : result.getText();
             return pipeline.parseChatOutput(request, rawText);
+        }
+
+        private static BatchRequestOptions mergeStopSequences(
+                BatchRequestOptions base, SamplingOverrides overrides) {
+            BatchRequestOptions effective = base != null ? base : BatchRequestOptions.DEFAULT;
+            if (overrides != null && overrides.hasStopSequences()
+                    && (effective.getStopSequences() == null || effective.getStopSequences().isEmpty())) {
+                return effective.toBuilder().stopSequences(overrides.stopSequences()).build();
+            }
+            return effective;
         }
 
         @Override

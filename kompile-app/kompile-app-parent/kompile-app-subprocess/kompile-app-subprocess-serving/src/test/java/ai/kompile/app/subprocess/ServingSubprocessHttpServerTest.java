@@ -20,7 +20,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -219,6 +221,67 @@ class ServingSubprocessHttpServerTest {
         // hundred values before the capped output stream sees a flush. It must
         // still stop far short of walking the million-item source.
         assertEquals(true, valuesSerialized.get() < 10_000);
+    }
+
+    @Test
+    void streamsSseDeltasAndSupportsCancelEndpoint() throws Exception {
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        RecordingApi api = new RecordingApi() {
+            @Override
+            public ResponseEntity<Map<String, Object>> chatStream(
+                    Map<String, Object> request, Consumer<String> deltaConsumer) {
+                deltaConsumer.accept("Hel");
+                deltaConsumer.accept("lo!");
+                return ResponseEntity.ok(Map.of(
+                        "rawText", "Hello!",
+                        "content", "Hello!",
+                        "finishReason", "completed",
+                        "promptTokens", 12,
+                        "completionTokens", 2,
+                        "totalTokens", 14));
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> cancel() {
+                cancelled.set(true);
+                return ResponseEntity.ok(Map.of("cancelled", true));
+            }
+        };
+        start(api, 1024 * 1024, 65536);
+
+        HttpResponse<String> streamResp = request(
+                "POST",
+                "/api/llm/chat/stream",
+                "{\"request\":{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]},\"maxTokens\":16}");
+        assertEquals(200, streamResp.statusCode());
+        assertTrue(streamResp.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream"));
+        String body = streamResp.body();
+        assertTrue(body.contains("event: delta\ndata: {\"text\":\"Hel\"}"), body);
+        assertTrue(body.contains("event: delta\ndata: {\"text\":\"lo!\"}"), body);
+        assertTrue(body.contains("event: done\ndata: "), body);
+        assertTrue(body.contains("\"completionTokens\":2"), body);
+
+        HttpResponse<String> cancelResp = request("POST", "/api/llm/cancel", "");
+        assertEquals(200, cancelResp.statusCode());
+        assertTrue(cancelled.get());
+        assertEquals(true, objectMapper.readTree(cancelResp.body()).path("cancelled").asBoolean());
+    }
+
+    @Test
+    void metricsEndpointReturnsPrometheusTextFormat() throws Exception {
+        RecordingApi api = new RecordingApi() {
+            @Override
+            public String metrics() {
+                return "# TYPE kompile_llm_kv_pool_utilization gauge\n"
+                        + "kompile_llm_kv_pool_utilization{model=\"m1\"} 0.2500\n";
+            }
+        };
+        start(api, 1024L * 1024L, 1024L * 1024L);
+
+        HttpResponse<String> resp = request("GET", "/metrics", null, null);
+        assertEquals(200, resp.statusCode());
+        assertTrue(resp.headers().firstValue("Content-Type").orElse("").contains("text/plain"));
+        assertTrue(resp.body().contains("kompile_llm_kv_pool_utilization{model=\"m1\"} 0.2500"), resp.body());
     }
 
     private void start(

@@ -75,6 +75,7 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
     private static final String CANCEL_PATH = "/api/llm/cancel";
     private static final String UNLOAD_PATH = "/api/llm/unload";
     private static final String HEALTH_PATH = "/health";
+    private static final String METRICS_PATH = "/metrics";
     private static final Set<String> HOP_BY_HOP_HEADERS = Set.of(
             "connection", "content-length", "keep-alive", "proxy-authenticate",
             "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade");
@@ -208,6 +209,9 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         httpServer.createContext(HEALTH_PATH, exchange -> adapter.handle(
                 exchange, HEALTH_PATH, "GET", Operation.HEALTH, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
+        httpServer.createContext(METRICS_PATH, exchange -> adapter.handle(
+                exchange, METRICS_PATH, "GET", Operation.METRICS, objectMapper, api,
+                maxRequestBytes, maxResponseBytes));
         httpServer.setExecutor(httpExecutor);
         httpServer.start();
         logger.info("LLM serving HTTP server listening on {}:{}", host, adapter.port());
@@ -253,6 +257,16 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
                 handleChatStream(exchange, request, objectMapper, api);
                 return;
             }
+            if (operation == Operation.METRICS) {
+                String metricsText = api.metrics();
+                byte[] bytes = (metricsText == null ? "" : metricsText).getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+                exchange.sendResponseHeaders(200, bytes.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(bytes);
+                }
+                return;
+            }
 
             ResponseEntity<Map<String, Object>> response = switch (operation) {
                 case LOAD -> api.load(readLoadRequest(exchange, objectMapper, maxRequestBytes));
@@ -265,7 +279,7 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
                 }
                 case UNLOAD -> api.unload();
                 case HEALTH -> api.health();
-                case CHAT_STREAM -> throw new AssertionError("handled above");
+                case CHAT_STREAM, METRICS -> throw new AssertionError("handled above");
             };
             Map<String, Object> body = response.getBody() != null ? response.getBody() : Map.of();
             copyResponseHeaders(exchange, response);
@@ -622,6 +636,10 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         default ResponseEntity<Map<String, Object>> health() {
             return ResponseEntity.ok(Map.of("status", "ok"));
         }
+
+        default String metrics() {
+            return "";
+        }
     }
 
     private enum Operation {
@@ -632,7 +650,8 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         CHAT_STREAM(true),
         CANCEL(false),
         UNLOAD(false),
-        HEALTH(false);
+        HEALTH(false),
+        METRICS(false);
 
         private final boolean requiresJsonBody;
 

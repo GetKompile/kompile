@@ -150,6 +150,12 @@ class ContinuousBatchDriverTest {
             Map<String, Object> receipt = ContinuousBatchDriver.toAdmissionReceiptMap(engine.getAdmissionReceipt());
             assertNotNull(receipt.get("admitted"));
             assertEquals(true, receipt.get("admitted"));
+
+            String prom = driver.toPrometheusMetrics("test-model");
+            assertTrue(prom.contains("kompile_llm_kv_pool_utilization"), prom);
+            assertTrue(prom.contains("kompile_llm_ttft_ms{model=\"test-model\",quantile=\"0.95\"}"), prom);
+            assertTrue(prom.contains("kompile_llm_itl_ms{model=\"test-model\",quantile=\"0.95\"}"), prom);
+            assertTrue(prom.contains("kompile_llm_resident_prefix_blocks{model=\"test-model\"}"), prom);
         }
     }
 }

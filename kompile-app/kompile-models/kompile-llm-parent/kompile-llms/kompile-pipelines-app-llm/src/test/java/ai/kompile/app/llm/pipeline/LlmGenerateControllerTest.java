@@ -1,6 +1,9 @@
 package ai.kompile.app.llm.pipeline;
 
 import ai.kompile.core.llm.StructuredChatLanguageModel;
+import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
+import org.eclipse.deeplearning4j.llm.generation.constraint.JsonObjectConstraint;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -9,8 +12,12 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.ResponseEntity;
 
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -123,9 +130,13 @@ class LlmGenerateControllerTest {
     @Test
     void requestTokenBudgetIsHonoredWhileOtherExtraFieldsRemainCompatible() {
         when(languageModel.isLoaded()).thenReturn(true);
-        when(languageModel.generateResponse(eq("p"), eq(List.of()), eq(512))).thenReturn("r");
+        SameDiffLanguageModelImpl.SamplingOverrides expectedOverrides =
+                new SameDiffLanguageModelImpl.SamplingOverrides(
+                        0.0, 1, null, null, null, null, null, null, false, List.of());
+        when(languageModel.generateResponse(eq("p"), eq(List.of()), eq(512), eq(expectedOverrides)))
+                .thenReturn("r");
 
-        Map<String, Object> req = new java.util.LinkedHashMap<>();
+        Map<String, Object> req = new LinkedHashMap<>();
         req.put("prompt", "p");
         req.put("maxTokens", 512);
         req.put("temperature", 0.0);
@@ -135,7 +146,7 @@ class LlmGenerateControllerTest {
         ResponseEntity<Map<String, Object>> resp = controller.generate(req);
 
         assertEquals("completed", resp.getBody().get("finishReason"));
-        verify(languageModel).generateResponse("p", List.of(), 512);
+        verify(languageModel).generateResponse("p", List.of(), 512, expectedOverrides);
         verify(languageModel, never()).generateResponse("p", List.of());
     }
 
@@ -350,6 +361,142 @@ class LlmGenerateControllerTest {
 
         Map<String, Object> body = controller.generate(Map.of("prompt", "hi")).getBody();
         assertEquals("", body.get("generatedText"));
+    }
+
+    @Test
+    void generateAndChatPropagateLastGenerationMetricsAndLengthFinishReason() {
+        when(languageModel.isLoaded()).thenReturn(true);
+        when(languageModel.generateResponse(eq("hi"), eq(List.of()))).thenReturn("truncated");
+        when(languageModel.getLastGenerationMetrics()).thenReturn(
+                new SameDiffLanguageModelImpl.LastGenerationMetrics(42, 128, 170, 31.5, 85L, "length"));
+
+        Map<String, Object> genBody = controller.generate(Map.of("prompt", "hi")).getBody();
+        assertEquals("length", genBody.get("finishReason"));
+        assertEquals(42, genBody.get("promptTokens"));
+        assertEquals(128, genBody.get("completionTokens"));
+        assertEquals(170, genBody.get("totalTokens"));
+        assertEquals(31.5, genBody.get("tokensPerSecond"));
+        assertEquals(85L, genBody.get("firstTokenLatencyMs"));
+
+        when(languageModel.generateChat(any(StructuredChatLanguageModel.Request.class), eq(128)))
+                .thenReturn(new StructuredChatLanguageModel.Response(
+                        "partial", "partial", "", List.of(), List.of(), List.of()));
+        Map<String, Object> chatBody = controller.chat(Map.of(
+                "request", Map.of("messages", List.of(Map.of("role", "user", "content", "hi"))),
+                "maxTokens", 128)).getBody();
+        assertEquals("length", chatBody.get("finishReason"));
+        assertEquals(42, chatBody.get("promptTokens"));
+        assertEquals(128, chatBody.get("completionTokens"));
+        assertEquals(170, chatBody.get("totalTokens"));
+        assertEquals(31.5, chatBody.get("tokensPerSecond"));
+        assertEquals(85L, chatBody.get("firstTokenLatencyMs"));
+    }
+
+    @Test
+    void chatForwardsSamplingOverridesAndRespectsDynamicModelMaxOutputCeiling() {
+        when(languageModel.isLoaded()).thenReturn(true);
+        when(languageModel.getMaxOutputTokens()).thenReturn(8192);
+        ArgumentCaptor<SameDiffLanguageModelImpl.SamplingOverrides> overridesCaptor =
+                ArgumentCaptor.forClass(SameDiffLanguageModelImpl.SamplingOverrides.class);
+        when(languageModel.generateChat(
+                any(StructuredChatLanguageModel.Request.class), eq(6000), overridesCaptor.capture()))
+                .thenReturn(new StructuredChatLanguageModel.Response(
+                        "done", "done", "", List.of(), List.of(), List.of()));
+
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("request", Map.of("messages", List.of(Map.of("role", "user", "content", "hi"))));
+        req.put("maxTokens", 6000);
+        req.put("temperature", 0.25);
+        req.put("topP", 0.85);
+        req.put("stop", List.of("END"));
+
+        ResponseEntity<Map<String, Object>> resp = controller.chat(req);
+
+        assertEquals("completed", resp.getBody().get("finishReason"));
+        SameDiffLanguageModelImpl.SamplingOverrides captured = overridesCaptor.getValue();
+        assertEquals(0.25, captured.temperature());
+        assertEquals(0.85, captured.topP());
+        assertEquals(List.of("END"), captured.stopSequences());
+    }
+
+    @Test
+    void chatStreamForwardsDeltasAndCancelSignalsLanguageModel() {
+        when(languageModel.isLoaded()).thenReturn(true);
+        when(languageModel.generateChatStreaming(
+                any(StructuredChatLanguageModel.Request.class),
+                eq(64),
+                any(),
+                any()))
+                .thenAnswer(inv -> {
+                    Consumer<String> cb = inv.getArgument(3);
+                    cb.accept("hel");
+                    cb.accept("lo");
+                    return new StructuredChatLanguageModel.Response(
+                            "hello", "hello", "", List.of(), List.of(), List.of());
+                });
+
+        List<String> deltas = new ArrayList<>();
+        ResponseEntity<Map<String, Object>> resp = controller.chatStream(
+                Map.of("request", Map.of("messages", List.of(Map.of("role", "user", "content", "hi"))),
+                        "maxTokens", 64),
+                deltas::add);
+
+        assertEquals("completed", resp.getBody().get("finishReason"));
+        assertEquals(List.of("hel", "lo"), deltas);
+
+        when(languageModel.cancelActiveGeneration()).thenReturn(true);
+        ResponseEntity<Map<String, Object>> cancelResp = controller.cancel();
+        assertEquals(200, cancelResp.getStatusCode().value());
+        assertEquals(true, cancelResp.getBody().get("success"));
+        assertEquals(true, cancelResp.getBody().get("cancelled"));
+        verify(languageModel).cancelActiveGeneration();
+    }
+
+    @Test
+    void chatForwardsBatchRequestOptionsAndMapsQueueFullToHttp429() {
+        when(languageModel.isLoaded()).thenReturn(true);
+        ArgumentCaptor<BatchRequestOptions> optsCaptor = ArgumentCaptor.forClass(BatchRequestOptions.class);
+        when(languageModel.generateChat(
+                any(StructuredChatLanguageModel.Request.class),
+                eq(64),
+                isNull(),
+                eq("req-rt-1"),
+                optsCaptor.capture()))
+                .thenReturn(new StructuredChatLanguageModel.Response(
+                        "{\"ok\":true}", "{\"ok\":true}", "", List.of(), List.of(), List.of()));
+
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("request", Map.of("messages", List.of(Map.of("role", "user", "content", "hi"))));
+        req.put("maxTokens", 64);
+        req.put("requestId", "req-rt-1");
+        req.put("priority", 7);
+        req.put("timeoutMs", 5000L);
+        req.put("adapterId", "lora-sql-v2");
+        req.put("responseFormat", "json_object");
+
+        ResponseEntity<Map<String, Object>> okResp = controller.chat(req);
+        assertEquals(200, okResp.getStatusCode().value());
+        BatchRequestOptions captured = optsCaptor.getValue();
+        assertEquals(7, captured.getPriority());
+        assertTrue(captured.getDeadlineEpochMs() > System.currentTimeMillis());
+        assertEquals("lora-sql-v2", captured.getAdapterId());
+        assertInstanceOf(JsonObjectConstraint.class, captured.getTextConstraint());
+
+        when(languageModel.generateChat(
+                any(StructuredChatLanguageModel.Request.class),
+                eq(64),
+                isNull(),
+                eq("req-rt-2"),
+                any(BatchRequestOptions.class)))
+                .thenThrow(new ContinuousBatchScheduler.QueueFullException(8, 8, 1));
+
+        req.put("requestId", "req-rt-2");
+        ResponseEntity<Map<String, Object>> fullResp = controller.chat(req);
+        assertEquals(429, fullResp.getStatusCode().value());
+        assertEquals("1", fullResp.getHeaders().getFirst("Retry-After"));
+        assertEquals("error: queue full", fullResp.getBody().get("finishReason"));
+        assertEquals(8, fullResp.getBody().get("queueDepth"));
+        assertEquals(8, fullResp.getBody().get("maxQueueDepth"));
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

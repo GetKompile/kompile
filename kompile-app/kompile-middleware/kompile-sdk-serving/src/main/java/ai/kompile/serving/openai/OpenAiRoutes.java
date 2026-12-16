@@ -7,6 +7,7 @@ import io.vertx.core.http.HttpServerResponse;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
 import io.vertx.ext.web.handler.BodyHandler;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,8 +39,15 @@ public class OpenAiRoutes {
         router.route().handler(BodyHandler.create());
 
         router.get("/health").handler(this::handleHealth);
+        router.get("/metrics").handler(this::handleMetrics);
         router.get("/v1/models").handler(this::handleListModels);
         router.post("/v1/chat/completions").handler(this::handleChatCompletions);
+    }
+
+    private void handleMetrics(RoutingContext ctx) {
+        ctx.response()
+                .putHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                .end(modelBridge.getPrometheusMetrics());
     }
 
     private void handleHealth(RoutingContext ctx) {
@@ -118,8 +126,14 @@ public class OpenAiRoutes {
                     sendError(ctx, 500, "Failed to serialize response: " + e.getMessage());
                 }
             } else {
-                log.error("Generation failed", ar.cause());
-                sendError(ctx, 500, "Generation failed: " + ar.cause().getMessage());
+                Throwable cause = ar.cause();
+                if (cause instanceof ContinuousBatchScheduler.QueueFullException qfe) {
+                    ctx.response().putHeader("Retry-After", String.valueOf(qfe.getRetryAfterSeconds()));
+                    sendError(ctx, 429, "Serving queue full (" + qfe.getQueueDepth() + "/" + qfe.getMaxQueueDepth() + "); retry later");
+                } else {
+                    log.error("Generation failed", cause);
+                    sendError(ctx, 500, "Generation failed: " + cause.getMessage());
+                }
             }
         });
     }

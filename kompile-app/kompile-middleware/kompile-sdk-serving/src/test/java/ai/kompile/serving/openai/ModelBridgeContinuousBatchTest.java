@@ -77,7 +77,7 @@ class ModelBridgeContinuousBatchTest {
         when(scheduler.getActiveCount()).thenAnswer(inv -> activeCount.get());
         when(scheduler.getWaitingCount()).thenReturn(0);
 
-        when(engine.submit(anyString(), anyInt(), any(SamplingConfig.class), any()))
+        when(engine.submit(anyString(), anyInt(), any(SamplingConfig.class), any(), any()))
                 .thenAnswer(inv -> {
                     @SuppressWarnings("unchecked")
                     Consumer<Integer> callback = (Consumer<Integer>) inv.getArgument(3);
@@ -93,6 +93,7 @@ class ModelBridgeContinuousBatchTest {
                                 .text("tok3 tok4 ")
                                 .promptTokenCount(4)
                                 .generatedTokenCount(2)
+                                .totalTokenCount(6)
                                 .finishReason(GenerationResult.FinishReason.EOS)
                                 .build());
                     });
@@ -121,6 +122,7 @@ class ModelBridgeContinuousBatchTest {
             msg.setContent("hello");
             req.setMessages(List.of(msg));
             req.setMaxTokens(3);
+            req.setStreamOptions(ChatCompletionRequest.StreamOptions.builder().includeUsage(true).build());
 
             ExecutorService pool = Executors.newFixedThreadPool(2);
             try {
@@ -139,12 +141,18 @@ class ModelBridgeContinuousBatchTest {
                 assertEquals("tok3 tok4 ", r1.getChoices().get(0).getMessage().getContent());
                 assertTrue(done.get(), "streaming completion should finish");
                 assertTrue(streamedChunks.size() >= 3, "streaming should emit role + token + finish chunks");
+                ChatCompletionChunk lastChunk = streamedChunks.get(streamedChunks.size() - 1);
+                assertNotNull(lastChunk.getUsage(), "stream_options.include_usage=true must populate final chunk usage");
+                assertEquals(6, lastChunk.getUsage().getTotalTokens());
 
                 Map<String, Object> health = bridge.getHealthStatus();
                 assertEquals("ok", health.get("status"));
                 assertEquals(true, health.get("continuousBatching"));
                 assertNotNull(health.get("admissionReceipt"));
                 assertNotNull(health.get("batchStats"));
+                String prom = bridge.getPrometheusMetrics();
+                assertTrue(prom.contains("kompile_openai_ttft_ms"));
+                assertTrue(prom.contains("kompile_openai_kv_pool_utilization"));
             } finally {
                 pool.shutdownNow();
             }

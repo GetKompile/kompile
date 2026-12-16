@@ -3,9 +3,16 @@ package ai.kompile.serving.openai;
 import ai.kompile.serving.openai.dto.ChatCompletionRequest;
 import ai.kompile.serving.openai.dto.ChatCompletionResponse;
 import ai.kompile.serving.openai.dto.ChatCompletionChunk;
+import io.vertx.core.json.JsonObject;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.ToolCallParser;
+import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
+import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
+import org.eclipse.deeplearning4j.llm.generation.constraint.JsonObjectConstraint;
+import org.eclipse.deeplearning4j.llm.generation.constraint.TextConstraint;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
@@ -41,6 +48,7 @@ public class ModelBridge implements AutoCloseable {
         final String prompt;
         final int maxTokens;
         final SamplingConfig sampling;
+        final BatchRequestOptions batchOptions;
         final Consumer<String> deltaCallback;
         final AtomicBoolean clientCancelled;
         final CompletableFuture<GenerationResult> future = new CompletableFuture<>();
@@ -50,11 +58,13 @@ public class ModelBridge implements AutoCloseable {
                 String prompt,
                 int maxTokens,
                 SamplingConfig sampling,
+                BatchRequestOptions batchOptions,
                 Consumer<String> deltaCallback,
                 AtomicBoolean clientCancelled) {
             this.prompt = prompt;
             this.maxTokens = maxTokens;
             this.sampling = sampling;
+            this.batchOptions = batchOptions != null ? batchOptions : BatchRequestOptions.DEFAULT;
             this.deltaCallback = deltaCallback;
             this.clientCancelled = clientCancelled;
         }
@@ -166,14 +176,15 @@ public class ModelBridge implements AutoCloseable {
         log.debug("Generating with prompt length={}, maxTokens={}", prompt.length(), maxTokens);
 
         SamplingConfig requestSampling = buildSamplingConfig(request, defaults);
+        BatchRequestOptions batchOptions = buildBatchRequestOptions(request);
         if (batchEngine != null) {
             GenerationResult result = submitToBatchEngine(
-                    prompt, maxTokens, requestSampling, null, new AtomicBoolean(false));
-            return toResponse(result, request.getModel());
+                    prompt, maxTokens, requestSampling, batchOptions, null, new AtomicBoolean(false));
+            return toResponse(result, request);
         }
         synchronized (singleStreamLock) {
             GenerationResult result = pipeline.generate(prompt, maxTokens, requestSampling);
-            return toResponse(result, request.getModel());
+            return toResponse(result, request);
         }
     }
 
@@ -189,7 +200,8 @@ public class ModelBridge implements AutoCloseable {
     }
 
     /**
-     * Performs streaming generation with independent per-stream cancellation when the client disconnects.
+     * Performs streaming generation with independent per-stream cancellation when the client disconnects,
+     * sliding suffix stop-sequence holdback, and optional {@code stream_options.include_usage}.
      */
     public void generateStreaming(
             ChatCompletionRequest request,
@@ -221,42 +233,51 @@ public class ModelBridge implements AutoCloseable {
         chunkCallback.accept(roleChunk);
 
         SamplingConfig requestSampling = buildSamplingConfig(request, defaults);
-        Consumer<String> emitTokenChunk = token -> {
-            if (cancelFlag.get()) {
+        BatchRequestOptions batchOptions = buildBatchRequestOptions(request);
+        StreamingStopFilter stopFilter = new StreamingStopFilter(batchOptions.getStopSequences());
+        Consumer<String> emitSafeToken = token -> {
+            if (cancelFlag.get() || stopFilter.isStopped()) {
                 return;
             }
-            ChatCompletionChunk chunk = ChatCompletionChunk.builder()
-                    .id(completionId)
-                    .object("chat.completion.chunk")
-                    .created(created)
-                    .model(model)
-                    .choices(Collections.singletonList(
-                            ChatCompletionChunk.Choice.builder()
-                                    .index(0)
-                                    .delta(ChatCompletionChunk.Delta.builder()
-                                            .content(token)
-                                            .build())
-                                    .build()))
-                    .build();
-            chunkCallback.accept(chunk);
+            String safe = stopFilter.push(token);
+            if (!safe.isEmpty()) {
+                ChatCompletionChunk chunk = ChatCompletionChunk.builder()
+                        .id(completionId)
+                        .object("chat.completion.chunk")
+                        .created(created)
+                        .model(model)
+                        .choices(Collections.singletonList(
+                                ChatCompletionChunk.Choice.builder()
+                                        .index(0)
+                                        .delta(ChatCompletionChunk.Delta.builder()
+                                                .content(safe)
+                                                .build())
+                                        .build()))
+                        .build();
+                chunkCallback.accept(chunk);
+            }
         };
 
         String finishReason = "stop";
+        GenerationResult finalResult = null;
         if (batchEngine != null) {
-            GenerationResult result = submitToBatchEngine(
-                    prompt, maxTokens, requestSampling, emitTokenChunk, cancelFlag);
-            finishReason = mapFinishReason(result.getFinishReason());
+            finalResult = submitToBatchEngine(
+                    prompt, maxTokens, requestSampling, batchOptions, emitSafeToken, cancelFlag);
+            finishReason = mapFinishReason(finalResult.getFinishReason());
         } else {
             synchronized (singleStreamLock) {
                 SamplingConfig previousSampling = pipeline.getSamplingConfig();
                 pipeline.setSamplingConfig(requestSampling);
                 try {
                     pipeline.generateStream(prompt, maxTokens, token -> {
-                        if (cancelFlag.get()) {
+                        if (cancelFlag.get() || stopFilter.isStopped()) {
                             pipeline.cancelActiveGeneration();
                             return;
                         }
-                        emitTokenChunk.accept(token);
+                        emitSafeToken.accept(token);
+                        if (stopFilter.isStopped()) {
+                            pipeline.cancelActiveGeneration();
+                        }
                     });
                 } finally {
                     pipeline.setSamplingConfig(previousSampling);
@@ -265,7 +286,34 @@ public class ModelBridge implements AutoCloseable {
         }
 
         if (!cancelFlag.get()) {
-            // Send final chunk with finish_reason
+            String trailing = stopFilter.flush();
+            if (!trailing.isEmpty()) {
+                chunkCallback.accept(ChatCompletionChunk.builder()
+                        .id(completionId)
+                        .object("chat.completion.chunk")
+                        .created(created)
+                        .model(model)
+                        .choices(Collections.singletonList(
+                                ChatCompletionChunk.Choice.builder()
+                                        .index(0)
+                                        .delta(ChatCompletionChunk.Delta.builder()
+                                                .content(trailing)
+                                                .build())
+                                        .build()))
+                        .build());
+            }
+
+            boolean includeUsage = request.getStreamOptions() != null
+                    && Boolean.TRUE.equals(request.getStreamOptions().getIncludeUsage());
+            ChatCompletionResponse.Usage usage = (includeUsage && finalResult != null)
+                    ? ChatCompletionResponse.Usage.builder()
+                            .promptTokens(finalResult.getPromptTokenCount())
+                            .completionTokens(finalResult.getGeneratedTokenCount())
+                            .totalTokens(finalResult.getTotalTokenCount())
+                            .build()
+                    : null;
+
+            // Send final chunk with finish_reason (and optional usage when stream_options.include_usage=true)
             ChatCompletionChunk finalChunk = ChatCompletionChunk.builder()
                     .id(completionId)
                     .object("chat.completion.chunk")
@@ -277,18 +325,79 @@ public class ModelBridge implements AutoCloseable {
                                     .delta(ChatCompletionChunk.Delta.builder().build())
                                     .finishReason(finishReason)
                                     .build()))
+                    .usage(usage)
                     .build();
             chunkCallback.accept(finalChunk);
             doneCallback.run();
         }
     }
 
+    private BatchRequestOptions buildBatchRequestOptions(ChatCompletionRequest request) {
+        if (request == null) {
+            return BatchRequestOptions.DEFAULT;
+        }
+        int priority = request.getPriority() != null ? request.getPriority() : 0;
+        long deadline = (request.getTimeoutMs() != null && request.getTimeoutMs() > 0L)
+                ? System.currentTimeMillis() + request.getTimeoutMs()
+                : 0L;
+        String adapterId = request.getAdapterId();
+        List<String> stops = request.getStop() != null ? request.getStop() : Collections.emptyList();
+        TextConstraint constraint = null;
+        if (request.getResponseFormat() != null && request.getResponseFormat().getType() != null) {
+            String fmt = request.getResponseFormat().getType();
+            if ("json_object".equalsIgnoreCase(fmt) || "json_schema".equalsIgnoreCase(fmt)) {
+                constraint = new JsonObjectConstraint();
+            }
+        }
+        if (priority == 0 && deadline == 0L && adapterId == null && stops.isEmpty() && constraint == null) {
+            return BatchRequestOptions.DEFAULT;
+        }
+        return BatchRequestOptions.builder()
+                .priority(priority)
+                .deadlineEpochMs(deadline)
+                .adapterId(adapterId)
+                .stopSequences(stops)
+                .textConstraint(constraint)
+                .build();
+    }
+
     /**
-     * Converts a GenerationResult to an OpenAI-compatible response.
+     * Converts a GenerationResult to an OpenAI-compatible response (including parsed tool_calls when tools are requested).
      */
-    private ChatCompletionResponse toResponse(GenerationResult result, String requestModel) {
+    private ChatCompletionResponse toResponse(GenerationResult result, ChatCompletionRequest request) {
+        String requestModel = request != null ? request.getModel() : null;
         String model = requestModel != null ? requestModel : modelId;
         String completionId = "chatcmpl-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
+        String text = result.getText();
+        List<ChatCompletionResponse.ToolCall> toolCalls = null;
+        String finishReason = mapFinishReason(result.getFinishReason());
+        if (request != null && request.getTools() != null && !request.getTools().isEmpty()
+                && text != null && !text.isBlank()) {
+            String normalizedText = chatTemplate != null
+                    ? chatTemplate.parseAssistantOutput(text).getContent()
+                    : text;
+            ToolCallParser.ParseResult parsed = ToolCallParser.parse(normalizedText);
+            if (parsed.hasToolCalls()) {
+                toolCalls = new ArrayList<>();
+                int idx = 0;
+                for (ChatTemplate.ToolCall tc : parsed.getToolCalls()) {
+                    String argsJson = tc.getArguments() != null
+                            ? new JsonObject(tc.getArguments()).encode()
+                            : "{}";
+                    toolCalls.add(ChatCompletionResponse.ToolCall.builder()
+                            .index(idx++)
+                            .id(tc.getId() != null ? tc.getId() : "call_" + idx)
+                            .type("function")
+                            .function(ChatCompletionResponse.ToolFunction.builder()
+                                    .name(tc.getName())
+                                    .arguments(argsJson)
+                                    .build())
+                            .build());
+                }
+                text = parsed.getContent();
+                finishReason = "tool_calls";
+            }
+        }
 
         return ChatCompletionResponse.builder()
                 .id(completionId)
@@ -300,9 +409,10 @@ public class ModelBridge implements AutoCloseable {
                                 .index(0)
                                 .message(ChatCompletionResponse.Message.builder()
                                         .role("assistant")
-                                        .content(result.getText())
+                                        .content(text)
+                                        .toolCalls(toolCalls)
                                         .build())
-                                .finishReason(mapFinishReason(result.getFinishReason()))
+                                .finishReason(finishReason)
                                 .build()))
                 .usage(ChatCompletionResponse.Usage.builder()
                         .promptTokens(result.getPromptTokenCount())
@@ -370,22 +480,74 @@ public class ModelBridge implements AutoCloseable {
             batchStats.put("averageDecodeBatchSize", stats.averageDecodeBatchSize());
             batchStats.put("prefixBlocksShared", stats.getPrefixBlocksShared());
             batchStats.put("prefixTokensSkipped", stats.getPrefixTokensSkipped());
+            batchStats.put("persistentPrefixHits", stats.getPersistentPrefixHits());
+            batchStats.put("kvPoolUtilization", batchEngine.getKvPoolUtilization());
+            batchStats.put("preemptionsExecuted", stats.getPreemptionsExecuted());
+            batchStats.put("requestsExpired", stats.getRequestsExpired());
+            batchStats.put("speculativeTokensAccepted", stats.getSpeculativeTokensAccepted());
+            batchStats.put("ttftP50Ms", stats.getTtftP50Ms());
+            batchStats.put("ttftP95Ms", stats.getTtftP95Ms());
+            batchStats.put("itlP50Ms", stats.getItlP50Ms());
+            batchStats.put("itlP95Ms", stats.getItlP95Ms());
+            batchStats.put("queueWaitP50Ms", stats.getQueueWaitP50Ms());
+            batchStats.put("queueWaitP95Ms", stats.getQueueWaitP95Ms());
             status.put("batchStats", batchStats);
         }
         return status;
+    }
+
+    /** Prometheus exposition metrics for GET /metrics. */
+    public String getPrometheusMetrics() {
+        String label = modelId == null ? "unknown" : modelId.replace("\"", "\\\"");
+        if (batchEngine == null) {
+            return "# HELP kompile_openai_continuous_batching Whether continuous batching is active\n"
+                    + "# TYPE kompile_openai_continuous_batching gauge\n"
+                    + "kompile_openai_continuous_batching{model=\"" + label + "\"} 0\n";
+        }
+        ContinuousBatchEngine.EngineStats stats = batchEngine.getStats();
+        return "# HELP kompile_openai_active_streams Active concurrent streams\n"
+                + "# TYPE kompile_openai_active_streams gauge\n"
+                + "kompile_openai_active_streams{model=\"" + label + "\"} "
+                + batchEngine.getScheduler().getActiveCount() + "\n"
+                + "# HELP kompile_openai_queued_streams Queued waiting requests\n"
+                + "# TYPE kompile_openai_queued_streams gauge\n"
+                + "kompile_openai_queued_streams{model=\"" + label + "\"} "
+                + (batchEngine.getScheduler().getWaitingCount() + pendingBatchQueue.size()) + "\n"
+                + "# HELP kompile_openai_kv_pool_utilization Active paged KV pool utilization (0..1)\n"
+                + "# TYPE kompile_openai_kv_pool_utilization gauge\n"
+                + "kompile_openai_kv_pool_utilization{model=\"" + label + "\"} "
+                + batchEngine.getKvPoolUtilization() + "\n"
+                + "# HELP kompile_openai_ttft_ms Time-to-first-token latency quantiles in ms\n"
+                + "# TYPE kompile_openai_ttft_ms summary\n"
+                + "kompile_openai_ttft_ms{model=\"" + label + "\",quantile=\"0.5\"} " + stats.getTtftP50Ms() + "\n"
+                + "kompile_openai_ttft_ms{model=\"" + label + "\",quantile=\"0.95\"} " + stats.getTtftP95Ms() + "\n"
+                + "kompile_openai_ttft_ms{model=\"" + label + "\",quantile=\"0.99\"} " + stats.getTtftP99Ms() + "\n"
+                + "# HELP kompile_openai_itl_ms Inter-token latency quantiles in ms\n"
+                + "# TYPE kompile_openai_itl_ms summary\n"
+                + "kompile_openai_itl_ms{model=\"" + label + "\",quantile=\"0.5\"} " + stats.getItlP50Ms() + "\n"
+                + "kompile_openai_itl_ms{model=\"" + label + "\",quantile=\"0.95\"} " + stats.getItlP95Ms() + "\n"
+                + "kompile_openai_itl_ms{model=\"" + label + "\",quantile=\"0.99\"} " + stats.getItlP99Ms() + "\n";
     }
 
     private GenerationResult submitToBatchEngine(
             String prompt,
             int maxTokens,
             SamplingConfig sampling,
+            BatchRequestOptions batchOptions,
             Consumer<String> deltaCallback,
             AtomicBoolean clientCancelled) {
         if (closed.get()) {
             throw new IllegalStateException("ModelBridge is closed");
         }
+        int maxQueue = batchEngine.getConfig().getMaxQueueDepth();
+        if (maxQueue > 0) {
+            int depth = batchEngine.getScheduler().getWaitingCount() + pendingBatchQueue.size();
+            if (depth >= maxQueue) {
+                throw new ContinuousBatchScheduler.QueueFullException(depth, maxQueue, 1);
+            }
+        }
         PendingBatchRequest pending = new PendingBatchRequest(
-                prompt, maxTokens, sampling, deltaCallback, clientCancelled);
+                prompt, maxTokens, sampling, batchOptions, deltaCallback, clientCancelled);
         pendingBatchQueue.add(pending);
         signalBatchLoop();
         try {
@@ -443,7 +605,7 @@ public class ModelBridge implements AutoCloseable {
                         inFlight.add(pending);
                         PendingBatchRequest ref = pending;
                         CompletableFuture<GenerationResult> engineFuture = batchEngine.submit(
-                                pending.prompt, pending.maxTokens, pending.sampling, tokenConsumer);
+                                pending.prompt, pending.maxTokens, pending.sampling, tokenConsumer, pending.batchOptions);
                         engineFuture.whenComplete((res, err) -> {
                             if (err != null) {
                                 ref.future.completeExceptionally(err);

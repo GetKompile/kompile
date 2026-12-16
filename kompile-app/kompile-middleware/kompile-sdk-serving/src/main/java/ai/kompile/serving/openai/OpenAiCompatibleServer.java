@@ -8,6 +8,8 @@ import org.eclipse.deeplearning4j.llm.config.TokenizerConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.SameDiffMemoryUtils;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
@@ -100,6 +102,14 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
             description = "Enable cross-request KV prefix caching (default: ${DEFAULT-VALUE})")
     private boolean prefixCacheEnabled = true;
 
+    @CommandLine.Option(names = {"--max-queue-depth"}, defaultValue = "0",
+            description = "Maximum waiting queue depth before returning HTTP 429 (0 = unbounded, default: ${DEFAULT-VALUE})")
+    private int maxQueueDepth = 0;
+
+    @CommandLine.Option(names = {"--speculative-ngram"}, defaultValue = "false",
+            description = "Enable zero-VRAM N-gram speculative drafting in continuous batching (default: ${DEFAULT-VALUE})")
+    private boolean speculativeNgram = false;
+
     @Override
     public Integer call() throws Exception {
         File modelDir = new File(modelPath);
@@ -186,8 +196,33 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
             log.warn("No chat template found, using fallback formatting");
         }
 
-        // Create bridge and routes
-        ModelBridge bridge = new ModelBridge(pipeline, chatTemplate, modelId);
+        // Create bridge (with real ContinuousBatchEngine when --max-streams > 1) and routes
+        ContinuousBatchEngine batchEngine = null;
+        if (maxStreams > 1) {
+            int effectiveCtx = pipeline.getEffectiveMaxKvCacheLength() > 0
+                    ? pipeline.getEffectiveMaxKvCacheLength()
+                    : (maxKvCacheLength > 0 ? maxKvCacheLength : 4096);
+            int effectiveChunk = pipeline.getEffectivePrefillChunkSize() > 0
+                    ? pipeline.getEffectivePrefillChunkSize()
+                    : (prefillChunkSize > 0 ? prefillChunkSize : 512);
+            ContinuousBatchConfig batchConfig = ContinuousBatchConfig.builder()
+                    .maxStreams(maxStreams)
+                    .maxContextLength(effectiveCtx)
+                    .blockSize(Math.max(1, pagedKvBlockSize))
+                    .prefillChunkSize(effectiveChunk)
+                    .maxQueueDepth(Math.max(0, maxQueueDepth))
+                    .decodePipelineDepth(Math.max(1, decodePipelineDepth))
+                    .enablePrefixSharing(prefixCacheEnabled)
+                    .enablePersistentPrefixCache(prefixCacheEnabled)
+                    .enableKvPreemption(true)
+                    .enableNgramSpeculation(speculativeNgram)
+                    .failClosedMemoryAdmission(failClosedMemoryAdmission)
+                    .build();
+            batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);
+            log.info("ContinuousBatchEngine enabled for OpenAI server (maxStreams={}, maxQueueDepth={}, "
+                            + "speculativeNgram={})", maxStreams, maxQueueDepth, speculativeNgram);
+        }
+        ModelBridge bridge = new ModelBridge(pipeline, chatTemplate, modelId, batchEngine, tokenizer);
         OpenAiRoutes routes = new OpenAiRoutes(bridge, defaultConfig);
 
         // Start server

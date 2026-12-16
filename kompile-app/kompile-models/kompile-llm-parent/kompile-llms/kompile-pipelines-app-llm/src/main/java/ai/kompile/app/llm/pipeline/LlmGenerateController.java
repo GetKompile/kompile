@@ -18,10 +18,16 @@ package ai.kompile.app.llm.pipeline;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.core.llm.StructuredChatLanguageModel;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
+import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
+import org.eclipse.deeplearning4j.llm.generation.constraint.JsonObjectConstraint;
+import org.eclipse.deeplearning4j.llm.generation.constraint.TextConstraint;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -120,13 +126,23 @@ public class LlmGenerateController {
 
         long startMs = System.currentTimeMillis();
         String requestId = optionalString(request, "requestId", "request_id");
+        BatchRequestOptions batchOptions = parseBatchRequestOptions(request, overrides);
         try {
             String generatedText;
-            if (requestId != null || !overrides.isEmpty()) {
+            if (batchOptions != BatchRequestOptions.DEFAULT) {
+                int budget = maxTokens != null ? maxTokens
+                        : Math.max(256, languageModel.getMaxOutputTokens());
+                generatedText = languageModel.generateResponse(
+                        prompt, List.of(), budget, overrides.isEmpty() ? null : overrides, requestId, batchOptions);
+            } else if (requestId != null) {
                 int budget = maxTokens != null ? maxTokens
                         : Math.max(256, languageModel.getMaxOutputTokens());
                 generatedText = languageModel.generateResponse(
                         prompt, List.of(), budget, overrides.isEmpty() ? null : overrides, requestId);
+            } else if (!overrides.isEmpty()) {
+                int budget = maxTokens != null ? maxTokens
+                        : Math.max(256, languageModel.getMaxOutputTokens());
+                generatedText = languageModel.generateResponse(prompt, List.of(), budget, overrides);
             } else {
                 generatedText = maxTokens != null
                         ? languageModel.generateResponse(prompt, List.of(), maxTokens)
@@ -137,6 +153,8 @@ public class LlmGenerateController {
                     generatedText.length(), totalTimeMs);
             return ResponseEntity.ok(successResponse(
                     generatedText, totalTimeMs, languageModel.getLastGenerationMetrics()));
+        } catch (ContinuousBatchScheduler.QueueFullException qfe) {
+            return queueFullResponse(qfe);
         } catch (Exception e) {
             logger.error("POST /api/llm/generate: generation failed for model '{}'",
                     languageModel.getLoadedModelId(), e);
@@ -175,7 +193,9 @@ public class LlmGenerateController {
     }
 
     public ResponseEntity<Map<String, Object>> cancel(String requestId) {
-        boolean hadActive = languageModel.cancelActiveGeneration(requestId);
+        boolean hadActive = (requestId != null && !requestId.isBlank())
+                ? languageModel.cancelActiveGeneration(requestId)
+                : languageModel.cancelActiveGeneration();
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("success", true);
         body.put("cancelled", hadActive);
@@ -208,16 +228,32 @@ public class LlmGenerateController {
         }
         long startMs = System.currentTimeMillis();
         String requestId = optionalString(request, "requestId", "request_id");
+        BatchRequestOptions batchOptions = parseBatchRequestOptions(request, overrides);
         try {
             StructuredChatLanguageModel.Request chatRequest = MAPPER.convertValue(
                     request.get("request"), StructuredChatLanguageModel.Request.class);
             StructuredChatLanguageModel.Response response;
             if (deltaConsumer != null) {
-                response = languageModel.generateChatStreaming(
-                        chatRequest, maxTokens, overrides.isEmpty() ? null : overrides, requestId, deltaConsumer);
-            } else if (requestId != null || !overrides.isEmpty()) {
+                if (batchOptions != BatchRequestOptions.DEFAULT) {
+                    response = languageModel.generateChatStreaming(
+                            chatRequest, maxTokens, overrides.isEmpty() ? null : overrides,
+                            requestId, batchOptions, deltaConsumer);
+                } else if (requestId != null) {
+                    response = languageModel.generateChatStreaming(
+                            chatRequest, maxTokens, overrides.isEmpty() ? null : overrides,
+                            requestId, deltaConsumer);
+                } else {
+                    response = languageModel.generateChatStreaming(
+                            chatRequest, maxTokens, overrides.isEmpty() ? null : overrides, deltaConsumer);
+                }
+            } else if (batchOptions != BatchRequestOptions.DEFAULT) {
+                response = languageModel.generateChat(
+                        chatRequest, maxTokens, overrides.isEmpty() ? null : overrides, requestId, batchOptions);
+            } else if (requestId != null) {
                 response = languageModel.generateChat(
                         chatRequest, maxTokens, overrides.isEmpty() ? null : overrides, requestId);
+            } else if (!overrides.isEmpty()) {
+                response = languageModel.generateChat(chatRequest, maxTokens, overrides);
             } else {
                 response = languageModel.generateChat(chatRequest, maxTokens);
             }
@@ -244,6 +280,8 @@ public class LlmGenerateController {
                 body.put("correlation", request.get("correlation"));
             }
             return ResponseEntity.ok(body);
+        } catch (ContinuousBatchScheduler.QueueFullException qfe) {
+            return queueFullResponse(qfe);
         } catch (StructuredChatLanguageModel.ImageInputUnsupportedException imageUnsupported) {
             // Structured capability error so CLI/web clients react to a real vision
             // boundary instead of a generic parse failure. Only the dedicated type maps
@@ -312,6 +350,55 @@ public class LlmGenerateController {
         return new SameDiffLanguageModelImpl.SamplingOverrides(
                 temperature, topK, topP, minP, repetitionPenalty, frequencyPenalty,
                 presencePenalty, seed, doSample, stops);
+    }
+
+    private static ResponseEntity<Map<String, Object>> queueFullResponse(
+            ContinuousBatchScheduler.QueueFullException qfe) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", "serving queue full; retry later");
+        body.put("finishReason", "error: queue full");
+        body.put("queueDepth", qfe.getQueueDepth());
+        body.put("maxQueueDepth", qfe.getMaxQueueDepth());
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, String.valueOf(qfe.getRetryAfterSeconds()))
+                .body(body);
+    }
+
+    private static BatchRequestOptions parseBatchRequestOptions(
+            Map<String, Object> request,
+            SameDiffLanguageModelImpl.SamplingOverrides overrides) {
+        if (request == null) {
+            return BatchRequestOptions.DEFAULT;
+        }
+        Integer priority = optionalInt(request, "priority");
+        Long timeoutMs = optionalLong(request, "timeoutMs");
+        Long deadlineEpochMs = optionalLong(request, "deadlineEpochMs");
+        long resolvedDeadline = 0L;
+        if (deadlineEpochMs != null && deadlineEpochMs > 0L) {
+            resolvedDeadline = deadlineEpochMs;
+        } else if (timeoutMs != null && timeoutMs > 0L) {
+            resolvedDeadline = System.currentTimeMillis() + timeoutMs;
+        }
+        String adapterId = optionalString(request, "adapterId", "adapter_id", "loraAdapter");
+        TextConstraint constraint = null;
+        String responseFormat = optionalString(request, "responseFormat", "response_format");
+        if (responseFormat != null
+                && (responseFormat.equalsIgnoreCase("json_object") || responseFormat.equalsIgnoreCase("json_schema"))) {
+            constraint = new JsonObjectConstraint();
+        }
+        if (priority == null && resolvedDeadline == 0L && adapterId == null && constraint == null) {
+            return BatchRequestOptions.DEFAULT;
+        }
+        List<String> stops = (overrides != null && overrides.hasStopSequences())
+                ? overrides.stopSequences()
+                : List.of();
+        return BatchRequestOptions.builder()
+                .priority(priority != null ? priority : 0)
+                .deadlineEpochMs(resolvedDeadline)
+                .adapterId(adapterId)
+                .textConstraint(constraint)
+                .stopSequences(stops)
+                .build();
     }
 
     private static String optionalString(Map<String, Object> map, String... keys) {

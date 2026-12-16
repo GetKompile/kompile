@@ -695,6 +695,11 @@ public class ServingSubprocessMain {
                     if (idleTracker != null) idleTracker.onRequestEnd();
                 }
             }
+
+            @Override
+            public String metrics() {
+                return components.languageModel().getPrometheusMetrics();
+            }
         };
     }
 

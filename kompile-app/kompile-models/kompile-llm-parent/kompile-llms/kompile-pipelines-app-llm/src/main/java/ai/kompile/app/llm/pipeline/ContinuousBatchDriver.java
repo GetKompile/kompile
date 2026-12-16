@@ -17,9 +17,11 @@ package ai.kompile.app.llm.pipeline;
 
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
+import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.nd4j.autodiff.samediff.SDVariable;
@@ -111,6 +113,7 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         final int[] promptTokenIds;
         final int maxNewTokens;
         final SamplingConfig sampling;
+        final BatchRequestOptions options;
         final Consumer<String> deltaCallback;
 
         PendingSubmission(
@@ -119,12 +122,14 @@ public final class ContinuousBatchDriver implements AutoCloseable {
                 int[] promptTokenIds,
                 int maxNewTokens,
                 SamplingConfig sampling,
+                BatchRequestOptions options,
                 Consumer<String> deltaCallback) {
             this.handle = handle;
             this.prompt = prompt;
             this.promptTokenIds = promptTokenIds;
             this.maxNewTokens = maxNewTokens;
             this.sampling = sampling;
+            this.options = options != null ? options : BatchRequestOptions.DEFAULT;
             this.deltaCallback = deltaCallback;
         }
     }
@@ -176,11 +181,24 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             int maxNewTokens,
             SamplingConfig sampling,
             Consumer<String> deltaCallback) {
+        return submit(requestId, prompt, maxNewTokens, sampling, BatchRequestOptions.DEFAULT, deltaCallback);
+    }
+
+    /** Submit a text prompt with priority, deadline, adapterId, stop sequences, and grammar constraint. */
+    public BatchSubmission submit(
+            String requestId,
+            String prompt,
+            int maxNewTokens,
+            SamplingConfig sampling,
+            BatchRequestOptions options,
+            Consumer<String> deltaCallback) {
         requireOpen();
+        enforceQueueDepth();
         String id = (requestId == null || requestId.isBlank()) ? UUID.randomUUID().toString() : requestId;
         BatchSubmission handle = new BatchSubmission(id, this);
         activeSubmissions.put(id, handle);
-        pendingQueue.add(new PendingSubmission(handle, prompt, null, maxNewTokens, sampling, deltaCallback));
+        pendingQueue.add(new PendingSubmission(
+                handle, prompt, null, maxNewTokens, sampling, options, deltaCallback));
         signalLoop();
         return handle;
     }
@@ -192,14 +210,37 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             int maxNewTokens,
             SamplingConfig sampling,
             Consumer<String> deltaCallback) {
+        return submitTokenIds(requestId, promptTokenIds, maxNewTokens, sampling,
+                BatchRequestOptions.DEFAULT, deltaCallback);
+    }
+
+    /** Submit pre-tokenized prompt IDs with priority, deadline, adapterId, stops, and constraint. */
+    public BatchSubmission submitTokenIds(
+            String requestId,
+            int[] promptTokenIds,
+            int maxNewTokens,
+            SamplingConfig sampling,
+            BatchRequestOptions options,
+            Consumer<String> deltaCallback) {
         requireOpen();
+        enforceQueueDepth();
         String id = (requestId == null || requestId.isBlank()) ? UUID.randomUUID().toString() : requestId;
         BatchSubmission handle = new BatchSubmission(id, this);
         activeSubmissions.put(id, handle);
         pendingQueue.add(new PendingSubmission(
-                handle, null, promptTokenIds.clone(), maxNewTokens, sampling, deltaCallback));
+                handle, null, promptTokenIds.clone(), maxNewTokens, sampling, options, deltaCallback));
         signalLoop();
         return handle;
+    }
+
+    private void enforceQueueDepth() {
+        int maxQueue = engine.getConfig().getMaxQueueDepth();
+        if (maxQueue > 0) {
+            int depth = engine.getScheduler().getWaitingCount() + pendingQueue.size();
+            if (depth >= maxQueue) {
+                throw new ContinuousBatchScheduler.QueueFullException(depth, maxQueue, 1);
+            }
+        }
     }
 
     /** Cancel a specific active or queued stream by caller-visible submission ID. */
@@ -246,7 +287,90 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         map.put("averageDecodeBatchSize", stats.averageDecodeBatchSize());
         map.put("prefixBlocksShared", stats.getPrefixBlocksShared());
         map.put("prefixTokensSkipped", stats.getPrefixTokensSkipped());
+        map.put("persistentPrefixHits", stats.getPersistentPrefixHits());
+        map.put("residentPrefixBlocks", engine.getResidentPrefixBlockCount());
+        map.put("evictablePrefixBlocks", engine.getEvictablePrefixBlockCount());
+        map.put("kvPoolUtilization", engine.getKvPoolUtilization());
+        map.put("preemptionsExecuted", stats.getPreemptionsExecuted());
+        map.put("requestsExpired", stats.getRequestsExpired());
+        map.put("speculativeTokensProposed", stats.getSpeculativeTokensProposed());
+        map.put("speculativeTokensAccepted", stats.getSpeculativeTokensAccepted());
+        map.put("speculativeAcceptanceRate", stats.speculativeAcceptanceRate());
+        map.put("ttftP50Ms", stats.getTtftP50Ms());
+        map.put("ttftP95Ms", stats.getTtftP95Ms());
+        map.put("ttftP99Ms", stats.getTtftP99Ms());
+        map.put("itlP50Ms", stats.getItlP50Ms());
+        map.put("itlP95Ms", stats.getItlP95Ms());
+        map.put("itlP99Ms", stats.getItlP99Ms());
+        map.put("queueWaitP50Ms", stats.getQueueWaitP50Ms());
+        map.put("queueWaitP95Ms", stats.getQueueWaitP95Ms());
+        map.put("queueWaitP99Ms", stats.getQueueWaitP99Ms());
         return map;
+    }
+
+    /** Render live continuous-batching and latency SLO metrics in Prometheus text exposition format. */
+    public String toPrometheusMetrics(String modelId) {
+        String label = modelId == null ? "unknown" : modelId.replace("\"", "\\\"");
+        ContinuousBatchEngine.EngineStats stats = engine.getStats();
+        ContinuousBatchScheduler scheduler = engine.getScheduler();
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append("# HELP kompile_llm_active_streams Currently active generation streams\n");
+        sb.append("# TYPE kompile_llm_active_streams gauge\n");
+        sb.append("kompile_llm_active_streams{model=\"").append(label).append("\"} ")
+                .append(scheduler.getActiveCount()).append('\n');
+        sb.append("# HELP kompile_llm_queued_streams Requests currently waiting in queue\n");
+        sb.append("# TYPE kompile_llm_queued_streams gauge\n");
+        sb.append("kompile_llm_queued_streams{model=\"").append(label).append("\"} ")
+                .append(scheduler.getWaitingCount() + pendingQueue.size()).append('\n');
+        sb.append("# HELP kompile_llm_kv_pool_utilization Active paged KV block pool utilization (0..1)\n");
+        sb.append("# TYPE kompile_llm_kv_pool_utilization gauge\n");
+        sb.append("kompile_llm_kv_pool_utilization{model=\"").append(label).append("\"} ")
+                .append(engine.getKvPoolUtilization()).append('\n');
+        sb.append("# HELP kompile_llm_resident_prefix_blocks Resident persistent LRU prefix blocks\n");
+        sb.append("# TYPE kompile_llm_resident_prefix_blocks gauge\n");
+        sb.append("kompile_llm_resident_prefix_blocks{model=\"").append(label).append("\"} ")
+                .append(engine.getResidentPrefixBlockCount()).append('\n');
+        sb.append("# HELP kompile_llm_ttft_ms Time-to-first-token latency quantiles in milliseconds\n");
+        sb.append("# TYPE kompile_llm_ttft_ms summary\n");
+        sb.append("kompile_llm_ttft_ms{model=\"").append(label).append("\",quantile=\"0.5\"} ")
+                .append(stats.getTtftP50Ms()).append('\n');
+        sb.append("kompile_llm_ttft_ms{model=\"").append(label).append("\",quantile=\"0.95\"} ")
+                .append(stats.getTtftP95Ms()).append('\n');
+        sb.append("kompile_llm_ttft_ms{model=\"").append(label).append("\",quantile=\"0.99\"} ")
+                .append(stats.getTtftP99Ms()).append('\n');
+        sb.append("# HELP kompile_llm_itl_ms Inter-token latency quantiles in milliseconds\n");
+        sb.append("# TYPE kompile_llm_itl_ms summary\n");
+        sb.append("kompile_llm_itl_ms{model=\"").append(label).append("\",quantile=\"0.5\"} ")
+                .append(stats.getItlP50Ms()).append('\n');
+        sb.append("kompile_llm_itl_ms{model=\"").append(label).append("\",quantile=\"0.95\"} ")
+                .append(stats.getItlP95Ms()).append('\n');
+        sb.append("kompile_llm_itl_ms{model=\"").append(label).append("\",quantile=\"0.99\"} ")
+                .append(stats.getItlP99Ms()).append('\n');
+        sb.append("# HELP kompile_llm_queue_wait_ms Queue wait latency quantiles in milliseconds\n");
+        sb.append("# TYPE kompile_llm_queue_wait_ms summary\n");
+        sb.append("kompile_llm_queue_wait_ms{model=\"").append(label).append("\",quantile=\"0.5\"} ")
+                .append(stats.getQueueWaitP50Ms()).append('\n');
+        sb.append("kompile_llm_queue_wait_ms{model=\"").append(label).append("\",quantile=\"0.95\"} ")
+                .append(stats.getQueueWaitP95Ms()).append('\n');
+        sb.append("kompile_llm_queue_wait_ms{model=\"").append(label).append("\",quantile=\"0.99\"} ")
+                .append(stats.getQueueWaitP99Ms()).append('\n');
+        sb.append("# HELP kompile_llm_preemptions_total Total KV-pressure preemptions executed\n");
+        sb.append("# TYPE kompile_llm_preemptions_total counter\n");
+        sb.append("kompile_llm_preemptions_total{model=\"").append(label).append("\"} ")
+                .append(stats.getPreemptionsExecuted()).append('\n');
+        sb.append("# HELP kompile_llm_requests_expired_total Total requests evicted due to deadline expiration\n");
+        sb.append("# TYPE kompile_llm_requests_expired_total counter\n");
+        sb.append("kompile_llm_requests_expired_total{model=\"").append(label).append("\"} ")
+                .append(stats.getRequestsExpired()).append('\n');
+        sb.append("# HELP kompile_llm_speculative_tokens_accepted_total Speculative draft tokens accepted\n");
+        sb.append("# TYPE kompile_llm_speculative_tokens_accepted_total counter\n");
+        sb.append("kompile_llm_speculative_tokens_accepted_total{model=\"").append(label).append("\"} ")
+                .append(stats.getSpeculativeTokensAccepted()).append('\n');
+        sb.append("# HELP kompile_llm_prefix_tokens_skipped_total Prompt tokens skipped via zero-copy prefix sharing\n");
+        sb.append("# TYPE kompile_llm_prefix_tokens_skipped_total counter\n");
+        sb.append("kompile_llm_prefix_tokens_skipped_total{model=\"").append(label).append("\"} ")
+                .append(stats.getPrefixTokensSkipped()).append('\n');
+        return sb.toString();
     }
 
     /** Format a DL4J {@link AutoFitAdmissionPlanner.AdmissionReceipt} for REST status/health responses. */
@@ -304,10 +428,11 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             }
 
             Map<String, INDArray> sharedWeights = extractSharedGgufWeights(decoder, archConfig.getNumLayers());
-            if (!sharedWeights.containsKey("token_embd.weight")
-                    || !sharedWeights.containsKey("blk.0.attn_q.weight")) {
+            boolean hasStandardQkv = sharedWeights.containsKey("blk.0.attn_q.weight")
+                    || sharedWeights.containsKey("blk.0.attn_qkv.weight");
+            if (!sharedWeights.containsKey("token_embd.weight") || !hasStandardQkv) {
                 logger.info("Skipping ContinuousBatchEngine paged graph: decoder weights do not expose standard "
-                        + "LLaMA-family separate QKV projections");
+                        + "LLaMA-family QKV projections");
                 return null;
             }
 
@@ -370,6 +495,8 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             mapVar(decoder, sdLayer + "self_attn.q_proj.weight", ggufLayer + "attn_q.weight", weights);
             mapVar(decoder, sdLayer + "self_attn.k_proj.weight", ggufLayer + "attn_k.weight", weights);
             mapVar(decoder, sdLayer + "self_attn.v_proj.weight", ggufLayer + "attn_v.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.qkv_proj.weight", ggufLayer + "attn_qkv.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.qkv_proj.bias", ggufLayer + "attn_qkv.bias", weights);
             mapVar(decoder, sdLayer + "self_attn.o_proj.weight", ggufLayer + "attn_output.weight", weights);
             mapVar(decoder, sdLayer + "self_attn.q_proj.bias", ggufLayer + "attn_q.bias", weights);
             mapVar(decoder, sdLayer + "self_attn.k_proj.bias", ggufLayer + "attn_k.bias", weights);
@@ -453,23 +580,32 @@ public final class ContinuousBatchDriver implements AutoCloseable {
                         .build());
                 continue;
             }
-            Consumer<Integer> tokenIdConsumer = buildTokenDeltaBridge(pending.deltaCallback, handle);
+            StreamingStopFilter streamStopFilter = new StreamingStopFilter(pending.options.getStopSequences());
+            Consumer<Integer> tokenIdConsumer = buildTokenDeltaBridge(
+                    pending.deltaCallback, streamStopFilter, handle);
             try {
                 int assignedId = expectedEngineRequestId.getAndIncrement();
                 CompletableFuture<GenerationResult> engineFuture = pending.promptTokenIds != null
                         ? engine.submitTokenIds(pending.promptTokenIds, pending.maxNewTokens,
-                                pending.sampling, tokenIdConsumer)
+                                pending.sampling, tokenIdConsumer, pending.options)
                         : engine.submit(pending.prompt, pending.maxNewTokens,
-                                pending.sampling, tokenIdConsumer);
+                                pending.sampling, tokenIdConsumer, pending.options);
                 handle.engineRequestId = assignedId;
                 if (handle.isCancelled()) {
                     engine.cancel(assignedId);
                 }
+                Consumer<String> finalDeltaCallback = pending.deltaCallback;
                 engineFuture.whenComplete((result, err) -> {
                     activeSubmissions.remove(handle.submissionId());
                     if (err != null) {
                         handle.future().completeExceptionally(err);
                     } else {
+                        if (finalDeltaCallback != null && !handle.isCancelled()) {
+                            String remaining = streamStopFilter.flush();
+                            if (!remaining.isEmpty()) {
+                                finalDeltaCallback.accept(remaining);
+                            }
+                        }
                         handle.future().complete(result);
                     }
                 });
@@ -480,14 +616,17 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         }
     }
 
-    private Consumer<Integer> buildTokenDeltaBridge(Consumer<String> deltaCallback, BatchSubmission handle) {
+    private Consumer<Integer> buildTokenDeltaBridge(
+            Consumer<String> deltaCallback,
+            StreamingStopFilter stopFilter,
+            BatchSubmission handle) {
         if (deltaCallback == null || tokenizer == null) {
             return null;
         }
         List<Integer> emittedIds = new ArrayList<>();
         String[] previousText = new String[]{""};
         return tokenId -> {
-            if (handle.isCancelled()) {
+            if (handle.isCancelled() || stopFilter.isStopped()) {
                 return;
             }
             emittedIds.add(tokenId);
@@ -500,8 +639,9 @@ public final class ContinuousBatchDriver implements AutoCloseable {
                     && decoded.startsWith(previousText[0])) {
                 String delta = decoded.substring(previousText[0].length());
                 previousText[0] = decoded;
-                if (!delta.isEmpty()) {
-                    deltaCallback.accept(delta);
+                String safeDelta = stopFilter.push(delta);
+                if (!safeDelta.isEmpty()) {
+                    deltaCallback.accept(safeDelta);
                 }
             }
         };
