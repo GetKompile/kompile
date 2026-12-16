@@ -152,6 +152,9 @@ class ContinuousBatchDriverTest {
             assertNotNull(stats.get("quantizedPrefixBlocks"));
             assertNotNull(stats.get("multimodalRequestsSubmitted"));
             assertEquals(0, stats.get("registeredAdapters"));
+            assertTrue(((Number) stats.get("activeKvMemoryBytes")).longValue() > 0L);
+            assertTrue(((Number) stats.get("kvCompressionRatio")).doubleValue() >= 1.0);
+            assertEquals("NONE", stats.get("speculativeDrafter"));
 
             Map<String, Object> receipt = ContinuousBatchDriver.toAdmissionReceiptMap(engine.getAdmissionReceipt());
             assertNotNull(receipt.get("admitted"));
@@ -165,6 +168,8 @@ class ContinuousBatchDriverTest {
             assertTrue(prom.contains("kompile_llm_cobatched_steps_total{model=\"test-model\"}"), prom);
             assertTrue(prom.contains("kompile_llm_adapter_routed_tokens_total{model=\"test-model\"}"), prom);
             assertTrue(prom.contains("kompile_llm_quantized_prefix_blocks{model=\"test-model\"}"), prom);
+            assertTrue(prom.contains("kompile_llm_kv_compression_ratio{model=\"test-model\"}"), prom);
+            assertTrue(prom.contains("kompile_llm_active_kv_bytes{model=\"test-model\"}"), prom);
         }
     }
 }

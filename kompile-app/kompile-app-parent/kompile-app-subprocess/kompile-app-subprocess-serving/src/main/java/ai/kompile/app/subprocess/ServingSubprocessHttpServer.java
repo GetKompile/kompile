@@ -37,6 +37,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -73,6 +74,7 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
     private static final String CHAT_PATH = "/api/llm/chat";
     private static final String CHAT_STREAM_PATH = "/api/llm/chat/stream";
     private static final String CANCEL_PATH = "/api/llm/cancel";
+    private static final String ADAPTERS_PATH = "/api/llm/adapters";
     private static final String UNLOAD_PATH = "/api/llm/unload";
     private static final String HEALTH_PATH = "/health";
     private static final String METRICS_PATH = "/metrics";
@@ -130,6 +132,21 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
             @Override
             public ResponseEntity<Map<String, Object>> cancel(String requestId) {
                 return generateController.cancel(requestId);
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> listAdapters() {
+                return generateController.listAdapters();
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> loadAdapter(Map<String, Object> request) {
+                return generateController.loadAdapter(request);
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> deleteAdapter(String adapterId) {
+                return generateController.deleteAdapter(adapterId);
             }
 
             @Override
@@ -203,6 +220,8 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         httpServer.createContext(CANCEL_PATH, exchange -> adapter.handle(
                 exchange, CANCEL_PATH, "POST", Operation.CANCEL, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
+        httpServer.createContext(ADAPTERS_PATH, exchange -> adapter.handleAdapters(
+                exchange, objectMapper, api, maxRequestBytes, maxResponseBytes));
         httpServer.createContext(UNLOAD_PATH, exchange -> adapter.handle(
                 exchange, UNLOAD_PATH, "POST", Operation.UNLOAD, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
@@ -220,6 +239,57 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
 
     int port() {
         return server.getAddress().getPort();
+    }
+
+    private void handleAdapters(
+            HttpExchange exchange,
+            ObjectMapper objectMapper,
+            Api api,
+            long maxRequestBytes,
+            long maxResponseBytes) {
+        try {
+            String path = exchange.getRequestURI().getPath();
+            String method = exchange.getRequestMethod();
+            if ("OPTIONS".equalsIgnoreCase(method)) {
+                exchange.getResponseHeaders().set("Allow", "GET, POST, DELETE, OPTIONS");
+                exchange.sendResponseHeaders(204, -1);
+                return;
+            }
+            ResponseEntity<Map<String, Object>> response;
+            if ("GET".equalsIgnoreCase(method) && ADAPTERS_PATH.equals(path)) {
+                response = api.listAdapters();
+            } else if ("POST".equalsIgnoreCase(method) && ADAPTERS_PATH.equals(path)) {
+                if (!hasJsonContentType(exchange)) {
+                    sendJson(exchange, 415, Map.of("error", "Content-Type must be application/json"),
+                            objectMapper, maxResponseBytes);
+                    return;
+                }
+                Map<String, Object> body = readMapRequest(exchange, objectMapper, maxRequestBytes);
+                response = api.loadAdapter(body);
+            } else if ("DELETE".equalsIgnoreCase(method) && path.startsWith(ADAPTERS_PATH + "/")) {
+                String adapterId = path.substring((ADAPTERS_PATH + "/").length());
+                if (adapterId.isBlank() || adapterId.contains("/")) {
+                    sendJson(exchange, 404, Map.of("error", "not found"), objectMapper, maxResponseBytes);
+                    return;
+                }
+                response = api.deleteAdapter(adapterId);
+            } else {
+                exchange.getResponseHeaders().set("Allow", "GET, POST, DELETE, OPTIONS");
+                sendJson(exchange, 405, Map.of("error", "method not allowed"), objectMapper, maxResponseBytes);
+                return;
+            }
+            int status = response != null ? response.getStatusCode().value() : 500;
+            Map<String, Object> payload = response != null && response.getBody() != null
+                    ? response.getBody()
+                    : Map.of("success", false, "error", "empty response");
+            sendJson(exchange, status, payload, objectMapper, maxResponseBytes);
+        } catch (Throwable failure) {
+            logger.warn("Serving subprocess /api/llm/adapters failed: {}", failure.getMessage());
+            sendJsonQuietly(exchange, 500, Map.of("success", false, "error", String.valueOf(failure.getMessage())),
+                    objectMapper, maxResponseBytes);
+        } finally {
+            exchange.close();
+        }
     }
 
     private void handle(
@@ -636,6 +706,18 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
 
         default ResponseEntity<Map<String, Object>> cancel(String requestId) {
             return cancel();
+        }
+
+        default ResponseEntity<Map<String, Object>> listAdapters() {
+            return ResponseEntity.ok(Map.of("success", true, "count", 0, "adapters", List.of()));
+        }
+
+        default ResponseEntity<Map<String, Object>> loadAdapter(Map<String, Object> request) {
+            return ResponseEntity.status(501).body(Map.of("success", false, "error", "adapters unsupported"));
+        }
+
+        default ResponseEntity<Map<String, Object>> deleteAdapter(String adapterId) {
+            return ResponseEntity.ok(Map.of("success", true, "adapterId", adapterId == null ? "" : adapterId, "removed", false));
         }
 
         ResponseEntity<Map<String, Object>> unload();

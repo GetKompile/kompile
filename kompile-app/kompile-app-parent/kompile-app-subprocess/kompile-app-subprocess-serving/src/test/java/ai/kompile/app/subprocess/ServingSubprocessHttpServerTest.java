@@ -18,8 +18,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -358,6 +360,53 @@ class ServingSubprocessHttpServerTest {
         public ResponseEntity<Map<String, Object>> unload() {
             return ResponseEntity.ok(Map.of("unloaded", true));
         }
+    }
+
+    @Test
+    void runtimeAdaptersCrudOverHttp() throws Exception {
+        Map<String, Map<String, Object>> registered = new ConcurrentHashMap<>();
+        start(new RecordingApi() {
+            @Override
+            public ResponseEntity<Map<String, Object>> listAdapters() {
+                return ResponseEntity.ok(Map.of(
+                        "success", true,
+                        "count", registered.size(),
+                        "adapters", new ArrayList<>(registered.values())));
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> loadAdapter(Map<String, Object> request) {
+                String id = String.valueOf(request.get("adapterId"));
+                Map<String, Object> row = Map.of("adapterId", id, "path", String.valueOf(request.get("path")), "rank", 4);
+                registered.put(id, row);
+                return ResponseEntity.ok(Map.of("success", true, "adapter", row));
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> deleteAdapter(String adapterId) {
+                boolean removed = registered.remove(adapterId) != null;
+                return ResponseEntity.ok(Map.of("success", true, "adapterId", adapterId, "removed", removed));
+            }
+        }, 4096, 4096);
+
+        HttpResponse<String> initial = request("GET", "/api/llm/adapters", null, null);
+        assertEquals(200, initial.statusCode());
+        assertTrue(initial.body().contains("\"count\":0"), initial.body());
+
+        HttpResponse<String> loaded = request(
+                "POST", "/api/llm/adapters",
+                "{\"adapterId\":\"tenant-a\",\"path\":\"/tmp/lora-a\"}",
+                "application/json");
+        assertEquals(200, loaded.statusCode());
+        assertTrue(loaded.body().contains("\"adapterId\":\"tenant-a\""), loaded.body());
+
+        HttpResponse<String> listed = request("GET", "/api/llm/adapters", null, null);
+        assertEquals(200, listed.statusCode());
+        assertTrue(listed.body().contains("\"count\":1"), listed.body());
+
+        HttpResponse<String> deleted = request("DELETE", "/api/llm/adapters/tenant-a", null, null);
+        assertEquals(200, deleted.statusCode());
+        assertTrue(deleted.body().contains("\"removed\":true"), deleted.body());
     }
 
     private static final class CountingIterable implements Iterable<String> {

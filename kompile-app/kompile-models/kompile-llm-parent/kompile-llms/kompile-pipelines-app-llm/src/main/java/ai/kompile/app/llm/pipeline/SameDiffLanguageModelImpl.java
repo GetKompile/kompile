@@ -37,6 +37,7 @@ import org.eclipse.deeplearning4j.llm.generation.GenerationRuntimeBudget;
 import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
+import org.eclipse.deeplearning4j.llm.generation.batch.MultiLoraAdapterRegistry;
 import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.QuantizedPagedKVCache;
@@ -72,6 +73,7 @@ import java.io.IOException;
 import java.io.ByteArrayInputStream;
 import java.nio.file.DirectoryStream;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.Locale;
 import javax.imageio.ImageIO;
 import org.nd4j.autodiff.samediff.serde.ModelSizeInfo;
@@ -1382,6 +1384,38 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 && pipelineBackend.hasContinuousBatchDriver();
     }
 
+    /** List descriptors of currently registered runtime LoRA adapters on the active continuous batch engine. */
+    public List<Map<String, Object>> listRuntimeAdapters() {
+        LoadedModel current = this.loaded;
+        if (current != null && current.backend instanceof GenerationPipelineBackend pipelineBackend) {
+            return pipelineBackend.describeAdapters();
+        }
+        return Collections.emptyList();
+    }
+
+    /** Hot-load a PEFT SafeTensors LoRA adapter from disk without reloading the base model. */
+    public Map<String, Object> loadRuntimeAdapter(String adapterId, String path) throws IOException {
+        LoadedModel current = this.loaded;
+        if (current == null) {
+            throw new IllegalStateException("No model loaded; POST /api/llm/load first");
+        }
+        if (!(current.backend instanceof GenerationPipelineBackend pipelineBackend)
+                || !pipelineBackend.hasContinuousBatchDriver()) {
+            throw new UnsupportedOperationException(
+                    "Runtime multi-LoRA adapters require continuous batching (maxStreams > 1)");
+        }
+        return pipelineBackend.loadAdapter(adapterId, path);
+    }
+
+    /** Hot-unload and close a registered runtime LoRA adapter by ID. */
+    public boolean unregisterRuntimeAdapter(String adapterId) {
+        LoadedModel current = this.loaded;
+        if (current != null && current.backend instanceof GenerationPipelineBackend pipelineBackend) {
+            return pipelineBackend.unregisterAdapter(adapterId);
+        }
+        return false;
+    }
+
     /** Prometheus exposition metrics for GET /metrics. */
     public String getPrometheusMetrics() {
         LoadedModel current = this.loaded;
@@ -2023,6 +2057,9 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     QuantizedPagedKVCache.QuantFormat kvCacheQuantFormat = parseKvCacheQuantFormat(
                             stringOpt(opts, "kvCacheQuantFormat",
                                     System.getProperty("kompile.local.serving.kvCacheQuantFormat", "")));
+                    QuantizedPagedKVCache.QuantFormat activeKvQuantFormat = parseKvCacheQuantFormat(
+                            stringOpt(opts, "activeKvQuantFormat",
+                                    System.getProperty("kompile.local.serving.activeKvQuantFormat", "")));
                     ContinuousBatchConfig batchConfig = ContinuousBatchConfig.builder()
                             .maxStreams(maxStreams)
                             .maxContextLength(batchContextLen)
@@ -2033,6 +2070,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .enablePrefixSharing(prefixCache.enabled() || kvCacheStrategy == KvCacheStrategy.PAGED)
                             .enablePersistentPrefixCache(enablePersistentPrefixCache)
                             .kvCacheQuantFormat(kvCacheQuantFormat)
+                            .activeKvQuantFormat(activeKvQuantFormat)
                             .enableAsyncDetokenization(enableAsyncDetokenization)
                             .enableKvPreemption(enableKvPreemption)
                             .enableKvHostSwap(enableKvHostSwap)
@@ -2772,6 +2810,30 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
 
         boolean cancelRequest(String requestId) {
             return continuousBatchDriver != null && continuousBatchDriver.cancel(requestId);
+        }
+
+        List<Map<String, Object>> describeAdapters() {
+            return continuousBatchDriver != null ? continuousBatchDriver.describeAdapters() : Collections.emptyList();
+        }
+
+        Map<String, Object> loadAdapter(String adapterId, String path) throws IOException {
+            if (continuousBatchDriver == null) {
+                throw new UnsupportedOperationException("Continuous batch driver is not enabled");
+            }
+            MultiLoraAdapterRegistry.LoraAdapter adapter =
+                    continuousBatchDriver.loadAdapterFromPath(adapterId, Path.of(path));
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("adapterId", adapter.getAdapterId());
+            row.put("rank", adapter.getRank());
+            row.put("alpha", adapter.getAlpha());
+            row.put("hasLmHead", adapter.getLmHeadAdapter() != null);
+            row.put("hasLogits", adapter.getLogitAdapter() != null);
+            row.put("projectionTargets", new ArrayList<>(adapter.getProjectionAdapters().keySet()));
+            return row;
+        }
+
+        boolean unregisterAdapter(String adapterId) {
+            return continuousBatchDriver != null && continuousBatchDriver.unregisterAdapter(adapterId);
         }
 
         String prometheusMetrics(String modelId) {

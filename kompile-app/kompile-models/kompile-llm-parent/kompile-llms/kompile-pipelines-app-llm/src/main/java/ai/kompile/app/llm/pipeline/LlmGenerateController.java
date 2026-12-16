@@ -30,11 +30,15 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.CrossOrigin;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -202,6 +206,59 @@ public class LlmGenerateController {
         if (requestId != null && !requestId.isBlank()) {
             body.put("requestId", requestId);
         }
+        return ResponseEntity.ok(body);
+    }
+
+    /** List currently loaded runtime LoRA adapters without interrupting active generation. */
+    @GetMapping("/adapters")
+    public ResponseEntity<Map<String, Object>> listAdapters() {
+        List<Map<String, Object>> adapters = languageModel.listRuntimeAdapters();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("success", true);
+        body.put("count", adapters.size());
+        body.put("adapters", adapters);
+        return ResponseEntity.ok(body);
+    }
+
+    /** Hot-load a PEFT SafeTensors LoRA adapter from disk onto the active base model. */
+    @PostMapping("/adapters")
+    public ResponseEntity<Map<String, Object>> loadAdapter(@RequestBody Map<String, Object> request) {
+        if (request == null) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "error", "request body is required"));
+        }
+        String adapterId = optionalString(request, "adapterId", "adapter_id");
+        String path = optionalString(request, "path", "adapterPath");
+        if (adapterId == null || adapterId.isBlank() || path == null || path.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "error", "adapterId and path fields are required"));
+        }
+        try {
+            Map<String, Object> loaded = languageModel.loadRuntimeAdapter(adapterId, path);
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("success", true);
+            body.put("adapter", loaded);
+            return ResponseEntity.ok(body);
+        } catch (IllegalStateException | UnsupportedOperationException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(Map.of("success", false, "error", e.getMessage()));
+        } catch (IOException | IllegalArgumentException e) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("success", false, "error", e.getMessage()));
+        }
+    }
+
+    /** Hot-unload and close a registered runtime LoRA adapter by ID. */
+    @DeleteMapping("/adapters/{adapterId}")
+    public ResponseEntity<Map<String, Object>> deleteAdapter(@PathVariable("adapterId") String adapterId) {
+        if (adapterId == null || adapterId.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "error", "adapterId is required"));
+        }
+        boolean removed = languageModel.unregisterRuntimeAdapter(adapterId);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("success", true);
+        body.put("adapterId", adapterId);
+        body.put("removed", removed);
         return ResponseEntity.ok(body);
     }
 

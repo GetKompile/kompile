@@ -38,6 +38,8 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -283,6 +285,21 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         return registry != null && adapterId != null && registry.unregister(adapterId);
     }
 
+    /** Load and register a HuggingFace PEFT LoRA adapter from disk without reloading the base model. */
+    public MultiLoraAdapterRegistry.LoraAdapter loadAdapterFromPath(String adapterId, Path path) throws IOException {
+        MultiLoraAdapterRegistry registry = engine.getAdapterRegistry();
+        if (registry == null) {
+            throw new IllegalStateException("Runtime LoRA adapter registry is unavailable on this engine");
+        }
+        return registry.loadFromDirectory(adapterId, path);
+    }
+
+    /** Structured descriptors of all registered runtime LoRA adapters. */
+    public List<Map<String, Object>> describeAdapters() {
+        MultiLoraAdapterRegistry registry = engine.getAdapterRegistry();
+        return registry == null ? Collections.emptyList() : registry.describeAdapters();
+    }
+
     /** Live continuous-batching telemetry map for status/health endpoints. */
     public Map<String, Object> toStatsMap() {
         ContinuousBatchEngine.EngineStats stats = engine.getStats();
@@ -300,6 +317,12 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         if (engine.getConfig().getKvCacheQuantFormat() != null) {
             map.put("kvCacheQuantFormat", engine.getConfig().getKvCacheQuantFormat().name());
         }
+        if (engine.getConfig().getActiveKvQuantFormat() != null) {
+            map.put("activeKvQuantFormat", engine.getConfig().getActiveKvQuantFormat().name());
+        }
+        map.put("activeKvMemoryBytes", engine.getActiveKvMemoryBytes());
+        map.put("kvCompressionRatio", engine.getKvMemoryCompressionRatio());
+        map.put("speculativeDrafter", engine.getSpeculativeDrafterName());
         map.put("activeStreams", scheduler.getActiveCount());
         map.put("queuedStreams", scheduler.getWaitingCount() + pendingQueue.size());
         long preCancelled = preDispatchCancelled.get();
@@ -436,6 +459,14 @@ public final class ContinuousBatchDriver implements AutoCloseable {
         sb.append("# TYPE kompile_llm_registered_adapters gauge\n");
         sb.append("kompile_llm_registered_adapters{model=\"").append(label).append("\"} ")
                 .append(adapterRegistry == null ? 0 : adapterRegistry.size()).append('\n');
+        sb.append("# HELP kompile_llm_kv_compression_ratio Active KV pool compression ratio (>1 when active-quantized)\n");
+        sb.append("# TYPE kompile_llm_kv_compression_ratio gauge\n");
+        sb.append("kompile_llm_kv_compression_ratio{model=\"").append(label).append("\"} ")
+                .append(engine.getKvMemoryCompressionRatio()).append('\n');
+        sb.append("# HELP kompile_llm_active_kv_bytes Active KV pool footprint in bytes\n");
+        sb.append("# TYPE kompile_llm_active_kv_bytes gauge\n");
+        sb.append("kompile_llm_active_kv_bytes{model=\"").append(label).append("\"} ")
+                .append(engine.getActiveKvMemoryBytes()).append('\n');
         return sb.toString();
     }
 
@@ -487,24 +518,19 @@ public final class ContinuousBatchDriver implements AutoCloseable {
                 return null;
             }
             ArchitectureConfig archConfig = arch.getConfig(ggmlMetadata);
-            if (archConfig.getNumLayers() <= 0 || archConfig.getNumKVHeads() <= 0) {
-                return null;
-            }
-            int headDim = archConfig.getHeadDim() > 0
-                    ? archConfig.getHeadDim()
-                    : (archConfig.getNumAttentionHeads() > 0
-                            ? archConfig.getHiddenSize() / archConfig.getNumAttentionHeads()
-                            : 0);
-            if (headDim <= 0) {
+            int kvHeads = arch.pagedKvHeads(ggmlMetadata);
+            int headDim = arch.pagedKvHeadDim(ggmlMetadata);
+            if (archConfig.getNumLayers() <= 0 || kvHeads <= 0 || headDim <= 0) {
                 return null;
             }
 
             Map<String, INDArray> sharedWeights = extractSharedGgufWeights(decoder, archConfig.getNumLayers());
             boolean hasStandardQkv = sharedWeights.containsKey("blk.0.attn_q.weight")
-                    || sharedWeights.containsKey("blk.0.attn_qkv.weight");
+                    || sharedWeights.containsKey("blk.0.attn_qkv.weight")
+                    || sharedWeights.containsKey("blk.0.attn_kv_a_mqa.weight");
             if (!sharedWeights.containsKey("token_embd.weight") || !hasStandardQkv) {
                 logger.info("Skipping ContinuousBatchEngine paged graph for '{}': decoder weights do not expose "
-                        + "standard paged-attention QKV projections", arch.getName());
+                        + "standard paged-attention QKV/MLA projections", arch.getName());
                 return null;
             }
 
@@ -530,7 +556,7 @@ public final class ContinuousBatchDriver implements AutoCloseable {
                     resolvedConfig,
                     pagedDecodeGraph,
                     archConfig.getNumLayers(),
-                    archConfig.getNumKVHeads(),
+                    kvHeads,
                     headDim,
                     targetDtype);
         } catch (UnsupportedOperationException unsupported) {
@@ -583,6 +609,12 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             mapVar(decoder, sdLayer + "self_attn.k_norm.weight", ggufLayer + "attn_k_norm.weight", weights);
             mapVar(decoder, sdLayer + "self_attn.q_norm_" + layer + ".weight", ggufLayer + "attn_q_norm.weight", weights);
             mapVar(decoder, sdLayer + "self_attn.k_norm_" + layer + ".weight", ggufLayer + "attn_k_norm.weight", weights);
+            // DeepSeek-V2/V3 MLA absorbed projections
+            mapVar(decoder, sdLayer + "self_attn.q_a_proj.weight", ggufLayer + "attn_q_a.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.q_a_layernorm.weight", ggufLayer + "attn_q_a_norm.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.q_b_proj.weight", ggufLayer + "attn_q_b.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.kv_a_proj_with_mqa.weight", ggufLayer + "attn_kv_a_mqa.weight", weights);
+            mapVar(decoder, sdLayer + "self_attn.kv_a_layernorm.weight", ggufLayer + "attn_kv_a_norm.weight", weights);
             mapVar(decoder, sdLayer + "mlp.gate_proj.weight", ggufLayer + "ffn_gate.weight", weights);
             mapVar(decoder, sdLayer + "mlp.up_proj.weight", ggufLayer + "ffn_up.weight", weights);
             mapVar(decoder, sdLayer + "mlp.down_proj.weight", ggufLayer + "ffn_down.weight", weights);
