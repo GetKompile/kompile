@@ -135,7 +135,7 @@ Start with the core CLI and Web Harness. Add the Coding Tools review app or loca
 | **Local Runtime & Model Staging** | Run local open-weight coding models, dense code/memory embeddings, and OpenAI `/v1` serving (`:8090`) on your own hardware. | `kompile install local-runtime` · `kompile install model-staging` |
 
 > [!TIP]
-> **Need decision support agents over messy catalogs, PDFs, invoices, and ERPs?** See **[Krucible](/krucible/)**, our dedicated Contextual Intelligence (`:8083`) harness built on the same open-source foundation (alongside **Elthoria** for interactive worlds).
+> **Looking beyond coding?** See **[Krucible](/krucible/)** for messy product catalogs, SKU/parts lists, spreadsheets, and ERP exports, or **[Kronicle](/kronicle/)** for a lightweight personal brain and voice/note recorder built on the same open-source foundation (alongside **Elthoria** for interactive worlds).
 
 **Next step:** **[Explore Coding Tools (:8084) →](/coding/)** · **[Modular Companion Apps →](/getting-started/companion-modules)** · **[Local Models & Serving →](/local-models/)**
 
@@ -195,7 +195,8 @@ Apache-2.0 open source, local on your disk, and compatible with the coding CLIs 
 | **Connect your provider or existing CLI** | **[Quickstarts by Audience](/getting-started/quickstarts)** (Claude, Codex, Antigravity, Copilot, OpenCode, OpenRouter, Fireworks, Together, Local Models) |
 | **Build on Kompile in your own harness or IDE** | **[Custom Harness & Vendor Integration](/concepts/custom-harness-integration)** · **[MCP Tools](/mcp/)** · **[ACP v1](/concepts/acp)** |
 | **Run multi-model coding fleets 24/7** | **[24/7 Software Factories](/getting-started/software-factories)** · **[Harness Overview](/concepts/harness)** |
-| **Decision support over messy operational data** | **[Krucible (Contextual Intelligence :8083)](/krucible/)** |
+| **Organize messy catalogs, SKUs & ops data** | **[Krucible](/krucible/)** · **[Krucible for Developers](/krucible/developers)** |
+| **Record thoughts, voice & personal notes** | **[Kronicle](/kronicle/)** · **[Kronicle for Developers](/kronicle/developers)** |
 | **Look up commands & configuration** | **[CLI & Slash Commands](/cli/)** · **[Configuration Reference](/configuration/)** · **[Local Models](/local-models/)** |
 
 </div>

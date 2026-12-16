@@ -25,7 +25,7 @@ export default defineConfig({
       .replace(/\.md$/, '')
     const canonical = `${siteUrl}${rel}`
     const title = pageData.title
-      ? pageData.title.includes('Kompile') || pageData.title.includes('Krucible')
+      ? pageData.title.includes('Kompile') || pageData.title.includes('Krucible') || pageData.title.includes('Kronicle')
         ? pageData.title
         : `${pageData.title} | Kompile`
       : 'Kompile | The Peer-Synced Workbench for Coding Agents'
@@ -141,6 +141,7 @@ export default defineConfig({
       { text: 'Harness', link: '/concepts/harness' },
       { text: 'Coding Tools', link: '/coding/' },
       { text: 'Krucible', link: '/krucible/' },
+      { text: 'Kronicle', link: '/kronicle/' },
       {
         text: 'Reference',
         items: [
@@ -168,7 +169,10 @@ export default defineConfig({
           { text: 'Quick Start', link: '/getting-started/' },
           { text: 'Peer-Synced Recall & Search', link: '/concepts/memory-layer-for-other-harnesses' },
           { text: '24/7 Software Factories', link: '/getting-started/software-factories' },
-          { text: 'Krucible (Decision Support)', link: '/krucible/' },
+          { text: 'Krucible (Messy Catalogs & Ops Data)', link: '/krucible/' },
+          { text: 'Krucible: For Developers & Integrators', link: '/krucible/developers' },
+          { text: 'Kronicle (Personal Brain & Recording)', link: '/kronicle/' },
+          { text: 'Kronicle: For Developers & Integrators', link: '/kronicle/developers' },
           { text: 'Data Wrangling & Messy Catalogs', link: '/getting-started/data-wrangling-and-logistics' },
           { text: 'SKUs, Logistics & Type Hierarchies', link: '/getting-started/sku-catalog-type-hierarchies' },
           { text: 'Worked Examples & Test Cases', link: '/getting-started/worked-examples' },

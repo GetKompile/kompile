@@ -1,8 +1,8 @@
 ---
 layout: home
-title: Krucible | Local-First Decision Support for Messy Data
+title: Krucible | Organize Messy Catalogs, Parts & Operational Data
 titleTemplate: false
-description: Forge disparate spreadsheets, PDFs, ERPs, and workspace feeds into verifiable .kgraph decision agents with proof traces. Replaces fragile RAG and Snowflake-locked enterprise platforms.
+description: Clean up messy product catalogs, large SKU and parts lists, supplier spreadsheets, scanned PDFs, and ERP exports into organized, citation-backed answers — right on your own computer.
 head:
   - - meta
     - property: og:image
@@ -10,179 +10,179 @@ head:
 
 hero:
   name: Krucible
-  text: Local-First Decision Support for Messy Data
-  tagline: Forge disparate spreadsheets, PDFs, ERPs, and workspace feeds into verifiable .kgraph decision agents with proof traces. Replaces fragile RAG and cloud-locked enterprise platforms.
+  text: Make Sense of Messy Catalogs, Parts & Spreadsheets
+  tagline: Turn thousands of inconsistent SKUs, supplier price sheets, bills of materials, scanned PDFs, and ERP exports into organized, trustworthy answers — right on your own computer, without hand-cleaning every file.
   image:
     src: /images/logo/krucible-logo.jpg
     alt: Krucible Logo
   actions:
     - theme: brand
       text: Try Krucible Today
-      link: '#run-krucible-today'
+      link: '#try-krucible'
     - theme: alt
-      text: Worked Catalog & Ops Examples
-      link: /getting-started/worked-examples
+      text: Full Krucible Docs ↗
+      link: https://getkompile.github.io/Krucible/
+    - theme: alt
+      text: For Developers
+      link: /krucible/developers
 
 features:
-  - title: Contextual Intelligence Workspace (:8083)
-    details: One focused browser workspace for Fact Sheets, .kgraph archives, fuzzy type resolution, Graph Explorer, GraphRAG QA, Ontologies, Reasoning, and Audit simulation with live SSE updates.
-    link: /getting-started/contextual-intelligence-walkthrough
-    linkText: Contextual Intelligence walkthrough
-  - title: Fact Sheets & Direct Source Ingestion
-    details: Attach PDFs, scanned invoices, supplier spreadsheets, local folders, URLs, or live workspace and ERP connectors directly inside Contextual Intelligence without setting up a warehouse first.
-    link: /concepts/fact-sheets
-    linkText: How Fact Sheets work
-  - title: Reconcile Entities & Fuzzy Types
-    details: Resolve duplicate SKUs, vendor aliases, and overlapping categories across conflicting schemas using fuzzy ontologies, conflict filters, and inspectable provenance.
+  - title: Built for Large Product Catalogs & Parts Lists
+    details: Organize thousands of SKUs, industrial parts, and assemblies scattered across merchant feeds, supplier sheets, and warehouse exports — even when part numbers and categories don't line up.
+    link: /getting-started/data-wrangling-and-logistics
+    linkText: Catalogs & high-volume data
+  - title: Drop In Real Spreadsheets & Scanned PDFs
+    details: Bring in multi-tab Excel workbooks (keeping formulas and sheet locations intact), messy CSVs, scanned supplier bulletins, and invoices without rewriting files or building a cloud warehouse first.
+    link: https://getkompile.github.io/Krucible/analysts/spreadsheets-and-pdfs
+    linkText: Spreadsheets & PDFs guide
+  - title: Match Duplicates & Spot Conflicting Files
+    details: Automatically group spelling variations like "SKU-4410" vs "Cab Sauv 750ml" or "APEX IND. SUPP. LLC" vs "Apex Industrial Supply Inc", and put disagreeing rows side by side instead of silently overwriting them.
     link: /getting-started/sku-catalog-type-hierarchies
-    linkText: SKUs, logistics & type hierarchies
-  - title: Multi-Hop Reasoning With Proof Traces
-    details: Verify operational claims as SUPPORTED, REFUTED, or UNKNOWN and inspect walkable derivation traces showing exact source records, rules fired, conflicts, and missing-data gaps.
-    link: /concepts/reasoning-traces
-    linkText: How reasoning traces work
-  - title: Portable .kgraph Decision Artifacts
-    details: Package reconciled entities, relations, ontologies, and provenance into a single .kgraph file you can version, fork for counterfactual tests, inspect offline, or sync across peers.
-    link: /concepts/portable-knowledge-bases
-    linkText: Portable knowledge bases
-  - title: Grounded Verification Over MCP (Apache-2.0)
-    details: Run completely on your own laptop, workstation, or VPC with local models or any frontier API, and expose ask_graph_verify and graph_reason over MCP to any coding or ops agent.
-    link: /mcp/
-    linkText: MCP graph & verification tools
+    linkText: SKUs, parts & category trees
+  - title: Category Trees & Confidence Scores
+    details: Map overlapping product and part rules automatically — so a lithium-battery drill inherits "No Air Freight" or a wine bundle inherits "Cold-Chain Required" even when a supplier spreadsheet left that column blank.
+    link: /getting-started/sku-catalog-type-hierarchies
+    linkText: How category rules work
+  - title: Answers With Exact Row & Page Citations
+    details: Every question returns SUPPORTED, REFUTED, or UNKNOWN with the exact spreadsheet tab, row number, or PDF page behind the answer — plus a clear list of any missing approvals or records.
+    link: /getting-started/worked-examples
+    linkText: Worked catalog & ops examples
+  - title: Private & Local on Your Own Machine
+    details: Keep sensitive pricing sheets, supplier contracts, and read-only ERP pulls on hardware you control, using your existing AI accounts or offline local models. Open source under Apache-2.0.
+    link: https://getkompile.github.io/Krucible/
+    linkText: Visit Krucible site ↗
 ---
 
 <div class="vp-doc" style="max-width: 820px; margin: 24px auto 48px;">
 
 <p style="text-align: center; font-size: 0.92rem; opacity: 0.85; margin: 0 0 36px;">
-  <strong>Part of the Kompile Harness Ecosystem</strong> (Kompile · Krucible · Elthoria) · <strong>Apache-2.0 Open Source</strong> · <strong>Powered Today by Contextual Intelligence (:8083)</strong> · <strong>Dedicated Standalone Module Coming</strong>
+  <strong>Part of the Kompile Ecosystem</strong> (Kompile · Krucible · Kronicle · Elthoria) · <strong>Apache-2.0 Open Source</strong> · <strong>Dedicated Site:</strong> <a href="https://getkompile.github.io/Krucible/">getkompile.github.io/Krucible</a>
 </p>
 
-## Forge disparate operational sources into verifiable decisions
+## Built for the messy data already sitting on your desk
 
-Krucible is an Apache-2.0, local-first decision support harness built around the **Contextual Intelligence (`:8083`)** application. Instead of relying on chunk-based RAG that fabricates answers or waiting months for a closed enterprise decision platform, Krucible refines messy documents, spreadsheets, and operational feeds into reconciled relations and proof-backed verdicts on your own hardware.
+If you manage a **large product catalog**, **thousands of parts or SKUs**, **bills of materials (BOMs)**, or **supplier spreadsheets and invoices**, you already know the real bottleneck isn't writing fancy queries — it's that the source files don't agree with each other:
+
+- Supplier A calls it `M6-20 SS Bolt`, Supplier B calls it `Bolt M6x20 Stainless`, and your warehouse sheet lists `PART-88412`.
+- Your storefront export still marks `SKU-4410` as standard shipping, while a supplier PDF from last month switched it to refrigerated cold-chain.
+- A single product needs multiple rules at once (for example, a gift box that is simultaneously a *Bundle*, *Red Wine*, *Age-Restricted*, and *Cold-Chain Required*), so a single "Category" column in Excel constantly drops rules.
+- Dropping those files into ordinary AI chat flattens tables, loses column headers, and guesses when two files contradict each other.
+
+**Krucible** gives analysts and analyst-level developers a local workbench to pull those messy files together, clean up duplicates and conflicts transparently, and get answers you can trace straight back to the exact row or page.
+
+---
+
+## Key ideas in plain English (before you dive in)
+
+Krucible uses a few specific concepts to keep large catalogs organized. Here is what each one means in everyday terms before you see them in the workspace:
+
+- **Source Folder (called a *Fact Sheet*):** A project container where you group the files for one catalog, product line, or audit — Excel workbooks, CSV exports, supplier PDFs, emails, or read-only pulls from your ERP.
+- **Name & Part Matching:** Instead of forcing you to write fragile `VLOOKUP` or regex scripts, Krucible proposes matches across inconsistent SKU codes, part descriptions, and supplier names so related rows link to one clean item.
+- **Category Tree (called an *ontology* under the hood):** Think of this as a shared family tree of product types, part families, and shipping or compliance rules. For example, once the tree knows that `Red Wine` belongs under `Wine`, and `Wine` requires `Age-Restricted` delivery, every Cabernet or Merlot SKU inherits that rule automatically — even if the vendor CSV never filled in a compliance column. You **do not** have to write this tree by hand; Krucible drafts it from your files and lets you review or tweak it in plain tables.
+- **Confidence Scores for Borderline Items (called *fuzzy types*):** Real catalogs have gray areas. When a supplier notice implies temperature sensitivity or air-freight risk without a formal flag, Krucible attaches a percentage score (such as `Cold-Chain Likely: 88%` or `Fulfillment Risk: 96%`) so borderline SKUs float to the top instead of getting buried in rigid yes/no columns.
+- **Side-by-Side Conflicts:** When two files disagree on a price, shipping class, quantity, or spec, Krucible refuses to silently overwrite one with the other. It shows both rows side by side so you can pick the authoritative source and save a short note explaining why.
+- **Three Clear Verdicts & Citation Trails:** When you ask a question across your catalog, Krucible answers **`SUPPORTED`**, **`REFUTED`**, or **`UNKNOWN`** and lists the exact workbook tab, row, or PDF page behind each step. If a required approval or document is missing, it says `UNKNOWN` and tells you what is missing instead of guessing.
+- **Saved Catalog File (`.kgraph`):** All of your cleaned-up items, links, category rules, and source citations live inside one portable `.kgraph` file on your machine. You can version it, copy it to test "what-if" changes safely, or share it with teammates without migrating data into a cloud warehouse.
+
+---
+
+## How an investigation works in four steps
 
 ```text
-  Disparate Sources (PDFs · Scans · Spreadsheets · Slack · Drive · Email · 11 ERPs)
-      │
-      ├──► 1. Fact Sheets & Connectors   (Contextual Intelligence /fact-sheets · optional Crawl Manager :8082)
-      │
-      ├──► 2. Reconcile & Sort           (.kgraph & Fuzzy Types /kgraph · Ontologies /ontology · Graph Explorer /explore)
-      │
-      ├──► 3. Reason & Verify            (GraphRAG QA /ask · Reasoning /reasoning · Audit & Simulation /audit)
-      │
-      └──► 4. Ship & Query               (Portable .kgraph artifact · peer sync · MCP verification for any agent)
+  1. Drop In Your Files         Excel workbooks · CSV/part catalogs · PDFs · Emails · ERP pulls
+         │
+         ▼
+  2. Clean Up & Match           Flag mixed currencies & blank IDs · Group duplicate SKUs/vendors
+         │                      Put conflicting rows side by side · Review category rules
+         ▼
+  3. Ask & Test "What-If"       Get SUPPORTED / REFUTED / UNKNOWN with exact cell & page citations
+         │                      Test fixes (like moving stock or updating a supplier) safely
+         ▼
+  4. Export & Share             Download a cited Markdown brief, save to Obsidian, or share your .kgraph
 ```
 
-### Inside the Contextual Intelligence (`:8083`) workspace
+---
 
-- **Fact Sheets & Source Connectors (`/fact-sheets`):** Upload files, paste inline text, point at local folders or URLs, or connect live workspace and ERP feeds with connection tests. Launch harness-backed ingestion directly from `:8083`, then attach, fork, or export `.kgraph` archives.
-- **`.kgraph` & Fuzzy Types (`/kgraph`):** Inspect portable `.kgraph` archives across Visual, Ontology, Logic, and Artifacts tabs, filter for fuzzy multi-type or conflicted entities, and activate an archive across the whole workspace.
-- **Graph Explorer (`/explore`) & GraphRAG QA (`/ask`):** Browse entities, typed relations, and source excerpts, and ask multi-hop operational questions with supporting and contradicting evidence cited inline.
-- **Build (`/build`), Ontologies (`/ontology`), Reasoning (`/reasoning`) & Audit (`/audit`):** Configure extraction presets and fallbacks, inspect schema conformance and entailment traces, verify claims (`SUPPORTED`, `REFUTED`, `UNKNOWN`), and run counterfactual checks before making a decision.
+## Real catalog & operations tasks Krucible handles
 
-**Next step:** **[Contextual Intelligence Walkthrough (:8083) →](/getting-started/contextual-intelligence-walkthrough)** · **[Large-Scale Data Wrangling & Catalogs →](/getting-started/data-wrangling-and-logistics)** · **[Worked Examples →](/getting-started/worked-examples)**
+### 1. Organizing a Large Product Catalog or Parts List
+Pull together thousands of SKUs, supplier price books, merchant feeds, and bills of materials. Group duplicate part numbers and vendor spellings, standardize overlapping categories (like *Perishable*, *Hazmat*, *Export-Controlled*, or *Single-Source*), and spot unclassified items instead of silently dropping them from counts. — **[Catalog Wrangling Guide →](/getting-started/data-wrangling-and-logistics)** · **[SKUs & Category Trees →](/getting-started/sku-catalog-type-hierarchies)**
+
+### 2. Catching Shipping & Cold-Chain Compliance Conflicts
+Cross-check a stale storefront CSV against a new supplier handling bulletin, warehouse inventory sheet, and port-delay email. Krucible flags the `StandardShip` vs `2-8C ColdChain` disagreement, proves why the holiday bundle is at risk across all four files, and lets you test moving stock to a cold-chain warehouse before issuing a transfer. — **[SKU Cold-Chain Walkthrough ↗](https://getkompile.github.io/Krucible/playbooks/sku-cold-chain)**
+
+### 3. Reconciling Supplier Invoices Against POs & Receiving Reports
+Match inconsistent supplier names (`APEX IND. SUPP. LLC` vs `Apex Industrial Supply Inc`), catch unit-price jumps and damaged-unit shortages between an invoice, purchase order, and receiving report, and generate a dispute summary citing the exact missing credit memo. — **[AP 3-Way Match Walkthrough ↗](https://getkompile.github.io/Krucible/playbooks/invoice-three-way-match)**
+
+### 4. Holding Exceptions When Approvals Are Missing
+When an account manager emails a provisional tariff discount that conflicts with your Master Supplier Agreement, Krucible refuses to rubber-stamp it — returning **`UNKNOWN`** and listing the exact missing VP sign-off needed before approval. — **[Tariff & Waiver Walkthrough ↗](https://getkompile.github.io/Krucible/playbooks/tariff-contract-audit)**
 
 ---
 
-## Plain RAG guesses. Enterprise decision platforms lock you in.
+## Try Krucible today {#try-krucible}
 
-### 1. Document parsers stop at raw JSON
-Agentic document APIs turn PDFs and tables into Markdown or JSON, then stop. Once you have thousands of supplier sheets, invoices, and ERP exports with conflicting aliases and multi-hop business rules, you are still stuck writing ad-hoc glue scripts to reconcile them.
+Krucible is free, open source (Apache-2.0), and runs on your own machine.
 
-Krucible connects ingestion directly to reconciliation and reasoning. Extracted records land in Fact Sheets and a structured knowledge graph where duplicate entities merge cleanly and conflicts surface explicitly instead of getting buried in vector chunks.
+### Option 1: Install Standalone Krucible *(Recommended for Analysts & Catalog Teams)*
 
-### 2. Chunk search cannot prove a multi-hop decision
-Vector similarity grabs a handful of similar paragraphs and asks an LLM to guess. It breaks when an answer depends on joining a supplier contract, a revised tariff rule, an inventory export, and an exception noted in email, and it cannot show which facts contradict each other.
-
-Krucible pairs hybrid retrieval (`graph_search`, `rag_search`) with formal multi-hop reasoning (`ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`, `graph_reason`). Every answer returns a concrete status (`SUPPORTED`, `REFUTED`, or `UNKNOWN`) plus a walkable reasoning trace citing source records, fired rules, conflicting evidence, and missing-data gaps.
-
-### 3. Decision intelligence platforms lock you to cloud warehouses
-Today's enterprise decision intelligence platforms assume your data already lives inside Snowflake or a proprietary enterprise cloud, behind sales-led contracts and multi-month rollouts.
-
-Krucible compiles your operational knowledge into portable `.kgraph` files that run locally on a laptop, workstation, or private VPC. Version them, fork them for counterfactual testing, sync them across peers, or expose them to external agents over standard MCP.
-
-**Next step:** **[Graphs & Grounded Reasoning →](/concepts/graphs-and-reasoning)** · **[Ontologies & Fuzzy Types →](/concepts/ontologies-and-type-schemas)** · **[Reasoning Traces & Explainability →](/concepts/reasoning-traces)**
-
----
-
-## Run Krucible today with Contextual Intelligence (`:8083`) {#run-krucible-today}
-
-Krucible is being broken out into its own dedicated standalone harness module and repository, following the same architecture as **Elthoria**. The core **Contextual Intelligence (`:8083`)** application already ships today, complete with built-in Fact Sheet ingestion and connectors:
+Installs into its own private `~/.krucible` folder with ready-to-run sample playbooks, pre-configured Excel/PDF readers, and read-only ERP connectors:
 
 ```bash
-# 1. Install the base Kompile CLI (free, Apache-2.0)
-curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh | bash
+# macOS & Linux
+curl -fsSL https://raw.githubusercontent.com/GetKompile/Krucible/main/install.sh | bash
 
-# 2. Install Local Runtime and Contextual Intelligence (:8083)
+# Open the browser workbench and try a built-in SKU catalog case
+krucible web --open-browser
+```
+
+*(On Windows PowerShell: `irm https://raw.githubusercontent.com/GetKompile/Krucible/main/install.ps1 | iex` — see the **[Full Krucible Quick Start ↗](https://getkompile.github.io/Krucible/getting-started/)**.)*
+
+### Option 2: Open the Visual Workspace Inside an Existing Kompile Install
+
+If you already use Kompile and want to open Krucible's visual catalog and graph explorer directly:
+
+```bash
 kompile install local-runtime
 kompile install contextual-intelligence
-
-# 3. Launch the Contextual Intelligence workspace (http://localhost:8083)
 kompile web --app contextual-intelligence
 ```
 
-*(Need scheduled, high-volume background crawl pools across large folders or external connectors? Optionally add `kompile install crawl-manager` on `:8082`.)*
-
-From `http://localhost:8083`, create a Fact Sheet, attach local folders, spreadsheets, PDFs, or workspace/ERP connectors, run extraction, and query verified claims directly or over MCP (`ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`).
-
-**Do I need to hand-write formal OWL ontologies or migrate data to a warehouse first?** No. Start from existing local folders, spreadsheets, PDFs, or connected tools. Krucible derives initial schemas and fuzzy type hierarchies incrementally, lets you inspect or refine rules in plain tables and graphs, and keeps every byte on hardware you control.
-
-**Next step:** **[Contextual Intelligence Walkthrough (:8083) →](/getting-started/contextual-intelligence-walkthrough)** · **[Crawl Manager Walkthrough (:8082) →](/getting-started/crawl-manager-walkthrough)** · **[Crawling PDFs & Knowledge Graphs →](/getting-started/pdf-crawl-graph-walkthrough)**
-
 ---
 
-## How Krucible compares to decision intelligence and document platforms
+## Four focused tools on one shared open-source foundation
 
-| Category | Examples | What They Do | How Krucible Differs |
-|---|---|---|---|
-| **Decision Intelligence Platforms** | Quantexa, Aera Technology, RelationalAI (`Rel`), Palantir AIP, Tellius | Enterprise semantic models, operational ontologies, and decision agents over business data. | Closed-source, sales-led, and often tied to Snowflake or proprietary cloud deployments. Krucible is **Apache-2.0, local-first, and portable** (`.kgraph` files you run on your own hardware or VPC). |
-| **Agentic Document Parsers** | Reducto, Extend, LlamaIndex (LlamaParse) | Extract tables, PDFs, and scans into Markdown or typed JSON via cloud APIs. | Stop at extraction. Krucible carries data through **entity reconciliation, fuzzy ontologies, multi-hop reasoning, and proof traces** without per-page cloud lock-in. |
-| **AI-Native MDM & Knowledge Graphs** | Tamr, Senzing, Stardog | Deduplicate enterprise records into golden records or semantic graph layers. | Heavy enterprise MDM deployments. Krucible ships as a **developer-downloadable agent harness** with built-in Fact Sheets, local models, and MCP verification tools. |
-| **Coding & Personal Harnesses** | Claude Code, Codex, OpenCode, Hermes, Kompile | Software engineering loops, repo editing, and personal task automation. | Built for code and chat, not reconciling messy multi-source operational data. Krucible plugs into them over **MCP** whenever a coding or ops agent needs verified operational facts. |
-
-**Next step:** **[Full Ecosystem Comparison (Why Kompile) →](/concepts/why-kompile)** · **[Integrating Into Custom Harnesses →](/concepts/custom-harness-integration)**
-
----
-
-## Three focused harnesses on one shared open-source foundation
-
-Kompile's core runtime, peer architecture, local model stack, and MCP/ACP interfaces power three dedicated harnesses, each focused on one job:
-
-| Harness | Focus | Primary Surface |
+| Product | Built For | Where to Go |
 |---|---|---|
-| **[Kompile](/)** | **Coding-agent workbench** for developers running Claude Code, Codex, OpenCode, Hermes, and local models across machines. | CLI, Web Harness (`:8081`), Coding Tools (`:8084`), Pinned-TLS Peers |
-| **Krucible** *(this page)* | **Decision support harness** for reconciling messy disparate data sources into verifiable `.kgraph` models and proof traces. | Contextual Intelligence (`:8083`), optional Crawl Manager (`:8082`), `.kgraph`, MCP verification *(dedicated module coming)* |
-| **Elthoria** | **Interactive world and game harness** built on Kompile's isolated spin architecture. | Dedicated standalone module & repositories (`elthoria-ai`) |
-
-**Next step:** **[Explore Kompile (Coding Workbench) →](/)** · **[Modular Companion Apps →](/getting-started/companion-modules)**
+| **[Kompile](/)** | **Software developers** running coding agents (Claude Code, Codex, OpenCode, and local models) across repositories and machines. | [Kompile Home](/) |
+| **Krucible** *(this page)* | **Analysts & ops teams** organizing messy product catalogs, parts/SKUs, spreadsheets, PDFs, and ERP exports into cited decisions. | [Full Krucible Docs ↗](https://getkompile.github.io/Krucible/) |
+| **[Kronicle](/kronicle/)** | **Individuals, writers & researchers** recording voice memos, notes, clippings, and synced vaults into a lighter personal brain. | [Kronicle Overview](/kronicle/) |
+| **Elthoria** | **Interactive worlds and tabletop games** built on the same isolated local-first foundation. | [Elthoria Docs ↗](https://elthoria-ai.github.io/elthoria-harness/) |
 
 ---
 
 ## Common questions
 
-**What is Krucible?**
-Krucible is the open-source, local-first decision support harness in the Kompile ecosystem. Built around Contextual Intelligence (`:8083`), it ingests messy disparate sources (PDFs, spreadsheets, Slack, Drive, Email, and 11 ERPs), reconciles conflicting entities and overlapping categories with fuzzy ontologies, and answers multi-hop operational questions with walkable proof traces stored in portable `.kgraph` files.
+**Do I need to design a database schema or write formal ontologies before importing my spreadsheets?**
+No. Drop in your existing Excel workbooks, CSVs, PDFs, or read-only ERP exports as they are. Krucible checks file health, drafts initial categories and entity links from your data, and lets you inspect or refine rules in plain tables.
 
-**Can I run Krucible today, or is it waitlist-only?**
-You can run it today. While Krucible is being separated into its own standalone harness module (like Elthoria), its full engine already ships free under Apache-2.0 through `kompile install local-runtime` and `kompile install contextual-intelligence` (plus optional `kompile install crawl-manager` for scheduled bulk crawl pools).
+**How is this different from uploading spreadsheets to ChatGPT or Claude?**
+Ordinary chat flattens multi-tab workbooks, loses track of column headers across large files, and guesses when two documents disagree. Krucible keeps every cell, formula, and PDF table intact, surfaces conflicts side by side for your sign-off, and refuses to guess when a required document is missing.
 
-**How does Krucible differ from RelationalAI, Quantexa, Aera, or Palantir AIP?**
-Those platforms are closed-source, sales-led enterprise systems that typically require Snowflake or multi-month cloud deployments. Krucible brings ontology-backed decision reasoning and proof traces to a free, Apache-2.0, local-first harness that runs on your own laptop, workstation, or VPC with portable `.kgraph` artifacts.
+**Does my catalog or pricing data have to be uploaded to a cloud warehouse?**
+No. Everything runs locally on your laptop, workstation, or private server and saves into portable `.kgraph` files. You can use your existing cloud AI subscriptions or switch to offline local models so sensitive pricing and supplier contracts never leave your machine.
 
-**How does Krucible differ from Reducto, Extend, or LlamaParse?**
-Document parsers extract clean text or JSON from individual files. Krucible handles what comes next: connecting disparate documents, spreadsheets, and ERP exports, resolving conflicting aliases and overlapping types, running multi-hop business rules, and verifying claims with cited evidence.
-
-**Can Claude Code, Codex, or custom internal agents query Krucible?**
-Yes. Any MCP-compatible agent can connect to Krucible's running Contextual Intelligence workspace (`ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`, `graph_search`, `graph_reason`) to verify operational claims and pull cited evidence without ever accessing raw source credentials.
+**Can I connect my ERP without letting an AI change anything in production?**
+Yes. Krucible's 11 built-in ERP connectors (SAP, NetSuite, Dynamics 365, Oracle, Odoo, Salesforce, and more) are strictly read-only, and your logins stay encrypted on your own computer.
 
 ---
 
-## Put your messy data through Krucible
+## For Developers & Integrators
 
-Apache-2.0 open source, local on your own hardware, and runnable today through Contextual Intelligence (`:8083`).
+Looking for technical architecture, visual workspace routes, formal ontology and reasoning internals, connecting coding or ops agents over MCP (Model Context Protocol), or building from source?
 
-- **[Contextual Intelligence Walkthrough (:8083) →](/getting-started/contextual-intelligence-walkthrough)**
-- **[Large-Scale Data Wrangling & Catalogs →](/getting-started/data-wrangling-and-logistics)**
-- **[Worked Examples & Test Cases →](/getting-started/worked-examples)**
-- **[Browse Releases on GitHub →](https://github.com/GetKompile/kompile/releases)**
+- **[Krucible for Developers & Integrators →](/krucible/developers)** — architecture, workspace routes, reasoning internals, connecting agents over MCP, and platform comparisons
+- **[Standalone Krucible Developer Docs ↗](https://getkompile.github.io/Krucible/developers/)** — module layout, bundled MCP tools, ERP endpoint specs, and spin packaging
+- **[Worked Catalog & Ops Examples →](/getting-started/worked-examples)**
+- **[Browse Releases on GitHub ↗](https://github.com/GetKompile/Krucible/releases)**
 
 </div>
