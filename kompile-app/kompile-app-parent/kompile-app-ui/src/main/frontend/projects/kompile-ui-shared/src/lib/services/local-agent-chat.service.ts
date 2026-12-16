@@ -95,6 +95,8 @@ export interface SessionConfigSnapshot {
   continue?: CommandEventData;
   judge?: CommandEventData;
   subagents?: CommandEventData;
+  processEnforcer?: CommandEventData;
+  buildEnforcer?: CommandEventData;
   failover?: CommandEventData;
 }
 
@@ -354,6 +356,32 @@ export interface HarnessRunStatus {
   elapsedMs?: number;
   receivedAt?: number;
 }
+/** Persistent per-turn notice of what the harness detected and injected into the prompt. */
+export interface HarnessPromptContext {
+  model: string;
+  provider?: string;
+  profile: string;
+  parameterBillions?: number;
+  contextWindow: number;
+  localRoute?: boolean;
+  severity: 'info' | 'warning';
+  summary: string;
+  sections?: {
+    systemTokens?: number;
+    projectTokens?: number;
+    projectOmittedTokens?: number;
+    toolTokens?: number;
+    toolCount?: number;
+    toolsCompacted?: boolean;
+    toolsSavedTokens?: number;
+    memoryTokens?: number;
+    reminderTokens?: number;
+    totalInjectedTokens?: number;
+    percentOfWindow?: number;
+  };
+  adjustments?: string[];
+  warnings?: string[];
+}
 /** The run stopped taking live input before it took this control; nothing of it ran. */
 export class HarnessRunClosedError extends Error {
   constructor(message: string) {
@@ -522,6 +550,7 @@ export class LocalAgentChatService extends BaseService {
   private sessionTitle$ = new Subject<{ sessionId: string; title: string }>();
   private compaction$ = new Subject<CompactionEvent>();
   private runStatus$ = new Subject<HarnessRunStatus | null>();
+  private promptContext$ = new Subject<HarnessPromptContext>();
 
   // Array buffer for efficient string accumulation
   private contentChunks: string[] = [];
@@ -1464,6 +1493,28 @@ export class LocalAgentChatService extends BaseService {
                 }
                 break;
 
+              case 'prompt_context':
+                if (parsed && typeof parsed === 'object' && typeof parsed.summary === 'string' && parsed.summary.trim()) {
+                  this.promptContext$.next({
+                    model: typeof parsed.model === 'string' ? parsed.model : '',
+                    provider: typeof parsed.provider === 'string' ? parsed.provider : undefined,
+                    profile: typeof parsed.profile === 'string' ? parsed.profile : 'standard',
+                    parameterBillions: typeof parsed.parameterBillions === 'number' && Number.isFinite(parsed.parameterBillions)
+                      ? parsed.parameterBillions : undefined,
+                    contextWindow: typeof parsed.contextWindow === 'number' && Number.isFinite(parsed.contextWindow)
+                      ? parsed.contextWindow : 0,
+                    localRoute: parsed.localRoute === true,
+                    severity: parsed.severity === 'warning' ? 'warning' : 'info',
+                    summary: parsed.summary.trim(),
+                    sections: parsed.sections && typeof parsed.sections === 'object' ? parsed.sections : undefined,
+                    adjustments: Array.isArray(parsed.adjustments)
+                      ? parsed.adjustments.filter((x: unknown): x is string => typeof x === 'string') : [],
+                    warnings: Array.isArray(parsed.warnings)
+                      ? parsed.warnings.filter((x: unknown): x is string => typeof x === 'string') : []
+                  });
+                }
+                break;
+
               case 'control': {
                 const pending = this.pendingControls.get(parsed.requestId);
                 if (pending) {
@@ -2358,6 +2409,11 @@ export class LocalAgentChatService extends BaseService {
   /** Live runtime status updates (e.g. local model loading from disk, staging, DSP compilation). */
   getRunStatus(): Observable<HarnessRunStatus | null> {
     return this.runStatus$.asObservable();
+  }
+
+  /** Persistent per-turn notice describing detected model capacity and prompt injections. */
+  getPromptContext(): Observable<HarnessPromptContext> {
+    return this.promptContext$.asObservable();
   }
 
   // ═══════════════════════════════════════════════════════════════════════════════

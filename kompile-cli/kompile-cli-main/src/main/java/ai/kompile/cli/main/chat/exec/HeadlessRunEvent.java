@@ -52,6 +52,7 @@ public record HeadlessRunEvent(
         CONTROL,
         ACTIVITY,
         STATUS,
+        PROMPT_CONTEXT,
         TURN_STARTED,
         TURN_COMPLETE,
         SESSION_READY,
@@ -219,6 +220,12 @@ public record HeadlessRunEvent(
         }
         return new HeadlessRunEvent(0, Type.STATUS, sessionId, "", "", "",
                 "", true, Math.max(0L, elapsedMs), 0, "", Map.of(), payload);
+    }
+
+    /** Persistent per-turn prompt-injection & detected model-capacity notice for CLI/web chat. */
+    public static HeadlessRunEvent promptContext(String sessionId, ObjectNode payload) {
+        return new HeadlessRunEvent(0, Type.PROMPT_CONTEXT, sessionId, "", "", "",
+                "", true, 0, 0, "", Map.of(), payload);
     }
 
     public static HeadlessRunEvent completed(String sessionId, String text,

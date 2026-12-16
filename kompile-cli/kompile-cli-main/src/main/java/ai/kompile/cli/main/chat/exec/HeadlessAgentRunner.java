@@ -809,6 +809,11 @@ public final class HeadlessAgentRunner {
                 opts.workingDirectory());
         loop.setSessionMetrics(metrics);
         loop.setMemoryMandateAllowed(opts.memoryEnabled());
+        loop.setPromptContextListener(report -> {
+            if (!events.isClosed() && report != null) {
+                events.publish(HeadlessRunEvent.promptContext(opts.sessionId(), report.toJson(mapper)));
+            }
+        });
 
         AtomicBoolean cancel = new AtomicBoolean(false);
         loop.setCancelSignal(cancel);
@@ -892,7 +897,9 @@ public final class HeadlessAgentRunner {
                 null, opts.sessionId(), opts.memoryEnabled(), opts.workingDirectory());
         String memoryContext = productPolicy == null
                 ? (config.isKompileLocalServing()
-                        ? chatMemory.buildMemoryContext(resolvedPrompt, ChatMemory.LOCAL_MODEL_MEMORY_CONTEXT_CHARS)
+                        ? chatMemory.buildMemoryContext(resolvedPrompt,
+                                ai.kompile.cli.main.chat.agent.PromptInjectionBudget.memoryBudgetChars(
+                                        config.getModel(), loop.resolvedContextWindowTokens()))
                         : chatMemory.buildMemoryContext(resolvedPrompt))
                 : null;
         String effectivePrompt = memoryContext == null || memoryContext.isBlank()

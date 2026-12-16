@@ -1460,6 +1460,39 @@
             </span>
           </div>
 
+          <!-- Prompt Context / Injection Notice -->
+          <div *ngIf="message.role === 'assistant' && message.promptContext as pc"
+            class="query-info-bar prompt-context-bar"
+            [class.is-warning]="pc.severity === 'warning'"
+            data-testid="prompt-context-bar">
+            <span class="query-info-toggle" (click)="togglePromptContext(message)">
+              <span class="query-info-icon" aria-hidden="true">{{ pc.severity === 'warning' ? '⚠️' : 'ℹ️' }}</span>
+              <span class="query-info-label">{{ pc.summary }}</span>
+              <span class="query-info-chevron">{{ pc.expanded ? '&#x25BC;' : '&#x25B6;' }}</span>
+            </span>
+            <div *ngIf="pc.expanded" class="query-info-detail">
+              <div class="query-info-row" *ngIf="pc.sections as sec">
+                <span class="query-info-field">Injected:</span>
+                <span class="query-info-value">
+                  System ~{{ sec.systemTokens || 0 }} tok
+                  <ng-container *ngIf="sec.projectTokens"> · Project/skills ~{{ sec.projectTokens }} tok</ng-container>
+                  <ng-container *ngIf="sec.toolTokens"> · Tools ~{{ sec.toolTokens }} tok ({{ sec.toolCount || 0 }}{{ sec.toolsCompacted ? ', compacted' : '' }})</ng-container>
+                  <ng-container *ngIf="sec.memoryTokens"> · Memory ~{{ sec.memoryTokens }} tok</ng-container>
+                  <ng-container *ngIf="sec.reminderTokens"> · Reminders ~{{ sec.reminderTokens }} tok</ng-container>
+                  <ng-container *ngIf="pc.contextWindow"> · Total ~{{ sec.totalInjectedTokens || 0 }} / {{ formatTokenCount(pc.contextWindow) }} ({{ sec.percentOfWindow || 0 }}%)</ng-container>
+                </span>
+              </div>
+              <div class="query-info-row" *ngIf="pc.adjustments && pc.adjustments.length > 0">
+                <span class="query-info-field">Adjusted:</span>
+                <span class="query-info-value">{{ pc.adjustments.join('; ') }}</span>
+              </div>
+              <div class="query-info-row prompt-context-warning" *ngIf="pc.warnings && pc.warnings.length > 0">
+                <span class="query-info-field">Warning:</span>
+                <span class="query-info-value">{{ pc.warnings.join('; ') }}</span>
+              </div>
+            </div>
+          </div>
+
           <!-- Query Transformation Info -->
           <div *ngIf="message.role === 'assistant' && message.queryInfo?.wasRewritten"
             class="query-info-bar" data-testid="query-info-bar">

@@ -39,7 +39,7 @@ export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
 import { isHarnessBackendMode } from '@shared/services/config.service';
 import { ServiceEndpointRouter } from '@shared/services/service-endpoint-routing';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
-import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessRunClosedError, HarnessRunStatus, WorkflowTeam } from '@shared/services/local-agent-chat.service';
+import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessPromptContext, HarnessRunClosedError, HarnessRunStatus, WorkflowTeam } from '@shared/services/local-agent-chat.service';
 import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
 import { ChatHistoryService, ChatMessageDto } from '@shared/services/chat-history.service';
@@ -190,6 +190,7 @@ interface UnifiedMessage extends CommandMessageMetadata {
   /** True when the user cancelled streaming before the response completed */
   stopped?: boolean;
   tokenMetrics?: TokenMetrics;
+  promptContext?: HarnessPromptContext & { expanded?: boolean };
 }
 
 // Session for persistence
@@ -3389,6 +3390,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (status) this.shouldScrollToBottom = true;
     });
 
+    // Persistent per-turn prompt injection & detected model capacity notice.
+    const promptContextSub = this.agentChatService.getPromptContext?.().subscribe(ctx => {
+      if (!this.streamIsCurrent(revision)) return;
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant') {
+        lastMsg.promptContext = { ...ctx, expanded: ctx.severity === 'warning' };
+        this.cdr.detectChanges();
+      }
+    });
+
     // Subscribe to chat stats (token metrics)
     const statsSub = this.agentChatService.getChatStats().subscribe((stats) => {
       if (!this.streamIsCurrent(revision)) return;
@@ -3524,6 +3535,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (toolCallsSub) this.activeStreamingSubs.push(toolCallsSub);
     if (reasoningTrailsSub) this.activeStreamingSubs.push(reasoningTrailsSub);
     if (runStatusSub) this.activeStreamingSubs.push(runStatusSub);
+    if (promptContextSub) this.activeStreamingSubs.push(promptContextSub);
 
     // Add placeholder assistant message
     const assistantMessage: UnifiedMessage = {
@@ -5215,6 +5227,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
 
+  togglePromptContext(message: UnifiedMessage): void {
+    if (message.promptContext) {
+      message.promptContext.expanded = !message.promptContext.expanded;
+      this.cdr.detectChanges();
+    }
+  }
+
   toggleSources(message: UnifiedMessage): void {
     message._sourcesExpanded = !message._sourcesExpanded;
     this.cdr.detectChanges();
@@ -5894,6 +5913,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     { command: '/dashboard-tasks', description: 'Task counts, the task list and the subagent runs this chat launched' },
     { command: '/subagents', description: 'Saved durable child conversations: saved, show <id>, resume <JSON>' },
     { command: '/subagent-config', description: 'Configure subagent concurrency, model bans and failover' },
+    { command: '/process-enforcer', description: 'Configure process enforcer toggle and regex bans for process/shell commands' },
+    { command: '/build-enforcer', description: 'Configure build enforcer toggle and regex bans for build commands' },
     { command: '/subagent-breakdown', description: "Where a subagent's tokens came from: startup, skills, tool loads, results" },
     { command: '/process-logs', description: 'Browse, tail, page, search, or grep managed process & runtime logs' },
     { command: '/test-milestones', description: 'Recent session test milestones (auto capture + agent records)' },

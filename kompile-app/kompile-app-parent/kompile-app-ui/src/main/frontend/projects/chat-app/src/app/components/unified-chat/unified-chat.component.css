@@ -2070,6 +2070,18 @@
   color: var(--text-primary);
   word-break: break-word;
 }
+.prompt-context-bar .query-info-label {
+  font-weight: 500;
+  color: var(--text-secondary, var(--color-secondary));
+}
+.prompt-context-bar.is-warning {
+  border-color: var(--color-warning, #d97706);
+}
+.prompt-context-bar.is-warning .query-info-label,
+.prompt-context-warning .query-info-field,
+.prompt-context-warning .query-info-value {
+  color: var(--color-warning, #b45309);
+}
 .query-info-rewritten {
   color: var(--color-secondary);
   font-weight: 500;
