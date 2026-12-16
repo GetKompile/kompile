@@ -167,7 +167,11 @@ public class HarnessSourcesController {
             String enableNgramSpeculation,
             String enableKvPreemption,
             String enableKvHostSwap,
-            String enablePersistentPrefixCache) {
+            String enablePersistentPrefixCache,
+            String kvCacheQuantFormat,
+            String activeKvQuantFormat,
+            String enableAsyncDetokenization,
+            String enableRuntimeLoraHooks) {
         public LocalModelRuntimeConfigRequest(
                 String modelId,
                 String maxPrefillLength,
@@ -175,7 +179,8 @@ public class HarnessSourcesController {
                 String prefillChunkSize,
                 boolean reset) {
             this(modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
-                    null, null, null, null, null, null, null, null, null, null);
+                    null, null, null, null, null, null, null, null, null, null,
+                    null, null, null, null);
         }
     }
 
@@ -463,7 +468,9 @@ public class HarnessSourcesController {
                 req.maxStreams(), req.pagedKvBlockSize(), req.failClosedMemoryAdmission(),
                 req.decodePipelineDepth(), req.pagedKvAttention(),
                 req.maxQueueDepth(), req.enableNgramSpeculation(), req.enableKvPreemption(),
-                req.enableKvHostSwap(), req.enablePersistentPrefixCache()));
+                req.enableKvHostSwap(), req.enablePersistentPrefixCache(),
+                req.kvCacheQuantFormat(), req.activeKvQuantFormat(),
+                req.enableAsyncDetokenization(), req.enableRuntimeLoraHooks()));
     }
 
     @GetMapping("/local-models/diagnostics")

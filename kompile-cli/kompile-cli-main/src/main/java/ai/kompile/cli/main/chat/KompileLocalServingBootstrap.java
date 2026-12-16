@@ -1333,6 +1333,10 @@ public final class KompileLocalServingBootstrap {
         putOptionalBoolean(root, options, "enableKvPreemption");
         putOptionalBoolean(root, options, "enableKvHostSwap");
         putOptionalBoolean(root, options, "enablePersistentPrefixCache");
+        putOptionalString(root, options, "kvCacheQuantFormat");
+        putOptionalString(root, options, "activeKvQuantFormat");
+        putOptionalBoolean(root, options, "enableAsyncDetokenization");
+        putOptionalBoolean(root, options, "enableRuntimeLoraHooks");
         JsonNode deviceLimits = MAPPER.valueToTree(options.get("deviceMemoryLimitsBytes"));
         if (!deviceLimits.isNull()) {
             if (!deviceLimits.isArray() || deviceLimits.isEmpty()) {

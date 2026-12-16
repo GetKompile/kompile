@@ -116,6 +116,22 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For config: keep idle prefix blocks in persistent LRU pool across turns (on | off | auto).")
     private String persistentPrefixCache;
 
+    @CommandLine.Option(names = "--kv-cache-quant",
+            description = "For config: cold persistent KV prefix quantization format (INT8 | FP8 | INT4 | off | auto).")
+    private String kvCacheQuantFormat;
+
+    @CommandLine.Option(names = "--active-kv-quant",
+            description = "For config: active paged KV pool quantization format (INT8 | FP8 | INT4 | off | auto).")
+    private String activeKvQuantFormat;
+
+    @CommandLine.Option(names = "--async-detok",
+            description = "For config: decouple UTF-8 detokenization onto a background thread (on | off | auto).")
+    private String asyncDetokenization;
+
+    @CommandLine.Option(names = "--runtime-lora-hooks",
+            description = "For config: emit in-graph per-layer Q/K/V runtime LoRA hooks in paged decode graph (on | off | auto).")
+    private String runtimeLoraHooks;
+
     @CommandLine.Option(names = "--reset",
             description = "For config/diagnostics: reset overrides back to defaults.")
     private boolean resetConfig;
@@ -272,7 +288,11 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 || ngramSpeculation != null
                 || kvPreemption != null
                 || kvHostSwap != null
-                || persistentPrefixCache != null;
+                || persistentPrefixCache != null
+                || kvCacheQuantFormat != null
+                || activeKvQuantFormat != null
+                || asyncDetokenization != null
+                || runtimeLoraHooks != null;
         int recycled = 0;
         LocalModelRuntimeConfig updated;
         if (resetConfig) {
@@ -302,6 +322,14 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     ? LocalModelRuntimeConfig.parseBooleanSetting(kvHostSwap, "enableKvHostSwap") : null;
             Boolean reqPersistPrefix = persistentPrefixCache != null
                     ? LocalModelRuntimeConfig.parseBooleanSetting(persistentPrefixCache, "enablePersistentPrefixCache") : null;
+            String reqColdKvQuant = kvCacheQuantFormat != null
+                    ? LocalModelRuntimeConfig.parseKvQuantFormatSetting(kvCacheQuantFormat, "kvCacheQuantFormat") : null;
+            String reqActiveKvQuant = activeKvQuantFormat != null
+                    ? LocalModelRuntimeConfig.parseKvQuantFormatSetting(activeKvQuantFormat, "activeKvQuantFormat") : null;
+            Boolean reqAsyncDetok = asyncDetokenization != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(asyncDetokenization, "enableAsyncDetokenization") : null;
+            Boolean reqRuntimeLora = runtimeLoraHooks != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(runtimeLoraHooks, "enableRuntimeLoraHooks") : null;
             updated = LocalModelRuntimeConfig.applyPatch(home, modelTarget,
                     new LocalModelRuntimeConfig.RuntimePatch(
                             reqPrefill, maxPrefill != null,
@@ -316,7 +344,11 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             reqNgramSpec, ngramSpeculation != null,
                             reqKvPreempt, kvPreemption != null,
                             reqKvHostSwap, kvHostSwap != null,
-                            reqPersistPrefix, persistentPrefixCache != null));
+                            reqPersistPrefix, persistentPrefixCache != null,
+                            reqColdKvQuant, kvCacheQuantFormat != null,
+                            reqActiveKvQuant, activeKvQuantFormat != null,
+                            reqAsyncDetok, asyncDetokenization != null,
+                            reqRuntimeLora, runtimeLoraHooks != null));
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
         } else {
             updated = LocalModelRuntimeConfig.load(home);

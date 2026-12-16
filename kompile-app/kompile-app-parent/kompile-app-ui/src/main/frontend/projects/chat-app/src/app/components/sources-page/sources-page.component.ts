@@ -242,6 +242,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localRuntimeKvPreemptInput = 'auto';
   localRuntimeKvHostSwapInput = 'auto';
   localRuntimePersistPrefixInput = 'auto';
+  localRuntimeColdKvQuantInput = 'auto';
+  localRuntimeActiveKvQuantInput = 'auto';
+  localRuntimeAsyncDetokInput = 'auto';
+  localRuntimeLoraHooksInput = 'auto';
   localRuntimeSaving = false;
   localDiagDspInput = '';
   localDiagDspLevel = 'full';
@@ -1480,6 +1484,12 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       ? 'auto' : (overrides.enableKvHostSwap ? 'on' : 'off');
     this.localRuntimePersistPrefixInput = overrides?.enablePersistentPrefixCache == null
       ? 'auto' : (overrides.enablePersistentPrefixCache ? 'on' : 'off');
+    this.localRuntimeColdKvQuantInput = overrides?.kvCacheQuantFormat || 'auto';
+    this.localRuntimeActiveKvQuantInput = overrides?.activeKvQuantFormat || 'auto';
+    this.localRuntimeAsyncDetokInput = overrides?.enableAsyncDetokenization == null
+      ? 'auto' : (overrides.enableAsyncDetokenization ? 'on' : 'off');
+    this.localRuntimeLoraHooksInput = overrides?.enableRuntimeLoraHooks == null
+      ? 'auto' : (overrides.enableRuntimeLoraHooks ? 'on' : 'off');
   }
 
   saveLocalRuntimeConfig(reset = false): void {
@@ -1503,6 +1513,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
           enableKvPreemption: this.localRuntimeKvPreemptInput || 'auto',
           enableKvHostSwap: this.localRuntimeKvHostSwapInput || 'auto',
           enablePersistentPrefixCache: this.localRuntimePersistPrefixInput || 'auto',
+          kvCacheQuantFormat: this.localRuntimeColdKvQuantInput || 'auto',
+          activeKvQuantFormat: this.localRuntimeActiveKvQuantInput || 'auto',
+          enableAsyncDetokenization: this.localRuntimeAsyncDetokInput || 'auto',
+          enableRuntimeLoraHooks: this.localRuntimeLoraHooksInput || 'auto',
           reset: false
         })
       .pipe(finalize(() => this.localRuntimeSaving = false))

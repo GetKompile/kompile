@@ -1134,6 +1134,40 @@
                     <mat-option value="off">Off</mat-option>
                   </mat-select>
                 </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 155px;">
+                  <mat-label>Cold KV Quant</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeColdKvQuantInput">
+                    <mat-option value="auto">Auto (FP16/32)</mat-option>
+                    <mat-option value="INT8">INT8 (2x)</mat-option>
+                    <mat-option value="FP8">FP8 (2x)</mat-option>
+                    <mat-option value="INT4">INT4 (4x)</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 155px;">
+                  <mat-label>Active KV Quant</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeActiveKvQuantInput">
+                    <mat-option value="auto">Auto (FP16/32)</mat-option>
+                    <mat-option value="INT8">INT8 (2x)</mat-option>
+                    <mat-option value="FP8">FP8 (2x)</mat-option>
+                    <mat-option value="INT4">INT4 (4x)</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 145px;">
+                  <mat-label>Async Detok</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeAsyncDetokInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 155px;">
+                  <mat-label>Runtime LoRA</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeLoraHooksInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
                 <button mat-flat-button color="primary" type="button" (click)="saveLocalRuntimeConfig(false)"
                         [disabled]="localRuntimeSaving" data-testid="save-local-runtime-config-btn">
                   {{ localRuntimeSaving ? 'Saving…' : 'Save' }}

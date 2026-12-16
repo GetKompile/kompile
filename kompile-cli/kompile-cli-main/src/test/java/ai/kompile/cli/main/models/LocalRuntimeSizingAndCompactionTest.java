@@ -213,4 +213,36 @@ class LocalRuntimeSizingAndCompactionTest {
         assertTrue(status.message().contains("decodeDepth=2"));
         assertTrue(status.message().contains("pagedKv=on"));
     }
+
+    @Test
+    void localRuntimeSlashCommandPersistsTier4QuantAndLoraHooksKnobs(@TempDir Path home) {
+        ChatConfig cfg = new ChatConfig("kompile-local", null, "qwen3-8b", null);
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "kv-quant int8", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "active-kv-quant fp8", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "async-detok off", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "lora-hooks on", true).ok());
+
+        LocalModelRuntimeConfig.RuntimeOverrides resolved =
+                LocalModelRuntimeConfig.resolveForModel(home, "qwen3-8b");
+        assertEquals("INT8", resolved.kvCacheQuantFormat());
+        assertEquals("FP8", resolved.activeKvQuantFormat());
+        assertEquals(Boolean.FALSE, resolved.enableAsyncDetokenization());
+        assertEquals(Boolean.TRUE, resolved.enableRuntimeLoraHooks());
+
+        Map<String, Object> opts = new LinkedHashMap<>();
+        LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, "qwen3-8b", home);
+        assertEquals("INT8", opts.get("kvCacheQuantFormat"));
+        assertEquals("FP8", opts.get("activeKvQuantFormat"));
+        assertEquals(Boolean.FALSE, opts.get("enableAsyncDetokenization"));
+        assertEquals(Boolean.TRUE, opts.get("enableRuntimeLoraHooks"));
+
+        LocalRuntimeSettings.Outcome status = LocalRuntimeSettings.execute(home, cfg, "status", true);
+        assertTrue(status.ok());
+        assertTrue(status.message().contains("coldKvQuant=INT8"));
+        assertTrue(status.message().contains("activeKvQuant=FP8"));
+        assertTrue(status.message().contains("asyncDetok=off"));
+        assertTrue(status.message().contains("loraHooks=on"));
+
+        assertFalse(LocalRuntimeSettings.execute(home, cfg, "active-kv-quant bogus", true).ok());
+    }
 }

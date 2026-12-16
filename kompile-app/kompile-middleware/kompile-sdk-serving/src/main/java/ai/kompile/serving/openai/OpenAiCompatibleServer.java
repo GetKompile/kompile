@@ -11,6 +11,7 @@ import org.eclipse.deeplearning4j.llm.generation.SameDiffMemoryUtils;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.QuantizedPagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
@@ -22,6 +23,7 @@ import org.slf4j.LoggerFactory;
 import picocli.CommandLine;
 
 import java.io.File;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -118,6 +120,18 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
             description = "Swap preempted KV blocks to host RAM instead of recomputing (default: ${DEFAULT-VALUE})")
     private boolean kvHostSwap = true;
 
+    @CommandLine.Option(names = {"--kv-cache-quant-format"}, defaultValue = "",
+            description = "Cold KV prefix quantization format: INT8, FP8, INT4, or empty for unquantized")
+    private String kvCacheQuantFormat = "";
+
+    @CommandLine.Option(names = {"--active-kv-quant-format"}, defaultValue = "",
+            description = "Active paged KV pool quantization format: INT8, FP8, INT4, or empty for unquantized")
+    private String activeKvQuantFormat = "";
+
+    @CommandLine.Option(names = {"--async-detokenization"}, defaultValue = "true",
+            description = "Decouple UTF-8 detokenization and SSE delivery onto a background thread (default: ${DEFAULT-VALUE})")
+    private boolean asyncDetokenization = true;
+
     @Override
     public Integer call() throws Exception {
         File modelDir = new File(modelPath);
@@ -213,6 +227,8 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
             int effectiveChunk = pipeline.getEffectivePrefillChunkSize() > 0
                     ? pipeline.getEffectivePrefillChunkSize()
                     : (prefillChunkSize > 0 ? prefillChunkSize : 512);
+            QuantizedPagedKVCache.QuantFormat coldKvQuant = parseQuantFormat(kvCacheQuantFormat);
+            QuantizedPagedKVCache.QuantFormat activeKvQuant = parseQuantFormat(activeKvQuantFormat);
             ContinuousBatchConfig batchConfig = ContinuousBatchConfig.builder()
                     .maxStreams(maxStreams)
                     .maxContextLength(effectiveCtx)
@@ -222,6 +238,9 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
                     .decodePipelineDepth(Math.max(1, decodePipelineDepth))
                     .enablePrefixSharing(prefixCacheEnabled)
                     .enablePersistentPrefixCache(prefixCacheEnabled)
+                    .kvCacheQuantFormat(coldKvQuant)
+                    .activeKvQuantFormat(activeKvQuant)
+                    .enableAsyncDetokenization(asyncDetokenization)
                     .enableKvPreemption(kvPreemption)
                     .enableKvHostSwap(kvHostSwap)
                     .enableNgramSpeculation(speculativeNgram)
@@ -229,7 +248,8 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
                     .build();
             batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);
             log.info("ContinuousBatchEngine enabled for OpenAI server (maxStreams={}, maxQueueDepth={}, "
-                            + "speculativeNgram={})", maxStreams, maxQueueDepth, speculativeNgram);
+                            + "speculativeNgram={}, coldKvQuant={}, activeKvQuant={}, asyncDetok={})",
+                    maxStreams, maxQueueDepth, speculativeNgram, coldKvQuant, activeKvQuant, asyncDetokenization);
         }
         ModelBridge bridge = new ModelBridge(pipeline, chatTemplate, modelId, batchEngine, tokenizer);
         OpenAiRoutes routes = new OpenAiRoutes(bridge, defaultConfig);
@@ -346,6 +366,23 @@ public class OpenAiCompatibleServer implements Callable<Integer> {
         }
 
         return null;
+    }
+
+    static QuantizedPagedKVCache.QuantFormat parseQuantFormat(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String normalized = raw.trim().toUpperCase(Locale.ROOT);
+        if ("NONE".equals(normalized) || "OFF".equals(normalized) || "AUTO".equals(normalized)
+                || "FP16".equals(normalized) || "FP32".equals(normalized) || "BF16".equals(normalized)) {
+            return null;
+        }
+        try {
+            return QuantizedPagedKVCache.QuantFormat.valueOf(normalized);
+        } catch (IllegalArgumentException e) {
+            log.warn("Ignoring unsupported KV quantization format '{}'; keeping unquantized", raw);
+            return null;
+        }
     }
 
     public static void main(String[] args) {

@@ -379,6 +379,10 @@ export interface LocalModelRuntimeOverrides {
   enableKvPreemption?: boolean | null;
   enableKvHostSwap?: boolean | null;
   enablePersistentPrefixCache?: boolean | null;
+  kvCacheQuantFormat?: string | null;
+  activeKvQuantFormat?: string | null;
+  enableAsyncDetokenization?: boolean | null;
+  enableRuntimeLoraHooks?: boolean | null;
 }
 
 export interface LocalModelRuntimeConfigPayload {
@@ -774,6 +778,10 @@ export class HarnessSourcesService {
     enableKvPreemption?: string;
     enableKvHostSwap?: string;
     enablePersistentPrefixCache?: string;
+    kvCacheQuantFormat?: string;
+    activeKvQuantFormat?: string;
+    enableAsyncDetokenization?: string;
+    enableRuntimeLoraHooks?: string;
     reset?: boolean;
   }): Observable<any> {
     return this.http.post(`${this.base}/local-models/config`, body);

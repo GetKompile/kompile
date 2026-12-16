@@ -39,6 +39,10 @@ public final class LocalRuntimeSettings {
                    /local-runtime kv-preemption <on|off|auto> [global]
                    /local-runtime kv-host-swap <on|off|auto> [global]
                    /local-runtime persistent-prefix <on|off|auto> [global]
+                   /local-runtime kv-quant <INT8|FP8|INT4|off|auto> [global]
+                   /local-runtime active-kv-quant <INT8|FP8|INT4|off|auto> [global]
+                   /local-runtime async-detok <on|off|auto> [global]
+                   /local-runtime lora-hooks <on|off|auto> [global]
                    /local-runtime reset [global]""";
 
     public record Outcome(boolean ok, boolean changed, String message, int recycledServers) { }
@@ -205,6 +209,46 @@ public final class LocalRuntimeSettings {
                                     null, false, null, false, null, false, null, false, parsed, true));
                     valueLabel = formatBooleanSetting(parsed);
                 }
+                case "kv-quant", "kv-cache-quant", "cold-kv-quant" -> {
+                    String parsed = LocalModelRuntimeConfig.parseKvQuantFormatSetting(parts[1], "kvCacheQuantFormat");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    parsed, true, null, false, null, false, null, false));
+                    valueLabel = parsed == null ? "auto" : parsed;
+                }
+                case "active-kv-quant" -> {
+                    String parsed = LocalModelRuntimeConfig.parseKvQuantFormatSetting(parts[1], "activeKvQuantFormat");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, parsed, true, null, false, null, false));
+                    valueLabel = parsed == null ? "auto" : parsed;
+                }
+                case "async-detok", "async-detokenization" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "enableAsyncDetokenization");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, parsed, true, null, false));
+                    valueLabel = formatBooleanSetting(parsed);
+                }
+                case "lora-hooks", "runtime-lora-hooks" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "enableRuntimeLoraHooks");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, parsed, true));
+                    valueLabel = formatBooleanSetting(parsed);
+                }
                 default -> {
                     return new Outcome(false, false, USAGE, 0);
                 }
@@ -259,7 +303,11 @@ public final class LocalRuntimeSettings {
                         + ", ngramSpec=" + formatBooleanSetting(effective.enableNgramSpeculation())
                         + ", kvPreempt=" + formatBooleanSetting(effective.enableKvPreemption())
                         + ", kvHostSwap=" + formatBooleanSetting(effective.enableKvHostSwap())
-                        + ", persistPrefix=" + formatBooleanSetting(effective.enablePersistentPrefixCache()));
+                        + ", persistPrefix=" + formatBooleanSetting(effective.enablePersistentPrefixCache())
+                        + ", coldKvQuant=" + (effective.kvCacheQuantFormat() == null ? "auto" : effective.kvCacheQuantFormat())
+                        + ", activeKvQuant=" + (effective.activeKvQuantFormat() == null ? "auto" : effective.activeKvQuantFormat())
+                        + ", asyncDetok=" + formatBooleanSetting(effective.enableAsyncDetokenization())
+                        + ", loraHooks=" + formatBooleanSetting(effective.enableRuntimeLoraHooks()));
         if (config != null) {
             rows.put("Local compaction", config.getLocalCompactionMode()
                     + " (change with /auto-compact local-mode tiered|fast)");

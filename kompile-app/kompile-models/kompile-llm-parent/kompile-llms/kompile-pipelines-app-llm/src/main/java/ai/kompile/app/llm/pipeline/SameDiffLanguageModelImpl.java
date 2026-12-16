@@ -2079,9 +2079,12 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .speculativeDraftTokens(speculativeDraftTokens)
                             .failClosedMemoryAdmission(failClosedMemoryAdmission)
                             .build();
+                    boolean enableRuntimeLoraHooks = booleanOpt(opts, "enableRuntimeLoraHooks",
+                            Boolean.getBoolean("kompile.local.serving.enableRuntimeLoraHooks"));
                     ContinuousBatchEngine batchEngine = pagedKvAttention
                             ? ContinuousBatchDriver.tryCreatePagedEngine(
-                                    pipeline, capturedGgmlMetadata.get(), batchConfig, batchBlockSize)
+                                    pipeline, capturedGgmlMetadata.get(), batchConfig, batchBlockSize,
+                                    enableRuntimeLoraHooks)
                             : null;
                     if (batchEngine == null) {
                         batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);

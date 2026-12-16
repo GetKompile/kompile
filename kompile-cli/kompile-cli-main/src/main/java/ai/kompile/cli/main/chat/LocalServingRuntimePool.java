@@ -53,6 +53,10 @@ public final class LocalServingRuntimePool {
     public static final String KV_PREEMPTION_PROPERTY = "kompile.local.serving.kvPreemption";
     public static final String KV_HOST_SWAP_PROPERTY = "kompile.local.serving.kvHostSwap";
     public static final String PERSISTENT_PREFIX_CACHE_PROPERTY = "kompile.local.serving.persistentPrefixCache";
+    public static final String KV_CACHE_QUANT_FORMAT_PROPERTY = "kompile.local.serving.kvCacheQuantFormat";
+    public static final String ACTIVE_KV_QUANT_FORMAT_PROPERTY = "kompile.local.serving.activeKvQuantFormat";
+    public static final String ASYNC_DETOKENIZATION_PROPERTY = "kompile.local.serving.enableAsyncDetokenization";
+    public static final String RUNTIME_LORA_HOOKS_PROPERTY = "kompile.local.serving.enableRuntimeLoraHooks";
 
     private static final long DEFAULT_IDLE_MILLIS = 120_000L;
     private static final int DEFAULT_MAX_RUNTIMES = 1;
@@ -360,6 +364,18 @@ public final class LocalServingRuntimePool {
         if (effective.enablePersistentPrefixCache() != null) {
             options.put("enablePersistentPrefixCache", effective.enablePersistentPrefixCache());
         }
+        if (effective.kvCacheQuantFormat() != null) {
+            options.put("kvCacheQuantFormat", effective.kvCacheQuantFormat());
+        }
+        if (effective.activeKvQuantFormat() != null) {
+            options.put("activeKvQuantFormat", effective.activeKvQuantFormat());
+        }
+        if (effective.enableAsyncDetokenization() != null) {
+            options.put("enableAsyncDetokenization", effective.enableAsyncDetokenization());
+        }
+        if (effective.enableRuntimeLoraHooks() != null) {
+            options.put("enableRuntimeLoraHooks", effective.enableRuntimeLoraHooks());
+        }
     }
 
     /**
@@ -404,11 +420,24 @@ public final class LocalServingRuntimePool {
         Boolean enablePersistentPrefixCache = resolveNullableBoolean(
                 options, "enablePersistentPrefixCache", PERSISTENT_PREFIX_CACHE_PROPERTY,
                 persisted.enablePersistentPrefixCache());
+        String kvCacheQuantFormat = resolveNullableKvQuantFormat(
+                options, "kvCacheQuantFormat", KV_CACHE_QUANT_FORMAT_PROPERTY,
+                persisted.kvCacheQuantFormat());
+        String activeKvQuantFormat = resolveNullableKvQuantFormat(
+                options, "activeKvQuantFormat", ACTIVE_KV_QUANT_FORMAT_PROPERTY,
+                persisted.activeKvQuantFormat());
+        Boolean enableAsyncDetokenization = resolveNullableBoolean(
+                options, "enableAsyncDetokenization", ASYNC_DETOKENIZATION_PROPERTY,
+                persisted.enableAsyncDetokenization());
+        Boolean enableRuntimeLoraHooks = resolveNullableBoolean(
+                options, "enableRuntimeLoraHooks", RUNTIME_LORA_HOOKS_PROPERTY,
+                persisted.enableRuntimeLoraHooks());
         return new LocalModelRuntimeConfig.RuntimeOverrides(
                 maxPrefill, maxKv, prefillChunk,
                 maxStreams, pagedKvBlockSize, failClosed, decodePipelineDepth, pagedKvAttention,
                 maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
-                enablePersistentPrefixCache);
+                enablePersistentPrefixCache,
+                kvCacheQuantFormat, activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks);
     }
 
     /** Deterministic signature of effective sizing + diagnostics overrides for warm-server reuse matching. */
@@ -484,6 +513,30 @@ public final class LocalServingRuntimePool {
                 return null;
             }
             return Boolean.parseBoolean(prop.trim());
+        }
+        return persistedDefault;
+    }
+
+    private static String resolveNullableKvQuantFormat(
+            Map<String, Object> options, String key, String sysProp, String persistedDefault) {
+        if (options != null && options.containsKey(key)) {
+            Object raw = options.get(key);
+            if (raw == null) {
+                return null;
+            }
+            try {
+                return LocalModelRuntimeConfig.parseKvQuantFormatSetting(raw.toString(), key);
+            } catch (IllegalArgumentException ignored) {
+                return persistedDefault;
+            }
+        }
+        String prop = System.getProperty(sysProp);
+        if (prop != null && !prop.isBlank()) {
+            try {
+                return LocalModelRuntimeConfig.parseKvQuantFormatSetting(prop, key);
+            } catch (IllegalArgumentException ignored) {
+                return persistedDefault;
+            }
         }
         return persistedDefault;
     }

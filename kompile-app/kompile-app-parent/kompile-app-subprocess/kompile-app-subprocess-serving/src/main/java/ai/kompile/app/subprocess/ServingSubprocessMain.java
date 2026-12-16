@@ -848,6 +848,18 @@ public class ServingSubprocessMain {
         if (args.enablePersistentPrefixCache() != null) {
             opts.put("enablePersistentPrefixCache", args.enablePersistentPrefixCache());
         }
+        if (args.kvCacheQuantFormat() != null && !args.kvCacheQuantFormat().isBlank()) {
+            opts.put("kvCacheQuantFormat", args.kvCacheQuantFormat());
+        }
+        if (args.activeKvQuantFormat() != null && !args.activeKvQuantFormat().isBlank()) {
+            opts.put("activeKvQuantFormat", args.activeKvQuantFormat());
+        }
+        if (args.enableAsyncDetokenization() != null) {
+            opts.put("enableAsyncDetokenization", args.enableAsyncDetokenization());
+        }
+        if (args.enableRuntimeLoraHooks() != null) {
+            opts.put("enableRuntimeLoraHooks", args.enableRuntimeLoraHooks());
+        }
 
         logger.info("Pre-loading model: {} from {}", args.modelId(), modelPath);
         try {

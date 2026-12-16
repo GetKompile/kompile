@@ -502,6 +502,15 @@ public final class ContinuousBatchDriver implements AutoCloseable {
             GGMLMetadata ggmlMetadata,
             ContinuousBatchConfig batchConfig,
             int pagedKvBlockSize) {
+        return tryCreatePagedEngine(pipeline, ggmlMetadata, batchConfig, pagedKvBlockSize, false);
+    }
+
+    public static ContinuousBatchEngine tryCreatePagedEngine(
+            GenerationPipeline pipeline,
+            GGMLMetadata ggmlMetadata,
+            ContinuousBatchConfig batchConfig,
+            int pagedKvBlockSize,
+            boolean enableRuntimeLoraHooks) {
         if (pipeline == null || ggmlMetadata == null || batchConfig == null) {
             return null;
         }
@@ -540,6 +549,7 @@ public final class ContinuousBatchDriver implements AutoCloseable {
                     .targetDataType(targetDtype)
                     .pagedKvAttention(true)
                     .pagedKvBlockSize(effectiveBlockSize)
+                    .enableRuntimeLoraHooks(enableRuntimeLoraHooks)
                     .build();
 
             SameDiff pagedDecodeGraph = arch.buildPagedDecodeGraph(ggmlMetadata, sharedWeights, pagedOpts);

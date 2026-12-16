@@ -679,6 +679,33 @@ public class HarnessSourcesWebService {
             String enableKvPreemption,
             String enableKvHostSwap,
             String enablePersistentPrefixCache) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth, pagedKvAttention,
+                maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
+                enablePersistentPrefixCache, null, null, null, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention,
+            String maxQueueDepth,
+            String enableNgramSpeculation,
+            String enableKvPreemption,
+            String enableKvHostSwap,
+            String enablePersistentPrefixCache,
+            String kvCacheQuantFormat,
+            String activeKvQuantFormat,
+            String enableAsyncDetokenization,
+            String enableRuntimeLoraHooks) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "config"));
         if (modelId != null && !modelId.isBlank()) {
             args.add(cleanValue(modelId, "modelId"));
@@ -738,9 +765,33 @@ public class HarnessSourcesWebService {
                 args.add("--persistent-prefix-cache");
                 args.add(cleanBooleanOrAuto(enablePersistentPrefixCache, "enablePersistentPrefixCache"));
             }
+            if (kvCacheQuantFormat != null && !kvCacheQuantFormat.isBlank()) {
+                args.add("--kv-cache-quant");
+                args.add(cleanKvQuantFormatOrAuto(kvCacheQuantFormat, "kvCacheQuantFormat"));
+            }
+            if (activeKvQuantFormat != null && !activeKvQuantFormat.isBlank()) {
+                args.add("--active-kv-quant");
+                args.add(cleanKvQuantFormatOrAuto(activeKvQuantFormat, "activeKvQuantFormat"));
+            }
+            if (enableAsyncDetokenization != null && !enableAsyncDetokenization.isBlank()) {
+                args.add("--async-detok");
+                args.add(cleanBooleanOrAuto(enableAsyncDetokenization, "enableAsyncDetokenization"));
+            }
+            if (enableRuntimeLoraHooks != null && !enableRuntimeLoraHooks.isBlank()) {
+                args.add("--runtime-lora-hooks");
+                args.add(cleanBooleanOrAuto(enableRuntimeLoraHooks, "enableRuntimeLoraHooks"));
+            }
         }
         args.add("--json");
         return runJson(args);
+    }
+
+    private static String cleanKvQuantFormatOrAuto(String raw, String field) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!trimmed.matches("(?i)(auto|default|none|off|fp16|bf16|fp32|int8|fp8|int4)")) {
+            throw new IllegalArgumentException(field + " must be 'auto', 'off', INT8, FP8, or INT4");
+        }
+        return trimmed;
     }
 
     private static String cleanPositiveOrAuto(String raw, String field) {

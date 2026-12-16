@@ -14,6 +14,7 @@ import org.eclipse.deeplearning4j.llm.generation.ToolCallParser;
 import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchScheduler;
+import org.eclipse.deeplearning4j.llm.generation.batch.MultiLoraAdapterRegistry;
 import org.eclipse.deeplearning4j.llm.generation.batch.StreamingStopFilter;
 import org.eclipse.deeplearning4j.llm.generation.constraint.JsonObjectConstraint;
 import org.eclipse.deeplearning4j.llm.generation.constraint.TextConstraint;
@@ -27,11 +28,14 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -244,11 +248,12 @@ public class ModelBridge implements AutoCloseable {
                         ? request.getPresencePenalty() : base.getPresencePenalty())
                 .build();
 
+        String resolvedAdapterId = resolveAdapterId(request.getAdapterId(), request.getModel());
         BatchRequestOptions.BatchRequestOptionsBuilder optsBuilder = BatchRequestOptions.builder()
                 .priority(request.getPriority() != null ? request.getPriority() : 0)
                 .deadlineEpochMs(request.getTimeoutMs() != null && request.getTimeoutMs() > 0L
                         ? System.currentTimeMillis() + request.getTimeoutMs() : 0L)
-                .adapterId(request.getAdapterId())
+                .adapterId(resolvedAdapterId)
                 .stopSequences(request.getStop() != null ? request.getStop() : Collections.emptyList())
                 .logitBias(parseLogitBias(request.getLogitBias()));
         if (request.getLogprobs() != null && request.getLogprobs() > 0) {
@@ -631,7 +636,7 @@ public class ModelBridge implements AutoCloseable {
         long deadline = (request.getTimeoutMs() != null && request.getTimeoutMs() > 0L)
                 ? System.currentTimeMillis() + request.getTimeoutMs()
                 : 0L;
-        String adapterId = request.getAdapterId();
+        String adapterId = resolveAdapterId(request.getAdapterId(), request.getModel());
         List<String> stops = request.getStop() != null ? request.getStop() : Collections.emptyList();
         TextConstraint constraint = null;
         if (request.getResponseFormat() != null && request.getResponseFormat().getType() != null) {
@@ -840,6 +845,73 @@ public class ModelBridge implements AutoCloseable {
         return modelId;
     }
 
+    /**
+     * Resolve effective runtime LoRA adapter ID from explicit {@code adapter_id} or OpenAI
+     * {@code model="base:adapterId"} syntax (e.g. {@code llama3:finance-lora}).
+     */
+    public String resolveAdapterId(String explicitAdapterId, String requestedModel) {
+        if (explicitAdapterId != null && !explicitAdapterId.isBlank()) {
+            return explicitAdapterId.trim();
+        }
+        if (requestedModel == null || requestedModel.isBlank()) {
+            return null;
+        }
+        String trimmed = requestedModel.trim();
+        if (modelId != null && !modelId.isBlank() && trimmed.startsWith(modelId + ":")) {
+            String suffix = trimmed.substring(modelId.length() + 1).trim();
+            return suffix.isEmpty() ? null : suffix;
+        }
+        int lastColon = trimmed.lastIndexOf(':');
+        if (lastColon > 0 && lastColon + 1 < trimmed.length()) {
+            String candidate = trimmed.substring(lastColon + 1).trim();
+            MultiLoraAdapterRegistry reg = getAdapterRegistry();
+            if (reg != null && !candidate.isEmpty() && reg.get(candidate) != null) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /** Runtime multi-LoRA adapter registry backing this bridge (nullable when batching is disabled). */
+    public MultiLoraAdapterRegistry getAdapterRegistry() {
+        return batchEngine != null ? batchEngine.getAdapterRegistry() : null;
+    }
+
+    /** Snapshot of registered runtime LoRA adapter IDs. */
+    public Set<String> listAdapterIds() {
+        MultiLoraAdapterRegistry reg = getAdapterRegistry();
+        return reg != null ? reg.listAdapterIds() : Collections.emptySet();
+    }
+
+    /** Structured descriptors of registered runtime LoRA adapters for {@code GET /v1/adapters}. */
+    public List<Map<String, Object>> describeAdapters() {
+        MultiLoraAdapterRegistry reg = getAdapterRegistry();
+        return reg != null ? reg.describeAdapters() : Collections.emptyList();
+    }
+
+    /** Hot-load a HuggingFace PEFT LoRA adapter from disk without reloading the base model. */
+    public Map<String, Object> loadAdapter(String adapterId, Path path) throws IOException {
+        MultiLoraAdapterRegistry reg = getAdapterRegistry();
+        if (reg == null) {
+            throw new IllegalStateException("Runtime LoRA adapter registry requires continuous batching (--max-streams > 1)");
+        }
+        MultiLoraAdapterRegistry.LoraAdapter loaded = reg.loadFromDirectory(adapterId, path);
+        Map<String, Object> info = new LinkedHashMap<>();
+        info.put("adapterId", loaded.getAdapterId());
+        info.put("modelId", modelId + ":" + loaded.getAdapterId());
+        info.put("rank", loaded.getRank());
+        info.put("alpha", loaded.getAlpha());
+        info.put("hasLmHead", loaded.getLmHeadAdapter() != null);
+        info.put("projectionCount", loaded.getProjectionAdapters().size());
+        return info;
+    }
+
+    /** Unregister and close a runtime LoRA adapter by ID. */
+    public boolean unregisterAdapter(String adapterId) {
+        MultiLoraAdapterRegistry reg = getAdapterRegistry();
+        return reg != null && adapterId != null && reg.unregister(adapterId);
+    }
+
     /** Health & telemetry payload for GET /health. */
     public Map<String, Object> getHealthStatus() {
         Map<String, Object> status = new LinkedHashMap<>();
@@ -864,6 +936,7 @@ public class ModelBridge implements AutoCloseable {
         }
         if (batchEngine != null) {
             ContinuousBatchEngine.EngineStats stats = batchEngine.getStats();
+            MultiLoraAdapterRegistry adapterRegistry = batchEngine.getAdapterRegistry();
             Map<String, Object> batchStats = new LinkedHashMap<>();
             batchStats.put("maxStreams", batchEngine.getConfig().getMaxStreams());
             batchStats.put("activeStreams", batchEngine.getScheduler().getActiveCount());
@@ -872,13 +945,27 @@ public class ModelBridge implements AutoCloseable {
             batchStats.put("requestsCompleted", stats.getRequestsCompleted());
             batchStats.put("requestsCancelled", stats.getRequestsCancelled());
             batchStats.put("averageDecodeBatchSize", stats.averageDecodeBatchSize());
+            batchStats.put("coBatchedSteps", stats.getCoBatchedSteps());
+            batchStats.put("coBatchedPrefillTokens", stats.getCoBatchedPrefillTokens());
             batchStats.put("prefixBlocksShared", stats.getPrefixBlocksShared());
             batchStats.put("prefixTokensSkipped", stats.getPrefixTokensSkipped());
             batchStats.put("persistentPrefixHits", stats.getPersistentPrefixHits());
             batchStats.put("kvPoolUtilization", batchEngine.getKvPoolUtilization());
+            if (batchEngine.getConfig().getKvCacheQuantFormat() != null) {
+                batchStats.put("kvCacheQuantFormat", batchEngine.getConfig().getKvCacheQuantFormat().name());
+            }
+            if (batchEngine.getConfig().getActiveKvQuantFormat() != null) {
+                batchStats.put("activeKvQuantFormat", batchEngine.getConfig().getActiveKvQuantFormat().name());
+            }
+            batchStats.put("activeKvMemoryBytes", batchEngine.getActiveKvMemoryBytes());
+            batchStats.put("kvCompressionRatio", batchEngine.getKvMemoryCompressionRatio());
+            batchStats.put("asyncDetokenizationEnabled", batchEngine.getConfig().isEnableAsyncDetokenization());
+            batchStats.put("speculativeDrafter", batchEngine.getSpeculativeDrafterName());
             batchStats.put("preemptionsExecuted", stats.getPreemptionsExecuted());
             batchStats.put("requestsExpired", stats.getRequestsExpired());
             batchStats.put("speculativeTokensAccepted", stats.getSpeculativeTokensAccepted());
+            batchStats.put("adapterRoutedTokens", stats.getAdapterRoutedTokens());
+            batchStats.put("registeredAdapters", adapterRegistry == null ? 0 : adapterRegistry.size());
             batchStats.put("ttftP50Ms", stats.getTtftP50Ms());
             batchStats.put("ttftP95Ms", stats.getTtftP95Ms());
             batchStats.put("itlP50Ms", stats.getItlP50Ms());

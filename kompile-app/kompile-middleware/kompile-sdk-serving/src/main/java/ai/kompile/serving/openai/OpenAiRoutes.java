@@ -12,7 +12,13 @@ import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -41,6 +47,9 @@ public class OpenAiRoutes {
         router.get("/health").handler(this::handleHealth);
         router.get("/metrics").handler(this::handleMetrics);
         router.get("/v1/models").handler(this::handleListModels);
+        router.get("/v1/adapters").handler(this::handleListAdapters);
+        router.post("/v1/adapters").handler(this::handleLoadAdapter);
+        router.delete("/v1/adapters/:adapterId").handler(this::handleUnloadAdapter);
         router.post("/v1/chat/completions").handler(this::handleChatCompletions);
         router.post("/v1/completions").handler(this::handleCompletions);
         router.post("/v1/embeddings").handler(this::handleEmbeddings);
@@ -66,15 +75,25 @@ public class OpenAiRoutes {
 
     private void handleListModels(RoutingContext ctx) {
         try {
+            long created = System.currentTimeMillis() / 1000;
+            List<ModelListResponse.ModelObject> models = new ArrayList<>();
+            models.add(ModelListResponse.ModelObject.builder()
+                    .id(modelBridge.getModelId())
+                    .object("model")
+                    .created(created)
+                    .ownedBy("local")
+                    .build());
+            for (String adapterId : modelBridge.listAdapterIds()) {
+                models.add(ModelListResponse.ModelObject.builder()
+                        .id(modelBridge.getModelId() + ":" + adapterId)
+                        .object("model")
+                        .created(created)
+                        .ownedBy("local-lora")
+                        .build());
+            }
             ModelListResponse response = ModelListResponse.builder()
                     .object("list")
-                    .data(Collections.singletonList(
-                            ModelListResponse.ModelObject.builder()
-                                    .id(modelBridge.getModelId())
-                                    .object("model")
-                                    .created(System.currentTimeMillis() / 1000)
-                                    .ownedBy("local")
-                                    .build()))
+                    .data(models)
                     .build();
 
             ctx.response()
@@ -82,6 +101,88 @@ public class OpenAiRoutes {
                     .end(objectMapper.writeValueAsString(response));
         } catch (Exception e) {
             sendError(ctx, 500, "Failed to list models: " + e.getMessage());
+        }
+    }
+
+    private void handleListAdapters(RoutingContext ctx) {
+        try {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("object", "list");
+            body.put("model", modelBridge.getModelId());
+            body.put("data", modelBridge.describeAdapters());
+            ctx.response()
+                    .putHeader("Content-Type", "application/json")
+                    .end(objectMapper.writeValueAsString(body));
+        } catch (Exception e) {
+            sendError(ctx, 500, "Failed to list adapters: " + e.getMessage());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void handleLoadAdapter(RoutingContext ctx) {
+        try {
+            String raw = ctx.body().asString();
+            Map<String, Object> req = objectMapper.readValue(raw, Map.class);
+            String adapterId = req != null && req.get("adapter_id") != null
+                    ? String.valueOf(req.get("adapter_id")).trim()
+                    : (req != null && req.get("adapterId") != null ? String.valueOf(req.get("adapterId")).trim() : "");
+            String pathStr = req != null && req.get("path") != null ? String.valueOf(req.get("path")).trim() : "";
+            if (adapterId.isEmpty() || pathStr.isEmpty()) {
+                sendError(ctx, 400, "adapter_id and path are required");
+                return;
+            }
+            ctx.vertx().executeBlocking(promise -> {
+                try {
+                    promise.complete(modelBridge.loadAdapter(adapterId, Path.of(pathStr)));
+                } catch (Exception e) {
+                    promise.fail(e);
+                }
+            }, false, ar -> {
+                if (ar.succeeded()) {
+                    try {
+                        ctx.response()
+                                .putHeader("Content-Type", "application/json")
+                                .end(objectMapper.writeValueAsString(ar.result()));
+                    } catch (Exception e) {
+                        sendError(ctx, 500, "Failed to serialize adapter response: " + e.getMessage());
+                    }
+                } else {
+                    Throwable cause = ar.cause();
+                    if (cause instanceof IllegalArgumentException || cause instanceof IOException) {
+                        sendError(ctx, 400, cause.getMessage());
+                    } else if (cause instanceof IllegalStateException) {
+                        sendError(ctx, 409, cause.getMessage());
+                    } else {
+                        sendError(ctx, 500, "Failed to load adapter: " + cause.getMessage());
+                    }
+                }
+            });
+        } catch (Exception e) {
+            sendError(ctx, 400, "Invalid adapter load request: " + e.getMessage());
+        }
+    }
+
+    private void handleUnloadAdapter(RoutingContext ctx) {
+        String adapterId = ctx.pathParam("adapterId");
+        if (adapterId == null || adapterId.isBlank()) {
+            sendError(ctx, 400, "adapterId path parameter is required");
+            return;
+        }
+        boolean removed = modelBridge.unregisterAdapter(adapterId.trim());
+        if (!removed) {
+            sendError(ctx, 404, "Adapter not found: " + adapterId);
+            return;
+        }
+        try {
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("id", adapterId.trim());
+            body.put("object", "adapter");
+            body.put("deleted", true);
+            ctx.response()
+                    .putHeader("Content-Type", "application/json")
+                    .end(objectMapper.writeValueAsString(body));
+        } catch (Exception e) {
+            sendError(ctx, 500, "Failed to serialize adapter delete response: " + e.getMessage());
         }
     }
 

@@ -39,6 +39,7 @@ import java.util.function.Consumer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -271,6 +272,12 @@ class ModelBridgeContinuousBatchTest {
             assertEquals(3, embResp.getData().get(0).getEmbedding().size());
             double normSq = embResp.getData().get(0).getEmbedding().stream().mapToDouble(v -> v * v).sum();
             assertEquals(1.0, normSq, 1e-4, "Embeddings must be L2-normalized");
+
+            // 5. Colon model:adapter syntax resolves adapterId without breaking bare base model or explicit adapter_id
+            assertEquals("finance-lora", bridge.resolveAdapterId(null, "test-model:finance-lora"));
+            assertEquals("explicit-lora", bridge.resolveAdapterId("explicit-lora", "test-model:finance-lora"));
+            assertNull(bridge.resolveAdapterId(null, "test-model"));
+            assertNull(bridge.resolveAdapterId(null, "other-model:unregistered-tag"));
         }
     }
 }
