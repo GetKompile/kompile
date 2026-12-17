@@ -2169,6 +2169,7 @@ public final class KompileLocalServingBootstrap {
             try (var files = Files.list(normalized)) {
                 model = files.filter(Files::isRegularFile)
                         .filter(KompileLocalServingBootstrap::isConvertibleSourceFile)
+                        .filter(p -> !isAuxiliaryGgufSidecar(p))
                         .sorted(Comparator
                                 .comparingInt(KompileLocalServingBootstrap::modelPriority)
                                 .thenComparing(path -> path.getFileName().toString()))
@@ -2301,6 +2302,12 @@ public final class KompileLocalServingBootstrap {
         if (name.endsWith(".gguf") && name.contains("fp16")) return 2;
         if (name.endsWith(".gguf")) return 3;
         return 4;
+    }
+
+    private static boolean isAuxiliaryGgufSidecar(Path path) {
+        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (!name.endsWith(".gguf")) return false;
+        return name.contains("mmproj") || name.startsWith("mtp-") || name.startsWith("mtp_");
     }
 
     private static boolean isSupportedModelFile(Path path) {

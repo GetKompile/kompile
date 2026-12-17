@@ -161,6 +161,228 @@ class KompileModelManagerHuggingFaceDownloadTest {
     }
 
     @Test
+    void structuredProgressReportsRealByteCountsAndCompletion() throws Exception {
+        byte[] ggufBody = new byte[1200];
+        java.util.Arrays.fill(ggufBody, (byte) 'G');
+        byte[] tokBody = "{\"version\":\"1.0\"}".getBytes(StandardCharsets.UTF_8);
+
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/Org/Progress-GGUF/tree/main")) {
+                byte[] body = ("""
+                        [
+                          {"type":"file","path":"model-q4_k_m.gguf","size":%d},
+                          {"type":"file","path":"tokenizer.json","size":%d}
+                        ]
+                        """.formatted(ggufBody.length, tokBody.length)).getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/Org/Progress-GGUF/resolve/main/model-q4_k_m.gguf")) {
+                exchange.sendResponseHeaders(200, ggufBody.length);
+                try (var out = exchange.getResponseBody()) { out.write(ggufBody); }
+                return;
+            }
+            if (path.equals("/Org/Progress-GGUF/resolve/main/tokenizer.json")) {
+                exchange.sendResponseHeaders(200, tokBody.length);
+                try (var out = exchange.getResponseBody()) { out.write(tokBody); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+            List<KompileModelManager.DownloadProgress> events = new CopyOnWriteArrayList<>();
+
+            Path dir = manager.downloadPipelineModel("Org/Progress-GGUF", "main", null, null, events::add);
+            assertTrue(Files.isRegularFile(dir.resolve("model-q4_k_m.gguf")));
+            assertFalse(events.isEmpty(), "Should emit structured progress events");
+            assertEquals("resolving", events.get(0).phase());
+            assertTrue(events.stream().anyMatch(e -> "downloading".equals(e.phase())
+                    && "model-q4_k_m.gguf".equals(e.fileName())
+                    && e.fileBytesDownloaded() == ggufBody.length
+                    && e.fileTotalBytes() == ggufBody.length));
+            KompileModelManager.DownloadProgress last = events.get(events.size() - 1);
+            assertEquals("completed", last.phase());
+            assertEquals(ggufBody.length + tokBody.length, last.bytesDownloaded());
+            assertEquals(ggufBody.length + tokBody.length, last.totalBytes());
+        } finally {
+            hub.stop(0);
+        }
+    }
+
+    @Test
+    void shardedSafetensorsFailsClosedOnMissingShardAndResumesWhenRecovered() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean failShard2 = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicInteger shard1Attempts = new java.util.concurrent.atomic.AtomicInteger();
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/org/sharded-model/resolve/main/config.json")) {
+                byte[] body = "{\"model_type\":\"qwen4_exp\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/org/sharded-model/resolve/main/model.safetensors.index.json")) {
+                byte[] body = """
+                        {
+                          "weight_map": {
+                            "layer.0": "model-00001-of-00002.safetensors",
+                            "layer.1": "model-00002-of-00002.safetensors"
+                          }
+                        }
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/org/sharded-model/resolve/main/model-00001-of-00002.safetensors")) {
+                if (shard1Attempts.incrementAndGet() == 1) {
+                    exchange.getResponseHeaders().set("Retry-After", "0");
+                    exchange.sendResponseHeaders(429, -1);
+                    exchange.close();
+                    return;
+                }
+                byte[] body = "shard-1-bytes".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/org/sharded-model/resolve/main/model-00002-of-00002.safetensors")) {
+                if (failShard2.get()) {
+                    exchange.sendResponseHeaders(500, -1);
+                    exchange.close();
+                    return;
+                }
+                byte[] body = "shard-2-bytes".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            java.io.IOException err = assertThrows(java.io.IOException.class,
+                    () -> manager.downloadPipelineModel("org/sharded-model", "main", null, null));
+            assertTrue(err.getMessage().contains("model-00002-of-00002.safetensors"),
+                    "Error must name the failed shard: " + err.getMessage());
+            assertTrue(shard1Attempts.get() >= 2, "Transient 429 on shard 1 should have been retried");
+
+            Path dir = manager.getPipelineModelDirectory("org/sharded-model");
+            assertTrue(Files.isRegularFile(dir.resolve("model-00001-of-00002.safetensors")));
+            assertFalse(Files.exists(dir.resolve("model-00002-of-00002.safetensors")));
+            assertFalse(manager.isPipelineModelCached("org/sharded-model"),
+                    "Incomplete sharded safetensors directory must NOT be treated as cached");
+
+            // Once shard 2 recovers, re-running resumes cleanly and marks cached.
+            failShard2.set(false);
+            manager.downloadPipelineModel("org/sharded-model", "main", null, null);
+            assertTrue(Files.isRegularFile(dir.resolve("model-00002-of-00002.safetensors")));
+            assertTrue(manager.isPipelineModelCached("org/sharded-model"));
+        } finally {
+            hub.stop(0);
+        }
+    }
+
+    @Test
+    void treeDiscoveryDownloadsSubdirSplitGgufExcludesMtpAndFetchesCompanionTokenizer() throws Exception {
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main")) {
+                byte[] body = """
+                        [
+                          {"type":"directory","path":"BF16","size":0},
+                          {"type":"directory","path":"Q8_0","size":0},
+                          {"type":"directory","path":"UD-Q4_K_XL","size":0},
+                          {"type":"file","path":"mmproj-BF16.gguf","size":100},
+                          {"type":"file","path":"mtp-Qwen3.8-Flash-Next-Q8_0.gguf","size":200}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf","size":16},
+                          {"type":"file","path":"UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00002.gguf","size":24}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf")) {
+                byte[] body = "gguf-split-part1".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00002.gguf")) {
+                byte[] body = "gguf-split-part2-payload".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/main/mmproj-BF16.gguf")) {
+                byte[] body = "mmproj-bytes".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/unsloth/Qwen3.8-Flash-Next/resolve/main/tokenizer.json")) {
+                byte[] body = "{\"version\":\"1.0\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            Path dir = manager.downloadPipelineModel("unsloth/Qwen3.8-Flash-Next-GGUF", "main", null, null);
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00002.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("mmproj-BF16.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("tokenizer.json")),
+                    "Should fetch companion tokenizer.json from base repo when GGUF repo omits it");
+            assertFalse(Files.exists(dir.resolve("mtp-Qwen3.8-Flash-Next-Q8_0.gguf")),
+                    "Must NOT download mtp-*.gguf sidecar as main model");
+            assertTrue(manager.isPipelineModelCached("unsloth/Qwen3.8-Flash-Next-GGUF"));
+
+            // Deleting one shard of the split GGUF must mark the cache incomplete.
+            Files.delete(dir.resolve("Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00002.gguf"));
+            assertFalse(manager.isPipelineModelCached("unsloth/Qwen3.8-Flash-Next-GGUF"),
+                    "Incomplete split GGUF directory must NOT be treated as cached");
+        } finally {
+            hub.stop(0);
+        }
+    }
+
+    @Test
     void managedDownloaderOnlySendsAuthToHuggingFaceOriginHosts() throws Exception {
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://huggingface.co/foo")));
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://hf.co/foo")));

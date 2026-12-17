@@ -220,9 +220,10 @@ public final class HuggingFaceModelLibrary {
         for (FileEntry entry : allFiles) {
             String lower = entry.path().toLowerCase(Locale.ROOT);
             if (lower.endsWith(".gguf")) {
-                if (lower.contains("mmproj")) {
+                String base = lower.contains("/") ? lower.substring(lower.lastIndexOf('/') + 1) : lower;
+                if (base.contains("mmproj")) {
                     mmprojFiles.add(entry);
-                } else {
+                } else if (!base.startsWith("mtp-") && !base.startsWith("mtp_")) {
                     ggufModels.add(entry);
                 }
             } else if (lower.endsWith(".safetensors")) {

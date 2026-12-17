@@ -364,7 +364,7 @@ class KompileLocalServingBootstrapTest {
 
         ChatConfig config = new ChatConfig(
                 "kompile-local", null,
-                KompileLocalServingBootstrap.DEFAULT_MODEL, null);
+                "local-test-model", null);
         KompileLocalServingBootstrap.StartupResult result =
                 new KompileLocalServingBootstrap.StartupResult(
                         "model", model, null, endpoint,
@@ -788,6 +788,23 @@ class KompileLocalServingBootstrapTest {
         String metaContent = Files.readString(metaFile);
         assertTrue(metaContent.contains("\"FAILED\""), metaContent);
         assertTrue(metaContent.contains("qwen3.8-flash-next"), metaContent);
+    }
+
+    @Test
+    void resolveLocalModelSkipsMmprojAndMtpSidecarsAndPicksFirstSplitShard() throws Exception {
+        Path modelDir = tempDir.resolve("qwen38-gguf");
+        Files.createDirectories(modelDir);
+        Files.writeString(modelDir.resolve("mmproj-BF16.gguf"), "mmproj");
+        Files.writeString(modelDir.resolve("mtp-qwen3.8-flash-next-q8_0.gguf"), "mtp");
+        Files.writeString(modelDir.resolve("qwen3.8-flash-next-ud-q2_k_xl-00002-of-00004.gguf"), "p2");
+        Files.writeString(modelDir.resolve("qwen3.8-flash-next-ud-q2_k_xl-00001-of-00004.gguf"), "p1");
+        Files.writeString(modelDir.resolve("tokenizer.json"), "{}");
+
+        KompileLocalServingBootstrap.ResolvedModel resolved =
+                KompileLocalServingBootstrap.resolveLocalModel(modelDir, "unsloth/Qwen3.8-Flash-Next-GGUF");
+
+        assertEquals("qwen3.8-flash-next-ud-q2_k_xl-00001-of-00004.gguf",
+                resolved.modelPath().getFileName().toString());
     }
 
     /** A SmolDocling-shaped ONNX package: vision encoder, merged decoder, embed tokens, tokenizer. */
