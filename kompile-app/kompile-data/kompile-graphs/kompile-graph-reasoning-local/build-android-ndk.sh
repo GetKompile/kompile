@@ -154,6 +154,7 @@ NATIVE_IMAGE_TMP_ROOT="${TMPDIR:-$WORK_DIR/tmp}"
 mkdir -p -- "$NATIVE_IMAGE_TMP_ROOT"
 NATIVE_IMAGE_RESOURCE_ARGS=(
     "-J-Xmx$NATIVE_IMAGE_MAX_HEAP"
+    "-J-XX:+UseParallelGC"
     "-J-Djava.io.tmpdir=$NATIVE_IMAGE_TMP_ROOT"
     "-J-XX:ActiveProcessorCount=$NATIVE_IMAGE_THREADS"
     "-H:NumberOfThreads=$NATIVE_IMAGE_THREADS"
@@ -591,7 +592,7 @@ if [[ -z "$GRAPH_OBJECT" ]]; then
     if [[ ! -s "$CAP_CACHE/AArch64LibCHelperDirectives.cap" ]]; then
         command -v "${QEMU_AARCH64:-qemu-aarch64-static}" >/dev/null 2>&1 ||             fail "qemu-aarch64-static is required to generate the bionic CAP cache"
         mkdir -p "$CAP_CACHE"
-        ANDROID_NDK="$ANDROID_NDK" ANDROID_API="$ANDROID_API"         QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}"         "$GRAALVM_HOME/bin/native-image"             "${NATIVE_IMAGE_RESOURCE_ARGS[@]}"             -H:+UnlockExperimentalVMOptions             --shared --no-fallback             -H:Name="$WORK_DIR/cap-probe"             -H:CCompilerPath="$COMPILER_WRAPPER"             -H:+NewCAPCache -H:+UseCAPCache -H:+QueryIfNotInCAPCache             -H:+ExitAfterCAPCache             -H:CAPCacheDir="$CAP_CACHE"             -H:-SpawnIsolates             -Dsvm.targetArch=aarch64             -H:TargetPlatform=linux-aarch64             --libc=bionic             -H:CompilerBackend=lir             -cp "$GRAPH_CLASSPATH"
+        ANDROID_NDK="$ANDROID_NDK" ANDROID_API="$ANDROID_API"         QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}"         "$GRAALVM_HOME/bin/native-image"             "${NATIVE_IMAGE_RESOURCE_ARGS[@]}"             -H:+UnlockExperimentalVMOptions             --shared --no-fallback             --exclude-config 'nd4j-.*\.jar' 'META-INF/native-image/.*'             --exclude-config 'javacpp.*\.jar' 'META-INF/native-image/.*'             -H:Name="$WORK_DIR/cap-probe"             -H:CCompilerPath="$COMPILER_WRAPPER"             -H:+NewCAPCache -H:+UseCAPCache -H:+QueryIfNotInCAPCache             -H:+ExitAfterCAPCache             -H:CAPCacheDir="$CAP_CACHE"             -H:-SpawnIsolates             -Dsvm.targetArch=aarch64             -H:TargetPlatform=linux-aarch64             --libc=bionic             -H:CompilerBackend=lir             -cp "$GRAPH_CLASSPATH"
     fi
 
     IMAGE_CAP_CACHE="$WORK_DIR/image-capcache"
@@ -604,7 +605,7 @@ if [[ -z "$GRAPH_OBJECT" ]]; then
     classpath_completeness_args=(--allow-incomplete-classpath)
     [[ "$STRICT_CLASSPATH" == false ]] || classpath_completeness_args=()
 
-    ANDROID_NDK="$ANDROID_NDK" ANDROID_API="$ANDROID_API"     QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}"     "$STAGED_GRAAL/bin/native-image"         "${NATIVE_IMAGE_RESOURCE_ARGS[@]}"         -H:+UnlockExperimentalVMOptions         --shared --no-fallback         -H:Name="$GENERATED_DIR/libkompile_reasoning_android"         -H:CCompilerPath="$COMPILER_WRAPPER"         -H:CLibraryPath="$SVM_LIB_DIR"         -H:+AddAllCharsets         -H:+ReportExceptionStackTraces         -H:+RemoveSaturatedTypeFlows         -H:+ExitAfterRelocatableImageWrite         -H:TempDirectory="$IMAGE_TMP"         -H:IncludeResources=META-INF/services/.*         -H:IncludeResources=META-INF/native-image/.*         --initialize-at-build-time=org.slf4j         "${classpath_completeness_args[@]}"         -H:-SpawnIsolates         -Dsvm.targetArch=aarch64         -H:TargetPlatform=linux-aarch64         -H:+ForceNoROSectionRelocations         --libc=bionic         -H:+UseCAPCache         -H:CAPCacheDir="$IMAGE_CAP_CACHE"         -H:CompilerBackend=lir         -cp "$GRAPH_CLASSPATH"
+    ANDROID_NDK="$ANDROID_NDK" ANDROID_API="$ANDROID_API"     QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}"     "$STAGED_GRAAL/bin/native-image"         "${NATIVE_IMAGE_RESOURCE_ARGS[@]}"         -H:+UnlockExperimentalVMOptions         --shared --no-fallback         --exclude-config 'nd4j-.*\.jar' 'META-INF/native-image/.*'         --exclude-config 'javacpp.*\.jar' 'META-INF/native-image/.*'         -H:Name="$GENERATED_DIR/libkompile_reasoning_android"         -H:CCompilerPath="$COMPILER_WRAPPER"         -H:CLibraryPath="$SVM_LIB_DIR"         -H:+AddAllCharsets         -H:+ReportExceptionStackTraces         -H:+RemoveSaturatedTypeFlows         -H:+ExitAfterRelocatableImageWrite         -H:TempDirectory="$IMAGE_TMP"         -H:IncludeResources=META-INF/services/.*         -H:IncludeResources=META-INF/native-image/.*         --initialize-at-build-time=org.slf4j         "${classpath_completeness_args[@]}"         -H:-SpawnIsolates         -Dsvm.targetArch=aarch64         -H:TargetPlatform=linux-aarch64         -H:+ForceNoROSectionRelocations         --libc=bionic         -H:+UseCAPCache         -H:CAPCacheDir="$IMAGE_CAP_CACHE"         -H:CompilerBackend=lir         -cp "$GRAPH_CLASSPATH"
 
     shopt -s nullglob
     GRAPH_OBJECTS=("$IMAGE_TMP"/SVM-*/libkompile_reasoning_android.o)

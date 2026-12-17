@@ -262,17 +262,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp install \
+          mvn -B -ntp -T 1C install \
             -pl kompile-cli/kompile-cli-mobile-aot \
             -am \
             -DskipTests \
             -Dkompile.skip.native=true \
+            -Dkompile.skip.nd4j.backend=true \
+            -Dkompile.cli.skipShade=true \
+            -DskipManPages=true \
+            -Danserini.skip.frontend=true \
+            -Danserini.skip.fatjar=true \
+            -Dshade.skip=true \
             -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
           mvn -B -ntp test \
             -pl kompile-cli/kompile-cli-main \
             -Dtest=PeerHostBridgeTest,PeerLogClientTest \
             -Dsurefire.failIfNoSpecifiedTests=false \
             -Dkompile.skip.native=true \
+            -Dkompile.skip.nd4j.backend=true \
+            -Dkompile.cli.skipShade=true \
+            -DskipManPages=true \
             -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
           mvn -B -ntp test \
             -pl kompile-cli/kompile-cli-mobile-aot \
@@ -286,7 +295,7 @@ jobs:
 
   mobile-harness-aot:
     name: Build Android arm64 AOT harness library
-    needs: [plan, mobile-aot-unit-tests]
+    needs: [plan]
     if: needs.plan.outputs.embed_aot == 'true'
     uses: ./.github/workflows/build-mobile-harness-aot.yml
     with:
@@ -294,7 +303,7 @@ jobs:
 
   graph-reasoning-aot:
     name: Build Android arm64 AOT graph reasoning library
-    needs: [plan, mobile-aot-unit-tests]
+    needs: [plan]
     if: needs.plan.outputs.embed_graph_aot == 'true'
     uses: ./.github/workflows/build-graph-reasoning-aot.yml
     with:
@@ -401,11 +410,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp -DskipTests -Dkompile.skip.native=true \
+          mvn -B -ntp -T 1C -DskipTests -Dkompile.skip.native=true \
             -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
             install \
             -pl kompile-chat-local/kompile-chat-local-core \
             -am
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
 
       - name: Download embedded arm64-v8a mobile harness AOT library
         if: needs.mobile-harness-aot.result == 'success'
@@ -675,8 +689,10 @@ jobs:
             GRADLE_ARGS+=("-PkompileJniLibsDir=${JNI_DIR}")
           fi
 
-          ./gradlew ":app:test${FLAVOR_CAP}DebugUnitTest" "${GRADLE_ARGS[@]}"
-          ./gradlew ":app:assemble${FLAVOR_CAP}${BUILD_CAP}" "${GRADLE_ARGS[@]}"
+          ./gradlew \
+            ":app:test${FLAVOR_CAP}DebugUnitTest" \
+            ":app:assemble${FLAVOR_CAP}${BUILD_CAP}" \
+            "${GRADLE_ARGS[@]}"
 
           APK_FILE="$(find "app/build/outputs/apk/${FLAVOR}/${BUILD_TYPE}" -maxdepth 1 -name '*.apk' | head -n 1)"
           test -f "${APK_FILE}"

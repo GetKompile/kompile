@@ -8,7 +8,7 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GRAALVM_HOME="${GRAALVM_HOME:-${JAVA_HOME:-}}"
 MAVEN_BIN="${MAVEN_BIN:-mvn}"
-JOBS="${JOBS:-2}"
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 3)}"
 MIN_IOS="${MIN_IOS:-16.0}"
 SHORT_VERSION="${SHORT_VERSION:-0.1.0}"
 WORK_DIR="$SCRIPT_DIR/target/ios-aot-work"
@@ -67,9 +67,12 @@ mkdir -p "$GENERATED_DIR" "$IMAGE_TMP"
 
 "$GRAALVM_HOME/bin/native-image" \
     -J-Xmx"$NATIVE_IMAGE_MAX_HEAP" \
+    -J-XX:+UseParallelGC \
     -J-XX:ActiveProcessorCount="$JOBS" \
     --shared --no-fallback \
     --initialize-at-build-time=org.slf4j \
+    --exclude-config 'nd4j-.*\.jar' 'META-INF/native-image/.*' \
+    --exclude-config 'javacpp.*\.jar' 'META-INF/native-image/.*' \
     -H:+UnlockExperimentalVMOptions \
     -H:NumberOfThreads="$JOBS" \
     -H:Name="$GENERATED_DIR/libkompile_reasoning_ios" \

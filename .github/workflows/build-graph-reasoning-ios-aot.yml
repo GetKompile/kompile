@@ -117,10 +117,10 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if mvn -B -ntp install \
+            if mvn -B -ntp -T 1C install \
               -pl kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local \
               -am \
-              -DskipTests \
+              -Dmaven.test.skip=true \
               -Dkompile.skip.native=true \
               -Dnd4j.backend=nd4j-native \
               -Dkompile.backend=cpu \
@@ -145,6 +145,7 @@ jobs:
           SHORT_VERSION: ${{ steps.ver.outputs.short_version }}
         run: |
           set -euo pipefail
+          CPU_JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 3)"
           uname -a
           xcodebuild -version
           java -version
@@ -152,7 +153,7 @@ jobs:
           bash kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/build-ios-xcframework.sh \
             --graalvm-home "${GRAALVM_HOME}" \
             --maven mvn \
-            --jobs 2 \
+            --jobs "${CPU_JOBS}" \
             --min-ios 16.0 \
             --short-version "${SHORT_VERSION}"
 

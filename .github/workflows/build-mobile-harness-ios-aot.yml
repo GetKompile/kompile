@@ -117,11 +117,17 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if mvn -B -ntp install \
+            if mvn -B -ntp -T 1C install \
               -pl kompile-cli/kompile-cli-mobile-aot \
               -am \
               -DskipTests \
               -Dkompile.skip.native=true \
+              -Dkompile.skip.nd4j.backend=true \
+              -Dkompile.cli.skipShade=true \
+              -DskipManPages=true \
+              -Danserini.skip.frontend=true \
+              -Danserini.skip.fatjar=true \
+              -Dshade.skip=true \
               -Daether.connector.http.retryHandler.count=5 \
               -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"; then
               break
@@ -143,6 +149,7 @@ jobs:
           SHORT_VERSION: ${{ steps.ver.outputs.short_version }}
         run: |
           set -euo pipefail
+          CPU_JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 3)"
           uname -a
           xcodebuild -version
           java -version
@@ -150,7 +157,7 @@ jobs:
           bash kompile-cli/kompile-cli-mobile-aot/build-ios-xcframework.sh \
             --graalvm-home "${GRAALVM_HOME}" \
             --maven mvn \
-            --jobs 2 \
+            --jobs "${CPU_JOBS}" \
             --min-ios 16.0 \
             --short-version "${SHORT_VERSION}"
 

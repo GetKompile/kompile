@@ -150,6 +150,14 @@ jobs:
         with:
           path: kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/target/android-ndk-aot/clibraries/bionic
           key: android-bionic-support-v1-ndk${{ env.ANDROID_NDK_REVISION }}-graal${{ env.GRAALVM_ANDROID_JAVA_VERSION }}-${{ hashFiles('kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/build-android-ndk.sh', 'kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/src/main/android/**') }}
+          restore-keys: |
+            android-bionic-support-v1-ndk${{ env.ANDROID_NDK_REVISION }}-graal${{ env.GRAALVM_ANDROID_JAVA_VERSION }}-
+
+      - name: Cache Android bionic CAP probe results
+        uses: actions/cache@v4
+        with:
+          path: kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/target/android-ndk-aot/capcache
+          key: android-reasoning-capcache-v1-ndk${{ env.ANDROID_NDK_REVISION }}-graal${{ env.GRAALVM_ANDROID_JAVA_VERSION }}
 
       - name: Validate and stamp reactor version
         id: ver
@@ -180,10 +188,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp install \
+          mvn -B -ntp -T 1C install \
             -pl kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local \
             -am \
-            -DskipTests \
+            -Dmaven.test.skip=true \
             -Dkompile.skip.native=true \
             -Dnd4j.backend=nd4j-native \
             -Dkompile.backend=cpu \
@@ -197,21 +205,22 @@ jobs:
           ANDROID_NDK: ${{ steps.ndk.outputs.ndk_dir }}
           MAVEN: mvn
           SDX_NATIVE_IMAGE_MAX_HEAP: '11g'
-          SDX_NATIVE_IMAGE_THREADS: '2'
         run: |
           set -euo pipefail
+          CPU_JOBS="$(nproc 2>/dev/null || echo 4)"
+          export SDX_NATIVE_IMAGE_THREADS="${CPU_JOBS}"
           java -version
           native-image --version
           SUPPORT_DIR="$PWD/kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/target/android-ndk-aot/clibraries/bionic"
           mvn -B -ntp package \
             -pl kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local \
             -Pandroid-aot \
-            -DskipTests \
+            -Dmaven.test.skip=true \
             -Dnd4j.backend=nd4j-native \
             -Dkompile.backend=cpu \
             -Dkompile.android.ndk="${ANDROID_NDK_ROOT}" \
             -Dkompile.android.graalvm="${GRAALVM_HOME}" \
-            -Dkompile.android.jobs=2 \
+            -Dkompile.android.jobs="${CPU_JOBS}" \
             -Dkompile.android.reuse.support.dir="${SUPPORT_DIR}" \
             -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
 

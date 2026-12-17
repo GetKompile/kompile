@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PACKAGER="$REPO_ROOT/kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/src/main/ios/package-ios-xcframework.sh"
 GRAALVM_HOME="${GRAALVM_HOME:-${JAVA_HOME:-}}"
 MAVEN_BIN="${MAVEN_BIN:-mvn}"
-JOBS="${JOBS:-2}"
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 3)}"
 MIN_IOS="${MIN_IOS:-16.0}"
 SHORT_VERSION="${SHORT_VERSION:-0.1.0}"
 WORK_DIR="$SCRIPT_DIR/target/ios-aot-work"
@@ -70,6 +70,7 @@ mkdir -p "$GENERATED_DIR" "$IMAGE_TMP"
 
 "$GRAALVM_HOME/bin/native-image" \
     -J-Xmx"$NATIVE_IMAGE_MAX_HEAP" \
+    -J-XX:+UseParallelGC \
     -J-XX:ActiveProcessorCount="$JOBS" \
     --shared --no-fallback \
     --enable-url-protocols=https,http \
