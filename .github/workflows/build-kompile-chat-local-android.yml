@@ -207,7 +207,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.m2"
+          mkdir -p "$HOME/.m2/repository"
+          find "$HOME/.m2/repository" -name '_remote.repositories' -delete || true
           cat > "$HOME/.m2/settings.xml" <<EOF
           <settings>
             <profiles>
@@ -328,7 +329,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.m2"
+          mkdir -p "$HOME/.m2/repository"
+          find "$HOME/.m2/repository" -name '_remote.repositories' -delete || true
           cat > "$HOME/.m2/settings.xml" <<EOF
           <settings>
             <profiles>
