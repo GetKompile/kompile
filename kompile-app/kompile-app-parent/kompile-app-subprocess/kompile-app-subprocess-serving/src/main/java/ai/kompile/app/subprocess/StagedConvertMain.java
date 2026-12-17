@@ -4,6 +4,8 @@
  */
 package ai.kompile.app.subprocess;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.deeplearning4j.onnx.ONNXPipelineLoader;
 import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
 import org.eclipse.deeplearning4j.pipeline.PipelineLoader.LoadConfig;
@@ -116,7 +118,7 @@ public final class StagedConvertMain {
                     + " (" + format + ") -> " + output.getFileName()
                     + " (weightDtype=" + weightDtype + ")");
             PipelineLoader loader = loaderFor(format);
-            LoadConfig config = loadConfig(weightDtype, format);
+            LoadConfig config = loadConfig(weightDtype, format, input);
             SameDiff graph = loader.loadModel(input.toFile(), config);
             int importedOps = graph.ops() == null ? 0 : graph.ops().length;
             int importedVars = graph.variables() == null ? 0 : graph.variables().size();
@@ -442,7 +444,7 @@ public final class StagedConvertMain {
      * made for the user. SafeTensors/ONNX have no packed-quantization axis, so auto is
      * simply the loader's native dtype handling.</p>
      */
-    private static LoadConfig loadConfig(String weightDtype, String format) {
+    private static LoadConfig loadConfig(String weightDtype, String format, Path input) {
         boolean auto = weightDtype == null || weightDtype.isBlank()
                 || "auto".equalsIgnoreCase(weightDtype);
         PipelineLoader.LoadConfigBuilder builder = LoadConfig.builder()
@@ -453,6 +455,8 @@ public final class StagedConvertMain {
                 // __q__ companion the architecture builders need to emit ggml_qmatmul;
                 // non-quantized linears fall back to dense automatically.
                 builder.dataType("int4");
+            } else if ("safetensors".equals(format)) {
+                builder.dataType(detectSafeTensorsAutoDtype(input));
             } else {
                 builder.dataType("fp16");   // native dtype handling for dense formats
             }
@@ -460,5 +464,58 @@ public final class StagedConvertMain {
             builder.dataType(weightDtype);
         }
         return builder.build();
+    }
+
+    /**
+     * Detect the native weight dtype declared in a SafeTensors checkpoint's {@code config.json}
+     * so {@code --weight-dtype=auto} preserves BF16 checkpoints without FP16 overflow or
+     * double-copying weights.
+     */
+    static String detectSafeTensorsAutoDtype(Path input) {
+        if (input == null) {
+            return "fp16";
+        }
+        Path dir = Files.isDirectory(input) ? input : input.getParent();
+        if (dir == null) {
+            return "fp16";
+        }
+        Path configJson = dir.resolve("config.json");
+        if (!Files.isRegularFile(configJson)) {
+            return "fp16";
+        }
+        try {
+            JsonNode root = new ObjectMapper().readTree(configJson.toFile());
+            JsonNode textCfg = root.path("text_config");
+            String dtype = firstNonBlankText(
+                    textCfg.path("dtype"),
+                    textCfg.path("torch_dtype"),
+                    root.path("dtype"),
+                    root.path("torch_dtype"));
+            if (dtype != null) {
+                String lower = dtype.toLowerCase(Locale.ROOT);
+                if (lower.contains("bfloat16") || "bf16".equals(lower)) {
+                    return "bf16";
+                }
+                if (lower.contains("float32") || "fp32".equals(lower) || "f32".equals(lower)) {
+                    return "fp32";
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[stage] WARNING: could not read dtype from "
+                    + configJson.getFileName() + ": " + e.getMessage());
+        }
+        return "fp16";
+    }
+
+    private static String firstNonBlankText(JsonNode... nodes) {
+        for (JsonNode n : nodes) {
+            if (n != null && n.isTextual()) {
+                String v = n.asText("").trim();
+                if (!v.isEmpty()) {
+                    return v;
+                }
+            }
+        }
+        return null;
     }
 }
