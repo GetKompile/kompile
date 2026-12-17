@@ -122,3 +122,39 @@ KOMPILE_IOS_WEAK int64_t Java_com_sun_management_internal_OperatingSystemImpl_ge
     }
     return -1;
 }
+
+/*
+ * macOS KeychainStore JNI entrypoints (libosxsecurity.a uses macOS-only
+ * SecKeychain* APIs absent on iOS). On iOS, kmh_init() supplies CA certificates
+ * explicitly, so these KeychainStore callbacks are safe no-ops.
+ */
+KOMPILE_IOS_WEAK void Java_apple_security_KeychainStore__1scanKeychain(void *env, void *obj) {
+    (void)env;
+    (void)obj;
+}
+
+KOMPILE_IOS_WEAK void Java_apple_security_KeychainStore__1releaseKeychainItemRef(
+        void *env, void *obj, int64_t itemRef) {
+    (void)env;
+    (void)obj;
+    (void)itemRef;
+}
+
+KOMPILE_IOS_WEAK int64_t Java_apple_security_KeychainStore__1addItemToKeychain(
+        void *env, void *obj, void *alias, unsigned char isCert, void *data, void *pass) {
+    (void)env;
+    (void)obj;
+    (void)alias;
+    (void)isCert;
+    (void)data;
+    (void)pass;
+    return 0;
+}
+
+KOMPILE_IOS_WEAK int32_t Java_apple_security_KeychainStore__1removeItemFromKeychain(
+        void *env, void *obj, int64_t itemRef) {
+    (void)env;
+    (void)obj;
+    (void)itemRef;
+    return 0;
+}

@@ -73,7 +73,7 @@ for archive in "$SVM_CLIB_DIR"/*.a; do
     [[ -s "$archive" ]] || continue
     SOURCE_ARCHIVES+=("$archive")
 done
-for name in libjava.a libnet.a libnio.a libzip.a libprefs.a libextnet.a libosxsecurity.a libfdlibm.a libverify.a; do
+for name in libjava.a libnet.a libnio.a libzip.a libprefs.a libextnet.a libfdlibm.a libverify.a; do
     if [[ -s "$JDK_STATIC_DIR/$name" ]]; then
         SOURCE_ARCHIVES+=("$JDK_STATIC_DIR/$name")
     fi
@@ -88,6 +88,57 @@ retarget_object() {
     local dst_obj="$2"
     local vtool_platform="$3"
     local sdk_ver="$4"
+
+    # Prefer in-place LC_BUILD_VERSION patching (requires zero extra Mach-O header
+    # padding, unlike vtool which fails with "not enough space to hold load commands"
+    # on tightly packed arm64 .o files such as foundation.o). Fall back to xcrun vtool
+    # only when an object has no existing LC_BUILD_VERSION command.
+    if python3 - "$src_obj" "$dst_obj" "$vtool_platform" "$MIN_IOS" "$sdk_ver" <<'PY'
+import shutil, struct, sys
+
+src, dst, plat_name, min_os, sdk_ver = sys.argv[1:6]
+plat_map = {"ios": 2, "iossimulator": 7}
+plat = plat_map[plat_name]
+
+def pack_ver(v):
+    parts = [int(p) for p in v.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0] << 16) | (parts[1] << 8) | parts[2]
+
+minos_u32 = pack_ver(min_os)
+sdk_u32 = pack_ver(sdk_ver)
+
+if src != dst:
+    shutil.copyfile(src, dst)
+
+with open(dst, "r+b") as f:
+    hdr = f.read(32)
+    if len(hdr) < 32:
+        sys.exit(2)
+    magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack("<IIIIIIII", hdr)
+    if magic != 0xFEEDFACF:
+        sys.exit(2)
+    offset = 32
+    patched = False
+    for _ in range(ncmds):
+        f.seek(offset)
+        lc = f.read(8)
+        if len(lc) < 8:
+            break
+        cmd, cmdsize = struct.unpack("<II", lc)
+        if cmd == 0x32 and cmdsize >= 24:  # LC_BUILD_VERSION
+            f.seek(offset + 8)
+            f.write(struct.pack("<III", plat, minos_u32, sdk_u32))
+            patched = True
+            break
+        offset += cmdsize
+    if not patched:
+        sys.exit(3)
+PY
+    then
+        return 0
+    fi
     xcrun vtool -set-build-version "$vtool_platform" "$MIN_IOS" "$sdk_ver" -replace -output "$dst_obj" "$src_obj"
 }
 
@@ -111,7 +162,7 @@ retarget_archive() {
             exit 0
         fi
         for obj in "${objs[@]}"; do
-            xcrun vtool -set-build-version "$vtool_platform" "$MIN_IOS" "$sdk_ver" -replace -output "$obj" "$obj"
+            retarget_object "$obj" "$obj" "$vtool_platform" "$sdk_ver"
         done
         xcrun libtool -static -no_warning_for_no_symbols -o "$dst_a" "${objs[@]}"
     )
