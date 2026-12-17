@@ -14,13 +14,14 @@ export function emitRawMarkdownPages(siteConfig: SiteConfig): number {
   let count = 0
 
   for (const page of siteConfig.pages) {
-    // page is the rewritten relative path (e.g. "getting-started/index.md")
-    const origRel = Object.entries(rewritesMap).find(([, dest]) => dest === page)?.[0] ?? page
-    const srcPath = path.join(srcDir, origRel)
+    // siteConfig.pages holds source paths (e.g. "getting-started/README.md");
+    // siteConfig.rewrites.map maps them to output paths ("getting-started/index.md").
+    const srcPath = path.join(srcDir, page)
     if (!fs.existsSync(srcPath)) continue
 
+    const destRel = rewritesMap[page] ?? page
     const raw = fs.readFileSync(srcPath, 'utf8')
-    const outPath = path.join(outDir, page)
+    const outPath = path.join(outDir, destRel)
     fs.mkdirSync(path.dirname(outPath), { recursive: true })
     fs.writeFileSync(outPath, raw, 'utf8')
     count++
