@@ -163,54 +163,81 @@ struct ChatView: View {
 
     // MARK: - Message List
 
+    private var totalMessageCount: Int {
+        messages.count + harnessVm.harnessMessages.count
+    }
+
+    private var isAnyTurnActive: Bool {
+        isGenerating || harnessVm.isStreamingTurn
+    }
+
     private var messageListView: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if !harnessVm.activeConfig.isLocalRoute {
-                        if harnessVm.harnessMessages.isEmpty {
-                            emptyStateView
-                        } else {
-                            ForEach(harnessVm.harnessMessages) { msg in
-                                harnessMessageBubble(msg)
-                            }
-                            if harnessVm.isStreamingTurn {
-                                typingIndicatorView.id("typing")
-                            }
-                        }
-                    } else if messages.isEmpty && harnessVm.harnessMessages.isEmpty {
-                        emptyStateView
-                    } else {
-                        ForEach(messages) { msg in
-                            if msg.role != .system && msg.role != .toolResult {
-                                messageBubble(msg)
-                                if msg.role == .assistant,
-                                   let rounds = toolRoundsByTurn[msg.id],
-                                   !rounds.isEmpty {
-                                    ForEach(rounds) { round in
-                                        ToolRoundCard(round: round)
-                                            .padding(.horizontal, 16)
-                                    }
-                                }
-                            }
-                        }
-                        ForEach(harnessVm.harnessMessages) { msg in
-                            harnessMessageBubble(msg)
-                        }
-                        if isGenerating || harnessVm.isStreamingTurn {
-                            typingIndicatorView
-                                .id("typing")
-                        }
-                    }
+                    messageListContent
                 }
                 .padding(.vertical, 12)
             }
-            .onChange(of: messages.count + harnessVm.harnessMessages.count) { _ in
+            .onChange(of: totalMessageCount) { _ in
                 withAnimation { scrollToLast(proxy: proxy) }
             }
-            .onChange(of: isGenerating || harnessVm.isStreamingTurn) { generating in
+            .onChange(of: isAnyTurnActive) { generating in
                 if generating {
                     withAnimation { proxy.scrollTo("typing", anchor: .bottom) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var messageListContent: some View {
+        if !harnessVm.activeConfig.isLocalRoute {
+            harnessOnlyMessageStack
+        } else if messages.isEmpty && harnessVm.harnessMessages.isEmpty {
+            emptyStateView
+        } else {
+            localAndHarnessMessageStack
+        }
+    }
+
+    @ViewBuilder
+    private var harnessOnlyMessageStack: some View {
+        if harnessVm.harnessMessages.isEmpty {
+            emptyStateView
+        } else {
+            ForEach(harnessVm.harnessMessages) { msg in
+                harnessMessageBubble(msg)
+            }
+            if harnessVm.isStreamingTurn {
+                typingIndicatorView.id("typing")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var localAndHarnessMessageStack: some View {
+        ForEach(messages) { msg in
+            localMessageRow(msg)
+        }
+        ForEach(harnessVm.harnessMessages) { msg in
+            harnessMessageBubble(msg)
+        }
+        if isAnyTurnActive {
+            typingIndicatorView.id("typing")
+        }
+    }
+
+    @ViewBuilder
+    private func localMessageRow(_ msg: ChatMessage) -> some View {
+        if msg.role != .system && msg.role != .toolResult {
+            messageBubble(msg)
+            if msg.role == .assistant,
+               let rounds = toolRoundsByTurn[msg.id],
+               !rounds.isEmpty {
+                ForEach(rounds) { round in
+                    ToolRoundCard(round: round)
+                        .padding(.horizontal, 16)
                 }
             }
         }

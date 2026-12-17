@@ -15,12 +15,14 @@ on:
   push:
     branches: ["main", "feat/**"]
     paths:
-      - "kompile-chat-local/**"
+      - "kompile-chat-local/kompile-chat-local-core/**"
+      - "kompile-chat-local/mobile/android/**"
       - "kompile-cli/kompile-cli-mobile-aot/**"
       - ".github/workflows/build-kompile-chat-local-android.yml"
   pull_request:
     paths:
-      - "kompile-chat-local/**"
+      - "kompile-chat-local/kompile-chat-local-core/**"
+      - "kompile-chat-local/mobile/android/**"
       - "kompile-cli/kompile-cli-mobile-aot/**"
       - ".github/workflows/build-kompile-chat-local-android.yml"
   workflow_call:
@@ -298,8 +300,29 @@ jobs:
       - name: Drop snapshots and Kompile artifacts from restored Maven cache
         uses: ./.github/actions/prune-maven-cache
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Ensure Android SDK platform 35 and build-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          test -d "${SDK_ROOT}"
+          SDKMANAGER=""
+          for candidate in \
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "${SDK_ROOT}/cmdline-tools/bin/sdkmanager" \
+            "$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"; do
+            if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+              SDKMANAGER="${candidate}"
+              break
+            fi
+          done
+          if [[ -n "${SDKMANAGER}" ]]; then
+            yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          fi
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "Using Android SDK at ${SDK_ROOT}"
 
       - name: Configure DL4J snapshot repository for Maven
         shell: bash
