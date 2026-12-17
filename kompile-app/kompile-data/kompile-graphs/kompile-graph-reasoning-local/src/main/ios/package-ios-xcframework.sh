@@ -97,7 +97,7 @@ retarget_object() {
 import shutil, struct, sys
 
 src, dst, plat_name, min_os, sdk_ver = sys.argv[1:6]
-plat_map = {"ios": 2, "iossimulator": 7}
+plat_map = {"ios": 2, "2": 2, "ios-simulator": 7, "iossimulator": 7, "7": 7}
 plat = plat_map[plat_name]
 
 def pack_ver(v):
@@ -224,6 +224,7 @@ build_slice() {
         "${retargeted_archives[@]}" \
         -framework Foundation \
         -framework CoreFoundation \
+        -framework CFNetwork \
         -framework Security \
         -lz -liconv -lm -lc++
 
@@ -297,8 +298,8 @@ PLIST
     echo "Verified ${FRAMEWORK_NAME}.framework (${sdk_name}): exact ABI symbols, clean iOS link closure."
 }
 
-build_slice "iphoneos" "ios" "-miphoneos-version-min=${MIN_IOS}" "iPhoneOS" "IOS"
-build_slice "iphonesimulator" "iossimulator" "-mios-simulator-version-min=${MIN_IOS}" "iPhoneSimulator" "IOSSIMULATOR"
+build_slice "iphoneos" "2" "-miphoneos-version-min=${MIN_IOS}" "iPhoneOS" "IOS"
+build_slice "iphonesimulator" "7" "-mios-simulator-version-min=${MIN_IOS}" "iPhoneSimulator" "IOSSIMULATOR"
 
 rm -rf "$OUTPUT_XCFRAMEWORK"
 mkdir -p "$(dirname "$OUTPUT_XCFRAMEWORK")"
