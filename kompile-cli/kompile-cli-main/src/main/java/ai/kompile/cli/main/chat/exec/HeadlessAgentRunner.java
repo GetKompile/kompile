@@ -471,7 +471,11 @@ public final class HeadlessAgentRunner {
                             progress.message(),
                             progress.modelId(),
                             progress.detail(),
-                            progress.elapsedMs()));
+                            progress.elapsedMs(),
+                            progress.bytesDownloaded(),
+                            progress.totalBytes(),
+                            progress.fileIndex(),
+                            progress.totalFiles()));
                 };
         if (!serverMode && !durableResume && config.isKompileLocalServing()
                 && config.getLocalServingBinding() == null

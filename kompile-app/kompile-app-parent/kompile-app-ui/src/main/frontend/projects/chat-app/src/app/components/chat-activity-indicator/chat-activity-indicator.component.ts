@@ -13,7 +13,15 @@ export const IDLE_CHAT_ACTIVITY: ChatActivity = { active: false, label: 'Idle', 
 export function runStatusShortLabel(status: HarnessRunStatus | null | undefined): string {
   if (!status || !status.message) return '';
   switch (status.phase) {
-    case 'resolving': return 'Locating model';
+    case 'resolving': return 'Bootstrapping model';
+    case 'downloading': {
+      const pct = typeof status.percent === 'number' && Number.isFinite(status.percent)
+        ? Math.max(0, Math.min(100, Math.round(status.percent)))
+        : (typeof status.bytesDownloaded === 'number' && typeof status.totalBytes === 'number' && status.totalBytes > 0
+          ? Math.max(0, Math.min(100, Math.round((100 * status.bytesDownloaded) / status.totalBytes)))
+          : null);
+      return pct !== null ? `Downloading model (${pct}%)` : 'Downloading model';
+    }
     case 'converting': return 'Converting model';
     case 'evicting': return 'Switching model';
     case 'starting_server': return 'Starting local server';

@@ -347,13 +347,18 @@ export interface HarnessActivity {
   tasks: HarnessActivityEntry[];
   subagents?: HarnessSubagent[];
 }
-/** Live runtime status emitted while a local model loads from disk, converts, compiles, or generates. */
+/** Live runtime status emitted while a local model downloads, loads from disk, converts, compiles, or generates. */
 export interface HarnessRunStatus {
   phase: string;
   message: string;
   model?: string;
   detail?: string;
   elapsedMs?: number;
+  bytesDownloaded?: number;
+  totalBytes?: number;
+  percent?: number;
+  fileIndex?: number;
+  totalFiles?: number;
   receivedAt?: number;
 }
 /** Persistent per-turn notice of what the harness detected and injected into the prompt. */
@@ -1487,6 +1492,16 @@ export class LocalAgentChatService extends BaseService {
                       detail: typeof parsed.detail === 'string' ? parsed.detail : undefined,
                       elapsedMs: typeof parsed.elapsedMs === 'number' && Number.isFinite(parsed.elapsedMs)
                         ? parsed.elapsedMs : undefined,
+                      bytesDownloaded: typeof parsed.bytesDownloaded === 'number' && Number.isFinite(parsed.bytesDownloaded)
+                        ? parsed.bytesDownloaded : undefined,
+                      totalBytes: typeof parsed.totalBytes === 'number' && Number.isFinite(parsed.totalBytes)
+                        ? parsed.totalBytes : undefined,
+                      percent: typeof parsed.percent === 'number' && Number.isFinite(parsed.percent)
+                        ? parsed.percent : undefined,
+                      fileIndex: typeof parsed.fileIndex === 'number' && Number.isFinite(parsed.fileIndex)
+                        ? parsed.fileIndex : undefined,
+                      totalFiles: typeof parsed.totalFiles === 'number' && Number.isFinite(parsed.totalFiles)
+                        ? parsed.totalFiles : undefined,
                       receivedAt: Date.now()
                     });
                   }

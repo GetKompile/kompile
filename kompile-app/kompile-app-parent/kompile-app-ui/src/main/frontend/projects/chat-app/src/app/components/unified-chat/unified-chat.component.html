@@ -1408,14 +1408,24 @@
             <!-- CLI command outcomes render as plain status text; the interactive
                  pickers live in the Session Configuration modal (settings sidebar). -->
 
-            <!-- Live runtime status while a local model is loading from disk, staging, or compiling -->
+            <!-- Live runtime status while a local model is bootstrapping, downloading, converting, or loading -->
             <div *ngIf="showInlineRunStatus(message) && currentRunStatus as status"
               class="model-loading-status" role="status" aria-live="polite" data-testid="model-loading-status"
               [attr.data-phase]="status.phase">
               <div class="model-loading-status-row">
                 <span class="model-loading-spinner" aria-hidden="true"></span>
                 <span class="model-loading-message">{{ status.message }}</span>
+                <span *ngIf="runStatusPercent !== null" class="model-loading-percent" data-testid="model-loading-percent">{{ runStatusPercent }}%</span>
                 <span *ngIf="runStatusElapsedText as elapsed" class="model-loading-elapsed" data-testid="model-loading-elapsed">{{ elapsed }}</span>
+              </div>
+              <div *ngIf="showRunStatusProgressBar" class="model-loading-progress-track"
+                role="progressbar"
+                [attr.aria-valuenow]="runStatusPercent !== null ? runStatusPercent : null"
+                aria-valuemin="0" aria-valuemax="100"
+                data-testid="model-loading-progress">
+                <div class="model-loading-progress-fill"
+                  [class.indeterminate]="runStatusPercent === null"
+                  [style.width.%]="runStatusPercent !== null ? runStatusPercent : 35"></div>
               </div>
               <div *ngIf="runStatusHint as hint" class="model-loading-detail" data-testid="model-loading-detail">{{ hint }}</div>
             </div>

@@ -2858,10 +2858,34 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     return `${mins}m ${secs}s`;
   }
 
+  get runStatusPercent(): number | null {
+    const status = this.currentRunStatus;
+    if (!status) return null;
+    if (typeof status.percent === 'number' && Number.isFinite(status.percent)) {
+      return Math.max(0, Math.min(100, Math.round(status.percent)));
+    }
+    if (typeof status.bytesDownloaded === 'number' && typeof status.totalBytes === 'number' && status.totalBytes > 0) {
+      return Math.max(0, Math.min(100, Math.round((100 * Math.max(0, status.bytesDownloaded)) / status.totalBytes)));
+    }
+    return null;
+  }
+
+  get showRunStatusProgressBar(): boolean {
+    const phase = this.currentRunStatus?.phase || '';
+    return ['resolving', 'downloading', 'converting', 'evicting', 'starting_server', 'loading_model', 'compiling']
+      .includes(phase);
+  }
+
   get runStatusHint(): string {
     const status = this.currentRunStatus;
     if (!status) return '';
     if (status.detail && status.detail.trim()) return status.detail.trim();
+    if (status.phase === 'downloading') {
+      return 'Downloading model weights from HuggingFace — cached on disk for future chats.';
+    }
+    if (status.phase === 'resolving') {
+      return 'Checking local model cache and preparing the local runtime.';
+    }
     if (status.phase === 'loading_model' || status.phase === 'starting_server') {
       return 'First load reads model weights into memory — subsequent turns reuse the warm model.';
     }

@@ -807,6 +807,60 @@ class KompileLocalServingBootstrapTest {
                 resolved.modelPath().getFileName().toString());
     }
 
+    @Test
+    void resolveHuggingFaceModelEmitsLiveDownloadByteProgress() throws Exception {
+        Path modelDir = tempDir.resolve("cache").resolve("pipelines").resolve("org_demo-gguf");
+        ai.kompile.modelmanager.KompileModelManager manager =
+                new ai.kompile.modelmanager.KompileModelManager(tempDir.resolve("cache")) {
+                    @Override
+                    public boolean isPipelineModelCached(String huggingFaceRepoId) {
+                        return false;
+                    }
+
+                    @Override
+                    public Path getPipelineModelDirectory(String huggingFaceRepoId) {
+                        return modelDir;
+                    }
+
+                    @Override
+                    public Path downloadPipelineModel(
+                            String huggingFaceRepoId,
+                            String revision,
+                            String hfToken,
+                            java.util.function.Consumer<String> progressConsumer,
+                            java.util.function.Consumer<DownloadProgress> structuredProgress) throws IOException {
+                        Files.createDirectories(modelDir);
+                        if (structuredProgress != null) {
+                            structuredProgress.accept(new DownloadProgress(
+                                    "downloading", "demo-q4_k_m-00001-of-00002.gguf",
+                                    1024L, 2048L, 1024L, 4096L, 1, 2, "Downloading shard 1"));
+                            structuredProgress.accept(new DownloadProgress(
+                                    "downloading", "demo-q4_k_m-00002-of-00002.gguf",
+                                    2048L, 2048L, 4096L, 4096L, 2, 2, "Downloaded shard 2"));
+                        }
+                        Files.writeString(modelDir.resolve("demo-q4_k_m-00001-of-00002.gguf"), "p1");
+                        Files.writeString(modelDir.resolve("demo-q4_k_m-00002-of-00002.gguf"), "p2");
+                        Files.writeString(modelDir.resolve("tokenizer.json"), "{}");
+                        return modelDir;
+                    }
+                };
+
+        List<KompileLocalServingBootstrap.StartupProgress> events = new java.util.ArrayList<>();
+        KompileLocalServingBootstrap.ResolvedModel resolved =
+                KompileLocalServingBootstrap.resolveHuggingFaceModel(
+                        "org/demo-gguf", tempDir, tempDir, Map.of(), manager, events::add);
+
+        assertEquals("demo-q4_k_m-00001-of-00002.gguf", resolved.modelPath().getFileName().toString());
+        assertTrue(events.stream().anyMatch(e -> "downloading".equals(e.phase())
+                && e.totalBytes() == 4096L
+                && e.bytesDownloaded() == 1024L
+                && e.fileIndex() == 1
+                && e.totalFiles() == 2
+                && e.message().contains("25%")
+                && e.detail() != null && e.detail().contains("File 1/2")),
+                "Expected percentage + shard download progress event, got: " + events);
+    }
+
     /** A SmolDocling-shaped ONNX package: vision encoder, merged decoder, embed tokens, tokenizer. */
     private static Path visionPackage(Path directory) throws Exception {
         Files.createDirectories(directory);

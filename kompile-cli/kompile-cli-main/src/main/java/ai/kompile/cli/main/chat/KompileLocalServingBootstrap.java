@@ -114,7 +114,7 @@ public final class KompileLocalServingBootstrap {
     }
 
     /**
-     * Structured progress update emitted while a local model is resolved, staged/converted,
+     * Structured progress update emitted while a local model is bootstrapped, downloaded,
      * started, and loaded from disk into RAM/GPU.
      */
     public record StartupProgress(
@@ -122,7 +122,19 @@ public final class KompileLocalServingBootstrap {
             String message,
             String modelId,
             String detail,
-            long elapsedMs) {
+            long elapsedMs,
+            long bytesDownloaded,
+            long totalBytes,
+            int fileIndex,
+            int totalFiles) {
+        public StartupProgress(
+                String phase,
+                String message,
+                String modelId,
+                String detail,
+                long elapsedMs) {
+            this(phase, message, modelId, detail, elapsedMs, -1L, -1L, 0, 0);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -139,6 +151,20 @@ public final class KompileLocalServingBootstrap {
             String modelId,
             String detail,
             long elapsedMs) {
+        emitProgress(listener, phase, message, modelId, detail, elapsedMs, -1L, -1L, 0, 0);
+    }
+
+    static void emitProgress(
+            Consumer<StartupProgress> listener,
+            String phase,
+            String message,
+            String modelId,
+            String detail,
+            long elapsedMs,
+            long bytesDownloaded,
+            long totalBytes,
+            int fileIndex,
+            int totalFiles) {
         if (listener == null) return;
         try {
             listener.accept(new StartupProgress(
@@ -146,7 +172,11 @@ public final class KompileLocalServingBootstrap {
                     message == null ? "" : message,
                     modelId,
                     detail == null || detail.isBlank() ? null : detail.trim(),
-                    Math.max(0L, elapsedMs)));
+                    Math.max(0L, elapsedMs),
+                    bytesDownloaded,
+                    totalBytes,
+                    Math.max(0, fileIndex),
+                    Math.max(0, totalFiles)));
         } catch (RuntimeException ignored) {
             // Never let a UI/event listener abort local model startup.
         }
@@ -257,11 +287,12 @@ public final class KompileLocalServingBootstrap {
         Consumer<StartupProgress> progress = progressListener(options);
         String requested = firstNonBlank(config.getModel(), DEFAULT_MODEL);
         emitProgress(progress, "resolving",
-                "Locating local model " + requested + "...", requested, null, 0L);
+                "Bootstrapping local model " + requested + "...", requested,
+                "Checking local model cache and preparing runtime", 0L);
         try {
             ResolvedModel model = resolveModel(
                     config.getModel(), installHome, KompileHome.homeDirectory().toPath(),
-                    System.getenv());
+                    System.getenv(), progress);
             return startResolved(
                     model, timeoutSeconds, componentDirectory,
                     runtimeProperties(options), System.getenv(), childEnvironment(options), options);
@@ -1861,6 +1892,15 @@ public final class KompileLocalServingBootstrap {
                                       Path kompileHome,
                                       Map<String, String> environment)
             throws IOException {
+        return resolveModel(selection, installHome, kompileHome, environment, null);
+    }
+
+    static ResolvedModel resolveModel(String selection,
+                                      Path installHome,
+                                      Path kompileHome,
+                                      Map<String, String> environment,
+                                      Consumer<StartupProgress> progress)
+            throws IOException {
         String requested = selection == null || selection.isBlank()
                 ? DEFAULT_MODEL : selection.trim();
         boolean spinIsolated = environment != null
@@ -1873,7 +1913,7 @@ public final class KompileLocalServingBootstrap {
         if (!spinIsolated && looksLikePath(requested) && !Files.exists(requestedPath)
                 && KompileLocalModels.isHuggingFaceRepoId(requested)) {
             return resolveHuggingFaceModel(
-                    requested, installHome, kompileHome, environment);
+                    requested, installHome, kompileHome, environment, progress);
         }
         if (looksLikePath(requested)) {
             if (!Files.exists(requestedPath)) {
@@ -1922,7 +1962,7 @@ public final class KompileLocalServingBootstrap {
         // paths above always win, keeping a deliberate on-disk selection sticky.
         if (!spinIsolated && KompileLocalModels.isHuggingFaceRepoId(requested)) {
             return resolveHuggingFaceModel(
-                    requested, installHome, kompileHome, environment);
+                    requested, installHome, kompileHome, environment, progress);
         }
 
         Set<Path> roots = spinIsolated
@@ -2115,9 +2155,10 @@ public final class KompileLocalServingBootstrap {
             String repository,
             Path installHome,
             Path kompileHome,
-            Map<String, String> environment) throws IOException {
+            Map<String, String> environment,
+            Consumer<StartupProgress> progress) throws IOException {
         return resolveHuggingFaceModel(
-                repository, installHome, kompileHome, environment, modelManagerSupplier.get());
+                repository, installHome, kompileHome, environment, modelManagerSupplier.get(), progress);
     }
 
     /** Overload injecting the model manager so tests can pin a temp cache root. */
@@ -2127,17 +2168,85 @@ public final class KompileLocalServingBootstrap {
             Path kompileHome,
             Map<String, String> environment,
             KompileModelManager manager) throws IOException {
+        return resolveHuggingFaceModel(repository, installHome, kompileHome, environment, manager, null);
+    }
+
+    static ResolvedModel resolveHuggingFaceModel(
+            String repository,
+            Path installHome,
+            Path kompileHome,
+            Map<String, String> environment,
+            KompileModelManager manager,
+            Consumer<StartupProgress> progress) throws IOException {
         String effectiveToken = KompileLocalModels.resolveHuggingFaceToken(null, environment);
         if (!manager.isPipelineModelCached(repository)) {
+            long downloadStart = System.currentTimeMillis();
             System.err.println("  Downloading " + repository + " from HuggingFace…");
+            emitProgress(progress, "downloading",
+                    "Downloading " + repository + " from HuggingFace...",
+                    repository, "Inspecting repository files...", 0L, 0L, -1L, 0, 0);
             manager.downloadPipelineModel(repository, null, effectiveToken,
-                    message -> System.err.println("  " + message));
+                    message -> System.err.println("  " + message),
+                    dl -> {
+                        if (dl == null) return;
+                        long elapsed = Math.max(0L, System.currentTimeMillis() - downloadStart);
+                        String headline = formatDownloadHeadline(repository, dl);
+                        String detail = formatDownloadDetail(dl);
+                        emitProgress(progress, "downloading", headline, repository, detail, elapsed,
+                                dl.bytesDownloaded(), dl.totalBytes(), dl.fileIndex(), dl.totalFiles());
+                    });
         }
         Path directory = manager.getPipelineModelDirectory(repository);
         ResolvedModel resolved = resolveLocalModel(
                 directory, repository, installHome, kompileHome, environment);
         System.err.println("  Using HuggingFace model: " + resolved.modelPath());
         return resolved;
+    }
+
+    private static String formatDownloadHeadline(String repository, KompileModelManager.DownloadProgress dl) {
+        long downloaded = dl.bytesDownloaded();
+        long total = dl.totalBytes();
+        if (total > 0L && downloaded >= 0L) {
+            int pct = (int) Math.min(100L, Math.round(100.0 * downloaded / total));
+            return "Downloading " + repository + " (" + pct + "% — "
+                    + formatByteCount(downloaded) + " / " + formatByteCount(total) + ")";
+        }
+        if (downloaded > 0L) {
+            return "Downloading " + repository + " (" + formatByteCount(downloaded) + " downloaded)";
+        }
+        return "Downloading " + repository + " from HuggingFace...";
+    }
+
+    private static String formatDownloadDetail(KompileModelManager.DownloadProgress dl) {
+        String file = dl.fileName();
+        if (file == null || file.isBlank()) {
+            return dl.message();
+        }
+        StringBuilder sb = new StringBuilder();
+        if (dl.totalFiles() > 1 && dl.fileIndex() > 0) {
+            sb.append("File ").append(dl.fileIndex()).append('/').append(dl.totalFiles()).append(": ");
+        }
+        sb.append(file);
+        if (dl.fileTotalBytes() > 0L && dl.fileBytesDownloaded() >= 0L) {
+            sb.append(" (").append(formatByteCount(dl.fileBytesDownloaded()))
+                    .append(" / ").append(formatByteCount(dl.fileTotalBytes())).append(')');
+        } else if (dl.fileBytesDownloaded() > 0L) {
+            sb.append(" (").append(formatByteCount(dl.fileBytesDownloaded())).append(')');
+        }
+        return sb.toString();
+    }
+
+    private static String formatByteCount(long bytes) {
+        if (bytes < 0L) return "0 B";
+        if (bytes < 1024L) return bytes + " B";
+        double value = bytes;
+        String[] units = {"KB", "MB", "GB", "TB"};
+        int idx = -1;
+        while (value >= 1024.0 && idx < units.length - 1) {
+            value /= 1024.0;
+            idx++;
+        }
+        return String.format(Locale.ROOT, value >= 100.0 ? "%.0f %s" : "%.1f %s", value, units[idx]);
     }
 
     /**
