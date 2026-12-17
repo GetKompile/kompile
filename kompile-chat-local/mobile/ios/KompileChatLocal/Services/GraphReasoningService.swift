@@ -89,7 +89,7 @@ final class GraphReasoningService: ObservableObject {
     /// Return the ABI version reported by the linked `KompileReasoning` isolate (0 if unlinked).
     func abiVersion() -> Int32 {
         #if canImport(KompileReasoning)
-        return shared.executor.sync {
+        return shared.executor.sync { [shared] in
             guard let thread = shared.ensureThreadLocked() else { return 0 }
             return kgr_abi_version(thread)
         }
@@ -175,7 +175,7 @@ final class GraphReasoningService: ObservableObject {
     /// Return the tool catalog JSON string.  Returns an empty array "[]" when unavailable.
     func catalogJson() -> String {
         #if canImport(KompileReasoning)
-        return shared.executor.sync {
+        return shared.executor.sync { [shared] in
             guard let thread = shared.ensureThreadLocked() else { return "[]" }
             guard let raw = kgr_tools(thread) else { return "[]" }
             let result = String(cString: raw)
