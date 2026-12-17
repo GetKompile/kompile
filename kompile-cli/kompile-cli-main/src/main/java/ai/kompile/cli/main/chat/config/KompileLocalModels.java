@@ -10,6 +10,7 @@ import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
+import ai.kompile.cli.main.models.HuggingFaceModelSearch;
 import ai.kompile.cli.main.models.LocalModelDownloadProgress;
 import ai.kompile.cli.main.models.LocalModelManagerService;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
@@ -315,19 +316,49 @@ public final class KompileLocalModels {
                     + (quant != null ? " (" + quant + ")" : "") + " from HuggingFace…");
         }
         String effectiveToken = resolveHuggingFaceToken(token, null);
-        Consumer<KompileModelManager.DownloadProgress> adapted = structuredProgress == null ? null
-                : p -> structuredProgress.accept(new LocalModelDownloadProgress(
-                        p.phase(), p.fileName(), p.fileBytesDownloaded(), p.fileTotalBytes(),
-                        p.bytesDownloaded(), p.totalBytes(), p.fileIndex(), p.totalFiles(), p.message()));
-        Path directory = manager.downloadPipelineModel(
-                repo, revision, effectiveToken,
-                message -> {
-                    if (progress != null) progress.accept(message);
-                },
-                adapted,
-                quant);
+        Consumer<String> textProgress = message -> {
+            if (progress != null) progress.accept(message);
+        };
+        Path directory;
+        if (quant != null) {
+            try {
+                Consumer<KompileModelManager.DownloadProgress> adapted = adaptDownloadProgress(structuredProgress);
+                directory = manager.downloadPipelineModel(
+                        repo, revision, effectiveToken, textProgress, adapted, quant);
+            } catch (NoSuchMethodError | NoClassDefFoundError legacyRuntime) {
+                // Installed local-runtime extension predates the 6-arg preferredQuant overload;
+                // fall back cleanly to the pure-Java quant-aware downloader into the same pipelines cache.
+                try {
+                    Path pipelinesRoot = manager.getPipelineModelDirectory(repo).getParent();
+                    directory = HuggingFaceModelSearch.downloadDirectFallback(
+                            repo, revision, effectiveToken, pipelinesRoot, structuredProgress, quant);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted downloading " + repo + " (" + quant + ")", ie);
+                }
+            }
+        } else {
+            try {
+                Consumer<KompileModelManager.DownloadProgress> adapted = adaptDownloadProgress(structuredProgress);
+                directory = manager.downloadPipelineModel(
+                        repo, revision, effectiveToken, textProgress, adapted);
+            } catch (NoSuchMethodError | NoClassDefFoundError legacyRuntime) {
+                // Installed local-runtime extension predates the 5-arg structured-progress overload.
+                directory = manager.downloadPipelineModel(repo, revision, effectiveToken, textProgress);
+            }
+        }
         if (progress != null) progress.accept("Downloaded " + repo);
         return directory;
+    }
+
+    private static Consumer<KompileModelManager.DownloadProgress> adaptDownloadProgress(
+            Consumer<LocalModelDownloadProgress> structuredProgress) {
+        if (structuredProgress == null) {
+            return null;
+        }
+        return p -> structuredProgress.accept(new LocalModelDownloadProgress(
+                p.phase(), p.fileName(), p.fileBytesDownloaded(), p.fileTotalBytes(),
+                p.bytesDownloaded(), p.totalBytes(), p.fileIndex(), p.totalFiles(), p.message()));
     }
 
     /**

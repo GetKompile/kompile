@@ -483,14 +483,25 @@ export interface HuggingFaceSearchResponse {
   models: HuggingFaceModelEntry[];
 }
 
+export interface HuggingFaceModelShard {
+  index: number;
+  total: number;
+  path: string;
+  size: number;
+}
+
 export interface HuggingFaceModelCandidate {
   candidateId: string;
   path: string;
+  displayPath?: string;
   size: number;
+  weightsSize?: number;
   format: string;
   quantization: string;
   shardCount?: number;
+  declaredShardTotal?: number;
   recommended?: boolean;
+  shards?: HuggingFaceModelShard[];
   assets?: string[];
 }
 
@@ -505,6 +516,7 @@ export interface HuggingFaceRepoInspectResponse {
   gated?: boolean;
   private?: boolean;
   cachedLocally?: boolean;
+  companionGgufRepo?: string;
   candidateCount?: number;
   candidates: HuggingFaceModelCandidate[];
 }

@@ -1053,29 +1053,51 @@ public final class LocalModelManagerService {
             sb.append(", gated");
         }
         sb.append(")\n");
+        String companionGguf = inspect.path("companionGgufRepo").asText("");
+        if (!companionGguf.isBlank()) {
+            sb.append("GGUF quants available at: ").append(companionGguf)
+                    .append("  (run: kompile local-models inspect ").append(companionGguf).append(")\n");
+        }
         JsonNode candidates = inspect.path("candidates");
         sb.append("Candidates (").append(candidates.isArray() ? candidates.size() : 0).append("):\n");
         if (!candidates.isArray() || candidates.isEmpty()) {
             sb.append("  (No downloadable weight files found.)\n");
             return sb.toString();
         }
+        boolean multiCandidate = candidates.size() > 1;
         for (JsonNode c : candidates) {
             String quant = c.path("quantization").asText("unknown");
             String format = c.path("format").asText("");
             long size = c.path("size").asLong(0L);
-            int shards = c.path("shardCount").asInt(1);
-            boolean recommended = c.path("recommended").asBoolean(false);
-            String path = c.path("path").asText("");
+            int shardCount = c.path("shardCount").asInt(1);
+            boolean recommended = multiCandidate && c.path("recommended").asBoolean(false);
+            String displayPath = c.path("displayPath").asText(c.path("path").asText(""));
             sb.append(recommended ? "  [*] " : "  [ ] ")
                     .append(String.format("%-14s", quant))
                     .append("  ").append(String.format("%-11s", format))
-                    .append("  ").append(size > 0L ? String.format("%9s", formatBytes(size)) : "  unknown")
-                    .append(shards > 1 ? "  (" + shards + " shards)" : "")
-                    .append("  ").append(path)
+                    .append("  ").append(size > 0L ? String.format("%10s", formatBytes(size)) : "   unknown")
+                    .append(shardCount > 1 ? "  (" + shardCount + " shards)" : "")
+                    .append("  ").append(displayPath)
                     .append("\n");
+            JsonNode shardsNode = c.path("shards");
+            if (shardsNode.isArray() && shardsNode.size() > 1) {
+                for (JsonNode s : shardsNode) {
+                    int idx = s.path("index").asInt(0);
+                    int tot = s.path("total").asInt(shardsNode.size());
+                    long sSize = s.path("size").asLong(0L);
+                    sb.append(String.format("        #%d/%d  %10s  %s%n",
+                            idx, tot, sSize > 0L ? formatBytes(sSize) : "unknown", s.path("path").asText("")));
+                }
+                sb.append("        Total: ").append(shardCount).append(" shards, ")
+                        .append(size > 0L ? formatBytes(size) : "unknown").append("\n");
+            }
         }
-        sb.append("\nDownload a specific quant with:\n  kompile local-models download ")
-                .append(repo).append(" --quant <QUANT>\n");
+        if (multiCandidate) {
+            sb.append("\nDownload a specific quant with:\n  kompile local-models download ")
+                    .append(repo).append(" --quant <QUANT>\n");
+        } else {
+            sb.append("\nDownload with:\n  kompile local-models download ").append(repo).append("\n");
+        }
         return sb.toString();
     }
 

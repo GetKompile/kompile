@@ -2185,16 +2185,27 @@ public final class KompileLocalServingBootstrap {
             emitProgress(progress, "downloading",
                     "Downloading " + repository + " from HuggingFace...",
                     repository, "Inspecting repository files...", 0L, 0L, -1L, 0, 0);
-            manager.downloadPipelineModel(repository, null, effectiveToken,
-                    message -> System.err.println("  " + message),
-                    dl -> {
-                        if (dl == null) return;
-                        long elapsed = Math.max(0L, System.currentTimeMillis() - downloadStart);
-                        String headline = formatDownloadHeadline(repository, dl);
-                        String detail = formatDownloadDetail(dl);
-                        emitProgress(progress, "downloading", headline, repository, detail, elapsed,
-                                dl.bytesDownloaded(), dl.totalBytes(), dl.fileIndex(), dl.totalFiles());
-                    });
+            try {
+                manager.downloadPipelineModel(repository, null, effectiveToken,
+                        message -> System.err.println("  " + message),
+                        dl -> {
+                            if (dl == null) return;
+                            long elapsed = Math.max(0L, System.currentTimeMillis() - downloadStart);
+                            String headline = formatDownloadHeadline(repository, dl);
+                            String detail = formatDownloadDetail(dl);
+                            emitProgress(progress, "downloading", headline, repository, detail, elapsed,
+                                    dl.bytesDownloaded(), dl.totalBytes(), dl.fileIndex(), dl.totalFiles());
+                        });
+            } catch (NoSuchMethodError | NoClassDefFoundError legacyRuntime) {
+                // Installed local-runtime extension predates the 5-arg DownloadProgress overload.
+                manager.downloadPipelineModel(repository, null, effectiveToken, message -> {
+                    System.err.println("  " + message);
+                    long elapsed = Math.max(0L, System.currentTimeMillis() - downloadStart);
+                    emitProgress(progress, "downloading",
+                            "Downloading " + repository + " from HuggingFace...",
+                            repository, message, elapsed, 0L, -1L, 0, 0);
+                });
+            }
         }
         Path directory = manager.getPipelineModelDirectory(repository);
         ResolvedModel resolved = resolveLocalModel(

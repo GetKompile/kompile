@@ -427,3 +427,71 @@
 .hf-quant-path {
   word-break: break-all;
 }
+
+.hf-companion-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+}
+
+.hf-shards-details {
+  margin-top: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.22);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: rgba(128, 128, 128, 0.04);
+}
+
+.hf-shards-details > summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+}
+
+.hf-shards-list {
+  margin-top: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hf-shard-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 8px;
+  align-items: baseline;
+  padding: 2px 4px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.12);
+}
+
+.hf-shard-idx {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: rgba(128, 128, 128, 0.9);
+  min-width: 54px;
+}
+
+.hf-shard-path {
+  word-break: break-all;
+}
+
+.hf-shard-size {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  white-space: nowrap;
+}
+
+.hf-shards-total {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(128, 128, 128, 0.22);
+  font-weight: 600;
+}

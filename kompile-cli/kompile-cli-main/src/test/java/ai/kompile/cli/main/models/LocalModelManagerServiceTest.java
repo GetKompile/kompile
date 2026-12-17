@@ -697,4 +697,83 @@ class LocalModelManagerServiceTest {
             }
         }
     }
+
+    @Test
+    void inspectHuggingFaceRepoParsesSafetensorsShardsWithNumbersSizesAndCompanionGgufRepo(@TempDir Path tempDir) throws Exception {
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next")) {
+                byte[] body = """
+                        {
+                          "id": "unsloth/Qwen3.8-Flash-Next",
+                          "sha": "85e350e2",
+                          "siblings": [
+                            {"rfilename": "config.json", "size": 1200},
+                            {"rfilename": "model-00003-of-00003.safetensors", "size": 2500000000},
+                            {"rfilename": "model-00001-of-00003.safetensors", "size": 2700000000},
+                            {"rfilename": "model-00002-of-00003.safetensors", "size": 2600000000}
+                          ]
+                        }
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF")) {
+                byte[] body = "{\"id\":\"unsloth/Qwen3.8-Flash-Next-GGUF\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prev = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        try {
+            var inspected = LocalModelManagerService.inspectHuggingFaceRepo(
+                    tempDir.resolve("home"), tempDir.resolve("install"),
+                    "unsloth/Qwen3.8-Flash-Next", null);
+            assertTrue(inspected.path("ok").asBoolean());
+            assertEquals("unsloth/Qwen3.8-Flash-Next-GGUF", inspected.path("companionGgufRepo").asText());
+
+            var candidates = inspected.path("candidates");
+            assertEquals(1, candidates.size());
+            var st = candidates.get(0);
+            assertEquals("safetensors", st.path("format").asText());
+            assertEquals(3, st.path("shardCount").asInt());
+            assertEquals(3, st.path("declaredShardTotal").asInt());
+            assertEquals(7_800_000_000L, st.path("weightsSize").asLong());
+            assertEquals(7_800_001_200L, st.path("size").asLong());
+            assertEquals(
+                    "model-00001-of-00003.safetensors … model-00003-of-00003.safetensors",
+                    st.path("displayPath").asText());
+
+            var shards = st.path("shards");
+            assertEquals(3, shards.size());
+            assertEquals(1, shards.get(0).path("index").asInt());
+            assertEquals(3, shards.get(0).path("total").asInt());
+            assertEquals("model-00001-of-00003.safetensors", shards.get(0).path("path").asText());
+            assertEquals(2_700_000_000L, shards.get(0).path("size").asLong());
+
+            assertEquals(2, shards.get(1).path("index").asInt());
+            assertEquals("model-00002-of-00003.safetensors", shards.get(1).path("path").asText());
+            assertEquals(2_600_000_000L, shards.get(1).path("size").asLong());
+
+            assertEquals(3, shards.get(2).path("index").asInt());
+            assertEquals("model-00003-of-00003.safetensors", shards.get(2).path("path").asText());
+            assertEquals(2_500_000_000L, shards.get(2).path("size").asLong());
+        } finally {
+            if (prev == null) {
+                System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            } else {
+                System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prev);
+            }
+        }
+    }
 }

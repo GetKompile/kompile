@@ -1163,7 +1163,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes < 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TB`;
   }
 
   supportsArtifactCatalog(s: HarnessSourceEntry): boolean {
@@ -1502,12 +1504,31 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     this.hfInspectTarget = '';
   }
 
-  quantSelectorForCandidate(c: HuggingFaceModelCandidate): string | undefined {
+  inspectCompanionGgufRepo(repoId: string): void {
+    const clean = (repoId || '').trim();
+    if (!clean) return;
+    this.hfCustomRepo = clean;
+    this.inspectHuggingFaceRepo(clean);
+  }
+
+  candidateTitle(c: HuggingFaceModelCandidate): string {
     const q = (c.quantization || '').trim();
     if (q && q.toLowerCase() !== 'unknown' && q.toLowerCase() !== 'unquantized') {
       return q;
     }
-    return c.path?.trim() || undefined;
+    if ((c.format || '').toLowerCase() === 'safetensors') {
+      return 'Full weights (SafeTensors)';
+    }
+    return c.format ? c.format.toUpperCase() : 'Weights';
+  }
+
+  quantSelectorForCandidate(c: HuggingFaceModelCandidate): string | undefined {
+    const fmt = (c.format || '').trim().toLowerCase();
+    const q = (c.quantization || '').trim();
+    if (q && q.toLowerCase() !== 'unknown' && q.toLowerCase() !== 'unquantized') {
+      return fmt === 'gguf' ? q : undefined;
+    }
+    return fmt === 'gguf' ? (c.path?.trim() || undefined) : undefined;
   }
 
   downloadHuggingFaceModel(repoId: string, quant?: string): void {

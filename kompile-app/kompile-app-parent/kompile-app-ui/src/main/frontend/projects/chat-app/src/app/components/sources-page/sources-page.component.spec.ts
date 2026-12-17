@@ -1005,4 +1005,53 @@ describe('SourcesPageComponent', () => {
       active: true
     });
   });
+
+  it('presents sharded safetensors with shard numbers, GB sizes, total size, and companion GGUF repo link', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    component.activeTab = 4;
+    fixture.detectChanges();
+
+    expect(component.formatBytes(343344.9 * 1024 * 1024)).toContain('GB');
+
+    component.inspectHuggingFaceRepo('unsloth/Qwen3.8-Flash-Next');
+    const inspectReq = http.expectOne(
+      '/api/agents/chat/sources/local-models/inspect?repository=unsloth%2FQwen3.8-Flash-Next'
+    );
+    inspectReq.flush({
+      ok: true,
+      repository: 'unsloth/Qwen3.8-Flash-Next',
+      revision: '85e350e2',
+      companionGgufRepo: 'unsloth/Qwen3.8-Flash-Next-GGUF',
+      candidateCount: 1,
+      candidates: [
+        {
+          candidateId: 'unsloth/Qwen3.8-Flash-Next@85e350e2::model-00001-of-00003.safetensors',
+          path: 'model-00001-of-00003.safetensors',
+          displayPath: 'model-00001-of-00003.safetensors … model-00003-of-00003.safetensors',
+          size: 360 * 1024 * 1024 * 1024,
+          weightsSize: 360 * 1024 * 1024 * 1024,
+          format: 'safetensors',
+          quantization: 'unquantized',
+          shardCount: 3,
+          declaredShardTotal: 3,
+          recommended: true,
+          shards: [
+            { index: 1, total: 3, path: 'model-00001-of-00003.safetensors', size: 120 * 1024 * 1024 * 1024 },
+            { index: 2, total: 3, path: 'model-00002-of-00003.safetensors', size: 120 * 1024 * 1024 * 1024 },
+            { index: 3, total: 3, path: 'model-00003-of-00003.safetensors', size: 120 * 1024 * 1024 * 1024 }
+          ]
+        }
+      ]
+    });
+    fixture.detectChanges();
+
+    const panel = fixture.nativeElement.querySelector('[data-testid="hf-inspect-panel"]');
+    expect(panel.textContent).toContain('3 shards');
+    expect(panel.textContent).toContain('360.00 GB total');
+    expect(panel.textContent).toContain('#1/3');
+    expect(panel.textContent).toContain('#3/3');
+    expect(panel.textContent).toContain('120.00 GB');
+    expect(panel.textContent).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
+  });
 });

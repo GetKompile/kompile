@@ -1375,6 +1375,18 @@
               <mat-spinner diameter="18"></mat-spinner>
               <span>Inspecting repository files &amp; quantizations…</span>
             </div>
+            <div *ngIf="!hfInspectLoading && hfInspectedRepo?.companionGgufRepo as ggufRepo"
+                 class="hf-companion-banner" data-testid="hf-companion-gguf-banner">
+              <span class="small">
+                This repository contains full weights (no GGUF). Quantized GGUF builds are available in
+                <code>{{ ggufRepo }}</code>.
+              </span>
+              <button mat-stroked-button color="primary" type="button" class="compact-btn"
+                      (click)="inspectCompanionGgufRepo(ggufRepo)"
+                      data-testid="hf-inspect-companion-gguf-btn">
+                <mat-icon>tune</mat-icon> Inspect GGUF Quants
+              </button>
+            </div>
             <p *ngIf="!hfInspectLoading && hfInspectedRepo && hfInspectedRepo.candidates.length === 0" class="muted small">
               No downloadable GGUF or weight files were detected in this repository.
             </p>
@@ -1382,18 +1394,39 @@
               <div class="row-item hf-quant-row" *ngFor="let c of hfInspectedRepo.candidates" data-testid="hf-quant-row">
                 <div class="row-main">
                   <div class="row-title">
-                    <strong class="hf-quant-name">{{ c.quantization }}</strong>
-                    <span class="badge ok-badge" *ngIf="c.recommended">recommended</span>
+                    <strong class="hf-quant-name">{{ candidateTitle(c) }}</strong>
+                    <span class="badge ok-badge" *ngIf="hfInspectedRepo.candidates.length > 1 && c.recommended">recommended</span>
                     <span class="badge muted-badge">{{ c.format }}</span>
-                    <span class="badge" *ngIf="c.size > 0">{{ formatBytes(c.size) }}</span>
-                    <span class="muted small" *ngIf="c.shardCount && c.shardCount > 1">
+                    <span class="badge" *ngIf="c.shardCount && c.shardCount > 1" data-testid="hf-shard-count-badge">
                       {{ c.shardCount }} shards
                     </span>
+                    <span class="badge" *ngIf="c.size > 0" data-testid="hf-total-size-badge">
+                      {{ formatBytes(c.size) }}<ng-container *ngIf="c.shardCount && c.shardCount > 1"> total</ng-container>
+                    </span>
                   </div>
-                  <div class="muted small hf-quant-path"><code>{{ c.path }}</code></div>
+                  <div class="muted small hf-quant-path"><code>{{ c.displayPath || c.path }}</code></div>
+                  <details class="hf-shards-details"
+                           *ngIf="c.shards && c.shards.length > 1"
+                           [open]="hfInspectedRepo.candidates.length === 1"
+                           data-testid="hf-shards-details">
+                    <summary class="small muted">
+                      Shards: {{ c.shards.length }} file{{ c.shards.length === 1 ? '' : 's' }} · {{ formatBytes(c.weightsSize || c.size) }} total
+                    </summary>
+                    <div class="hf-shards-list">
+                      <div class="hf-shard-row small" *ngFor="let s of c.shards" data-testid="hf-shard-row">
+                        <span class="hf-shard-idx">#{{ s.index }}/{{ s.total }}</span>
+                        <code class="hf-shard-path">{{ s.path }}</code>
+                        <span class="hf-shard-size">{{ s.size > 0 ? formatBytes(s.size) : '—' }}</span>
+                      </div>
+                    </div>
+                    <div class="hf-shards-total small">
+                      <span>{{ c.shards.length }} shards</span>
+                      <span>Total: {{ formatBytes(c.size) }}</span>
+                    </div>
+                  </details>
                 </div>
                 <div class="row-actions">
-                  <button mat-flat-button [color]="c.recommended ? 'primary' : undefined" type="button"
+                  <button mat-flat-button [color]="(hfInspectedRepo.candidates.length === 1 || c.recommended) ? 'primary' : undefined" type="button"
                           (click)="downloadHuggingFaceModel(hfInspectedRepo.repository, quantSelectorForCandidate(c))"
                           [disabled]="isRepoDownloading(hfInspectedRepo.repository) || localModelBusyId === hfInspectedRepo.repository"
                           data-testid="hf-quant-download-btn">
