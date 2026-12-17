@@ -458,7 +458,6 @@ jobs:
             MERGED_DIR="${OUT_DIR}/merged"
             mkdir -p "${JARS_DIR}" "${MERGED_DIR}"
             for artifact in \
-              "org.bytedeco:javacpp:1.5.13:jar" \
               "org.eclipse.deeplearning4j:nd4j-sdx-preset:1.0.0-SNAPSHOT:jar" \
               "org.eclipse.deeplearning4j:nd4j-sdx-model:1.0.0-SNAPSHOT:jar" \
               "org.eclipse.deeplearning4j:nd4j-sdx:1.0.0-SNAPSHOT:jar" \
