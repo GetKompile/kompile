@@ -50,6 +50,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -360,12 +361,66 @@ public final class LocalModelManagerService {
         return HuggingFaceModelSearch.search(query, ggufOnly, limit, token, cached);
     }
 
+    /**
+     * Inspects a HuggingFace repository and returns its downloadable candidates
+     * (quantizations, formats, exact byte sizes, shard counts, and asset lists).
+     */
+    public static ObjectNode inspectHuggingFaceRepo(Path kompileHome,
+                                                    Path installRoot,
+                                                    String reference,
+                                                    String revision) throws IOException, InterruptedException {
+        if (reference == null || reference.isBlank()) {
+            throw new IllegalArgumentException("HuggingFace repository id is required (e.g. unsloth/Qwen3.8-Flash-Next-GGUF).");
+        }
+        String effectiveRef = reference.strip();
+        if (revision != null && !revision.isBlank() && !effectiveRef.contains("@")) {
+            effectiveRef = effectiveRef + "@" + revision.strip();
+        }
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        Path normInstall = SafePaths.resolveTrustedPrefix(installRoot);
+        ObjectNode out = new HuggingFaceModelLibrary(normHome, normInstall).resolveReference(effectiveRef);
+        String repo = out.path("repository").asText("").trim();
+        boolean cachedLocally = false;
+        if (!repo.isEmpty()) {
+            ObjectNode localList = list(normHome, normInstall);
+            for (JsonNode m : localList.path("models")) {
+                if (repo.equalsIgnoreCase(m.path("id").asText("").trim())) {
+                    cachedLocally = true;
+                    break;
+                }
+            }
+        }
+        out.put("ok", true);
+        out.put("cachedLocally", cachedLocally);
+        return out;
+    }
+
     /** Downloads a HuggingFace repository into the shared local model cache. */
     public static ObjectNode downloadFromHuggingFace(Path kompileHome,
                                                      String repository,
                                                      String revision,
                                                      String token) throws IOException, InterruptedException {
+        return downloadFromHuggingFace(kompileHome, repository, revision, token, null, null);
+    }
+
+    /** Downloads a HuggingFace repository with optional structured byte-level progress callbacks. */
+    public static ObjectNode downloadFromHuggingFace(Path kompileHome,
+                                                     String repository,
+                                                     String revision,
+                                                     String token,
+                                                     Consumer<LocalModelDownloadProgress> progress) throws IOException, InterruptedException {
+        return downloadFromHuggingFace(kompileHome, repository, revision, token, progress, null);
+    }
+
+    /** Downloads a HuggingFace repository (optionally selecting an explicit quantization/file) with progress callbacks. */
+    public static ObjectNode downloadFromHuggingFace(Path kompileHome,
+                                                     String repository,
+                                                     String revision,
+                                                     String token,
+                                                     Consumer<LocalModelDownloadProgress> progress,
+                                                     String preferredQuant) throws IOException, InterruptedException {
         String repo = repository == null ? "" : repository.trim();
+        String quant = (preferredQuant == null || preferredQuant.isBlank()) ? null : preferredQuant.trim();
         if (!KompileLocalModels.isHuggingFaceRepoId(repo)) {
             throw new IOException("Invalid HuggingFace repository id '" + repository
                     + "' (expected owner/model, e.g. Qwen/Qwen2.5-0.5B-Instruct-GGUF).");
@@ -374,20 +429,24 @@ public final class LocalModelManagerService {
         Path directory;
         boolean usedLocalRuntime = false;
         if (InstalledCliExtensions.isLocalRuntimePresent() && System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP) == null) {
-            directory = KompileLocalModels.downloadFromHuggingFace(repo, revision, effectiveToken, null);
+            directory = KompileLocalModels.downloadFromHuggingFace(repo, revision, effectiveToken, null, progress, quant);
             usedLocalRuntime = true;
         } else {
             directory = HuggingFaceModelSearch.downloadDirectFallback(
-                    repo, revision, effectiveToken, defaultPipelinesCacheDir());
+                    repo, revision, effectiveToken, defaultPipelinesCacheDir(), progress, quant);
         }
         long size = computeDirectorySizeBounded(directory);
         ObjectNode out = MAPPER.createObjectNode();
         out.put("ok", true);
         out.put("repository", repo);
+        if (quant != null) {
+            out.put("quantization", quant);
+        }
         out.put("directory", directory.toString());
         out.put("sizeBytes", size);
         out.put("usedLocalRuntime", usedLocalRuntime);
-        out.put("message", "Downloaded '" + repo + "' into " + directory + " (" + formatBytes(size) + ").");
+        out.put("message", "Downloaded '" + repo + (quant != null ? "' (" + quant + ")" : "'")
+                + " into " + directory + " (" + formatBytes(size) + ").");
         return out;
     }
 
@@ -979,6 +1038,44 @@ public final class LocalModelManagerService {
                     .append(m.path("gated").asBoolean() ? ", gated" : "")
                     .append(")\n");
         }
+        return sb.toString();
+    }
+
+    public static String formatInspectText(ObjectNode inspect) {
+        StringBuilder sb = new StringBuilder();
+        String repo = inspect.path("repository").asText(inspect.path("reference").asText(""));
+        String rev = inspect.path("revision").asText("main");
+        sb.append("Repository: ").append(repo).append(" (rev=").append(rev);
+        if (inspect.path("cachedLocally").asBoolean(false)) {
+            sb.append(", cached");
+        }
+        if (inspect.path("gated").asBoolean(false)) {
+            sb.append(", gated");
+        }
+        sb.append(")\n");
+        JsonNode candidates = inspect.path("candidates");
+        sb.append("Candidates (").append(candidates.isArray() ? candidates.size() : 0).append("):\n");
+        if (!candidates.isArray() || candidates.isEmpty()) {
+            sb.append("  (No downloadable weight files found.)\n");
+            return sb.toString();
+        }
+        for (JsonNode c : candidates) {
+            String quant = c.path("quantization").asText("unknown");
+            String format = c.path("format").asText("");
+            long size = c.path("size").asLong(0L);
+            int shards = c.path("shardCount").asInt(1);
+            boolean recommended = c.path("recommended").asBoolean(false);
+            String path = c.path("path").asText("");
+            sb.append(recommended ? "  [*] " : "  [ ] ")
+                    .append(String.format("%-14s", quant))
+                    .append("  ").append(String.format("%-11s", format))
+                    .append("  ").append(size > 0L ? String.format("%9s", formatBytes(size)) : "  unknown")
+                    .append(shards > 1 ? "  (" + shards + " shards)" : "")
+                    .append("  ").append(path)
+                    .append("\n");
+        }
+        sb.append("\nDownload a specific quant with:\n  kompile local-models download ")
+                .append(repo).append(" --quant <QUANT>\n");
         return sb.toString();
     }
 

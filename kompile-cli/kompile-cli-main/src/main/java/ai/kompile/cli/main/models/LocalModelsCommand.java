@@ -33,11 +33,11 @@ import java.util.concurrent.Callable;
 public final class LocalModelsCommand implements Callable<Integer> {
 
     @CommandLine.Parameters(index = "0", arity = "0..1", defaultValue = "status",
-            description = "Action: status | list | search | download | start | stop | remove | config | diagnostics | peers")
+            description = "Action: status | list | search | inspect | download | start | stop | remove | config | diagnostics | peers")
     private String action;
 
     @CommandLine.Parameters(index = "1", arity = "0..1",
-            description = "Query (for search), HuggingFace repo id (for download), model id (for start/stop/remove/config), or peer name (for peers).")
+            description = "Query (for search), HuggingFace repo id (for inspect/download), model id (for start/stop/remove/config), or peer name (for peers).")
     private String target;
 
     @CommandLine.Option(names = "--gguf-only", negatable = true, defaultValue = "true",
@@ -49,8 +49,12 @@ public final class LocalModelsCommand implements Callable<Integer> {
     private int limit = 20;
 
     @CommandLine.Option(names = "--revision",
-            description = "For download: optional HuggingFace branch, tag, or commit.")
+            description = "For inspect/download: optional HuggingFace branch, tag, or commit.")
     private String revision;
+
+    @CommandLine.Option(names = {"--quant", "--quantization"},
+            description = "For download: explicit quantization or file path to download (e.g. UD-Q2_K_XL, Q4_K_M, UD-IQ1_S).")
+    private String quant;
 
     @CommandLine.Option(names = "--host", defaultValue = "127.0.0.1",
             description = "For start: bind host (default: 127.0.0.1).")
@@ -192,6 +196,10 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "Emit machine-readable JSON output.")
     private boolean json;
 
+    @CommandLine.Option(names = "--progress-jsonl",
+            description = "For download: stream newline-delimited JSON progress events to stdout followed by a final complete/error event.")
+    private boolean progressJsonl;
+
     @Override
     public Integer call() {
         Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
@@ -203,11 +211,38 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 case "list", "ls" -> LocalModelManagerService.list(home, installRoot);
                 case "search", "hf" -> LocalModelManagerService.searchHuggingFace(
                         home, installRoot, target == null ? "" : target, ggufOnly, limit);
+                case "inspect", "discover" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException("Usage: kompile local-models inspect <owner/model> [--revision REV]");
+                    }
+                    yield LocalModelManagerService.inspectHuggingFaceRepo(home, installRoot, target, revision);
+                }
                 case "download", "pull" -> {
                     if (target == null || target.isBlank()) {
-                        throw new IllegalArgumentException("Usage: kompile local-models download <owner/model>");
+                        throw new IllegalArgumentException("Usage: kompile local-models download <owner/model> [--quant QUANT]");
                     }
-                    yield LocalModelManagerService.downloadFromHuggingFace(home, target, revision, null);
+                    if (progressJsonl) {
+                        var mapper = JsonUtils.standardMapper();
+                        long startedAtNanos = System.nanoTime();
+                        String repo = target.trim();
+                        ObjectNode res = LocalModelManagerService.downloadFromHuggingFace(
+                                home, repo, revision, null,
+                                p -> {
+                                    try {
+                                        System.out.println(mapper.writeValueAsString(
+                                                p.toJsonEvent(mapper, repo, startedAtNanos)));
+                                        System.out.flush();
+                                    } catch (Exception ignored) {
+                                        // Do not fail download on progress formatting errors.
+                                    }
+                                },
+                                quant);
+                        res.put("type", "complete");
+                        System.out.println(mapper.writeValueAsString(res));
+                        System.out.flush();
+                        yield res;
+                    }
+                    yield LocalModelManagerService.downloadFromHuggingFace(home, target, revision, null, null, quant);
                 }
                 case "start", "serve" -> {
                     if (target == null || target.isBlank()) {
@@ -244,17 +279,23 @@ public final class LocalModelsCommand implements Callable<Integer> {
                         : PeerModelClient.discoverAllPeerModels(home);
                 default -> throw new IllegalArgumentException(
                         "Unknown local-models action: " + action
-                                + " (expected: status, list, search, download, start, stop, remove, config, diagnostics, peers)");
+                                + " (expected: status, list, search, inspect, download, start, stop, remove, config, diagnostics, peers)");
             };
 
-            if (json) {
+            if (progressJsonl && ("download".equals(act) || "pull".equals(act))) {
+                // Already emitted NDJSON progress + final complete line above.
+            } else if (json) {
                 System.out.println(result.toPrettyString());
             } else {
                 printText(act, result);
             }
             return result.path("ok").asBoolean(true) ? 0 : 1;
         } catch (Exception e) {
-            if (json) {
+            if (progressJsonl) {
+                System.out.println("{\"type\":\"error\",\"ok\":false,\"error\":"
+                        + quoteJson(e.getMessage() != null ? e.getMessage() : e.toString()) + "}");
+                System.out.flush();
+            } else if (json) {
                 System.out.println("{\"ok\":false,\"error\":" + quoteJson(e.getMessage() != null ? e.getMessage() : e.toString()) + "}");
             } else {
                 System.err.println("Error: " + (e.getMessage() != null ? e.getMessage() : e.toString()));
@@ -268,6 +309,7 @@ public final class LocalModelsCommand implements Callable<Integer> {
             case "status" -> System.out.print(LocalModelManagerService.formatStatusText(result));
             case "list", "ls" -> System.out.print(LocalModelManagerService.formatListText(result));
             case "search", "hf" -> System.out.print(LocalModelManagerService.formatSearchText(result));
+            case "inspect", "discover" -> System.out.print(LocalModelManagerService.formatInspectText(result));
             case "peers", "peer-list" -> {
                 JsonNode models = result.path("models");
                 System.out.println("Peer-Hosted Models (" + result.path("count").asInt(0) + "):");

@@ -10,6 +10,7 @@ import ai.kompile.cli.common.auth.ManagedCredential;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
+import ai.kompile.cli.main.models.LocalModelDownloadProgress;
 import ai.kompile.cli.main.models.LocalModelManagerService;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import ai.kompile.modelmanager.KompileModelManager;
@@ -272,23 +273,59 @@ public final class KompileLocalModels {
     public static Path downloadFromHuggingFace(
             String repository, String revision, String token, Consumer<String> progress)
             throws IOException {
+        return downloadFromHuggingFace(repository, revision, token, progress, null);
+    }
+
+    public static Path downloadFromHuggingFace(
+            String repository,
+            String revision,
+            String token,
+            Consumer<String> progress,
+            Consumer<LocalModelDownloadProgress> structuredProgress)
+            throws IOException {
+        return downloadFromHuggingFace(repository, revision, token, progress, structuredProgress, null);
+    }
+
+    public static Path downloadFromHuggingFace(
+            String repository,
+            String revision,
+            String token,
+            Consumer<String> progress,
+            Consumer<LocalModelDownloadProgress> structuredProgress,
+            String preferredQuant)
+            throws IOException {
         String repo = repository == null ? "" : repository.trim();
+        String quant = (preferredQuant == null || preferredQuant.isBlank()) ? null : preferredQuant.trim();
         if (!isHuggingFaceRepoId(repo)) {
             throw new IOException("'" + repository + "' is not a HuggingFace repository id "
                     + "(expected owner/model, e.g. Qwen/Qwen2.5-0.5B-Instruct-GGUF)");
         }
         KompileModelManager manager = new KompileModelManager();
-        if (manager.isPipelineModelCached(repo)) {
+        if (quant == null && manager.isPipelineModelCached(repo)) {
+            Path cachedDir = manager.getPipelineModelDirectory(repo);
             if (progress != null) progress.accept("Cached: " + repo);
-            return manager.getPipelineModelDirectory(repo);
+            if (structuredProgress != null) {
+                structuredProgress.accept(new LocalModelDownloadProgress(
+                        "completed", null, 0L, -1L, 0L, -1L, 0, 0, "Cached: " + repo));
+            }
+            return cachedDir;
         }
-        if (progress != null) progress.accept("Downloading " + repo + " from HuggingFace…");
+        if (progress != null) {
+            progress.accept("Downloading " + repo
+                    + (quant != null ? " (" + quant + ")" : "") + " from HuggingFace…");
+        }
         String effectiveToken = resolveHuggingFaceToken(token, null);
+        Consumer<KompileModelManager.DownloadProgress> adapted = structuredProgress == null ? null
+                : p -> structuredProgress.accept(new LocalModelDownloadProgress(
+                        p.phase(), p.fileName(), p.fileBytesDownloaded(), p.fileTotalBytes(),
+                        p.bytesDownloaded(), p.totalBytes(), p.fileIndex(), p.totalFiles(), p.message()));
         Path directory = manager.downloadPipelineModel(
                 repo, revision, effectiveToken,
                 message -> {
                     if (progress != null) progress.accept(message);
-                });
+                },
+                adapted,
+                quant);
         if (progress != null) progress.accept("Downloaded " + repo);
         return directory;
     }

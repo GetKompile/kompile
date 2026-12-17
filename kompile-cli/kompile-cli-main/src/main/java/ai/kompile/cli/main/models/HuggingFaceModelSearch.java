@@ -17,6 +17,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -34,6 +35,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -150,7 +152,31 @@ public final class HuggingFaceModelSearch {
                                               String revision,
                                               String token,
                                               Path pipelinesRoot) throws IOException, InterruptedException {
+        return downloadDirectFallback(repoId, revision, token, pipelinesRoot, null);
+    }
+
+    public static Path downloadDirectFallback(String repoId,
+                                              String revision,
+                                              String token,
+                                              Path pipelinesRoot,
+                                              Consumer<LocalModelDownloadProgress> progress) throws IOException, InterruptedException {
+        return downloadDirectFallback(repoId, revision, token, pipelinesRoot, progress, null);
+    }
+
+    public static Path downloadDirectFallback(String repoId,
+                                              String revision,
+                                              String token,
+                                              Path pipelinesRoot,
+                                              Consumer<LocalModelDownloadProgress> progress,
+                                              String preferredQuant) throws IOException, InterruptedException {
         String rev = (revision == null || revision.isBlank()) ? "main" : revision.trim();
+        String requestedQuant = (preferredQuant == null || preferredQuant.isBlank()) ? null : preferredQuant.trim();
+        if (progress != null) {
+            progress.accept(new LocalModelDownloadProgress(
+                    "resolving", null, 0L, -1L, 0L, -1L, 0, 0,
+                    "Resolving repository files for " + repoId
+                            + (requestedQuant != null ? " (" + requestedQuant + ")" : "") + "…"));
+        }
         String treeUrl = apiBaseUrl() + "/api/models/" + repoId + "/tree/"
                 + URLEncoder.encode(rev, StandardCharsets.UTF_8);
         HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(treeUrl))
@@ -208,18 +234,29 @@ public final class HuggingFaceModelSearch {
         if (ggufs.isEmpty() && sdzs.isEmpty() && !subdirs.isEmpty()) {
             List<String> quantDirs = new ArrayList<>();
             for (String dir : subdirs) {
-                if (ggufQuantizationRank(dir) < UNKNOWN_GGUF_QUANT_RANK) {
+                if (requestedQuant != null && matchesRequestedQuant(dir, requestedQuant)) {
+                    quantDirs.add(dir);
+                } else if (requestedQuant == null && ggufQuantizationRank(dir) < UNKNOWN_GGUF_QUANT_RANK) {
                     quantDirs.add(dir);
                 }
             }
+            if (requestedQuant != null && quantDirs.isEmpty()) {
+                for (String dir : subdirs) {
+                    if (ggufQuantizationRank(dir) < UNKNOWN_GGUF_QUANT_RANK) {
+                        quantDirs.add(dir);
+                    }
+                }
+            }
             quantDirs.sort(Comparator
-                    .comparingInt(HuggingFaceModelSearch::ggufQuantizationRank)
+                    .comparingInt((String dir) -> requestedQuant != null && matchesRequestedQuant(dir, requestedQuant) ? 0 : 1)
+                    .thenComparingInt(HuggingFaceModelSearch::ggufQuantizationRank)
                     .thenComparing(String::compareTo));
             for (String dir : quantDirs) {
                 JsonNode subTree = fetchTreeJson(repoId, rev, dir, token);
                 if (subTree == null || !subTree.isArray()) {
                     continue;
                 }
+                List<RepoFile> dirGgufs = new ArrayList<>();
                 for (JsonNode entry : subTree) {
                     if (!"file".equalsIgnoreCase(entry.path("type").asText(""))) {
                         continue;
@@ -234,20 +271,29 @@ public final class HuggingFaceModelSearch {
                         if (isMmprojGguf(lower)) {
                             mmprojFiles.add(new RepoFile(filePath, size));
                         } else if (!isAuxiliaryGgufSidecar(lower)) {
-                            ggufs.add(new RepoFile(filePath, size));
+                            dirGgufs.add(new RepoFile(filePath, size));
                         }
                     } else if (isSupportFile(lower)) {
                         supportFiles.add(new RepoFile(filePath, size));
                     }
                 }
-                if (!ggufs.isEmpty()) {
-                    break;
+                if (requestedQuant == null) {
+                    if (!dirGgufs.isEmpty()) {
+                        ggufs.addAll(dirGgufs);
+                        break;
+                    }
+                } else {
+                    boolean matchedDir = dirGgufs.stream().anyMatch(f -> matchesRequestedQuant(f.path(), requestedQuant));
+                    ggufs.addAll(dirGgufs);
+                    if (matchedDir) {
+                        break;
+                    }
                 }
             }
         }
 
         List<RepoFile> toDownload = new ArrayList<>();
-        if (!sdzs.isEmpty()) {
+        if (!sdzs.isEmpty() && requestedQuant == null) {
             toDownload.add(sdzs.get(0));
         } else if (!ggufs.isEmpty()) {
             Map<String, List<RepoFile>> groups = new LinkedHashMap<>();
@@ -255,7 +301,24 @@ public final class HuggingFaceModelSearch {
                 String key = splitGgufGroupKey(f.path());
                 groups.computeIfAbsent(key != null ? key : f.path(), ignored -> new ArrayList<>()).add(f);
             }
-            List<RepoFile> preferredGroup = groups.entrySet().stream()
+            Map<String, List<RepoFile>> candidateGroups = groups;
+            if (requestedQuant != null) {
+                Map<String, List<RepoFile>> matched = new LinkedHashMap<>();
+                for (Map.Entry<String, List<RepoFile>> e : groups.entrySet()) {
+                    boolean hit = matchesRequestedQuant(e.getKey(), requestedQuant)
+                            || e.getValue().stream().anyMatch(f -> matchesRequestedQuant(f.path(), requestedQuant));
+                    if (hit) {
+                        matched.put(e.getKey(), e.getValue());
+                    }
+                }
+                if (matched.isEmpty()) {
+                    String available = String.join(", ", groups.keySet());
+                    throw new IOException("Requested quantization '" + requestedQuant + "' was not found in "
+                            + repoId + ". Available GGUF candidates: " + available);
+                }
+                candidateGroups = matched;
+            }
+            List<RepoFile> preferredGroup = candidateGroups.entrySet().stream()
                     .min(Comparator.comparingInt((Map.Entry<String, List<RepoFile>> e) ->
                                     ggufQuantizationRank(e.getKey()))
                             .thenComparingLong(e -> {
@@ -293,7 +356,22 @@ public final class HuggingFaceModelSearch {
         }
         Files.createDirectories(targetDir);
 
+        long knownTotal = 0L;
+        boolean allSizesKnown = !toDownload.isEmpty();
         for (RepoFile file : toDownload) {
+            if (file.size() > 0L) {
+                knownTotal += file.size();
+            } else {
+                allSizesKnown = false;
+            }
+        }
+        long overallTotalBytes = allSizesKnown && knownTotal > 0L ? knownTotal : -1L;
+        long overallDownloaded = 0L;
+        int totalFiles = toDownload.size();
+        int fileIndex = 0;
+
+        for (RepoFile file : toDownload) {
+            fileIndex++;
             String localName = localFileName(file.path());
             Path dest = targetDir.resolve(localName).normalize();
             if (!dest.startsWith(targetDir)) {
@@ -316,16 +394,60 @@ public final class HuggingFaceModelSearch {
                     throw new IOException("Failed to download " + file.path() + " from " + repoId
                             + " (HTTP " + fileResp.statusCode() + ")");
                 }
-                try (InputStream in = fileResp.body()) {
-                    Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+                long headerLen = fileResp.headers().firstValueAsLong("Content-Length").orElse(-1L);
+                long fileTotal = headerLen > 0L ? headerLen : (file.size() > 0L ? file.size() : -1L);
+                long effectiveTotal = overallTotalBytes > 0L
+                        ? overallTotalBytes
+                        : (totalFiles == 1 && fileTotal > 0L ? fileTotal : -1L);
+                if (progress != null) {
+                    progress.accept(new LocalModelDownloadProgress(
+                            "downloading", file.path(), 0L, fileTotal,
+                            overallDownloaded, effectiveTotal, fileIndex, totalFiles,
+                            "Downloading " + file.path()));
+                }
+                long fileDownloaded = 0L;
+                long lastEmitMs = System.currentTimeMillis();
+                long lastEmitBytes = 0L;
+                byte[] buffer = new byte[64 * 1024];
+                try (InputStream in = fileResp.body();
+                     OutputStream out = Files.newOutputStream(tmp)) {
+                    int n;
+                    while ((n = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, n);
+                        fileDownloaded += n;
+                        long now = System.currentTimeMillis();
+                        if (progress != null
+                                && (now - lastEmitMs >= 150L || fileDownloaded - lastEmitBytes >= 512L * 1024L)) {
+                            lastEmitMs = now;
+                            lastEmitBytes = fileDownloaded;
+                            progress.accept(new LocalModelDownloadProgress(
+                                    "downloading", file.path(), fileDownloaded, fileTotal,
+                                    overallDownloaded + fileDownloaded, effectiveTotal, fileIndex, totalFiles,
+                                    "Downloading " + file.path()));
+                        }
+                    }
                 }
                 Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+                overallDownloaded += fileDownloaded;
+                if (progress != null) {
+                    progress.accept(new LocalModelDownloadProgress(
+                            "downloading", file.path(), fileDownloaded,
+                            fileTotal > 0L ? fileTotal : fileDownloaded,
+                            overallDownloaded, effectiveTotal, fileIndex, totalFiles,
+                            "Downloaded " + file.path()));
+                }
             } finally {
                 Files.deleteIfExists(tmp);
             }
         }
         if (!Files.isRegularFile(targetDir.resolve("tokenizer.json"))) {
             downloadCompanionTokenizerFiles(repoId, rev, token, targetDir);
+        }
+        if (progress != null) {
+            progress.accept(new LocalModelDownloadProgress(
+                    "completed", null, 0L, -1L, overallDownloaded,
+                    overallDownloaded > 0L ? overallDownloaded : overallTotalBytes,
+                    totalFiles, totalFiles, "Downloaded " + repoId));
         }
         return targetDir;
     }
@@ -447,7 +569,7 @@ public final class HuggingFaceModelSearch {
         return total > 1 ? Integer.parseInt(matcher.group(2)) : 0;
     }
 
-    private static int ggufQuantizationRank(String path) {
+    static int ggufQuantizationRank(String path) {
         String lower = path.toLowerCase(Locale.ROOT);
         if (lower.contains("q4_k_m")) return 0;
         if (lower.contains("ud-q4_k_xl") || lower.contains("q4_k_xl")) return 1;
@@ -468,6 +590,31 @@ public final class HuggingFaceModelSearch {
         if (lower.contains("bf16")) return 16;
         if (lower.contains("f32") || lower.contains("fp32")) return 17;
         return UNKNOWN_GGUF_QUANT_RANK;
+    }
+
+    static boolean matchesRequestedQuant(String pathOrDir, String requestedQuant) {
+        if (pathOrDir == null || requestedQuant == null) {
+            return false;
+        }
+        String needle = requestedQuant.trim().toLowerCase(Locale.ROOT);
+        if (needle.isEmpty()) {
+            return false;
+        }
+        String candidate = pathOrDir.trim().toLowerCase(Locale.ROOT);
+        if (candidate.equals(needle) || candidate.endsWith("/" + needle)) {
+            return true;
+        }
+        int idx = candidate.indexOf(needle);
+        while (idx >= 0) {
+            boolean leftBoundary = idx == 0 || !Character.isLetterOrDigit(candidate.charAt(idx - 1));
+            int end = idx + needle.length();
+            boolean rightBoundary = end == candidate.length() || !Character.isLetterOrDigit(candidate.charAt(end));
+            if (leftBoundary && rightBoundary) {
+                return true;
+            }
+            idx = candidate.indexOf(needle, idx + 1);
+        }
+        return false;
     }
 
     private static String encodePathSegments(String path) {

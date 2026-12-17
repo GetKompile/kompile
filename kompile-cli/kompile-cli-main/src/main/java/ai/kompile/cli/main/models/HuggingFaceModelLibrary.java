@@ -7,6 +7,7 @@ package ai.kompile.cli.main.models;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.config.KompileLocalModels;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -22,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -42,7 +44,7 @@ public final class HuggingFaceModelLibrary {
             .build();
     private static final Pattern SHARD_PATTERN = Pattern.compile("(?i)(.+)-\\d{5}-of-\\d{5}(\\.gguf)$");
     private static final Pattern QUANT_PATTERN = Pattern.compile(
-            "(?i)(?:^|[-_.])(IQ\\d_[A-Z0-9]+|Q\\d_[A-Z0-9_]+|MXFP4|FP8|FP16|BF16|F16|F32|INT8|INT4)(?:$|[-_.])");
+            "(?i)(?:^|[-_./])((?:UD-)?(?:IQ\\d_(?:XXS|XS|NL|S|M|L|[A-Z0-9]+)|Q\\d_(?:K_(?:XXS|XS|XL|S|M|L)|K|[01](?:_XL|_L|_M|_S)?|F16|BF16)|TQ[12]_0)|MXFP4(?:_MOE)?|FP8|FP16|BF16|F16|F32|INT8|INT4)(?:$|[-_./])");
 
     @FunctionalInterface
     public interface RepoInspector {
@@ -115,10 +117,18 @@ public final class HuggingFaceModelLibrary {
         if (revision.isBlank()) revision = "main";
 
         ObjectNode out = MAPPER.createObjectNode();
+        out.put("ok", true);
         out.put("reference", reference.strip());
         out.put("repository", repository);
         out.put("revision", revision);
-        out.set("candidates", buildCandidates(repository, revision, inspected.path("files")));
+        if (inspected.has("downloads")) out.put("downloads", inspected.path("downloads").asLong(0L));
+        if (inspected.has("likes")) out.put("likes", inspected.path("likes").asLong(0L));
+        if (inspected.has("pipelineTag")) out.put("pipelineTag", inspected.path("pipelineTag").asText(""));
+        if (inspected.has("gated")) out.put("gated", inspected.path("gated").asBoolean(false));
+        if (inspected.has("private")) out.put("private", inspected.path("private").asBoolean(false));
+        ArrayNode candidates = buildCandidates(repository, revision, inspected.path("files"));
+        out.put("candidateCount", candidates.size());
+        out.set("candidates", candidates);
         return out;
     }
 
@@ -245,36 +255,72 @@ public final class HuggingFaceModelLibrary {
             String groupKey = shard.matches() ? shard.group(1) + shard.group(2) : gguf.path();
             ggufGroups.computeIfAbsent(groupKey, ignored -> new ArrayList<>()).add(gguf);
         }
+        FileEntry preferredMmproj = mmprojFiles.stream()
+                .min(Comparator.comparingInt((FileEntry f) -> HuggingFaceModelSearch.ggufQuantizationRank(f.path()))
+                        .thenComparingLong(f -> f.size() > 0L ? f.size() : Long.MAX_VALUE)
+                        .thenComparing(FileEntry::path))
+                .orElse(null);
+
+        record GgufGroupSummary(String key, List<FileEntry> shards, long totalSize, int rank) { }
+        List<GgufGroupSummary> summaries = new ArrayList<>();
         for (var entry : ggufGroups.entrySet()) {
-            List<FileEntry> group = entry.getValue();
-            String primaryPath = group.get(0).path();
+            List<FileEntry> group = new ArrayList<>(entry.getValue());
+            group.sort(Comparator.comparing(FileEntry::path));
             long size = 0L;
-            List<String> assets = new ArrayList<>();
             for (FileEntry f : group) {
                 size += f.size();
+            }
+            if (preferredMmproj != null) {
+                size += preferredMmproj.size();
+            }
+            summaries.add(new GgufGroupSummary(
+                    entry.getKey(),
+                    group,
+                    size,
+                    HuggingFaceModelSearch.ggufQuantizationRank(entry.getKey())));
+        }
+        String recommendedKey = summaries.stream()
+                .min(Comparator.comparingInt(GgufGroupSummary::rank)
+                        .thenComparingLong(s -> s.totalSize() > 0L ? s.totalSize() : Long.MAX_VALUE)
+                        .thenComparing(GgufGroupSummary::key))
+                .map(GgufGroupSummary::key)
+                .orElse(null);
+        summaries.sort(Comparator
+                .comparingLong((GgufGroupSummary s) -> s.totalSize() > 0L ? s.totalSize() : Long.MAX_VALUE)
+                .thenComparingInt(GgufGroupSummary::rank)
+                .thenComparing(GgufGroupSummary::key));
+
+        for (GgufGroupSummary summary : summaries) {
+            List<FileEntry> group = summary.shards();
+            String primaryPath = group.get(0).path();
+            List<String> assets = new ArrayList<>();
+            for (FileEntry f : group) {
                 assets.add(f.path());
             }
-            for (FileEntry mm : mmprojFiles) {
-                size += mm.size();
-                assets.add(mm.path());
+            if (preferredMmproj != null) {
+                assets.add(preferredMmproj.path());
             }
-            addCandidate(candidates, repository, revision, primaryPath, size, "gguf",
-                    inferQuantization(entry.getKey()), assets);
+            addCandidate(candidates, repository, revision, primaryPath, summary.totalSize(), "gguf",
+                    inferQuantization(summary.key()), group.size(),
+                    summary.key().equals(recommendedKey), assets);
         }
 
         // 2. Safetensors candidate
         if (!safetensors.isEmpty()) {
-            addGroupedCandidate(candidates, repository, revision, safetensors, supportFiles, "safetensors");
+            addGroupedCandidate(candidates, repository, revision, safetensors, supportFiles, "safetensors",
+                    candidates.isEmpty());
         }
 
         // 3. ONNX candidate
         if (!onnxFiles.isEmpty()) {
-            addGroupedCandidate(candidates, repository, revision, onnxFiles, supportFiles, "onnx");
+            addGroupedCandidate(candidates, repository, revision, onnxFiles, supportFiles, "onnx",
+                    candidates.isEmpty());
         }
 
         // 4. PyTorch candidate (only when safetensors not already present, or as separate format option)
         if (!pytorchFiles.isEmpty()) {
-            addGroupedCandidate(candidates, repository, revision, pytorchFiles, supportFiles, "pytorch");
+            addGroupedCandidate(candidates, repository, revision, pytorchFiles, supportFiles, "pytorch",
+                    candidates.isEmpty());
         }
 
         // 5. Fallback if no standard weight format was detected
@@ -286,14 +332,14 @@ public final class HuggingFaceModelLibrary {
                 assets.add(f.path());
             }
             addCandidate(candidates, repository, revision, allFiles.get(0).path(), total, "files",
-                    "unknown", assets);
+                    "unknown", allFiles.size(), true, assets);
         }
         return candidates;
     }
 
     private static void addGroupedCandidate(ArrayNode candidates, String repository, String revision,
                                             List<FileEntry> weights, List<FileEntry> supportFiles,
-                                            String format) {
+                                            String format, boolean recommended) {
         long size = 0L;
         List<String> assets = new ArrayList<>();
         for (FileEntry f : weights) {
@@ -307,18 +353,20 @@ public final class HuggingFaceModelLibrary {
         String primaryPath = weights.get(0).path();
         String quant = inferQuantization(repository + "/" + primaryPath);
         addCandidate(candidates, repository, revision, primaryPath, size, format,
-                quant != null ? quant : "unquantized", assets);
+                quant != null ? quant : "unquantized", weights.size(), recommended, assets);
     }
 
     private static void addCandidate(ArrayNode candidates, String repository, String revision,
                                      String path, long size, String format, String quantization,
-                                     List<String> assets) {
+                                     int shardCount, boolean recommended, List<String> assets) {
         ObjectNode node = candidates.addObject();
         node.put("candidateId", repository + "@" + revision + "::" + path);
         node.put("path", path);
         node.put("size", size);
         node.put("format", format);
         node.put("quantization", quantization != null ? quantization : "unknown");
+        node.put("shardCount", Math.max(1, shardCount));
+        node.put("recommended", recommended);
         ArrayNode assetsArr = node.putArray("assets");
         for (String asset : assets) {
             assetsArr.add(asset);
@@ -369,7 +417,8 @@ public final class HuggingFaceModelLibrary {
             throws IOException, InterruptedException {
         String encodedPath = encodeRepoPath(normalizedRepo);
         String url = HuggingFaceModelSearch.apiBaseUrl() + "/api/models/" + encodedPath
-                + (revision != null ? "/revision/" + URLEncoder.encode(revision, StandardCharsets.UTF_8) : "");
+                + (revision != null ? "/revision/" + URLEncoder.encode(revision, StandardCharsets.UTF_8) : "")
+                + "?blobs=true";
         HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(url))
                 .timeout(Duration.ofSeconds(15))
                 .header("Accept", "application/json")
@@ -392,7 +441,10 @@ public final class HuggingFaceModelLibrary {
         out.put("downloads", root.path("downloads").asLong(0L));
         out.put("likes", root.path("likes").asLong(0L));
         out.put("private", root.path("private").asBoolean(false));
-        out.put("gated", root.path("gated").asBoolean(false));
+        boolean gated = root.path("gated").isBoolean()
+                ? root.path("gated").asBoolean(false)
+                : !root.path("gated").asText("").isBlank() && !"false".equalsIgnoreCase(root.path("gated").asText(""));
+        out.put("gated", gated);
         ArrayNode files = out.putArray("files");
         JsonNode siblings = root.path("siblings");
         if (siblings.isArray()) {
@@ -402,8 +454,13 @@ public final class HuggingFaceModelLibrary {
                 if (filename.isBlank()) continue;
                 ObjectNode file = files.addObject();
                 file.put("filename", filename);
-                if (sibling.hasNonNull("size")) file.put("sizeBytes", sibling.path("size").asLong(0L));
-                if (++count >= 200) break;
+                long sizeBytes = sibling.hasNonNull("size")
+                        ? sibling.path("size").asLong(0L)
+                        : sibling.path("lfs").path("size").asLong(0L);
+                if (sizeBytes > 0L) {
+                    file.put("sizeBytes", sizeBytes);
+                }
+                if (++count >= 2000) break;
             }
         }
         return out;
@@ -420,6 +477,8 @@ public final class HuggingFaceModelLibrary {
     }
 
     private static String resolveHfToken() {
+        String resolved = KompileLocalModels.resolveHuggingFaceToken(null, null);
+        if (resolved != null && !resolved.isBlank()) return resolved.trim();
         String token = System.getenv("HF_TOKEN");
         if (token != null && !token.isBlank()) return token.trim();
         String legacy = System.getenv("HUGGING_FACE_HUB_TOKEN");

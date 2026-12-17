@@ -5,7 +5,7 @@
  * you may not use this file except in compliance with the License.
  */
 import { CommonModule } from '@angular/common';
-import { Component, ElementRef, OnDestroy, OnInit, Optional, ViewChild } from '@angular/core';
+import { Component, ElementRef, NgZone, OnDestroy, OnInit, Optional, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, ParamMap } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
@@ -16,6 +16,7 @@ import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
+import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MatSelectModule } from '@angular/material/select';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
@@ -34,10 +35,13 @@ import {
   DiscoveredPeerEntry,
   HarnessSourceEntry,
   HarnessSourcesService,
+  HuggingFaceModelCandidate,
   HuggingFaceModelEntry,
+  HuggingFaceRepoInspectResponse,
   LocalModelAdapterDescriptor,
   LocalModelDiagnosticsLogRef,
   LocalModelDiagnosticsResponse,
+  LocalModelDownloadJob,
   LocalModelEntry,
   LocalModelsStatusResponse,
   PeerArtifactsResponse,
@@ -71,6 +75,7 @@ import {
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
+    MatProgressBarModule,
     MatProgressSpinnerModule,
     MatSelectModule,
     MatSlideToggleModule,
@@ -284,6 +289,14 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   hfResults: HuggingFaceModelEntry[] = [];
   hfSearched = false;
   hfCustomRepo = '';
+  hfInspectLoading = false;
+  hfInspectTarget = '';
+  hfInspectedRepo: HuggingFaceRepoInspectResponse | null = null;
+  hfDownloads: LocalModelDownloadJob[] = [];
+  private readonly downloadEventSources = new Map<string, EventSource>();
+  private readonly dismissedDownloadIds = new Set<string>();
+  private readonly notifiedDownloadIds = new Set<string>();
+  private downloadPollHandle: ReturnType<typeof setInterval> | null = null;
   peerModelsResponse: PeerModelsResponse | null = null;
   peerModelsLoading = false;
 
@@ -317,7 +330,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     private readonly api: HarnessSourcesService,
     private readonly snackBar: MatSnackBar,
     @Optional() private readonly dialog?: MatDialog,
-    @Optional() private readonly route?: ActivatedRoute
+    @Optional() private readonly route?: ActivatedRoute,
+    @Optional() private readonly ngZone?: NgZone
   ) {}
 
   browseDirectoryFor(target: 'sourceRef' | 'blobLocalPath'): void {
@@ -403,6 +417,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.stopPolling();
+    this.closeAllDownloadStreams();
     if (this.routeSub) {
       this.routeSub.unsubscribe();
       this.routeSub = null;
@@ -1313,6 +1328,26 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
         }
       });
     this.refreshLocalDiagnostics(true);
+    this.refreshLocalModelDownloads(true);
+  }
+
+  refreshLocalModelDownloads(silent = true): void {
+    if (typeof this.api.listLocalModelDownloads !== 'function') return;
+    this.api.listLocalModelDownloads(silent).subscribe({
+      next: res => {
+        const incoming = Array.isArray(res?.downloads) ? res.downloads : [];
+        for (const job of incoming) {
+          this.applyDownloadEvent(job, true);
+          if (job.active) {
+            this.attachDownloadStream(job.jobId);
+          }
+        }
+        if (!this.hfDownloads.some(d => d.active)) {
+          this.stopDownloadFallbackPolling();
+        }
+      },
+      error: () => { /* Downloads endpoint optional on older servers */ }
+    });
   }
 
   refreshLocalDiagnostics(silent = false): void {
@@ -1443,22 +1478,276 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       });
   }
 
-  downloadHuggingFaceModel(repoId: string): void {
+  inspectHuggingFaceRepo(repoId: string): void {
     const clean = (repoId || '').trim();
     if (!clean) return;
-    this.localModelBusyId = clean;
+    this.hfInspectLoading = true;
+    this.hfInspectTarget = clean;
     this.error = '';
-    this.api.downloadLocalModel(clean)
-      .pipe(finalize(() => this.localModelBusyId = ''))
+    this.api.inspectHuggingFaceRepo(clean)
+      .pipe(finalize(() => this.hfInspectLoading = false))
       .subscribe({
         next: res => {
-          this.notify(res.message || `Downloaded ${clean}`);
-          this.hfCustomRepo = '';
-          this.refreshLocalModels(true);
-          this.hfResults = this.hfResults.map(m => m.id === clean ? { ...m, cachedLocally: true } : m);
+          this.hfInspectedRepo = res;
         },
-        error: err => this.error = this.errMsg(err, `Failed to download '${clean}'.`)
+        error: err => {
+          this.hfInspectedRepo = null;
+          this.error = this.errMsg(err, `Failed to inspect quantizations for '${clean}'.`);
+        }
       });
+  }
+
+  closeInspectPanel(): void {
+    this.hfInspectedRepo = null;
+    this.hfInspectTarget = '';
+  }
+
+  quantSelectorForCandidate(c: HuggingFaceModelCandidate): string | undefined {
+    const q = (c.quantization || '').trim();
+    if (q && q.toLowerCase() !== 'unknown' && q.toLowerCase() !== 'unquantized') {
+      return q;
+    }
+    return c.path?.trim() || undefined;
+  }
+
+  downloadHuggingFaceModel(repoId: string, quant?: string): void {
+    const clean = (repoId || '').trim();
+    if (!clean) return;
+    const cleanQuant = (quant || '').trim() || undefined;
+    this.localModelBusyId = clean;
+    this.error = '';
+    this.api.startLocalModelDownload(clean, undefined, cleanQuant)
+      .pipe(finalize(() => {
+        if (this.localModelBusyId === clean) {
+          this.localModelBusyId = '';
+        }
+      }))
+      .subscribe({
+        next: job => {
+          if (job?.jobId) {
+            this.dismissedDownloadIds.delete(job.jobId);
+          }
+          if (!cleanQuant && this.hfCustomRepo.trim() === clean) {
+            this.hfCustomRepo = '';
+          }
+          this.applyDownloadEvent(job, false);
+          if (job?.active && job?.jobId) {
+            this.attachDownloadStream(job.jobId);
+          }
+        },
+        error: err => this.error = this.errMsg(err, `Failed to start download for '${clean}'.`)
+      });
+  }
+
+  cancelHuggingFaceDownload(jobId: string): void {
+    const clean = (jobId || '').trim();
+    if (!clean) return;
+    this.api.cancelLocalModelDownload(clean).subscribe({
+      next: job => {
+        this.closeDownloadStream(clean);
+        this.applyDownloadEvent(job, false);
+        this.notify(`Cancelled download for ${job.repository}`);
+      },
+      error: err => this.error = this.errMsg(err, 'Failed to cancel download.')
+    });
+  }
+
+  dismissHuggingFaceDownload(jobId: string): void {
+    if (!jobId) return;
+    this.dismissedDownloadIds.add(jobId);
+    this.closeDownloadStream(jobId);
+    this.hfDownloads = this.hfDownloads.filter(d => d.jobId !== jobId);
+  }
+
+  get visibleHfDownloads(): LocalModelDownloadJob[] {
+    return this.hfDownloads.filter(d => !this.dismissedDownloadIds.has(d.jobId));
+  }
+
+  activeDownloadFor(repoId: string): LocalModelDownloadJob | undefined {
+    const clean = (repoId || '').trim().toLowerCase();
+    if (!clean) return undefined;
+    return this.hfDownloads.find(d => d.active && (d.repository || '').trim().toLowerCase() === clean);
+  }
+
+  isRepoDownloading(repoId: string): boolean {
+    return !!this.activeDownloadFor(repoId);
+  }
+
+  downloadProgressMode(dl: LocalModelDownloadJob): 'determinate' | 'indeterminate' {
+    if (dl.status === 'completed') return 'determinate';
+    if (typeof dl.percent === 'number' && Number.isFinite(dl.percent)) return 'determinate';
+    return 'indeterminate';
+  }
+
+  downloadProgressValue(dl: LocalModelDownloadJob): number {
+    if (dl.status === 'completed') return 100;
+    if (typeof dl.percent === 'number' && Number.isFinite(dl.percent)) {
+      return Math.max(0, Math.min(100, dl.percent));
+    }
+    return 0;
+  }
+
+  downloadStatusLabel(dl: LocalModelDownloadJob): string {
+    switch (dl.status) {
+      case 'resolving': return 'Resolving…';
+      case 'downloading': return 'Downloading';
+      case 'completed': return 'Completed';
+      case 'failed': return 'Failed';
+      case 'cancelled': return 'Cancelled';
+      default: return dl.status || 'Queued';
+    }
+  }
+
+  formatDownloadRate(bps?: number): string {
+    if (typeof bps !== 'number' || !Number.isFinite(bps) || bps <= 0) return '';
+    return `${this.formatBytes(bps)}/s`;
+  }
+
+  formatDownloadEta(dl: LocalModelDownloadJob): string {
+    if (!dl.active) return '';
+    if (typeof dl.totalBytes !== 'number' || dl.totalBytes <= 0) return '';
+    if (typeof dl.bytesPerSecond !== 'number' || dl.bytesPerSecond <= 0) return '';
+    const remaining = dl.totalBytes - (dl.bytesDownloaded || 0);
+    if (remaining <= 0) return '';
+    const secs = Math.ceil(remaining / dl.bytesPerSecond);
+    if (secs < 60) return `~${secs}s left`;
+    const mins = Math.floor(secs / 60);
+    const remSecs = secs % 60;
+    if (mins < 60) return remSecs > 0 ? `~${mins}m ${remSecs}s left` : `~${mins}m left`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `~${hrs}h ${remMins}m left` : `~${hrs}h left`;
+  }
+
+  applyDownloadEvent(job: LocalModelDownloadJob, fromListRefresh = false): void {
+    if (!job || !job.jobId) return;
+    const prev = this.hfDownloads.find(d => d.jobId === job.jobId);
+    const wasActive = prev ? prev.active : !fromListRefresh;
+    this.upsertDownloadJob(job);
+
+    if (!job.active) {
+      this.closeDownloadStream(job.jobId);
+      if (!this.hfDownloads.some(d => d.active)) {
+        this.stopDownloadFallbackPolling();
+      }
+      if (job.status === 'completed' && !this.notifiedDownloadIds.has(job.jobId)) {
+        this.notifiedDownloadIds.add(job.jobId);
+        this.hfResults = this.hfResults.map(m =>
+          m.id.toLowerCase() === (job.repository || '').toLowerCase()
+            ? { ...m, cachedLocally: true }
+            : m
+        );
+        if (wasActive) {
+          this.notify(job.message || `Downloaded ${job.repository}`);
+          this.refreshLocalModels(true);
+        }
+      } else if (job.status === 'failed' && !this.notifiedDownloadIds.has(job.jobId)) {
+        this.notifiedDownloadIds.add(job.jobId);
+        if (wasActive) {
+          this.error = job.error || job.message || `Failed to download '${job.repository}'.`;
+        }
+      }
+    }
+  }
+
+  private upsertDownloadJob(job: LocalModelDownloadJob): void {
+    const idx = this.hfDownloads.findIndex(d => d.jobId === job.jobId);
+    if (idx >= 0) {
+      this.hfDownloads = [
+        ...this.hfDownloads.slice(0, idx),
+        job,
+        ...this.hfDownloads.slice(idx + 1)
+      ];
+    } else {
+      this.hfDownloads = [job, ...this.hfDownloads];
+    }
+  }
+
+  private attachDownloadStream(jobId: string): void {
+    if (!jobId || this.downloadEventSources.has(jobId)) return;
+    if (typeof EventSource === 'undefined') {
+      this.ensureDownloadFallbackPolling();
+      return;
+    }
+    try {
+      const url = this.api.localModelDownloadStreamUrl(jobId);
+      const es = this.createEventSource(url);
+      this.downloadEventSources.set(jobId, es);
+      const handleEvent = (raw: Event) => {
+        const msg = raw as MessageEvent;
+        if (!msg?.data) return;
+        try {
+          const parsed = JSON.parse(msg.data) as LocalModelDownloadJob;
+          this.runInZone(() => this.applyDownloadEvent(parsed, false));
+        } catch {
+          // Ignore malformed SSE payload
+        }
+      };
+      es.addEventListener('progress', handleEvent);
+      es.addEventListener('complete', handleEvent);
+      es.addEventListener('error', (evt: Event) => {
+        const msg = evt as MessageEvent;
+        if (msg?.data) {
+          handleEvent(evt);
+        } else {
+          this.runInZone(() => {
+            this.closeDownloadStream(jobId);
+            if (this.hfDownloads.some(d => d.active)) {
+              this.ensureDownloadFallbackPolling();
+            }
+          });
+        }
+      });
+      es.addEventListener('cancelled', handleEvent);
+    } catch {
+      this.ensureDownloadFallbackPolling();
+    }
+  }
+
+  private closeDownloadStream(jobId: string): void {
+    const es = this.downloadEventSources.get(jobId);
+    if (es) {
+      try { es.close(); } catch { /* ignore */ }
+      this.downloadEventSources.delete(jobId);
+    }
+  }
+
+  private closeAllDownloadStreams(): void {
+    for (const es of this.downloadEventSources.values()) {
+      try { es.close(); } catch { /* ignore */ }
+    }
+    this.downloadEventSources.clear();
+    this.stopDownloadFallbackPolling();
+  }
+
+  private ensureDownloadFallbackPolling(): void {
+    if (this.downloadPollHandle !== null) return;
+    this.downloadPollHandle = setInterval(() => {
+      if (!this.hfDownloads.some(d => d.active)) {
+        this.stopDownloadFallbackPolling();
+        return;
+      }
+      this.refreshLocalModelDownloads(true);
+    }, 1500);
+  }
+
+  private stopDownloadFallbackPolling(): void {
+    if (this.downloadPollHandle !== null) {
+      clearInterval(this.downloadPollHandle);
+      this.downloadPollHandle = null;
+    }
+  }
+
+  protected createEventSource(url: string): EventSource {
+    return new EventSource(url);
+  }
+
+  private runInZone(fn: () => void): void {
+    if (this.ngZone) {
+      this.ngZone.run(fn);
+    } else {
+      fn();
+    }
   }
 
   startLocalModel(modelId: string, viaStaging = false): void {

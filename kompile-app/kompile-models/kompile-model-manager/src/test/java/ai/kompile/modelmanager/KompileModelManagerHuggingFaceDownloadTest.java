@@ -383,6 +383,56 @@ class KompileModelManagerHuggingFaceDownloadTest {
     }
 
     @Test
+    void explicitPreferredQuantSelectsMatchingSubdirectoryInsteadOfDefaultRank() throws Exception {
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main")) {
+                byte[] body = """
+                        [
+                          {"type":"directory","path":"UD-Q4_K_XL","size":0},
+                          {"type":"directory","path":"UD-Q2_K_XL","size":0}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q2_K_XL")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00002.gguf","size":12},
+                          {"type":"file","path":"UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00002.gguf","size":12}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.contains("UD-Q2_K_XL-00001") || path.contains("UD-Q2_K_XL-00002")) {
+                byte[] body = "q2-shard-dat".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            Path dir = manager.downloadPipelineModel(
+                    "unsloth/Qwen3.8-Flash-Next-GGUF", "main", null, null, null, "UD-Q2_K_XL");
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00002.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-Flash-Next-UD-Q2_K_XL-00002-of-00002.gguf")));
+        } finally {
+            hub.stop(0);
+        }
+    }
+
+    @Test
     void managedDownloaderOnlySendsAuthToHuggingFaceOriginHosts() throws Exception {
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://huggingface.co/foo")));
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://hf.co/foo")));

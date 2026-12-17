@@ -1480,7 +1480,16 @@ public class KompileModelManager {
                                       Consumer<String> progressConsumer,
                                       Consumer<DownloadProgress> structuredProgress)
             throws IOException {
+        return downloadPipelineModel(huggingFaceRepoId, revision, hfToken, progressConsumer, structuredProgress, null);
+    }
+
+    public Path downloadPipelineModel(String huggingFaceRepoId, String revision, String hfToken,
+                                      Consumer<String> progressConsumer,
+                                      Consumer<DownloadProgress> structuredProgress,
+                                      String preferredQuant)
+            throws IOException {
         String effectiveRevision = (revision != null && !revision.isBlank()) ? revision : "main";
+        String requestedQuant = (preferredQuant != null && !preferredQuant.isBlank()) ? preferredQuant.trim() : null;
         Path modelDir = getPipelineModelDirectory(huggingFaceRepoId);
         Files.createDirectories(modelDir);
 
@@ -1556,10 +1565,10 @@ public class KompileModelManager {
         // quantization (qwen2.5-0.5b-instruct-q4_k_m.gguf) and ONNX repos often place weights
         // under onnx/model.onnx. When fixed candidate probing did not find a weight file, discover
         // actual repository files through the HuggingFace Hub tree API.
-        if (!hasCachedWeightFile(modelDir)) {
+        if (requestedQuant != null || !hasCachedWeightFile(modelDir)) {
             long discoveredBytes = downloadDiscoveredHuggingFaceWeights(
                     origin, huggingFaceRepoId, effectiveRevision, baseUrl, modelDir,
-                    httpClient, hfToken, progressConsumer, cumulativeBytes, structuredProgress);
+                    httpClient, hfToken, progressConsumer, cumulativeBytes, structuredProgress, requestedQuant);
             if (discoveredBytes >= 0L) {
                 cumulativeBytes += discoveredBytes;
                 anyDownloaded = true;
@@ -1654,7 +1663,8 @@ public class KompileModelManager {
             String hfToken,
             Consumer<String> progressConsumer,
             long priorBytes,
-            Consumer<DownloadProgress> structuredProgress) throws IOException {
+            Consumer<DownloadProgress> structuredProgress,
+            String requestedQuant) throws IOException {
         emitProgress(structuredProgress, new DownloadProgress(
                 "resolving", null, 0L, -1L, priorBytes, -1L, 0, 0,
                 "Inspecting repository tree for " + huggingFaceRepoId + "…"));
@@ -1706,14 +1716,24 @@ public class KompileModelManager {
         if (ggufMain.isEmpty() && sdzFiles.isEmpty() && !subdirs.isEmpty()) {
             List<HfTreeEntry> quantDirs = new ArrayList<>();
             for (HfTreeEntry dir : subdirs) {
-                if (ggufQuantizationRank(dir.path()) < UNKNOWN_GGUF_QUANT_RANK) {
+                if (ggufQuantizationRank(dir.path()) < UNKNOWN_GGUF_QUANT_RANK
+                        || (requestedQuant != null && matchesRequestedQuant(dir.path(), requestedQuant))) {
                     quantDirs.add(dir);
                 }
             }
             quantDirs.sort(Comparator
-                    .comparingInt((HfTreeEntry e) -> ggufQuantizationRank(e.path()))
+                    .comparingInt((HfTreeEntry e) -> requestedQuant != null && matchesRequestedQuant(e.path(), requestedQuant) ? 0 : 1)
+                    .thenComparingInt(e -> ggufQuantizationRank(e.path()))
                     .thenComparing(HfTreeEntry::path));
             for (HfTreeEntry dir : quantDirs) {
+                if (requestedQuant != null && !matchesRequestedQuant(dir.path(), requestedQuant)) {
+                    // Only probe non-matching subdirs if no subdir matched by name
+                    boolean anyMatchingDir = quantDirs.stream()
+                            .anyMatch(d -> matchesRequestedQuant(d.path(), requestedQuant));
+                    if (anyMatchingDir) {
+                        continue;
+                    }
+                }
                 List<HfTreeEntry> dirEntries = listHuggingFaceTree(
                         origin, huggingFaceRepoId, revision, dir.path(), httpClient, hfToken);
                 for (HfTreeEntry entry : dirEntries) {
@@ -1732,7 +1752,8 @@ public class KompileModelManager {
                         auxiliaryFiles.add(entry);
                     }
                 }
-                if (!ggufMain.isEmpty()) {
+                if (!ggufMain.isEmpty() && (requestedQuant == null
+                        || ggufMain.stream().anyMatch(e -> matchesRequestedQuant(e.path(), requestedQuant)))) {
                     break;
                 }
             }
@@ -1740,7 +1761,7 @@ public class KompileModelManager {
 
         List<String> selectedPaths = new ArrayList<>();
         if (!ggufMain.isEmpty()) {
-            for (HfTreeEntry part : selectPreferredGgufGroup(ggufMain)) {
+            for (HfTreeEntry part : selectPreferredGgufGroup(ggufMain, requestedQuant, huggingFaceRepoId)) {
                 selectedPaths.add(part.path());
             }
             if (!ggufMmproj.isEmpty()) {
@@ -1913,14 +1934,27 @@ public class KompileModelManager {
         return selectPreferredGguf(entries).path();
     }
 
-    private static List<HfTreeEntry> selectPreferredGgufGroup(List<HfTreeEntry> candidates) {
+    private static List<HfTreeEntry> selectPreferredGgufGroup(
+            List<HfTreeEntry> candidates, String requestedQuant, String repoId) throws IOException {
         java.util.Map<String, List<HfTreeEntry>> groups = new java.util.LinkedHashMap<>();
         for (HfTreeEntry entry : candidates) {
             String key = splitGgufGroupKey(entry.path());
             groups.computeIfAbsent(key != null ? key : entry.path(), ignored -> new ArrayList<>())
                     .add(entry);
         }
-        List<HfTreeEntry> chosen = groups.entrySet().stream()
+        java.util.stream.Stream<java.util.Map.Entry<String, List<HfTreeEntry>>> eligible = groups.entrySet().stream();
+        if (requestedQuant != null && !requestedQuant.isBlank()) {
+            List<java.util.Map.Entry<String, List<HfTreeEntry>>> matched = groups.entrySet().stream()
+                    .filter(e -> matchesRequestedQuant(e.getKey(), requestedQuant)
+                            || e.getValue().stream().anyMatch(item -> matchesRequestedQuant(item.path(), requestedQuant)))
+                    .toList();
+            if (matched.isEmpty()) {
+                throw new IOException("Requested quantization '" + requestedQuant + "' was not found in "
+                        + repoId + " (available: " + String.join(", ", groups.keySet()) + ")");
+            }
+            eligible = matched.stream();
+        }
+        List<HfTreeEntry> chosen = eligible
                 .min(Comparator.comparingInt((java.util.Map.Entry<String, List<HfTreeEntry>> e) ->
                                 ggufQuantizationRank(e.getKey()))
                         .thenComparingLong(e -> {
@@ -1938,6 +1972,21 @@ public class KompileModelManager {
                 .comparingInt((HfTreeEntry e) -> splitGgufShardIndex(e.path()))
                 .thenComparing(HfTreeEntry::path));
         return chosen;
+    }
+
+    private static boolean matchesRequestedQuant(String pathOrDir, String requestedQuant) {
+        if (pathOrDir == null || requestedQuant == null || requestedQuant.isBlank()) {
+            return false;
+        }
+        String target = requestedQuant.trim().toLowerCase(java.util.Locale.ROOT);
+        String candidate = pathOrDir.trim().toLowerCase(java.util.Locale.ROOT);
+        if (candidate.equals(target) || candidate.contains(target)) {
+            return true;
+        }
+        // Normalize separator differences (e.g. UD_Q2_K_XL vs UD-Q2_K_XL)
+        String normTarget = target.replace('_', '-');
+        String normCandidate = candidate.replace('_', '-');
+        return normCandidate.contains(normTarget);
     }
 
     private static String splitGgufGroupKey(String path) {

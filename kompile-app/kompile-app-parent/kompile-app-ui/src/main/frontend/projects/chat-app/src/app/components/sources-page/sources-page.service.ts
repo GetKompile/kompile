@@ -483,6 +483,66 @@ export interface HuggingFaceSearchResponse {
   models: HuggingFaceModelEntry[];
 }
 
+export interface HuggingFaceModelCandidate {
+  candidateId: string;
+  path: string;
+  size: number;
+  format: string;
+  quantization: string;
+  shardCount?: number;
+  recommended?: boolean;
+  assets?: string[];
+}
+
+export interface HuggingFaceRepoInspectResponse {
+  ok: boolean;
+  reference?: string;
+  repository: string;
+  revision: string;
+  downloads?: number;
+  likes?: number;
+  pipelineTag?: string;
+  gated?: boolean;
+  private?: boolean;
+  cachedLocally?: boolean;
+  candidateCount?: number;
+  candidates: HuggingFaceModelCandidate[];
+}
+
+export interface LocalModelDownloadJob {
+  ok: boolean;
+  jobId: string;
+  repository: string;
+  revision?: string;
+  quantization?: string;
+  status: 'queued' | 'resolving' | 'downloading' | 'completed' | 'failed' | 'cancelled' | string;
+  phase?: string;
+  active: boolean;
+  alreadyRunning?: boolean;
+  fileName?: string;
+  bytesDownloaded?: number;
+  totalBytes?: number;
+  fileBytesDownloaded?: number;
+  fileTotalBytes?: number;
+  fileIndex?: number;
+  totalFiles?: number;
+  percent?: number;
+  bytesPerSecond?: number;
+  message?: string;
+  error?: string;
+  directory?: string;
+  sizeBytes?: number;
+  startedAtMs?: number;
+  updatedAtMs?: number;
+  completedAtMs?: number;
+}
+
+export interface LocalModelDownloadsResponse {
+  ok: boolean;
+  count: number;
+  downloads: LocalModelDownloadJob[];
+}
+
 export interface PeerModelEntry {
   id: string;
   peer: string;
@@ -762,11 +822,44 @@ export class HarnessSourcesService {
     return this.http.get<HuggingFaceSearchResponse>(`${this.base}/local-models/search`, { params });
   }
 
-  downloadLocalModel(repository: string, revision?: string): Observable<any> {
+  inspectHuggingFaceRepo(repository: string, revision?: string): Observable<HuggingFaceRepoInspectResponse> {
+    let params = new HttpParams().set('repository', repository.trim());
+    if (revision?.trim()) params = params.set('revision', revision.trim());
+    return this.http.get<HuggingFaceRepoInspectResponse>(`${this.base}/local-models/inspect`, { params });
+  }
+
+  downloadLocalModel(repository: string, revision?: string, quant?: string): Observable<any> {
     return this.http.post(`${this.base}/local-models/download`, {
       repository,
-      revision: revision?.trim() || undefined
+      revision: revision?.trim() || undefined,
+      ...(quant?.trim() ? { quant: quant.trim() } : {})
     });
+  }
+
+  startLocalModelDownload(repository: string, revision?: string, quant?: string): Observable<LocalModelDownloadJob> {
+    return this.http.post<LocalModelDownloadJob>(`${this.base}/local-models/downloads`, {
+      repository,
+      revision: revision?.trim() || undefined,
+      ...(quant?.trim() ? { quant: quant.trim() } : {})
+    });
+  }
+
+  listLocalModelDownloads(silent = false): Observable<LocalModelDownloadsResponse> {
+    return this.http.get<LocalModelDownloadsResponse>(
+      `${this.base}/local-models/downloads`,
+      this.opts(silent)
+    );
+  }
+
+  cancelLocalModelDownload(jobId: string): Observable<LocalModelDownloadJob> {
+    return this.http.post<LocalModelDownloadJob>(
+      `${this.base}/local-models/downloads/${encodeURIComponent(jobId)}/cancel`,
+      {}
+    );
+  }
+
+  localModelDownloadStreamUrl(jobId: string): string {
+    return `${this.base}/local-models/downloads/${encodeURIComponent(jobId)}/stream`;
   }
 
   startLocalModel(modelId: string, port?: number, viaStaging = false): Observable<any> {
