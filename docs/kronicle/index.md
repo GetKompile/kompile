@@ -121,7 +121,7 @@ Ask for a timeline on any topic, project, or person — *"Show me everything I'v
 
 ## Flexible models & built-in integrations
 
-Kronicle is designed as a **pre-packaged Kompile spin** so personal-brain workflows work out of the box while keeping model choices flexible:
+Kronicle ships **pre-configured model slots** — not giant baked-in weights — so the install stays fast and lightweight while offline models can be added in one command (`kronicle models install`) and swapped anytime:
 
 - **Speech & Audio:** **Whisper** is pre-selected as the default standard for voice memos, dictation, meetings, and audio/video recordings.
 - **Search & Semantic Recall:** Includes **both lightweight English and larger multilingual BGE** embedding options — start small and fast on a laptop for English notes, or switch to the larger multilingual model if you write across languages or long documents — paired with optional reranking for sharper recall.
@@ -131,19 +131,15 @@ Kronicle is designed as a **pre-packaged Kompile spin** so personal-brain workfl
 
 ---
 
-## Try the Kronicle workflow today {#try-kronicle}
-
-> [!NOTE]
-> **Spin Packaging Status:** Kronicle is currently being refined from Kompile's existing knowledge, audio transcription, memory gardening, graph, and integration capabilities. The standalone `kronicle` installer (`~/.kronicle`) will follow once the messaging, model presets, and dedicated personal-brain toolset are finalized.
-
-You can already use every core piece of Kronicle inside **[Kompile](/getting-started/)** today:
+## Try Kronicle today {#try-kronicle}
 
 ```bash
-# 1. Start Kompile's local workspace and connect your vaults & apps in /#/integrations
-kompile chat --web
+# 1. Start Kronicle's browser workspace or terminal chat
+kronicle web
 
-# 2. (Optional) Add local models for offline search, Whisper audio, and document OCR
-kompile install local-runtime
+# 2. (Optional) Check and install local offline models (shared across Kompile & spins)
+kronicle models status
+kronicle models install
 
 # 3. Point at your Obsidian vault, Notion, Google, Email, or local notes folder
 #    Inside chat:
