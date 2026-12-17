@@ -230,7 +230,7 @@ struct ChatView: View {
 
     @ViewBuilder
     private func localMessageRow(_ msg: ChatMessage) -> some View {
-        if msg.role != .system && msg.role != .toolResult {
+        if msg.role != .system && msg.role != .tool {
             messageBubble(msg)
             if msg.role == .assistant,
                let rounds = toolRoundsByTurn[msg.id],
