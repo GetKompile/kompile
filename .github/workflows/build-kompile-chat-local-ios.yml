@@ -168,8 +168,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-kompile-chat-local-ios-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow != 'release' }}
 
 jobs:
   plan:

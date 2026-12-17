@@ -116,14 +116,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp install \
-            -pl kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local \
-            -am \
-            -DskipTests \
-            -Dkompile.skip.native=true \
-            -Dnd4j.backend=nd4j-native \
-            -Dkompile.backend=cpu \
-            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
+          for attempt in 1 2 3; do
+            if mvn -B -ntp install \
+              -pl kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local \
+              -am \
+              -DskipTests \
+              -Dkompile.skip.native=true \
+              -Dnd4j.backend=nd4j-native \
+              -Dkompile.backend=cpu \
+              -Daether.connector.http.retryHandler.count=5 \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              exit 1
+            fi
+            echo "Transient Maven failure on attempt ${attempt}; retrying after 10s..." >&2
+            find "$HOME/.m2/repository" -name '*.lastUpdated' -delete || true
+            sleep 10
+          done
 
       - name: Build and verify iOS arm64 + Simulator AOT graph reasoning XCFramework
         shell: bash

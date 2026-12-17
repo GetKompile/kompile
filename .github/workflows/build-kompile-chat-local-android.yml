@@ -122,8 +122,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-kompile-chat-local-android-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow != 'release' }}
 
 env:
   DL4J_MAVEN_REPOSITORY_URL: ${{ vars.DL4J_MAVEN_REPOSITORY_URL || 'https://central.sonatype.com/repository/maven-snapshots/' }}
