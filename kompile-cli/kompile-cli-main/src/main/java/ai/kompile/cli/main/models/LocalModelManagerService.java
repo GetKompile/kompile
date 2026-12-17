@@ -50,6 +50,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -213,9 +215,12 @@ public final class LocalModelManagerService {
 
         Map<String, ObjectNode> byIdLower = new LinkedHashMap<>();
 
-        // 1. HuggingFace pipeline cache (~/.cache/kompile/models/pipelines)
-        Path pipelinesDir = defaultPipelinesCacheDir();
-        if (Files.isDirectory(pipelinesDir)) {
+        // 1. HuggingFace pipeline caches (~/.cache/kompile/models/pipelines and ~/.kompile/models/pipelines)
+        Set<Path> pipelineRoots = pipelineCacheDirs(normHome);
+        for (Path pipelinesDir : pipelineRoots) {
+            if (!Files.isDirectory(pipelinesDir)) {
+                continue;
+            }
             try (Stream<Path> stream = Files.list(pipelinesDir)) {
                 stream.filter(Files::isDirectory)
                         .sorted(Comparator.comparing(p -> p.getFileName().toString()))
@@ -232,13 +237,17 @@ public final class LocalModelManagerService {
             }
         }
 
-        // 2. Local model directories (~/.kompile/models and <installRoot>/models)
+        // 2. Local model directories (~/.kompile/models and <installRoot>/models), excluding
+        //    the HuggingFace pipelines/ subtree already indexed (with completeness checks) above.
         for (Path modelsDir : List.of(normHome.resolve("models"), normInstall.resolve("models"))) {
             if (!Files.isDirectory(modelsDir)) {
                 continue;
             }
-            try (Stream<Path> stream = Files.walk(modelsDir, 2)) {
-                stream.filter(p -> !p.equals(modelsDir))
+            Path normModelsDir = modelsDir.toAbsolutePath().normalize();
+            Path nestedPipelines = normModelsDir.resolve("pipelines");
+            try (Stream<Path> stream = Files.walk(normModelsDir, 2)) {
+                stream.filter(p -> !p.equals(normModelsDir))
+                        .filter(p -> !p.startsWith(nestedPipelines))
                         .filter(p -> isModelArtifactFile(p) || (Files.isDirectory(p) && hasModelPayload(p)))
                         .sorted(Comparator.comparing(Path::toString))
                         .forEach(p -> {
@@ -754,7 +763,7 @@ public final class LocalModelManagerService {
         return out;
     }
 
-    /** Deletes a cached HuggingFace model directory from {@code ~/.cache/kompile/models/pipelines}. */
+    /** Deletes a cached HuggingFace model directory from the pipeline cache roots. */
     public static ObjectNode removeCachedModel(Path kompileHome, String modelId) throws IOException {
         if (modelId == null || modelId.isBlank()) {
             throw new IllegalArgumentException("modelId is required.");
@@ -763,27 +772,34 @@ public final class LocalModelManagerService {
         // Stop any running server for this model first
         stopServer(kompileHome, cleanModel);
 
-        Path pipelinesRoot = defaultPipelinesCacheDir().toAbsolutePath().normalize();
-        String dirName = cleanModel.replace('/', '_');
-        Path candidate = pipelinesRoot.resolve(dirName).normalize();
-        if (!candidate.startsWith(pipelinesRoot) || candidate.equals(pipelinesRoot)) {
-            throw new IOException("Refusing to remove path outside model cache: " + cleanModel);
-        }
-        if (!Files.isDirectory(candidate)) {
-            // Also check double-underscore convention (owner__repo)
-            Path alt = pipelinesRoot.resolve(cleanModel.replace("/", "__")).normalize();
-            if (alt.startsWith(pipelinesRoot) && Files.isDirectory(alt)) {
-                candidate = alt;
-            } else {
-                throw new IOException("Cached HuggingFace model not found: " + cleanModel);
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        String singleUnderscore = cleanModel.replace('/', '_');
+        String doubleUnderscore = cleanModel.replace("/", "__");
+        Path matched = null;
+        for (Path pipelinesRoot : pipelineCacheDirs(normHome)) {
+            for (String dirName : List.of(singleUnderscore, doubleUnderscore)) {
+                Path candidate = pipelinesRoot.resolve(dirName).normalize();
+                if (!candidate.startsWith(pipelinesRoot) || candidate.equals(pipelinesRoot)) {
+                    throw new IOException("Refusing to remove path outside model cache: " + cleanModel);
+                }
+                if (Files.isDirectory(candidate)) {
+                    matched = candidate;
+                    break;
+                }
+            }
+            if (matched != null) {
+                break;
             }
         }
-        deleteTree(candidate);
+        if (matched == null) {
+            throw new IOException("Cached HuggingFace model not found: " + cleanModel);
+        }
+        deleteTree(matched);
         ObjectNode out = MAPPER.createObjectNode();
         out.put("ok", true);
         out.put("removed", cleanModel);
-        out.put("directory", candidate.toString());
-        out.put("message", "Removed cached model '" + cleanModel + "' (" + candidate + ").");
+        out.put("directory", matched.toString());
+        out.put("message", "Removed cached model '" + cleanModel + "' (" + matched + ").");
         return out;
     }
 
@@ -1641,10 +1657,94 @@ public final class LocalModelManagerService {
         return node;
     }
 
+    private static final Pattern SPLIT_GGUF_PATTERN =
+            Pattern.compile("^(.*)-([0-9]{5})-of-([0-9]{5})\\.gguf$", Pattern.CASE_INSENSITIVE);
+
+    private static Set<Path> pipelineCacheDirs(Path normHome) {
+        Set<Path> roots = new LinkedHashSet<>();
+        roots.add(defaultPipelinesCacheDir().toAbsolutePath().normalize());
+        if (normHome != null) {
+            roots.add(normHome.resolve("models").resolve("pipelines").toAbsolutePath().normalize());
+        }
+        return roots;
+    }
+
+    private static boolean isAuxiliaryGgufSidecar(String lowerName) {
+        return lowerName.contains("mmproj") || lowerName.startsWith("mtp-") || lowerName.startsWith("mtp_");
+    }
+
+    private static boolean hasCompleteSplitGguf(Path ggufPath) {
+        String fileName = ggufPath.getFileName().toString();
+        Matcher matcher = SPLIT_GGUF_PATTERN.matcher(fileName);
+        if (!matcher.matches()) {
+            return true;
+        }
+        int total = Integer.parseInt(matcher.group(3));
+        if (total <= 1) {
+            return true;
+        }
+        Path parent = ggufPath.getParent();
+        if (parent == null) {
+            return false;
+        }
+        String prefix = matcher.group(1);
+        for (int i = 1; i <= total; i++) {
+            String shardName = String.format("%s-%05d-of-%05d.gguf", prefix, i, total);
+            if (!Files.isRegularFile(parent.resolve(shardName))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasCompleteSafetensorsShards(Path modelDir) {
+        if (modelDir == null) {
+            return false;
+        }
+        Path indexPath = modelDir.resolve("model.safetensors.index.json");
+        if (!Files.isRegularFile(indexPath)) {
+            return true;
+        }
+        try {
+            JsonNode weightMap = MAPPER.readTree(indexPath.toFile()).path("weight_map");
+            if (!weightMap.isObject()) {
+                return false;
+            }
+            Set<String> shards = new LinkedHashSet<>();
+            weightMap.forEach(node -> {
+                if (node.isTextual() && !node.asText().isBlank()) {
+                    shards.add(node.asText());
+                }
+            });
+            if (shards.isEmpty()) {
+                return false;
+            }
+            for (String shard : shards) {
+                if (shard.contains("/") || shard.contains("\\") || shard.contains("..")) {
+                    return false;
+                }
+                if (!Files.isRegularFile(modelDir.resolve(shard))) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     private static boolean isModelArtifactFile(Path p) {
         if (!Files.isRegularFile(p)) return false;
         String lower = p.getFileName().toString().toLowerCase(Locale.ROOT);
-        return lower.endsWith(".gguf") || lower.endsWith(".sdz") || lower.endsWith(".safetensors");
+        if (lower.endsWith(".part")) return false;
+        if (lower.endsWith(".sdz")) return true;
+        if (lower.endsWith(".gguf")) {
+            return !isAuxiliaryGgufSidecar(lower) && hasCompleteSplitGguf(p);
+        }
+        if (lower.endsWith(".safetensors")) {
+            return hasCompleteSafetensorsShards(p.getParent());
+        }
+        return false;
     }
 
     private static boolean hasModelPayload(Path dir) {

@@ -11,6 +11,8 @@ import ai.kompile.cli.main.chat.exec.HeadlessRunEvent;
 import ai.kompile.cli.main.chat.exec.WebChatInput;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -414,5 +416,131 @@ class LocalModelManagerServiceTest {
         server.start();
         startedServers.add(server);
         return server;
+    }
+
+    @Test
+    void listModelsIndexesKompilePipelinesAsRemovableAndSkipsIncompleteShards(@TempDir Path tempDir)
+            throws Exception {
+        Path home = Files.createDirectories(tempDir.resolve("home"));
+        Path install = Files.createDirectories(tempDir.resolve("install"));
+        Path pipelines = Files.createDirectories(home.resolve("models").resolve("pipelines"));
+
+        // Incomplete sharded safetensors dir (only shard 2 of 2 present)
+        Path incomplete = Files.createDirectories(pipelines.resolve("unsloth_Qwen3.8-Flash-Next"));
+        Files.writeString(incomplete.resolve("model.safetensors.index.json"), """
+                {"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}
+                """);
+        Files.writeString(incomplete.resolve("model-00002-of-00002.safetensors"), "partial");
+
+        // Incomplete split GGUF dir (missing shard 2 of 2) + mmproj/mtp sidecars
+        Path incompleteGguf = Files.createDirectories(pipelines.resolve("unsloth_Partial-GGUF"));
+        Files.writeString(incompleteGguf.resolve("model-00001-of-00002.gguf"), "p1");
+        Files.writeString(incompleteGguf.resolve("mmproj-BF16.gguf"), "mm");
+        Files.writeString(incompleteGguf.resolve("mtp-sidecar-Q8_0.gguf"), "mtp");
+
+        // Complete split GGUF dir under ~/.kompile/models/pipelines
+        Path completeGguf = Files.createDirectories(pipelines.resolve("unsloth_Qwen3.8-Flash-Next-GGUF"));
+        Files.writeString(completeGguf.resolve("Qwen3.8-UD-Q4_K_XL-00001-of-00002.gguf"), "p1");
+        Files.writeString(completeGguf.resolve("Qwen3.8-UD-Q4_K_XL-00002-of-00002.gguf"), "p2");
+        Files.writeString(completeGguf.resolve("tokenizer.json"), "{}");
+
+        ObjectNode listed = LocalModelManagerService.list(home, install);
+        List<String> ids = new ArrayList<>();
+        JsonNode completeNode = null;
+        for (JsonNode m : listed.path("models")) {
+            String id = m.path("id").asText();
+            ids.add(id);
+            if ("unsloth/Qwen3.8-Flash-Next-GGUF".equals(id)) {
+                completeNode = m;
+            }
+        }
+        assertNotNull(completeNode, "Complete model under ~/.kompile/models/pipelines must be listed: " + ids);
+        assertEquals("huggingface-cache", completeNode.path("source").asText());
+        assertTrue(completeNode.path("removable").asBoolean());
+        assertFalse(ids.contains("unsloth/Qwen3.8-Flash-Next"), "Incomplete safetensors dir must not be listed");
+        assertFalse(ids.contains("unsloth_Qwen3.8-Flash-Next"), "Pipelines dir must not leak as local-dir");
+        assertFalse(ids.contains("unsloth/Partial-GGUF"), "Incomplete split GGUF dir must not be listed");
+
+        // Removing either complete or stale incomplete model from ~/.kompile/models/pipelines works.
+        ObjectNode removed = LocalModelManagerService.removeCachedModel(home, "unsloth/Qwen3.8-Flash-Next-GGUF");
+        assertTrue(removed.path("ok").asBoolean());
+        assertFalse(Files.exists(completeGguf));
+        ObjectNode removedStale = LocalModelManagerService.removeCachedModel(home, "unsloth/Qwen3.8-Flash-Next");
+        assertTrue(removedStale.path("ok").asBoolean());
+        assertFalse(Files.exists(incomplete));
+    }
+
+    @Test
+    void directFallbackDownloadsSubdirSplitGgufExcludesMtpAndFetchesCompanionTokenizer(@TempDir Path tempDir)
+            throws Exception {
+        HttpServer hub = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main")) {
+                byte[] body = """
+                        [
+                          {"type":"directory","path":"BF16","size":0},
+                          {"type":"directory","path":"UD-Q4_K_XL","size":0},
+                          {"type":"file","path":"mmproj-BF16.gguf","size":6},
+                          {"type":"file","path":"mtp-Qwen3.8-Flash-Next-Q8_0.gguf","size":9}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"UD-Q4_K_XL/Qwen3.8-UD-Q4_K_XL-00001-of-00002.gguf","size":5},
+                          {"type":"file","path":"UD-Q4_K_XL/Qwen3.8-UD-Q4_K_XL-00002-of-00002.gguf","size":5}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.endsWith("-00001-of-00002.gguf") || path.endsWith("-00002-of-00002.gguf")) {
+                byte[] body = "shard".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.endsWith("/mmproj-BF16.gguf")) {
+                byte[] body = "mmproj".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/unsloth/Qwen3.8-Flash-Next/resolve/main/tokenizer.json")) {
+                byte[] body = "{\"version\":\"1.0\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prev = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        try {
+            Path dir = HuggingFaceModelSearch.downloadDirectFallback(
+                    "unsloth/Qwen3.8-Flash-Next-GGUF", "main", null, tempDir.resolve("pipelines"));
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-UD-Q4_K_XL-00001-of-00002.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-UD-Q4_K_XL-00002-of-00002.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("mmproj-BF16.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("tokenizer.json")));
+            assertFalse(Files.exists(dir.resolve("mtp-Qwen3.8-Flash-Next-Q8_0.gguf")));
+        } finally {
+            if (prev == null) {
+                System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            } else {
+                System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prev);
+            }
+        }
     }
 }
