@@ -7,6 +7,9 @@ pluginManagement {
                 includeGroupByRegex("androidx.*")
             }
         }
+        System.getenv("MAVEN_CENTRAL_MIRROR_URL")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { mirrorUrl -> maven { url = uri(mirrorUrl) } }
         mavenCentral()
         gradlePluginPortal()
         System.getenv("KOMPILE_MAVEN_REPO")
@@ -27,6 +30,9 @@ dependencyResolutionManagement {
             ?.takeIf { it.isNotBlank() }
             ?.let { snapshotUrl -> maven { url = uri(snapshotUrl) } }
         google()
+        System.getenv("MAVEN_CENTRAL_MIRROR_URL")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { mirrorUrl -> maven { url = uri(mirrorUrl) } }
         mavenCentral()
     }
 }

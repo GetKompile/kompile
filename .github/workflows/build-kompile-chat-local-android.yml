@@ -112,6 +112,7 @@ concurrency:
 
 env:
   DL4J_MAVEN_REPOSITORY_URL: ${{ vars.DL4J_MAVEN_REPOSITORY_URL || 'https://central.sonatype.com/repository/maven-snapshots/' }}
+  MAVEN_CENTRAL_MIRROR_URL: https://maven-central.storage-download.googleapis.com/maven2
 
 jobs:
   plan:
@@ -208,9 +209,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.m2/repository"
-          find "$HOME/.m2/repository" -name '_remote.repositories' -delete || true
+          find "$HOME/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete || true
           cat > "$HOME/.m2/settings.xml" <<EOF
           <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>${MAVEN_CENTRAL_MIRROR_URL}</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
             <profiles>
               <profile>
                 <id>dl4j-snapshots</id>
@@ -330,9 +339,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.m2/repository"
-          find "$HOME/.m2/repository" -name '_remote.repositories' -delete || true
+          find "$HOME/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete || true
           cat > "$HOME/.m2/settings.xml" <<EOF
           <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>${MAVEN_CENTRAL_MIRROR_URL}</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
             <profiles>
               <profile>
                 <id>dl4j-snapshots</id>
