@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitepress'
 import { mcpToolLinksPlugin } from './mcpToolLinks'
+import { emitRawMarkdownPages, markdownAlternateUrl } from './agentReadiness'
 
 const base = process.env.DOCS_BASE || '/kompile/'
 const siteOrigin = 'https://getkompile.github.io'
@@ -13,7 +14,7 @@ export default defineConfig({
   base,
   cleanUrls: true,
   lastUpdated: true,
-  ignoreDeadLinks: false,
+  ignoreDeadLinks: [/^\/SKILL$/],
 
   sitemap: {
     hostname: siteUrl
@@ -24,6 +25,7 @@ export default defineConfig({
       .replace(/(^|\/)index\.md$/, '$1')
       .replace(/\.md$/, '')
     const canonical = `${siteUrl}${rel}`
+    const mdAlternate = markdownAlternateUrl(siteUrl, pageData.relativePath)
     const title = pageData.title
       ? pageData.title.includes('Kompile') || pageData.title.includes('Krucible') || pageData.title.includes('Kronicle')
         ? pageData.title
@@ -34,6 +36,8 @@ export default defineConfig({
       'The peer-synced, local-first workbench for coding agents. Unify Claude Code, Codex, OpenCode, and Hermes with local search, peer-synced recall, and mechanical guardrails.'
     return [
       ['link', { rel: 'canonical', href: canonical }],
+      ['link', { rel: 'alternate', type: 'text/markdown', href: mdAlternate }],
+      ['meta', { name: 'kompile:docs-version', content: '0.1.0-rc.3' }],
       ['meta', { property: 'og:site_name', content: 'Kompile' }],
       ['meta', { property: 'og:type', content: rel === '' ? 'website' : 'article' }],
       ['meta', { property: 'og:title', content: title }],
@@ -43,6 +47,10 @@ export default defineConfig({
       ['meta', { name: 'twitter:title', content: title }],
       ['meta', { name: 'twitter:description', content: description }]
     ]
+  },
+
+  buildEnd(siteConfig) {
+    emitRawMarkdownPages(siteConfig)
   },
 
   markdown: {
@@ -151,7 +159,8 @@ export default defineConfig({
           { text: 'Configuration Reference', link: '/configuration/' },
           { text: 'Local Models & Server', link: '/local-models/' },
           { text: 'Platform & Knowledge Concepts', link: '/concepts/' },
-          { text: 'Architecture & Development', link: '/architecture/' }
+          { text: 'Architecture & Development', link: '/architecture/' },
+          { text: 'Changelog', link: '/changelog' }
         ]
       },
       {
@@ -285,6 +294,7 @@ export default defineConfig({
               { text: 'Context Compaction (/compact)', link: '/concepts/compaction' },
               { text: 'Disk Space & GC (/gc)', link: '/concepts/gc-and-storage' },
               { text: 'Graphs & Grounded Reasoning', link: '/concepts/graphs-and-reasoning' },
+              { text: 'Graph & RAG Benchmarks (77 Suites)', link: '/concepts/graph-benchmarks' },
               { text: 'Ontologies, Type Schemas & Fuzzy Types', link: '/concepts/ontologies-and-type-schemas' },
               { text: 'Reasoning Traces & Explainability', link: '/concepts/reasoning-traces' },
               { text: 'Agent Skill (SKILL.md)', link: '/concepts/agent-skill' },
@@ -464,7 +474,7 @@ export default defineConfig({
     },
 
     footer: {
-      message: 'Released under the Apache-2.0 License.',
+      message: 'Released under the Apache-2.0 License. <a href="/kompile/changelog">Changelog</a> · <a href="/kompile/llms.txt">llms.txt</a> · <a href="/kompile/openapi.json">OpenAPI</a> · <a href="/kompile/.well-known/mcp.json">MCP</a>',
       copyright: 'Copyright © 2025–2026 Kompile Inc.'
     }
   }

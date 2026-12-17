@@ -119,6 +119,21 @@ When an account manager emails a provisional tariff discount that conflicts with
 
 ---
 
+## Proven in head-to-head testing (37 live benchmarks)
+
+Even top frontier AI models (**Claude Opus**, tested head-to-head on the exact same questions) drift when counting rows in tables, miss clues split across multiple files, or guess when required facts are missing. Across **37 live benchmarks** spanning spreadsheets, financial filings, contracts, technical manuals, and multi-document investigations:
+
+| Everyday challenge | Raw Claude Opus | Standard text search | With Krucible's structured catalog & verification |
+|---|---|---|---|
+| **Refusing to guess when evidence is missing** *(Multi-Domain Grounding, 20 cases)* | `10%` score *(guessed wrong on 10 of 12 missing-data traps)* | — | **`86.3%` score** · **`100%` honest abstention (12/12)** · **`0%` fabrication** |
+| **Counting rows & exact rollups across tables** *(WikiTableQuestions, 12 unseen tables)* | `16.7%` *(2/12 — manual row counting drifted)* | `91.7%` *(11/12)* | **`100%` (12/12)** — deterministic table counting beats even pasting the full tables directly into the prompt (`91.7%`) |
+| **Joining clues across 2–4 separate files** *(MuSiQue & 2WikiMultiHopQA)* | `0%` / `50%` | `42.5%` / `62.5%` | **`88.3%` / `87.5%`** — jumps **`+25` to `+45.8` points** over standard text search |
+| **Technical manuals, legal contracts & finance** *(8 RAGBench verticals + 7 financial/table suites)* | `42.7%` avg *(RAGBench)* | — | **`80.2%` avg** (`+37.5` pts) · **`+50` to `+85` pts** on financial tables (`TAT-QA`, `FinQA`, `ConvFinQA`, `OfficeQA`) |
+
+Overall, Kompile & Krucible's graph and table engine **matched or beat pasting the exact ground-truth source documents straight into Claude Opus on 25 of 37 benchmarks**. — **[Full 37-Benchmark Report →](/concepts/graph-benchmarks)** · **[Developer Benchmark Breakdown →](/krucible/developers#benchmark-results)**
+
+---
+
 ## Try Krucible today {#try-krucible}
 
 Krucible is free, open source (Apache-2.0), and runs on your own machine.

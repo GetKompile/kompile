@@ -96,8 +96,20 @@ project.kgraph
 
 See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** for a 2-minute walkthrough of pairing Contextual Intelligence (`:8083`) with the slim CLI/Web Harness (`:8081`) and Crawl Manager (`:8082`).
 
-> [!NOTE]
-> **Multi-hop reasoning & messy-data benchmarks coming soon:** Fair head-to-head evaluations comparing Kompile's `.kgraph` + fuzzy-ontology reasoning stack against plain chunk-based vector RAG and other graph-RAG approaches (multi-hop accuracy, citation verifiability, and hallucination rates on messy catalogs, invoices, and ERP workloads) take time to build cleanly — reproducible benchmark suites are coming soon.
+---
+
+## 5. Live Frontier-Model Benchmark Highlights (37 Suites, Claude Opus)
+
+Evaluated head-to-head on the exact same frontier model (**Claude Opus**, `--effort low`, `424+` live cases across **37 benchmarks**, **0 runtime errors**, pure-Java `evals/run.sh`), Kompile's graph and retrieval stack delivers consistent gains over both raw frontier prompting and standard chunk-only RAG:
+
+| Workload Pattern | Recommended Kompile Mode | Headline Result (Same Model: Claude Opus) |
+|---|---|---|
+| **Strict grounded verification & abstention** | `.kgraph` + `ask_graph_verify` / `ask_graph_query` (`symbolic-kb`) | **Multi-Domain Grounding (20 cases):** Raw Opus `0.100` (`16.7%` abstention) → **`0.863`** (**`+76.3 pp`**, **`100%` abstention (12/12)**, **`0.000` fabrication**) |
+| **Multi-hop entity bridging across documents** | Semantic `.kgraph` + 2-hop semantic PPR (`graph_search`) + `kompile-kb-agent` | **MuSiQue:** Raw `0.000` → Chunk RAG `0.425` → **`graph-rag` `0.675`** (`+25.0 pp` over RAG) → **`kompile-kb-agent` `0.883`** (oracle parity); **2WikiMultiHopQA:** `0.500` → `0.625` → **`0.750`** → **`0.875`**; **HotpotQA:** `0.100` → `0.900` → **`0.938`** (`+10.5 pp` over `oracle-docs 0.833`) |
+| **Structured tables, counting & numeric rollups** | Deterministic `LocalTableGraphExtractor` + `TableMemberOntologyBridge` + `graph_aggregate` | **WikiTableQuestions (12 unseen tables):** Raw `0.167` (2/12) → Chunk RAG `0.917` → **`kompile-kb-agent` `1.000` (12/12)** via live `graph_aggregate` (beating `oracle-docs 0.917`); **TAT-QA / FinQA / ConvFinQA / OfficeQA:** **`+50.0 to +85.0 pp`** |
+| **Enterprise & long-document Q&A** | Header-preserving chunking + BM25 `knowledge_search` + `kompile-kb-agent` | **8-Domain RAGBench mean (96 cases):** Raw `0.427` → **`0.802`** (`+37.5 pp`, beating `oracle-docs 0.781`); matches or beats `oracle-docs` on **25 of 37 benchmarks** |
+
+See the full 37-suite scoreboard, 7 production fixes that made graphs beat chunk RAG, and honest sample-size caveats in **[Graph & Grounded RAG Benchmarks →](./graph-benchmarks.md)**.
 
 ---
 

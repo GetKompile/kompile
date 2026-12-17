@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "vitepress dev .",
-    "build": "vitepress build .",
+    "generate:llms": "node scripts/generate-llms.mjs",
+    "build": "npm run generate:llms && vitepress build .",
     "preview": "vitepress preview ."
   },
   "devDependencies": {

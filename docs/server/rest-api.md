@@ -2,6 +2,8 @@
 
 The kompile-server exposes ~100+ REST endpoints. This page lists the major endpoint groups.
 
+Machine-readable specification: **[OpenAPI 3.1 (`openapi.json`) ↗](/openapi.json)** · Agent discovery: **[`llms.txt` ↗](/llms.txt)** · **[`SKILL.md` ↗](/SKILL.md)**
+
 ## Chat
 
 | Method | Endpoint | Description |

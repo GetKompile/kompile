@@ -36,6 +36,11 @@ You do **not** have to hand-edit configuration files or memorize slash commands 
 
 ## Stage 1: "I want to build something in a folder" (first lines of code)
 
+> **Before you start (Prerequisites)**
+> - **OS:** macOS, Linux, or Windows (PowerShell)
+> - **Time:** ~3–5 minutes to first working session
+> - **Account / model:** Bring any existing AI subscription or API key (Claude, ChatGPT/Codex, Gemini, Copilot, OpenRouter), **or** run offline open-weight models with `kompile install local-runtime` — no Kompile cloud account or central server required.
+
 Install the lightweight native CLI (**`cli-harness`**), sign in once, open any folder, and start working:
 
 ```bash
@@ -51,6 +56,18 @@ kompile chat                 # Terminal harness (or `kompile chat --web` for the
 ```
 
 *(On Windows PowerShell, install with `irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex`. Prefer not to run a remote install script? Follow the **[Step-by-Step Manual Install](./manual-install.md)**, or see **[Installation & Updates](./installation.md)** for channels and offline mirrors.)*
+
+**Expected output after running `kompile chat`:**
+
+```text
+Kompile CLI Harness · Workspace: /path/to/my-project (.kompile initialized)
+Provider: <your selected provider/model> · Tools: ready
+Type a prompt, or /help for slash commands.
+>
+```
+
+> [!TIP]
+> **Safe Sandbox & Dry-Run Mode:** Kompile lets you preview changes before touching files or indexes — pass `dryRun: true` when crawling documents (`crawl_source` / `crawl_documents`), isolate risky code edits in staged **[Drafts](/coding/draft-workflow)** (`.kompile/drafts.git`) before applying to your working tree, and use `lsp action=rename dry_run=true` (the default) to preview refactors safely.
 
 ### Your first session
 Ask Kompile to inspect your repo or write your first lines of code — for example: *"Scaffold a small CLI parser in `src/`, add a unit test, and run it."*

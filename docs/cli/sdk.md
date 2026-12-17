@@ -42,7 +42,7 @@ kompile sdk scaffold \
 
 ## Serve locally
 
-Launch an OpenAI-compatible API server for local LLM inference using the SDK:
+Launch an OpenAI-compatible API server for local LLM inference using the SDK (see the machine-readable **[OpenAPI 3.1 specification](/openapi.json)**):
 
 ```bash
 kompile sdk serve \
@@ -50,4 +50,32 @@ kompile sdk serve \
   --port=8000 \
   --temperature=0.7 \
   --max-tokens=2048
+```
+
+Test the local endpoint with `curl` (no API key required on `127.0.0.1`):
+
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3-0.6b",
+    "messages": [{"role": "user", "content": "Say hello in one sentence."}]
+  }'
+```
+
+**Expected output:**
+
+```json
+{
+  "id": "chatcmpl-local-1",
+  "object": "chat.completion",
+  "model": "qwen3-0.6b",
+  "choices": [
+    {
+      "index": 0,
+      "message": { "role": "assistant", "content": "Hello from your local Kompile server!" },
+      "finish_reason": "stop"
+    }
+  ]
+}
 ```

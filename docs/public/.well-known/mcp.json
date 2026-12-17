@@ -1,0 +1,37 @@
+{
+  "schemaVersion": "1.0",
+  "name": "kompile",
+  "displayName": "Kompile MCP Server",
+  "version": "0.1.0-rc.3",
+  "description": "Local-first MCP server providing managed file I/O, local code index/graph, fail-closed LSP checks, persistent memory, cross-CLI transcript search, staged drafts, background process management, and grounded .kgraph knowledge graph reasoning.",
+  "homepage": "https://getkompile.github.io/kompile/mcp/",
+  "documentation": "https://getkompile.github.io/kompile/mcp/index.md",
+  "toolReference": "https://getkompile.github.io/kompile/mcp/tools.md",
+  "agentSkill": "https://getkompile.github.io/kompile/SKILL.md",
+  "llmsTxt": "https://getkompile.github.io/kompile/llms.txt",
+  "openApi": "https://getkompile.github.io/kompile/openapi.json",
+  "transports": [
+    {
+      "type": "stdio",
+      "command": "kompile",
+      "args": ["mcp-stdio", "--profile=full", "--schema-level=compact", "--work-dir", "."],
+      "description": "Per-project stdio MCP server for Claude Code, Codex, Antigravity, Cursor, OpenCode, and Hermes."
+    },
+    {
+      "type": "stdio-daemon",
+      "command": "kompile",
+      "args": ["mcp-stdio", "--daemon", "--work-dir", "."],
+      "description": "Low-latency stdio bridge backed by a shared local `kompile serve` Unix-socket daemon."
+    },
+    {
+      "type": "sse",
+      "url": "http://127.0.0.1:8081/mcp/sse",
+      "description": "Localhost HTTP/SSE MCP transport when running Kompile Web Harness or server companions."
+    }
+  ],
+  "profiles": ["minimal", "coding", "research", "graph", "full"],
+  "authentication": {
+    "required": false,
+    "notes": "Runs locally on loopback/stdio with zero cloud account or API key required."
+  }
+}

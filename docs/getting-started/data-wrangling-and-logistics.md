@@ -1,7 +1,7 @@
 # Large-Scale Data Wrangling & High-Volume Catalogs
 
 > [!TIP]
-> **Looking for the dedicated decision-support harness overview?** See **[Krucible](/krucible/)** — the local-first decision support harness in the Kompile ecosystem for reconciling messy disparate sources into verifiable `.kgraph` artifacts and proof traces.
+> **Looking for the analyst-friendly overview?** See **[Krucible](/krucible/)** — our local-first workbench for organizing large product catalogs, parts/SKUs, spreadsheets, PDFs, and ERP exports with row-level citations (or **[Krucible for Developers](/krucible/developers)** for architecture and MCP tools).
 
 Answering complex operational questions over **tons of messy, heterogeneous data** is one of the hardest jobs in enterprise AI. That challenge shows up everywhere teams manage **high volumes of items, records, SKUs, or transactions** — across **e-commerce storefronts, multi-seller marketplaces, retail merchandising, logistics & supply chains, procurement, manufacturing bills of materials (BOMs), invoices & AP/AR ledgers, and payment or bank transaction streams**.
 
@@ -14,6 +14,9 @@ In real-world high-volume datasets, records are scattered across merchant feeds,
 Plain keyword search and vector RAG break down here: they retrieve paragraphs that *sound* relevant, cannot reconcile conflicting or uncertain types across records, cannot walk multi-hop relationships reliably, and leave the agent guessing without showing where an answer came from.
 
 Kompile gives federated agents a structured pipeline to **pull messy data across systems, sort through ambiguous types, run multi-hop reasoning, and leave inspectable reasoning traces so every agent shows its references.**
+
+> [!NOTE]
+> **Live-verified on Claude Opus (37 benchmarks, 0 errors):** Turning tables and documents into a `.kgraph` lifted unseen table counting & aggregation (`WikiTableQuestions`) from **`16.7%` (2/12) → `100%` (12/12)** via live `graph_aggregate` (beating even `oracle-docs` `91.7%`), lifted 2–4 hop multi-document bridging (`MuSiQue`) from **`0.0%` → `88.3%`** (`+45.8 pp` over chunk-only RAG), and lifted strict grounded verification (`Multi-Domain Grounding`) from **`10.0%` → `86.3%`** with **`100%` abstention** and **`0%` fabrication**. See **[Graph & Grounded RAG Benchmarks →](/concepts/graph-benchmarks)**.
 
 ---
 

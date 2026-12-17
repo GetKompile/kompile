@@ -1,0 +1,74 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Kompile Local & Server REST API",
+    "version": "1.0.0",
+    "description": "Core HTTP endpoints across Kompile's local companion apps and server personas (Chat :8081, Crawl Manager :8082, Contextual Intelligence :8083, Admin :8080, Model Staging :8090). Local runs require no cloud account or API key.",
+    "license": {
+      "name": "Apache-2.0",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0.html"
+    }
+  },
+  "servers": [
+    { "url": "http://127.0.0.1:8081", "description": "Kompile Chat / Web Harness (:8081)" },
+    { "url": "http://127.0.0.1:8082", "description": "Kompile Crawl Manager (:8082)" },
+    { "url": "http://127.0.0.1:8083", "description": "Kompile Contextual Intelligence (:8083)" },
+    { "url": "http://127.0.0.1:8090", "description": "Kompile Model Staging (:8090)" }
+  ],
+  "paths": {
+    "/api/setup/status": {
+      "get": {
+        "summary": "Check application readiness and setup completion status",
+        "responses": { "200": { "description": "Setup status JSON (setupComplete)" } }
+      }
+    },
+    "/api/chat": {
+      "post": {
+        "summary": "Send a synchronous chat turn",
+        "responses": { "200": { "description": "Chat response payload" } }
+      }
+    },
+    "/api/chat/stream": {
+      "post": {
+        "summary": "Stream a chat turn over Server-Sent Events (SSE)",
+        "responses": { "200": { "description": "text/event-stream response" } }
+      }
+    },
+    "/api/retriever/search": {
+      "post": {
+        "summary": "Run direct hybrid/vector search bypassing the LLM",
+        "responses": { "200": { "description": "Ranked search hits with citations" } }
+      }
+    },
+    "/api/graph-rag/search": {
+      "post": {
+        "summary": "Run 2-hop hub-isolated semantic GraphRAG search",
+        "responses": { "200": { "description": "Relation-first graph context and supporting passages" } }
+      }
+    },
+    "/api/knowledge-graph/statistics": {
+      "get": {
+        "summary": "Inspect knowledge graph entity, relation, and predicate counts",
+        "responses": { "200": { "description": "Graph statistics JSON" } }
+      }
+    },
+    "/api/unified-crawl/start": {
+      "post": {
+        "summary": "Start a multi-source crawl with deterministic table-to-graph and entity extraction",
+        "responses": { "200": { "description": "Crawl job handle" } }
+      }
+    },
+    "/api/unified-crawl/jobs/active": {
+      "get": {
+        "summary": "List active crawl jobs and stage progress on Crawl Manager (:8082)",
+        "responses": { "200": { "description": "Active crawl job statuses" } }
+      }
+    },
+    "/api/staging/models": {
+      "get": {
+        "summary": "List local staged models available for OpenAI-compatible /v1 serving (:8090)",
+        "responses": { "200": { "description": "Staged model inventory" } }
+      }
+    }
+  }
+}

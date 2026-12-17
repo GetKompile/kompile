@@ -2,6 +2,12 @@
 
 Pick the guide that matches the coding agents or model providers you want to wire into your federated Kompile runtime. Mix a wide variety of agents across your team's **[24/7 Software Factory](./software-factories.md)** or **[Data Wrangling & Messy Catalogs](./data-wrangling-and-logistics.md)** pipelines — every path starts from the same one-command install and gives you Kompile's managed [MCP tools](../mcp/tools.md), [Persistent Memory](../concepts/memory.md), [The Enforcer](../concepts/enforcer.md), [The Judge](../concepts/judge.md), [Subagent orchestration](../concepts/subagents.md), and [Cost & Quota Tracking](../concepts/cost-estimation.md) across both the terminal (`kompile chat`) and browser ([CLI vs. Web Harness](./cli-vs-web.md)).
 
+## Before you start (Prerequisites)
+
+- **OS:** macOS, Linux, or Windows (PowerShell) with `curl` (or `irm` on Windows)
+- **Time:** ~3–5 minutes from install to first working session
+- **Model access:** Any existing AI coding subscription or API key (Claude, ChatGPT/Codex, Gemini/Antigravity, GitHub Copilot, OpenCode, OpenRouter, Fireworks, Together) **or** offline open-weight models via `kompile install local-runtime` — no Kompile cloud account or central server required.
+
 ## Install Kompile first (all audiences)
 
 ```bash
@@ -13,6 +19,24 @@ curl -fsSL https://raw.githubusercontent.com/GetKompile/kompile/main/install.sh 
 # Windows PowerShell
 irm https://raw.githubusercontent.com/GetKompile/kompile/main/install.ps1 | iex
 ```
+
+Open a new terminal (or run `export PATH="$HOME/.kompile/bin:$PATH"` on macOS/Linux) and verify the install:
+
+```bash
+kompile --version
+kompile doctor
+```
+
+**Expected output:**
+
+```text
+kompile 0.1.0-rc.3
+[OK] Home: ~/.kompile
+[OK] CLI harness ready (run `kompile onboard` or `kompile chat` in any project folder)
+```
+
+> [!TIP]
+> **Want a safe sandbox first?** Try Kompile in a disposable folder (`mkdir kompile-sandbox && cd kompile-sandbox`) before running on a production repository. Harness configuration tools default to `dryRun=true` previews, `lsp action=rename` defaults to `dry_run=true`, and **[Drafts](../coding/draft-workflow.md)** stage edits in an isolated `.kompile/drafts.git` branch until you approve them.
 
 See [Installation & Updates](./installation.md) for the `stable` channel, full platform installs, and air-gapped mirrors.
 

@@ -66,8 +66,29 @@ Krucible pairs hybrid retrieval with formal multi-hop reasoning over a portable 
 
 Any MCP-compatible client — including **Claude Code**, **Codex**, **OpenCode**, **Cursor**, or custom internal agents — can connect to a running Krucible or Contextual Intelligence workspace to query verified operational facts without ever receiving raw ERP credentials or direct file-system write access:
 
-- **Core Kompile graph & verification tools:** `ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`, `graph_reason`, `graph_search`, `rag_search`, `crawl_source`, `knowledge_graph`
-- **Standalone Krucible domain tools (27 bundled):** tabular profiling (`profile_tabular_source`), deterministic alias clustering (`reconcile_entity_aliases`), conflict gating (`detect_source_conflicts`, `resolve_conflict`), counterfactual simulation (`simulate_counterfactual`), pre-done playbooks, Obsidian vault sync, and fail-closed 11-ERP crawl planning — see **[27 Bundled MCP Tools ↗](https://getkompile.github.io/Krucible/reference/mcp-tools)**.
+- **Core Kompile graph & verification tools:** `ask_graph_verify`, `ask_graph_query`, `ask_graph_explain`, `graph_reason`, `graph_search`, `graph_aggregate`, `rag_search`, `crawl_source`, `knowledge_graph`
+- **Standalone Krucible domain tools (28 bundled):** tabular profiling & deterministic aggregation (`profile_tabular_source`, `aggregate_tabular_source`), deterministic alias clustering (`reconcile_entity_aliases`), conflict gating (`detect_source_conflicts`, `resolve_conflict`), counterfactual simulation (`simulate_counterfactual`), pre-done playbooks, Obsidian vault sync, and fail-closed 11-ERP crawl planning — see **[28 Bundled MCP Tools ↗](https://getkompile.github.io/Krucible/reference/mcp-tools)**.
+
+---
+
+## Live Benchmark Results (37 Suites on Claude Opus) {#benchmark-results}
+
+All numbers below come from paired live runs on the exact same frontier model (**Claude Opus**, `--effort low`, `424+` live cases across **37 benchmarks**, `0` runtime errors, pure-Java `evals/run.sh`), audited in **[Graph & Grounded RAG Benchmarks →](/concepts/graph-benchmarks)**:
+
+| Benchmark | Cases | Opus Raw (`no-kb`) | Chunk RAG (`rag`) | Semantic `graph-rag` / `symbolic-kb` | Agentic Graph Tools (`kompile-kb-agent`) | `oracle-docs` | Graph Gain vs. Chunk RAG |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Multi-Domain Grounding** *(Score / Abstain / Fab)* | 20 | `0.100` *(16.7% / 8.3%)* | — | **`0.863`** *(**100% / 0.0%**)* | — | — | **`+76.3 pp`** vs. raw |
+| **MuSiQue** *(2–4 hop F1)* | 8 | `0.000` | `0.425` | **`0.675`** | **`0.883`** | `0.883` | **`+25.0 pp`** (`graph-rag`) / **`+45.8 pp`** (`kb-agent`) |
+| **2WikiMultiHopQA** *(4-type F1)* | 8 | `0.500` | `0.625` | **`0.750`** | **`0.875`** | `0.875` | **`+12.5 pp`** (`graph-rag`) / **`+25.0 pp`** (`kb-agent`) |
+| **HotpotQA** *(bridge + compare F1)* | 10 | `0.100` | `0.900` | **`0.938`** | — | `0.833` | **`+3.8 pp`** *(`+10.5 pp` vs. oracle)* |
+| **WikiTableQuestions** *(12 unseen tables, Acc@1%)* | 12 | `0.167` | `0.917` | — | **`1.000`** *(live `graph_aggregate`)* | `0.917` | **`+8.3 pp`** *(`+8.3 pp` vs. oracle)* |
+| **HybridQA** *(table + entity multi-hop F1)* | 8 | `0.125` | `0.375` | — | **`0.625`** | `0.625` | **`+25.0 pp`** |
+| **RAGBench 8-Domain Mean** *(96 enterprise cases)* | 96 | `0.427` | **`0.802`** | — | — | `0.781` | **`+37.5 pp`** vs. raw *(`+2.1 pp` vs. oracle)* |
+
+**Key architectural takeaways validated live:**
+- **Deterministic Table-to-Graph Extraction (`LocalTableGraphExtractor` + `TableMemberOntologyBridge` + `graph_aggregate`):** Projects Markdown, CSV/TSV, and fixed-width ASCII tables into typed `TABLE`/`TABLE_ROW` graph entities at zero LLM crawl cost (`437` entities / `1,767` relations on WikiTableQuestions in < 2s; `94` entities / `175` relations on OfficeQA Treasury Bulletins), eliminating manual LLM row-counting drift.
+- **Container Super-Hub Isolation in Semantic PPR:** Excluding `DOCUMENT`/`CHUNK`/`FOLDER`/`KNOWLEDGE_BASE` hubs from 2-hop Personalized PageRank in `graph_search` drove the `+25.0 pp` MuSiQue and `+12.5 pp` 2WikiMultiHopQA gains over chunk RAG.
+- **Zero-Fabrication Symbolic Verification:** Open-schema 32K prompt budgets + `ask_graph_verify` / `ask_graph_query` hit `100%` abstention (`12/12`) and `0.000` fabrication on adversarial unanswerable cases.
 
 ---
 
