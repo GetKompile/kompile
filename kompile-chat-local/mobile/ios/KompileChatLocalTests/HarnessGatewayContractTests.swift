@@ -15,9 +15,9 @@ final class HarnessGatewayContractTests: XCTestCase {
         let decoded = KompileHarnessGateway.decodeJsonObject(response)
         #if canImport(KompileHarness)
         XCTAssertEqual(decoded["ok"] as? Bool, true, "Expected live embedded GraalVM AOT harness response, got: \(response)")
-        let capsRaw = await runtime.call(method: "harness.capabilities", paramsJson: "{}")
+        let capsRaw = await runtime.call(method: "chat.capabilities", paramsJson: "{}")
         let capsDecoded = KompileHarnessGateway.decodeJsonObject(capsRaw)
-        XCTAssertEqual(capsDecoded["ok"] as? Bool, true, "Expected live harness.capabilities response, got: \(capsRaw)")
+        XCTAssertEqual(capsDecoded["ok"] as? Bool, true, "Expected live chat.capabilities response, got: \(capsRaw)")
         runtime.shutdown()
         #else
         XCTAssertEqual(decoded["ok"] as? Bool, false)
