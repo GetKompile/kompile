@@ -59,6 +59,9 @@ targets:
     #   - framework: Frameworks/sdx-llm-ios.xcframework
     #     embed: true
     #     link: true
+    #   - framework: Frameworks/kompile-harness-ios-arm64.xcframework
+    #     embed: true
+    #     link: true
     settings:
       base:
         INFOPLIST_FILE: KompileChatLocal/Info.plist

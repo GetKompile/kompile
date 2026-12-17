@@ -1,0 +1,440 @@
+name: Build kompile-chat-local iOS
+
+# Validates the iOS offline + embedded kmh_* harness contracts (C11/C++17 header check and
+# Swift no-direct-chat-network audit), generates KompileChatLocal.xcodeproj via XcodeGen on
+# macOS ARM64, runs XCTest on iOS Simulator (including HarnessGatewayContractTests), and
+# archives an iphoneos build (unsigned by default, or signed .ipa when Apple signing secrets
+# are configured).
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+    paths:
+      - "kompile-chat-local/mobile/ios/**"
+      - "kompile-cli/kompile-cli-mobile-aot/include/kompile_harness.h"
+      - ".github/workflows/build-kompile-chat-local-ios.yml"
+  pull_request:
+    paths:
+      - "kompile-chat-local/mobile/ios/**"
+      - "kompile-cli/kompile-cli-mobile-aot/include/kompile_harness.h"
+      - ".github/workflows/build-kompile-chat-local-ios.yml"
+  workflow_call:
+    inputs:
+      version:
+        description: "Version label (without leading v)"
+        required: false
+        default: "0.1.0-dev"
+        type: string
+      targetProfile:
+        description: "SDX Apple target profile (ios-arm64-metal or ios-arm64-coreml-ane)"
+        required: false
+        default: "ios-arm64-metal"
+        type: string
+      configuration:
+        description: "Xcode build configuration (Debug or Release)"
+        required: false
+        default: "Debug"
+        type: string
+      simulatorDevice:
+        description: "Preferred iOS Simulator device name"
+        required: false
+        default: "iPhone 16"
+        type: string
+      buildDeviceArchive:
+        description: "Archive an iphoneos .xcarchive (and .ipa if Apple signing secrets are present)"
+        required: false
+        default: true
+        type: boolean
+      sdxXcframeworkUrl:
+        description: "Optional HTTPS URL to verified sdx-llm-ios.xcframework.zip"
+        required: false
+        default: ""
+        type: string
+      sdxXcframeworkSha256:
+        description: "Optional lowercase SHA-256 of sdxXcframeworkUrl"
+        required: false
+        default: ""
+        type: string
+      reasoningXcframeworkUrl:
+        description: "Optional HTTPS URL to verified kompile-reasoning-ios-arm64.xcframework.zip"
+        required: false
+        default: ""
+        type: string
+      reasoningXcframeworkSha256:
+        description: "Optional lowercase SHA-256 of reasoningXcframeworkUrl"
+        required: false
+        default: ""
+        type: string
+      harnessXcframeworkUrl:
+        description: "Optional HTTPS URL to verified kompile-harness-ios-arm64.xcframework.zip"
+        required: false
+        default: ""
+        type: string
+      harnessXcframeworkSha256:
+        description: "Optional lowercase SHA-256 of harnessXcframeworkUrl"
+        required: false
+        default: ""
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label (without leading v)"
+        required: false
+        default: "0.1.0-dev"
+        type: string
+      targetProfile:
+        description: "SDX Apple target profile"
+        required: false
+        default: "ios-arm64-metal"
+        type: choice
+        options:
+          - ios-arm64-metal
+          - ios-arm64-coreml-ane
+      configuration:
+        description: "Xcode build configuration"
+        required: false
+        default: "Debug"
+        type: choice
+        options:
+          - Debug
+          - Release
+      simulatorDevice:
+        description: "Preferred iOS Simulator device name"
+        required: false
+        default: "iPhone 16"
+        type: string
+      buildDeviceArchive:
+        description: "Archive an iphoneos .xcarchive (and .ipa if Apple signing secrets are present)"
+        required: false
+        default: true
+        type: boolean
+      sdxXcframeworkUrl:
+        description: "Optional HTTPS URL to verified sdx-llm-ios.xcframework.zip"
+        required: false
+        default: ""
+        type: string
+      sdxXcframeworkSha256:
+        description: "Optional lowercase SHA-256 of sdxXcframeworkUrl"
+        required: false
+        default: ""
+        type: string
+      reasoningXcframeworkUrl:
+        description: "Optional HTTPS URL to verified kompile-reasoning-ios-arm64.xcframework.zip"
+        required: false
+        default: ""
+        type: string
+      reasoningXcframeworkSha256:
+        description: "Optional lowercase SHA-256 of reasoningXcframeworkUrl"
+        required: false
+        default: ""
+        type: string
+      harnessXcframeworkUrl:
+        description: "Optional HTTPS URL to verified kompile-harness-ios-arm64.xcframework.zip"
+        required: false
+        default: ""
+        type: string
+      harnessXcframeworkSha256:
+        description: "Optional lowercase SHA-256 of harnessXcframeworkUrl"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-contract-checks:
+    name: iOS C11/C++17 header & offline contract check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Checkout kompile
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          path: kompile
+
+      - name: Sparse checkout canonical SDX C header from deeplearning4j
+        uses: actions/checkout@v4
+        with:
+          repository: deeplearning4j/deeplearning4j
+          ref: ${{ vars.DL4J_SDX_BRANCH || 'ag_new_release_updates_2' }}
+          fetch-depth: 1
+          sparse-checkout: |
+            nd4j/sdx-aot/include/sdx_llm_c.h
+          sparse-checkout-cone-mode: false
+          path: deeplearning4j
+
+      - name: Run IosOfflineContractTest.cmake
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake \
+            -DSDX_CANONICAL_HEADER="${GITHUB_WORKSPACE}/deeplearning4j/nd4j/sdx-aot/include/sdx_llm_c.h" \
+            -P "${GITHUB_WORKSPACE}/kompile/kompile-chat-local/mobile/ios/cmake/tests/IosOfflineContractTest.cmake"
+
+  build-and-test-ios:
+    name: iOS XcodeGen, XCTest & Archive (${{ inputs.targetProfile || 'ios-arm64-metal' }})
+    needs: ios-contract-checks
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Checkout kompile
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Select Xcode toolchain and install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Stage optional XCFrameworks into mobile/ios/Frameworks
+        shell: bash
+        env:
+          SDX_URL: ${{ inputs.sdxXcframeworkUrl || '' }}
+          SDX_SHA: ${{ inputs.sdxXcframeworkSha256 || '' }}
+          KGR_URL: ${{ inputs.reasoningXcframeworkUrl || '' }}
+          KGR_SHA: ${{ inputs.reasoningXcframeworkSha256 || '' }}
+          KMH_URL: ${{ inputs.harnessXcframeworkUrl || '' }}
+          KMH_SHA: ${{ inputs.harnessXcframeworkSha256 || '' }}
+        run: |
+          set -euo pipefail
+          FW_DIR="kompile-chat-local/mobile/ios/Frameworks"
+          mkdir -p "${FW_DIR}"
+
+          fetch_framework() {
+            local url="$1"
+            local sha="$2"
+            local label="$3"
+            if [[ -z "${url}" ]]; then
+              return 0
+            fi
+            local zip_path="${RUNNER_TEMP}/${label}.xcframework.zip"
+            echo "Downloading ${label} XCFramework..."
+            curl -fLsS "${url}" -o "${zip_path}"
+            if [[ -n "${sha}" ]]; then
+              echo "${sha}  ${zip_path}" | shasum -a 256 -c -
+            fi
+            unzip -oq "${zip_path}" -d "${FW_DIR}"
+          }
+
+          fetch_framework "${SDX_URL}" "${SDX_SHA}" "sdx-llm-ios"
+          fetch_framework "${KGR_URL}" "${KGR_SHA}" "kompile-reasoning-ios-arm64"
+          fetch_framework "${KMH_URL}" "${KMH_SHA}" "kompile-harness-ios-arm64"
+
+          python3 - <<'PY'
+          import pathlib
+
+          ios_root = pathlib.Path("kompile-chat-local/mobile/ios")
+          fw_dir = ios_root / "Frameworks"
+          xcframeworks = sorted(p.name for p in fw_dir.glob("*.xcframework") if p.is_dir())
+          if not xcframeworks:
+              print("No optional XCFrameworks staged; building with guarded Swift imports.")
+              raise SystemExit(0)
+
+          spec_path = ios_root / "project.yml"
+          text = spec_path.read_text(encoding="utf-8")
+          deps_block = ["    dependencies:"]
+          for name in xcframeworks:
+              deps_block.append(f"      - framework: Frameworks/{name}")
+              deps_block.append("        embed: true")
+              deps_block.append("        link: true")
+          anchor = "    # Optional xcframeworks"
+          if anchor not in text:
+              raise SystemExit("Could not locate optional xcframeworks anchor in project.yml")
+          text = text.replace(anchor, "\n".join(deps_block) + "\n\n" + anchor, 1)
+          spec_path.write_text(text, encoding="utf-8")
+          print(f"Wired XCFrameworks into project.yml: {xcframeworks}")
+          PY
+
+      - name: Generate Xcode project via XcodeGen
+        working-directory: kompile-chat-local/mobile/ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          test -d KompileChatLocal.xcodeproj
+
+      - name: Run XCTest suite on iOS Simulator
+        working-directory: kompile-chat-local/mobile/ios
+        shell: bash
+        env:
+          PREFERRED_DEVICE: ${{ inputs.simulatorDevice || 'iPhone 16' }}
+        run: |
+          set -euo pipefail
+          SIM_UDID="$(python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          preferred = os.environ["PREFERRED_DEVICE"].strip()
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"],
+              text=True,
+          )
+          data = json.loads(raw)
+          candidates = []
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for dev in devices:
+                  if not dev.get("isAvailable", False):
+                      continue
+                  name = dev.get("name", "")
+                  if name == preferred:
+                      print(dev["udid"])
+                      raise SystemExit(0)
+                  if "iPhone" in name:
+                      candidates.append(dev["udid"])
+          if not candidates:
+              sys.exit("No available iOS Simulator device found")
+          print(candidates[0])
+          PY
+          )"
+          echo "Running KompileChatLocalTests on Simulator UDID: ${SIM_UDID}"
+          xcodebuild test \
+            -project KompileChatLocal.xcodeproj \
+            -scheme KompileChatLocal \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -resultBundlePath "${RUNNER_TEMP}/TestResults.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Archive iphoneos app (signed if Apple secrets configured, else unsigned)
+        id: archive
+        if: inputs.buildDeviceArchive != false
+        working-directory: kompile-chat-local/mobile/ios
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version || '0.1.0-dev' }}
+          TARGET_PROFILE: ${{ inputs.targetProfile || 'ios-arm64-metal' }}
+          CONFIGURATION: ${{ inputs.configuration || 'Debug' }}
+          APPLE_CERT_B64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROFILE_B64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/ios-dist"
+          ARCHIVE_PATH="${RUNNER_TEMP}/KompileChatLocal.xcarchive"
+          mkdir -p "${STAGE_DIR}"
+
+          if [[ -n "${APPLE_CERT_B64}" && -n "${APPLE_PROFILE_B64}" && -n "${APPLE_TEAM_ID}" ]]; then
+            echo "Configuring temporary signing keychain for signed iOS archive + IPA..."
+            KEYCHAIN_PATH="${RUNNER_TEMP}/ios-build.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="${RUNNER_TEMP}/cert.p12"
+            PROFILE_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+            mkdir -p "${PROFILE_DIR}"
+            echo "${APPLE_CERT_B64}" | base64 --decode > "${CERT_PATH}"
+            echo "${APPLE_PROFILE_B64}" | base64 --decode > "${PROFILE_DIR}/kompile.mobileprovision"
+
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${CERT_PATH}" -P "${APPLE_CERT_PASS}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security list-keychain -d user -s "${KEYCHAIN_PATH}"
+            echo "IOS_TEMP_KEYCHAIN=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+            xcodebuild archive \
+              -project KompileChatLocal.xcodeproj \
+              -scheme KompileChatLocal \
+              -configuration "${CONFIGURATION}" \
+              -sdk iphoneos \
+              -archivePath "${ARCHIVE_PATH}" \
+              SDX_TARGET_PROFILE="${TARGET_PROFILE}" \
+              DEVELOPMENT_TEAM="${APPLE_TEAM_ID}"
+
+            EXPORT_PLIST="${RUNNER_TEMP}/ExportOptions.plist"
+            cat > "${EXPORT_PLIST}" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+          </dict>
+          </plist>
+          PLIST
+            xcodebuild -exportArchive \
+              -archivePath "${ARCHIVE_PATH}" \
+              -exportPath "${RUNNER_TEMP}/ipa-export" \
+              -exportOptionsPlist "${EXPORT_PLIST}"
+            IPA_SRC="$(find "${RUNNER_TEMP}/ipa-export" -name '*.ipa' | head -n 1)"
+            if [[ -f "${IPA_SRC}" ]]; then
+              IPA_OUT="kompile-chat-local-${VERSION}-ios-${TARGET_PROFILE}-${CONFIGURATION}.ipa"
+              cp "${IPA_SRC}" "${STAGE_DIR}/${IPA_OUT}"
+              (cd "${STAGE_DIR}" && shasum -a 256 "${IPA_OUT}" > "${IPA_OUT}.sha256")
+            fi
+            SIGN_LABEL="signed"
+          else
+            echo "Building unsigned iphoneos archive (set APPLE_CERTIFICATE_P12_BASE64, APPLE_PROVISIONING_PROFILE_BASE64, APPLE_TEAM_ID for signed IPA)..."
+            xcodebuild archive \
+              -project KompileChatLocal.xcodeproj \
+              -scheme KompileChatLocal \
+              -configuration "${CONFIGURATION}" \
+              -sdk iphoneos \
+              -archivePath "${ARCHIVE_PATH}" \
+              SDX_TARGET_PROFILE="${TARGET_PROFILE}" \
+              CODE_SIGNING_ALLOWED=NO
+            SIGN_LABEL="unsigned"
+          fi
+
+          ZIP_NAME="kompile-chat-local-${VERSION}-ios-${TARGET_PROFILE}-${CONFIGURATION}-${SIGN_LABEL}.xcarchive.zip"
+          (
+            cd "${RUNNER_TEMP}"
+            zip -qr "${STAGE_DIR}/${ZIP_NAME}" "KompileChatLocal.xcarchive"
+          )
+          (
+            cd "${STAGE_DIR}"
+            shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+            shasum -a 256 -c "${ZIP_NAME}.sha256"
+          )
+          echo "stage_dir=${STAGE_DIR}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=kompile-chat-local-ios-${TARGET_PROFILE}-${CONFIGURATION}-${SIGN_LABEL}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary Apple signing keychain
+        if: always() && env.IOS_TEMP_KEYCHAIN != ''
+        shell: bash
+        run: |
+          security delete-keychain "${IOS_TEMP_KEYCHAIN}" || true
+          rm -f "${RUNNER_TEMP}/cert.p12" "$HOME/Library/MobileDevice/Provisioning Profiles/kompile.mobileprovision"
+
+      - name: Upload iOS archive artifact
+        if: inputs.buildDeviceArchive != false
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.archive.outputs.artifact_name }}
+          path: ${{ steps.archive.outputs.stage_dir }}/*
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload iOS Simulator XCTest bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-xctest-results-${{ inputs.targetProfile || 'ios-arm64-metal' }}
+          path: ${{ runner.temp }}/TestResults.xcresult
+          retention-days: 7
+          if-no-files-found: ignore

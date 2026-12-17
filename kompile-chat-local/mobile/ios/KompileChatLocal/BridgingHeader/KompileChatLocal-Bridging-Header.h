@@ -50,3 +50,21 @@
 #elif __has_include("sdx_llm_c.h")
 #  include "sdx_llm_c.h"
 #endif
+
+/* ── 3. Kompile Mobile Harness library (kmh_* ABI) ─────────────────────────
+ *
+ * Public header is the checked-in canonical ABI:
+ *   kompile-cli/kompile-cli-mobile-aot/include/kompile_harness.h
+ *
+ * Swift sees: kmh_abi_version, kmh_create_isolate, kmh_attach_thread,
+ *             kmh_detach_thread, kmh_tear_down_isolate, kmh_init, kmh_shutdown,
+ *             kmh_call, kmh_chat_start, kmh_chat_poll, kmh_chat_tool_result,
+ *             kmh_chat_cancel, kmh_last_error, kmh_free
+ *
+ * The module name used in #if canImport() checks is "KompileHarness".
+ */
+#if __has_include(<KompileHarness/kompile_harness.h>)
+#  include <KompileHarness/kompile_harness.h>
+#elif __has_include("kompile_harness.h")
+#  include "kompile_harness.h"
+#endif

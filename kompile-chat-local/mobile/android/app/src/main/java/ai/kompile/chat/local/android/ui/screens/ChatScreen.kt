@@ -307,7 +307,13 @@ fun ChatScreen(
     val harnessStreaming by (harnessVm?.streamingState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
     val harnessError by (harnessVm?.errorBanner ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
     val harnessSessions by (harnessVm?.sessions ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    val harnessSlashCommands by (harnessVm?.slashCommands ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+    val harnessSessionState by (harnessVm?.sessionState ?: remember { kotlinx.coroutines.flow.MutableStateFlow(ai.kompile.chat.local.android.harness.HarnessSessionStateUi()) }).collectAsState()
+    val harnessContextBudget by (harnessVm?.contextBudget ?: remember { kotlinx.coroutines.flow.MutableStateFlow(ai.kompile.chat.local.android.harness.HarnessContextBudgetUi()) }).collectAsState()
+    val harnessAttachments by (harnessVm?.pendingAttachments ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
     var showSessionsDialog by remember { mutableStateOf(false) }
+    var showSessionConfigDialog by remember { mutableStateOf(false) }
+    var showSessionInsightsDialog by remember { mutableStateOf(false) }
 
     val localMessages by vm.messages.collectAsState()
     val localThinking  by vm.thinking.collectAsState()
@@ -547,36 +553,117 @@ fun ChatScreen(
                 .imePadding()
         ) {
             if (harnessVm != null) {
-                Row(
+                val attachmentPicker = rememberLauncherForActivityResult(
+                    ActivityResultContracts.GetContent()
+                ) { uri: Uri? ->
+                    uri?.let {
+                        val cr = traceContext.contentResolver
+                        val mime = cr.getType(it) ?: "application/octet-stream"
+                        val isImg = mime.startsWith("image/")
+                        val bytes = runCatching { cr.openInputStream(it)?.use { s -> s.readBytes() } }.getOrNull()
+                        if (bytes != null) {
+                            val name = it.lastPathSegment?.substringAfterLast('/') ?: "attachment"
+                            val att = if (isImg) {
+                                ai.kompile.chat.local.android.harness.HarnessAttachmentUi(
+                                    name = name,
+                                    path = it.toString(),
+                                    mimeType = mime,
+                                    isImage = true,
+                                    base64Data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
+                                )
+                            } else {
+                                ai.kompile.chat.local.android.harness.HarnessAttachmentUi(
+                                    name = name,
+                                    path = it.toString(),
+                                    mimeType = mime,
+                                    isImage = false,
+                                    textContent = bytes.toString(Charsets.UTF_8).take(32_000),
+                                )
+                            }
+                            harnessVm.addAttachment(att)
+                        }
+                    }
+                }
+                androidx.compose.foundation.lazy.LazyRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OutlinedButton(
-                        onClick = onOpenProviders,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = if (useHarnessRoute) {
-                                "Route: ${harnessConfig.provider}${if (harnessConfig.model.isNotBlank()) " / ${harnessConfig.model}" else ""}"
-                            } else {
-                                "Route: Local SDX"
-                            },
-                            maxLines = 1,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                    if (useHarnessRoute) {
+                    item {
                         OutlinedButton(
-                            onClick = {
-                                harnessVm.refreshSessions()
-                                showSessionsDialog = true
-                            },
+                            onClick = onOpenProviders,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                         ) {
-                            Text("Sessions (${harnessSessions.size})", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = if (useHarnessRoute) {
+                                    "Route: ${harnessConfig.provider}${if (harnessConfig.model.isNotBlank()) " / ${harnessConfig.model}" else ""}"
+                                } else {
+                                    "Route: Local SDX"
+                                },
+                                maxLines = 1,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                    item {
+                        OutlinedButton(
+                            onClick = { showSessionConfigDialog = true },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text("Config & Safety", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    item {
+                        OutlinedButton(
+                            onClick = { harnessVm.setPlanMode(!harnessSessionState.planMode) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                if (harnessSessionState.planMode) "Plan: ON" else "Plan: OFF",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                    if (useHarnessRoute) {
+                        item {
+                            OutlinedButton(
+                                onClick = {
+                                    harnessVm.refreshSessions()
+                                    showSessionsDialog = true
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            ) {
+                                Text("Sessions (${harnessSessions.size})", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        item {
+                            OutlinedButton(
+                                onClick = { harnessVm.compactSession() },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            ) {
+                                Text("Ctx ${harnessContextBudget.percentUsed.toInt()}% · Compact", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        item {
+                            OutlinedButton(
+                                onClick = { showSessionInsightsDialog = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            ) {
+                                Text("Insights", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        item {
+                            OutlinedButton(
+                                onClick = { attachmentPicker.launch("*/*") },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    if (harnessAttachments.isEmpty()) "Attach" else "Attach (${harnessAttachments.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
                         }
                     }
                 }
@@ -717,6 +804,7 @@ fun ChatScreen(
                 enabled = if (useHarnessRoute) !thinking else (!thinking && engineReady && !importing),
                 generating = thinking,
                 canCancelGeneration = if (useHarnessRoute) true else routeCanCancelGeneration(route),
+                slashCommands = if (useHarnessRoute) harnessSlashCommands else emptyList(),
                 onSend = { text ->
                     if (useHarnessRoute) {
                         harnessVm?.sendHarnessMessage(
@@ -737,19 +825,55 @@ fun ChatScreen(
         }
     }
 
+    if (showSessionConfigDialog && harnessVm != null) {
+        SessionConfigDialog(
+            harnessVm = harnessVm,
+            onDismiss = { showSessionConfigDialog = false },
+        )
+    }
+
+    if (showSessionInsightsDialog && harnessVm != null) {
+        SessionInsightsDialog(
+            harnessVm = harnessVm,
+            onDismiss = { showSessionInsightsDialog = false },
+        )
+    }
+
     if (showSessionsDialog && harnessVm != null) {
+        var renameTitle by remember { mutableStateOf("") }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { showSessionsDialog = false },
             title = { Text("Saved Conversations") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            harnessVm.newSession()
-                            showSessionsDialog = false
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("+ New Conversation") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                harnessVm.newSession()
+                                showSessionsDialog = false
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("+ New") }
+                        OutlinedButton(
+                            onClick = { harnessVm.clearSessionContext() },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Clear Ctx") }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = renameTitle,
+                            onValueChange = { renameTitle = it },
+                            label = { Text("Rename current") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = {
+                            if (renameTitle.isNotBlank()) {
+                                harnessVm.renameSession(harnessVm.activeSessionId.value, renameTitle)
+                                renameTitle = ""
+                            }
+                        }) { Text("Save") }
+                    }
                     if (harnessSessions.isEmpty()) {
                         Text("No saved conversations yet.", style = MaterialTheme.typography.bodySmall)
                     } else {
@@ -1626,6 +1750,7 @@ private fun ChatInputBar(
     enabled: Boolean,
     generating: Boolean,
     canCancelGeneration: Boolean,
+    slashCommands: List<ai.kompile.chat.local.android.harness.HarnessSlashCommandUi> = emptyList(),
     onSend: (String) -> Unit,
     onCancel: () -> Unit
 ) {
@@ -1639,16 +1764,44 @@ private fun ChatInputBar(
         }
     }
 
+    val matchingCommands = remember(text, slashCommands) {
+        if (text.startsWith("/") && !text.contains(' ') && slashCommands.isNotEmpty()) {
+            val prefix = text.substring(1).lowercase()
+            slashCommands.filter { it.name.lowercase().startsWith(prefix) }.take(8)
+        } else {
+            emptyList()
+        }
+    }
+
     Surface(
         tonalElevation = 3.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.Bottom
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (matchingCommands.isNotEmpty()) {
+                androidx.compose.foundation.lazy.LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(matchingCommands.size) { idx ->
+                        val cmd = matchingCommands[idx]
+                        OutlinedButton(
+                            onClick = { text = "${cmd.command} " },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            Text(cmd.command, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
             OutlinedTextField(
                 value = text,
                 onValueChange = { text = it },
@@ -1706,6 +1859,7 @@ private fun ChatInputBar(
                     )
                 }
             }
+        }
         }
     }
 }

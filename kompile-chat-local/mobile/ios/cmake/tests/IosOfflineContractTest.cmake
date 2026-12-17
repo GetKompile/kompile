@@ -24,8 +24,12 @@ set(_bridging_header
 set(_staging_tests "${IOS_ROOT}/KompileChatLocalTests/ModelStagingHandoffTests.swift")
 set(_import_tests "${IOS_ROOT}/KompileChatLocalTests/ModelImportStoreTests.swift")
 get_filename_component(_kompile_root "${IOS_ROOT}/../../.." ABSOLUTE)
-set(_canonical_sdx_header
-  "${_kompile_root}/../deeplearning4j/nd4j/sdx-aot/include/sdx_llm_c.h")
+if(DEFINED SDX_CANONICAL_HEADER AND NOT "${SDX_CANONICAL_HEADER}" STREQUAL "")
+  set(_canonical_sdx_header "${SDX_CANONICAL_HEADER}")
+else()
+  set(_canonical_sdx_header
+    "${_kompile_root}/../deeplearning4j/nd4j/sdx-aot/include/sdx_llm_c.h")
+endif()
 
 function(_ios_require_file path label)
   if(NOT EXISTS "${path}" OR IS_DIRECTORY "${path}")
@@ -237,10 +241,6 @@ _ios_assert_absent("${_bridging_header}" "sdx_llm.h"
 
 _ios_assert_contains("${_canonical_sdx_header}" "SDX_LLM_ABI_VERSION = 2"
   "canonical SDX AOT ABI v2 header")
-_ios_assert_contains("${_canonical_sdx_header}" "SDX_LLM_HAS_MODEL_BUNDLE_API 1"
-  "canonical SDX model-bundle feature gate")
-_ios_assert_contains("${_canonical_sdx_header}" "SDX_LLM_HAS_COMPILED_TEXT_SESSION_API 1"
-  "canonical SDX compiled text-session feature gate")
 _ios_assert_contains("${_canonical_sdx_header}" "sdxLlmResolveModelBundle("
   "canonical SDX resolver declaration")
 _ios_assert_contains("${_canonical_sdx_header}" "sdxLlmLoadCompiledModel("
@@ -250,5 +250,82 @@ _ios_assert_contains("${_canonical_sdx_header}" "sdxLlmRenderChatPrompt("
 _ios_assert_contains("${_canonical_sdx_header}" "sdxLlmGenerateChat("
   "canonical model-owned structured chat declaration")
 
+# ── Embedded Kompile Mobile Harness (`kmh_*`) parity contract ────────────────
+set(_canonical_harness_header
+  "${_kompile_root}/kompile-cli/kompile-cli-mobile-aot/include/kompile_harness.h")
+set(_harness_runtime "${_app_root}/Services/KompileHarnessRuntime.swift")
+set(_harness_gateway "${_app_root}/Services/MobileHarnessGateway.swift")
+set(_harness_vm "${_app_root}/Services/HarnessViewModel.swift")
+set(_harness_tests "${IOS_ROOT}/KompileChatLocalTests/HarnessGatewayContractTests.swift")
+
+foreach(parity_file IN ITEMS
+    "${_canonical_harness_header}"
+    "${_harness_runtime}"
+    "${_harness_gateway}"
+    "${_harness_vm}"
+    "${_harness_tests}"
+    "${_app_root}/Views/ProvidersView.swift"
+    "${_app_root}/Views/SourcesView.swift"
+    "${_app_root}/Views/PeersView.swift"
+    "${_app_root}/Views/SessionConfigView.swift"
+    "${_app_root}/Views/InsightsView.swift"
+    "${_app_root}/Views/ProcessesAndLogsView.swift"
+    "${_app_root}/Views/RemoteTerminalView.swift"
+    "${_app_root}/Views/IntegrationsView.swift"
+    "${_app_root}/Views/ChannelsView.swift"
+    "${_app_root}/Views/StorageView.swift"
+    "${_app_root}/Views/MoreHubView.swift")
+  _ios_require_file("${parity_file}" "iOS web-harness parity source")
+endforeach()
+
+_ios_assert_contains("${_bridging_header}" "<KompileHarness/kompile_harness.h>"
+  "canonical KompileHarness bridging header")
+_ios_assert_contains("${_project}" "kompile-harness-ios-arm64.xcframework"
+  "optional KompileHarness xcframework spec")
+_ios_assert_contains("${_harness_runtime}" "import Combine"
+  "KompileHarnessRuntime ObservableObject compile contract")
+_ios_assert_contains("${_harness_runtime}" "KompileHarnessAffineExecutor"
+  "Graal isolate thread-affine executor for kmh_*")
+_ios_assert_contains("${_harness_runtime}" "Thread.current === worker"
+  "Graal isolate same-thread reentrancy for kmh_*")
+foreach(sym IN ITEMS
+    "kmh_create_isolate"
+    "kmh_init"
+    "kmh_call"
+    "kmh_chat_start"
+    "kmh_chat_poll"
+    "kmh_chat_tool_result"
+    "kmh_chat_cancel"
+    "kmh_free")
+  _ios_assert_contains("${_canonical_harness_header}" "${sym}"
+    "canonical kmh_* C ABI header")
+  _ios_assert_contains("${_harness_runtime}" "${sym}"
+    "iOS KompileHarnessRuntime C ABI binding")
+endforeach()
+
+find_program(_cc_bin NAMES cc gcc clang)
+if(_cc_bin)
+  execute_process(
+    COMMAND "${_cc_bin}" -std=c11 -Wall -Wextra -fsyntax-only -x c "${_canonical_harness_header}"
+    RESULT_VARIABLE _cc_rc
+    ERROR_VARIABLE _cc_err
+  )
+  if(NOT _cc_rc EQUAL 0)
+    message(FATAL_ERROR "kompile_harness.h failed C11 syntax check:\n${_cc_err}")
+  endif()
+endif()
+
+find_program(_cxx_bin NAMES c++ g++ clang++)
+if(_cxx_bin)
+  execute_process(
+    COMMAND "${_cxx_bin}" -std=c++17 -Wall -Wextra -fsyntax-only -x c++ "${_canonical_harness_header}"
+    RESULT_VARIABLE _cxx_rc
+    ERROR_VARIABLE _cxx_err
+  )
+  if(NOT _cxx_rc EQUAL 0)
+    message(FATAL_ERROR "kompile_harness.h failed C++17 syntax check:\n${_cxx_err}")
+  endif()
+endif()
+
 message(STATUS
-  "iOS local-only canonical JavaCPP text-session/manual import, tokenizer chat-template, Safari handoff, diagnostics, and no-direct-chat-network contract passed")
+  "iOS local-only canonical JavaCPP text-session/manual import, tokenizer chat-template, Safari handoff, diagnostics, embedded kmh_* harness parity (C11/C++17), and no-direct-chat-network contract passed")

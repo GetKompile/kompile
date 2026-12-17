@@ -23,6 +23,9 @@ dependencyResolutionManagement {
             ?.takeIf { it.isNotBlank() }
             ?.let { repositoryPath -> maven { url = uri(repositoryPath) } }
         mavenLocal()
+        System.getenv("DL4J_MAVEN_REPOSITORY_URL")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { snapshotUrl -> maven { url = uri(snapshotUrl) } }
         google()
         mavenCentral()
     }
