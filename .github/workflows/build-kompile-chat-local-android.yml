@@ -350,15 +350,12 @@ jobs:
           </settings>
           EOF
 
-      - name: Install Kompile core Maven dependencies into isolated repository
+      - name: Install Kompile core Maven dependencies to mavenLocal
         shell: bash
         run: |
           set -euo pipefail
-          REPO_DIR="${RUNNER_TEMP}/kompile-m2"
-          mkdir -p "${REPO_DIR}"
-          echo "KOMPILE_MAVEN_REPO=${REPO_DIR}" >> "$GITHUB_ENV"
           mvn -B -ntp -DskipTests -Dkompile.skip.native=true \
-            -Dmaven.repo.local="${REPO_DIR}" \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
             install \
             -pl kompile-chat-local/kompile-chat-local-core \
             -am
@@ -466,7 +463,7 @@ jobs:
               mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
                 -Dartifact="${artifact}" \
                 -DoutputDirectory="${JARS_DIR}" \
-                -Dmaven.repo.local="${KOMPILE_MAVEN_REPO}"
+                -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
             done
             for jar_file in "${JARS_DIR}"/*.jar; do
               unzip -oq "${jar_file}" -d "${MERGED_DIR}"
