@@ -146,13 +146,15 @@ jobs:
       - name: Archive XCFramework and SHA-256 checksum
         id: stage
         shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
           XC_DIR="kompile-cli/kompile-cli-mobile-aot/target/ios-aot/kompile-harness-ios-arm64.xcframework"
           test -f "${XC_DIR}/Info.plist"
           STAGE_DIR="mobile-harness-ios-release"
           mkdir -p "${STAGE_DIR}"
-          ARCHIVE_NAME="kompile-harness-ios-arm64.xcframework.zip"
+          ARCHIVE_NAME="kompile-cli-mobile-aot-${VERSION}-ios-arm64.xcframework.zip"
           ditto -c -k --sequesterRsrc --keepParent "${XC_DIR}" "${STAGE_DIR}/${ARCHIVE_NAME}"
           (
             cd "${STAGE_DIR}"

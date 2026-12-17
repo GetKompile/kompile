@@ -85,6 +85,11 @@ on:
         required: false
         default: ""
         type: string
+      uploadTestReports:
+        description: "Upload non-release XCTest .xcresult artifacts on success (disable when called from release.yml)"
+        required: false
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       version:
@@ -207,13 +212,11 @@ jobs:
           has_harness_url = os.environ["HAS_HARNESS_URL"].strip().lower() == "true"
           has_graph_url = os.environ["HAS_GRAPH_URL"].strip().lower() == "true"
 
-          if event_name in {"workflow_dispatch", "workflow_call"}:
-              embed_harness = (os.environ["INPUT_EMBED_HARNESS"].strip().lower() == "true") and not has_harness_url
-              embed_graph = (os.environ["INPUT_EMBED_GRAPH"].strip().lower() == "true") and not has_graph_url
-          else:
-              is_main_push = (event_name == "push" and ref_name == "refs/heads/main")
-              embed_harness = is_main_push and not has_harness_url
-              embed_graph = is_main_push and not has_graph_url
+          raw_embed_harness = os.environ["INPUT_EMBED_HARNESS"].strip().lower()
+          raw_embed_graph = os.environ["INPUT_EMBED_GRAPH"].strip().lower()
+          is_release_push = (event_name == "push" and (ref_name == "refs/heads/main" or ref_name.startswith("refs/tags/")))
+          embed_harness = ((raw_embed_harness == "true") if raw_embed_harness in {"true", "false"} else is_release_push) and not has_harness_url
+          embed_graph = ((raw_embed_graph == "true") if raw_embed_graph in {"true", "false"} else is_release_push) and not has_graph_url
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"version={version}\n")
@@ -332,6 +335,7 @@ jobs:
           KMH_SHA: ${{ inputs.harnessXcframeworkSha256 || '' }}
           HAS_HARNESS_AOT: ${{ needs.mobile-harness-ios-aot.result == 'success' }}
           HAS_GRAPH_AOT: ${{ needs.graph-reasoning-ios-aot.result == 'success' }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
           FW_DIR="kompile-chat-local/mobile/ios/Frameworks"
@@ -354,20 +358,22 @@ jobs:
           }
 
           if [[ "${HAS_HARNESS_AOT}" == "true" ]]; then
+            HARNESS_ZIP="kompile-cli-mobile-aot-${VERSION}-ios-arm64.xcframework.zip"
             (
               cd "${RUNNER_TEMP}/ios-aot-harness"
-              shasum -a 256 -c kompile-harness-ios-arm64.xcframework.zip.sha256
+              shasum -a 256 -c "${HARNESS_ZIP}.sha256"
             )
-            ditto -x -k "${RUNNER_TEMP}/ios-aot-harness/kompile-harness-ios-arm64.xcframework.zip" "${FW_DIR}"
+            ditto -x -k "${RUNNER_TEMP}/ios-aot-harness/${HARNESS_ZIP}" "${FW_DIR}"
             test -f "${FW_DIR}/kompile-harness-ios-arm64.xcframework/Info.plist"
           fi
 
           if [[ "${HAS_GRAPH_AOT}" == "true" ]]; then
+            GRAPH_ZIP="kompile-graph-reasoning-local-${VERSION}-ios-arm64.xcframework.zip"
             (
               cd "${RUNNER_TEMP}/ios-aot-reasoning"
-              shasum -a 256 -c kompile-reasoning-ios-arm64.xcframework.zip.sha256
+              shasum -a 256 -c "${GRAPH_ZIP}.sha256"
             )
-            ditto -x -k "${RUNNER_TEMP}/ios-aot-reasoning/kompile-reasoning-ios-arm64.xcframework.zip" "${FW_DIR}"
+            ditto -x -k "${RUNNER_TEMP}/ios-aot-reasoning/${GRAPH_ZIP}" "${FW_DIR}"
             test -f "${FW_DIR}/kompile-reasoning-ios-arm64.xcframework/Info.plist"
           fi
 
@@ -585,7 +591,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload iOS Simulator XCTest bundle
-        if: always()
+        if: always() && (failure() || inputs.uploadTestReports != false)
         uses: actions/upload-artifact@v4
         with:
           name: ios-xctest-results-${{ inputs.targetProfile || 'ios-arm64-metal' }}

@@ -2588,11 +2588,14 @@ class GithubWorkflowParityTest(unittest.TestCase):
         )
         self.assertNotIn("matrix.os_id == 'macos'", release)
         self.assertIn(
-            "needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist, mobile-harness-aot]",
+            "needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist, mobile-harness-aot, mobile-android-app, mobile-ios-app]",
             release,
         )
         self.assertIn("uses: ./.github/workflows/build-mobile-harness-aot.yml", release)
+        self.assertIn("uses: ./.github/workflows/build-kompile-chat-local-android.yml", release)
+        self.assertIn("uses: ./.github/workflows/build-kompile-chat-local-ios.yml", release)
         self.assertIn("mobile-harness-android", release)
+        self.assertIn("mobile-apps", release)
         mobile_aot = (workflows / "build-mobile-harness-aot.yml").read_text(encoding="utf-8")
         self.assertIn("-Dkompile.mobile.harness.aot=true", mobile_aot)
         self.assertIn("kompile-cli-mobile-aot-${VERSION}-android-arm64.zip", mobile_aot)
@@ -3449,6 +3452,7 @@ esac
         self.assertEqual(
             {"version": "1.2.3", "native_variant": "cli-only",
              "build_desktop_native": "true", "build_mobile_android": "false",
+             "build_mobile_android_app": "false", "build_mobile_ios_app": "false",
              "java_distribution": "full",
              "java_platforms": "linux-arm64,windows-x86_64,macosx-arm64", "java_variants": ""},
             outputs,
@@ -3459,6 +3463,7 @@ esac
         self.assertEqual(
             {"version": "1.2.3", "native_variant": "cli-only",
              "build_desktop_native": "false", "build_mobile_android": "false",
+             "build_mobile_android_app": "false", "build_mobile_ios_app": "false",
              "java_distribution": "cli",
              "java_platforms": "linux-x86_64,windows-x86_64", "java_variants": ""},
             outputs,
@@ -3473,6 +3478,7 @@ esac
         self.assertEqual(
             {"version": "1.2.3", "native_variant": "cli-harness",
              "build_desktop_native": "true", "build_mobile_android": "false",
+             "build_mobile_android_app": "false", "build_mobile_ios_app": "false",
              "java_distribution": "cli-harness",
              "java_platforms": "any", "java_variants": ""},
             outputs,
@@ -3487,6 +3493,7 @@ esac
         self.assertEqual(
             {"version": "1.2.3", "native_variant": "cli-harness",
              "build_desktop_native": "false", "build_mobile_android": "false",
+             "build_mobile_android_app": "false", "build_mobile_ios_app": "false",
              "java_distribution": "cli-harness",
              "java_platforms": "any,linux-x86_64,macosx-arm64", "java_variants": ""},
             outputs,
@@ -3501,6 +3508,22 @@ esac
         self.assertEqual(
             {"version": "1.2.3", "native_variant": "cli-only",
              "build_desktop_native": "false", "build_mobile_android": "true",
+             "build_mobile_android_app": "false", "build_mobile_ios_app": "false",
+             "java_distribution": "",
+             "java_platforms": "", "java_variants": ""},
+            outputs,
+        )
+
+        # mobile-apps dispatches full-AOT Android and iOS mobile apps + AOT SDKs without duplicating mobile-harness-aot.
+        completed, outputs, count = plan(
+            INPUT_EXECUTION="native", INPUT_DISTRIBUTION="mobile-apps",
+            INPUT_PLATFORMS="", INPUT_PUBLISH="true",
+        )
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertEqual(
+            {"version": "1.2.3", "native_variant": "cli-only",
+             "build_desktop_native": "false", "build_mobile_android": "false",
+             "build_mobile_android_app": "true", "build_mobile_ios_app": "true",
              "java_distribution": "",
              "java_platforms": "", "java_variants": ""},
             outputs,
@@ -3515,11 +3538,12 @@ esac
                     INPUT_JAVA_VARIANTS=" linux-x86_64-avx2,\nmacosx-arm64-mps ",
                 )
                 self.assertEqual(0, completed.returncode, completed.stderr)
-                self.assertEqual(7, count)
+                self.assertEqual(9, count)
                 self.assertEqual(
                     {"version": "1.2.3", "native_variant": "cli-only",
                      "build_desktop_native": "false" if execution == "java" else "true",
                      "build_mobile_android": "false",
+                     "build_mobile_android_app": "false", "build_mobile_ios_app": "false",
                      "java_distribution": "",
                      "java_platforms": "", "java_variants": "linux-x86_64-avx2,macosx-arm64-mps"},
                     outputs,
@@ -3538,6 +3562,7 @@ esac
         self.assertEqual(
             {"version": "1.2.3", "native_variant": "cli-only",
              "build_desktop_native": "false", "build_mobile_android": "false",
+             "build_mobile_android_app": "false", "build_mobile_ios_app": "false",
              "java_distribution": "local-runtime",
              "java_platforms": "linux-x86_64,macosx-arm64", "java_variants": ""},
             outputs,
@@ -3568,6 +3593,11 @@ esac
             "build-native-linux-cuda.yml",
             "build-native-windows-cuda.yml",
             "build-mobile-harness-aot.yml",
+            "build-graph-reasoning-aot.yml",
+            "build-mobile-harness-ios-aot.yml",
+            "build-graph-reasoning-ios-aot.yml",
+            "build-kompile-chat-local-android.yml",
+            "build-kompile-chat-local-ios.yml",
         ):
             source = (
                 REPOSITORY / ".github" / "workflows" / name
