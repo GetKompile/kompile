@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(KompileHarness)
+import KompileHarness
+#endif
 
 /// Thread-affine executor that keeps every GraalVM `kmh_*` call pinned to one OS thread.
 /// Graal isolate handles (`graal_isolatethread_t*`) cannot move between GCD worker threads.
@@ -275,9 +278,10 @@ final class KompileHarnessRuntime: ObservableObject {
         }
         guard let created = kmh_create_isolate() else { return nil }
         threadHandle = created
+        let abi = kmh_abi_version(created)
         let rc = kmh_init(created, userHomePath, workDirPath, nil)
         DispatchQueue.main.async {
-            self.abiVersion = kmh_abi_version(created)
+            self.abiVersion = abi
             self.isInitialized = (rc == 0)
         }
         return created

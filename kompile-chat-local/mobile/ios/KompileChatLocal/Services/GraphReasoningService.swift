@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(KompileReasoning)
+import KompileReasoning
+#endif
 
 /// Wraps the kompile_reasoning C library (kgr_* ABI).
 ///
@@ -23,8 +26,8 @@ final class GraphReasoningService: ObservableObject {
 
     // MARK: - Private C-bridge state
 
-    /// All kgr_* calls must run on this queue.
-    private let kgrQueue = DispatchQueue(label: "ai.kompile.chat.local.kgr", qos: .userInitiated)
+    /// All kgr_* calls must run on one thread-affine OS thread.
+    private let kgrQueue = KompileHarnessAffineExecutor(name: "ai.kompile.chat.local.kgr")
 
     #if canImport(KompileReasoning)
     /// Thread handle — valid after a successful kgr_create_isolate().
@@ -45,6 +48,7 @@ final class GraphReasoningService: ObservableObject {
 
     deinit {
         tearDown()
+        kgrQueue.stop()
     }
 
     // MARK: - Lifecycle

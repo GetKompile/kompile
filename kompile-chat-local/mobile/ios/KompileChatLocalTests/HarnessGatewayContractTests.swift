@@ -1,15 +1,48 @@
 import XCTest
 @testable import KompileChatLocal
+#if canImport(KompileHarness)
+import KompileHarness
+#endif
+#if canImport(KompileReasoning)
+import KompileReasoning
+#endif
 
 final class HarnessGatewayContractTests: XCTestCase {
 
-    func testUnlinkedRuntimeDegradesGracefullyWithoutCrashing() async {
+    func testHarnessRuntimeContract() async {
         let runtime = KompileHarnessRuntime()
         let response = await runtime.call(method: "config.get", paramsJson: "{}")
         let decoded = KompileHarnessGateway.decodeJsonObject(response)
+        #if canImport(KompileHarness)
+        XCTAssertEqual(decoded["ok"] as? Bool, true, "Expected live embedded GraalVM AOT harness response, got: \(response)")
+        let capsRaw = await runtime.call(method: "harness.capabilities", paramsJson: "{}")
+        let capsDecoded = KompileHarnessGateway.decodeJsonObject(capsRaw)
+        XCTAssertEqual(capsDecoded["ok"] as? Bool, true, "Expected live harness.capabilities response, got: \(capsRaw)")
+        runtime.shutdown()
+        #else
         XCTAssertEqual(decoded["ok"] as? Bool, false)
         XCTAssertNotNil(decoded["error"] as? String)
+        #endif
     }
+
+    #if canImport(KompileReasoning)
+    func testLinkedGraphReasoningIsolateReturnsToolCatalog() {
+        guard let thread = kgr_create_isolate() else {
+            XCTFail("kgr_create_isolate() returned NULL")
+            return
+        }
+        defer { _ = kgr_tear_down_isolate(thread) }
+        XCTAssertEqual(kgr_abi_version(thread), KGR_ABI_VERSION)
+        guard let rawTools = kgr_tools(thread) else {
+            XCTFail("kgr_tools() returned NULL")
+            return
+        }
+        let toolsJson = String(cString: rawTools)
+        kgr_free(thread, rawTools)
+        XCTAssertFalse(toolsJson.isEmpty)
+        XCTAssertTrue(toolsJson.contains("graph_reasoning_query"), "Expected graph_reasoning_query in tool catalog: \(toolsJson)")
+    }
+    #endif
 
     @MainActor
     func testViewModelSlashCommandsAndFailClosedHostControl() async {

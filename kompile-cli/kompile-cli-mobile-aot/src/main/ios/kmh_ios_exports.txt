@@ -1,0 +1,14 @@
+_kmh_abi_version
+_kmh_attach_thread
+_kmh_call
+_kmh_chat_cancel
+_kmh_chat_poll
+_kmh_chat_start
+_kmh_chat_tool_result
+_kmh_create_isolate
+_kmh_detach_thread
+_kmh_free
+_kmh_init
+_kmh_last_error
+_kmh_shutdown
+_kmh_tear_down_isolate

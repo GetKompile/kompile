@@ -45,6 +45,16 @@ on:
         required: false
         default: true
         type: boolean
+      embedMobileHarnessAot:
+        description: "Build and embed kompile-harness-ios-arm64.xcframework via stock GraalVM 21 AOT"
+        required: false
+        default: true
+        type: boolean
+      embedGraphReasoningAot:
+        description: "Build and embed kompile-reasoning-ios-arm64.xcframework via stock GraalVM 21 AOT"
+        required: false
+        default: true
+        type: boolean
       sdxXcframeworkUrl:
         description: "Optional HTTPS URL to verified sdx-llm-ios.xcframework.zip"
         required: false
@@ -108,6 +118,16 @@ on:
         required: false
         default: true
         type: boolean
+      embedMobileHarnessAot:
+        description: "Build and embed kompile-harness-ios-arm64.xcframework via stock GraalVM 21 AOT"
+        required: false
+        default: true
+        type: boolean
+      embedGraphReasoningAot:
+        description: "Build and embed kompile-reasoning-ios-arm64.xcframework via stock GraalVM 21 AOT"
+        required: false
+        default: true
+        type: boolean
       sdxXcframeworkUrl:
         description: "Optional HTTPS URL to verified sdx-llm-ios.xcframework.zip"
         required: false
@@ -147,6 +167,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Plan iOS build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      embed_harness_aot: ${{ steps.plan.outputs.embed_harness_aot }}
+      embed_graph_aot: ${{ steps.plan.outputs.embed_graph_aot }}
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Compute iOS build parameters
+        id: plan
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version || '0.1.0-dev' }}
+          INPUT_EMBED_HARNESS: ${{ inputs.embedMobileHarnessAot }}
+          INPUT_EMBED_GRAPH: ${{ inputs.embedGraphReasoningAot }}
+          HAS_HARNESS_URL: ${{ inputs.harnessXcframeworkUrl != '' }}
+          HAS_GRAPH_URL: ${{ inputs.reasoningXcframeworkUrl != '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          version = os.environ["INPUT_VERSION"].strip() or "0.1.0-dev"
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version):
+              sys.exit(f"Invalid version: {version}")
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          has_harness_url = os.environ["HAS_HARNESS_URL"].strip().lower() == "true"
+          has_graph_url = os.environ["HAS_GRAPH_URL"].strip().lower() == "true"
+
+          if event_name in {"workflow_dispatch", "workflow_call"}:
+              embed_harness = (os.environ["INPUT_EMBED_HARNESS"].strip().lower() == "true") and not has_harness_url
+              embed_graph = (os.environ["INPUT_EMBED_GRAPH"].strip().lower() == "true") and not has_graph_url
+          else:
+              is_main_push = (event_name == "push" and ref_name == "refs/heads/main")
+              embed_harness = is_main_push and not has_harness_url
+              embed_graph = is_main_push and not has_graph_url
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"embed_harness_aot={'true' if embed_harness else 'false'}\n")
+              fh.write(f"embed_graph_aot={'true' if embed_graph else 'false'}\n")
+          PY
+
   ios-contract-checks:
     name: iOS C11/C++17 header & offline contract check
     runs-on: ubuntu-24.04
@@ -183,9 +257,31 @@ jobs:
             -DSDX_CANONICAL_HEADER="${GITHUB_WORKSPACE}/deeplearning4j/nd4j/sdx-aot/include/sdx_llm_c.h" \
             -P "${GITHUB_WORKSPACE}/kompile/kompile-chat-local/mobile/ios/cmake/tests/IosOfflineContractTest.cmake"
 
+  mobile-harness-ios-aot:
+    name: Build iOS arm64 + Simulator AOT harness XCFramework
+    needs: [plan, ios-contract-checks]
+    if: needs.plan.outputs.embed_harness_aot == 'true'
+    uses: ./.github/workflows/build-mobile-harness-ios-aot.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+
+  graph-reasoning-ios-aot:
+    name: Build iOS arm64 + Simulator AOT graph reasoning XCFramework
+    needs: [plan, ios-contract-checks]
+    if: needs.plan.outputs.embed_graph_aot == 'true'
+    uses: ./.github/workflows/build-graph-reasoning-ios-aot.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+
   build-and-test-ios:
     name: iOS XcodeGen, XCTest & Archive (${{ inputs.targetProfile || 'ios-arm64-metal' }})
-    needs: ios-contract-checks
+    needs: [plan, ios-contract-checks, mobile-harness-ios-aot, graph-reasoning-ios-aot]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.ios-contract-checks.result == 'success' &&
+      (needs.mobile-harness-ios-aot.result == 'success' || needs.mobile-harness-ios-aot.result == 'skipped') &&
+      (needs.graph-reasoning-ios-aot.result == 'success' || needs.graph-reasoning-ios-aot.result == 'skipped')
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -211,7 +307,21 @@ jobs:
           fi
           xcodegen --version
 
-      - name: Stage optional XCFrameworks into mobile/ios/Frameworks
+      - name: Download built iOS mobile harness AOT XCFramework
+        if: needs.mobile-harness-ios-aot.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: kompile-harness-ios-arm64-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/ios-aot-harness
+
+      - name: Download built iOS graph reasoning AOT XCFramework
+        if: needs.graph-reasoning-ios-aot.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: kompile-reasoning-ios-arm64-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/ios-aot-reasoning
+
+      - name: Stage XCFrameworks into mobile/ios/Frameworks
         shell: bash
         env:
           SDX_URL: ${{ inputs.sdxXcframeworkUrl || '' }}
@@ -220,6 +330,8 @@ jobs:
           KGR_SHA: ${{ inputs.reasoningXcframeworkSha256 || '' }}
           KMH_URL: ${{ inputs.harnessXcframeworkUrl || '' }}
           KMH_SHA: ${{ inputs.harnessXcframeworkSha256 || '' }}
+          HAS_HARNESS_AOT: ${{ needs.mobile-harness-ios-aot.result == 'success' }}
+          HAS_GRAPH_AOT: ${{ needs.graph-reasoning-ios-aot.result == 'success' }}
         run: |
           set -euo pipefail
           FW_DIR="kompile-chat-local/mobile/ios/Frameworks"
@@ -238,8 +350,26 @@ jobs:
             if [[ -n "${sha}" ]]; then
               echo "${sha}  ${zip_path}" | shasum -a 256 -c -
             fi
-            unzip -oq "${zip_path}" -d "${FW_DIR}"
+            ditto -x -k "${zip_path}" "${FW_DIR}"
           }
+
+          if [[ "${HAS_HARNESS_AOT}" == "true" ]]; then
+            (
+              cd "${RUNNER_TEMP}/ios-aot-harness"
+              shasum -a 256 -c kompile-harness-ios-arm64.xcframework.zip.sha256
+            )
+            ditto -x -k "${RUNNER_TEMP}/ios-aot-harness/kompile-harness-ios-arm64.xcframework.zip" "${FW_DIR}"
+            test -f "${FW_DIR}/kompile-harness-ios-arm64.xcframework/Info.plist"
+          fi
+
+          if [[ "${HAS_GRAPH_AOT}" == "true" ]]; then
+            (
+              cd "${RUNNER_TEMP}/ios-aot-reasoning"
+              shasum -a 256 -c kompile-reasoning-ios-arm64.xcframework.zip.sha256
+            )
+            ditto -x -k "${RUNNER_TEMP}/ios-aot-reasoning/kompile-reasoning-ios-arm64.xcframework.zip" "${FW_DIR}"
+            test -f "${FW_DIR}/kompile-reasoning-ios-arm64.xcframework/Info.plist"
+          fi
 
           fetch_framework "${SDX_URL}" "${SDX_SHA}" "sdx-llm-ios"
           fetch_framework "${KGR_URL}" "${KGR_SHA}" "kompile-reasoning-ios-arm64"
@@ -266,8 +396,19 @@ jobs:
           if anchor not in text:
               raise SystemExit("Could not locate optional xcframeworks anchor in project.yml")
           text = text.replace(anchor, "\n".join(deps_block) + "\n\n" + anchor, 1)
+
+          test_anchor = "      - target: KompileChatLocal"
+          if test_anchor not in text:
+              raise SystemExit("Could not locate test target dependency anchor in project.yml")
+          test_deps = [test_anchor]
+          for name in xcframeworks:
+              test_deps.append(f"      - framework: Frameworks/{name}")
+              test_deps.append("        embed: false")
+              test_deps.append("        link: true")
+          text = text.replace(test_anchor, "\n".join(test_deps), 1)
+
           spec_path.write_text(text, encoding="utf-8")
-          print(f"Wired XCFrameworks into project.yml: {xcframeworks}")
+          print(f"Wired XCFrameworks into project.yml (app + tests): {xcframeworks}")
           PY
 
       - name: Generate Xcode project via XcodeGen
@@ -399,6 +540,16 @@ jobs:
               SDX_TARGET_PROFILE="${TARGET_PROFILE}" \
               CODE_SIGNING_ALLOWED=NO
             SIGN_LABEL="unsigned"
+          fi
+
+          APP_FW_DIR="${ARCHIVE_PATH}/Products/Applications/KompileChatLocal.app/Frameworks"
+          if [[ -d "Frameworks/kompile-harness-ios-arm64.xcframework" ]]; then
+            test -s "${APP_FW_DIR}/KompileHarness.framework/KompileHarness"
+            echo "Verified embedded KompileHarness.framework inside .xcarchive"
+          fi
+          if [[ -d "Frameworks/kompile-reasoning-ios-arm64.xcframework" ]]; then
+            test -s "${APP_FW_DIR}/KompileReasoning.framework/KompileReasoning"
+            echo "Verified embedded KompileReasoning.framework inside .xcarchive"
           fi
 
           ZIP_NAME="kompile-chat-local-${VERSION}-ios-${TARGET_PROFILE}-${CONFIGURATION}-${SIGN_LABEL}.xcarchive.zip"

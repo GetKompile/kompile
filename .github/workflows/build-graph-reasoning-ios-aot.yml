@@ -1,0 +1,178 @@
+name: Build Graph Reasoning iOS AOT SDK
+
+# Builds the dual-slice iOS arm64 + iOS Simulator arm64 dynamic XCFramework
+# (kompile-reasoning-ios-arm64.xcframework) from kompile-graph-reasoning-local using stock
+# Oracle GraalVM 21.0.10 Native Image + Xcode on Apple Silicon macOS (zero Gluon).
+#
+# Artifact naming:
+#   kompile-reasoning-ios-arm64.xcframework.zip
+#   kompile-reasoning-ios-arm64.xcframework.zip.sha256
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Release version (without leading v), e.g. 0.1.0'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to stamp into the iOS XCFramework archive (without leading v)'
+        required: true
+        default: '0.1.0-dev'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  GRAALVM_IOS_JAVA_VERSION: '21.0.10'
+  DL4J_MAVEN_REPOSITORY_URL: ${{ vars.DL4J_MAVEN_REPOSITORY_URL || 'https://central.sonatype.com/repository/maven-snapshots/' }}
+  MAVEN_CENTRAL_MIRROR_URL: https://maven-central.storage-download.googleapis.com/maven2
+
+jobs:
+  build-ios-arm64:
+    name: build graph-reasoning-aot (ios-arm64 + sim)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Oracle GraalVM ${{ env.GRAALVM_IOS_JAVA_VERSION }}
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: ${{ env.GRAALVM_IOS_JAVA_VERSION }}
+          distribution: 'graalvm'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          native-image-job-reports: 'true'
+          cache: 'maven'
+
+      - name: Drop snapshots and Kompile artifacts from the restored Maven cache
+        uses: ./.github/actions/prune-maven-cache
+
+      - name: Configure Maven Central GCS mirror and DL4J snapshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2/repository"
+          find "$HOME/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete || true
+          cat > "$HOME/.m2/settings.xml" <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>${MAVEN_CENTRAL_MIRROR_URL}</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+            <profiles>
+              <profile>
+                <id>dl4j-snapshots</id>
+                <repositories>
+                  <repository>
+                    <id>central-snapshots</id>
+                    <url>${DL4J_MAVEN_REPOSITORY_URL}</url>
+                    <releases><enabled>false</enabled></releases>
+                    <snapshots><enabled>true</enabled></snapshots>
+                  </repository>
+                </repositories>
+              </profile>
+            </profiles>
+            <activeProfiles>
+              <activeProfile>dl4j-snapshots</activeProfile>
+            </activeProfiles>
+          </settings>
+          EOF
+
+      - name: Validate version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "ERROR: Invalid release version: ${INPUT_VERSION}" >&2
+            exit 2
+          fi
+          SHORT_VER="$(echo "${INPUT_VERSION}" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+          if [[ ! "${SHORT_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            SHORT_VER="0.1.0"
+          fi
+          echo "version=${INPUT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "short_version=${SHORT_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install graph reasoning pure-Java reactor dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn -B -ntp install \
+            -pl kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local \
+            -am \
+            -DskipTests \
+            -Dkompile.skip.native=true \
+            -Dnd4j.backend=nd4j-native \
+            -Dkompile.backend=cpu \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
+
+      - name: Build and verify iOS arm64 + Simulator AOT graph reasoning XCFramework
+        shell: bash
+        env:
+          GRAALVM_HOME: ${{ env.JAVA_HOME }}
+          MAVEN_BIN: mvn
+          SDX_NATIVE_IMAGE_MAX_HEAP: '5g'
+          SHORT_VERSION: ${{ steps.ver.outputs.short_version }}
+        run: |
+          set -euo pipefail
+          uname -a
+          xcodebuild -version
+          java -version
+          native-image --version
+          bash kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/build-ios-xcframework.sh \
+            --graalvm-home "${GRAALVM_HOME}" \
+            --maven mvn \
+            --jobs 2 \
+            --min-ios 16.0 \
+            --short-version "${SHORT_VERSION}"
+
+      - name: Archive XCFramework and SHA-256 checksum
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          XC_DIR="kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/target/ios-aot/kompile-reasoning-ios-arm64.xcframework"
+          test -f "${XC_DIR}/Info.plist"
+          STAGE_DIR="graph-reasoning-ios-release"
+          mkdir -p "${STAGE_DIR}"
+          ARCHIVE_NAME="kompile-reasoning-ios-arm64.xcframework.zip"
+          ditto -c -k --sequesterRsrc --keepParent "${XC_DIR}" "${STAGE_DIR}/${ARCHIVE_NAME}"
+          (
+            cd "${STAGE_DIR}"
+            shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
+            shasum -a 256 -c "${ARCHIVE_NAME}.sha256"
+            ls -lh "${ARCHIVE_NAME}" "${ARCHIVE_NAME}.sha256"
+          )
+          echo "archive=${ARCHIVE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload iOS arm64 graph reasoning XCFramework artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kompile-reasoning-ios-arm64-${{ steps.ver.outputs.version }}
+          path: |
+            graph-reasoning-ios-release/${{ steps.stage.outputs.archive }}
+            graph-reasoning-ios-release/${{ steps.stage.outputs.archive }}.sha256
+          if-no-files-found: error
+
+      - name: Drop snapshots and Kompile artifacts before saving Maven cache
+        if: always() && steps.checkout.outcome == 'success'
+        uses: ./.github/actions/prune-maven-cache
