@@ -2316,7 +2316,6 @@ public class KompileModelManager {
                 for (int redirect = 0; redirect <= 8; redirect++) {
                     var requestBuilder = HttpRequest.newBuilder()
                             .uri(currentUri)
-                            .timeout(Duration.ofMinutes(30))
                             .header("User-Agent", "Kompile-ModelManager/1.0")
                             .GET();
                     if (hfToken != null && !hfToken.isBlank()

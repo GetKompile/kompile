@@ -82,8 +82,8 @@ public class HarnessSourcesWebService {
             "agent-cli", "app-cli", "model-cli", "component-cli", "remote-cli",
             "chat", "chat-harness", "serving", "runtime", "harness", "cli-all", "all");
     private static final int DEFAULT_TIMEOUT_SECONDS = 30;
-    private static final int ARTIFACT_TRANSFER_TIMEOUT_SECONDS = 600;
-    private static final int MODEL_DOWNLOAD_TIMEOUT_SECONDS = 7200;
+    /** {@code <= 0} disables wall-clock killing for long-running model downloads, starts, and artifact transfers. */
+    private static final int NO_TIMEOUT_SECONDS = 0;
     private static final long COMPLETED_DOWNLOAD_RETENTION_MS = 15 * 60_000L;
     private static final long READ_CACHE_TTL_MS = 8_000L;
     private static final int MAX_READ_CACHE_ENTRIES = 64;
@@ -495,7 +495,7 @@ public class HarnessSourcesWebService {
             args.add("--yes");
         }
         args.add("--json");
-        return runJson(args, apply ? ARTIFACT_TRANSFER_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
+        return runJson(args, apply ? NO_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
     }
 
     public ObjectNode listPeers() throws IOException {
@@ -624,7 +624,7 @@ public class HarnessSourcesWebService {
             args.add(cleanValue(quant, "quant"));
         }
         args.add("--json");
-        return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+        return runJson(args, NO_TIMEOUT_SECONDS);
     }
 
     /**
@@ -805,15 +805,7 @@ public class HarnessSourcesWebService {
                     }
                 }
             }
-            boolean finished = proc.waitFor(MODEL_DOWNLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            if (!finished) {
-                terminateProcessTree(proc);
-                if (!"cancelled".equals(job.status)) {
-                    job.markFailed("Model download timed out after " + MODEL_DOWNLOAD_TIMEOUT_SECONDS + "s");
-                    job.broadcast();
-                }
-                return;
-            }
+            proc.waitFor();
             tErr.join(2000);
             if ("cancelled".equals(job.status)) {
                 return;
@@ -1115,7 +1107,7 @@ public class HarnessSourcesWebService {
             args.add(Integer.toString(prefillChunkSize));
         }
         args.add("--json");
-        return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+        return runJson(args, NO_TIMEOUT_SECONDS);
     }
 
     public ObjectNode getLocalModelRuntimeConfig(String modelId) throws IOException {
@@ -1442,7 +1434,7 @@ public class HarnessSourcesWebService {
             args.add(cleanValue(modelId, "modelId"));
         }
         args.add("--json");
-        return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+        return runJson(args, NO_TIMEOUT_SECONDS);
     }
 
     public ObjectNode removeLocalModel(String modelId) throws IOException {
@@ -1500,7 +1492,7 @@ public class HarnessSourcesWebService {
             args.add("--apply");
             args.add("--yes");
         }
-        return runJson(args, apply ? ARTIFACT_TRANSFER_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
+        return runJson(args, apply ? NO_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
     }
 
     public ObjectNode removePeer(String name) throws IOException {
@@ -1893,7 +1885,8 @@ public class HarnessSourcesWebService {
 
     private ObjectNode runJson(List<String> args, int timeoutSeconds) throws IOException {
         // Any direct non-cached call (add/remove/sync/pull/push/listener control) clears the read cache.
-        ObjectNode out = runJsonInternal(scoped(args), timeoutSeconds, timeoutSeconds <= DEFAULT_TIMEOUT_SECONDS);
+        boolean allowWorker = timeoutSeconds > 0 && timeoutSeconds <= DEFAULT_TIMEOUT_SECONDS;
+        ObjectNode out = runJsonInternal(scoped(args), timeoutSeconds, allowWorker);
         readCache.clear();
         return out;
     }
@@ -1979,9 +1972,13 @@ public class HarnessSourcesWebService {
         Thread tOut = readStream(proc.getInputStream(), out);
         Thread tErr = readStream(proc.getErrorStream(), err);
         try {
-            if (!proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-                proc.destroyForcibly();
-                throw new IOException("Kompile CLI timed out after " + timeoutSeconds + "s");
+            if (timeoutSeconds > 0) {
+                if (!proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly();
+                    throw new IOException("Kompile CLI timed out after " + timeoutSeconds + "s");
+                }
+            } else {
+                proc.waitFor();
             }
             tOut.join(2000);
             tErr.join(2000);

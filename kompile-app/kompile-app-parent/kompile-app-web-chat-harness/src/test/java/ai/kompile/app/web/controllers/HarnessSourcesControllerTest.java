@@ -363,9 +363,11 @@ class HarnessSourcesControllerTest {
     @Test
     void localModelsAndPeerModelsEndpointsForwardCliArgsAndValidateInputs() {
         List<List<String>> captured = new ArrayList<>();
+        List<Integer> timeouts = new ArrayList<>();
         HarnessSourcesWebService service = new HarnessSourcesWebService(
                 (args, timeout) -> {
                     captured.add(List.copyOf(args));
+                    timeouts.add(timeout);
                     return new HarnessSourcesWebService.CommandOutcome(0, "{\"ok\":true,\"count\":1}", "");
                 },
                 temp);
@@ -385,12 +387,14 @@ class HarnessSourcesControllerTest {
                 .path("ok").asBoolean());
         assertEquals(List.of("local-models", "download", "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "--revision", "main", "--json"),
                 captured.get(3));
+        assertEquals(0, timeouts.get(3), "downloadLocalModel must not impose an arbitrary wall-clock timeout");
 
         assertTrue(controller.startLocalModel(
                 new HarnessSourcesController.LocalModelStartRequest("Qwen/Qwen2.5-0.5B-Instruct-GGUF", 8092, false))
                 .path("ok").asBoolean());
         assertEquals(List.of("local-models", "start", "Qwen/Qwen2.5-0.5B-Instruct-GGUF", "--port", "8092", "--json"),
                 captured.get(4));
+        assertEquals(0, timeouts.get(4), "startLocalModel must not impose an arbitrary 600s timeout");
 
         assertTrue(controller.stopLocalModel(
                 new HarnessSourcesController.LocalModelActionRequest("Qwen/Qwen2.5-0.5B-Instruct-GGUF"))

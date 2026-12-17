@@ -382,7 +382,6 @@ public final class HuggingFaceModelSearch {
                     + URLEncoder.encode(rev, StandardCharsets.UTF_8) + "/" + encodePathSegments(file.path());
             HttpRequest.Builder fileReq = HttpRequest.newBuilder(URI.create(fileUrl))
                     .header("User-Agent", "kompile-cli")
-                    .timeout(Duration.ofMinutes(30))
                     .GET();
             if (token != null && !token.isBlank()) {
                 fileReq.header("Authorization", "Bearer " + token.trim());
