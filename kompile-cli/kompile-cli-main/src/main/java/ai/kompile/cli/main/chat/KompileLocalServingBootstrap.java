@@ -500,13 +500,19 @@ public final class KompileLocalServingBootstrap {
         if (weightDtype != null && !weightDtype.isBlank()) {
             command.add("--weight-dtype=" + weightDtype.trim());
         }
+        String conversionBackend = stringOption(runtimeOptions, "conversionBackend", "cpu");
         // Conversion backend: cpu by default (conversion is I/O + dequantize work; GPU
         // context init adds startup cost and nondeterminism under host memory pressure).
         // MCP override via runtimeOptions.conversionBackend = cpu | gpu | auto.
-        command.add("--backend=" + stringOption(runtimeOptions, "conversionBackend", "cpu"));
+        command.add("--backend=" + conversionBackend);
 
         Process process = null;
+        String convertRunId = UUID.randomUUID().toString();
         String watchdogId = null;
+        SubprocessLogWriter logWriter = null;
+        Path convertLogPath = null;
+        String finalState = "FAILED";
+        String finalError = null;
         try {
             ProcessBuilder builder = new ProcessBuilder(command);
             builder.redirectErrorStream(true);
@@ -516,16 +522,40 @@ public final class KompileLocalServingBootstrap {
                 builder.environment().putAll(environment);
             }
             process = builder.start();
-            watchdogId = "model-convert-" + UUID.randomUUID();
+            watchdogId = "model-convert-" + convertRunId;
             LocalSubprocessWatchdog.get().register(
                     watchdogId, process, "model-convert",
                     "one-shot model staging for " + gguf.getFileName());
+            try {
+                logWriter = new SubprocessLogWriter("model-convert", convertRunId);
+                logWriter.putMetadata("processType", "model-convert");
+                logWriter.putMetadata("modelId", modelId);
+                logWriter.putMetadata("sourceFile", gguf.toAbsolutePath().normalize().toString());
+                logWriter.putMetadata("outputFile", outputSdz.toAbsolutePath().normalize().toString());
+                logWriter.putMetadata("conversionBackend", conversionBackend);
+                logWriter.putMetadata("streamMode", "COMBINED");
+                logWriter.writeStart(new SubprocessLogWriter.SubprocessRunContext(
+                        modelId, command, stringOption(runtimeOptions, "projectRoot", null),
+                        process.pid(), firstNonBlank(property(properties, HEAP_PROPERTY), "8g")));
+                convertLogPath = logWriter.getLogFile().toPath();
+                System.err.println("  Conversion log: " + convertLogPath);
+            } catch (IOException ignored) {
+                // Best-effort logging: never fail conversion if the log file cannot be opened.
+                logWriter = null;
+            }
             List<String> tail = new ArrayList<>();
             long lastEmitMs = conversionStartMs;
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
+                    if (logWriter != null) {
+                        try {
+                            logWriter.writeLine(AgentLogRecord.Stream.STDOUT, line);
+                        } catch (IOException ignored) {
+                            // Continue draining so a logging failure cannot block the converter.
+                        }
+                    }
                     tail.add(line);
                     if (tail.size() > 40) tail.remove(0);
                     long now = System.currentTimeMillis();
@@ -541,20 +571,32 @@ public final class KompileLocalServingBootstrap {
                     }
                 }
             }
+            String logHint = convertLogPath == null ? "" : " (log: " + convertLogPath + ")";
             if (!process.waitFor(120, TimeUnit.MINUTES)) {
                 process.destroyForcibly();
-                throw new BootstrapException("GGUF staging conversion timed out", null);
+                finalState = "TIMED_OUT";
+                finalError = "GGUF staging conversion timed out" + logHint;
+                throw new BootstrapException(finalError, null);
             }
             if (process.exitValue() != 0 || !Files.isRegularFile(outputSdz)) {
-                throw new BootstrapException(
-                        "GGUF staging conversion failed (exit " + process.exitValue()
-                                + "): " + String.join("\n", tail), null);
+                finalState = "FAILED";
+                finalError = "GGUF staging conversion failed (exit " + process.exitValue()
+                        + ")" + logHint + ": " + String.join("\n", tail);
+                throw new BootstrapException(finalError, null);
             }
+            finalState = "COMPLETED";
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new BootstrapException("GGUF staging conversion interrupted", e);
+            finalState = "INTERRUPTED";
+            finalError = "GGUF staging conversion interrupted"
+                    + (convertLogPath == null ? "" : " (log: " + convertLogPath + ")");
+            throw new BootstrapException(finalError, e);
         } catch (IOException e) {
-            throw new BootstrapException("GGUF staging conversion failed: " + e.getMessage(), e);
+            finalState = "FAILED";
+            finalError = "GGUF staging conversion failed"
+                    + (convertLogPath == null ? "" : " (log: " + convertLogPath + ")")
+                    + ": " + e.getMessage();
+            throw new BootstrapException(finalError, e);
         } finally {
             if (watchdogId != null) {
                 LocalSubprocessWatchdog.get().deregister(watchdogId);
@@ -562,6 +604,7 @@ public final class KompileLocalServingBootstrap {
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();
             }
+            endLog(logWriter, process, finalState, finalError);
         }
     }
 

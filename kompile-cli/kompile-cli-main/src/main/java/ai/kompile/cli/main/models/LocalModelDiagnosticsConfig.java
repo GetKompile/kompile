@@ -393,6 +393,17 @@ public record LocalModelDiagnosticsConfig(
             }
         }
 
+        // 2b. Newest inline model-conversion subprocess log (GGUF/ONNX/SafeTensors -> SDZ).
+        Path nestedConvertLog = findNewestFile(subRoot.resolve("model-convert"), null, ".log");
+        Path flatConvertLog = findNewestFile(subRoot, "model-convert-", ".log");
+        Path convertLog = pickNewer(nestedConvertLog, flatConvertLog);
+        if (convertLog != null) {
+            String logId = scopedLogId(convertLog, normHome);
+            if (!logId.isBlank()) {
+                logs.add(toLogRef("Model conversion (" + convertLog.getFileName() + ")", logId, convertLog));
+            }
+        }
+
         // 3. Newest top-level chat/web harness log under ~/.kompile/logs/ (exclude unrelated
         //    companion logs such as contextual-intelligence-launch.log or coding-tools-launch.log).
         Path runtimeLog = findNewestHarnessLog(normHome.resolve("logs"));

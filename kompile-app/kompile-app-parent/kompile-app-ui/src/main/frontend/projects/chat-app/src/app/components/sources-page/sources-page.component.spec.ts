@@ -731,4 +731,55 @@ describe('SourcesPageComponent', () => {
     expect(details).toBeTruthy();
     expect(details?.open).toBeTrue();
   });
+
+  it('surfaces ok=false local-model start and restart failures as errors instead of success toasts', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    const notifySpy = spyOn<any>(component, 'notify');
+
+    component.startLocalModel('qwen3.8-flash-next');
+    const startReq = http.expectOne('/api/agents/chat/sources/local-models/start');
+    expect(startReq.request.method).toBe('POST');
+    startReq.flush({
+      ok: false,
+      error: 'GGUF staging conversion failed (exit 1) (log: /home/test/.kompile/logs/subprocesses/model-convert/run1.log)'
+    });
+
+    // Failure still refreshes real server status + recent logs (including model-convert log)
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({ ok: true, runningServers: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: '', dspDiagnosticsLevel: 'full', opTiming: false,
+        tritonVerbose: false, debug: false, verbose: false, javacppLoggerDebug: false
+      },
+      recentLogs: [{
+        label: 'Model conversion (run1.log)',
+        logId: 'subprocess:model-convert/run1.log',
+        path: '/home/test/.kompile/logs/subprocesses/model-convert/run1.log'
+      }]
+    });
+
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(component.error).toContain('GGUF staging conversion failed');
+    expect(component.localDiagRecentLogs[0]?.logId).toBe('subprocess:model-convert/run1.log');
+
+    component.restartLocalModels('qwen3.8-flash-next');
+    const restartReq = http.expectOne('/api/agents/chat/sources/local-models/restart');
+    restartReq.flush({ ok: false, error: 'Restart failed during conversion' });
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({ ok: true, runningServers: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: '', dspDiagnosticsLevel: 'full', opTiming: false,
+        tritonVerbose: false, debug: false, verbose: false, javacppLoggerDebug: false
+      },
+      recentLogs: []
+    });
+
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(component.error).toBe('Restart failed during conversion');
+  });
 });

@@ -1384,6 +1384,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localDiagSaving = false))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, 'Could not update ND4J/DSP diagnostics.')) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.applyLocalDiagnosticsResponse(res);
           this.notify(res.message || (reset ? 'Reset ND4J/DSP diagnostics to Off' : 'Saved ND4J/DSP diagnostics'));
           this.refreshLocalModels(true);
@@ -1410,7 +1414,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       return model.logId.trim();
     }
     if (model?.serving) {
-      const servingRef = this.localDiagRecentLogs.find(ref => ref.logId?.startsWith('subprocess:'));
+      const servingRef = this.localDiagRecentLogs.find(ref =>
+        ref.logId?.startsWith('subprocess:model-serving')
+      ) || this.localDiagRecentLogs.find(ref => ref.logId?.startsWith('subprocess:'));
       if (servingRef?.logId) {
         return servingRef.logId;
       }
@@ -1462,10 +1468,17 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localModelBusyId = ''))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, `Could not start model '${modelId}'.`)) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || `Started local model ${modelId}`);
           this.refreshLocalModels(true);
         },
-        error: err => this.error = this.errMsg(err, `Could not start model '${modelId}'.`)
+        error: err => {
+          this.error = this.errMsg(err, `Could not start model '${modelId}'.`);
+          this.refreshLocalModels(true);
+        }
       });
   }
 
@@ -1530,6 +1543,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localRuntimeSaving = false))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, 'Could not update local runtime sizing.')) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || 'Updated local runtime sizing');
           this.refreshLocalModels(true);
         },
@@ -1567,6 +1584,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localAdaptersBusy = false))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, `Could not load LoRA adapter '${adapterId}'.`)) {
+            this.refreshLocalAdapters(true);
+            return;
+          }
           this.notify(res.message || `Loaded LoRA adapter '${adapterId}'`);
           this.localAdapterIdInput = '';
           this.localAdapterPathInput = '';
@@ -1587,6 +1608,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localAdaptersBusy = false))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, `Could not unload LoRA adapter '${adapterId}'.`)) {
+            this.refreshLocalAdapters(true);
+            return;
+          }
           this.notify(res.message || `Unloaded LoRA adapter '${adapterId}'`);
           this.refreshLocalAdapters(true);
         },
@@ -1607,6 +1632,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localModelBusyId = ''))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, `Could not stop model '${modelId}'.`)) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || `Stopped local model ${modelId}`);
           this.refreshLocalModels(true);
         },
@@ -1639,12 +1668,21 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localModelBusyId = ''))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, modelId
+            ? `Could not restart model '${modelId}'.`
+            : 'Could not restart running local model server(s).')) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || (modelId ? `Restarted local model ${modelId}` : 'Restarted running local model server(s)'));
           this.refreshLocalModels(true);
         },
-        error: err => this.error = this.errMsg(err, modelId
-          ? `Could not restart model '${modelId}'.`
-          : 'Could not restart running local model server(s).')
+        error: err => {
+          this.error = this.errMsg(err, modelId
+            ? `Could not restart model '${modelId}'.`
+            : 'Could not restart running local model server(s).');
+          this.refreshLocalModels(true);
+        }
       });
   }
 
@@ -1655,6 +1693,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localModelBusyId = ''))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, `Could not remove model '${modelId}'.`)) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || `Removed cached model ${modelId}`);
           this.refreshLocalModels(true);
         },
@@ -1734,7 +1776,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       readOnly: this.blobReadOnly,
       autoAttachSource: this.blobAutoAttach
     }).pipe(finalize(() => this.busy = false)).subscribe({
-      next: () => {
+      next: res => {
+        if (this.failIfNotOk(res, 'Failed to add blob store.')) {
+          return;
+        }
         this.notify(`Added blob store '${this.blobName.trim()}'`);
         this.blobName = '';
         this.blobLocalPath = '';
@@ -1765,12 +1810,26 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   removeBlobStore(name: string): void {
     this.busy = true;
     this.api.removeBlobStore(name).pipe(finalize(() => this.busy = false)).subscribe({
-      next: () => {
+      next: res => {
+        if (this.failIfNotOk(res, 'Could not remove blob store.')) {
+          return;
+        }
         this.notify(`Removed blob store '${name}'`);
         this.refreshAll();
       },
       error: err => this.error = this.errMsg(err, 'Could not remove blob store.')
     });
+  }
+
+  private failIfNotOk(
+    res: { ok?: boolean; error?: string; message?: string } | null | undefined,
+    fallback: string
+  ): boolean {
+    if (res && res.ok === false) {
+      this.error = res.error || res.message || fallback;
+      return true;
+    }
+    return false;
   }
 
   private notify(message: string): void {

@@ -147,13 +147,31 @@ public final class ChatFailureDiagnostics {
         ArrayNode logs = mapper.createArrayNode();
         Set<Path> seenLogPaths = new LinkedHashSet<>();
 
-        // 1. Active or most recent local model-serving subprocess log (highest signal for DSP/CUDA/serving errors).
+        // 1. Active or most recent local model-serving and inline model-conversion subprocess logs
+        // (highest signal for DSP/CUDA/serving and GGUF->SDZ conversion errors). If a conversion
+        // log is newer than the last serving log (e.g. old model evicted before inline conversion
+        // failed), list the conversion log first so diagnostics open straight to the failure.
         Path servingLog = resolveServingLog(normHome, matchedServer, localRelevant);
+        Path conversionLog = resolveConversionLog(normHome, localRelevant);
+        boolean conversionNewer = conversionLog != null
+                && (servingLog == null || lastModifiedMillis(conversionLog) > lastModifiedMillis(servingLog));
+        if (conversionNewer && seenLogPaths.add(conversionLog.toAbsolutePath().normalize())) {
+            String label = model.isBlank()
+                    ? "Local model conversion log"
+                    : "Local model conversion (" + model + ")";
+            addLogEntry(logs, mapper, label, conversionLog, normHome, SERVING_TAIL_LINES, SERVING_TAIL_MAX_BYTES);
+        }
         if (servingLog != null && seenLogPaths.add(servingLog.toAbsolutePath().normalize())) {
             String label = model.isBlank()
                     ? "Local model server log"
                     : "Local model server (" + model + ")";
             addLogEntry(logs, mapper, label, servingLog, normHome, SERVING_TAIL_LINES, SERVING_TAIL_MAX_BYTES);
+        }
+        if (!conversionNewer && conversionLog != null && seenLogPaths.add(conversionLog.toAbsolutePath().normalize())) {
+            String label = model.isBlank()
+                    ? "Local model conversion log"
+                    : "Local model conversion (" + model + ")";
+            addLogEntry(logs, mapper, label, conversionLog, normHome, SERVING_TAIL_LINES, SERVING_TAIL_MAX_BYTES);
         }
 
         // 2. Session transcript / CLI log if present under ~/.kompile/logs/transcripts/<sessionId>/cli.log.
@@ -279,6 +297,19 @@ public final class ChatFailureDiagnostics {
         Instant cutoff = Instant.now().minus(RECENT_SERVING_LOG_WINDOW);
         Path nested = findNewestLogFile(subDir.resolve("model-serving"), null, cutoff);
         Path flat = findNewestLogFile(subDir, "model-serving-", cutoff);
+        if (nested == null) return flat;
+        if (flat == null) return nested;
+        return lastModifiedMillis(nested) >= lastModifiedMillis(flat) ? nested : flat;
+    }
+
+    private static Path resolveConversionLog(Path normHome, boolean localRelevant) {
+        if (!localRelevant) {
+            return null;
+        }
+        Path subDir = normHome.resolve("logs").resolve("subprocesses");
+        Instant cutoff = Instant.now().minus(RECENT_SERVING_LOG_WINDOW);
+        Path nested = findNewestLogFile(subDir.resolve("model-convert"), null, cutoff);
+        Path flat = findNewestLogFile(subDir, "model-convert-", cutoff);
         if (nested == null) return flat;
         if (flat == null) return nested;
         return lastModifiedMillis(nested) >= lastModifiedMillis(flat) ? nested : flat;

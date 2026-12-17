@@ -135,6 +135,16 @@ class LocalModelDiagnosticsConfigTest {
                 home, home, "runtime:cli/kompile-agent-2026-12-13.log", "tail", 0L, 0, 50, null, null, null, 0, 0, null, null);
         assertTrue(readCli.path("ok").asBoolean());
         assertTrue(readCli.path("output").asText().contains("cli"));
+
+        // When an inline model-convert subprocess log exists, recentLogReferences surfaces it too.
+        Path convertDir = subDir.resolve("model-convert");
+        Files.createDirectories(convertDir);
+        Path convertLog = convertDir.resolve("convert-xyz.log");
+        Files.writeString(convertLog, "[stage] conversion failed: OOM\n");
+        ArrayNode refsWithConvert = LocalModelDiagnosticsConfig.recentLogReferences(home);
+        assertEquals(5, refsWithConvert.size());
+        assertEquals("subprocess:model-convert/convert-xyz.log", refsWithConvert.get(2).path("logId").asText());
+        assertTrue(refsWithConvert.get(2).path("label").asText().contains("Model conversion"));
     }
 
     @Test

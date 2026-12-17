@@ -108,4 +108,36 @@ class ChatFailureDiagnosticsTest {
         assertTrue(readTranscript.path("ok").asBoolean());
         assertTrue(readTranscript.path("output").asText().contains("HTTP 500"));
     }
+
+    @Test
+    void surfacesNewerConversionLogAheadOfEvictedServingLog(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("home");
+        Path work = tempDir.resolve("work");
+        Path subDir = home.resolve("logs/subprocesses");
+        Path convertDir = subDir.resolve("model-convert");
+        Files.createDirectories(convertDir);
+        Files.createDirectories(work);
+
+        long now = System.currentTimeMillis();
+        Path evictedServingLog = subDir.resolve("model-serving-old-lfm.log");
+        Files.writeString(evictedServingLog, "INFO Unloaded model 'lfm2.5-1.2b-instruct'\n");
+        Files.setLastModifiedTime(evictedServingLog, FileTime.fromMillis(now - 10_000L));
+
+        Path convertLog = convertDir.resolve("convert-qwen.log");
+        Files.writeString(convertLog, "[stage] conversion failed: unsupported architecture qwen3_next\n");
+        Files.setLastModifiedTime(convertLog, FileTime.fromMillis(now));
+
+        ChatConfig config = new ChatConfig("kompile-local", null, "qwen3.8-flash-next", null);
+        String rawMsg = "GGUF staging conversion failed (exit 1)";
+
+        ObjectNode diag = ChatFailureDiagnostics.build(
+                mapper, new RuntimeException(rawMsg), rawMsg, null, work, config, home);
+
+        JsonNode logs = diag.path("logs");
+        assertTrue(logs.isArray());
+        assertTrue(logs.size() >= 2, "Expected conversion + serving logs: " + logs);
+        assertEquals("subprocess:model-convert/convert-qwen.log", logs.get(0).path("logId").asText());
+        assertTrue(logs.get(0).path("tail").asText().contains("unsupported architecture qwen3_next"));
+        assertEquals("subprocess:model-serving-old-lfm.log", logs.get(1).path("logId").asText());
+    }
 }

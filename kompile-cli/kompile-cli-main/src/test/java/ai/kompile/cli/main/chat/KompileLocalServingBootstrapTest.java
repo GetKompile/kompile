@@ -1,5 +1,6 @@
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.config.ChatConfig;
@@ -734,6 +735,59 @@ class KompileLocalServingBootstrapTest {
             if (prevOpTiming == null) System.clearProperty("nd4j.op.timing");
             else System.setProperty("nd4j.op.timing", prevOpTiming);
         }
+    }
+
+    @Test
+    void failedInlineConversionPersistsSubprocessLogAndIncludesPathInError() throws Exception {
+        if (System.getProperty("os.name", "").toLowerCase().contains("win")) {
+            return;
+        }
+        Path fakeJava = tempDir.resolve("fake-java.sh");
+        Files.writeString(fakeJava,
+                "#!/bin/sh\n"
+                        + "echo '[stage] converting qwen3.8-flash-next.gguf -> staged.sdz'\n"
+                        + "echo '[stage] conversion failed: unsupported tensor quant' >&2\n"
+                        + "exit 1\n");
+        assertTrue(fakeJava.toFile().setExecutable(true));
+
+        Path fakeJar = tempDir.resolve("kompile-local-runtime.jar");
+        Files.writeString(fakeJar, "jar");
+        Path gguf = tempDir.resolve("qwen3.8-flash-next.gguf");
+        Files.writeString(gguf, "GGUF");
+
+        Properties props = new Properties();
+        props.setProperty(KompileLocalServingBootstrap.JAVA_EXECUTABLE_PROPERTY, fakeJava.toString());
+        props.setProperty(KompileLocalServingBootstrap.SERVING_JAR_PROPERTY, fakeJar.toString());
+
+        KompileLocalServingBootstrap.ResolvedModel model =
+                new KompileLocalServingBootstrap.ResolvedModel("qwen3.8-flash-next", gguf, null);
+
+        KompileLocalServingBootstrap.BootstrapException ex = assertThrows(
+                KompileLocalServingBootstrap.BootstrapException.class,
+                () -> KompileLocalServingBootstrap.ensureStagedModel(
+                        model, tempDir, props, Map.of(), Map.of()));
+
+        assertTrue(ex.getMessage().contains("unsupported tensor quant"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("model-convert"), ex.getMessage());
+
+        Path convertDir = KompileHome.homeDirectory().toPath()
+                .resolve("logs").resolve("subprocesses").resolve("model-convert");
+        assertTrue(Files.isDirectory(convertDir), "Expected model-convert log dir: " + convertDir);
+        List<Path> logFiles;
+        try (var stream = Files.list(convertDir)) {
+            logFiles = stream.filter(p -> p.getFileName().toString().endsWith(".log")).toList();
+        }
+        assertEquals(1, logFiles.size(), "Expected one conversion log file in " + convertDir);
+        String logContent = Files.readString(logFiles.get(0));
+        assertTrue(logContent.contains("converting qwen3.8-flash-next.gguf"), logContent);
+        assertTrue(logContent.contains("unsupported tensor quant"), logContent);
+
+        Path metaFile = convertDir.resolve(
+                logFiles.get(0).getFileName().toString().replace(".log", ".meta.json"));
+        assertTrue(Files.isRegularFile(metaFile), "Expected meta sidecar: " + metaFile);
+        String metaContent = Files.readString(metaFile);
+        assertTrue(metaContent.contains("\"FAILED\""), metaContent);
+        assertTrue(metaContent.contains("qwen3.8-flash-next"), metaContent);
     }
 
     /** A SmolDocling-shaped ONNX package: vision encoder, merged decoder, embed tokens, tokenizer. */
