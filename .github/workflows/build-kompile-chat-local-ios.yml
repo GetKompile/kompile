@@ -460,6 +460,9 @@ jobs:
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             -resultBundlePath "${RUNNER_TEMP}/TestResults.xcresult" \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 120 \
+            -maximum-test-execution-time-allowance 180 \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Archive iphoneos app (signed if Apple secrets configured, else unsigned)

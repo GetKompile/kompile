@@ -14,6 +14,25 @@ import KompileReasoning
 ///
 /// When the KompileReasoning xcframework is absent the service degrades
 /// gracefully: isAvailable == false, all dispatch calls return an error JSON.
+/// Process-wide singleton holder for the `-H:-SpawnIsolates` GraalVM `kgr_*` isolate.
+private final class SharedKgrIsolate {
+    static let shared = SharedKgrIsolate()
+
+    let executor = KompileHarnessAffineExecutor(name: "ai.kompile.chat.local.kgr")
+    #if canImport(KompileReasoning)
+    var thread: OpaquePointer?
+
+    func ensureThreadLocked() -> OpaquePointer? {
+        if let existing = thread {
+            return existing
+        }
+        let created = kgr_create_isolate()
+        thread = created
+        return created
+    }
+    #endif
+}
+
 final class GraphReasoningService: ObservableObject {
 
     // MARK: - Published state
@@ -26,12 +45,10 @@ final class GraphReasoningService: ObservableObject {
 
     // MARK: - Private C-bridge state
 
-    /// All kgr_* calls must run on one thread-affine OS thread.
-    private let kgrQueue = KompileHarnessAffineExecutor(name: "ai.kompile.chat.local.kgr")
+    /// All kgr_* calls share one process-wide thread-affine OS thread and isolate.
+    private let shared = SharedKgrIsolate.shared
 
     #if canImport(KompileReasoning)
-    /// Thread handle — valid after a successful kgr_create_isolate().
-    private var kgrThread: OpaquePointer? = nil
     /// Open session handle; 0 means no session.
     private var sessionId: Int64 = 0
     #endif
@@ -48,23 +65,19 @@ final class GraphReasoningService: ObservableObject {
 
     deinit {
         tearDown()
-        kgrQueue.stop()
     }
 
     // MARK: - Lifecycle
 
     /// Create the GraalVM isolate.  Must be called once before any other method.
-    /// Safe to call multiple times — no-op if already initialised.
+    /// Safe to call multiple times — reuses the single process-wide isolate.
     func initialise() {
         #if canImport(KompileReasoning)
-        kgrQueue.async { [weak self] in
+        shared.executor.async { [weak self] in
             guard let self = self else { return }
-            guard self.kgrThread == nil else { return }
-            let thread = kgr_create_isolate()
+            let thread = self.shared.ensureThreadLocked()
             DispatchQueue.main.async {
-                if thread != nil {
-                    self.kgrThread = thread
-                } else {
+                if thread == nil {
                     self.isAvailable = false
                     self.loadError = "kgr_create_isolate() returned NULL"
                 }
@@ -73,13 +86,25 @@ final class GraphReasoningService: ObservableObject {
         #endif
     }
 
+    /// Return the ABI version reported by the linked `KompileReasoning` isolate (0 if unlinked).
+    func abiVersion() -> Int32 {
+        #if canImport(KompileReasoning)
+        return shared.executor.sync {
+            guard let thread = shared.ensureThreadLocked() else { return 0 }
+            return kgr_abi_version(thread)
+        }
+        #else
+        return 0
+        #endif
+    }
+
     /// Open a .kgraph file.  Publishes isLoaded and fetches an OVERVIEW summary.
     /// - Parameter path: Absolute filesystem path to the .kgraph file.
     func openGraph(at path: String) {
         #if canImport(KompileReasoning)
-        kgrQueue.async { [weak self] in
+        shared.executor.async { [weak self] in
             guard let self = self else { return }
-            guard let thread = self.kgrThread else {
+            guard let thread = self.shared.ensureThreadLocked() else {
                 DispatchQueue.main.async { self.loadError = "Isolate not initialised" }
                 return
             }
@@ -113,8 +138,8 @@ final class GraphReasoningService: ObservableObject {
     /// Close the current session.
     func closeGraph() {
         #if canImport(KompileReasoning)
-        kgrQueue.async { [weak self] in
-            guard let self = self, let thread = self.kgrThread, self.sessionId != 0 else { return }
+        shared.executor.async { [weak self] in
+            guard let self = self, let thread = self.shared.thread, self.sessionId != 0 else { return }
             kgr_close(thread, self.sessionId)
             self.sessionId = 0
             DispatchQueue.main.async {
@@ -131,9 +156,9 @@ final class GraphReasoningService: ObservableObject {
     func saveGraph(to path: String) async -> Bool {
         #if canImport(KompileReasoning)
         return await withCheckedContinuation { continuation in
-            kgrQueue.async { [weak self] in
+            shared.executor.async { [weak self] in
                 guard let self = self,
-                      let thread = self.kgrThread,
+                      let thread = self.shared.thread,
                       self.sessionId != 0 else {
                     continuation.resume(returning: false)
                     return
@@ -150,21 +175,13 @@ final class GraphReasoningService: ObservableObject {
     /// Return the tool catalog JSON string.  Returns an empty array "[]" when unavailable.
     func catalogJson() -> String {
         #if canImport(KompileReasoning)
-        var result = "[]"
-        // Synchronous — must be called on kgrQueue; but catalog is session-independent
-        // so we use a semaphore to block the caller's thread safely.
-        let sema = DispatchSemaphore(value: 0)
-        kgrQueue.async { [weak self] in
-            guard let self = self, let thread = self.kgrThread else { sema.signal(); return }
-            let raw = kgr_tools(thread)
-            if let raw = raw {
-                result = String(cString: raw)
-                kgr_free(thread, raw)
-            }
-            sema.signal()
+        return shared.executor.sync {
+            guard let thread = shared.ensureThreadLocked() else { return "[]" }
+            guard let raw = kgr_tools(thread) else { return "[]" }
+            let result = String(cString: raw)
+            kgr_free(thread, raw)
+            return result
         }
-        sema.wait()
-        return result
         #else
         return "[]"
         #endif
@@ -178,9 +195,9 @@ final class GraphReasoningService: ObservableObject {
     func dispatch(tool: String, argsJson: String) async -> String {
         #if canImport(KompileReasoning)
         return await withCheckedContinuation { continuation in
-            kgrQueue.async { [weak self] in
+            shared.executor.async { [weak self] in
                 guard let self = self,
-                      let thread = self.kgrThread,
+                      let thread = self.shared.thread,
                       self.sessionId != 0 else {
                     continuation.resume(returning: "{\"status\":\"ERROR\",\"message\":\"No open session\"}")
                     return
@@ -203,14 +220,13 @@ final class GraphReasoningService: ObservableObject {
 
     private func tearDown() {
         #if canImport(KompileReasoning)
-        kgrQueue.sync { [weak self] in
-            guard let self = self else { return }
-            if let thread = self.kgrThread {
-                if self.sessionId != 0 { kgr_close(thread, self.sessionId) }
-                kgr_tear_down_isolate(thread)
+        let sid = self.sessionId
+        self.sessionId = 0
+        guard sid != 0 else { return }
+        shared.executor.async { [shared] in
+            if let thread = shared.thread {
+                kgr_close(thread, sid)
             }
-            self.kgrThread = nil
-            self.sessionId = 0
         }
         #endif
     }

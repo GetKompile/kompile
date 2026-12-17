@@ -84,6 +84,22 @@ final class KompileHarnessAffineExecutor {
     }
 }
 
+/// Process-wide singleton holder for the `-H:-SpawnIsolates` GraalVM `kmh_*` isolate.
+/// A single-isolate GraalVM image may only call `kmh_create_isolate()` once per process;
+/// sharing one thread-affine executor + thread handle prevents `IllegalThreadStateException`
+/// when SwiftUI views or XCTest hosts construct multiple `KompileHarnessRuntime` instances.
+private final class SharedKmhIsolate {
+    static let shared = SharedKmhIsolate()
+
+    let executor = KompileHarnessAffineExecutor(name: "ai.kompile.chat.local.kmh")
+    #if canImport(KompileHarness)
+    var threadHandle: OpaquePointer?
+    var initialized: Bool = false
+    var abiVersion: Int32 = 0
+    var lastInitError: String?
+    #endif
+}
+
 /// Swift wrapper around the embedded GraalVM AOT Kompile Mobile Harness (`kmh_*` C ABI).
 ///
 /// When `KompileHarness.xcframework` is absent, this compiles cleanly and degrades gracefully
@@ -94,13 +110,9 @@ final class KompileHarnessRuntime: ObservableObject {
     @Published private(set) var abiVersion: Int32 = 0
     @Published private(set) var lastError: String?
 
-    private let executor = KompileHarnessAffineExecutor(name: "ai.kompile.chat.local.kmh")
+    private let shared = SharedKmhIsolate.shared
     private let userHomePath: String
     private let workDirPath: String
-
-    #if canImport(KompileHarness)
-    private var threadHandle: OpaquePointer?
-    #endif
 
     init(userHome: String? = nil, workDir: String? = nil) {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -125,32 +137,18 @@ final class KompileHarnessRuntime: ObservableObject {
         #endif
     }
 
-    deinit {
-        shutdown()
-        executor.stop()
-    }
-
     func initialise() {
         #if canImport(KompileHarness)
-        executor.async { [weak self] in
+        shared.executor.async { [weak self] in
             guard let self else { return }
-            if self.threadHandle != nil && self.isInitialized { return }
-            let handle = self.threadHandle ?? kmh_create_isolate()
-            guard let handle else {
-                DispatchQueue.main.async {
-                    self.isAvailable = false
-                    self.isInitialized = false
-                    self.lastError = "kmh_create_isolate() returned NULL"
-                }
-                return
-            }
-            self.threadHandle = handle
-            let abi = kmh_abi_version(handle)
-            let rc = kmh_init(handle, self.userHomePath, self.workDirPath, nil)
-            let err = rc == 0 ? nil : self.readLastError(handle: handle)
+            let handle = self.ensureThreadHandleLocked()
+            let abi = self.shared.abiVersion
+            let ok = handle != nil && self.shared.initialized
+            let err = self.shared.lastInitError
             DispatchQueue.main.async {
+                self.isAvailable = (handle != nil)
                 self.abiVersion = abi
-                self.isInitialized = (rc == 0)
+                self.isInitialized = ok
                 self.lastError = err
             }
         }
@@ -159,14 +157,10 @@ final class KompileHarnessRuntime: ObservableObject {
 
     func shutdown() {
         #if canImport(KompileHarness)
-        executor.sync { [weak self] in
-            guard let self, let handle = self.threadHandle else { return }
-            _ = kmh_shutdown(handle)
-            _ = kmh_tear_down_isolate(handle)
-            self.threadHandle = nil
-            DispatchQueue.main.async {
-                self.isInitialized = false
-            }
+        // Do not tear down the process-wide `-H:-SpawnIsolates` isolate;
+        // single-isolate GraalVM libraries cannot be re-initialized after teardown.
+        DispatchQueue.main.async {
+            self.isInitialized = false
         }
         #endif
     }
@@ -174,7 +168,7 @@ final class KompileHarnessRuntime: ObservableObject {
     func call(method: String, paramsJson: String = "{}") async -> String {
         #if canImport(KompileHarness)
         return await withCheckedContinuation { continuation in
-            executor.async { [weak self] in
+            shared.executor.async { [weak self] in
                 guard let self, let handle = self.ensureThreadHandleLocked() else {
                     continuation.resume(returning: Self.unavailableErrorJson)
                     return
@@ -193,7 +187,7 @@ final class KompileHarnessRuntime: ObservableObject {
     func chatStart(paramsJson: String) async -> String {
         #if canImport(KompileHarness)
         return await withCheckedContinuation { continuation in
-            executor.async { [weak self] in
+            shared.executor.async { [weak self] in
                 guard let self, let handle = self.ensureThreadHandleLocked() else {
                     continuation.resume(returning: Self.unavailableErrorJson)
                     return
@@ -212,7 +206,7 @@ final class KompileHarnessRuntime: ObservableObject {
     func chatPoll(turnId: String, timeoutMs: Int64 = 150) async -> String {
         #if canImport(KompileHarness)
         return await withCheckedContinuation { continuation in
-            executor.async { [weak self] in
+            shared.executor.async { [weak self] in
                 guard let self, let handle = self.ensureThreadHandleLocked() else {
                     continuation.resume(returning: Self.unavailableErrorJson)
                     return
@@ -236,7 +230,7 @@ final class KompileHarnessRuntime: ObservableObject {
     ) async -> String {
         #if canImport(KompileHarness)
         return await withCheckedContinuation { continuation in
-            executor.async { [weak self] in
+            shared.executor.async { [weak self] in
                 guard let self, let handle = self.ensureThreadHandleLocked() else {
                     continuation.resume(returning: Self.unavailableErrorJson)
                     return
@@ -255,7 +249,7 @@ final class KompileHarnessRuntime: ObservableObject {
     func chatCancel(turnId: String) async -> String {
         #if canImport(KompileHarness)
         return await withCheckedContinuation { continuation in
-            executor.async { [weak self] in
+            shared.executor.async { [weak self] in
                 guard let self, let handle = self.ensureThreadHandleLocked() else {
                     continuation.resume(returning: Self.unavailableErrorJson)
                     return
@@ -273,16 +267,28 @@ final class KompileHarnessRuntime: ObservableObject {
 
     #if canImport(KompileHarness)
     private func ensureThreadHandleLocked() -> OpaquePointer? {
-        if let existing = threadHandle {
+        if let existing = shared.threadHandle {
+            if !shared.initialized {
+                let rc = kmh_init(existing, userHomePath, workDirPath, nil)
+                shared.initialized = (rc == 0)
+                shared.lastInitError = rc == 0 ? nil : readLastError(handle: existing)
+            }
             return existing
         }
-        guard let created = kmh_create_isolate() else { return nil }
-        threadHandle = created
+        guard let created = kmh_create_isolate() else {
+            shared.lastInitError = "kmh_create_isolate() returned NULL"
+            return nil
+        }
+        shared.threadHandle = created
         let abi = kmh_abi_version(created)
+        shared.abiVersion = abi
         let rc = kmh_init(created, userHomePath, workDirPath, nil)
+        shared.initialized = (rc == 0)
+        shared.lastInitError = rc == 0 ? nil : readLastError(handle: created)
         DispatchQueue.main.async {
             self.abiVersion = abi
             self.isInitialized = (rc == 0)
+            self.lastError = self.shared.lastInitError
         }
         return created
     }

@@ -27,18 +27,9 @@ final class HarnessGatewayContractTests: XCTestCase {
 
     #if canImport(KompileReasoning)
     func testLinkedGraphReasoningIsolateReturnsToolCatalog() {
-        guard let thread = kgr_create_isolate() else {
-            XCTFail("kgr_create_isolate() returned NULL")
-            return
-        }
-        defer { _ = kgr_tear_down_isolate(thread) }
-        XCTAssertEqual(kgr_abi_version(thread), KGR_ABI_VERSION)
-        guard let rawTools = kgr_tools(thread) else {
-            XCTFail("kgr_tools() returned NULL")
-            return
-        }
-        let toolsJson = String(cString: rawTools)
-        kgr_free(thread, rawTools)
+        let service = GraphReasoningService()
+        XCTAssertEqual(service.abiVersion(), KGR_ABI_VERSION)
+        let toolsJson = service.catalogJson()
         XCTAssertFalse(toolsJson.isEmpty)
         XCTAssertTrue(toolsJson.contains("graph_reasoning_query"), "Expected graph_reasoning_query in tool catalog: \(toolsJson)")
     }
