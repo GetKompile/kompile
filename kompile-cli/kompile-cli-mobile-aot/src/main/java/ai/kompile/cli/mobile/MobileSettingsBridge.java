@@ -16,7 +16,6 @@ import ai.kompile.cli.main.chat.ScheduledLoopManager;
 import ai.kompile.cli.main.chat.SessionModelLadder;
 import ai.kompile.cli.main.chat.config.AutoCompactSettings;
 import ai.kompile.cli.main.chat.config.ChatConfig;
-import ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig;
 import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
 import ai.kompile.cli.main.chat.exec.ChatSessionStateStore;
 import ai.kompile.cli.main.chat.exec.WebCommandResolver;
@@ -181,13 +180,14 @@ final class MobileSettingsBridge {
 
     // ── Enforcer & Judge ──────────────────────────────────────────────────────
 
+    private static final String PROCESS_ENFORCER_REL = "config/process-enforcer-config.json";
+    private static final String BUILD_ENFORCER_REL = "config/build-enforcer-config.json";
+
     ObjectNode getEnforcers() throws IOException {
-        CommandEnforcerConfig processCfg = CommandEnforcerConfig.load(CommandEnforcerConfig.processPath(kompileHome));
-        CommandEnforcerConfig buildCfg = CommandEnforcerConfig.load(CommandEnforcerConfig.buildPath(kompileHome));
         EnforcerConfig responseCfg = EnforcerConfig.load(workDir);
         ObjectNode out = ok();
-        out.set("process", commandEnforcerJson(processCfg));
-        out.set("build", commandEnforcerJson(buildCfg));
+        out.set("process", loadCommandEnforcerJson(kompileHome.resolve(PROCESS_ENFORCER_REL)));
+        out.set("build", loadCommandEnforcerJson(kompileHome.resolve(BUILD_ENFORCER_REL)));
         ObjectNode judge = out.putObject("judge");
         judge.put("enabled", responseCfg != null && responseCfg.isEnforcementEnabled());
         judge.put("mode", responseCfg != null && responseCfg.getJudgeMode() != null ? responseCfg.getJudgeMode() : "auto");
@@ -209,7 +209,9 @@ final class MobileSettingsBridge {
             return getEnforcers();
         }
         boolean enabled = params.path("enabled").asBoolean(true);
-        List<String> patterns = new ArrayList<>();
+        ObjectNode saved = MAPPER.createObjectNode();
+        saved.put("enabled", enabled);
+        ArrayNode patterns = saved.putArray("bannedPatterns");
         JsonNode arr = params.path("bannedPatterns");
         if (arr.isArray()) {
             for (JsonNode n : arr) {
@@ -218,11 +220,10 @@ final class MobileSettingsBridge {
                 }
             }
         }
-        CommandEnforcerConfig saved = new CommandEnforcerConfig(enabled, patterns);
         Path target = "build".equals(kind)
-                ? CommandEnforcerConfig.buildPath(kompileHome)
-                : CommandEnforcerConfig.processPath(kompileHome);
-        saved.save(target);
+                ? kompileHome.resolve(BUILD_ENFORCER_REL)
+                : kompileHome.resolve(PROCESS_ENFORCER_REL);
+        writeJsonAtomic(target, saved);
         return getEnforcers();
     }
 
@@ -489,14 +490,39 @@ final class MobileSettingsBridge {
         return ReminderManager.Scope.SESSION;
     }
 
-    private static ObjectNode commandEnforcerJson(CommandEnforcerConfig cfg) {
+    private static ObjectNode loadCommandEnforcerJson(Path path) throws IOException {
         ObjectNode node = MAPPER.createObjectNode();
-        node.put("enabled", cfg.enabled());
+        node.put("enabled", true);
         ArrayNode arr = node.putArray("bannedPatterns");
-        for (String p : cfg.bannedPatterns()) {
-            arr.add(p);
+        if (Files.isRegularFile(path)) {
+            JsonNode parsed = MAPPER.readTree(path.toFile());
+            if (parsed != null && parsed.isObject()) {
+                node.put("enabled", parsed.path("enabled").asBoolean(true));
+                JsonNode existing = parsed.path("bannedPatterns");
+                if (existing.isArray()) {
+                    for (JsonNode item : existing) {
+                        if (item.isTextual() && !item.asText().isBlank()) {
+                            arr.add(item.asText());
+                        }
+                    }
+                }
+            }
         }
         return node;
+    }
+
+    private static void writeJsonAtomic(Path path, ObjectNode node) throws IOException {
+        Path parent = path.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
+        MAPPER.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), node);
+        try {
+            Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     static ObjectNode fromResolution(WebCommandResolver.Resolution res) {

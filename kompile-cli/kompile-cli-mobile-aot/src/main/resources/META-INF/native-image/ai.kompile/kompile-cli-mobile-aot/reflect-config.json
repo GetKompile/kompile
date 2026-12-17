@@ -76,12 +76,6 @@
     "allDeclaredFields": true
   },
   {
-    "name": "ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig",
-    "allDeclaredConstructors": true,
-    "allDeclaredMethods": true,
-    "allDeclaredFields": true
-  },
-  {
     "name": "ai.kompile.cli.main.chat.harness.HarnessConfig",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true,

@@ -15,7 +15,6 @@ import ai.kompile.cli.common.registry.KompileHomeIdentity;
 import ai.kompile.cli.common.routing.CompanionModuleDetector;
 import ai.kompile.cli.common.routing.WebHarnessLauncher;
 import ai.kompile.cli.common.util.JsonUtils;
-import ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig;
 import ai.kompile.cli.main.coordination.AgentEntry;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
 import ai.kompile.cli.main.coordination.ProcessCoordEntry;
@@ -337,28 +336,31 @@ public final class PeerHostControlHandler {
 
     // ── Enforcers ─────────────────────────────────────────────────────────────
 
+    private static final String PROCESS_ENFORCER_REL = "config/process-enforcer-config.json";
+    private static final String BUILD_ENFORCER_REL = "config/build-enforcer-config.json";
+
     private ObjectNode handleEnforcers(int id, JsonNode request) throws IOException {
         String subAction = request.path("subAction").asText("get").trim().toLowerCase(Locale.ROOT);
         return switch (subAction) {
             case "get" -> getEnforcers(id);
-            case "set_process" -> saveEnforcer(id, request, CommandEnforcerConfig.processPath(kompileHome), "process");
-            case "set_build" -> saveEnforcer(id, request, CommandEnforcerConfig.buildPath(kompileHome), "build");
+            case "set_process" -> saveEnforcer(id, request, kompileHome.resolve(PROCESS_ENFORCER_REL), "process");
+            case "set_build" -> saveEnforcer(id, request, kompileHome.resolve(BUILD_ENFORCER_REL), "build");
             default -> throw new IllegalArgumentException("Unknown host_enforcers subAction: " + subAction);
         };
     }
 
     private ObjectNode getEnforcers(int id) throws IOException {
-        CommandEnforcerConfig processCfg = CommandEnforcerConfig.load(CommandEnforcerConfig.processPath(kompileHome));
-        CommandEnforcerConfig buildCfg = CommandEnforcerConfig.load(CommandEnforcerConfig.buildPath(kompileHome));
         ObjectNode response = SyncProtocol.ok(id);
-        response.set("process", enforcerToJson(processCfg));
-        response.set("build", enforcerToJson(buildCfg));
+        response.set("process", loadCommandEnforcerJson(kompileHome.resolve(PROCESS_ENFORCER_REL)));
+        response.set("build", loadCommandEnforcerJson(kompileHome.resolve(BUILD_ENFORCER_REL)));
         return response;
     }
 
     private ObjectNode saveEnforcer(int id, JsonNode request, Path path, String kind) throws IOException {
         boolean enabled = request.path("enabled").asBoolean(true);
-        List<String> patterns = new ArrayList<>();
+        ObjectNode saved = MAPPER.createObjectNode();
+        saved.put("enabled", enabled);
+        ArrayNode patterns = saved.putArray("bannedPatterns");
         JsonNode arr = request.path("bannedPatterns");
         if (arr.isArray()) {
             for (JsonNode item : arr) {
@@ -367,20 +369,30 @@ public final class PeerHostControlHandler {
                 }
             }
         }
-        CommandEnforcerConfig saved = new CommandEnforcerConfig(enabled, patterns);
-        saved.save(path);
+        writeJsonAtomic(path, saved);
         ObjectNode response = SyncProtocol.ok(id);
         response.put("kind", kind);
-        response.set(kind, enforcerToJson(saved));
+        response.set(kind, saved);
         return response;
     }
 
-    private static ObjectNode enforcerToJson(CommandEnforcerConfig cfg) {
+    private static ObjectNode loadCommandEnforcerJson(Path path) throws IOException {
         ObjectNode node = MAPPER.createObjectNode();
-        node.put("enabled", cfg.enabled());
-        ArrayNode arr = node.putArray("bannedPatterns");
-        for (String p : cfg.bannedPatterns()) {
-            arr.add(p);
+        node.put("enabled", true);
+        ArrayNode patterns = node.putArray("bannedPatterns");
+        if (Files.isRegularFile(path)) {
+            JsonNode parsed = MAPPER.readTree(path.toFile());
+            if (parsed != null && parsed.isObject()) {
+                node.put("enabled", parsed.path("enabled").asBoolean(true));
+                JsonNode arr = parsed.path("bannedPatterns");
+                if (arr.isArray()) {
+                    for (JsonNode item : arr) {
+                        if (item.isTextual() && !item.asText().isBlank()) {
+                            patterns.add(item.asText());
+                        }
+                    }
+                }
+            }
         }
         return node;
     }
