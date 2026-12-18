@@ -346,7 +346,7 @@ jobs:
     uses: ./.github/workflows/build-kompile-chat-local-android.yml
     with:
       version: ${{ needs.plan.outputs.version }}
-      flavors: 'vulkan'
+      flavors: 'vulkan,tensorG3'
       buildType: 'debug'
       embedMobileHarnessAot: true
       embedGraphReasoningAot: true
