@@ -817,6 +817,23 @@ class KompileLocalServingBootstrapTest {
     }
 
     @Test
+    void resolveLocalModelPrefersSourceSafetensorsOverStagedSdzAndSkipsMtpSidecar() throws Exception {
+        Path modelDir = tempDir.resolve("qwen38-nvfp4");
+        Files.createDirectories(modelDir);
+        Files.writeString(modelDir.resolve("model-auto-1797574814662.sdz"), "stale-v3-sdz");
+        Files.writeString(modelDir.resolve("model-auto-1797574814662.sdz.stage.json"),
+                "{\"stageFormatVersion\": \"3\"}");
+        Files.writeString(modelDir.resolve("model_mtp.safetensors"), "mtp-sidecar");
+        Files.writeString(modelDir.resolve("model.safetensors"), "main-weights");
+        Files.writeString(modelDir.resolve("tokenizer.json"), "{}");
+
+        KompileLocalServingBootstrap.ResolvedModel resolved =
+                KompileLocalServingBootstrap.resolveLocalModel(modelDir, "unsloth/Qwen3.8-27B-NVFP4");
+
+        assertEquals("model.safetensors", resolved.modelPath().getFileName().toString());
+    }
+
+    @Test
     void resolveHuggingFaceModelEmitsLiveDownloadByteProgress() throws Exception {
         Path modelDir = tempDir.resolve("cache").resolve("pipelines").resolve("org_demo-gguf");
         ai.kompile.modelmanager.KompileModelManager manager =

@@ -2646,11 +2646,24 @@ public final class KompileLocalServingBootstrap {
         if (name.endsWith(".gguf") && name.contains("q4")) return 1;
         if (name.endsWith(".gguf") && name.contains("fp16")) return 2;
         if (name.endsWith(".gguf")) return 3;
+        // Cached staged archives written beside a source model (identifiable by their
+        // .stage.json sidecar) must sort behind the source model so stageIfNeeded()
+        // always validates STAGE_FORMAT_VERSION and restages stale caches automatically.
+        if (name.endsWith(".sdz")
+                && Files.isRegularFile(path.resolveSibling(path.getFileName() + ".stage.json"))) {
+            return 5;
+        }
         return 4;
     }
 
     private static boolean isAuxiliaryGgufSidecar(Path path) {
         String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (name.endsWith(".safetensors")) {
+            return name.equals("model_mtp.safetensors")
+                    || name.startsWith("mtp-")
+                    || name.startsWith("mtp_")
+                    || name.endsWith("_mtp.safetensors");
+        }
         if (!name.endsWith(".gguf")) return false;
         return name.contains("mmproj") || name.startsWith("mtp-") || name.startsWith("mtp_");
     }
