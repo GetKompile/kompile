@@ -222,8 +222,10 @@ public final class StagedConvertMain {
     /** Converter identity — bump when staging semantics change so bootstrap validation
      *  can invalidate previously staged artifacts. v3: writes tokenizer_config.json
      *  from the source GGUF header (chat template + BOS/EOS/PAD), same as
-     *  StagingService.ensureTokenizerMetadata. */
-    static final String STAGE_FORMAT_VERSION = "3";
+     *  StagingService.ensureTokenizerMetadata. v4: emits 3-input weight-only
+     *  modelopt_fp8_linear for per-channel/per-tensor FP8 projections instead of
+     *  materializing 13x FP32 dequantized weights in the graph. */
+    static final String STAGE_FORMAT_VERSION = "4";
 
     private static void writeStageReport(
             Path input, Path output, String format, String weightDtype, long startMs,

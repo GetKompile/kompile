@@ -329,11 +329,11 @@ class KompileLocalServingBootstrapTest {
         Path staged = Files.writeString(tempDir.resolve("model.sdz"), "staged");
         Path report = staged.resolveSibling(staged.getFileName() + ".stage.json");
 
-        Files.writeString(report, "{\"stageFormatVersion\": \"2\"}");
-        assertFalse(KompileLocalServingBootstrap.isStagedArtifactValid(staged),
-                "a converter-v2 artifact must be restaged by the v3 runtime");
-
         Files.writeString(report, "{\"stageFormatVersion\": \"3\"}");
+        assertFalse(KompileLocalServingBootstrap.isStagedArtifactValid(staged),
+                "a converter-v3 artifact must be restaged by the v4 runtime");
+
+        Files.writeString(report, "{\"stageFormatVersion\": \"4\"}");
         assertTrue(KompileLocalServingBootstrap.isStagedArtifactValid(staged));
     }
 
