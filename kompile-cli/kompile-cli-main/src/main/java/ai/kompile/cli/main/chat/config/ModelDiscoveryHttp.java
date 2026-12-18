@@ -262,13 +262,23 @@ public final class ModelDiscoveryHttp {
                 authIdentity(auth == null ? config.getApiKey() : null, auth), model);
     }
 
-    /** Fetch metadata only at an explicit chat lifecycle boundary, never while painting a status bar. */
-    public static void refreshContextMetadata(ChatConfig config) {
+    /** Returns true when {@link #refreshContextMetadata(ChatConfig)} would perform discovery work. */
+    public static boolean needsContextMetadataRefresh(ChatConfig config) {
         if (config == null || config.isClaudeCliNative() || "kompile-local".equals(config.getProvider())
                 || ("none".equalsIgnoreCase(config.getAuthenticationMethod()) && !config.isOpenCodeNative())
-                || (config.getContextWindowTokens() > 0 && config.getMaxOutputTokens() > 0)) return;
+                || (config.getContextWindowTokens() > 0 && config.getMaxOutputTokens() > 0)) {
+            return false;
+        }
         if (config.isAgyCliNative()) {
-            if (config.getContextWindowTokens() > 0) return;
+            return config.getContextWindowTokens() <= 0;
+        }
+        return true;
+    }
+
+    /** Fetch metadata only at an explicit chat lifecycle boundary, never while painting a status bar. */
+    public static void refreshContextMetadata(ChatConfig config) {
+        if (!needsContextMetadataRefresh(config)) return;
+        if (config.isAgyCliNative()) {
             discoverAgyCliResult(config, false);
             return;
         }
@@ -287,9 +297,16 @@ public final class ModelDiscoveryHttp {
                 && agent != null && agent.isChatProvider()
                 && agent.getModelListCommand() != null
                 && !agent.getModelListCommand().isEmpty()) {
+            String nativeBase = "native:" + provider;
+            if (!forceRefresh) {
+                Optional<ModelDiscovery.Result> fresh = CACHE.fresh(provider, nativeBase);
+                if (fresh.isPresent()) {
+                    return fresh.get();
+                }
+            }
             List<LiveModelDiscovery.Model> models = LiveModelDiscovery.discoverNative(provider);
             if (!models.isEmpty()) {
-                CACHE.put(provider, "native:" + provider, ModelDiscovery.Result.success(models, List.of("native:" + provider)));
+                CACHE.put(provider, nativeBase, ModelDiscovery.Result.success(models, List.of(nativeBase)));
             }
             return models.isEmpty()
                     ? ModelDiscovery.Result.failure(
@@ -299,8 +316,8 @@ public final class ModelDiscoveryHttp {
                                     + "' CLI. Install it, authenticate/configure it, and retry; '"
                                     + String.join(" ", agent.getModelListCommand())
                                     + "' failed or returned no models",
-                            List.of("native:" + provider))
-                    : ModelDiscovery.Result.success(models, List.of("native:" + provider));
+                            List.of(nativeBase))
+                    : ModelDiscovery.Result.success(models, List.of(nativeBase));
         }
         String effectiveKey = providedAuth == null ? key : null;
         ChatConfig probe = new ChatConfig(provider, effectiveKey, "model-discovery", baseOverride);

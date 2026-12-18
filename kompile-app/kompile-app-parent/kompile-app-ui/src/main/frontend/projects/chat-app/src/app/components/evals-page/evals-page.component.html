@@ -1,0 +1,492 @@
+<section class="evals-page">
+  <header class="page-header">
+    <div>
+      <h1>Built-In Evals</h1>
+      <p class="subtitle">
+        Run Kompile's pure-Java benchmark suites (Graph/PSL, HaluEval, Long-Term Memory, OfficeQA, Multi-Hop, RAGBench, Legal, Multilingual) and inspect paired A/B reports.
+        <span *ngIf="evalsDir" class="mono small"> · {{ evalsDir }}</span>
+      </p>
+    </div>
+    <div class="header-actions">
+      <mat-slide-toggle [(ngModel)]="autoRefresh" color="primary">Auto-refresh</mat-slide-toggle>
+      <button mat-stroked-button (click)="refreshAll()" [disabled]="loadingCatalog || loadingJobs || loadingReports">
+        <mat-icon>refresh</mat-icon> Refresh
+      </button>
+    </div>
+  </header>
+
+  <div *ngIf="!evalsAvailable" class="banner warning">
+    <mat-icon>warning</mat-icon>
+    <div>
+      <strong>Built-in eval runner (evals/run.sh) not found in the active workspace.</strong>
+      <span *ngIf="evalsHint"> {{ evalsHint }}</span>
+    </div>
+  </div>
+
+  <div *ngIf="error" class="banner error">
+    <mat-icon>error_outline</mat-icon>
+    <span>{{ error }}</span>
+  </div>
+
+  <div class="kpi-strip">
+    <div class="kpi-pill">
+      <span class="kpi-value">{{ totalSuites }}</span>
+      <span class="kpi-label">Built-In Suites</span>
+    </div>
+    <div class="kpi-pill" [class.kpi-active]="runningJobsCount > 0">
+      <span class="kpi-value">{{ runningJobsCount }}</span>
+      <span class="kpi-label">Running</span>
+    </div>
+    <div class="kpi-pill">
+      <span class="kpi-value">{{ completedJobsCount }}</span>
+      <span class="kpi-label">Completed Jobs</span>
+    </div>
+    <div class="kpi-pill">
+      <span class="kpi-value">{{ reports.length }}</span>
+      <span class="kpi-label">Saved Reports</span>
+    </div>
+  </div>
+
+  <mat-tab-group [(selectedIndex)]="activeTabIndex">
+    <!-- TAB 1: RUN EVAL -->
+    <mat-tab label="Run Eval">
+      <div class="tab-body">
+        <div *ngIf="presets.length > 0" class="preset-strip">
+          <span class="section-label">Quick Presets:</span>
+          <button
+            *ngFor="let preset of presets"
+            mat-stroked-button
+            class="preset-btn"
+            [matTooltip]="preset.description"
+            (click)="applyPreset(preset)">
+            <mat-icon>bolt</mat-icon> {{ preset.label }}
+          </button>
+        </div>
+
+        <div class="run-grid">
+          <mat-card class="panel-card">
+            <mat-card-title>1. Choose Suite</mat-card-title>
+            <mat-card-content>
+              <div class="filter-row">
+                <mat-form-field appearance="outline" class="field-sm">
+                  <mat-label>Family</mat-label>
+                  <mat-select [(ngModel)]="selectedFamily">
+                    <mat-option value="all">All families ({{ totalSuites }})</mat-option>
+                    <mat-option *ngFor="let fam of families" [value]="fam.id">
+                      {{ fam.label }} ({{ fam.suiteCount }})
+                    </mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" class="field-grow">
+                  <mat-label>Search suites</mat-label>
+                  <input matInput [(ngModel)]="suiteSearch" placeholder="hotpotqa, officeqa, longmemeval, graph..." />
+                </mat-form-field>
+              </div>
+
+              <div class="suite-list">
+                <button
+                  type="button"
+                  *ngFor="let s of filteredSuites"
+                  class="suite-row"
+                  [class.selected]="s.id === selectedSuiteId"
+                  (click)="selectSuite(s.id)">
+                  <div class="suite-row-head">
+                    <span class="suite-id mono">{{ s.id }}</span>
+                    <span class="badge">{{ s.family }}</span>
+                  </div>
+                  <div class="suite-desc">{{ s.description }}</div>
+                </button>
+                <div *ngIf="filteredSuites.length === 0" class="muted small empty-msg">
+                  No built-in suites match your filter.
+                </div>
+              </div>
+            </mat-card-content>
+          </mat-card>
+
+          <mat-card class="panel-card">
+            <mat-card-title>
+              2. Configure &amp; Launch
+              <span *ngIf="selectedSuite" class="mono title-chip">{{ selectedSuite.id }}</span>
+            </mat-card-title>
+            <mat-card-content *ngIf="selectedSuite as suite">
+              <p class="muted small suite-summary">{{ suite.label }} — {{ suite.description }}</p>
+
+              <div class="arm-section" *ngIf="suite.availableArms.length > 0">
+                <span class="section-label">Arms:</span>
+                <div class="arm-chips">
+                  <button
+                    type="button"
+                    *ngFor="let arm of suite.availableArms"
+                    class="arm-chip"
+                    [class.active]="isArmSelected(arm)"
+                    (click)="toggleArm(arm)">
+                    <mat-icon>{{ isArmSelected(arm) ? 'check_circle' : 'radio_button_unchecked' }}</mat-icon>
+                    <span class="mono">{{ arm }}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="form-grid">
+                <mat-form-field appearance="outline" *ngIf="suite.supportsMode">
+                  <mat-label>Mode</mat-label>
+                  <mat-select [(ngModel)]="mode">
+                    <mat-option *ngFor="let m of suite.availableModes" [value]="m">{{ m }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="suite.supportsRagbenchDomain">
+                  <mat-label>RAGBench Domain</mat-label>
+                  <mat-select [(ngModel)]="ragbenchDomain">
+                    <mat-option *ngFor="let d of ragbenchDomains" [value]="d">{{ d }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Case Limit</mat-label>
+                  <input matInput type="number" min="1" max="100000" [(ngModel)]="limit" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Provider</mat-label>
+                  <mat-select [(ngModel)]="provider">
+                    <mat-option value="">(default / none)</mat-option>
+                    <mat-option *ngFor="let p of providers" [value]="p">{{ p }}</mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Model</mat-label>
+                  <input matInput [(ngModel)]="model" placeholder="opus, gpt-5.4, Qwen2.5-7B-Instruct" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Effort</mat-label>
+                  <mat-select [(ngModel)]="effort">
+                    <mat-option value="">(default)</mat-option>
+                    <mat-option value="low">low</mat-option>
+                    <mat-option value="medium">medium</mat-option>
+                    <mat-option value="high">high</mat-option>
+                  </mat-select>
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Auth</mat-label>
+                  <input matInput [(ngModel)]="auth" placeholder="oauth" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Credential</mat-label>
+                  <input matInput [(ngModel)]="credential" placeholder="default" />
+                </mat-form-field>
+              </div>
+
+              <div class="toggles-row">
+                <mat-checkbox *ngIf="suite.supportsInProcess" [(ngModel)]="inProcess">
+                  In-process (zero server)
+                </mat-checkbox>
+                <mat-checkbox *ngIf="suite.supportsCrawlCorpus" [(ngModel)]="crawlCorpus">
+                  Crawl corpus (--crawl-corpus)
+                </mat-checkbox>
+                <mat-checkbox [(ngModel)]="resume">Resume checkpoint</mat-checkbox>
+                <mat-checkbox [(ngModel)]="showAdvanced">Advanced options</mat-checkbox>
+              </div>
+
+              <div *ngIf="showAdvanced" class="form-grid advanced-box">
+                <mat-form-field appearance="outline">
+                  <mat-label>Custom Job Name</mat-label>
+                  <input matInput [(ngModel)]="jobName" placeholder="auto-generated if empty" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Direct Runner</mat-label>
+                  <input matInput [(ngModel)]="runner" placeholder="vllm, ollama, lmstudio, openai-compat" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>API Base URL</mat-label>
+                  <input matInput [(ngModel)]="apiBase" placeholder="http://localhost:8000/v1" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Top-K</mat-label>
+                  <input matInput type="number" min="1" max="1000" [(ngModel)]="topK" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Concurrency</mat-label>
+                  <input matInput type="number" min="1" max="64" [(ngModel)]="concurrency" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Project Dir</mat-label>
+                  <input matInput [(ngModel)]="projectDir" placeholder="/tmp/eval-project" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Reuse Project</mat-label>
+                  <input matInput [(ngModel)]="reuseProject" placeholder="reuse crawled index/kgraph" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Crawl Model</mat-label>
+                  <input matInput [(ngModel)]="crawlModel" placeholder="haiku (for semantic .kgraph)" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="suite.supportsJudgeModel">
+                  <mat-label>Judge Model</mat-label>
+                  <input matInput [(ngModel)]="judgeModel" placeholder="opus" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline" *ngIf="suite.supportsJudgeModel">
+                  <mat-label>Observer Model</mat-label>
+                  <input matInput [(ngModel)]="observerModel" placeholder="haiku" />
+                </mat-form-field>
+
+                <mat-form-field appearance="outline">
+                  <mat-label>Override Arms CSV</mat-label>
+                  <input matInput [(ngModel)]="customArmsCsv" placeholder="optional custom arms" />
+                </mat-form-field>
+              </div>
+
+              <div class="form-actions">
+                <button mat-raised-button color="primary" (click)="runEval()" [disabled]="launching || !evalsAvailable">
+                  <mat-icon>play_arrow</mat-icon>
+                  {{ launching ? 'Launching...' : 'Run Eval' }}
+                </button>
+                <button mat-stroked-button (click)="previewCommand()" [disabled]="launching || !evalsAvailable">
+                  <mat-icon>terminal</mat-icon> Preview Command
+                </button>
+              </div>
+
+              <div *ngIf="dryRunCommand" class="command-preview">
+                <div class="section-label">Resolved Command:</div>
+                <pre class="mono">{{ dryRunCommand }}</pre>
+              </div>
+            </mat-card-content>
+          </mat-card>
+        </div>
+      </div>
+    </mat-tab>
+
+    <!-- TAB 2: ACTIVE & RECENT JOBS -->
+    <mat-tab [label]="'Jobs (' + jobs.length + ')'">
+      <div class="tab-body">
+        <div class="filter-row">
+          <mat-form-field appearance="outline" class="field-sm">
+            <mat-label>Status</mat-label>
+            <mat-select [(ngModel)]="jobsStatusFilter" (selectionChange)="loadJobs()">
+              <mat-option value="all">All</mat-option>
+              <mat-option value="running">Running</mat-option>
+              <mat-option value="completed">Completed</mat-option>
+              <mat-option value="failed">Failed</mat-option>
+              <mat-option value="cancelled">Cancelled</mat-option>
+            </mat-select>
+          </mat-form-field>
+          <button mat-stroked-button (click)="loadJobs()" [disabled]="loadingJobs">
+            <mat-icon>refresh</mat-icon> Refresh Jobs
+          </button>
+        </div>
+
+        <div class="jobs-split">
+          <div class="jobs-table-wrap">
+            <table class="data-table" *ngIf="jobs.length > 0">
+              <thead>
+                <tr>
+                  <th>Job</th>
+                  <th>Suite</th>
+                  <th>Status</th>
+                  <th>Model</th>
+                  <th>Elapsed</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  *ngFor="let job of jobs"
+                  [class.selected]="selectedJob?.jobId === job.jobId"
+                  (click)="inspectJob(job.jobId)">
+                  <td class="mono small">{{ job.jobId }}</td>
+                  <td class="mono">{{ job.suite }}</td>
+                  <td>
+                    <span class="status-pill" [ngClass]="'status-' + job.status">{{ job.status }}</span>
+                  </td>
+                  <td class="small">{{ job.provider || job.runner || 'local' }}{{ job.model ? ' / ' + job.model : '' }}</td>
+                  <td class="small">{{ formatDuration(job.elapsedMs) }}</td>
+                  <td class="row-actions" (click)="$event.stopPropagation()">
+                    <button mat-button (click)="inspectJob(job.jobId)">Logs</button>
+                    <button
+                      *ngIf="job.compareJsonPath"
+                      mat-button
+                      color="primary"
+                      (click)="openReport(job.jobId)">
+                      Report
+                    </button>
+                    <button
+                      *ngIf="job.status === 'running'"
+                      mat-button
+                      color="warn"
+                      (click)="cancelJob(job)">
+                      Cancel
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div *ngIf="jobs.length === 0" class="muted empty-msg">
+              No built-in eval jobs have been launched yet. Use the Run Eval tab or the <span class="mono">builtin_eval</span> MCP tool to start one.
+            </div>
+          </div>
+
+          <mat-card *ngIf="selectedJob as job" class="panel-card job-detail-card">
+            <mat-card-title>
+              <span class="mono">{{ job.jobId }}</span>
+              <span class="status-pill" [ngClass]="'status-' + job.status">{{ job.status }}</span>
+            </mat-card-title>
+            <mat-card-content>
+              <div class="meta-line small">
+                <span><strong>Suite:</strong> {{ job.suite }}</span>
+                <span><strong>PID:</strong> {{ job.pid }}</span>
+                <span *ngIf="job.exitCode !== undefined && job.exitCode !== null"><strong>Exit:</strong> {{ job.exitCode }}</span>
+                <span><strong>Elapsed:</strong> {{ formatDuration(job.elapsedMs) }}</span>
+              </div>
+              <div *ngIf="job.commandLine" class="mono small muted cmd-line">{{ job.commandLine }}</div>
+
+              <div class="log-header">
+                <span class="section-label">Live Log Output</span>
+                <div class="row-actions">
+                  <button mat-stroked-button (click)="inspectJob(job.jobId)" [disabled]="loadingJobDetail">
+                    <mat-icon>refresh</mat-icon> Tail
+                  </button>
+                  <button *ngIf="job.compareJsonPath" mat-raised-button color="primary" (click)="openReport(job.jobId)">
+                    Open Report
+                  </button>
+                  <button *ngIf="job.status === 'running'" mat-stroked-button color="warn" (click)="cancelJob(job)">
+                    Cancel Job
+                  </button>
+                </div>
+              </div>
+              <pre class="log-viewer mono">{{ job.logTail || '(no log output yet)' }}</pre>
+            </mat-card-content>
+          </mat-card>
+        </div>
+      </div>
+    </mat-tab>
+
+    <!-- TAB 3: SAVED REPORTS -->
+    <mat-tab [label]="'Reports (' + reports.length + ')'">
+      <div class="tab-body">
+        <div class="filter-row">
+          <mat-form-field appearance="outline" class="field-sm">
+            <mat-label>Family</mat-label>
+            <mat-select [(ngModel)]="reportsFamilyFilter" (selectionChange)="loadReports()">
+              <mat-option value="all">All families</mat-option>
+              <mat-option *ngFor="let fam of families" [value]="fam.id">{{ fam.label }}</mat-option>
+            </mat-select>
+          </mat-form-field>
+          <mat-form-field appearance="outline" class="field-grow">
+            <mat-label>Filter reports</mat-label>
+            <input matInput [(ngModel)]="reportsSearch" (keyup.enter)="loadReports()" placeholder="report ID or suite..." />
+          </mat-form-field>
+          <button mat-stroked-button (click)="loadReports()" [disabled]="loadingReports">
+            <mat-icon>search</mat-icon> Filter
+          </button>
+        </div>
+
+        <div class="reports-split">
+          <div class="reports-table-wrap">
+            <table class="data-table" *ngIf="reports.length > 0">
+              <thead>
+                <tr>
+                  <th>Report</th>
+                  <th>Track</th>
+                  <th>Best Arm</th>
+                  <th>Score</th>
+                  <th>Cases</th>
+                  <th>Errors</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  *ngFor="let rep of reports"
+                  [class.selected]="selectedReport?.reportId === rep.reportId"
+                  (click)="openReport(rep.reportId)">
+                  <td class="mono small">{{ rep.reportId }}</td>
+                  <td class="mono small">{{ rep.track }}</td>
+                  <td class="mono small">{{ rep.bestArm || '—' }}</td>
+                  <td>
+                    <strong>{{ formatPercent(rep.bestScore) }}</strong>
+                    <span class="muted small" *ngIf="rep.primaryMetricName"> ({{ rep.primaryMetricName }})</span>
+                  </td>
+                  <td class="small">{{ rep.totalCases }}</td>
+                  <td class="small" [class.err-count]="rep.totalErrors > 0">{{ rep.totalErrors }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div *ngIf="reports.length === 0" class="muted empty-msg">
+              No saved comparison reports found.
+            </div>
+          </div>
+
+          <mat-card *ngIf="selectedReport as detail" class="panel-card report-detail-card">
+            <mat-card-title>
+              <span class="mono">{{ detail.reportId }}</span>
+              <span class="badge">{{ detail.report.track || 'eval' }}</span>
+            </mat-card-title>
+            <mat-card-content>
+              <div class="row-actions" style="margin-bottom: 10px;">
+                <span class="muted small mono">{{ detail.jsonPath }}</span>
+                <button *ngIf="detail.markdown" mat-stroked-button (click)="showReportMarkdown = !showReportMarkdown">
+                  {{ showReportMarkdown ? 'Show Table' : 'Show Markdown' }}
+                </button>
+              </div>
+
+              <pre *ngIf="showReportMarkdown && detail.markdown" class="log-viewer mono">{{ detail.markdown }}</pre>
+
+              <ng-container *ngIf="!showReportMarkdown">
+                <table class="data-table" *ngIf="detail.report.arms?.length">
+                  <thead>
+                    <tr>
+                      <th>Arm</th>
+                      <th>Primary</th>
+                      <th>Cases</th>
+                      <th>Errors</th>
+                      <th>Metrics</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr *ngFor="let arm of detail.report.arms">
+                      <td class="mono">{{ arm.arm }}</td>
+                      <td>
+                        <strong>{{ formatPercent(arm.primaryScore) }}</strong>
+                        <span class="muted small"> {{ arm.primaryMetricName }}</span>
+                      </td>
+                      <td>{{ arm.totalCases }}</td>
+                      <td [class.err-count]="arm.errors > 0">{{ arm.errors }}</td>
+                      <td class="small">
+                        <span class="metric-chip" *ngFor="let m of metricEntries(arm.metrics)">
+                          {{ m.key }}: {{ m.value }}
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+
+                <div *ngIf="detail.report.paired?.length" class="paired-block">
+                  <h3>Paired Comparison</h3>
+                  <div *ngFor="let p of detail.report.paired" class="paired-row">
+                    <span class="mono"><strong>{{ p.baseline }}</strong> vs <strong>{{ p.other }}</strong></span>
+                    <span [class.delta-pos]="p.primaryDeltaPp > 0" [class.delta-neg]="p.primaryDeltaPp < 0">
+                      {{ p.primaryDeltaPp >= 0 ? '+' : '' }}{{ p.primaryDeltaPp.toFixed(1) }} pp
+                    </span>
+                    <span class="small muted">W/T/L: {{ p.baselineWins }}/{{ p.ties }}/{{ p.baselineLosses }}</span>
+                  </div>
+                </div>
+              </ng-container>
+            </mat-card-content>
+          </mat-card>
+        </div>
+      </div>
+    </mat-tab>
+  </mat-tab-group>
+</section>
