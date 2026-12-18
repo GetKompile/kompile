@@ -45,7 +45,7 @@ public final class HuggingFaceModelLibrary {
     private static final Pattern SHARD_PATTERN = Pattern.compile(
             "(?i)(.+)-(\\d{4,6})-of-(\\d{4,6})(\\.(?:gguf|safetensors|bin|pt|pth|onnx))$");
     private static final Pattern QUANT_PATTERN = Pattern.compile(
-            "(?i)(?:^|[-_./])((?:UD-)?(?:IQ\\d_(?:XXS|XS|NL|S|M|L|[A-Z0-9]+)|Q\\d_(?:K_(?:XXS|XS|XL|S|M|L)|K|[01](?:_XL|_L|_M|_S)?|F16|BF16)|TQ[12]_0)|MXFP4(?:_MOE)?|NVFP4|FP4|FP8|FP16|BF16|F16|F32|INT8|INT4|AWQ|GPTQ)(?:$|[-_./])");
+            "(?i)(?:^|[-_./])((?:UD-)?(?:IQ\\d_(?:XXS|XS|NL|S|M|L|[A-Z0-9]+)|Q\\d_(?:K_(?:XXS|XS|XL|S|M|L)|K|[01](?:_XL|_L|_M|_S)?|F16|BF16)|TQ[12]_0)|MLX[-_](?:AD[-_])?[234568]BIT|BNB[-_][48]BIT|[234568]BIT|MXFP4(?:_MOE)?|NVFP4|FP4|FP8|FP16|BF16|F16|F32|INT8|INT4|W4A16|W8A8|EXL2|AWQ|GPTQ|AQLM|HQQ|EETQ)(?:$|[-_./])");
 
     @FunctionalInterface
     public interface RepoInspector {
@@ -249,7 +249,7 @@ public final class HuggingFaceModelLibrary {
                 String base = lower.contains("/") ? lower.substring(lower.lastIndexOf('/') + 1) : lower;
                 if (base.contains("mmproj")) {
                     mmprojFiles.add(entry);
-                } else if (!base.startsWith("mtp-") && !base.startsWith("mtp_")) {
+                } else if (!isAuxiliaryGgufFilename(base)) {
                     ggufModels.add(entry);
                 }
             } else if (lower.endsWith(".safetensors")) {
@@ -418,6 +418,12 @@ public final class HuggingFaceModelLibrary {
             long totalSize = weightsSize + supportBytes;
             String primaryPath = group.get(0).path();
             String quant = inferQuantization(repository + "/" + primaryPath);
+            boolean isMlxRepo = repository.toLowerCase(Locale.ROOT).contains("mlx");
+            if (isMlxRepo && quant != null && !quant.startsWith("MLX")) {
+                quant = "MLX-" + quant;
+            } else if (isMlxRepo && quant == null) {
+                quant = "MLX";
+            }
             addCandidate(candidates, repository, revision, primaryPath, totalSize, weightsSize, format,
                     quant != null ? quant : "unquantized", group, markFirstRecommended && i == 0, assets);
         }
@@ -464,6 +470,26 @@ public final class HuggingFaceModelLibrary {
         for (String asset : assets) {
             assetsArr.add(asset);
         }
+    }
+
+    static boolean isAuxiliaryGgufFilename(String lowerBaseName) {
+        if (lowerBaseName == null || lowerBaseName.isEmpty()) {
+            return false;
+        }
+        return lowerBaseName.contains("mmproj")
+                || lowerBaseName.startsWith("mtp-")
+                || lowerBaseName.startsWith("mtp_")
+                || lowerBaseName.contains("imatrix")
+                || lowerBaseName.contains("control_vector")
+                || lowerBaseName.contains("control-vector")
+                || lowerBaseName.contains("-lora")
+                || lowerBaseName.contains("_lora")
+                || lowerBaseName.startsWith("lora-")
+                || lowerBaseName.startsWith("lora_")
+                || lowerBaseName.contains("-adapter")
+                || lowerBaseName.contains("_adapter")
+                || lowerBaseName.startsWith("adapter-")
+                || lowerBaseName.startsWith("adapter_");
     }
 
     static String inferQuantization(String filename) {

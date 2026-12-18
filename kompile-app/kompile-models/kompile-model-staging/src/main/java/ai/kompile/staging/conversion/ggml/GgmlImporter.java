@@ -16,6 +16,7 @@
 
 package ai.kompile.staging.conversion.ggml;
 
+import ai.kompile.utils.GgufMetadataReader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -177,6 +178,18 @@ public class GgmlImporter {
             }
         }
 
+        String architecture = getStringMetadata(metadata, "general.architecture");
+        String modelName = getStringMetadata(metadata, "general.name");
+        String quantizationType = resolveQuantizationType(metadata);
+        String generalType = getStringMetadata(metadata, "general.type");
+        if (generalType == null || generalType.isBlank()) {
+            generalType = "clip".equalsIgnoreCase(architecture) ? "mmproj" : "model";
+        }
+        log.info("Detected GGUF v{} [{}]: name={}, arch={}, quant={}, tensors={}",
+                version, generalType, modelName != null ? modelName : "unnamed",
+                architecture != null ? architecture : "unknown",
+                quantizationType != null ? quantizationType : "unknown", tensorCount);
+
         // Extract model information from metadata
         return GgmlModelInfo.builder()
                 .valid(true)
@@ -184,9 +197,9 @@ public class GgmlImporter {
                 .version(version)
                 .tensorCount((int) tensorCount)
                 .fileSizeBytes(fileSize)
-                .architecture(getStringMetadata(metadata, "general.architecture"))
-                .modelName(getStringMetadata(metadata, "general.name"))
-                .quantizationType(getStringMetadata(metadata, "general.file_type"))
+                .architecture(architecture)
+                .modelName(modelName)
+                .quantizationType(quantizationType)
                 .contextLength(getIntMetadata(metadata, getArchKey(metadata, "context_length")))
                 .embeddingDimension(getIntMetadata(metadata, getArchKey(metadata, "embedding_length")))
                 .numAttentionHeads(getIntMetadata(metadata, getArchKey(metadata, "attention.head_count")))
@@ -423,6 +436,17 @@ public class GgmlImporter {
             return arch + "." + suffix;
         }
         return suffix;
+    }
+
+    private String resolveQuantizationType(Map<String, Object> metadata) {
+        Object raw = metadata.get("general.file_type");
+        if (raw instanceof Number n) {
+            return GgufMetadataReader.fileTypeName(n.intValue());
+        }
+        if (raw instanceof String s && !s.isBlank()) {
+            return s;
+        }
+        return null;
     }
 
     private String getStringMetadata(Map<String, Object> metadata, String key) {

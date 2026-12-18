@@ -15,6 +15,7 @@
  */
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.utils.GgufMetadataReader;
 import ai.kompile.utils.HashUtils;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
@@ -26,7 +27,10 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.KompileLocalModels;
 import ai.kompile.cli.main.install.registry.ComponentRegistry;
+import ai.kompile.cli.main.models.LocalModelBootstrapService;
+import ai.kompile.cli.main.models.LocalModelCatalog;
 import ai.kompile.cli.main.models.LocalModelDiagnosticsConfig;
+import ai.kompile.cli.main.models.LocalModelMetadataResolver;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
 import ai.kompile.cli.main.project.LocalSubprocessWatchdog;
 import ai.kompile.cli.main.util.OSResolver;
@@ -76,7 +80,6 @@ import java.util.regex.Pattern;
  */
 public final class KompileLocalServingBootstrap {
 
-    public static final String DEFAULT_MODEL = "Qwen2.5-0.5B-Instruct";
     /** Optional {@code Consumer<StartupProgress>} runtime option for live loading progress. */
     public static final String PROGRESS_LISTENER_OPTION = "progressListener";
     static final String SERVING_EXECUTABLE_PROPERTY = "kompile.model.serving.executable";
@@ -115,7 +118,7 @@ public final class KompileLocalServingBootstrap {
 
     /**
      * Structured progress update emitted while a local model is bootstrapped, downloaded,
-     * started, and loaded from disk into RAM/GPU.
+     * staged/converted, started, and loaded from disk into RAM/GPU.
      */
     public record StartupProgress(
             String phase,
@@ -285,7 +288,7 @@ public final class KompileLocalServingBootstrap {
         Path componentDirectory = componentDirectory();
         Path installHome = resolveInstallHome(componentDirectory);
         Consumer<StartupProgress> progress = progressListener(options);
-        String requested = firstNonBlank(config.getModel(), DEFAULT_MODEL);
+        String requested = firstNonBlank(config.getModel(), "(configured local model)");
         emitProgress(progress, "resolving",
                 "Bootstrapping local model " + requested + "...", requested,
                 "Checking local model cache and preparing runtime", 0L);
@@ -478,21 +481,60 @@ public final class KompileLocalServingBootstrap {
             throw new BootstrapException("Failed to resolve staged artifact path: " + e.getMessage(), e);
         }
 
+        String ggufSummary = describeGgufArtifact(modelPath);
+        if (ggufSummary != null) {
+            System.err.println("  Detected GGUF: " + ggufSummary);
+        }
         System.err.println("  Converting to staged SameDiff archive (once, backend="
                 + stringOption(runtimeOptions, "conversionBackend", "cpu") + "): "
                 + staged.getFileName());
         Consumer<StartupProgress> progress = progressListener(runtimeOptions);
         long start = System.currentTimeMillis();
+        String convertDetail = ggufSummary != null
+                ? ggufSummary + " -> " + staged.getFileName()
+                : "Cached on disk after first load (" + modelPath.getFileName() + ")";
         emitProgress(progress, "converting",
                 "Converting " + model.modelId() + " to SameDiff format (one-time)...",
                 model.modelId(),
-                "Cached on disk after first load (" + modelPath.getFileName() + ")",
+                convertDetail,
                 0L);
         runOnceConversion(model.modelId(), modelPath, staged, weightDtype, installHome, componentDirectory,
                 properties, environment, runtimeOptions, progress, start);
         System.err.printf("  Conversion completed in %ds; converter process exited%n",
                 (System.currentTimeMillis() - start) / 1000);
         return new ResolvedModel(model.modelId(), staged, model.tokenizerPath());
+    }
+
+    static String describeGgufArtifact(Path path) {
+        if (path == null) {
+            return null;
+        }
+        try {
+            Path target = path;
+            if (Files.isDirectory(path)) {
+                try (var stream = Files.list(path)) {
+                    target = stream.filter(Files::isRegularFile)
+                            .filter(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gguf"))
+                            .sorted()
+                            .filter(p -> {
+                                String lower = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                                return !lower.contains("mmproj") && !lower.startsWith("mtp-") && !lower.startsWith("mtp_");
+                            })
+                            .findFirst()
+                            .orElse(null);
+                }
+            } else if (!path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".gguf")) {
+                return null;
+            }
+            if (target == null) {
+                return null;
+            }
+            return GgufMetadataReader.inspect(target)
+                    .map(GgufMetadataReader.GgufTypeInfo::summary)
+                    .orElse(null);
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     /**
@@ -811,11 +853,27 @@ public final class KompileLocalServingBootstrap {
                 processBuilder.redirectInput(ProcessBuilder.Redirect.from(nullDevice()));
                 processBuilder.redirectOutput(ProcessBuilder.Redirect.appendTo(detachedLogFile.toFile()));
             }
+            String detectedGguf = describeGgufArtifact(servingModel.modelPath());
+            if (detectedGguf == null && !servingModel.modelPath().equals(model.modelPath())) {
+                detectedGguf = describeGgufArtifact(model.modelPath());
+            }
+            LocalModelMetadataResolver.SafetensorsQuantInfo detectedStQuant = detectedGguf == null
+                    ? LocalModelMetadataResolver.inspectLocalSafetensorsQuantization(servingModel.modelPath())
+                    : null;
+            if (detectedStQuant != null && !detectedStQuant.supportedDirectly()) {
+                System.err.println("  Warning: " + detectedStQuant.summary());
+            }
+            String detectedSummary = detectedGguf != null
+                    ? detectedGguf
+                    : (detectedStQuant != null ? detectedStQuant.summary() : null);
             Consumer<StartupProgress> progress = progressListener(runtimeOptions);
+            String startDetail = detectedSummary != null
+                    ? detectedSummary + " (" + servingModel.modelPath().getFileName() + ")"
+                    : servingModel.modelPath().getFileName().toString();
             emitProgress(progress, "starting_server",
                     "Starting local model server for " + servingModel.modelId() + "...",
                     servingModel.modelId(),
-                    servingModel.modelPath().getFileName().toString(),
+                    startDetail,
                     0L);
             process = processBuilder.start();
             String projectRoot = stringOption(runtimeOptions, "projectRoot", null);
@@ -826,6 +884,9 @@ public final class KompileLocalServingBootstrap {
                 logWriter.putMetadata("processType", "model-serving");
                 logWriter.putMetadata("modelId", model.modelId());
                 logWriter.putMetadata("modelPath", servingModel.modelPath().toString());
+                if (detectedSummary != null) {
+                    logWriter.putMetadata("detectedModelType", detectedSummary);
+                }
                 logWriter.putMetadata("launcher", launcher.path().toString());
                 logWriter.putMetadata("streamMode", "COMBINED");
                 logWriter.putMetadata("initialProjectRoot", projectRoot);
@@ -841,6 +902,9 @@ public final class KompileLocalServingBootstrap {
             System.err.println("Using Kompile's standalone model-serving subprocess:");
             System.err.println("  Runtime: " + launcher.path());
             System.err.println("  Model: " + servingModel.modelPath());
+            if (detectedSummary != null) {
+                System.err.println("  Format: " + detectedSummary);
+            }
             System.err.println("  Endpoint: " + baseUrl);
             if (model.tokenizerPath() != null) {
                 System.err.println("  Tokenizer: " + model.tokenizerPath());
@@ -1901,34 +1965,43 @@ public final class KompileLocalServingBootstrap {
                                       Map<String, String> environment,
                                       Consumer<StartupProgress> progress)
             throws IOException {
-        String requested = selection == null || selection.isBlank()
-                ? DEFAULT_MODEL : selection.trim();
+        boolean explicitSelection = selection != null && !selection.isBlank();
+        String requested = explicitSelection ? selection.trim() : null;
+        if (requested == null) {
+            Path cwd = Path.of(System.getProperty("user.dir", ".")).toAbsolutePath().normalize();
+            requested = new LocalModelBootstrapService(
+                    kompileHome != null ? kompileHome : KompileHome.homeDirectory().toPath(),
+                    installHome != null ? installHome : KompileHome.installDirectory().toPath())
+                    .resolveActiveSlot(cwd, "chatLlm", "llm")
+                    .map(LocalModelBootstrapService.ResolvedSlot::selectedRef)
+                    .orElse(null);
+        }
         boolean spinIsolated = environment != null
                 && "true".equalsIgnoreCase(environment.get("KOMPILE_SPIN_ISOLATED"));
-        Path requestedPath = expandPath(requested);
-        // HuggingFace repo ids (owner/model) contain a separator but are never
-        // filesystem paths; they download into the shared cache on first use.
-        // An existing local path always wins, so a repo named like a relative
-        // directory still resolves from disk.
-        if (!spinIsolated && looksLikePath(requested) && !Files.exists(requestedPath)
-                && KompileLocalModels.isHuggingFaceRepoId(requested)) {
-            return resolveHuggingFaceModel(
-                    requested, installHome, kompileHome, environment, progress);
-        }
-        if (looksLikePath(requested)) {
-            if (!Files.exists(requestedPath)) {
-                throw new IOException("Configured Kompile local model does not exist: "
-                        + requestedPath);
+        if (requested != null) {
+            Path requestedPath = expandPath(requested);
+            // HuggingFace repo ids (owner/model) contain a separator but are never
+            // filesystem paths; they download into the shared cache on first use.
+            // An existing local path always wins, so a repo named like a relative
+            // directory still resolves from disk.
+            if (!spinIsolated && looksLikePath(requested) && !Files.exists(requestedPath)
+                    && KompileLocalModels.isHuggingFaceRepoId(requested)) {
+                return resolveHuggingFaceModel(
+                        requested, installHome, kompileHome, environment, progress);
             }
-            return resolveLocalModel(
-                    requestedPath, requested, installHome, kompileHome, environment);
+            if (looksLikePath(requested)) {
+                if (!Files.exists(requestedPath)) {
+                    throw new IOException("Configured Kompile local model does not exist: "
+                            + requestedPath);
+                }
+                return resolveLocalModel(
+                        requestedPath, requested, installHome, kompileHome, environment);
+            }
         }
-
-        boolean explicitSelection = selection != null && !selection.isBlank();
 
         // When a model id is explicitly selected, a project-registered model wins over the
         // default MODEL_ENV override so curated project inventories remain authoritative.
-        if (explicitSelection) {
+        if (explicitSelection && requested != null) {
             Path projectArtifact = LocalProjectModelBootstrap.projectModelArtifact(requested);
             if (projectArtifact != null) {
                 return resolveLocalModel(
@@ -1942,14 +2015,15 @@ public final class KompileLocalServingBootstrap {
             if (!Files.exists(path)) {
                 throw new IOException(MODEL_ENV + " does not exist: " + path);
             }
+            String envId = requested != null ? requested : modelUnitId(path);
             return resolveLocalModel(
-                    path, requested, installHome, kompileHome, environment);
+                    path, envId, installHome, kompileHome, environment);
         }
 
         // A configured project-registered chat model wins over the loose filesystem
         // scan: the project registry is the deliberate selection, and its staged
         // artifact and tokenizer were validated by model_runtime acquisition.
-        if (!explicitSelection) {
+        if (!explicitSelection && requested != null) {
             Path projectArtifact = LocalProjectModelBootstrap.projectModelArtifact(requested);
             if (projectArtifact != null) {
                 return resolveLocalModel(
@@ -1960,7 +2034,7 @@ public final class KompileLocalServingBootstrap {
         // HuggingFace repo ids (owner/model) are downloaded once into the shared
         // pipeline cache and then resolved from it. Project artifacts and local
         // paths above always win, keeping a deliberate on-disk selection sticky.
-        if (!spinIsolated && KompileLocalModels.isHuggingFaceRepoId(requested)) {
+        if (!spinIsolated && requested != null && KompileLocalModels.isHuggingFaceRepoId(requested)) {
             return resolveHuggingFaceModel(
                     requested, installHome, kompileHome, environment, progress);
         }
@@ -1973,7 +2047,7 @@ public final class KompileLocalServingBootstrap {
                     .resolve(".cache").resolve("kompile").resolve("models").resolve("pipelines"));
         }
 
-        String normalizedRequest = normalizeName(requested);
+        String normalizedRequest = requested == null ? "" : normalizeName(requested);
         List<Path> matches = new ArrayList<>();
         for (Path root : roots) {
             if (!Files.isDirectory(root)) continue;
@@ -1981,7 +2055,7 @@ public final class KompileLocalServingBootstrap {
                 files.filter(path -> Files.isRegularFile(path)
                                 ? isSupportedModelFile(path)
                                 : isModelDirectory(path))
-                        .filter(path -> matchesModel(
+                        .filter(path -> normalizedRequest.isEmpty() || matchesModel(
                                 normalizeName(path.getFileName().toString()),
                                 normalizedRequest))
                         .forEach(matches::add);
@@ -1990,19 +2064,27 @@ public final class KompileLocalServingBootstrap {
         // The id the picker listed names its model exactly; the fuzzy match only
         // decides between models nobody named outright.
         matches.sort(Comparator.comparing((Path path) ->
-                        !normalizeName(modelUnitId(path)).equals(normalizedRequest))
+                        !normalizedRequest.isEmpty()
+                                && !normalizeName(modelUnitId(path)).equals(normalizedRequest))
                 .thenComparingInt(KompileLocalServingBootstrap::modelPriority)
                 .thenComparing(path -> path.getFileName().toString()));
 
         if (matches.isEmpty()) {
-            throw new IOException("No installed Kompile chat model matches '" + requested
-                    + "'. Put a .gguf or .sdz model (or a vision-language package directory) "
-                    + "under ~/.kompile/models, register one "
-                    + "in the current project (model_runtime), set " + MODEL_ENV + ", "
-                    + "or use a HuggingFace id like Qwen/Qwen2.5-0.5B-Instruct-GGUF.");
+            String message = requested == null
+                    ? "No local Kompile chat model is selected or installed. Download one with "
+                      + "'kompile local-models download <owner/model>', select a chatLlm slot, "
+                      + "put a .gguf or .sdz model under ~/.kompile/models, or set " + MODEL_ENV + "."
+                    : "No installed Kompile chat model matches '" + requested
+                      + "'. Put a .gguf or .sdz model (or a vision-language package directory) "
+                      + "under ~/.kompile/models, register one "
+                      + "in the current project (model_runtime), set " + MODEL_ENV + ", "
+                      + "or pass a HuggingFace owner/model id.";
+            throw new IOException(message);
         }
+        Path chosen = matches.get(0);
         return resolveLocalModel(
-                matches.get(0), requested, installHome, kompileHome, environment);
+                chosen, requested != null ? requested : modelUnitId(chosen),
+                installHome, kompileHome, environment);
     }
 
     /** Spin-isolated roots stay inside the bundled runtime and never scan host-global caches. */
@@ -2104,6 +2186,7 @@ public final class KompileLocalServingBootstrap {
     /** A vision-language package, or a directory holding a runnable model and its tokenizer. */
     static boolean isModelDirectory(Path directory) {
         if (directory == null || !Files.isDirectory(directory)) return false;
+        if (LocalModelCatalog.isAdapterOnlyDirectory(directory)) return false;
         if (VisionLanguagePackageLayout.isPackageDirectory(directory)) return true;
         if (!Files.isRegularFile(directory.resolve(VisionLanguagePackageLayout.TOKENIZER))) {
             return false;
@@ -2120,7 +2203,7 @@ public final class KompileLocalServingBootstrap {
         String name = path.getFileName().toString();
         if (Files.isDirectory(path)) return name;
         String lower = name.toLowerCase(Locale.ROOT);
-        for (String extension : List.of(".gguf", ".sdz")) {
+        for (String extension : List.of(".gguf", ".sdz", ".fb")) {
             if (lower.endsWith(extension)) {
                 return name.substring(0, name.length() - extension.length());
             }
@@ -2436,7 +2519,7 @@ public final class KompileLocalServingBootstrap {
 
     private static boolean isSupportedModelFile(Path path) {
         String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
-        return name.endsWith(".gguf") || name.endsWith(".sdz");
+        return name.endsWith(".gguf") || name.endsWith(".sdz") || name.endsWith(".fb");
     }
 
     /**
@@ -2447,9 +2530,41 @@ public final class KompileLocalServingBootstrap {
     static boolean isConvertibleSourceFile(Path path) {
         String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
         return name.endsWith(".gguf") || name.endsWith(".ggml")
-                || name.endsWith(".sdz") || name.endsWith(".safetensors")
+                || name.endsWith(".sdz") || name.endsWith(".fb") || name.endsWith(".safetensors")
                 || name.endsWith(".onnx") || name.endsWith(".pb")
                 || name.endsWith(".h5") || name.endsWith(".keras");
+    }
+
+    /**
+     * Resolves a model id or file path and converts non-SameDiff artifacts (.gguf/.safetensors/.onnx)
+     * into a cached canonical {@code .sdz} ready for {@code ModelWorkflowSubprocessMain}.
+     */
+    public static Path resolveAndStageSameDiffArtifact(Path kompileHome,
+                                                       Path installHome,
+                                                       Path modelFilePath,
+                                                       String modelId,
+                                                       Path tokenizerPath) throws IOException {
+        if (modelFilePath == null || !Files.isRegularFile(modelFilePath)) {
+            throw new IOException("Model artifact not found: " + modelFilePath);
+        }
+        String lower = modelFilePath.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".sdz") || lower.endsWith(".fb")) {
+            return modelFilePath;
+        }
+        try {
+            ResolvedModel resolved = new ResolvedModel(modelId != null ? modelId : modelUnitId(modelFilePath),
+                    modelFilePath, tokenizerPath);
+            ResolvedModel staged = ensureStagedModel(
+                    resolved,
+                    installHome != null ? installHome : resolveInstallHome(componentDirectory()),
+                    componentDirectory(),
+                    System.getProperties(),
+                    System.getenv(),
+                    Map.of());
+            return staged.modelPath();
+        } catch (BootstrapException e) {
+            throw new IOException("Failed to stage model '" + modelId + "' to SameDiff format: " + e.getMessage(), e);
+        }
     }
 
     private static boolean isRunnable(Path path) {
