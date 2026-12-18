@@ -238,8 +238,17 @@ public final class LocalModelManagerService {
             }
         }
 
+        // 1b. User local model catalog (~/.kompile/models/<id> with training-artifact.json / catalog.json)
+        Set<Path> catalogDirs = new LinkedHashSet<>();
+        for (LocalModelCatalog.Entry entry : LocalModelCatalog.list(normHome)) {
+            Path entryPath = Path.of(entry.path()).toAbsolutePath().normalize();
+            catalogDirs.add(entryPath);
+            String key = entry.id().toLowerCase(Locale.ROOT);
+            byIdLower.put(key, LocalModelCatalog.toJsonNode(entry));
+        }
+
         // 2. Local model directories (~/.kompile/models and <installRoot>/models), excluding
-        //    the HuggingFace pipelines/ subtree already indexed (with completeness checks) above.
+        //    the HuggingFace pipelines/ subtree and catalog dirs already indexed above.
         for (Path modelsDir : List.of(normHome.resolve("models"), normInstall.resolve("models"))) {
             if (!Files.isDirectory(modelsDir)) {
                 continue;
@@ -249,6 +258,7 @@ public final class LocalModelManagerService {
             try (Stream<Path> stream = Files.walk(normModelsDir, 2)) {
                 stream.filter(p -> !p.equals(normModelsDir))
                         .filter(p -> !p.startsWith(nestedPipelines))
+                        .filter(p -> catalogDirs.stream().noneMatch(p::startsWith))
                         .filter(p -> isModelArtifactFile(p) || (Files.isDirectory(p) && hasModelPayload(p)))
                         .sorted(Comparator.comparing(Path::toString))
                         .forEach(p -> {
@@ -851,7 +861,17 @@ public final class LocalModelManagerService {
             }
         }
         if (matched == null) {
-            throw new IOException("Cached HuggingFace model not found: " + cleanModel);
+            Optional<LocalModelCatalog.Entry> catalogEntry = LocalModelCatalog.find(normHome, cleanModel);
+            if (catalogEntry.isPresent() && LocalModelCatalog.remove(normHome, cleanModel)) {
+                ObjectNode out = MAPPER.createObjectNode();
+                out.put("ok", true);
+                out.put("removed", cleanModel);
+                out.put("source", "local-catalog");
+                out.put("directory", catalogEntry.get().path());
+                out.put("message", "Removed local catalog model '" + cleanModel + "' (" + catalogEntry.get().path() + ").");
+                return out;
+            }
+            throw new IOException("Cached HuggingFace or local catalog model not found: " + cleanModel);
         }
         deleteTree(matched);
         ObjectNode out = MAPPER.createObjectNode();
@@ -884,8 +904,20 @@ public final class LocalModelManagerService {
         String requested = normalizeRequestedModelId(modelId);
         try {
             Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+            List<RunningServer> servers = loadAndPruneServers(normHome);
+            if (requested == null || requested.isBlank()) {
+                for (RunningServer srv : servers) {
+                    String desiredSignature = desiredRuntimeSignature(normHome, srv.modelId());
+                    if (prefixCacheCompatible(srv, prefixCacheEnabled)
+                            && runtimeSignatureCompatible(srv, desiredSignature)
+                            && probeServingEndpointHealthy(srv)) {
+                        return URI.create(srv.baseUrl());
+                    }
+                }
+                return null;
+            }
             String desiredSignature = desiredRuntimeSignature(normHome, requested);
-            for (RunningServer srv : loadAndPruneServers(normHome)) {
+            for (RunningServer srv : servers) {
                 if (modelMatches(srv, requested)
                         && prefixCacheCompatible(srv, prefixCacheEnabled)
                         && runtimeSignatureCompatible(srv, desiredSignature)
@@ -1372,7 +1404,7 @@ public final class LocalModelManagerService {
 
     static String normalizeRequestedModelId(String modelId) {
         return modelId == null || modelId.isBlank()
-                ? KompileLocalServingBootstrap.DEFAULT_MODEL
+                ? ""
                 : modelId.trim();
     }
 
@@ -1856,7 +1888,7 @@ public final class LocalModelManagerService {
         if (!Files.isRegularFile(p)) return false;
         String lower = p.getFileName().toString().toLowerCase(Locale.ROOT);
         if (lower.endsWith(".part")) return false;
-        if (lower.endsWith(".sdz")) return true;
+        if (lower.endsWith(".sdz") || lower.endsWith(".fb")) return true;
         if (lower.endsWith(".gguf")) {
             return !isAuxiliaryGgufSidecar(lower) && hasCompleteSplitGguf(p);
         }
@@ -1886,7 +1918,7 @@ public final class LocalModelManagerService {
     }
 
     private static String stripModelExt(String fileName) {
-        for (String ext : List.of(".gguf", ".sdz", ".safetensors")) {
+        for (String ext : List.of(".gguf", ".sdz", ".fb", ".safetensors")) {
             if (fileName.toLowerCase(Locale.ROOT).endsWith(ext)) {
                 return fileName.substring(0, fileName.length() - ext.length());
             }

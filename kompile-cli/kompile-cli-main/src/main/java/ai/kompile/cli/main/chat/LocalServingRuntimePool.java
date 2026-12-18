@@ -631,7 +631,7 @@ public final class LocalServingRuntimePool {
 
     private static String normalizeModelId(String modelId) {
         return modelId == null || modelId.isBlank()
-                ? KompileLocalServingBootstrap.DEFAULT_MODEL : modelId.trim();
+                ? "" : modelId.trim();
     }
 
     private static Path normalize(Path path) {
