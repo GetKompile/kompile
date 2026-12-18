@@ -22,6 +22,7 @@ import ai.kompile.cli.main.chat.agent.SubagentContainment;
 import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
 import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
+import ai.kompile.cli.common.agent.acp.AcpProtocol;
 import ai.kompile.cli.main.chat.mcp.McpDiagnostics;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
@@ -337,6 +338,28 @@ final class AgyCliClient implements AutoCloseable {
         this.mcpServerEnvironment = environment == null ? null : Map.copyOf(environment);
     }
 
+    /** Session-scoped external MCP servers forwarded natively in ACP {@code session/new}. */
+    private volatile List<AcpProtocol.McpServerConfig> additionalMcpServers = List.of();
+
+    void setAdditionalMcpServers(List<AcpProtocol.McpServerConfig> servers) {
+        this.additionalMcpServers = servers == null ? List.of() : List.copyOf(servers);
+    }
+
+    static List<AgyAcpSession.McpServer> toAgyMcpServers(List<AcpProtocol.McpServerConfig> servers) {
+        if (servers == null || servers.isEmpty()) return List.of();
+        List<AgyAcpSession.McpServer> out = new ArrayList<>();
+        for (AcpProtocol.McpServerConfig s : servers) {
+            if (s == null || s.name() == null || s.name().isBlank()) continue;
+            if ("kompile".equalsIgnoreCase(s.name().trim())) continue;
+            if (s.isRemote()) {
+                out.add(AgyAcpSession.McpServer.remote(s.name().trim(), s.url()));
+            } else if (s.command() != null && !s.command().isBlank()) {
+                out.add(AgyAcpSession.McpServer.stdio(s.name().trim(), s.command(), s.args(), s.env()));
+            }
+        }
+        return List.copyOf(out);
+    }
+
     /** The stored Gemini API key the server runs on; null runs agy on its own sign-in. */
     private volatile ChatConfig.AgyLogin login;
 
@@ -557,6 +580,8 @@ final class AgyCliClient implements AutoCloseable {
         Path geminiDir = AgyAccountPolicy.geminiDir(effectiveGeminiEnv);
         boolean allowLiveStatusProbe = (binaryOverride == null || binaryOverride.isBlank())
                 && !extraEnvironment.containsKey("GEMINI_HOME");
+        List<AgyAcpSession.McpServer> sessionMcpServers = utilityToolFree
+                ? List.of() : toAgyMcpServers(additionalMcpServers);
         String identity = String.join("\u0000", arguments) + "|"
                 + loginIdentity(selected, binary, geminiDir, allowLiveStatusProbe)
                 + "|toolFree=" + utilityToolFree
@@ -564,6 +589,7 @@ final class AgyCliClient implements AutoCloseable {
                 + "|depth=" + depth + "|" + new TreeMap<>(runEnvironment)
                 + "|" + (serverEnvironment == null ? "no-kompile-server" : new TreeMap<>(serverEnvironment))
                 + "|" + new TreeMap<>(extraEnvironment)
+                + "|mcp=" + sessionMcpServers
                 + "|gate=" + (gateFile == null ? "" : gateFile);
         AgyAcpSession.Launch launch = new AgyAcpSession.Launch(binary, arguments, Path.of(workingDirectory),
                 environment -> {
@@ -571,7 +597,7 @@ final class AgyCliClient implements AutoCloseable {
                             runEnvironment, serverEnvironment, gateFile);
                     environment.putAll(extraEnvironment);
                     return List.of();
-                }, identity, effectiveSkipPermissions, List.of(), instructions);
+                }, identity, effectiveSkipPermissions, sessionMcpServers, instructions);
         if (serverEnvironment != null) launch = launch.awaitingKompileTools();
 
         String sessionId;

@@ -19,6 +19,7 @@ package ai.kompile.cli.main.chat;
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.mcp.McpSseClient;
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.tools.ChronologicalMemoryTimeline;
 import ai.kompile.cli.main.chat.tools.MemoryTool;
 import ai.kompile.cli.main.chat.incidents.IncidentStore;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -76,6 +77,10 @@ public class ChatMemory {
     static final int MAX_CACHED_TRANSCRIPT_SESSIONS = 64;
     static final int MAX_CACHED_TRANSCRIPT_CHARS = 4_000_000;
     static final int MAX_CACHED_TURN_CHARS = 16_384;
+    /** Bound inline Turn-1 transcript refresh so huge ~/.kompile/conversations trees never stall chat startup. */
+    static final long DEFAULT_REFRESH_BUDGET_MS = 1_500L;
+    /** Skip parsing individual multi-MiB transcripts inline during Turn-1 enrichment; use transcript_search for deep dives. */
+    static final long MAX_TRANSCRIPT_SCAN_BYTES = 4L * 1024 * 1024;
 
     private final McpSseClient mcpClient; // may be null in local mode
     private final ObjectMapper objectMapper;
@@ -246,6 +251,23 @@ public class ChatMemory {
         int contextLimit = compactBudget ? effectiveBudget : MAX_MEMORY_CONTEXT_CHARS + taskMemory.length();
         int retrievalRoom = compactBudget ? Math.min(MIN_RETRIEVAL_ROOM, effectiveBudget / 4) : MIN_RETRIEVAL_ROOM;
         int retrievalLimit = Math.max(0, contextLimit - retrievalRoom);
+
+        // 1b. Chronological timeline / temporal-range shards when the prompt asks a temporal question.
+        if (persistentMemoryEnabled && context.length() < retrievalLimit
+                && ChronologicalMemoryTimeline.hasTemporalCue(query)) {
+            try {
+                Path projectMemDir = workDir.resolve(".kompile").resolve("memory");
+                int temporalBudget = Math.min(1800, Math.max(0, contextLimit - context.length() - 64));
+                String temporal = temporalBudget >= 200
+                        ? ChronologicalMemoryTimeline.selectTemporalShards(projectMemDir, query, temporalBudget)
+                        : "";
+                if (!temporal.isBlank()) {
+                    context.append("[Chronological memory]\n").append(temporal).append("\n");
+                }
+            } catch (IOException ignored) {
+                // Best-effort chronological enrichment; never fail a chat turn.
+            }
+        }
 
         // 2. Search previous conversation transcripts. Skipped once the leading
         // sections fill the budget: the result would be truncated away unseen.
@@ -543,15 +565,31 @@ public class ChatMemory {
     // ========================================================================
 
     private synchronized void refreshCacheIfNeeded() {
-        refreshCacheIfNeeded(MAX_CACHED_TRANSCRIPT_SESSIONS, MAX_CACHED_TRANSCRIPT_CHARS, MAX_CACHED_TURN_CHARS);
+        refreshCacheIfNeeded(MAX_CACHED_TRANSCRIPT_SESSIONS, MAX_CACHED_TRANSCRIPT_CHARS,
+                MAX_CACHED_TURN_CHARS, DEFAULT_REFRESH_BUDGET_MS);
     }
 
     synchronized void refreshCacheIfNeeded(int maxSessions, int maxTotalChars, int maxTurnChars) {
+        refreshCacheIfNeeded(maxSessions, maxTotalChars, maxTurnChars, DEFAULT_REFRESH_BUDGET_MS);
+    }
+
+    synchronized void refreshCacheIfNeeded(int maxSessions, int maxTotalChars, int maxTurnChars,
+                                           long budgetMillis) {
         long now = System.currentTimeMillis();
         if (transcriptCache != null && (now - lastCacheRefresh) < CACHE_TTL_MS) {
             return;
         }
         lastCacheRefresh = now;
+
+        long startNanos = System.nanoTime();
+        long totalDeadlineNanos = budgetMillis > 0
+                ? startNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(budgetMillis)
+                : Long.MAX_VALUE;
+        // Reserve half of the budget for parsing the newest transcripts so directory
+        // enumeration on a huge ~/.kompile/conversations tree cannot consume the whole turn.
+        long scanDeadlineNanos = budgetMillis > 0
+                ? startNanos + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(1L, budgetMillis / 2L))
+                : Long.MAX_VALUE;
 
         // Re-parse only transcripts whose size or mtime moved, keeping only the
         // most recently updated sessions within a strict heap character budget.
@@ -561,23 +599,32 @@ public class ChatMemory {
         Map<String, FileStamp> stamps = new HashMap<>();
         if (Files.exists(conversationsDir)) {
             List<TranscriptFileCandidate> candidates = new ArrayList<>();
-            try (Stream<Path> files = Files.list(conversationsDir)) {
-                files.filter(p -> p.toString().endsWith(".txt"))
-                        .filter(p -> !p.getFileName().toString().equals("index.properties"))
-                        .forEach(p -> {
-                            String sid = p.getFileName().toString().replace(".txt", "");
-                            if (sid.equals(currentSessionId)) {
-                                return;
-                            }
-                            try {
-                                BasicFileAttributes attributes = Files.readAttributes(p, BasicFileAttributes.class);
-                                FileStamp stamp = new FileStamp(attributes.size(),
-                                        attributes.lastModifiedTime().toMillis());
-                                candidates.add(new TranscriptFileCandidate(sid, stamp));
-                            } catch (Exception ignored) {
-                                // Skip unreadable transcripts
-                            }
-                        });
+            try (java.nio.file.DirectoryStream<Path> files = Files.newDirectoryStream(conversationsDir)) {
+                int inspected = 0;
+                for (Path p : files) {
+                    if ((++inspected & 63) == 0 && System.nanoTime() >= scanDeadlineNanos) {
+                        break;
+                    }
+                    Path fileNamePath = p.getFileName();
+                    if (fileNamePath == null) continue;
+                    String fileName = fileNamePath.toString();
+                    if (!fileName.endsWith(".txt")) continue;
+                    String sid = fileName.substring(0, fileName.length() - 4);
+                    if (sid.equals(currentSessionId)) {
+                        continue;
+                    }
+                    try {
+                        BasicFileAttributes attributes = Files.readAttributes(p, BasicFileAttributes.class);
+                        if (!attributes.isRegularFile() || attributes.size() > MAX_TRANSCRIPT_SCAN_BYTES) {
+                            continue;
+                        }
+                        FileStamp stamp = new FileStamp(attributes.size(),
+                                attributes.lastModifiedTime().toMillis());
+                        candidates.add(new TranscriptFileCandidate(sid, stamp));
+                    } catch (Exception ignored) {
+                        // Skip unreadable transcripts
+                    }
+                }
             } catch (IOException e) {
                 // Best effort
             }
@@ -589,6 +636,9 @@ public class ChatMemory {
             int cachedChars = 0;
             for (TranscriptFileCandidate candidate : candidates) {
                 if (refreshed.size() >= maxSessions || cachedChars >= maxTotalChars) {
+                    break;
+                }
+                if (System.nanoTime() >= totalDeadlineNanos) {
                     break;
                 }
                 String sid = candidate.sessionId();

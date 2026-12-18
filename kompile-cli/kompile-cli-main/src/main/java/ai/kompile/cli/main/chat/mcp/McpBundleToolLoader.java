@@ -45,6 +45,9 @@ public final class McpBundleToolLoader implements AutoCloseable {
     private final List<CatalogState> catalogStates = new ArrayList<>();
     static final int MAX_CATALOG_PAGE_CHARS = 24_000;
     private static final int MAX_CATALOG_PAGE_SIZE = 100;
+    /** Workspaces interactively approved via console prompt in this JVM (avoids re-prompting on /clear). */
+    private static final Set<Path> INTERACTIVE_TRUSTED_WORKSPACES =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
     private volatile ToolRegistry registry;
     private volatile McpConfigStore.DashboardConfig dashboardConfig;
     private volatile Path workspace;
@@ -163,6 +166,15 @@ public final class McpBundleToolLoader implements AutoCloseable {
         }
         if (!loader.clients.isEmpty()) {
             loader.registerDiscoveryTools(registry);
+            // Explicitly requested ACP session MCP servers should be immediately visible to the
+            // model on turn 1 (bounded at 64 tools to avoid mega-catalog schema bloat).
+            int autoActivateLimit = 64;
+            int activated = 0;
+            for (McpTool tool : loader.tools) {
+                if (activated >= autoActivateLimit) break;
+                registry.getDynamicToolManager().activateTool(tool.id());
+                activated++;
+            }
         }
         return loader;
     }
@@ -206,12 +218,54 @@ public final class McpBundleToolLoader implements AutoCloseable {
             Map<String, McpConfigStore.ConfiguredServer> effectiveServers =
                     configStore.effectiveServers(includeProjectConfig);
             if (effectiveServers.isEmpty()) return loader;
+            List<McpConfigStore.ConfiguredServer> candidates = new ArrayList<>();
             for (McpConfigStore.ConfiguredServer server : effectiveServers.values()) {
-                if (McpConfigStore.RESERVED_SERVER_NAMES.contains(server.name())) {
-                    continue;
+                if (!McpConfigStore.RESERVED_SERVER_NAMES.contains(server.name())) {
+                    candidates.add(server);
                 }
-                loader.connectServer(server.name(), server.config(),
-                        configStore.workspace(), registry);
+            }
+            if (candidates.size() <= 1) {
+                for (McpConfigStore.ConfiguredServer server : candidates) {
+                    loader.connectServer(server.name(), server.config(),
+                            configStore.workspace(), registry);
+                }
+            } else {
+                int threads = Math.min(candidates.size(), 4);
+                java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(
+                        threads, runnable -> {
+                            Thread t = new Thread(runnable, "mcp-bundle-connect");
+                            t.setDaemon(true);
+                            return t;
+                        });
+                List<java.util.concurrent.Future<PreparedServer>> futures = new ArrayList<>(candidates.size());
+                try {
+                    Path resolvedWorkspace = configStore.workspace();
+                    for (McpConfigStore.ConfiguredServer server : candidates) {
+                        futures.add(pool.submit(() -> loader.prepareServer(
+                                server.name(), server.config(), resolvedWorkspace)));
+                    }
+                    // Register strictly in configured server order so tool/catalog collisions are deterministic.
+                    for (int i = 0; i < futures.size(); i++) {
+                        PreparedServer prepared;
+                        try {
+                            prepared = futures.get(i).get();
+                        } catch (java.util.concurrent.ExecutionException e) {
+                            closeRemainingPrepared(futures, i + 1);
+                            if (e.getCause() instanceof RuntimeException runtime) {
+                                throw runtime;
+                            }
+                            throw new IOException("MCP server connect failed", e.getCause());
+                        }
+                        try {
+                            loader.registerPreparedServer(prepared, registry);
+                        } catch (RuntimeException failure) {
+                            closeRemainingPrepared(futures, i + 1);
+                            throw failure;
+                        }
+                    }
+                } finally {
+                    pool.shutdownNow();
+                }
             }
             loader.registerDiscoveryTools(registry);
         } catch (RequiredMcpServerException e) {
@@ -305,20 +359,52 @@ public final class McpBundleToolLoader implements AutoCloseable {
     }
 
     private static boolean confirmWorkspaceTrust(Path workspace) {
+        Path normalized = workspace.toAbsolutePath().normalize();
+        if (INTERACTIVE_TRUSTED_WORKSPACES.contains(normalized)) {
+            return true;
+        }
         Console console = System.console();
         if (console == null) return false;
         String answer = console.readLine(
                 "Workspace %s declares MCP servers and may automatically call a dashboard source. Trust once? [y/N] ",
-                workspace.toAbsolutePath().normalize());
-        return answer != null && ("y".equalsIgnoreCase(answer.trim())
+                normalized);
+        boolean trusted = answer != null && ("y".equalsIgnoreCase(answer.trim())
                 || "yes".equalsIgnoreCase(answer.trim()));
+        if (trusted) {
+            INTERACTIVE_TRUSTED_WORKSPACES.add(normalized);
+        }
+        return trusted;
+    }
+
+    private record PreparedServer(
+            String serverId, JsonNode config, boolean disabled, boolean required,
+            McpEndpoint client, List<RemoteTool> remoteTools, Exception failure) { }
+
+    private static void closeRemainingPrepared(
+            List<java.util.concurrent.Future<PreparedServer>> futures, int startIndex) {
+        for (int j = startIndex; j < futures.size(); j++) {
+            java.util.concurrent.Future<PreparedServer> f = futures.get(j);
+            if (f.isDone() && !f.isCancelled()) {
+                try {
+                    PreparedServer p = f.get();
+                    if (p != null && p.client() != null) p.client().close();
+                } catch (Exception ignored) { }
+            } else {
+                f.cancel(true);
+            }
+        }
     }
 
     private void connectServer(String serverId, JsonNode config, Path workspace, ToolRegistry registry) {
-        if (!config.path("enabled").asBoolean(true)) return;
+        registerPreparedServer(prepareServer(serverId, config, workspace), registry);
+    }
+
+    private PreparedServer prepareServer(String serverId, JsonNode config, Path workspace) {
+        if (!config.path("enabled").asBoolean(true)) {
+            return new PreparedServer(serverId, config, true, false, null, List.of(), null);
+        }
         boolean required = config.path("required").asBoolean(false);
         McpEndpoint client = null;
-        boolean registered = false;
         try {
             McpConfigStore.validateConfig(serverId, config);
             long timeoutSeconds = McpConfigStore.timeoutSeconds(config);
@@ -348,10 +434,31 @@ public final class McpBundleToolLoader implements AutoCloseable {
                         serverId, config, workspace, timeoutSeconds));
             };
             client.initialize();
+            List<RemoteTool> remoteTools = client.listTools();
+            return new PreparedServer(serverId, config, false, required, client, remoteTools, null);
+        } catch (Exception e) {
+            if (client != null) {
+                try { client.close(); } catch (Exception ignored) { }
+            }
+            return new PreparedServer(serverId, config, false, required, null, List.of(), e);
+        }
+    }
+
+    private void registerPreparedServer(PreparedServer prepared, ToolRegistry registry) {
+        if (prepared == null || prepared.disabled()) return;
+        String serverId = prepared.serverId();
+        JsonNode config = prepared.config();
+        boolean required = prepared.required();
+        McpEndpoint client = prepared.client();
+        boolean registered = false;
+        try {
+            if (prepared.failure() != null) {
+                throw prepared.failure();
+            }
             Set<String> includedTools = stringSet(config, "includeTools", "enabled_tools");
             Set<String> excludedTools = stringSet(config, "excludeTools", "disabled_tools");
             List<McpTool> discoveredTools = new ArrayList<>();
-            for (RemoteTool info : client.listTools()) {
+            for (RemoteTool info : prepared.remoteTools()) {
                 if (productPolicy != null && !info.name().matches("[A-Za-z0-9_-]{1,128}"))
                     throw new IOException("Invalid product MCP tool identity");
                 if ((!includedTools.isEmpty() && !includedTools.contains(info.name()))
@@ -526,24 +633,31 @@ public final class McpBundleToolLoader implements AutoCloseable {
 
     private void discoverVirtualCatalog(String server, McpEndpoint client, String kind) {
         if (!client.advertisesCatalog(kind)) {
-            catalogStates.add(new CatalogState(server, kind,
-                    client instanceof StdioEndpoint ? "NOT_ADVERTISED" : "UNAVAILABLE_TRANSPORT"));
+            synchronized (this) {
+                catalogStates.add(new CatalogState(server, kind,
+                        client instanceof StdioEndpoint ? "NOT_ADVERTISED" : "UNAVAILABLE_TRANSPORT"));
+            }
             return;
         }
         try {
-            Map<String, CatalogTarget> pending = new LinkedHashMap<>();
-            for (JsonNode entry : client.listCatalog(kind)) {
-                CatalogTarget target = catalogTarget(server, kind, entry, client);
-                if (catalogTargets.containsKey(target.id()) || pending.putIfAbsent(target.id(), target) != null)
-                    throw new McpStdioClient.CatalogException("DUPLICATE_IDENTITY", kind);
+            List<JsonNode> entries = client.listCatalog(kind);
+            synchronized (this) {
+                Map<String, CatalogTarget> pending = new LinkedHashMap<>();
+                for (JsonNode entry : entries) {
+                    CatalogTarget target = catalogTarget(server, kind, entry, client);
+                    if (catalogTargets.containsKey(target.id()) || pending.putIfAbsent(target.id(), target) != null)
+                        throw new McpStdioClient.CatalogException("DUPLICATE_IDENTITY", kind);
+                }
+                catalogTargets.putAll(pending);
+                catalogStates.add(new CatalogState(server, kind, "COMPLETE"));
             }
-            catalogTargets.putAll(pending);
-            catalogStates.add(new CatalogState(server, kind, "COMPLETE"));
         } catch (Exception failure) {
             // A missing/failed catalog is never an empty, supposedly complete catalog.
             String code = failure instanceof McpStdioClient.CatalogException typed
                     ? typed.code : failure instanceof IOException ? "RPC_FAILED" : "INVALID_CATALOG";
-            catalogStates.add(new CatalogState(server, kind, code));
+            synchronized (this) {
+                catalogStates.add(new CatalogState(server, kind, code));
+            }
         }
     }
 
@@ -870,6 +984,41 @@ public final class McpBundleToolLoader implements AutoCloseable {
                 return matches.get(0).execute(arguments, context);
             }
             @Override public McpToolAnnotations mcpAnnotations() { return McpToolAnnotations.WRITE; }
+        });
+    }
+
+    public synchronized boolean hasActiveClients() {
+        return !closed && !clients.isEmpty();
+    }
+
+    /**
+     * Unregister tools synchronously and close remote/stdio endpoints on {@code executor}
+     * (used on {@code /clear} so stdio child termination does not stall the new prompt).
+     * Product bundles always close synchronously to preserve cleanup confirmation.
+     */
+    public void closeAsync(java.util.concurrent.Executor executor) {
+        if (executor == null || productPolicy != null) {
+            close();
+            return;
+        }
+        List<McpEndpoint> toClose;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            ToolRegistry owner = registry;
+            if (owner != null) {
+                tools.forEach(tool -> owner.unregister(tool.id()));
+                owner.unregister("mcp_tool_search");
+                owner.unregister("mcp_tool_call");
+            }
+            toClose = new ArrayList<>(clients);
+            clients.clear();
+        }
+        if (toClose.isEmpty()) return;
+        executor.execute(() -> {
+            for (McpEndpoint client : toClose) {
+                try { client.close(); } catch (Exception ignored) { }
+            }
         });
     }
 

@@ -24,6 +24,7 @@ import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.chat.LocalServingRuntimePool;
 import ai.kompile.cli.main.chat.PassthroughStreamParser;
 import ai.kompile.cli.main.chat.ReminderManager;
+import ai.kompile.cli.common.agent.acp.AcpProtocol;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
 import ai.kompile.cli.main.chat.tools.ToolResultStore;
@@ -43,6 +44,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.BufferedReader;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -66,8 +68,11 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -152,6 +157,8 @@ public class DirectLlmClient implements AutoCloseable {
     private volatile int subagentDepth;
     // The subagent run identity its provider CLIs carry into their environment.
     private volatile Map<String, String> subagentEnvironment = Map.of();
+    // Session-scoped external MCP servers (e.g. from ACP session/new) forwarded to every 3rd-party CLI route.
+    private volatile List<AcpProtocol.McpServerConfig> additionalMcpServers = List.of();
     // The Claude Code binary this client and its one-shot requests start; null = the registry's.
     private volatile String claudeBinaryOverride;
     // Testing seams for the agy CLI route and its one-shot requests.
@@ -1904,6 +1911,25 @@ public class DirectLlmClient implements AutoCloseable {
         if (agy != null) agy.setMemoryToolGate(closed);
     }
 
+    /**
+     * Attach session-scoped external MCP servers (for example servers passed to ACP
+     * {@code session/new}) to every 3rd-party CLI transport this client may delegate to
+     * (Claude Code, OpenCode/Crush, Antigravity {@code agy}, and generic ACP agents such
+     * as Codex ACP, Gemini ACP, Hermes ACP, and Qwen).
+     */
+    public void setAdditionalMcpServers(List<AcpProtocol.McpServerConfig> servers) {
+        List<AcpProtocol.McpServerConfig> copy = servers == null ? List.of() : List.copyOf(servers);
+        this.additionalMcpServers = copy;
+        ClaudeCliClient claude = claudeServeClient;
+        if (claude != null) claude.setAdditionalMcpServers(copy);
+        OpenCodeServeClient openCode = openCodeServeClient;
+        if (openCode != null) openCode.setAdditionalMcpServers(copy);
+        AgyCliClient agy = agyServeClient;
+        if (agy != null) agy.setAdditionalMcpServers(copy);
+        AcpCliClient acp = acpServeClient;
+        if (acp != null) acp.setAdditionalMcpServers(copy);
+    }
+
     private OpenCodeServeClient openCodeClient() {
         OpenCodeServeClient client = openCodeServeClient;
         if (client == null) {
@@ -1917,6 +1943,7 @@ public class DirectLlmClient implements AutoCloseable {
                     client.setWorkerPreloadTools(workerPreloadTools);
                     client.setReplaceVendorPrompt(replaceWorkerVendorPrompt);
                     client.setMemoryToolGate(memoryToolGateClosed);
+                    client.setAdditionalMcpServers(additionalMcpServers);
                     openCodeServeClient = client;
                 }
             }
@@ -2719,6 +2746,7 @@ public class DirectLlmClient implements AutoCloseable {
                         client.setSkipPermissions(true);
                         client.setWorkerPreloadTools(workerPreloadTools);
                         client.setMemoryToolGate(memoryToolGateClosed);
+                        client.setAdditionalMcpServers(additionalMcpServers);
                         try {
                             // Antigravity reads the shared user-wide mcp_config.json, a worker's
                             // agy as well: over ACP it loads no workspace config. The entry is the
@@ -2762,6 +2790,7 @@ public class DirectLlmClient implements AutoCloseable {
                     client = new AcpCliClient(workingDirectory);
                     client.configure(config);
                     client.setCancellationCheck(this::isCancelled);
+                    client.setAdditionalMcpServers(additionalMcpServers);
                     acpServeClient = client;
                 }
             }
@@ -2841,6 +2870,7 @@ public class DirectLlmClient implements AutoCloseable {
                     client.setTaskProcesses(claudeTaskProcesses);
                     client.setFollowUpListener(followUpMarkers(claudeFollowUpListener));
                     client.setInjectionListener(claudeInjectionListener);
+                    client.setAdditionalMcpServers(additionalMcpServers);
                     claudeServeClient = client;
                 }
             }
@@ -5491,7 +5521,7 @@ public class DirectLlmClient implements AutoCloseable {
             // The thinking level rides as chat-template arguments the model's own template
             // declares (enable_thinking / reasoning_effort); the engine renders them as given.
             Map<String, Object> templateArguments = KompileLocalModels.templateArguments(
-                    config.getModel(), config.getThinking());
+                    config.getModel(), config.getThinking(), config.getBaseUrl());
             if (!templateArguments.isEmpty()) {
                 structured.set("templateArguments", objectMapper.valueToTree(templateArguments));
             } else if (config.isKompilePeerServing()
@@ -5507,6 +5537,9 @@ public class DirectLlmClient implements AutoCloseable {
             int statusCode;
             String responseBody;
             HttpHeaders responseHeaders = null;
+            LocalIncrementalStreamSink streamSink = new LocalIncrementalStreamSink(
+                    this::printThinkingChunk, this::printStreamingChunk, this::isCancelled);
+            boolean streamedLive = false;
             if (config.isKompilePeerServing()) {
                 PeerModelClient.PeerModelSpec spec = PeerModelClient.parseSpec(
                         config.getBaseUrl(), config.getModel());
@@ -5523,10 +5556,16 @@ public class DirectLlmClient implements AutoCloseable {
                 statusCode = peerResponse.statusCode();
                 responseBody = peerResponse.body();
             } else {
-                HttpResponse<String> response = sendKompileServing(request);
-                statusCode = response.statusCode();
-                responseBody = response.body();
-                responseHeaders = response.headers();
+                KompileServingExchange exchange = sendKompileServing(request, streamSink::accept);
+                statusCode = exchange.statusCode();
+                responseBody = exchange.body();
+                responseHeaders = exchange.headers();
+                streamedLive = exchange.streamedLive();
+            }
+
+            if (isCancelled() && (responseBody == null || responseBody.isBlank())) {
+                result.cancelled = true;
+                return result;
             }
 
             if (statusCode != 200) {
@@ -5599,13 +5638,27 @@ public class DirectLlmClient implements AutoCloseable {
             // Rescue last: only fires when the serving child returned no native
             // tool calls and the text echoed the replayed "[Tool call ...]" shape.
             result.toolCalls.addAll(rescueTextEncodedToolCalls(result, toolDefs));
-            if (!reasoning.isEmpty() && !isCancelled()) {
-                printThinkingChunk(reasoning);
-            }
-            if (!result.text.isEmpty() && !isCancelled()) {
-                printStreamingChunk(result.text);
-            } else if (isCancelled()) {
-                result.cancelled = true;
+            if (streamedLive) {
+                streamSink.flushTail();
+                if (!isCancelled()) {
+                    if (!reasoning.isEmpty() && !streamSink.emittedThinking()) {
+                        printThinkingChunk(reasoning);
+                    }
+                    if (!result.text.isEmpty() && !streamSink.emittedContent()) {
+                        printStreamingChunk(result.text);
+                    }
+                } else {
+                    result.cancelled = true;
+                }
+            } else {
+                if (!reasoning.isEmpty() && !isCancelled()) {
+                    printThinkingChunk(reasoning);
+                }
+                if (!result.text.isEmpty() && !isCancelled()) {
+                    printStreamingChunk(result.text);
+                } else if (isCancelled()) {
+                    result.cancelled = true;
+                }
             }
 
             if (!result.cancelled && !result.failed) {
@@ -5643,7 +5696,11 @@ public class DirectLlmClient implements AutoCloseable {
         return result;
     }
 
-    private HttpResponse<String> sendKompileServing(ObjectNode request) throws Exception {
+    private record KompileServingExchange(
+            int statusCode, String body, HttpHeaders headers, boolean streamedLive) {}
+
+    private KompileServingExchange sendKompileServing(
+            ObjectNode request, Consumer<String> deltaConsumer) throws Exception {
         java.util.function.Consumer<ai.kompile.cli.main.chat.KompileLocalServingBootstrap.StartupProgress> startupProgress =
                 this.statusConsumer == null ? null : progress -> emitStatus(
                         progress.phase(), progress.message(), progress.modelId(),
@@ -5653,7 +5710,7 @@ public class DirectLlmClient implements AutoCloseable {
             String explicitUrl = config.getBaseUrl();
             if (explicitUrl != null && !explicitUrl.isBlank()) {
                 try {
-                    return sendKompileServing(explicitUrl, request);
+                    return sendKompileServing(explicitUrl, request, deltaConsumer);
                 } catch (java.net.ConnectException disconnected) {
                     // A managed persistent local server may have exited after idle timeout or
                     // crashed between tool rounds; transparently re-acquire and retry once.
@@ -5664,7 +5721,7 @@ public class DirectLlmClient implements AutoCloseable {
                     URI fresh = ai.kompile.cli.main.models.LocalModelManagerService.ensureWarmServer(
                             KompileHome.homeDirectory().toPath(), config, 180, startupProgress);
                     config.setManagedLocalServingUrl(fresh.toString());
-                    return sendKompileServing(fresh.toString(), request);
+                    return sendKompileServing(fresh.toString(), request, deltaConsumer);
                 }
             }
             // No binding or URL yet (e.g. mid-session switch onto kompile-local or a direct
@@ -5675,19 +5732,19 @@ public class DirectLlmClient implements AutoCloseable {
                 URI endpoint = ai.kompile.cli.main.models.LocalModelManagerService.ensureWarmServer(
                         kompileHome, config, 180, startupProgress);
                 config.setManagedLocalServingUrl(endpoint.toString());
-                return sendKompileServing(endpoint.toString(), request);
+                return sendKompileServing(endpoint.toString(), request, deltaConsumer);
             }
             URI running = ai.kompile.cli.main.models.LocalModelManagerService.resolveRunningEndpoint(
                     kompileHome, config);
             if (running != null) {
                 config.setManagedLocalServingUrl(running.toString());
-                return sendKompileServing(running.toString(), request);
+                return sendKompileServing(running.toString(), request, deltaConsumer);
             }
             try (LocalServingRuntimePool.Lease runtime =
                          LocalServingRuntimePool.acquire(config, 180, startupProgress)) {
                 runtime.applyTo(config);
                 synchronized (runtime.coordinationLock()) {
-                    return sendKompileServing(runtime.baseUrl().toString(), request);
+                    return sendKompileServing(runtime.baseUrl().toString(), request, deltaConsumer);
                 }
             }
         }
@@ -5700,48 +5757,290 @@ public class DirectLlmClient implements AutoCloseable {
                 config.setBaseUrl(liveUrl);
             }
             synchronized (runtime.coordinationLock()) {
-                return sendKompileServing(liveUrl, request);
+                return sendKompileServing(liveUrl, request, deltaConsumer);
             }
         }
     }
 
-    private HttpResponse<String> sendKompileServing(String baseUrl, ObjectNode request)
+    private KompileServingExchange sendKompileServing(
+            String baseUrl, ObjectNode request, Consumer<String> deltaConsumer)
             throws IOException, InterruptedException {
         // Startup or another request may have occupied the runtime since the initial check.
         if (isCancelled()) throw new InterruptedException("Local serving request cancelled");
         if (baseUrl == null || baseUrl.isBlank()) {
             throw new IllegalStateException("Kompile serving subprocess endpoint was not prepared");
         }
-        HttpRequest httpRequest = HttpRequest.newBuilder()
-                .uri(URI.create(appendPath(baseUrl, "/api/llm/chat")))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(request)))
-                .timeout(connectivityPolicy().requestTimeout())
-                .build();
-        if (this.statusConsumer == null) {
-            return httpClient().send(httpRequest, HttpResponse.BodyHandlers.ofString());
-        }
+        String payloadJson = objectMapper.writeValueAsString(request);
         String modelName = config != null && config.getModel() != null && !config.getModel().isBlank()
                 ? config.getModel()
-                : ai.kompile.cli.main.chat.KompileLocalServingBootstrap.DEFAULT_MODEL;
+                : "kompile-local";
         long startedMs = System.currentTimeMillis();
-        emitStatus("evaluating", "Generating response with " + modelName + "...",
-                modelName, "Evaluating prompt on local model", 0L);
-        java.util.concurrent.ScheduledExecutorService statusPoller =
-                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
-                    Thread t = new Thread(r, "kompile-local-status-poller");
-                    t.setDaemon(true);
-                    return t;
-                });
-        try {
+        ScheduledExecutorService statusPoller = null;
+        if (this.statusConsumer != null) {
+            emitStatus("evaluating", "Generating response with " + modelName + "...",
+                    modelName, "Evaluating prompt on local model", 0L);
+            statusPoller = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "kompile-local-status-poller");
+                t.setDaemon(true);
+                return t;
+            });
             statusPoller.scheduleAtFixedRate(() -> {
                 if (isCancelled()) return;
                 pollLocalServingInferenceStatus(baseUrl, modelName, startedMs);
-            }, 1_500L, 1_500L, java.util.concurrent.TimeUnit.MILLISECONDS);
-            return httpClient().send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            }, 1_500L, 1_500L, TimeUnit.MILLISECONDS);
+        }
+        try {
+            if (deltaConsumer != null) {
+                KompileServingExchange streamed = tryKompileServingStream(
+                        baseUrl, payloadJson, deltaConsumer, statusPoller);
+                if (streamed != null) {
+                    return streamed;
+                }
+            }
+            HttpRequest httpRequest = HttpRequest.newBuilder()
+                    .uri(URI.create(appendPath(baseUrl, "/api/llm/chat")))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(payloadJson))
+                    .timeout(connectivityPolicy().requestTimeout())
+                    .build();
+            HttpResponse<String> response = httpClient().send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            return new KompileServingExchange(
+                    response.statusCode(), response.body(), response.headers(), false);
         } finally {
-            statusPoller.shutdownNow();
-            clearStatus();
+            if (statusPoller != null) {
+                statusPoller.shutdownNow();
+                clearStatus();
+            }
+        }
+    }
+
+    private KompileServingExchange tryKompileServingStream(
+            String baseUrl,
+            String payloadJson,
+            Consumer<String> deltaConsumer,
+            ScheduledExecutorService statusPoller)
+            throws IOException, InterruptedException {
+        HttpRequest streamReq = HttpRequest.newBuilder()
+                .uri(URI.create(appendPath(baseUrl, "/api/llm/chat/stream")))
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream")
+                .POST(HttpRequest.BodyPublishers.ofString(payloadJson))
+                .timeout(connectivityPolicy().requestTimeout())
+                .build();
+        HttpResponse<InputStream> response =
+                httpClient().send(streamReq, HttpResponse.BodyHandlers.ofInputStream());
+        int status = response.statusCode();
+        if (status == 404 || status == 405) {
+            try (InputStream ignored = response.body()) {
+                // Older serving binary without /api/llm/chat/stream — fall back to /api/llm/chat.
+            }
+            return null;
+        }
+        String contentType = response.headers().firstValue("Content-Type").orElse("").toLowerCase(Locale.ROOT);
+        if (status != 200 || !contentType.startsWith("text/event-stream")) {
+            try (InputStream bodyStream = response.body()) {
+                String body = bodyStream == null
+                        ? "" : new String(bodyStream.readAllBytes(), StandardCharsets.UTF_8);
+                return new KompileServingExchange(status, body, response.headers(), false);
+            }
+        }
+
+        String donePayload = "";
+        boolean receivedAnyDelta = false;
+        boolean cancelSent = false;
+        try (InputStream in = response.body();
+             BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String eventType = "";
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (isCancelled()) {
+                    if (!cancelSent) {
+                        cancelSent = true;
+                        sendLocalServingCancelAsync(baseUrl);
+                    }
+                    break;
+                }
+                if (line.isEmpty()) {
+                    eventType = "";
+                    continue;
+                }
+                if (line.startsWith("event:")) {
+                    eventType = line.substring("event:".length()).trim();
+                } else if (line.startsWith("data:")) {
+                    String data = line.substring("data:".length()).trim();
+                    if ("delta".equals(eventType)) {
+                        if (!receivedAnyDelta) {
+                            receivedAnyDelta = true;
+                            if (statusPoller != null) {
+                                statusPoller.shutdownNow();
+                                clearStatus();
+                            }
+                        }
+                        JsonNode node = objectMapper.readTree(data);
+                        String text = node.path("text").asText("");
+                        if (!text.isEmpty()) {
+                            deltaConsumer.accept(text);
+                        }
+                    } else if ("done".equals(eventType)) {
+                        donePayload = data;
+                    }
+                }
+            }
+        }
+        return new KompileServingExchange(200, donePayload, response.headers(), receivedAnyDelta);
+    }
+
+    private void sendLocalServingCancelAsync(String baseUrl) {
+        try {
+            HttpRequest cancelReq = HttpRequest.newBuilder()
+                    .uri(URI.create(appendPath(baseUrl, "/api/llm/cancel")))
+                    .timeout(Duration.ofSeconds(1))
+                    .POST(HttpRequest.BodyPublishers.noBody())
+                    .build();
+            httpClient().sendAsync(cancelReq, HttpResponse.BodyHandlers.discarding());
+        } catch (Exception ignored) {
+            // Best-effort cancellation signal.
+        }
+    }
+
+    /**
+     * Incremental parser for local serving raw-text deltas: routes {@code <think>...</think>} to
+     * thinking output, streams visible answer deltas immediately, holds back partial tag prefixes,
+     * and stops streaming raw text once a native/XML tool-call block begins.
+     */
+    static final class LocalIncrementalStreamSink {
+        private static final String THINK_OPEN = "<think>";
+        private static final String THINK_CLOSE = "</think>";
+        private static final List<String> TOOL_MARKERS = List.of(
+                "<tool_call>", "<|tool_call_start|>", "<|call:");
+
+        private final Consumer<String> thinkingOut;
+        private final Consumer<String> contentOut;
+        private final BooleanSupplier cancelled;
+        private final StringBuilder pending = new StringBuilder();
+        private boolean inThink = false;
+        private boolean suppressToolText = false;
+        private boolean emittedThinking = false;
+        private boolean emittedContent = false;
+
+        LocalIncrementalStreamSink(
+                Consumer<String> thinkingOut,
+                Consumer<String> contentOut,
+                BooleanSupplier cancelled) {
+            this.thinkingOut = thinkingOut;
+            this.contentOut = contentOut;
+            this.cancelled = cancelled;
+        }
+
+        void accept(String delta) {
+            if (delta == null || delta.isEmpty() || suppressToolText || cancelled.getAsBoolean()) {
+                return;
+            }
+            pending.append(delta);
+            drain(false);
+        }
+
+        void flushTail() {
+            if (suppressToolText || cancelled.getAsBoolean()) {
+                pending.setLength(0);
+                return;
+            }
+            drain(true);
+        }
+
+        boolean emittedThinking() {
+            return emittedThinking;
+        }
+
+        boolean emittedContent() {
+            return emittedContent;
+        }
+
+        private void drain(boolean flushAll) {
+            while (!pending.isEmpty() && !suppressToolText && !cancelled.getAsBoolean()) {
+                String buf = pending.toString();
+                if (inThink) {
+                    int closeIdx = buf.indexOf(THINK_CLOSE);
+                    if (closeIdx >= 0) {
+                        emitThinking(buf.substring(0, closeIdx));
+                        pending.delete(0, closeIdx + THINK_CLOSE.length());
+                        inThink = false;
+                        continue;
+                    }
+                    int keep = flushAll ? 0 : partialSuffixOverlap(buf, THINK_CLOSE);
+                    int emitLen = buf.length() - keep;
+                    if (emitLen > 0) {
+                        emitThinking(buf.substring(0, emitLen));
+                        pending.delete(0, emitLen);
+                    }
+                    break;
+                } else {
+                    int thinkIdx = buf.indexOf(THINK_OPEN);
+                    int toolIdx = earliestToolMarker(buf);
+                    if (thinkIdx >= 0 && (toolIdx < 0 || thinkIdx < toolIdx)) {
+                        emitContent(buf.substring(0, thinkIdx));
+                        pending.delete(0, thinkIdx + THINK_OPEN.length());
+                        inThink = true;
+                        continue;
+                    }
+                    if (toolIdx >= 0) {
+                        emitContent(buf.substring(0, toolIdx));
+                        pending.setLength(0);
+                        suppressToolText = true;
+                        break;
+                    }
+                    int keep = flushAll ? 0 : maxPartialOverlap(buf);
+                    int emitLen = buf.length() - keep;
+                    if (emitLen > 0) {
+                        emitContent(buf.substring(0, emitLen));
+                        pending.delete(0, emitLen);
+                    }
+                    break;
+                }
+            }
+        }
+
+        private void emitThinking(String chunk) {
+            if (!chunk.isEmpty()) {
+                emittedThinking = true;
+                thinkingOut.accept(chunk);
+            }
+        }
+
+        private void emitContent(String chunk) {
+            if (!chunk.isEmpty()) {
+                emittedContent = true;
+                contentOut.accept(chunk);
+            }
+        }
+
+        private static int earliestToolMarker(String buf) {
+            int earliest = -1;
+            for (String marker : TOOL_MARKERS) {
+                int idx = buf.indexOf(marker);
+                if (idx >= 0 && (earliest < 0 || idx < earliest)) {
+                    earliest = idx;
+                }
+            }
+            return earliest;
+        }
+
+        private static int maxPartialOverlap(String buf) {
+            int keep = partialSuffixOverlap(buf, THINK_OPEN);
+            for (String marker : TOOL_MARKERS) {
+                keep = Math.max(keep, partialSuffixOverlap(buf, marker));
+            }
+            return keep;
+        }
+
+        private static int partialSuffixOverlap(String buf, String tag) {
+            int maxCheck = Math.min(buf.length(), tag.length() - 1);
+            for (int len = maxCheck; len > 0; len--) {
+                if (buf.regionMatches(buf.length() - len, tag, 0, len)) {
+                    return len;
+                }
+            }
+            return 0;
         }
     }
 

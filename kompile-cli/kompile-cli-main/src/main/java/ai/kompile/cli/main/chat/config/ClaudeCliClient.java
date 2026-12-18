@@ -12,6 +12,7 @@ import ai.kompile.cli.main.chat.ChatSessionContext;
 import ai.kompile.cli.main.chat.ClaudeTranscriptLink;
 import ai.kompile.cli.main.chat.agent.HarnessInstaller;
 import ai.kompile.cli.main.chat.agent.SubprocessAgentRunner;
+import ai.kompile.cli.common.agent.acp.AcpProtocol;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.render.ProcessManager;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
@@ -48,6 +49,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -114,7 +116,31 @@ import java.util.function.Supplier;
  * request's session is not saved. Its effort applies only where Claude Code
  * lists it for the model.</p>
  */
-final class ClaudeCliClient implements AutoCloseable {
+public final class ClaudeCliClient implements AutoCloseable {
+
+    /**
+     * Thread-scoped JSON Schema forwarded to {@code claude --json-schema <schema>} for
+     * one-shot structured-output requests (e.g. corpus schema prepass / graph extraction).
+     */
+    private static final ThreadLocal<String> SCOPED_JSON_SCHEMA = new ThreadLocal<>();
+
+    public static <T> T withJsonSchema(String schemaJson, Callable<T> action) throws Exception {
+        String previous = SCOPED_JSON_SCHEMA.get();
+        if (schemaJson == null || schemaJson.isBlank()) {
+            SCOPED_JSON_SCHEMA.remove();
+        } else {
+            SCOPED_JSON_SCHEMA.set(schemaJson);
+        }
+        try {
+            return action.call();
+        } finally {
+            if (previous == null) {
+                SCOPED_JSON_SCHEMA.remove();
+            } else {
+                SCOPED_JSON_SCHEMA.set(previous);
+            }
+        }
+    }
 
     interface ActivityListener {
         /** This message reached Claude; its restoration remains even if the turn later fails. */
@@ -418,6 +444,22 @@ final class ClaudeCliClient implements AutoCloseable {
     private long compactions;
     /** MCP config the chat's launches pass with {@code --mcp-config}; deleted on close. */
     private Path injectedSettingsFile;
+    /** Session-scoped external MCP servers (e.g. from ACP session/new) merged into launch config. */
+    private volatile List<AcpProtocol.McpServerConfig> additionalMcpServers = List.of();
+
+    void setAdditionalMcpServers(List<AcpProtocol.McpServerConfig> servers) {
+        List<AcpProtocol.McpServerConfig> next = servers == null ? List.of() : List.copyOf(servers);
+        synchronized (this) {
+            if (!next.equals(this.additionalMcpServers)) {
+                this.additionalMcpServers = next;
+                Path stale = this.injectedSettingsFile;
+                this.injectedSettingsFile = null;
+                if (stale != null) {
+                    McpToolInjection.removeTools(stale);
+                }
+            }
+        }
+    }
     /**
      * Claude Code's model rows from the latest initialize response read, for a
      * process whose own answer cannot be awaited; null until one is read.
@@ -1505,9 +1547,18 @@ final class ClaudeCliClient implements AutoCloseable {
                 }
             }
             // An error result's text is the error, which the failure reports.
-            if (!turn.error() && streamed.length() == 0 && !turn.result().isBlank()) {
-                streamed.append(turn.result());
-                if (output != null) output.accept(turn.result());
+            if (!turn.error() && !turn.result().isBlank()) {
+                String activeSchema = SCOPED_JSON_SCHEMA.get();
+                if (activeSchema != null && !activeSchema.isBlank()) {
+                    // For --json-schema turns, structured_output is authoritative; discard any
+                    // prose preamble streamed before the StructuredOutput tool call.
+                    streamed.setLength(0);
+                    streamed.append(turn.result());
+                    if (output != null) output.accept(turn.result());
+                } else if (streamed.length() == 0) {
+                    streamed.append(turn.result());
+                    if (output != null) output.accept(turn.result());
+                }
             }
             if (activityListener != null && turn.contextTokens() > 0) {
                 activityListener.onContextUsage(turn.contextTokens());
@@ -1854,7 +1905,8 @@ final class ClaudeCliClient implements AutoCloseable {
         try {
             McpToolInjection.ensureHooksPreConfigured(workingDirectory);
             String sseUrl = null; // claude reads portable project .mcp.json entries on stdio
-            injectedSettingsFile = McpToolInjection.injectTools(workingDirectory, "claude", sseUrl);
+            injectedSettingsFile = McpToolInjection.injectTools(
+                    workingDirectory, "claude", sseUrl, null, additionalMcpServers);
         } catch (Exception e) {
             // Injection is an enhancement, not a gate: chat works without the
             // kompile tools, exactly as passthrough degrades gracefully.
@@ -2022,12 +2074,15 @@ final class ClaudeCliClient implements AutoCloseable {
         if (mode.toolFree()) {
             // Answered from the prompt alone: an empty --tools list disables every
             // built-in tool, --strict-mcp-config with no --mcp-config loads no MCP
-            // server (the project's .mcp.json included), and no skills are listed.
+            // server (the project's .mcp.json included), --setting-sources "" prevents
+            // user/project CLAUDE.md and hook leakage, and no skills are listed.
             // An option follows the empty list, so it ends --tools' values.
             cmd.add("--tools");
             cmd.add("");
             cmd.add("--strict-mcp-config");
             cmd.add("--disable-slash-commands");
+            cmd.add("--setting-sources");
+            cmd.add("");
         } else {
             // Kompile's server comes from the chat's own config file, not the project's
             // shared .mcp.json, whose other servers Claude Code still loads.
@@ -2058,9 +2113,13 @@ final class ClaudeCliClient implements AutoCloseable {
             // Passed on every launch. Claude Code records the system prompt once
             // per conversation and reuses that copy on resume; where recording is
             // not enabled it renders this file on each launch instead.
-            // A worker's instructions replace Claude Code's own prompt (WorkerVendorPrompt).
-            cmd.add(replacesVendorPrompt() ? "--system-prompt-file" : "--append-system-prompt-file");
+            // Both replaced-prompt workers and tool-free requests replace Claude Code's
+            // coding-agent prompt so coding instructions never interfere with pure prompts.
+            cmd.add((replacesVendorPrompt() || mode.toolFree()) ? "--system-prompt-file" : "--append-system-prompt-file");
             cmd.add(instructionsFile.toAbsolutePath().toString());
+        } else if (mode.toolFree()) {
+            cmd.add("--system-prompt");
+            cmd.add("You are a helpful, direct assistant. Answer the user's request directly without tools.");
         }
         cmd.add("--output-format");
         cmd.add("stream-json");
@@ -2095,6 +2154,11 @@ final class ClaudeCliClient implements AutoCloseable {
                     : mapper.createObjectNode().put("fastMode", true);
             cmd.add("--settings");
             cmd.add(settings.toString());
+        }
+        String activeJsonSchema = SCOPED_JSON_SCHEMA.get();
+        if (activeJsonSchema != null && !activeJsonSchema.isBlank()) {
+            cmd.add("--json-schema");
+            cmd.add(activeJsonSchema);
         }
         return cmd;
     }

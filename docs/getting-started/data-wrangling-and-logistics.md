@@ -1,7 +1,7 @@
 # Large-Scale Data Wrangling & High-Volume Catalogs
 
 > [!TIP]
-> **Looking for the dedicated decision-support harness overview?** See **[Krucible](/krucible/)** — the local-first decision support harness in the Kompile ecosystem for reconciling messy disparate sources into verifiable `.kgraph` artifacts and proof traces.
+> **Looking for the analyst-friendly overview?** See **[Krucible](/krucible/)** — our local-first workbench for organizing large product catalogs, parts/SKUs, spreadsheets, PDFs, and ERP exports with row-level citations (or **[Krucible for Developers](/krucible/developers)** for architecture and MCP tools).
 
 Answering complex operational questions over **tons of messy, heterogeneous data** is one of the hardest jobs in enterprise AI. That challenge shows up everywhere teams manage **high volumes of items, records, SKUs, or transactions** — across **e-commerce storefronts, multi-seller marketplaces, retail merchandising, logistics & supply chains, procurement, manufacturing bills of materials (BOMs), invoices & AP/AR ledgers, and payment or bank transaction streams**.
 
@@ -14,6 +14,9 @@ In real-world high-volume datasets, records are scattered across merchant feeds,
 Plain keyword search and vector RAG break down here: they retrieve paragraphs that *sound* relevant, cannot reconcile conflicting or uncertain types across records, cannot walk multi-hop relationships reliably, and leave the agent guessing without showing where an answer came from.
 
 Kompile gives federated agents a structured pipeline to **pull messy data across systems, sort through ambiguous types, run multi-hop reasoning, and leave inspectable reasoning traces so every agent shows its references.**
+
+> [!NOTE]
+> **Live-verified on Claude Opus 5.5 (118 benchmarks across 11 domains, 0 errors):** Turning tables and documents into a `.kgraph` lifted unseen table counting & aggregation (`WikiTableQuestions`) from **`16.7%` (2/12) → `100%` (12/12)** via live `graph_aggregate` (beating `oracle-docs` `91.7%`), beat full-filing `oracle-docs` on `BizBench SEC-NUM` (**`93.8%` vs. `75.0%`**) and Freebase KGQA (`RoG-CWQ` **`73.8%` vs. `56.8%`**, `RoG-WebQSP` **`54.7%` vs. `45.3%`**, zero losses), lifted 2–4 hop multi-document bridging (`MuSiQue`) from **`0.0%` → `88.3%`** (`+45.8 pp` over chunk-only RAG), and lifted strict grounded verification (`Multi-Domain Grounding`) from **`10.0%` → `86.3%`** with **`100%` abstention** and **`0%` fabrication**. See **[Graph & Grounded RAG Benchmarks →](/concepts/graph-benchmarks)**.
 
 ---
 
@@ -97,6 +100,13 @@ Because the trace is structured and persisted inside the `.kgraph`:
 - **Portable and audit-ready:** Export traces as bounded JSON or standard **W3C PROV** provenance records, or browse them visually in **[Contextual Intelligence (`:8083`)](./contextual-intelligence-walkthrough.md)** (Graph Explorer, Fact Sheets, and entailment traces).
 
 ---
+
+> [!TIP]
+> **Benchmark-Backed Configuration Defaults (With Disclaimer):** Across Kompile's **118-suite live evaluation** (`2026-12-17` baseline on Claude Opus 5.5 `--effort low`, `0` runtime errors), the highest-leverage defaults for messy catalogs, spreadsheets, and multi-file operations are:
+> 1. **Keep `$0` header-preserving table chunking & deterministic table `.kgraph` ON** (`preserveHeadings`, `preserveTableHeaders`, `newlineAlignedOverlap`, `preserveRawTextForTables`, `deterministicTableGraphExtraction`) and use `graph_aggregate` for exact counts/sums — avoid pasting whole workbooks or 600 KB filings into prompts.
+> 2. **Turn on semantic `.kgraph` + agentic `graph_search` / `ask_graph_verify`** when questions join entities across separate files, span `100 KB+` binders, omit literal entity anchors (pair with hybrid `VECTOR_INDEXING`, keeping `optimizerFp16: false`), or require strict `SUPPORTED`/`REFUTED`/`UNKNOWN` gating.
+>
+> *Disclaimer: Baseline results reflect a `2026-12-17` snapshot on Claude Opus 5.5 (`--effort low`) over stratified `N = 4–20` public RAG slices and full-dataset memory suites; re-validate on a slice of your own data via `evals/run.sh` before locking production settings.* See **[Practical Recommendations: Choosing the Right Mode →](../concepts/graph-benchmarks.md#practical-recommendations)** and **[Krucible →](/krucible/)**.
 
 ## 5. Quick recipe: wrangle messy catalogs into a reasoned `.kgraph`
 

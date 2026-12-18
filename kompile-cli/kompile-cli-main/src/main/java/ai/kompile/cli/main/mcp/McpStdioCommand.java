@@ -38,6 +38,8 @@ import ai.kompile.cli.main.chat.enforcer.EnforcerToolCallGuard;
 import ai.kompile.cli.main.chat.enforcer.MemoryResponseMandate;
 import ai.kompile.cli.main.chat.gateway.CliToolGatewayInterceptor;
 import ai.kompile.cli.main.chat.mcp.McpBundleToolLoader;
+import ai.kompile.cli.main.chat.mcp.McpDiagnostics;
+import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.skill.SkillRegistry;
 import ai.kompile.cli.main.chat.skill.SkillsInjection;
@@ -303,6 +305,8 @@ public class McpStdioCommand implements Callable<Integer> {
 
     /** External custom MCP servers loaded behind the search/call gateway. */
     private volatile McpBundleToolLoader customMcpTools;
+    /** Session-scoped ACP MCP servers bridged via {@code KOMPILE_SESSION_MCP_SERVERS_FILE}. */
+    private volatile McpBundleToolLoader sessionMcpTools;
 
     /** System prompt handed to delegated agents; its temp prompt file is removed on shutdown. */
     volatile SystemPromptManager subagentSystemPrompt;
@@ -921,6 +925,7 @@ public class McpStdioCommand implements Callable<Integer> {
         if (sessionTracker != null) sessionTracker.shutdown();
         if (coordinator != null) coordinator.shutdown();
         if (customMcpTools != null) customMcpTools.close();
+        if (sessionMcpTools != null) sessionMcpTools.close();
     }
 
     /**
@@ -1029,6 +1034,7 @@ public class McpStdioCommand implements Callable<Integer> {
         // process never outlives this MCP server.
         if (enforcerGuard != null) enforcerGuard.close();
         if (customMcpTools != null) customMcpTools.close();
+        if (sessionMcpTools != null) sessionMcpTools.close();
         // Delete the temp prompt file written for delegated Claude/Gemini runs.
         if (subagentSystemPrompt != null) subagentSystemPrompt.cleanup();
     }
@@ -2173,6 +2179,34 @@ public class McpStdioCommand implements Callable<Integer> {
         CliTool mcpCall = customMcpRegistry.get("mcp_tool_call");
         if (mcpSearch != null) registerCliTool(tools, mcpSearch, om, wd);
         if (mcpCall != null) registerCliTool(tools, mcpCall, om, wd);
+
+        // Bridge session-scoped ACP mcpServers (KOMPILE_SESSION_MCP_SERVERS_FILE) directly onto
+        // this kompile MCP server so every 3rd-party CLI — even under an enterprise allowlist that
+        // only permits the "kompile" MCP server — receives session tools directly.
+        String sessionMcpFile = System.getenv(McpToolInjection.SESSION_MCP_SERVERS_FILE_ENV);
+        if (sessionMcpFile != null && !sessionMcpFile.isBlank()) {
+            try {
+                Path manifestPath = Path.of(sessionMcpFile.trim());
+                if (Files.isRegularFile(manifestPath)) {
+                    JsonNode arr = om.readTree(Files.readString(manifestPath, StandardCharsets.UTF_8));
+                    List<ai.kompile.cli.common.agent.acp.AcpProtocol.McpServerConfig> sessionServers =
+                            ai.kompile.cli.common.agent.acp.AcpProtocol.McpServerConfig.listFromJson(arr);
+                    if (!sessionServers.isEmpty()) {
+                        ToolRegistry sessionMcpRegistry = new ToolRegistry(om);
+                        sessionMcpTools = McpBundleToolLoader.loadExplicit(
+                                sessionServers, wd, sessionMcpRegistry, transcriptId);
+                        for (CliTool sessionTool : sessionMcpRegistry.all()) {
+                            if (!tools.containsKey(sessionTool.id())) {
+                                registerCliTool(tools, sessionTool, om, wd);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                McpDiagnostics.log("[MCP] Warning: Failed to bridge session MCP servers from "
+                        + sessionMcpFile + ": " + e.getMessage());
+            }
+        }
 
         // ── Test milestone tracking ───────────────────────────────────────
         registerCliTool(tools, new TestMilestoneTool(), om, wd);

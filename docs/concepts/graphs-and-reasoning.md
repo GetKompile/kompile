@@ -96,8 +96,23 @@ project.kgraph
 
 See **[Modular Companion Apps Quickstart](../getting-started/companion-modules.md)** for a 2-minute walkthrough of pairing Contextual Intelligence (`:8083`) with the slim CLI/Web Harness (`:8081`) and Crawl Manager (`:8082`).
 
+---
+
+## 5. Live Frontier-Model Benchmark Highlights (118 Suites Across 11 Domains, Claude Opus 5.5)
+
+Evaluated head-to-head on the exact same frontier model (**Claude Opus 5.5**, `--effort low`, **112 RAG/Graph/OfficeQA suites** [`1,380+` live cases] + **6 full-dataset AI Agent Memory suites** [`2,566` live cases] = **118 total live benchmarks**, **0 runtime errors**, pure-Java `evals/run.sh`), Kompile's graph and retrieval stack delivers consistent gains over both raw frontier prompting and standard chunk-only RAG:
+
+| Workload Pattern | Recommended Kompile Mode | Headline Result (Same Model: Claude Opus 5.5) |
+|---|---|---|
+| **Strict grounded verification & poison resistance** | `.kgraph` + `ask_graph_verify` / `ask_graph_query` (`symbolic-kb`) | **Multi-Domain Grounding (20 cases):** Raw Opus `0.100` (`16.7%` abstention) → **`0.863`** (**`+76.3 pp`**, **`100%` abstention (12/12)**, **`0.000` fabrication**); **`RGB Counterfactual`:** `0.942` (**`0/16` poisoned**) |
+| **Knowledge Graph QA & multi-hop bridging** | `.kgraph` + 2-hop semantic PPR (`graph_search`) + `kompile-kb-agent` | **RoG-CWQ & RoG-WebQSP (`2K+` entities):** **`0.738`** / **`0.547`** (**`+17.0 pp` / `+9.4 pp` ABOVE oracle**, `5/27/0` W/T/L); **MuSiQue:** `0.000` → `0.425` (`rag`) → **`0.675`** (`graph-rag`) → **`0.883`** (`kb-agent`); **MuSiQue-Hard v2:** **`3hop 1.000`** (`+50.0 pp` vs. `rag`) |
+| **Financial filings, messy tables & exact rollups** | Deterministic `LocalTableGraphExtractor` + `TableMemberOntologyBridge` + `graph_aggregate` | **WikiTableQuestions & FinQA:** **`1.000` (12/12)** beating oracle; **BizBench SEC-NUM:** **`0.938`** (`+18.8 pp` above oracle); **ChartQA:** **`0.813`** (`+6.3 pp` above oracle); **DocFinQA (`16,553` entities):** `kb-agent 0.583` (`+16.7 pp` vs. `rag`) |
+| **Deductive logic, legal contracts & multilingual** | Header-preserving chunking + BM25 `knowledge_search` + `kompile-kb-agent` | **ProofWriter D5 / FOLIO / LogiQA / ROPES:** `0` losses vs. oracle (`LogiQA +12.5 pp` above oracle); **LegalBench CUAD / MAUD / LEDGAR:** `1.000` (`MAUD +16.7 pp` above oracle); **18-language / 11-script QA:** `100%` Rank #1 retrieval (`48/48`); **RAGBench 8-domain mean:** `0.427` → **`0.802`** (`> oracle 0.781`) |
+
+See the full 118-suite scoreboard, 11-domain Per-Domain Findings, and 25 production fixes in **[Graph & Grounded RAG Benchmarks →](./graph-benchmarks.md)**, and the mode-selection decision matrix in **[Practical Recommendations: Choosing the Right Mode →](./graph-benchmarks.md#practical-recommendations)** (plus **[Long-Term Memory Benchmarks →](./memory-benchmarks.md)**).
+
 > [!NOTE]
-> **Multi-hop reasoning & messy-data benchmarks coming soon:** Fair head-to-head evaluations comparing Kompile's `.kgraph` + fuzzy-ontology reasoning stack against plain chunk-based vector RAG and other graph-RAG approaches (multi-hop accuracy, citation verifiability, and hallucination rates on messy catalogs, invoices, and ERP workloads) take time to build cleanly — reproducible benchmark suites are coming soon.
+> **Benchmark Disclaimer (`2026-12-17` Baseline):** The figures above reflect a dated single-model baseline (**Claude Opus 5.5 `--effort low`** + **Claude Haiku** semantic extractor) over stratified `N = 4–20` RAG/Graph slices (`1,380+` live cases) and full-dataset `LongMemEval-S` / `LoCoMo` memory runs (`0` runtime errors). Public benchmark gains do not guarantee identical scores on private corpora or other models — re-run `evals/run.sh` locally on your own model and data before locking production presets.
 
 ---
 

@@ -257,8 +257,20 @@ public final class LocalProjectGraphBackend {
     this(mapper, learningExecutor, null);
   }
 
+  private static final java.util.concurrent.atomic.AtomicBoolean NATIVE_BOOTSTRAPPED =
+      new java.util.concurrent.atomic.AtomicBoolean(false);
+
+  private static void ensureNativeLibrariesReady() {
+    if (!ai.kompile.utils.NativeImageInfo.isRunningInNativeImage()
+        && ai.kompile.cli.main.extensions.InstalledCliExtensions.isLocalRuntimePresent()
+        && NATIVE_BOOTSTRAPPED.compareAndSet(false, true)) {
+      ai.kompile.utils.NativeLibraryResolver.bootstrapCoreOrThrow();
+    }
+  }
+
   LocalProjectGraphBackend(ObjectMapper mapper,
       ProjectLocalLearningSubprocessExecutor learningExecutor, NativeChatCompletion nativeChatOverride) {
+    ensureNativeLibrariesReady();
     this.mapper = Objects.requireNonNull(mapper, "mapper");
     this.projectStore = new KompileProjectStore();
     this.learningExecutor = Objects.requireNonNull(learningExecutor, "learningExecutor");
@@ -1388,6 +1400,25 @@ public final class LocalProjectGraphBackend {
       "KOMPILE_PROJECT", "KNOWLEDGE_BASE", "DOCUMENT", "CHUNK",
       "CODE_PROJECT", "CODE_FILE", "CODE_SYMBOL", "CODE_SYMBOL_REFERENCE");
 
+  /** Container super-hubs excluded from default semantic graph_search seeds/BFS unless explicitly requested. */
+  private static final Set<String> GRAPH_SEARCH_CONTAINER_TYPES = Set.of(
+      "KOMPILE_PROJECT", "KNOWLEDGE_BASE", "COLLECTION", "SOURCE", "DOCUMENT", "CHUNK");
+
+  /** Corpus-wide hub types that must never be seeded or expanded through during semantic search fallbacks. */
+  private static final Set<String> GRAPH_SEARCH_CORPUS_SUPERHUB_TYPES = Set.of(
+      "KOMPILE_PROJECT", "KNOWLEDGE_BASE", "COLLECTION", "SOURCE");
+
+  private static final Set<String> GRAPH_SEARCH_INTERNAL_ATTR_KEYS = Set.of(
+      "sourcePath", "filePath", "markdownPath", "knowledgeBaseId", "sourceId",
+      "chunkId", "documentId", "extractionModel", "codeProjectId");
+
+  private static final Set<String> GRAPH_SEARCH_STOP_WORDS = Set.of(
+      "a", "an", "and", "are", "as", "at", "be", "been", "both", "by", "did", "do", "does",
+      "find", "for", "from", "had", "has", "have", "her", "his", "how", "in", "into", "is",
+      "it", "its", "me", "not", "of", "on", "or", "same", "she", "show", "that", "the",
+      "their", "them", "they", "this", "to", "was", "were", "what", "when", "where", "which",
+      "who", "whom", "whose", "why", "with");
+
   /**
    * Resolve the effective OWL ontology for a project-local graph:
    * 1. Declared {@code ontology.ttl} artifact;
@@ -2048,46 +2079,74 @@ public final class LocalProjectGraphBackend {
     double minTypeConfidence = params.hasNonNull("min_type_confidence")
         ? Math.max(0.0, Math.min(1.0, params.path("min_type_confidence").asDouble(0.3)))
         : (params.path("include_fuzzy_types").asBoolean(false) ? 0.3 : 1.0);
+    // Pass the full scope-filtered subgraph (not pre-filtered by lexical match) into GraphQueryEngine
+    // so IDF term weighting sees true corpus-wide entity frequencies rather than only matched entities.
     UnifiedGraph searchScope = new UnifiedGraph();
+    boolean preferSemantic = (entityType == null && codeProjectId == null);
     for (GraphEntity entity : graph.entities()) {
-      if (matchesGraphSearchScope(entity, codeProjectId, entityType, searchHierarchy, minTypeConfidence)
-          && matchesGraphSearchTerms(entity, query)) searchScope.addEntity(entity);
+      if (preferSemantic && isGraphSearchContainer(entity)) {
+        continue;
+      }
+      if (matchesGraphSearchScope(entity, codeProjectId, entityType, searchHierarchy, minTypeConfidence)) {
+        searchScope.addEntity(entity);
+      }
     }
     int candidateLimit = Math.max(limit, limit * (expansionDepth + 2));
-    GraphQueryEngine.Result ranked =
-        new GraphQueryEngine()
-            .query(
-                searchScope,
-                new Query(
-                    Intent.SEARCH,
-                    null,
-                    null,
-                    Direction.BOTH,
-                    List.of(),
-                    null,
-                    candidateLimit,
-                    null,
-                    null,
-                    query));
+    Query searchQuery = new Query(
+        Intent.SEARCH,
+        null,
+        null,
+        Direction.BOTH,
+        List.of(),
+        null,
+        candidateLimit,
+        null,
+        null,
+        query);
+    GraphQueryEngine engine = new GraphQueryEngine();
+    GraphQueryEngine.Result ranked = engine.query(searchScope, searchQuery);
+    boolean onlyContainersMatched = false;
+    if (preferSemantic && ranked.entities().isEmpty()) {
+      onlyContainersMatched = true;
+      UnifiedGraph containerScope = new UnifiedGraph();
+      for (GraphEntity entity : graph.entities()) {
+        if (isCorpusSuperHub(entity)) {
+          continue;
+        }
+        if (matchesGraphSearchScope(entity, codeProjectId, entityType, searchHierarchy, minTypeConfidence)) {
+          containerScope.addEntity(entity);
+        }
+      }
+      ranked = engine.query(containerScope, searchQuery);
+    }
+    boolean excludeContainersFromExpansion = preferSemantic && !onlyContainersMatched;
 
     int seedLimit = expansionDepth == 0 ? limit : Math.max(1, limit / (expansionDepth + 1));
     Map<String, Double> scores = new LinkedHashMap<>();
     Map<String, Integer> hops = new LinkedHashMap<>();
     Deque<String> frontier = new ArrayDeque<>();
-    ranked.entities().stream()
+    List<GraphQueryEngine.EntityView> eligibleSeeds = ranked.entities().stream()
         .filter(view ->
             graph.entity(view.id())
+                .filter(entity -> !excludeContainersFromExpansion || !isGraphSearchContainer(entity))
                 .filter(entity -> this.matchesGraphSearchScope(
                     entity, codeProjectId, entityType, searchHierarchy, minTypeConfidence))
                 .filter(entity -> this.matchesGraphSearchTerms(entity, query))
                 .isPresent())
-        .limit(seedLimit)
-        .forEach(
-            view -> {
-              scores.put(view.id(), view.score());
-              hops.put(view.id(), 0);
-              frontier.addLast(view.id());
-            });
+        .toList();
+    double topSeedScore = eligibleSeeds.isEmpty() ? 0.0 : eligibleSeeds.get(0).score();
+    // During multi-hop expansion (HYBRID/GLOBAL), prevent weak single-common-word noise matches
+    // from hijacking seed slots and polluting Personalized PageRank / BFS neighborhoods.
+    double minExpansionSeedScore = expansionDepth > 0 ? topSeedScore * 0.45 : 0.0;
+    for (int i = 0; i < eligibleSeeds.size() && scores.size() < seedLimit; i++) {
+      GraphQueryEngine.EntityView view = eligibleSeeds.get(i);
+      if (i > 0 && view.score() < minExpansionSeedScore) {
+        break;
+      }
+      scores.put(view.id(), view.score());
+      hops.put(view.id(), 0);
+      frontier.addLast(view.id());
+    }
 
     while (!frontier.isEmpty() && scores.size() < limit) {
       String current = frontier.removeFirst();
@@ -2095,12 +2154,20 @@ public final class LocalProjectGraphBackend {
       if (hop >= expansionDepth) {
         continue;
       }
-      for (GraphRelation relation : graph.relationsOf(current)) {
+      if (preferSemantic && isCorpusSuperHub(graph.entity(current).orElse(null))) {
+        continue;
+      }
+      List<GraphRelation> currentRels = graph.relationsOf(current).stream()
+          .sorted(Comparator.comparingDouble(GraphRelation::confidence).reversed()
+              .thenComparing(GraphRelation::id))
+          .toList();
+      for (GraphRelation relation : currentRels) {
         String neighborId =
             relation.sourceId().equals(current) ? relation.targetId() : relation.sourceId();
         GraphEntity neighbor = graph.entity(neighborId).orElse(null);
         if (neighbor == null
             || scores.containsKey(neighborId)
+            || (preferSemantic && isGraphSearchContainer(neighbor))
             || !this.matchesGraphSearchScope(
                 neighbor, codeProjectId, entityType, searchHierarchy, minTypeConfidence)) {
           continue;
@@ -2135,10 +2202,20 @@ public final class LocalProjectGraphBackend {
 
     int relationLimit = Math.min(2000, limit * (expansionDepth + 4));
     Map<String, GraphRelation> related = new LinkedHashMap<>();
+    Map<String, GraphRelation> fallbackRelated = new LinkedHashMap<>();
     for (String id : scores.keySet()) {
       for (GraphRelation relation : graph.relationsOf(id)) {
+        fallbackRelated.putIfAbsent(relation.id(), relation);
+        if (excludeContainersFromExpansion
+            && (isGraphSearchContainer(graph.entity(relation.sourceId()).orElse(null))
+                || isGraphSearchContainer(graph.entity(relation.targetId()).orElse(null)))) {
+          continue;
+        }
         related.putIfAbsent(relation.id(), relation);
       }
+    }
+    if (related.isEmpty()) {
+      related = fallbackRelated;
     }
     List<GraphRelation> rankedRelations =
         related.values().stream()
@@ -2223,6 +2300,16 @@ public final class LocalProjectGraphBackend {
     return degree > 0.0 && degree >= minTypeConfidence;
   }
 
+  private static boolean isGraphSearchContainer(GraphEntity entity) {
+    return entity != null && entity.type() != null
+        && GRAPH_SEARCH_CONTAINER_TYPES.contains(entity.type().trim().toUpperCase(Locale.ROOT));
+  }
+
+  private static boolean isCorpusSuperHub(GraphEntity entity) {
+    return entity != null && entity.type() != null
+        && GRAPH_SEARCH_CORPUS_SUPERHUB_TYPES.contains(entity.type().trim().toUpperCase(Locale.ROOT));
+  }
+
   private boolean matchesGraphSearchTerms(GraphEntity entity, String query) {
     String normalized = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
     if (normalized.isBlank()) {
@@ -2232,25 +2319,34 @@ public final class LocalProjectGraphBackend {
         || (normalized.contains(":") && entity.id().toLowerCase(Locale.ROOT).contains(normalized))) {
       return true;
     }
-    Set<String> stopWords =
-        Set.of("a", "an", "and", "do", "does", "find", "how", "is", "me", "of", "show", "the", "what", "where", "who");
     List<String> terms =
-        Stream.of(normalized.split("[^a-z0-9_]+"))
-            .filter(term -> !term.isBlank() && !stopWords.contains(term))
+        GraphQueryEngine.tokenizeUnicodeLexical(query).stream()
+            .filter(term -> !term.isBlank() && !GRAPH_SEARCH_STOP_WORDS.contains(term))
             .distinct()
             .toList();
     if (terms.isEmpty()) {
       return false;
     }
-    String attributeValues = entity.attributes().values().toString().toLowerCase(Locale.ROOT);
-    String searchable =
-        (entity.label()
-                + "\n"
-                + entity.type()
-                + "\n"
-                + attributeValues)
-            .toLowerCase(Locale.ROOT);
-    long matchedTerms = terms.stream().filter(searchable::contains).count();
+    String rawLabel = entity.label() == null ? "" : entity.label();
+    String rawType = entity.type() == null ? "" : entity.type();
+    String rawDesc = this.firstNonBlank(entity.stringAttribute("description"), "");
+    String labelLower = rawLabel.toLowerCase(Locale.ROOT);
+    String typeLower = rawType.toLowerCase(Locale.ROOT);
+    Set<String> tokens = new HashSet<>(
+        GraphQueryEngine.tokenizeUnicodeLexical(rawLabel + " " + rawType + " " + rawDesc));
+    StringBuilder attrValues = new StringBuilder();
+    for (Map.Entry<String, Object> entry : entity.attributes().entrySet()) {
+      if (entry.getValue() == null || GRAPH_SEARCH_INTERNAL_ATTR_KEYS.contains(entry.getKey())) {
+        continue;
+      }
+      if (!attrValues.isEmpty()) attrValues.append(' ');
+      attrValues.append(entry.getValue());
+    }
+    tokens.addAll(GraphQueryEngine.tokenizeUnicodeLexical(attrValues.toString()));
+    long matchedTerms = terms.stream()
+        .filter(term -> tokens.contains(term)
+            || (term.length() >= 4 && (labelLower.contains(term) || typeLower.contains(term))))
+        .count();
     return matchedTerms > 0;
   }
 
@@ -2272,11 +2368,31 @@ public final class LocalProjectGraphBackend {
       double minTypeConfidence = params.hasNonNull("min_type_confidence")
           ? Math.max(0.0, Math.min(1.0, params.path("min_type_confidence").asDouble(0.3)))
           : (params.path("include_fuzzy_types").asBoolean(false) ? 0.3 : 1.0);
+      Map<String, String> filters = new LinkedHashMap<>();
+      JsonNode filtersNode = params.path("filters");
+      if (filtersNode.isObject()) {
+        filtersNode.fields().forEachRemaining(entry -> {
+          if (entry.getKey() != null && !entry.getKey().isBlank() && entry.getValue() != null && !entry.getValue().isNull()) {
+            filters.put(entry.getKey().trim(), entry.getValue().asText("").trim());
+          }
+        });
+      }
+      String tableNameFilter = this.text(params, "table_name");
       List<GraphEntity> matches =
           selection.graph().entities().stream()
               .filter(entityx -> {
                 double deg = effectiveTypeDegree(entityx, rootType, hierarchy);
-                return deg > 0.0 && deg >= minTypeConfidence;
+                if (deg <= 0.0 || deg < minTypeConfidence) return false;
+                if (tableNameFilter != null && !matchesTableNameFilter(entityx.attributes().get("tableName"), tableNameFilter)) {
+                  return false;
+                }
+                for (Map.Entry<String, String> f : filters.entrySet()) {
+                  Object attrVal = lookupAttribute(entityx.attributes(), f.getKey());
+                  if (!matchesAttributeFilter(attrVal, f.getValue())) {
+                    return false;
+                  }
+                }
+                return true;
               })
               .toList();
       List<Double> values = new ArrayList<>();
@@ -2285,7 +2401,7 @@ public final class LocalProjectGraphBackend {
 
       for (GraphEntity entity : matches) {
         Double value =
-            "COUNT".equals(aggregation) ? 1.0 : this.number(entity.attributes().get(attribute));
+            "COUNT".equals(aggregation) ? 1.0 : this.number(lookupAttribute(entity.attributes(), attribute));
         if (value == null) {
           skipped++;
         } else {
@@ -4073,12 +4189,46 @@ public final class LocalProjectGraphBackend {
     } else if (value instanceof String text) {
       try {
         return Double.valueOf(text);
-      } catch (NumberFormatException var4) {
-        return null;
+      } catch (NumberFormatException ignored) {
+        return LocalTableGraphExtractor.parseNumericCell(text);
       }
     } else {
       return null;
     }
+  }
+
+  private static Object lookupAttribute(Map<String, Object> attrs, String key) {
+    if (attrs == null || key == null || key.isBlank()) return null;
+    Object exact = attrs.get(key);
+    if (exact != null) return exact;
+    String normalized = key.toLowerCase(Locale.ROOT)
+        .replaceAll("[^a-z0-9]+", "_")
+        .replaceAll("^_+|_+$", "");
+    Object normMatch = attrs.get(normalized);
+    if (normMatch != null) return normMatch;
+    for (Map.Entry<String, Object> e : attrs.entrySet()) {
+      if (e.getKey() != null && e.getKey().equalsIgnoreCase(key)) {
+        return e.getValue();
+      }
+    }
+    return null;
+  }
+
+  private boolean matchesTableNameFilter(Object actual, String expected) {
+    if (actual == null || expected == null) return false;
+    String actualStr = String.valueOf(actual).trim().toLowerCase(Locale.ROOT);
+    String expectedStr = expected.trim().toLowerCase(Locale.ROOT);
+    return actualStr.equals(expectedStr) || actualStr.contains(expectedStr);
+  }
+
+  private boolean matchesAttributeFilter(Object actual, String expected) {
+    if (actual == null || expected == null) return false;
+    String actualStr = String.valueOf(actual).trim();
+    String expectedStr = expected.trim();
+    if (actualStr.equalsIgnoreCase(expectedStr)) return true;
+    Double actualNum = this.number(actual);
+    Double expectedNum = this.number(expectedStr);
+    return actualNum != null && expectedNum != null && Math.abs(actualNum - expectedNum) <= 1e-9;
   }
 
   private double aggregate(List<Double> values, String operation) {
@@ -4620,6 +4770,30 @@ public final class LocalProjectGraphBackend {
       matches = graph.entities().stream()
           .filter(entity -> requested.equalsIgnoreCase(entity.label())).toList();
     }
+    if (matches.isEmpty()) {
+      String norm = LocalGraphReasoningBridge.normalizeEntityIdentifier(requested);
+      if (norm.length() >= 2) {
+        List<GraphEntity> normMatches = graph.entities().stream()
+            .filter(entity -> entity.label() != null
+                && norm.equals(LocalGraphReasoningBridge.normalizeEntityIdentifier(entity.label())))
+            .toList();
+        if (normMatches.size() == 1) {
+          matches = normMatches;
+        }
+      }
+    }
+    if (matches.isEmpty()) {
+      String stem = LocalGraphReasoningBridge.normalizeEntityStem(requested);
+      if (stem.length() >= 2) {
+        List<GraphEntity> stemMatches = graph.entities().stream()
+            .filter(entity -> entity.label() != null
+                && stem.equals(LocalGraphReasoningBridge.normalizeEntityStem(entity.label())))
+            .toList();
+        if (stemMatches.size() == 1) {
+          matches = stemMatches;
+        }
+      }
+    }
     if (matches.size() > 1) {
       throw new IllegalArgumentException("Ambiguous graph entity: " + requested
           + ". Use an exact entity id: "
@@ -4777,6 +4951,18 @@ public final class LocalProjectGraphBackend {
         }
       } catch (Exception obsidianFailure) {
         graph.meta("obsidianGraphExtractionError", this.message(obsidianFailure));
+      }
+      try {
+        LocalTableGraphExtractor.ExtractionSummary tableSummary =
+            LocalTableGraphExtractor.enrichGraph(
+                graph, projectRoot, knowledgeBaseId, obsidianRows);
+        if (tableSummary.tablesExtracted() > 0) {
+          graph.meta("tablesExtracted", tableSummary.tablesExtracted());
+          graph.meta("tableRowsExtracted", tableSummary.rowsExtracted());
+          graph.meta("tableRelationsAdded", tableSummary.relationsAdded());
+        }
+      } catch (Exception tableFailure) {
+        graph.meta("tableGraphExtractionError", this.message(tableFailure));
       }
     }
 

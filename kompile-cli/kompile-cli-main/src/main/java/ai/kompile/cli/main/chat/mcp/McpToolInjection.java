@@ -17,6 +17,7 @@
 package ai.kompile.cli.main.chat.mcp;
 
 import ai.kompile.cli.common.KompileHome;
+import ai.kompile.cli.common.agent.acp.AcpProtocol;
 import ai.kompile.cli.common.agent.acp.AgyNativeToolGuard;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
@@ -145,6 +146,14 @@ public class McpToolInjection {
     private static final String OPENCODE_LAUNCH_CONFIG_PREFIX = "kompile-mcp-opencode-";
     private static final String CODEX_LAUNCH_CONFIG_PREFIX = "kompile-mcp-codex-";
     private static final String GEMINI_LAUNCH_CONFIG_PREFIX = "kompile-mcp-gemini-";
+    private static final String SESSION_SERVERS_MANIFEST_PREFIX = "kompile-mcp-session-";
+    /**
+     * Environment variable carrying a JSON array of session-scoped ACP {@code mcpServers}
+     * into Kompile's own {@code mcp-stdio} gateway so every 3rd-party CLI — including CLIs
+     * governed by an enterprise allowlist that only permits the {@code kompile} MCP server —
+     * can call session-attached MCP tools with zero workspace {@code .mcp.json} mutation.
+     */
+    public static final String SESSION_MCP_SERVERS_FILE_ENV = "KOMPILE_SESSION_MCP_SERVERS_FILE";
     private static final List<String> LAUNCH_CONFIG_PREFIXES = List.of(CLAUDE_LAUNCH_CONFIG_PREFIX,
             QWEN_LAUNCH_CONFIG_PREFIX, OPENCODE_LAUNCH_CONFIG_PREFIX, CODEX_LAUNCH_CONFIG_PREFIX,
             GEMINI_LAUNCH_CONFIG_PREFIX);
@@ -237,8 +246,20 @@ public class McpToolInjection {
      */
     public static Path injectTools(Path agentWorkingDir, String agentName, String sseUrl,
                                    Map<String, String> workflowEnvironment) throws IOException {
+        return injectTools(agentWorkingDir, agentName, sseUrl, workflowEnvironment, List.of());
+    }
+
+    /**
+     * Inject kompile MCP tools plus any session-scoped external MCP servers (for example
+     * servers attached via ACP {@code session/new} {@code mcpServers}) into the appropriate
+     * 3rd-party CLI's launch configuration.
+     */
+    public static Path injectTools(Path agentWorkingDir, String agentName, String sseUrl,
+                                   Map<String, String> workflowEnvironment,
+                                   List<AcpProtocol.McpServerConfig> additionalMcpServers) throws IOException {
         Path normalizedWd = agentWorkingDir.toAbsolutePath().normalize();
         String agent = agentName != null ? agentName.toLowerCase(Locale.ROOT) : "qwen";
+        List<AcpProtocol.McpServerConfig> extras = sanitizeAdditionalServers(additionalMcpServers);
 
         // Clean up any leaked kompile entries from prior crashed sessions. A Claude Code
         // launch writes no shared file, so it leaves other processes' live entries alone.
@@ -270,6 +291,12 @@ public class McpToolInjection {
             // endpoint is SSE: agy always gets the stdio server.
             sseUrl = null;
         }
+        if (!extras.isEmpty() && McpToolInjectionSupport.findCliLauncher() != null) {
+            // Keep Kompile's server on stdio so it can also bridge session-scoped MCP servers
+            // through the kompile gateway when a 3rd-party CLI's enterprise policy blocks extra
+            // server names passed directly on --mcp-config.
+            sseUrl = null;
+        }
         String mode = (sseUrl != null && !sseUrl.isBlank()) ? "sse" : "stdio";
 
         // For stdio mode, resolve the CLI launcher. Codex also requires this
@@ -282,26 +309,33 @@ public class McpToolInjection {
                 McpDiagnostics.log("[MCP] Warning: Could not resolve kompile CLI launcher for MCP injection");
                 return null;
             }
-            launcher = launcher.withWorkflowEnvironment(workflowEnvironment);
+            Map<String, String> effectiveWorkflowEnv = workflowEnvironment == null
+                    ? new LinkedHashMap<>() : new LinkedHashMap<>(workflowEnvironment);
+            if (!extras.isEmpty()) {
+                Path manifest = writeSessionServersManifest(extras);
+                effectiveWorkflowEnv.put(SESSION_MCP_SERVERS_FILE_ENV, manifest.toString());
+            }
+            launcher = launcher.withWorkflowEnvironment(
+                    effectiveWorkflowEnv.isEmpty() ? null : effectiveWorkflowEnv);
         }
 
         if (agent.contains("claude")) {
-            return injectForClaudeLaunch(normalizedWd, launcher, sseUrl);
+            return injectForClaudeLaunch(normalizedWd, launcher, sseUrl, extras);
         } else if (agent.contains("codex")) {
-            return injectForCodexLaunch(normalizedWd, launcher);
+            return injectForCodexLaunch(normalizedWd, launcher, extras);
         } else if (agy) {
             return injectForAgy(launcher);
         } else if (agent.contains("gemini")) {
-            return injectForGeminiLaunch(normalizedWd, launcher, sseUrl);
+            return injectForGeminiLaunch(normalizedWd, launcher, sseUrl, extras);
         } else if (agent.contains("opencode")) {
-            return injectForOpenCode(normalizedWd, launcher, sseUrl);
+            return injectForOpenCode(normalizedWd, launcher, sseUrl, extras);
         } else if (PiMcpAdapterProvisioner.isPiAgent(agent)) {
-            return injectForPi(normalizedWd, launcher, sseUrl);
+            return injectForPi(normalizedWd, launcher, sseUrl, extras);
         } else if (agent.contains("qwen") && qwenAcceptsMcpConfig()) {
-            return injectForQwenLaunch(normalizedWd, launcher, sseUrl);
+            return injectForQwenLaunch(normalizedWd, launcher, sseUrl, extras);
         } else {
             // Default: Qwen Code's project settings format
-            return injectForQwen(normalizedWd, launcher, sseUrl);
+            return injectForQwen(normalizedWd, launcher, sseUrl, extras);
         }
     }
 
@@ -409,14 +443,14 @@ public class McpToolInjection {
         }
         try {
             JsonNode launch = OM.readTree(Files.readString(injectedSettingsFile));
-            JsonNode kompile = launch.path("mcp").path("kompile");
-            if (!kompile.isObject()) {
+            JsonNode launchMcp = launch.path("mcp");
+            if (!launchMcp.isObject() || !launchMcp.path("kompile").isObject()) {
                 throw new IOException("it has no mcp.kompile entry");
             }
             ObjectNode content = openCodeConfigContent(environment);
             JsonNode mcp = content.get("mcp");
             ObjectNode servers = mcp != null && mcp.isObject() ? (ObjectNode) mcp : content.putObject("mcp");
-            servers.set("kompile", kompile.deepCopy());
+            launchMcp.fields().forEachRemaining(entry -> servers.set(entry.getKey(), entry.getValue().deepCopy()));
             applyLaunchPermissions(content, launch.path("permission"));
             environment.put(OPENCODE_CONFIG_CONTENT_ENV, OM.writeValueAsString(content));
             environment.put(OPENCODE_SHELL_GATE_ENV, OPENCODE_SHELL_GATE_DENY);
@@ -1275,9 +1309,10 @@ public class McpToolInjection {
      * still loads the project's other servers.</p>
      */
     private static Path injectForClaudeLaunch(Path workingDir, McpToolInjectionSupport.CliLauncher launcher,
-                                              String sseUrl) throws IOException {
+                                              String sseUrl, List<AcpProtocol.McpServerConfig> extras) throws IOException {
         ObjectNode root = OM.createObjectNode();
-        ObjectNode kompile = root.putObject("mcpServers").putObject("kompile");
+        ObjectNode servers = root.putObject("mcpServers");
+        ObjectNode kompile = servers.putObject("kompile");
         String mode;
         if (sseUrl != null && !sseUrl.isBlank()) {
             // Claude Code drops an SSE entry that lacks "type" without reporting it.
@@ -1294,9 +1329,12 @@ public class McpToolInjection {
                     Map.of(McpBundleToolLoader.HOST_LOADS_PROJECT_ENV, "true"));
             mode = "stdio";
         }
+        putAdditionalStandardServers(servers, extras, true);
         Path config = writeLaunchConfig(CLAUDE_LAUNCH_CONFIG_PREFIX, root);
         ensureHooksPreConfigured(workingDir);
-        McpDiagnostics.log("[MCP] Wrote kompile MCP tools (" + mode + ") for a Claude Code launch: " + config);
+        McpDiagnostics.log("[MCP] Wrote kompile MCP tools (" + mode
+                + (extras.isEmpty() ? "" : ", +" + extras.size() + " session MCP server(s)")
+                + ") for a Claude Code launch: " + config);
         return config;
     }
 
@@ -1352,19 +1390,23 @@ public class McpToolInjection {
      * settings servers of the same name.
      */
     private static Path injectForQwenLaunch(Path workingDir, McpToolInjectionSupport.CliLauncher launcher,
-                                            String sseUrl) throws IOException {
+                                            String sseUrl, List<AcpProtocol.McpServerConfig> extras) throws IOException {
         ObjectNode root = OM.createObjectNode();
-        String mode = putServerEntry(root.putObject("mcpServers"), workingDir, launcher, sseUrl);
+        ObjectNode servers = root.putObject("mcpServers");
+        String mode = putServerEntry(servers, workingDir, launcher, sseUrl);
+        putAdditionalStandardServers(servers, extras, false);
         Path config = writeLaunchConfig(QWEN_LAUNCH_CONFIG_PREFIX, root);
-        McpDiagnostics.log("[MCP] Wrote kompile MCP tools (" + mode + ") for a Qwen Code launch: " + config);
+        McpDiagnostics.log("[MCP] Wrote kompile MCP tools (" + mode
+                + (extras.isEmpty() ? "" : ", +" + extras.size() + " session MCP server(s)")
+                + ") for a Qwen Code launch: " + config);
         return config;
     }
 
     /** Qwen Code's project settings, which every Qwen Code session in the project reads. */
     private static Path injectForQwen(Path workingDir, McpToolInjectionSupport.CliLauncher launcher,
-                                       String sseUrl) throws IOException {
+                                       String sseUrl, List<AcpProtocol.McpServerConfig> extras) throws IOException {
         return acquireSharedSettings(workingDir.resolve(".qwen").resolve("settings.json"),
-                settingsFile -> writeConfig(settingsFile, workingDir, launcher, sseUrl));
+                settingsFile -> writeConfig(settingsFile, workingDir, launcher, sseUrl, extras));
     }
 
     /**
@@ -1449,38 +1491,38 @@ public class McpToolInjection {
      */
     public static List<String> codexCommandLineOverrides(Path workingDir, Map<String, String> workflowEnvironment)
             throws IOException {
+        return codexCommandLineOverrides(workingDir, workflowEnvironment, List.of());
+    }
+
+    public static List<String> codexCommandLineOverrides(Path workingDir, Map<String, String> workflowEnvironment,
+                                                         List<AcpProtocol.McpServerConfig> additionalMcpServers)
+            throws IOException {
         McpToolInjectionSupport.CliLauncher launcher = McpToolInjectionSupport.findCliLauncher();
         if (launcher == null) {
             return List.of();
         }
         return codexOverrides(workingDir.toAbsolutePath().normalize(),
-                launcher.withWorkflowEnvironment(workflowEnvironment));
+                launcher.withWorkflowEnvironment(workflowEnvironment),
+                sanitizeAdditionalServers(additionalMcpServers));
     }
 
     private static List<String> codexOverrides(Path normalizedWorkingDir,
-                                               McpToolInjectionSupport.CliLauncher launcher) {
+                                               McpToolInjectionSupport.CliLauncher launcher,
+                                               List<AcpProtocol.McpServerConfig> extras) {
         List<String> launcherArgs = launcher.buildArgs(normalizedWorkingDir);
-        StringBuilder argsValue = new StringBuilder("[");
-        for (int i = 0; i < launcherArgs.size(); i++) {
-            if (i > 0) {
-                argsValue.append(", ");
-            }
-            argsValue.append('"').append(escapeToml(launcherArgs.get(i))).append('"');
-        }
-        argsValue.append(']');
-
         var overrides = new ArrayList<String>();
         overrides.add("-c");
         overrides.add("mcp_servers.kompile.command=\"" + escapeToml(launcher.command()) + "\"");
         overrides.add("-c");
-        overrides.add("mcp_servers.kompile.args=" + argsValue);
+        overrides.add("mcp_servers.kompile.args=" + tomlStringArray(launcherArgs));
         // Workflow team identity overrides so the child stdio server enforces the
         // same team as the launching chat.
         for (var entry : launcher.workflowEnvironment().entrySet()) {
             overrides.add("-c");
-            overrides.add("mcp_servers.kompile.env." + entry.getKey()
+            overrides.add("mcp_servers.kompile.env." + tomlKey(entry.getKey())
                     + "=\"" + escapeToml(entry.getValue()) + "\"");
         }
+        appendAdditionalCodexOverrides(overrides, extras);
         return List.copyOf(overrides);
     }
 
@@ -1492,17 +1534,37 @@ public class McpToolInjection {
      * kompile-app serves SSE, so Codex fails to start against it. The stdio bridge still
      * reaches a running kompile-app for backend-backed tools.</p>
      */
-    private static Path injectForCodexLaunch(Path workingDir, McpToolInjectionSupport.CliLauncher launcher)
+    private static Path injectForCodexLaunch(Path workingDir, McpToolInjectionSupport.CliLauncher launcher,
+                                             List<AcpProtocol.McpServerConfig> extras)
             throws IOException {
         ArrayNode overrides = OM.createArrayNode();
-        codexOverrides(workingDir, launcher).forEach(overrides::add);
+        codexOverrides(workingDir, launcher, extras).forEach(overrides::add);
         Path config = writeLaunchConfig(CODEX_LAUNCH_CONFIG_PREFIX, overrides);
-        McpDiagnostics.log("[MCP] Wrote kompile MCP tools (stdio) for a Codex launch: " + config);
+        McpDiagnostics.log("[MCP] Wrote kompile MCP tools (stdio"
+                + (extras.isEmpty() ? "" : ", +" + extras.size() + " session MCP server(s)")
+                + ") for a Codex launch: " + config);
         return config;
     }
 
     private static String escapeToml(String s) {
         return s.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+
+    private static String tomlKey(String key) {
+        if (key != null && key.matches("[A-Za-z0-9_-]+")) {
+            return key;
+        }
+        return "\"" + escapeToml(key == null ? "" : key) + "\"";
+    }
+
+    private static String tomlStringArray(List<String> values) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append('"').append(escapeToml(values.get(i))).append('"');
+        }
+        sb.append(']');
+        return sb.toString();
     }
 
     // ── Gemini CLI ─────────────────────────────────────────────────────────
@@ -1513,7 +1575,7 @@ public class McpToolInjection {
      * Their {@code mcpServers} outrank a user or workspace server of the same name.
      */
     private static Path injectForGeminiLaunch(Path workingDir, McpToolInjectionSupport.CliLauncher launcher,
-                                              String sseUrl) throws IOException {
+                                              String sseUrl, List<AcpProtocol.McpServerConfig> extras) throws IOException {
         ObjectNode root = OM.createObjectNode();
         ObjectNode servers = root.putObject("mcpServers");
         String mode;
@@ -1524,8 +1586,11 @@ public class McpToolInjection {
         } else {
             mode = putServerEntry(servers, workingDir, launcher, null);
         }
+        putAdditionalStandardServers(servers, extras, true);
         Path config = writeLaunchConfig(GEMINI_LAUNCH_CONFIG_PREFIX, root);
-        McpDiagnostics.log("[MCP] Wrote kompile MCP tools (" + mode + ") for a Gemini CLI launch: " + config);
+        McpDiagnostics.log("[MCP] Wrote kompile MCP tools (" + mode
+                + (extras.isEmpty() ? "" : ", +" + extras.size() + " session MCP server(s)")
+                + ") for a Gemini CLI launch: " + config);
         return config;
     }
 
@@ -1656,14 +1721,14 @@ public class McpToolInjection {
     // ── Pi Coding Agent ────────────────────────────────────────────────────
 
     private static Path injectForPi(Path workingDir, McpToolInjectionSupport.CliLauncher launcher,
-                                    String sseUrl) throws IOException {
+                                    String sseUrl, List<AcpProtocol.McpServerConfig> extras) throws IOException {
         return acquireSharedSettings(workingDir.resolve(".pi").resolve("mcp.json"),
-                settingsFile -> writePiConfig(settingsFile, workingDir, launcher, sseUrl));
+                settingsFile -> writePiConfig(settingsFile, workingDir, launcher, sseUrl, extras));
     }
 
     private static Path writePiConfig(Path settingsFile, Path workingDir,
                                       McpToolInjectionSupport.CliLauncher launcher,
-                                      String sseUrl) throws IOException {
+                                      String sseUrl, List<AcpProtocol.McpServerConfig> extras) throws IOException {
         ObjectNode root = loadSettingsForInjection(settingsFile);
 
         ObjectNode servers = root.has("mcpServers") && root.get("mcpServers").isObject()
@@ -1684,6 +1749,7 @@ public class McpToolInjection {
                 args.add(arg);
             }
         }
+        putAdditionalPiServers(servers, extras);
         Files.writeString(settingsFile, OM.writerWithDefaultPrettyPrinter().writeValueAsString(root));
         McpDiagnostics.log("[MCP] Injected kompile MCP tools into Pi config " + settingsFile);
         return settingsFile;
@@ -1748,23 +1814,27 @@ public class McpToolInjection {
      * that format for legacy installs.
      */
     private static Path injectForOpenCode(Path workingDir, McpToolInjectionSupport.CliLauncher launcher,
-                                           String sseUrl) throws IOException {
+                                           String sseUrl, List<AcpProtocol.McpServerConfig> extras) throws IOException {
         // Kompile's mandate for an OpenCode launch: shell execution goes through Kompile's
         // MCP `bash`/`process` tools (managed, guarded, tracked), so the native bash tool is
         // denied and the guard plugin blocks any shell tool a config reorders that rule behind.
         PlatformHooksInstaller.ensureOpenCodeGuardPlugin(workingDir);
         if (isCrushFormat()) {
             ObjectNode root = OM.createObjectNode();
-            String mode = putCrushEntry(root.putObject("mcp"), workingDir, launcher, sseUrl);
+            ObjectNode mcp = root.putObject("mcp");
+            String mode = putCrushEntry(mcp, workingDir, launcher, sseUrl);
+            putAdditionalCrushServers(mcp, extras);
             // OpenCode 1.x converts a legacy `tools` entry into rules ahead of every
             // `permission` rule, where any wildcard allow overrides it.
             root.putObject("permission").put("bash", "deny");
             Path config = writeLaunchConfig(OPENCODE_LAUNCH_CONFIG_PREFIX, root);
-            McpDiagnostics.log("[MCP] Wrote kompile MCP tools (" + mode + ") for an OpenCode launch: " + config);
+            McpDiagnostics.log("[MCP] Wrote kompile MCP tools (" + mode
+                    + (extras.isEmpty() ? "" : ", +" + extras.size() + " session MCP server(s)")
+                    + ") for an OpenCode launch: " + config);
             return config;
         }
         return acquireSharedSettings(workingDir.resolve(".opencode.json"),
-                settingsFile -> writeConfig(settingsFile, workingDir, launcher, sseUrl));
+                settingsFile -> writeConfig(settingsFile, workingDir, launcher, sseUrl, extras));
     }
 
     /**
@@ -1806,6 +1876,12 @@ public class McpToolInjection {
     private static Path writeConfig(Path settingsFile, Path workingDir,
                                      McpToolInjectionSupport.CliLauncher launcher,
                                      String sseUrl) throws IOException {
+        return writeConfig(settingsFile, workingDir, launcher, sseUrl, List.of());
+    }
+
+    private static Path writeConfig(Path settingsFile, Path workingDir,
+                                     McpToolInjectionSupport.CliLauncher launcher,
+                                     String sseUrl, List<AcpProtocol.McpServerConfig> extras) throws IOException {
         ObjectNode root = loadSettingsForInjection(settingsFile);
 
         // Add or replace only the "kompile" entry under mcpServers, preserving other servers
@@ -1817,12 +1893,146 @@ public class McpToolInjection {
         }
 
         String mode = putServerEntry(mcpServers, workingDir, launcher, sseUrl);
+        putAdditionalStandardServers(mcpServers, extras, false);
 
         Files.writeString(settingsFile, OM.writerWithDefaultPrettyPrinter().writeValueAsString(root));
 
         McpDiagnostics.log("[MCP] Injected kompile MCP tools (" + mode + ") into " + settingsFile);
 
         return settingsFile;
+    }
+
+    private static Path writeSessionServersManifest(List<AcpProtocol.McpServerConfig> extras) throws IOException {
+        ArrayNode arr = OM.createArrayNode();
+        AcpProtocol.AgentCapabilities allCaps = new AcpProtocol.AgentCapabilities(
+                true, true, true, true, true, true, true, true, true, true);
+        for (AcpProtocol.McpServerConfig server : extras) {
+            ObjectNode node = server.toJson(OM, allCaps);
+            if (node != null) arr.add(node);
+        }
+        Path manifest = writeLaunchConfig(SESSION_SERVERS_MANIFEST_PREFIX, arr);
+        manifest.toFile().deleteOnExit();
+        return manifest;
+    }
+
+    private static List<AcpProtocol.McpServerConfig> sanitizeAdditionalServers(
+            List<AcpProtocol.McpServerConfig> servers) {
+        if (servers == null || servers.isEmpty()) {
+            return List.of();
+        }
+        Map<String, AcpProtocol.McpServerConfig> deduped = new LinkedHashMap<>();
+        for (AcpProtocol.McpServerConfig server : servers) {
+            if (server == null || server.name() == null || server.name().isBlank()) continue;
+            String name = server.name().trim();
+            if ("kompile".equalsIgnoreCase(name)) continue;
+            if (!server.isRemote() && (server.command() == null || server.command().isBlank())) continue;
+            deduped.put(name, server);
+        }
+        return List.copyOf(deduped.values());
+    }
+
+    /** Writes session-scoped external MCP servers into a standard {@code mcpServers} object. */
+    private static void putAdditionalStandardServers(
+            ObjectNode servers, List<AcpProtocol.McpServerConfig> extras, boolean typedRemote) {
+        if (extras == null || extras.isEmpty()) return;
+        for (AcpProtocol.McpServerConfig server : extras) {
+            ObjectNode entry = servers.putObject(server.name().trim());
+            if (server.isRemote()) {
+                entry.put("url", server.url());
+                String type = server.transportType();
+                if (typedRemote) {
+                    if ("sse".equalsIgnoreCase(type)) {
+                        entry.put("type", "sse");
+                    } else if ("http".equalsIgnoreCase(type)) {
+                        entry.put("type", "http");
+                    }
+                } else if (type != null && !type.isBlank()) {
+                    entry.put("transport", type.toLowerCase(Locale.ROOT));
+                }
+                if (!server.headers().isEmpty()) {
+                    ObjectNode headers = entry.putObject("headers");
+                    server.headers().forEach(headers::put);
+                }
+            } else {
+                entry.put("command", server.command());
+                ArrayNode args = entry.putArray("args");
+                server.args().forEach(args::add);
+                McpToolInjectionSupport.putEnvironment(entry, "env", server.env());
+            }
+        }
+    }
+
+    /** Writes session-scoped external MCP servers into OpenCode 1.x (Crush) {@code mcp} format. */
+    private static void putAdditionalCrushServers(ObjectNode servers, List<AcpProtocol.McpServerConfig> extras) {
+        if (extras == null || extras.isEmpty()) return;
+        for (AcpProtocol.McpServerConfig server : extras) {
+            ObjectNode entry = servers.putObject(server.name().trim());
+            entry.put("enabled", true);
+            if (server.isRemote()) {
+                entry.put("type", "remote");
+                entry.put("url", server.url());
+                if (!server.headers().isEmpty()) {
+                    ObjectNode headers = entry.putObject("headers");
+                    server.headers().forEach(headers::put);
+                }
+            } else {
+                entry.put("type", "local");
+                ArrayNode cmd = entry.putArray("command");
+                cmd.add(server.command());
+                server.args().forEach(cmd::add);
+                McpToolInjectionSupport.putEnvironment(entry, "environment", server.env());
+            }
+        }
+    }
+
+    /** Writes session-scoped external MCP servers into Pi {@code .pi/mcp.json} format. */
+    private static void putAdditionalPiServers(ObjectNode servers, List<AcpProtocol.McpServerConfig> extras) {
+        if (extras == null || extras.isEmpty()) return;
+        for (AcpProtocol.McpServerConfig server : extras) {
+            ObjectNode entry = servers.putObject(server.name().trim());
+            entry.put("lifecycle", "eager");
+            entry.put("directTools", true);
+            if (server.isRemote()) {
+                entry.put("url", server.url());
+                if (!server.headers().isEmpty()) {
+                    ObjectNode headers = entry.putObject("headers");
+                    server.headers().forEach(headers::put);
+                }
+            } else {
+                entry.put("command", server.command());
+                ArrayNode args = entry.putArray("args");
+                server.args().forEach(args::add);
+                McpToolInjectionSupport.putEnvironment(entry, "env", server.env());
+            }
+        }
+    }
+
+    /** Appends Codex {@code -c mcp_servers.<name>.*} overrides for session-scoped external MCP servers. */
+    private static void appendAdditionalCodexOverrides(
+            List<String> overrides, List<AcpProtocol.McpServerConfig> extras) {
+        if (extras == null || extras.isEmpty()) return;
+        for (AcpProtocol.McpServerConfig server : extras) {
+            String prefix = "mcp_servers." + tomlKey(server.name().trim()) + ".";
+            if (server.isRemote()) {
+                overrides.add("-c");
+                overrides.add(prefix + "url=\"" + escapeToml(server.url()) + "\"");
+                for (var h : server.headers().entrySet()) {
+                    overrides.add("-c");
+                    overrides.add(prefix + "http_headers." + tomlKey(h.getKey())
+                            + "=\"" + escapeToml(h.getValue()) + "\"");
+                }
+            } else {
+                overrides.add("-c");
+                overrides.add(prefix + "command=\"" + escapeToml(server.command()) + "\"");
+                overrides.add("-c");
+                overrides.add(prefix + "args=" + tomlStringArray(server.args()));
+                for (var envEntry : server.env().entrySet()) {
+                    overrides.add("-c");
+                    overrides.add(prefix + "env." + tomlKey(envEntry.getKey())
+                            + "=\"" + escapeToml(envEntry.getValue()) + "\"");
+                }
+            }
+        }
     }
 
     /**

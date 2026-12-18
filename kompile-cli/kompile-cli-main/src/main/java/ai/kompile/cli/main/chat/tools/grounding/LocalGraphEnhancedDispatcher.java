@@ -272,6 +272,54 @@ public final class LocalGraphEnhancedDispatcher {
                 }
             }
 
+            // On UNKNOWN binary claims, surface verified multi-hop semantic paths and/or
+            // observed same-predicate facts for the subject without overstating the verdict.
+            if ("UNKNOWN".equals(result.path("verdict").asText()) && parsed.object() != null) {
+                List<String> summaryParts = new ArrayList<>();
+                if (subj != null && obj != null && !subj.equals(obj)) {
+                    List<LocalGraphReasoningBridge.SemanticPath> paths =
+                            LocalGraphReasoningBridge.findSemanticRelationalPaths(graph, subj, obj, threshold, 3, 3);
+                    if (!paths.isEmpty()) {
+                        ArrayNode pathsArr = result.putArray("relatedPaths");
+                        Set<String> flatAtoms = new LinkedHashSet<>();
+                        for (LocalGraphReasoningBridge.SemanticPath sp : paths) {
+                            ObjectNode pNode = pathsArr.addObject();
+                            pNode.put("hops", sp.hops());
+                            pNode.put("confidence", sp.minConfidence());
+                            pNode.put("pathSummary", sp.pathSummary());
+                            ArrayNode atomsArr = pNode.putArray("atoms");
+                            for (String a : sp.formattedAtoms()) {
+                                atomsArr.add(a);
+                                flatAtoms.add(a);
+                            }
+                        }
+                        ArrayNode flatArr = result.putArray("relatedPathAtoms");
+                        flatAtoms.forEach(flatArr::add);
+                        summaryParts.add(String.format(Locale.ROOT,
+                                "No direct edge for %s, but authoritative %d-hop relational path connects %s and %s: %s",
+                                atomText,
+                                paths.get(0).hops(),
+                                LocalGraphReasoningBridge.displayEntityLabel(graph, subj),
+                                LocalGraphReasoningBridge.displayEntityLabel(graph, obj),
+                                paths.get(0).pathSummary()));
+                    }
+                }
+                if (subj != null) {
+                    List<String> observed = LocalGraphReasoningBridge.findObservedSubjectFacts(
+                            graph, subj, parsed.predicate(), threshold, 5);
+                    if (!observed.isEmpty()) {
+                        ArrayNode obsArr = result.putArray("observedSubjectFacts");
+                        observed.forEach(obsArr::add);
+                        summaryParts.add("Observed " + parsed.predicate() + " fact(s) for "
+                                + LocalGraphReasoningBridge.displayEntityLabel(graph, subj)
+                                + ": " + String.join(", ", observed));
+                    }
+                }
+                if (!summaryParts.isEmpty()) {
+                    result.put("relatedEvidenceSummary", String.join("; ", summaryParts));
+                }
+            }
+
             LocalGraphReasoningBridge.enrichVerification(
                     graph, kb, canonicalKey,
                     result.path("verdict").asText("UNKNOWN"),
@@ -587,23 +635,65 @@ public final class LocalGraphEnhancedDispatcher {
         UnifiedGraph graph = loaded.graph();
         ObjectNode result = (ObjectNode) mapper.readTree(base.getOutput());
 
-        // Seed Personalized PageRank from initial ranked entities
+        Set<String> containerTypes = Set.of(
+                "KOMPILE_PROJECT", "KNOWLEDGE_BASE", "COLLECTION", "SOURCE", "DOCUMENT", "CHUNK");
+        boolean explicitScope = (params.hasNonNull("entity_type") && !params.path("entity_type").asText("").isBlank())
+                || (params.hasNonNull("entityType") && !params.path("entityType").asText("").isBlank())
+                || (params.hasNonNull("code_project_id") && !params.path("code_project_id").asText("").isBlank())
+                || (params.hasNonNull("codeProjectId") && !params.path("codeProjectId").asText("").isBlank());
+
+        // Seed Personalized PageRank from initial ranked (hop=0) entities, isolating away structural
+        // super-hubs (KNOWLEDGE_BASE/DOCUMENT/CHUNK) so random walks don't leak across unrelated docs.
         Map<String, Double> seeds = new LinkedHashMap<>();
+        ArrayNode seedNodes = mapper.createArrayNode();
+        ArrayNode bfsNeighborNodes = mapper.createArrayNode();
         for (JsonNode ent : result.path("entities")) {
             String id = ent.path("id").asText("");
-            if (!id.isEmpty()) {
+            String type = ent.path("type").asText("").trim().toUpperCase(Locale.ROOT);
+            int hop = ent.path("hop").asInt(0);
+            if (!id.isEmpty() && hop == 0) {
                 seeds.put(id, Math.max(0.1, ent.path("score").asDouble(1.0)));
+                seedNodes.add(ent);
+            } else if (!id.isEmpty() && (explicitScope || !containerTypes.contains(type))) {
+                bfsNeighborNodes.add(ent);
             }
         }
+        boolean filterContainers = !explicitScope && seeds.keySet().stream()
+                .anyMatch(id -> graph.entity(id)
+                        .map(e -> e.type() == null || !containerTypes.contains(e.type().trim().toUpperCase(Locale.ROOT)))
+                        .orElse(false));
         if (!seeds.isEmpty()) {
-            Map<String, Double> ppr = PersonalizedPageRank.compute(graph, seeds);
+            UnifiedGraph pprGraph = graph;
+            if (filterContainers) {
+                UnifiedGraph semantic = new UnifiedGraph().graphId(graph.graphId());
+                for (GraphEntity ge : graph.entities()) {
+                    String t = ge.type() == null ? "" : ge.type().trim().toUpperCase(Locale.ROOT);
+                    if (!containerTypes.contains(t)) {
+                        semantic.addEntity(ge);
+                    }
+                }
+                for (GraphRelation rel : graph.relations()) {
+                    if (semantic.entity(rel.sourceId()).isPresent() && semantic.entity(rel.targetId()).isPresent()) {
+                        semantic.addRelation(rel);
+                    }
+                }
+                if (!semantic.entities().isEmpty()) {
+                    pprGraph = semantic;
+                }
+            }
+            Map<String, Double> ppr = PersonalizedPageRank.compute(pprGraph, seeds);
             int maxResults = Math.max(1, Math.min(500, params.path("max_results").asInt(5)));
-            ArrayNode entities = (ArrayNode) result.path("entities");
+            ArrayNode merged = mapper.createArrayNode();
+            Set<String> emitted = new LinkedHashSet<>();
+            for (JsonNode s : seedNodes) {
+                merged.add(s);
+                emitted.add(s.path("id").asText(""));
+            }
             for (Map.Entry<String, Double> e : ppr.entrySet()) {
-                if (entities.size() >= maxResults) break;
-                if (seeds.containsKey(e.getKey())) continue;
-                graph.entity(e.getKey()).ifPresent(ent -> {
-                    ObjectNode row = entities.addObject();
+                if (merged.size() >= maxResults) break;
+                if (emitted.contains(e.getKey())) continue;
+                pprGraph.entity(e.getKey()).ifPresent(ent -> {
+                    ObjectNode row = merged.addObject();
                     row.put("id", ent.id());
                     row.put("name", firstNonBlank(ent.label(), ent.id()));
                     row.put("type", ent.type());
@@ -611,8 +701,17 @@ public final class LocalGraphEnhancedDispatcher {
                     row.put("score", e.getValue());
                     row.put("hop", 1);
                     row.put("matchKind", "ppr");
+                    emitted.add(ent.id());
                 });
             }
+            for (JsonNode bn : bfsNeighborNodes) {
+                if (merged.size() >= maxResults) break;
+                String id = bn.path("id").asText("");
+                if (emitted.add(id)) {
+                    merged.add(bn);
+                }
+            }
+            result.set("entities", merged);
             result.put("pprApplied", true);
         }
 
@@ -796,12 +895,17 @@ public final class LocalGraphEnhancedDispatcher {
         int added = 0;
         Map<String, String> chunkIdToNodeId = new LinkedHashMap<>();
         Map<String, List<String>> docIdToChunkNodes = new LinkedHashMap<>();
+        Map<String, String> chunkTextLower = new LinkedHashMap<>();
         for (GraphEntity e : graph.entities()) {
             if ("CHUNK".equalsIgnoreCase(e.type())) {
                 chunkIdToNodeId.put(e.id(), e.id());
                 Object rawChunkId = e.attributes().get("chunkId");
                 if (rawChunkId != null) {
                     chunkIdToNodeId.put(String.valueOf(rawChunkId), e.id());
+                }
+                Object content = e.attributes().get("content");
+                if (content != null) {
+                    chunkTextLower.put(e.id(), String.valueOf(content).toLowerCase(Locale.ROOT));
                 }
                 Object docId = e.attributes().get("documentId");
                 if (docId != null && !String.valueOf(docId).isBlank()) {
@@ -813,7 +917,14 @@ public final class LocalGraphEnhancedDispatcher {
         if (chunkIdToNodeId.isEmpty()) return 0;
 
         for (GraphEntity entity : List.copyOf(graph.entities())) {
-            if ("CHUNK".equalsIgnoreCase(entity.type()) || "DOCUMENT".equalsIgnoreCase(entity.type())) {
+            String entityType = entity.type() == null ? "" : entity.type();
+            if ("CHUNK".equalsIgnoreCase(entityType)
+                    || "DOCUMENT".equalsIgnoreCase(entityType)
+                    || "TABLE".equalsIgnoreCase(entityType)
+                    || "KOMPILE_PROJECT".equalsIgnoreCase(entityType)
+                    || "KNOWLEDGE_BASE".equalsIgnoreCase(entityType)
+                    || Boolean.TRUE.equals(entity.attributes().get("tableMember"))
+                    || "TABLE_ROW".equalsIgnoreCase(String.valueOf(entity.attributes().get("schema.parentType")))) {
                 continue;
             }
             Set<String> targetChunks = new LinkedHashSet<>();
@@ -841,8 +952,24 @@ public final class LocalGraphEnhancedDispatcher {
                 Object docId = entity.attributes().get("documentId");
                 if (docId != null) {
                     List<String> docChunks = docIdToChunkNodes.get(String.valueOf(docId));
-                    if (docChunks != null) {
-                        targetChunks.addAll(docChunks);
+                    if (docChunks != null && !docChunks.isEmpty()) {
+                        if (docChunks.size() <= 16) {
+                            targetChunks.addAll(docChunks);
+                        } else {
+                            String needle = entity.label() == null ? "" : entity.label().trim().toLowerCase(Locale.ROOT);
+                            if (needle.length() >= 3) {
+                                for (String chunkNode : docChunks) {
+                                    String text = chunkTextLower.getOrDefault(chunkNode, "");
+                                    if (text.contains(needle)) {
+                                        targetChunks.add(chunkNode);
+                                        if (targetChunks.size() >= 8) break;
+                                    }
+                                }
+                            }
+                            if (targetChunks.isEmpty()) {
+                                targetChunks.add(docChunks.get(0));
+                            }
+                        }
                     }
                 }
             }
@@ -1047,6 +1174,36 @@ public final class LocalGraphEnhancedDispatcher {
             if (e.id().equalsIgnoreCase(trimmed)
                     || (e.label() != null && e.label().equalsIgnoreCase(trimmed))) {
                 return e.id();
+            }
+        }
+        String norm = LocalGraphReasoningBridge.normalizeEntityIdentifier(trimmed);
+        if (norm.length() >= 2) {
+            String uniqueMatch = null;
+            for (GraphEntity e : graph.entities()) {
+                if (e.label() != null && norm.equals(LocalGraphReasoningBridge.normalizeEntityIdentifier(e.label()))) {
+                    if (uniqueMatch != null && !uniqueMatch.equals(e.id())) {
+                        return null;
+                    }
+                    uniqueMatch = e.id();
+                }
+            }
+            if (uniqueMatch != null) {
+                return uniqueMatch;
+            }
+            String stem = LocalGraphReasoningBridge.normalizeEntityStem(trimmed);
+            if (stem.length() >= 2) {
+                String uniqueStemMatch = null;
+                for (GraphEntity e : graph.entities()) {
+                    if (e.label() != null && stem.equals(LocalGraphReasoningBridge.normalizeEntityStem(e.label()))) {
+                        if (uniqueStemMatch != null && !uniqueStemMatch.equals(e.id())) {
+                            return null;
+                        }
+                        uniqueStemMatch = e.id();
+                    }
+                }
+                if (uniqueStemMatch != null) {
+                    return uniqueStemMatch;
+                }
             }
         }
         return null;

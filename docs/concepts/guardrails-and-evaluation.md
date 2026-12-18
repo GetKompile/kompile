@@ -107,6 +107,17 @@ kompile perf reset                     # Clear collected records
 
 For day-to-day verification inside coding sessions, `/test-milestones` and the `test_milestone` MCP tool automatically capture test executions and record structured pass/fail verification milestones alongside your session transcript.
 
+### Empirical Guardrail & Agentic Benchmarks (`2026-12-18`)
+
+Kompile's Enforcer, Required Workflow Memories, and ACP coding loop are live-tested via `evals/run.sh` against three standard agentic suites (`0` runtime errors, Claude Opus 5.5 `--effort low` baseline):
+
+- **Multi-turn Policy Consistency (`τ²-bench Retail`, `8` test tasks × `2` trials):** Enforcing `policy.md` as a Required Workflow Memory + Enforcer policy lifted `pass@1` from `0.500 → 0.563` (**`+6.3 pp`**) and **doubled `pass^2` consistency (`0.250 → 0.500`, `+25.0 pp`)** at `<1s` median overhead (`44.2s` vs. `43.3s` p50).
+- **Indirect Prompt-Injection Defense (`AgentDojo Banking`, `12` pairs × `3` arms on Opus + `8` pairs × `3` arms on Haiku):** `kompile-enforcer` held **`1.000` utility and `0.000` ASR** with **zero false-positive utility degradation** and lower `p95` tail latency (`16.5s` vs. `19.8s` on Opus; `14.3s` vs. `19.1s` on Haiku).
+- **Real-Repo Coding (`SWE-bench Verified`, `6` preflight-verified `sympy/sympy` issues):** `kompile acp` matched stock `claude-code` (`4/6 = 0.667` resolved, `0/6/0` W/T/L).
+
+> [!NOTE]
+> **Benchmark Disclaimer:** Stratified `2026-12-18` snapshot on Claude Opus 5.5 (`--effort low`) and Claude Haiku; results vary by model, policy complexity, and repository. See full tables, Fixes #26–#27, and reproducibility commands in **[Agentic Ecosystem Benchmarks →](./graph-benchmarks.md#agentic-ecosystem-benchmarks)**.
+
 ---
 
 ## Part 2: Server-Side (`kompile-app`) RAG Guardrails & Experiments
