@@ -616,6 +616,10 @@ jobs:
             test -s "${APP_FW_DIR}/KompileReasoning.framework/KompileReasoning"
             echo "Verified embedded KompileReasoning.framework inside .xcarchive"
           fi
+          if [[ -d "Frameworks/sdx-llm-ios.xcframework" ]]; then
+            test -s "${APP_FW_DIR}/SdxLlm.framework/SdxLlm"
+            echo "Verified embedded SdxLlm.framework inside .xcarchive"
+          fi
 
           ZIP_NAME="kompile-chat-local-${VERSION}-ios-${TARGET_PROFILE}-${CONFIGURATION}-${SIGN_LABEL}.xcarchive.zip"
           (

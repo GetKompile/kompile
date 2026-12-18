@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(SdxLlm)
+import SdxLlm
+#endif
 
 /// Swift wrapper for the SDX AOT C ABI v2. The same runtime now owns canonical SDZ
 /// resolution, tokenizer-aware chat rendering, model loading, and generation.
@@ -59,7 +62,7 @@ final class SdxLlmService: ObservableObject {
                     cacheDirectory,
                     &out
                 )
-                guard status == 0, let pointer = out else {
+                guard status == SDX_LLM_STATUS_OK, let pointer = out else {
                     if let pointer = out { sdxLlmFree(rt, pointer) }
                     continuation.resume(
                         throwing: SdxServiceError.operation(self.lastError(rt: rt))
@@ -262,7 +265,7 @@ final class SdxLlmService: ObservableObject {
                     options.toOptionsJson(),
                     &out
                 )
-                guard status == 0, let pointer = out else {
+                guard status == SDX_LLM_STATUS_OK, let pointer = out else {
                     if let pointer = out { sdxLlmFree(rt, pointer) }
                     continuation.resume(
                         throwing: SdxServiceError.operation(self.lastError(rt: rt))
@@ -313,7 +316,7 @@ final class SdxLlmService: ObservableObject {
                 }
                 var out: UnsafeMutablePointer<CChar>?
                 let status = sdxLlmRenderChatPrompt(rt, model, json, 1, &out)
-                guard status == 0, let pointer = out else {
+                guard status == SDX_LLM_STATUS_OK, let pointer = out else {
                     if let pointer = out { sdxLlmFree(rt, pointer) }
                     continuation.resume(
                         throwing: SdxServiceError.operation(self.lastError(rt: rt))
@@ -348,7 +351,7 @@ final class SdxLlmService: ObservableObject {
                     options.toOptionsJson(),
                     &out
                 )
-                if status == 0, let pointer = out {
+                if status == SDX_LLM_STATUS_OK, let pointer = out {
                     let text = String(cString: pointer)
                     sdxLlmFree(rt, pointer)
                     continuation.resume(returning: text)
