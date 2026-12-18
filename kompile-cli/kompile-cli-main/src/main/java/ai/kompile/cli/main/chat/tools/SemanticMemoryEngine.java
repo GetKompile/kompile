@@ -18,6 +18,8 @@ package ai.kompile.cli.main.chat.tools;
 
 import ai.kompile.cli.main.extensions.InstalledCliExtensions;
 import ai.kompile.cli.main.extensions.OptionalToolAvailability;
+import ai.kompile.cli.main.models.LocalModelBootstrapService;
+import ai.kompile.cli.main.models.LocalModelMetadataResolver;
 import ai.kompile.utils.StringUtils;
 import java.io.*;
 import java.nio.file.*;
@@ -31,10 +33,11 @@ import java.util.stream.Collectors;
  * infrastructure for high-quality dense vector retrieval.
  *
  * <p>When the anserini module is on the classpath (provides
- * {@code GenericDenseSameDiffEncoder}), the engine uses bge-base-en-v1.5
- * to produce 768-dimensional dense embeddings — the same encoder used by
- * kompile's RAG pipeline. Model files are auto-downloaded and cached by
- * {@code KompileModelManager} to {@code ~/.kompile/models/}.
+ * {@code GenericDenseSameDiffEncoder}), the engine dynamically resolves the
+ * configured dense embedding model from {@code kompile.memory.dense.model} /
+ * {@code KOMPILE_MEMORY_DENSE_MODEL} or the workspace/shared {@code embedding}
+ * slot selection via {@link LocalModelBootstrapService}. Dimensions and sequence
+ * limits come dynamically from the model's metadata — no hardcoded model constants.</p>
  *
  * <p>When native ML libraries are not available (e.g., lightweight CLI
  * deployments), the engine falls back to TF-IDF bag-of-words vectors
@@ -52,7 +55,8 @@ public class SemanticMemoryEngine {
     private static final int DEFAULT_TOP_K = 5;
     private static final double DEFAULT_SIMILARITY_THRESHOLD = 0.15;
     private static final int MAX_MEMORY_CONTENT_LENGTH = 2000;
-    private static final String DEFAULT_MODEL_ID = "bge-base-en-v1.5";
+    static final String DENSE_MODEL_PROPERTY = "kompile.memory.dense.model";
+    static final String DENSE_MODEL_ENV = "KOMPILE_MEMORY_DENSE_MODEL";
 
     private final Map<String, MemoryEntry> memories = new ConcurrentHashMap<>();
     private final Map<String, float[]> denseVectors = new ConcurrentHashMap<>();
@@ -234,21 +238,45 @@ public class SemanticMemoryEngine {
     }
 
     /**
+     * Dynamically resolve the configured dense embedding model id from explicit config
+     * ({@code kompile.memory.dense.model} / {@code KOMPILE_MEMORY_DENSE_MODEL}) or the
+     * active workspace/shared {@code embedding} slot selection. Never uses a hardcoded model id.
+     */
+    public String resolveConfiguredEmbeddingModelId() {
+        String explicit = System.getProperty(DENSE_MODEL_PROPERTY);
+        if (explicit == null || explicit.isBlank()) {
+            explicit = System.getenv(DENSE_MODEL_ENV);
+        }
+        if (explicit != null && !explicit.isBlank()) {
+            return explicit.trim();
+        }
+        return new LocalModelBootstrapService()
+                .resolveActiveSlot(projectDirectory, "embedding", "embeddingEnglish", "embeddingMultilingual")
+                .map(LocalModelBootstrapService.ResolvedSlot::selectedRef)
+                .filter(ref -> ref != null && !ref.isBlank())
+                .orElse(null);
+    }
+
+    /**
      * Attempt to load GenericDenseSameDiffEncoder via reflection.
-     * Falls back to TF-IDF if anserini/ND4J not on classpath.
+     * Falls back to TF-IDF if anserini/ND4J not on classpath or no embedding model is configured.
      */
     /** Package-private so startup-policy tests can stub loading without native/model side effects. */
     void initializeDenseEncoder() {
+        String configuredModelId = resolveConfiguredEmbeddingModelId();
+        if (configuredModelId == null || configuredModelId.isBlank()) {
+            encoderMode = "tfidf (no local embedding model configured — run 'kompile local-models select embedding <owner/model>' and 'kompile local-models bootstrap --slot embedding')";
+            return;
+        }
         try {
             Class<?> encoderClass = Class.forName(
                     "io.anserini.encoder.samediff.GenericDenseSameDiffEncoder");
-            // Use the simple single-arg constructor: new GenericDenseSameDiffEncoder("bge-base-en-v1.5")
             var constructor = encoderClass.getConstructor(String.class);
-            encoder = constructor.newInstance(DEFAULT_MODEL_ID);
+            encoder = constructor.newInstance(configuredModelId);
             encodeMethod = encoderClass.getMethod("encode", String.class);
             useDenseEmbeddings = true;
-            encoderMode = "samediff:" + DEFAULT_MODEL_ID;
-            System.err.println("[SemanticMemory] Initialized with SameDiff encoder: " + DEFAULT_MODEL_ID);
+            encoderMode = "samediff:" + configuredModelId;
+            System.err.println("[SemanticMemory] Initialized with SameDiff encoder: " + configuredModelId);
         } catch (ClassNotFoundException e) {
             encoderMode = "tfidf (anserini not on classpath)";
             System.err.println("[SemanticMemory] Anserini encoder not available, using TF-IDF fallback");

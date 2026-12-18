@@ -2567,6 +2567,92 @@ public final class KompileLocalServingBootstrap {
         }
     }
 
+    /**
+     * Builds a JVM command line for a request-scoped local-runtime ML worker subprocess
+     * (such as {@code ModelWorkflowSubprocessMain}) using the same heap, JavaCPP, tmpdir,
+     * managed ND4J diagnostics, placement, and classpath resolution rules as serving.
+     */
+    public static List<String> buildLocalRuntimeWorkerCommand(Path kompileHome,
+                                                              Path installHome,
+                                                              String mainClass,
+                                                              Path argsFile,
+                                                              String heapSize,
+                                                              String javaExecutableOverride,
+                                                              String placement) throws IOException {
+        Properties properties = new Properties();
+        properties.putAll(System.getProperties());
+        Map<String, Object> runtimeOptions = new LinkedHashMap<>();
+        if (heapSize != null && !heapSize.isBlank()) {
+            properties.setProperty(HEAP_PROPERTY, heapSize.trim());
+            runtimeOptions.put("heapSize", heapSize.trim());
+        }
+        if (javaExecutableOverride != null && !javaExecutableOverride.isBlank()) {
+            properties.setProperty(JAVA_EXECUTABLE_PROPERTY, javaExecutableOverride.trim());
+        }
+        if (placement != null && !placement.isBlank()) {
+            runtimeOptions.put("placement", placement.trim());
+        }
+
+        String javaBin;
+        String configuredJava = property(properties, JAVA_EXECUTABLE_PROPERTY);
+        if (configuredJava != null && !configuredJava.isBlank()) {
+            Path javaPath = expandPath(configuredJava);
+            if (!isRunnable(javaPath)) {
+                throw new IOException("Configured javaExecutable is not executable: " + javaPath);
+            }
+            javaBin = javaPath.toString();
+        } else {
+            javaBin = JavaRuntimeLocator.javaExecutable();
+        }
+        if (javaBin == null || javaBin.isBlank()) {
+            throw new IOException("Could not locate a Java runtime to spawn " + mainClass);
+        }
+
+        String cp = resolveLocalRuntimeWorkerClasspath(kompileHome, installHome, mainClass, properties);
+
+        List<String> command = new ArrayList<>();
+        command.add(javaBin);
+        command.add("-Xmx" + firstNonBlank(property(properties, HEAP_PROPERTY), "8g"));
+        command.add("-Dfile.encoding=UTF-8");
+        command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
+        command.add("-Dorg.bytedeco.javacpp.pathsFirst=true");
+        command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
+        appendManagedDiagnosticsJvmFlags(command, runtimeOptions);
+        appendForwardedNd4jProperties(command, runtimeOptions);
+        appendPlacementJvmFlags(command, properties, runtimeOptions);
+        command.add("-cp");
+        command.add(cp);
+        command.add(mainClass);
+        command.add(argsFile.toAbsolutePath().normalize().toString());
+        return command;
+    }
+
+    private static String resolveLocalRuntimeWorkerClasspath(Path kompileHome,
+                                                             Path installHome,
+                                                             String mainClass,
+                                                             Properties properties) throws IOException {
+        String childClasspath = currentChildClasspath(properties);
+        Path harnessRuntimeJar = findLocalRuntimeJarOnClasspath(childClasspath);
+        if (harnessRuntimeJar != null && isClassAvailableOnClasspath(mainClass)) {
+            return childClasspath;
+        }
+        for (Path root : List.of(
+                installHome != null ? installHome : resolveInstallHome(componentDirectory()),
+                kompileHome != null ? kompileHome : Path.of(System.getProperty("user.home", "."), ".kompile"))) {
+            Path runtimeJar = findInstalledLocalRuntimeJar(root);
+            if (runtimeJar != null) {
+                return buildInstalledLocalRuntimeClasspath(root, runtimeJar);
+            }
+        }
+        if (childClasspath != null && !childClasspath.isBlank()
+                && (isClassAvailableOnClasspath(mainClass) || hasNd4jBackendOnClasspath())) {
+            return childClasspath;
+        }
+        throw new IOException(
+                "kompile-local-runtime.jar is not installed. Install it with 'kompile install local-runtime' "
+                        + "(or pass --via-staging to run on kompile-model-staging).");
+    }
+
     private static boolean isRunnable(Path path) {
         return path != null && Files.isRegularFile(path)
                 && (OSResolver.isWindows() || Files.isExecutable(path));
