@@ -1603,7 +1603,10 @@
                 <div class="row-title">
                   <strong>{{ m.id }}</strong>
                   <span class="badge">{{ m.source }}</span>
+                  <span class="badge" *ngIf="m.workflowType" data-testid="local-model-workflow-badge">{{ m.workflowType }}</span>
+                  <span class="badge warn-badge" *ngIf="m.artifactKind === 'PEFT_ADAPTER'">PEFT Adapter</span>
                   <span class="badge ok-badge" *ngIf="m.serving">running</span>
+                  <span class="muted small" *ngIf="m.baseModelId">base: <code>{{ m.baseModelId }}</code></span>
                   <span class="badge warn-badge" *ngIf="m.serving && m.diagnosticsDrift"
                         data-testid="local-model-logging-stale-badge"
                         title="This running server was launched with different diagnostics/logging settings than currently saved">
@@ -1626,7 +1629,13 @@
                 </div>
               </div>
               <div class="row-actions">
-                <button *ngIf="!m.serving" mat-flat-button color="primary" type="button"
+                <a mat-stroked-button
+                   [href]="modelStudioUrl(m.id, 'finetune')"
+                   data-testid="local-model-studio-link"
+                   title="Fine-tune, abliterate, align, or optimize this model in Model Studio">
+                  <mat-icon>model_training</mat-icon> Studio
+                </a>
+                <button *ngIf="!m.serving && m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER'" mat-flat-button color="primary" type="button"
                         (click)="startLocalModel(m.id, false)"
                         [disabled]="!!localModelBusyId || !localModelsStatus?.modelServingInstalled">
                   <mat-icon>play_arrow</mat-icon> {{ localModelBusyId === m.id ? 'Starting…' : 'Start' }}

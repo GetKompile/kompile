@@ -58,6 +58,8 @@ class LocalRuntimeCompanionTest {
                 "kompile-local-runtime must carry ServingSubprocessMain on the harness classpath");
         assertNotNull(cl.getResource("ai/kompile/app/subprocess/StagedConvertMain.class"),
                 "kompile-local-runtime must carry StagedConvertMain on the harness classpath");
+        assertNotNull(cl.getResource("ai/kompile/app/subprocess/ModelWorkflowSubprocessMain.class"),
+                "kompile-local-runtime must carry ModelWorkflowSubprocessMain on the harness classpath");
         assertNotNull(cl.getResource("ai/kompile/pipeline/serving/subprocess/PipelineServingSubprocessMain.class"),
                 "kompile-local-runtime must carry PipelineServingSubprocessMain on the harness classpath");
         assertNotNull(cl.getResource("META-INF/services/org.nd4j.linalg.factory.Nd4jBackend"),

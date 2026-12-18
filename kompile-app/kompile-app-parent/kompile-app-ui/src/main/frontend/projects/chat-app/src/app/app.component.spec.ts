@@ -37,6 +37,8 @@ describe('Chat AppComponent harness companion module nav', () => {
     const routesWithoutCi = app.visibleNavItems.map(item => item.route);
     expect(routesWithoutCi).toContain('/chat');
     expect(routesWithoutCi).toContain('/logs');
+    expect(routesWithoutCi).toContain('/evals');
+    expect(routesWithoutCi).toContain('/models');
     expect(routesWithoutCi).not.toContain('/graph');
     expect(routesWithoutCi).not.toContain('/fact-sheets');
     expect(app.visibleNavItems.some(item => Boolean(item.externalUrl))).toBeFalse();

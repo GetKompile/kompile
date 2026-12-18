@@ -1,0 +1,112 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+package ai.kompile.app.web.controllers;
+
+import ai.kompile.app.services.agent.HarnessModelWorkflowsWebService;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class HarnessModelWorkflowsControllerTest {
+
+    @Test
+    void delegatesCatalogRunJobsCancelAndRegisterToCliBridge() {
+        List<List<String>> recorded = new ArrayList<>();
+        HarnessModelWorkflowsWebService service = new HarnessModelWorkflowsWebService((args, timeout) -> {
+            recorded.add(List.copyOf(args));
+            if (args.contains("workflows")) {
+                return new HarnessModelWorkflowsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"localRuntimeInstalled\":true,\"workflows\":[{\"id\":\"finetune\"},{\"id\":\"abliterate\"}]}", "");
+            }
+            if (args.contains("abliterate")) {
+                return new HarnessModelWorkflowsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"jobId\":\"wf-ablit-1\",\"status\":\"RUNNING\",\"outputModelId\":\"qwen-abliterated\"}", "");
+            }
+            if (args.contains("finetune")) {
+                return new HarnessModelWorkflowsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"jobId\":\"wf-ft-1\",\"status\":\"RUNNING\",\"outputModelId\":\"qwen-lora\"}", "");
+            }
+            if (args.contains("jobs")) {
+                return new HarnessModelWorkflowsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"count\":1,\"jobs\":[{\"jobId\":\"wf-ablit-1\",\"status\":\"RUNNING\"}]}", "");
+            }
+            if (args.contains("job")) {
+                return new HarnessModelWorkflowsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"jobId\":\"wf-ablit-1\",\"status\":\"COMPLETED\",\"outputModelId\":\"qwen-abliterated\"}", "");
+            }
+            if (args.contains("cancel-job")) {
+                return new HarnessModelWorkflowsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"cancelled\":true,\"jobId\":\"wf-ablit-1\"}", "");
+            }
+            if (args.contains("register")) {
+                return new HarnessModelWorkflowsWebService.CommandOutcome(0,
+                        "{\"ok\":true,\"model\":{\"id\":\"my-custom-model\",\"source\":\"local-catalog\"}}", "");
+            }
+            return new HarnessModelWorkflowsWebService.CommandOutcome(1, "", "unexpected args: " + args);
+        });
+        HarnessModelWorkflowsController controller = new HarnessModelWorkflowsController(service);
+
+        ObjectNode cat = controller.catalog();
+        assertTrue(cat.path("ok").asBoolean());
+        assertEquals(List.of("local-models", "workflows", "--json"), recorded.get(0));
+
+        ObjectNode ablit = controller.startWorkflow(new HarnessModelWorkflowsWebService.StartWorkflowRequest(
+                "abliterate", "Qwen/Qwen2.5-0.5B-Instruct", "qwen-abliterated",
+                null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null,
+                "PROJECTED", "BEST_SINGLE", null, 0.85, true,
+                null, null, 16, null, null, null, null, null, null, null, null,
+                "sdz", true, false, false, List.of("uncensored")));
+        assertEquals("wf-ablit-1", ablit.path("jobId").asText());
+        assertTrue(recorded.get(1).containsAll(List.of(
+                "local-models", "abliterate", "Qwen/Qwen2.5-0.5B-Instruct",
+                "--output", "qwen-abliterated", "--method", "PROJECTED",
+                "--layer-selection", "BEST_SINGLE", "--strength", "0.85", "--json")));
+
+        ObjectNode ft = controller.startWorkflow(new HarnessModelWorkflowsWebService.StartWorkflowRequest(
+                "finetune", "Qwen/Qwen2.5-0.5B-Instruct", "qwen-lora",
+                null, null, null, "all", "LORA", 8, 16.0, false, true,
+                2, 4, 2e-4, "adam", 256,
+                null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null,
+                "sdz", true, false, false, List.of()));
+        assertEquals("wf-ft-1", ft.path("jobId").asText());
+        assertTrue(recorded.get(2).containsAll(List.of(
+                "local-models", "finetune", "--from-sessions", "all",
+                "--peft", "LORA", "--rank", "8", "--no-merge", "--adapter-only")));
+
+        assertEquals(1, controller.listJobs("running").path("count").asInt());
+        assertEquals("COMPLETED", controller.getJob("wf-ablit-1", 50).path("status").asText());
+        assertTrue(controller.cancelJob("wf-ablit-1").path("cancelled").asBoolean());
+
+        ObjectNode reg = controller.registerModel(new HarnessModelWorkflowsWebService.RegisterModelRequest(
+                "my-custom-model", "/tmp/out/my-custom-model.sdz", "Qwen/Qwen2.5-0.5B-Instruct",
+                "FINETUNE", false, List.of("custom")));
+        assertEquals("my-custom-model", reg.path("model").path("id").asText());
+        assertTrue(recorded.get(6).containsAll(List.of(
+                "local-models", "register", "/tmp/out/my-custom-model.sdz",
+                "--as", "my-custom-model", "--base-model", "Qwen/Qwen2.5-0.5B-Instruct", "--workflow", "FINETUNE")));
+    }
+
+    @Test
+    void rejectsInvalidWorkflowOrJobIdWithBadRequest() {
+        HarnessModelWorkflowsController controller = new HarnessModelWorkflowsController(
+                new HarnessModelWorkflowsWebService((args, timeout) ->
+                        new HarnessModelWorkflowsWebService.CommandOutcome(0, "{}", "")));
+        assertThrows(ResponseStatusException.class, () -> controller.getJob("../etc/passwd", 10));
+        assertThrows(ResponseStatusException.class, () -> controller.listJobs("bogus"));
+        assertThrows(ResponseStatusException.class, () -> controller.startWorkflow(null));
+    }
+}

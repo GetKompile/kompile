@@ -29,6 +29,8 @@ import { SourcesPageComponent } from './components/sources-page/sources-page.com
 import { StoragePageComponent } from './components/storage-page/storage-page.component';
 import { ChannelsPageComponent } from './components/channels-page/channels-page.component';
 import { IntegrationsPageComponent } from './components/integrations-page/integrations-page.component';
+import { EvalsPageComponent } from './components/evals-page/evals-page.component';
+import { ModelWorkflowsPageComponent } from './components/model-workflows-page/model-workflows-page.component';
 
 /**
  * Chat app routes — agnostic chat workspace, project browsing, insights, processes, sources,
@@ -56,6 +58,8 @@ export const routes: Routes = [
   { path: 'sources',      component: SourcesPageComponent,      canActivate: [productChatRouteGuard], title: 'Kompile Chat — Sources & Peers' },
   { path: 'integrations', component: IntegrationsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Integrations' },
   { path: 'channels',     component: ChannelsPageComponent,     canActivate: [productChatRouteGuard], title: 'Kompile Chat — Channels' },
+  { path: 'evals',        component: EvalsPageComponent,        canActivate: [productChatRouteGuard], title: 'Kompile Chat — Built-In Evals' },
+  { path: 'models',       component: ModelWorkflowsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Model Studio' },
   { path: 'storage',     component: StoragePageComponent,  canActivate: [productChatRouteGuard], title: 'Kompile Chat — Storage & Disk' },
   { path: 'settings',    component: ChatSettingsComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Connections' },
 

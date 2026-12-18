@@ -90,6 +90,7 @@ import ai.kompile.cli.main.chat.tools.McpToolAnnotations;
 import ai.kompile.cli.main.chat.tools.MemoryTool;
 import ai.kompile.cli.main.chat.tools.McpToolResultSerializer;
 import ai.kompile.cli.main.chat.tools.ModelLibraryTool;
+import ai.kompile.cli.main.chat.tools.ModelWorkflowTool;
 import ai.kompile.cli.main.chat.tools.PatchTool;
 import ai.kompile.cli.main.chat.tools.ProcessLogTool;
 import ai.kompile.cli.main.chat.tools.ProcessManagementTool;
@@ -2221,6 +2222,7 @@ public class McpStdioCommand implements Callable<Integer> {
         registerCliTool(tools, new CostTool(om), om, wd);
         registerCliTool(tools, new ProviderAccountsTool(om), om, wd);
         registerCliTool(tools, new ModelLibraryTool(om), om, wd);
+        registerCliTool(tools, new ModelWorkflowTool(om), om, wd);
 
         // ── Insights (judge verdicts, tool calls, test milestones, crawls, graphs) ──
         // Crawls and graphs are read from where the crawl and graph tools below read them.

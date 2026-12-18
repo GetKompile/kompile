@@ -11,6 +11,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.auth.CredentialStore;
 import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
 import ai.kompile.cli.main.models.HuggingFaceModelSearch;
+import ai.kompile.cli.main.models.LocalModelCatalog;
 import ai.kompile.cli.main.models.LocalModelDownloadProgress;
 import ai.kompile.cli.main.models.LocalModelManagerService;
 import ai.kompile.cli.main.project.LocalProjectModelBootstrap;
@@ -74,6 +75,11 @@ public final class KompileLocalModels {
         for (String id : cachedHuggingFaceModelIds(manager)) {
             if (seen.add(id.toLowerCase(Locale.ROOT))) {
                 models.add(reconciledLiveModel(id, manager, stagingStatus));
+            }
+        }
+        for (LocalModelCatalog.Entry entry : LocalModelCatalog.list(KompileHome.homeDirectory().toPath())) {
+            if (entry.deployable() && !entry.isAdapterOnly() && seen.add(entry.id().toLowerCase(Locale.ROOT))) {
+                models.add(reconciledLiveModel(entry.id(), manager, stagingStatus));
             }
         }
         for (String id : installedModelIds(manager.getBaseCachePath().resolve("pipelines"))) {

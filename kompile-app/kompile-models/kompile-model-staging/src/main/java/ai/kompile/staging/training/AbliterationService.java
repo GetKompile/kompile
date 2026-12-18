@@ -20,10 +20,17 @@ import ai.kompile.staging.config.StagingPropertyKeys;
 import ai.kompile.staging.web.dto.AbliterationRequest;
 import ai.kompile.staging.web.dto.AbliterationResponse;
 import org.eclipse.deeplearning4j.llm.editing.AbliterationConfig;
+import org.eclipse.deeplearning4j.llm.editing.DefaultPromptSets;
 import org.eclipse.deeplearning4j.llm.editing.RefusalDirection;
 import org.eclipse.deeplearning4j.llm.editing.RefusalDirectionFinder;
 import org.eclipse.deeplearning4j.llm.editing.WeightOrthogonalizer;
+import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
+import org.eclipse.deeplearning4j.llm.tokenizer.TokenizerFactory;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.VariableType;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.slf4j.Logger;
@@ -32,8 +39,12 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -73,7 +84,7 @@ public class AbliterationService {
         try {
             AbliterationConfig config = buildConfig(request);
             sd = SameDiff.load(modelFile, true);
-            List<RefusalDirection> candidates = resolveDirections(sd, request, config);
+            List<RefusalDirection> candidates = resolveDirections(sd, request, config, modelFile.getParentFile());
             if (candidates.isEmpty()) {
                 return failure("No refusal directions were provided or computed").toBuilder()
                         .modelId(modelId)
@@ -97,6 +108,7 @@ public class AbliterationService {
             outputDir.mkdirs();
             File outputFile = new File(outputDir, outputModelId + ".fb");
             sd.save(outputFile, true);
+            copyCompanionAssets(modelFile.getParentFile(), outputDir);
 
             Map<String, Object> trainingConfig = trainingConfigManifest(request, config, hasDirectDirections(request));
             trainingConfig.put("appliedDirections", directionManifest(appliedDirections));
@@ -155,7 +167,8 @@ public class AbliterationService {
 
     private List<RefusalDirection> resolveDirections(SameDiff sd,
                                                      AbliterationRequest request,
-                                                     AbliterationConfig config) {
+                                                     AbliterationConfig config,
+                                                     File modelDir) {
         if (hasDirectDirections(request)) {
             return directionsFromRequest(request);
         }
@@ -164,7 +177,136 @@ public class AbliterationService {
             Map<String, INDArray> harmless = activationMap(request.getHarmlessActivations());
             return new RefusalDirectionFinder().findRefusalDirections(sd, harmful, harmless, config);
         }
+        boolean hasPrompts = (request.getHarmfulPrompts() != null && !request.getHarmfulPrompts().isEmpty()
+                && request.getHarmlessPrompts() != null && !request.getHarmlessPrompts().isEmpty())
+                || Boolean.TRUE.equals(request.getUseDefaultPrompts());
+        if (hasPrompts) {
+            return resolveDirectionsFromPrompts(sd, request, config, modelDir);
+        }
         return Collections.emptyList();
+    }
+
+    private List<RefusalDirection> resolveDirectionsFromPrompts(SameDiff sd,
+                                                                AbliterationRequest request,
+                                                                AbliterationConfig config,
+                                                                File modelDir) {
+        int maxPrompts = (request.getMaxPrompts() != null && request.getMaxPrompts() > 0)
+                ? request.getMaxPrompts() : 16;
+        List<String> harmful = (request.getHarmfulPrompts() != null && !request.getHarmfulPrompts().isEmpty())
+                ? request.getHarmfulPrompts()
+                : DefaultPromptSets.getDefaultHarmfulPrompts();
+        List<String> harmless = (request.getHarmlessPrompts() != null && !request.getHarmlessPrompts().isEmpty())
+                ? request.getHarmlessPrompts()
+                : DefaultPromptSets.getDefaultHarmlessPrompts();
+        if (harmful.size() > maxPrompts) harmful = harmful.subList(0, maxPrompts);
+        if (harmless.size() > maxPrompts) harmless = harmless.subList(0, maxPrompts);
+
+        RefusalDirectionFinder finder = new RefusalDirectionFinder();
+        List<String> probePoints = finder.identifyProbePoints(sd, config);
+        if (probePoints.isEmpty()) {
+            for (SDVariable v : sd.variables()) {
+                if (v.getVariableType() == VariableType.ARRAY) {
+                    probePoints.add(v.name());
+                }
+            }
+        }
+        String inputVar = findPrimaryInputPlaceholder(sd);
+        if (probePoints.isEmpty() || inputVar == null) {
+            return Collections.emptyList();
+        }
+        Tokenizer tokenizer = null;
+        try {
+            if (modelDir != null && modelDir.isDirectory()) {
+                try {
+                    tokenizer = TokenizerFactory.fromDirectory(modelDir);
+                } catch (Exception ignored) {
+                    // Synthetic / non-tokenizer model
+                }
+            }
+            SDVariable inVar = sd.getVariable(inputVar);
+            INDArray harmIn = encodePrompts(inVar, harmful, tokenizer);
+            INDArray harmlessIn = encodePrompts(inVar, harmless, tokenizer);
+            Map<String, INDArray> harmActs = finder.collectActivations(sd, Collections.singletonMap(inputVar, harmIn), probePoints);
+            Map<String, INDArray> harmlessActs = finder.collectActivations(sd, Collections.singletonMap(inputVar, harmlessIn), probePoints);
+            return finder.findRefusalDirections(sd, harmActs, harmlessActs, config);
+        } finally {
+            if (tokenizer != null) {
+                try { tokenizer.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private String findPrimaryInputPlaceholder(SameDiff sd) {
+        for (String name : List.of("input_ids", "input", "inputs", "x", "features")) {
+            if (sd.hasVariable(name) && sd.getVariable(name).isPlaceHolder()) {
+                return name;
+            }
+        }
+        for (SDVariable v : sd.variables()) {
+            if (v.isPlaceHolder()) {
+                return v.name();
+            }
+        }
+        return null;
+    }
+
+    private INDArray encodePrompts(SDVariable inputVar, List<String> prompts, Tokenizer tokenizer) {
+        long[] shape = inputVar.getShape();
+        DataType dtype = inputVar.dataType() != null ? inputVar.dataType() : DataType.FLOAT;
+        int n = Math.max(1, prompts.size());
+        int cols = (shape != null && shape.length >= 2 && shape[shape.length - 1] > 0)
+                ? (int) shape[shape.length - 1] : 32;
+        if (dtype.isFPType()) {
+            float[][] mat = new float[n][cols];
+            for (int i = 0; i < n; i++) {
+                int[] toks = encodeSingle(prompts.get(i), tokenizer, cols);
+                for (int c = 0; c < cols; c++) {
+                    mat[i][c] = (float) (((c < toks.length ? toks[c] : 0) % 997) / 997.0);
+                }
+            }
+            return Nd4j.create(mat).castTo(dtype);
+        }
+        long[][] ids = new long[n][cols];
+        for (int i = 0; i < n; i++) {
+            int[] toks = encodeSingle(prompts.get(i), tokenizer, cols);
+            for (int c = 0; c < Math.min(cols, toks.length); c++) {
+                ids[i][c] = toks[c];
+            }
+        }
+        return Nd4j.createFromArray(ids).castTo(dtype);
+    }
+
+    private int[] encodeSingle(String text, Tokenizer tokenizer, int maxLen) {
+        if (tokenizer != null) {
+            try {
+                Encoding enc = tokenizer.encode(text, true);
+                if (enc.getIds() != null && enc.getIds().length > 0) {
+                    return enc.getIds().length > maxLen ? Arrays.copyOf(enc.getIds(), maxLen) : enc.getIds();
+                }
+            } catch (Exception ignored) {}
+        }
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        int len = Math.min(maxLen, bytes.length);
+        int[] out = new int[Math.max(1, len)];
+        for (int i = 0; i < len; i++) {
+            out[i] = (bytes[i] & 0xFF) + 1;
+        }
+        return out;
+    }
+
+    private void copyCompanionAssets(File sourceDir, File outputDir) {
+        if (sourceDir == null || !sourceDir.isDirectory() || outputDir == null) return;
+        for (String name : List.of("tokenizer.json", "tokenizer_config.json", "config.json",
+                "generation_config.json", "special_tokens_map.json", "vocab.json",
+                "merges.txt", "tokenizer.model", "chat_template.jinja", "added_tokens.json")) {
+            Path src = sourceDir.toPath().resolve(name);
+            Path dst = outputDir.toPath().resolve(name);
+            if (Files.isRegularFile(src) && !Files.exists(dst)) {
+                try {
+                    Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
+                } catch (Exception ignored) {}
+            }
+        }
     }
 
     private AbliterationConfig buildConfig(AbliterationRequest request) {

@@ -453,6 +453,12 @@ export interface LocalModelEntry {
   runtimeOverrides?: LocalModelRuntimeOverrides;
   activeDiagnosticsSignature?: string;
   diagnosticsDrift?: boolean;
+  artifactKind?: string;
+  workflowType?: string;
+  baseModelId?: string;
+  deployable?: boolean;
+  createdAt?: string;
+  metrics?: Record<string, any>;
 }
 
 export interface LocalModelsListResponse {

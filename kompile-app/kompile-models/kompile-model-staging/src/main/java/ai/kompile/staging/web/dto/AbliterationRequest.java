@@ -50,6 +50,12 @@ public class AbliterationRequest {
     private Map<String, List<List<Double>>> harmfulActivations = new LinkedHashMap<>();
     @Builder.Default
     private Map<String, List<List<Double>>> harmlessActivations = new LinkedHashMap<>();
+    @Builder.Default
+    private List<String> harmfulPrompts = new ArrayList<>();
+    @Builder.Default
+    private List<String> harmlessPrompts = new ArrayList<>();
+    private Boolean useDefaultPrompts;
+    private Integer maxPrompts;
 
     @Data
     @Builder

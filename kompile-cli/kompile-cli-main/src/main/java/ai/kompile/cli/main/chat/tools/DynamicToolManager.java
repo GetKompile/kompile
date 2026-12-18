@@ -109,6 +109,10 @@ public class DynamicToolManager {
                 Set.of("crawl_discover", "model_runtime", "pipeline", "crawl_documents", "crawl_source",
                         "crawl_control", "crawl_result", "knowledge_status", "insights")));
 
+        GROUPS.put("models", new ToolGroup("models",
+                "Local model library, runtime conversion/optimization, and model adaptation/evaluation workflows (finetune, abliterate, align, distill, PEFT, optimize, pretrain, evaluate)",
+                Set.of("model_library", "model_workflow", "model_runtime", "pipeline")));
+
         GROUPS.put("graph_query", new ToolGroup("graph_query",
                 "Search and reason over the knowledge graph without mutating it",
                 Set.of("knowledge_graph", "graph_search", "graph_reason", "graph_reasoning_query",

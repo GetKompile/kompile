@@ -1433,6 +1433,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       });
   }
 
+  modelStudioUrl(modelId: string, workflow = 'finetune'): string {
+    return `#/models?baseModel=${encodeURIComponent(modelId)}&workflow=${encodeURIComponent(workflow)}`;
+  }
+
   rawLogUrl(logId: string, download = false): string {
     if (typeof this.api.buildRawLogUrl === 'function') {
       return this.api.buildRawLogUrl(logId, download, download ? undefined : 2000);
