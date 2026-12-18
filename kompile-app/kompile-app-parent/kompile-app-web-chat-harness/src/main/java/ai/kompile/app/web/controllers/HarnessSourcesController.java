@@ -21,11 +21,13 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -138,7 +140,11 @@ public class HarnessSourcesController {
         }
     }
 
-    public record LocalModelDownloadRequest(String repository, String revision) { }
+    public record LocalModelDownloadRequest(String repository, String revision, String quant) {
+        public LocalModelDownloadRequest(String repository, String revision) {
+            this(repository, revision, null);
+        }
+    }
 
     public record LocalModelStartRequest(
             String modelId,
@@ -157,7 +163,32 @@ public class HarnessSourcesController {
             String maxPrefillLength,
             String maxKvCacheLength,
             String prefillChunkSize,
-            boolean reset) { }
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention,
+            String maxQueueDepth,
+            String enableNgramSpeculation,
+            String enableKvPreemption,
+            String enableKvHostSwap,
+            String enablePersistentPrefixCache,
+            String kvCacheQuantFormat,
+            String activeKvQuantFormat,
+            String enableAsyncDetokenization,
+            String enableRuntimeLoraHooks) {
+        public LocalModelRuntimeConfigRequest(
+                String modelId,
+                String maxPrefillLength,
+                String maxKvCacheLength,
+                String prefillChunkSize,
+                boolean reset) {
+            this(modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                    null, null, null, null, null, null, null, null, null, null,
+                    null, null, null, null);
+        }
+    }
 
     public record LocalModelDiagnosticsRequest(
             String dspDiagnostics,
@@ -415,10 +446,43 @@ public class HarnessSourcesController {
         return invoke(() -> service.searchHuggingFaceModels(q, ggufOnly, limit));
     }
 
+    @GetMapping("/local-models/inspect")
+    public ObjectNode inspectHuggingFaceModel(@RequestParam String repository,
+                                              @RequestParam(required = false) String revision) {
+        return invoke(() -> service.inspectHuggingFaceModel(repository, revision));
+    }
+
     @PostMapping("/local-models/download")
     public ObjectNode downloadLocalModel(@RequestBody LocalModelDownloadRequest req) {
         if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
-        return invoke(() -> service.downloadLocalModel(req.repository(), req.revision()));
+        return invoke(() -> service.downloadLocalModel(req.repository(), req.revision(), req.quant()));
+    }
+
+    @PostMapping("/local-models/downloads")
+    public ObjectNode startLocalModelDownload(@RequestBody LocalModelDownloadRequest req) {
+        if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
+        return invoke(() -> service.startLocalModelDownload(req.repository(), req.revision(), req.quant()));
+    }
+
+    @GetMapping("/local-models/downloads")
+    public ObjectNode listLocalModelDownloads() {
+        return invoke(service::listLocalModelDownloads);
+    }
+
+    @GetMapping(value = "/local-models/downloads/{jobId}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamLocalModelDownload(@PathVariable("jobId") String jobId) {
+        SseEmitter emitter = new SseEmitter(0L);
+        try {
+            service.streamLocalModelDownload(jobId, emitter);
+        } catch (IllegalArgumentException bad) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, bad.getMessage(), bad);
+        }
+        return emitter;
+    }
+
+    @PostMapping("/local-models/downloads/{jobId}/cancel")
+    public ObjectNode cancelLocalModelDownload(@PathVariable("jobId") String jobId) {
+        return invoke(() -> service.cancelLocalModelDownload(jobId));
     }
 
     @PostMapping("/local-models/start")
@@ -439,7 +503,32 @@ public class HarnessSourcesController {
         if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
         return invoke(() -> service.updateLocalModelRuntimeConfig(
                 req.modelId(), req.maxPrefillLength(), req.maxKvCacheLength(),
-                req.prefillChunkSize(), req.reset()));
+                req.prefillChunkSize(), req.reset(),
+                req.maxStreams(), req.pagedKvBlockSize(), req.failClosedMemoryAdmission(),
+                req.decodePipelineDepth(), req.pagedKvAttention(),
+                req.maxQueueDepth(), req.enableNgramSpeculation(), req.enableKvPreemption(),
+                req.enableKvHostSwap(), req.enablePersistentPrefixCache(),
+                req.kvCacheQuantFormat(), req.activeKvQuantFormat(),
+                req.enableAsyncDetokenization(), req.enableRuntimeLoraHooks()));
+    }
+
+    public record LocalModelAdapterLoadRequest(String modelId, String adapterId, String path) {}
+
+    @GetMapping("/local-models/adapters")
+    public ObjectNode listLocalModelAdapters(@RequestParam(required = false) String modelId) {
+        return invoke(() -> service.listLocalModelAdapters(modelId));
+    }
+
+    @PostMapping("/local-models/adapters")
+    public ObjectNode loadLocalModelAdapter(@RequestBody LocalModelAdapterLoadRequest req) {
+        if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
+        return invoke(() -> service.loadLocalModelAdapter(req.modelId(), req.adapterId(), req.path()));
+    }
+
+    @DeleteMapping("/local-models/adapters/{adapterId}")
+    public ObjectNode unloadLocalModelAdapter(@PathVariable("adapterId") String adapterId,
+                                              @RequestParam(required = false) String modelId) {
+        return invoke(() -> service.unloadLocalModelAdapter(modelId, adapterId));
     }
 
     @GetMapping("/local-models/diagnostics")

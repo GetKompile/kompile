@@ -11,6 +11,8 @@ import ai.kompile.cli.main.chat.exec.HeadlessRunEvent;
 import ai.kompile.cli.main.chat.exec.WebChatInput;
 import ai.kompile.cli.main.chat.testing.TemporaryUserHome;
 import ai.kompile.cli.common.util.JsonUtils;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @TemporaryUserHome
@@ -414,5 +417,512 @@ class LocalModelManagerServiceTest {
         server.start();
         startedServers.add(server);
         return server;
+    }
+
+    @Test
+    void listModelsIndexesKompilePipelinesAsRemovableAndSkipsIncompleteShards(@TempDir Path tempDir)
+            throws Exception {
+        Path home = Files.createDirectories(tempDir.resolve("home"));
+        Path install = Files.createDirectories(tempDir.resolve("install"));
+        Path pipelines = Files.createDirectories(home.resolve("models").resolve("pipelines"));
+
+        // Incomplete sharded safetensors dir (only shard 2 of 2 present)
+        Path incomplete = Files.createDirectories(pipelines.resolve("unsloth_Qwen3.8-Flash-Next"));
+        Files.writeString(incomplete.resolve("model.safetensors.index.json"), """
+                {"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}
+                """);
+        Files.writeString(incomplete.resolve("model-00002-of-00002.safetensors"), "partial");
+
+        // Incomplete split GGUF dir (missing shard 2 of 2) + mmproj/mtp sidecars
+        Path incompleteGguf = Files.createDirectories(pipelines.resolve("unsloth_Partial-GGUF"));
+        Files.writeString(incompleteGguf.resolve("model-00001-of-00002.gguf"), "p1");
+        Files.writeString(incompleteGguf.resolve("mmproj-BF16.gguf"), "mm");
+        Files.writeString(incompleteGguf.resolve("mtp-sidecar-Q8_0.gguf"), "mtp");
+
+        // Complete split GGUF dir under ~/.kompile/models/pipelines
+        Path completeGguf = Files.createDirectories(pipelines.resolve("unsloth_Qwen3.8-Flash-Next-GGUF"));
+        Files.writeString(completeGguf.resolve("Qwen3.8-UD-Q4_K_XL-00001-of-00002.gguf"), "p1");
+        Files.writeString(completeGguf.resolve("Qwen3.8-UD-Q4_K_XL-00002-of-00002.gguf"), "p2");
+        Files.writeString(completeGguf.resolve("tokenizer.json"), "{}");
+
+        ObjectNode listed = LocalModelManagerService.list(home, install);
+        List<String> ids = new ArrayList<>();
+        JsonNode completeNode = null;
+        for (JsonNode m : listed.path("models")) {
+            String id = m.path("id").asText();
+            ids.add(id);
+            if ("unsloth/Qwen3.8-Flash-Next-GGUF".equals(id)) {
+                completeNode = m;
+            }
+        }
+        assertNotNull(completeNode, "Complete model under ~/.kompile/models/pipelines must be listed: " + ids);
+        assertEquals("huggingface-cache", completeNode.path("source").asText());
+        assertTrue(completeNode.path("removable").asBoolean());
+        assertFalse(ids.contains("unsloth/Qwen3.8-Flash-Next"), "Incomplete safetensors dir must not be listed");
+        assertFalse(ids.contains("unsloth_Qwen3.8-Flash-Next"), "Pipelines dir must not leak as local-dir");
+        assertFalse(ids.contains("unsloth/Partial-GGUF"), "Incomplete split GGUF dir must not be listed");
+
+        // Removing either complete or stale incomplete model from ~/.kompile/models/pipelines works.
+        ObjectNode removed = LocalModelManagerService.removeCachedModel(home, "unsloth/Qwen3.8-Flash-Next-GGUF");
+        assertTrue(removed.path("ok").asBoolean());
+        assertFalse(Files.exists(completeGguf));
+        ObjectNode removedStale = LocalModelManagerService.removeCachedModel(home, "unsloth/Qwen3.8-Flash-Next");
+        assertTrue(removedStale.path("ok").asBoolean());
+        assertFalse(Files.exists(incomplete));
+    }
+
+    @Test
+    void directFallbackDownloadsSubdirSplitGgufExcludesMtpAndFetchesCompanionTokenizer(@TempDir Path tempDir)
+            throws Exception {
+        HttpServer hub = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main")) {
+                byte[] body = """
+                        [
+                          {"type":"directory","path":"BF16","size":0},
+                          {"type":"directory","path":"UD-Q4_K_XL","size":0},
+                          {"type":"file","path":"mmproj-BF16.gguf","size":6},
+                          {"type":"file","path":"mtp-Qwen3.8-Flash-Next-Q8_0.gguf","size":9}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"UD-Q4_K_XL/Qwen3.8-UD-Q4_K_XL-00001-of-00002.gguf","size":5},
+                          {"type":"file","path":"UD-Q4_K_XL/Qwen3.8-UD-Q4_K_XL-00002-of-00002.gguf","size":5}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.endsWith("-00001-of-00002.gguf") || path.endsWith("-00002-of-00002.gguf")) {
+                byte[] body = "shard".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.endsWith("/mmproj-BF16.gguf")) {
+                byte[] body = "mmproj".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/unsloth/Qwen3.8-Flash-Next/resolve/main/tokenizer.json")) {
+                byte[] body = "{\"version\":\"1.0\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prev = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        try {
+            Path dir = HuggingFaceModelSearch.downloadDirectFallback(
+                    "unsloth/Qwen3.8-Flash-Next-GGUF", "main", null, tempDir.resolve("pipelines"));
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-UD-Q4_K_XL-00001-of-00002.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-UD-Q4_K_XL-00002-of-00002.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("mmproj-BF16.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("tokenizer.json")));
+            assertFalse(Files.exists(dir.resolve("mtp-Qwen3.8-Flash-Next-Q8_0.gguf")));
+        } finally {
+            if (prev == null) {
+                System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            } else {
+                System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prev);
+            }
+        }
+    }
+
+    @Test
+    void inspectHuggingFaceRepoDiscoversSubdirSplitGgufQuantsWithExactSizes(@TempDir Path tempDir) throws Exception {
+        AtomicBoolean sawBlobsQuery = new AtomicBoolean(false);
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            String query = exchange.getRequestURI().getQuery();
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF")) {
+                if (query != null && query.contains("blobs=true")) {
+                    sawBlobsQuery.set(true);
+                }
+                byte[] body = """
+                        {
+                          "id": "unsloth/Qwen3.8-Flash-Next-GGUF",
+                          "sha": "abc123",
+                          "downloads": 4200,
+                          "likes": 99,
+                          "pipeline_tag": "text-generation",
+                          "gated": false,
+                          "siblings": [
+                            {"rfilename": "mtp-Qwen3.8-Flash-Next-Q8_0.gguf", "size": 500},
+                            {"rfilename": "mmproj-BF16.gguf", "size": 1000},
+                            {"rfilename": "UD-Q4_K_XL/Qwen3.8-UD-Q4_K_XL-00001-of-00003.gguf", "size": 40000},
+                            {"rfilename": "UD-Q4_K_XL/Qwen3.8-UD-Q4_K_XL-00002-of-00003.gguf", "size": 40000},
+                            {"rfilename": "UD-Q4_K_XL/Qwen3.8-UD-Q4_K_XL-00003-of-00003.gguf", "size": 31300},
+                            {"rfilename": "UD-Q2_K_XL/Qwen3.8-UD-Q2_K_XL-00001-of-00002.gguf", "size": 40000},
+                            {"rfilename": "UD-Q2_K_XL/Qwen3.8-UD-Q2_K_XL-00002-of-00002.gguf", "size": 39600},
+                            {"rfilename": "UD-IQ1_S/Qwen3.8-UD-IQ1_S-00001-of-00002.gguf", "lfs": {"size": 33000}},
+                            {"rfilename": "UD-IQ1_S/Qwen3.8-UD-IQ1_S-00002-of-00002.gguf", "lfs": {"size": 33400}}
+                          ]
+                        }
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prev = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        try {
+            var inspected = LocalModelManagerService.inspectHuggingFaceRepo(
+                    tempDir.resolve("home"), tempDir.resolve("install"),
+                    "unsloth/Qwen3.8-Flash-Next-GGUF", null);
+            assertTrue(sawBlobsQuery.get(), "inspect should request ?blobs=true for exact LFS sizes");
+            assertTrue(inspected.path("ok").asBoolean());
+            assertEquals("unsloth/Qwen3.8-Flash-Next-GGUF", inspected.path("repository").asText());
+            var candidates = inspected.path("candidates");
+            assertEquals(3, candidates.size(), "expected 3 GGUF quants (excluding mtp/mmproj sidecars)");
+
+            // Ordered by size ascending: UD-IQ1_S < UD-Q2_K_XL < UD-Q4_K_XL
+            assertEquals("UD-IQ1_S", candidates.get(0).path("quantization").asText());
+            assertEquals(67400L, candidates.get(0).path("size").asLong());
+            assertEquals(2, candidates.get(0).path("shardCount").asInt());
+            assertFalse(candidates.get(0).path("recommended").asBoolean());
+
+            assertEquals("UD-Q2_K_XL", candidates.get(1).path("quantization").asText());
+            assertEquals(80600L, candidates.get(1).path("size").asLong());
+            assertEquals(2, candidates.get(1).path("shardCount").asInt());
+            assertFalse(candidates.get(1).path("recommended").asBoolean());
+
+            assertEquals("UD-Q4_K_XL", candidates.get(2).path("quantization").asText());
+            assertEquals(112300L, candidates.get(2).path("size").asLong());
+            assertEquals(3, candidates.get(2).path("shardCount").asInt());
+            assertTrue(candidates.get(2).path("recommended").asBoolean());
+        } finally {
+            if (prev == null) {
+                System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            } else {
+                System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prev);
+            }
+        }
+    }
+
+    @Test
+    void downloadDirectFallbackHonorsExplicitPreferredQuantAndFailsClosedWhenMissing(@TempDir Path tempDir) throws Exception {
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main")) {
+                byte[] body = """
+                        [
+                          {"type":"directory","path":"UD-Q4_K_XL"},
+                          {"type":"directory","path":"UD-Q2_K_XL"}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q2_K_XL")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"UD-Q2_K_XL/Qwen3.8-UD-Q2_K_XL-00001-of-00002.gguf","size":5},
+                          {"type":"file","path":"UD-Q2_K_XL/Qwen3.8-UD-Q2_K_XL-00002-of-00002.gguf","size":5}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/UD-Q4_K_XL")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"UD-Q4_K_XL/Qwen3.8-UD-Q4_K_XL-00001-of-00002.gguf","size":5}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.endsWith(".gguf")) {
+                byte[] body = "shard".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prev = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        try {
+            Path dir = HuggingFaceModelSearch.downloadDirectFallback(
+                    "unsloth/Qwen3.8-Flash-Next-GGUF", "main", null,
+                    tempDir.resolve("pipelines"), null, "UD-Q2_K_XL");
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-UD-Q2_K_XL-00001-of-00002.gguf")));
+            assertTrue(Files.isRegularFile(dir.resolve("Qwen3.8-UD-Q2_K_XL-00002-of-00002.gguf")));
+            assertFalse(Files.exists(dir.resolve("Qwen3.8-UD-Q4_K_XL-00001-of-00002.gguf")));
+
+            IOException missing = assertThrows(IOException.class, () ->
+                    HuggingFaceModelSearch.downloadDirectFallback(
+                            "unsloth/Qwen3.8-Flash-Next-GGUF", "main", null,
+                            tempDir.resolve("pipelines-missing"), null, "Q6_K_DOES_NOT_EXIST"));
+            assertTrue(missing.getMessage().contains("Q6_K_DOES_NOT_EXIST"));
+        } finally {
+            if (prev == null) {
+                System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            } else {
+                System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prev);
+            }
+        }
+    }
+
+    @Test
+    void inspectHuggingFaceRepoParsesSafetensorsShardsWithNumbersSizesAndCompanionGgufRepo(@TempDir Path tempDir) throws Exception {
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next")) {
+                byte[] body = """
+                        {
+                          "id": "unsloth/Qwen3.8-Flash-Next",
+                          "sha": "85e350e2",
+                          "siblings": [
+                            {"rfilename": "config.json", "size": 1200},
+                            {"rfilename": "model-00003-of-00003.safetensors", "size": 2500000000},
+                            {"rfilename": "model-00001-of-00003.safetensors", "size": 2700000000},
+                            {"rfilename": "model-00002-of-00003.safetensors", "size": 2600000000}
+                          ]
+                        }
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/unsloth/Qwen3.8-Flash-Next-GGUF")) {
+                byte[] body = "{\"id\":\"unsloth/Qwen3.8-Flash-Next-GGUF\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prev = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        try {
+            var inspected = LocalModelManagerService.inspectHuggingFaceRepo(
+                    tempDir.resolve("home"), tempDir.resolve("install"),
+                    "unsloth/Qwen3.8-Flash-Next", null);
+            assertTrue(inspected.path("ok").asBoolean());
+            assertEquals("unsloth/Qwen3.8-Flash-Next-GGUF", inspected.path("companionGgufRepo").asText());
+
+            var candidates = inspected.path("candidates");
+            assertEquals(1, candidates.size());
+            var st = candidates.get(0);
+            assertEquals("safetensors", st.path("format").asText());
+            assertEquals(3, st.path("shardCount").asInt());
+            assertEquals(3, st.path("declaredShardTotal").asInt());
+            assertEquals(7_800_000_000L, st.path("weightsSize").asLong());
+            assertEquals(7_800_001_200L, st.path("size").asLong());
+            assertEquals(
+                    "model-00001-of-00003.safetensors … model-00003-of-00003.safetensors",
+                    st.path("displayPath").asText());
+
+            var shards = st.path("shards");
+            assertEquals(3, shards.size());
+            assertEquals(1, shards.get(0).path("index").asInt());
+            assertEquals(3, shards.get(0).path("total").asInt());
+            assertEquals("model-00001-of-00003.safetensors", shards.get(0).path("path").asText());
+            assertEquals(2_700_000_000L, shards.get(0).path("size").asLong());
+
+            assertEquals(2, shards.get(1).path("index").asInt());
+            assertEquals("model-00002-of-00003.safetensors", shards.get(1).path("path").asText());
+            assertEquals(2_600_000_000L, shards.get(1).path("size").asLong());
+
+            assertEquals(3, shards.get(2).path("index").asInt());
+            assertEquals("model-00003-of-00003.safetensors", shards.get(2).path("path").asText());
+            assertEquals(2_500_000_000L, shards.get(2).path("size").asLong());
+        } finally {
+            if (prev == null) {
+                System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            } else {
+                System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prev);
+            }
+        }
+    }
+
+    @Test
+    void downloadDirectFallbackSupportsParallelRangeDownloadAndPerChunkRetry(@TempDir Path tempDir) throws Exception {
+        final int payloadSize = 64 * 1024;
+        byte[] expected = new byte[payloadSize];
+        for (int i = 0; i < payloadSize; i++) {
+            expected[i] = (byte) ((i * 29 + 5) & 0xFF);
+        }
+        List<String> rangeHeaders = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean failedChunkOnce = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.ExecutorService serverPool = java.util.concurrent.Executors.newFixedThreadPool(8);
+
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.setExecutor(serverPool);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/api/models/org/fast-gguf/tree/main".equals(path)) {
+                byte[] body = ("[{\"type\":\"file\",\"path\":\"fast-q4_k_m.gguf\",\"size\":" + payloadSize + "}]")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(body);
+                }
+                return;
+            }
+            if ("/org/fast-gguf/resolve/main/fast-q4_k_m.gguf".equals(path)) {
+                String range = exchange.getRequestHeaders().getFirst("Range");
+                rangeHeaders.add(String.valueOf(range));
+                if (range != null && range.startsWith("bytes=")) {
+                    String[] parts = range.substring("bytes=".length()).split("-");
+                    int start = Integer.parseInt(parts[0]);
+                    int end = Math.min(payloadSize - 1, Integer.parseInt(parts[1]));
+                    if (start == 16384 && failedChunkOnce.compareAndSet(false, true)) {
+                        exchange.sendResponseHeaders(503, -1);
+                        exchange.close();
+                        return;
+                    }
+                    int len = end - start + 1;
+                    exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
+                    exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + payloadSize);
+                    exchange.sendResponseHeaders(206, len);
+                    try (var out = exchange.getResponseBody()) {
+                        out.write(expected, start, len);
+                    }
+                    return;
+                }
+                exchange.sendResponseHeaders(200, payloadSize);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(expected);
+                }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prevBase = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        String prevConc = System.getProperty("kompile.hf.download.concurrency");
+        String prevChunk = System.getProperty("kompile.hf.download.chunkBytes");
+        String prevMin = System.getProperty("kompile.hf.download.parallelMinBytes");
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        System.setProperty("kompile.hf.download.concurrency", "4");
+        System.setProperty("kompile.hf.download.chunkBytes", "8192");
+        System.setProperty("kompile.hf.download.parallelMinBytes", "16384");
+        try {
+            List<LocalModelDownloadProgress> events = new CopyOnWriteArrayList<>();
+            Path dir = HuggingFaceModelSearch.downloadDirectFallback(
+                    "org/fast-gguf", "main", null, tempDir.resolve("pipelines"), events::add, null);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(expected, Files.readAllBytes(dir.resolve("fast-q4_k_m.gguf")));
+            assertTrue(failedChunkOnce.get(), "Expected transient chunk 503 retry to fire");
+            assertTrue(rangeHeaders.size() >= 9,
+                    "Expected >= 9 range requests across chunks + retry, got: " + rangeHeaders);
+            LocalModelDownloadProgress completed = events.stream()
+                    .filter(e -> "completed".equals(e.phase()))
+                    .findFirst().orElseThrow();
+            assertEquals(payloadSize, completed.bytesDownloaded());
+        } finally {
+            if (prevBase == null) System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            else System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prevBase);
+            if (prevConc == null) System.clearProperty("kompile.hf.download.concurrency");
+            else System.setProperty("kompile.hf.download.concurrency", prevConc);
+            if (prevChunk == null) System.clearProperty("kompile.hf.download.chunkBytes");
+            else System.setProperty("kompile.hf.download.chunkBytes", prevChunk);
+            if (prevMin == null) System.clearProperty("kompile.hf.download.parallelMinBytes");
+            else System.setProperty("kompile.hf.download.parallelMinBytes", prevMin);
+            serverPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void downloadDirectFallbackKeepsTotalBytesWithZeroByteSupportFileAndProgressUsesFileTotalWhenSingleFile(@TempDir Path tempDir) throws Exception {
+        byte[] ggufPayload = new byte[4096];
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/api/models/org/zero-aux-gguf/tree/main".equals(path)) {
+                byte[] body = ("[{\"type\":\"file\",\"path\":\"model-q4_k_m.gguf\",\"size\":0,\"lfs\":{\"size\":" + ggufPayload.length + "}},"
+                        + "{\"type\":\"file\",\"path\":\"chat_template.jinja\",\"size\":0}]")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if ("/org/zero-aux-gguf/resolve/main/model-q4_k_m.gguf".equals(path)) {
+                exchange.sendResponseHeaders(200, ggufPayload.length);
+                try (var out = exchange.getResponseBody()) { out.write(ggufPayload); }
+                return;
+            }
+            if ("/org/zero-aux-gguf/resolve/main/chat_template.jinja".equals(path)) {
+                exchange.sendResponseHeaders(200, 0);
+                exchange.close();
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prevBase = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        try {
+            List<LocalModelDownloadProgress> events = new CopyOnWriteArrayList<>();
+            HuggingFaceModelSearch.downloadDirectFallback(
+                    "org/zero-aux-gguf", "main", null, tempDir.resolve("pipelines"), events::add, null);
+            LocalModelDownloadProgress ggufEv = events.stream()
+                    .filter(e -> "model-q4_k_m.gguf".equals(e.fileName()))
+                    .findFirst().orElseThrow();
+            assertEquals(ggufPayload.length, ggufEv.totalBytes());
+            assertEquals(ggufPayload.length, ggufEv.fileTotalBytes());
+
+            // Also verify LocalModelDownloadProgress computes determinate percent for single-file events (totalFiles == 0)
+            LocalModelDownloadProgress singleFile = new LocalModelDownloadProgress(
+                    "downloading", "tokenizer.json", 5_000_000L, 20_000_000L,
+                    5_000_000L, -1L, 0, 0, "Downloading: tokenizer.json");
+            var json = singleFile.toJsonEvent(JsonUtils.standardMapper(), "org/zero-aux-gguf", 0L);
+            assertEquals(20_000_000L, json.path("fileTotalBytes").asLong());
+            assertEquals(25.0, json.path("percent").asDouble(), 0.1);
+        } finally {
+            if (prevBase == null) System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            else System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prevBase);
+        }
     }
 }

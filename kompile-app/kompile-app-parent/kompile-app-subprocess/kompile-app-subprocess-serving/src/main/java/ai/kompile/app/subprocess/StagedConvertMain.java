@@ -4,6 +4,8 @@
  */
 package ai.kompile.app.subprocess;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.deeplearning4j.onnx.ONNXPipelineLoader;
 import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
 import org.eclipse.deeplearning4j.pipeline.PipelineLoader.LoadConfig;
@@ -75,6 +77,9 @@ public final class StagedConvertMain {
             case "cpu" -> {
                 System.setProperty("org.nd4j.cpu.priority", "1000");
                 System.setProperty("org.nd4j.gpu.priority", "0");
+                // Prevent Nd4j.initMultiBackend() from loading CUDA as a secondary backend
+                // (spinning up a GPU context and reserving VRAM) during CPU-only conversion.
+                System.setProperty("nd4j.multibackend.disabled", "true");
             }
             case "gpu" -> System.setProperty("org.nd4j.gpu.priority", "1000");
             case "auto" -> { /* ND4J defaults: GPU priority 100 > CPU 0 */ }
@@ -112,17 +117,30 @@ public final class StagedConvertMain {
 
         try {
             long start = System.currentTimeMillis();
+            long sourceBytes = safeSize(input);
             System.out.println("[stage] converting " + input.getFileName()
                     + " (" + format + ") -> " + output.getFileName()
                     + " (weightDtype=" + weightDtype + ")");
+            emitStageStep("importing", "Reading and importing " + input.getFileName()
+                    + (sourceBytes > 0 ? " (" + formatBytes(sourceBytes) + ")" : "")
+                    + " into SameDiff graph");
             PipelineLoader loader = loaderFor(format);
-            LoadConfig config = loadConfig(weightDtype, format);
+            LoadConfig config = loadConfig(weightDtype, format, input);
             SameDiff graph = loader.loadModel(input.toFile(), config);
             int importedOps = graph.ops() == null ? 0 : graph.ops().length;
             int importedVars = graph.variables() == null ? 0 : graph.variables().size();
+            if (importedOps == 0) {
+                graph.close();
+                System.err.println("[stage] conversion failed: imported 0 ops (" + importedVars
+                        + " raw variables) from " + input.getFileName()
+                        + " — no matching executable architecture builder handled this checkpoint");
+                System.exit(1);
+            }
 
             // Run the same optimizer the serving load path applies, so the staged
             // archive is serve-ready and serving never needs a dup() round-trip.
+            emitStageStep("optimizing", "Optimizing SameDiff graph ("
+                    + importedOps + " ops, " + importedVars + " variables)");
             List<String> outputs = graph.outputs() == null ? List.of() : graph.outputs();
             org.nd4j.autodiff.samediff.SameDiff optimized =
                     org.nd4j.autodiff.samediff.optimize.GraphOptimizer.optimize(graph, outputs);
@@ -140,16 +158,29 @@ public final class StagedConvertMain {
             // cache-hit on it forever.
             Path pending = output.resolveSibling("." + output.getFileName() + ".pending");
             Files.deleteIfExists(pending);
+            emitStageStep("saving", "Writing staged SameDiff (.sdz) archive ("
+                    + optimizedOps + " ops, " + optimizedVars + " variables)");
             SDZSerializer.save(optimized, pending.toFile(), false, metadata);
 
-            SameDiff reloaded = SDZSerializer.load(pending.toFile(), false);
-            int reloadedOps = reloaded == null || reloaded.ops() == null
-                    ? 0 : reloaded.ops().length;
-            if (reloaded == null || reloadedOps == 0 || reloadedOps != optimizedOps) {
+            long pendingBytes = safeSize(pending);
+            emitStageStep("validating", "Validating staged SameDiff (.sdz) archive"
+                    + (pendingBytes > 0 ? " (" + formatBytes(pendingBytes) + ")" : ""));
+            // Release all native weight buffers before post-save validation so peak RAM stays
+            // near 1x model size even when org.bytedeco.javacpp.nopointergc=true is set.
+            optimized.close();
+            if (graph != optimized) {
+                graph.close();
+            }
+            optimized = null;
+            graph = null;
+
+            int reloadedOps = SDZSerializer.validateArchive(pending.toFile());
+            if (reloadedOps == 0 || reloadedOps != optimizedOps) {
                 System.err.println("[stage] post-save validation FAILED: reloaded " + reloadedOps
                         + " ops, expected " + optimizedOps);
                 System.exit(1);
             }
+            emitStageStep("finalizing", "Finalizing staged .sdz artifact and tokenizer metadata");
             Files.move(pending, output,
                     java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -219,6 +250,26 @@ public final class StagedConvertMain {
                 + "}\n";
         Files.writeString(report, json);
         System.out.println("[stage] report: " + report.getFileName());
+    }
+
+    private static void emitStageStep(String step, String detail) {
+        System.out.println("[stage] step=" + step + " | " + detail);
+        System.out.flush();
+    }
+
+    static String formatBytes(long bytes) {
+        if (bytes < 1024L) {
+            return bytes + " B";
+        }
+        double kb = bytes / 1024.0;
+        if (kb < 1024.0) {
+            return String.format(java.util.Locale.ROOT, "%.1f KB", kb);
+        }
+        double mb = kb / 1024.0;
+        if (mb < 1024.0) {
+            return String.format(java.util.Locale.ROOT, "%.1f MB", mb);
+        }
+        return String.format(java.util.Locale.ROOT, "%.2f GB", mb / 1024.0);
     }
 
     private static long safeSize(Path p) {
@@ -442,7 +493,7 @@ public final class StagedConvertMain {
      * made for the user. SafeTensors/ONNX have no packed-quantization axis, so auto is
      * simply the loader's native dtype handling.</p>
      */
-    private static LoadConfig loadConfig(String weightDtype, String format) {
+    private static LoadConfig loadConfig(String weightDtype, String format, Path input) {
         boolean auto = weightDtype == null || weightDtype.isBlank()
                 || "auto".equalsIgnoreCase(weightDtype);
         PipelineLoader.LoadConfigBuilder builder = LoadConfig.builder()
@@ -453,6 +504,8 @@ public final class StagedConvertMain {
                 // __q__ companion the architecture builders need to emit ggml_qmatmul;
                 // non-quantized linears fall back to dense automatically.
                 builder.dataType("int4");
+            } else if ("safetensors".equals(format)) {
+                builder.dataType(detectSafeTensorsAutoDtype(input));
             } else {
                 builder.dataType("fp16");   // native dtype handling for dense formats
             }
@@ -460,5 +513,58 @@ public final class StagedConvertMain {
             builder.dataType(weightDtype);
         }
         return builder.build();
+    }
+
+    /**
+     * Detect the native weight dtype declared in a SafeTensors checkpoint's {@code config.json}
+     * so {@code --weight-dtype=auto} preserves BF16 checkpoints without FP16 overflow or
+     * double-copying weights.
+     */
+    static String detectSafeTensorsAutoDtype(Path input) {
+        if (input == null) {
+            return "fp16";
+        }
+        Path dir = Files.isDirectory(input) ? input : input.getParent();
+        if (dir == null) {
+            return "fp16";
+        }
+        Path configJson = dir.resolve("config.json");
+        if (!Files.isRegularFile(configJson)) {
+            return "fp16";
+        }
+        try {
+            JsonNode root = new ObjectMapper().readTree(configJson.toFile());
+            JsonNode textCfg = root.path("text_config");
+            String dtype = firstNonBlankText(
+                    textCfg.path("dtype"),
+                    textCfg.path("torch_dtype"),
+                    root.path("dtype"),
+                    root.path("torch_dtype"));
+            if (dtype != null) {
+                String lower = dtype.toLowerCase(Locale.ROOT);
+                if (lower.contains("bfloat16") || "bf16".equals(lower)) {
+                    return "bf16";
+                }
+                if (lower.contains("float32") || "fp32".equals(lower) || "f32".equals(lower)) {
+                    return "fp32";
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[stage] WARNING: could not read dtype from "
+                    + configJson.getFileName() + ": " + e.getMessage());
+        }
+        return "fp16";
+    }
+
+    private static String firstNonBlankText(JsonNode... nodes) {
+        for (JsonNode n : nodes) {
+            if (n != null && n.isTextual()) {
+                String v = n.asText("").trim();
+                if (!v.isEmpty()) {
+                    return v;
+                }
+            }
+        }
+        return null;
     }
 }

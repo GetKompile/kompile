@@ -57,6 +57,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -608,7 +609,7 @@ public class ServingSubprocessMain {
                 }
                 if (idleTracker != null) idleTracker.onRequestStart();
                 try {
-                    if (serializeGenerations) {
+                    if (serializeGenerations && !components.languageModel().isContinuousBatchingEnabled()) {
                         synchronized (components.generateController()) {
                             return components.generateController().generate(request);
                         }
@@ -634,7 +635,7 @@ public class ServingSubprocessMain {
                 }
                 if (idleTracker != null) idleTracker.onRequestStart();
                 try {
-                    if (serializeGenerations) {
+                    if (serializeGenerations && !components.languageModel().isContinuousBatchingEnabled()) {
                         synchronized (components.generateController()) {
                             return components.generateController().chat(request);
                         }
@@ -646,6 +647,45 @@ public class ServingSubprocessMain {
             }
 
             @Override
+            public ResponseEntity<Map<String, Object>> chatStream(
+                    Map<String, Object> request,
+                    Consumer<String> deltaCallback) {
+                if (preloadTracker != null && preloadTracker.isActive()) {
+                    return ResponseEntity.ok(Map.of(
+                            "rawText", "",
+                            "content", "",
+                            "reasoningContent", "",
+                            "outputBlocks", List.of(),
+                            "toolCalls", List.of(),
+                            "parseErrors", List.of(),
+                            "finishReason", "error: model '" + preloadTracker.modelId() + "' is still loading"));
+                }
+                if (idleTracker != null) idleTracker.onRequestStart();
+                try {
+                    if (serializeGenerations && !components.languageModel().isContinuousBatchingEnabled()) {
+                        synchronized (components.generateController()) {
+                            return components.generateController().chatStream(request, deltaCallback);
+                        }
+                    }
+                    return components.generateController().chatStream(request, deltaCallback);
+                } finally {
+                    if (idleTracker != null) idleTracker.onRequestEnd();
+                }
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> cancel() {
+                // Intentionally bypasses serializeGenerations so cancellation reaches the running
+                // generation lane immediately while it is decoding.
+                return components.generateController().cancel();
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> cancel(String requestId) {
+                return components.generateController().cancel(requestId);
+            }
+
+            @Override
             public synchronized ResponseEntity<Map<String, Object>> unload() {
                 if (preloadTracker != null) preloadTracker.awaitDone();
                 if (idleTracker != null) idleTracker.onRequestStart();
@@ -654,6 +694,11 @@ public class ServingSubprocessMain {
                 } finally {
                     if (idleTracker != null) idleTracker.onRequestEnd();
                 }
+            }
+
+            @Override
+            public String metrics() {
+                return components.languageModel().getPrometheusMetrics();
             }
         };
     }
@@ -772,6 +817,48 @@ public class ServingSubprocessMain {
         }
         if (args.prefixCacheBlockSize() != null) {
             opts.put("prefixCacheBlockSize", args.prefixCacheBlockSize());
+        }
+        if (args.maxStreams() != null) {
+            opts.put("maxStreams", args.maxStreams());
+        }
+        if (args.pagedKvBlockSize() != null) {
+            opts.put("pagedKvBlockSize", args.pagedKvBlockSize());
+        }
+        if (args.failClosedMemoryAdmission() != null) {
+            opts.put("failClosedMemoryAdmission", args.failClosedMemoryAdmission());
+        }
+        if (args.decodePipelineDepth() != null) {
+            opts.put("decodePipelineDepth", args.decodePipelineDepth());
+        }
+        if (args.pagedKvAttention() != null) {
+            opts.put("pagedKvAttention", args.pagedKvAttention());
+        }
+        if (args.maxQueueDepth() != null) {
+            opts.put("maxQueueDepth", args.maxQueueDepth());
+        }
+        if (args.enableNgramSpeculation() != null) {
+            opts.put("enableNgramSpeculation", args.enableNgramSpeculation());
+        }
+        if (args.enableKvPreemption() != null) {
+            opts.put("enableKvPreemption", args.enableKvPreemption());
+        }
+        if (args.enableKvHostSwap() != null) {
+            opts.put("enableKvHostSwap", args.enableKvHostSwap());
+        }
+        if (args.enablePersistentPrefixCache() != null) {
+            opts.put("enablePersistentPrefixCache", args.enablePersistentPrefixCache());
+        }
+        if (args.kvCacheQuantFormat() != null && !args.kvCacheQuantFormat().isBlank()) {
+            opts.put("kvCacheQuantFormat", args.kvCacheQuantFormat());
+        }
+        if (args.activeKvQuantFormat() != null && !args.activeKvQuantFormat().isBlank()) {
+            opts.put("activeKvQuantFormat", args.activeKvQuantFormat());
+        }
+        if (args.enableAsyncDetokenization() != null) {
+            opts.put("enableAsyncDetokenization", args.enableAsyncDetokenization());
+        }
+        if (args.enableRuntimeLoraHooks() != null) {
+            opts.put("enableRuntimeLoraHooks", args.enableRuntimeLoraHooks());
         }
 
         logger.info("Pre-loading model: {} from {}", args.modelId(), modelPath);

@@ -16,10 +16,14 @@
 
 package ai.kompile.staging.web.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+
+import java.util.List;
+import java.util.Map;
 
 @Data
 @Builder
@@ -29,7 +33,13 @@ public class ChatResponse {
     private String assistantMessage;
     private String formattedPrompt;
     private double tokensPerSecond;
+    private int promptTokens;
+    private int completionTokens;
     private int totalTokens;
     private String finishReason;
     private long totalTimeMs;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String reasoningContent;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private List<Map<String, Object>> toolCalls;
 }

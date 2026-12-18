@@ -1,0 +1,160 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Narrow iOS (iphoneos / iphonesimulator) compatibility layer for stock Oracle
+ * GraalVM 21 Native Image libraries.
+ *
+ * Replaces macOS-only JavaRuntimeSupport / SystemConfiguration symbols referenced
+ * by JDK 21 Darwin static archives with real iOS Foundation/CoreFoundation/sysctl
+ * implementations. All symbols are hidden from the public framework ABI by the
+ * linker exported-symbols list.
+ */
+#import <CoreFoundation/CoreFoundation.h>
+#import <Foundation/Foundation.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+
+#define KOMPILE_IOS_WEAK __attribute__((weak))
+
+KOMPILE_IOS_WEAK CFStringRef JRSCopyOSName(void) {
+    return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("iOS"));
+}
+
+KOMPILE_IOS_WEAK CFStringRef JRSCopyOSVersion(void) {
+    @autoreleasepool {
+        NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
+        NSString *ver = [NSString stringWithFormat:@"%ld.%ld.%ld",
+                                                   (long)v.majorVersion,
+                                                   (long)v.minorVersion,
+                                                   (long)v.patchVersion];
+        return CFBridgingRetain(ver);
+    }
+}
+
+KOMPILE_IOS_WEAK CFStringRef JRSCopyPrimaryLanguage(void) {
+    @autoreleasepool {
+        NSArray<NSString *> *langs = [NSLocale preferredLanguages];
+        NSString *primary = langs.count > 0 ? langs[0] : @"en";
+        return CFBridgingRetain(primary);
+    }
+}
+
+KOMPILE_IOS_WEAK CFStringRef JRSCopyCanonicalLanguageForPrimaryLanguage(CFStringRef primaryLanguage) {
+    if (primaryLanguage == NULL) {
+        return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("en"));
+    }
+    return CFStringCreateCopy(kCFAllocatorDefault, primaryLanguage);
+}
+
+KOMPILE_IOS_WEAK void JRSSetDefaultLocalization(CFStringRef language) {
+    (void)language;
+}
+
+KOMPILE_IOS_WEAK CFDictionaryRef SCDynamicStoreCopyProxies(const void *store) {
+    (void)store;
+    return NULL;
+}
+
+KOMPILE_IOS_WEAK unsigned char JVM_IsUseContainerSupport(void) {
+    return 0;
+}
+
+KOMPILE_IOS_WEAK char *JVM_NativePath(char *path) {
+    return path;
+}
+
+KOMPILE_IOS_WEAK void *JVM_RawMonitorCreate(void) {
+    pthread_mutex_t *monitor = (pthread_mutex_t *)malloc(sizeof(*monitor));
+    if (monitor == NULL) {
+        return NULL;
+    }
+    if (pthread_mutex_init(monitor, NULL) != 0) {
+        free(monitor);
+        return NULL;
+    }
+    return monitor;
+}
+
+KOMPILE_IOS_WEAK void JVM_RawMonitorDestroy(void *monitor) {
+    if (monitor != NULL) {
+        pthread_mutex_destroy((pthread_mutex_t *)monitor);
+        free(monitor);
+    }
+}
+
+KOMPILE_IOS_WEAK int JVM_RawMonitorEnter(void *monitor) {
+    if (monitor == NULL) {
+        return EINVAL;
+    }
+    return pthread_mutex_lock((pthread_mutex_t *)monitor);
+}
+
+KOMPILE_IOS_WEAK void JVM_RawMonitorExit(void *monitor) {
+    if (monitor != NULL) {
+        (void)pthread_mutex_unlock((pthread_mutex_t *)monitor);
+    }
+}
+
+KOMPILE_IOS_WEAK void Java_com_sun_management_internal_OperatingSystemImpl_initialize0(
+        void *environment, void *operating_system_class) {
+    (void)environment;
+    (void)operating_system_class;
+}
+
+KOMPILE_IOS_WEAK int64_t Java_com_sun_management_internal_OperatingSystemImpl_getTotalMemorySize0(
+        void *environment, void *obj) {
+    (void)environment;
+    (void)obj;
+    uint64_t memsize = 0;
+    size_t len = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0 && memsize > 0) {
+        return (int64_t)memsize;
+    }
+    return -1;
+}
+
+/*
+ * macOS KeychainStore JNI entrypoints (libosxsecurity.a uses macOS-only
+ * SecKeychain* APIs absent on iOS). On iOS, kmh_init() supplies CA certificates
+ * explicitly, so these KeychainStore callbacks are safe no-ops.
+ */
+KOMPILE_IOS_WEAK void Java_apple_security_KeychainStore__1scanKeychain(void *env, void *obj) {
+    (void)env;
+    (void)obj;
+}
+
+KOMPILE_IOS_WEAK void Java_apple_security_KeychainStore__1releaseKeychainItemRef(
+        void *env, void *obj, int64_t itemRef) {
+    (void)env;
+    (void)obj;
+    (void)itemRef;
+}
+
+KOMPILE_IOS_WEAK int64_t Java_apple_security_KeychainStore__1addItemToKeychain(
+        void *env, void *obj, void *alias, unsigned char isCert, void *data, void *pass) {
+    (void)env;
+    (void)obj;
+    (void)alias;
+    (void)isCert;
+    (void)data;
+    (void)pass;
+    return 0;
+}
+
+KOMPILE_IOS_WEAK int32_t Java_apple_security_KeychainStore__1removeItemFromKeychain(
+        void *env, void *obj, int64_t itemRef) {
+    (void)env;
+    (void)obj;
+    (void)itemRef;
+    return 0;
+}

@@ -7,6 +7,8 @@
 import { HttpClientTestingModule, HttpTestingController } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { NoopAnimationsModule } from '@angular/platform-browser/animations';
+import { ActivatedRoute, convertToParamMap } from '@angular/router';
+import { BehaviorSubject } from 'rxjs';
 import { SourcesPageComponent } from './sources-page.component';
 import { PeerListenerStatus } from './sources-page.service';
 
@@ -446,6 +448,7 @@ describe('SourcesPageComponent', () => {
         path: '/home/test/.kompile/logs/subprocesses/model-serving-8095.log'
       }]
     });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
     const pmReq = http.expectOne('/api/agents/chat/sources/peers/models');
     pmReq.flush({
       ok: true,
@@ -614,6 +617,7 @@ describe('SourcesPageComponent', () => {
       },
       recentLogs: []
     });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
 
     expect(component.localDiagnosticsSummary).toContain('DSP=GRAPH_REPLAY,SEGMENT (full)');
     expect(component.localDiagnosticsSummary).toContain('Serving=INFO');
@@ -679,6 +683,437 @@ describe('SourcesPageComponent', () => {
       },
       recentLogs: []
     });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
     expect(component.staleLoggingServers.length).toBe(0);
+  });
+
+  it('deep-links to Local & Peer Models tab and opens DSP & Native Diagnostics Logging from query params', () => {
+    const queryParams$ = new BehaviorSubject(convertToParamMap({ tab: 'local-models', section: 'diagnostics' }));
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [SourcesPageComponent, HttpClientTestingModule, NoopAnimationsModule],
+      providers: [{
+        provide: ActivatedRoute,
+        useValue: { queryParamMap: queryParams$.asObservable() }
+      }]
+    });
+    fixture = TestBed.createComponent(SourcesPageComponent);
+    component = fixture.componentInstance;
+    component.autoRefresh = false;
+    http = TestBed.inject(HttpTestingController);
+
+    flushInitialLoad();
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({
+      ok: true,
+      hasDiagnosticsDrift: false,
+      runningServers: []
+    });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: '',
+        dspDiagnosticsLevel: 'full',
+        servingLogLevel: 'INFO',
+        opTiming: false,
+        tritonVerbose: false,
+        debug: false,
+        verbose: false,
+        javacppLoggerDebug: false
+      },
+      recentLogs: []
+    });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
+    http.expectOne('/api/agents/chat/sources/peers/models').flush({ ok: true, count: 0, models: [] });
+
+    fixture.detectChanges();
+    expect(component.activeTab).toBe(4);
+    expect(component.localDiagDetailsOpen).toBeTrue();
+    const details: HTMLDetailsElement | null = fixture.nativeElement.querySelector(
+      '[data-testid="local-diagnostics-details"]'
+    );
+    expect(details).toBeTruthy();
+    expect(details?.open).toBeTrue();
+  });
+
+  it('displays live HuggingFace download progress bar from SSE stream, refreshes on complete, and supports cancel', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    component.activeTab = 4;
+    component.hfResults = [{
+      id: 'Qwen/Qwen2.5-1.5B-Instruct-GGUF',
+      downloads: 90000,
+      likes: 300,
+      ggufReady: true,
+      cachedLocally: false
+    }];
+
+    const listeners: Record<string, Array<(evt: any) => void>> = {};
+    const fakeEs = {
+      addEventListener: jasmine.createSpy('addEventListener').and.callFake((name: string, cb: (evt: any) => void) => {
+        (listeners[name] = listeners[name] || []).push(cb);
+      }),
+      close: jasmine.createSpy('close')
+    } as unknown as EventSource;
+    spyOn<any>(component, 'createEventSource').and.returnValue(fakeEs);
+
+    component.downloadHuggingFaceModel('Qwen/Qwen2.5-1.5B-Instruct-GGUF');
+    const startReq = http.expectOne('/api/agents/chat/sources/local-models/downloads');
+    expect(startReq.request.method).toBe('POST');
+    expect(startReq.request.body).toEqual({
+      repository: 'Qwen/Qwen2.5-1.5B-Instruct-GGUF',
+      revision: undefined
+    });
+    startReq.flush({
+      ok: true,
+      jobId: 'dl-abc123456789',
+      repository: 'Qwen/Qwen2.5-1.5B-Instruct-GGUF',
+      status: 'resolving',
+      phase: 'resolving',
+      active: true,
+      bytesDownloaded: 0,
+      message: 'Resolving repository files…'
+    });
+    fixture.detectChanges();
+
+    // Panel and indeterminate progress bar render immediately before totalBytes is known
+    const panel = fixture.nativeElement.querySelector('[data-testid="hf-downloads-panel"]');
+    expect(panel).toBeTruthy();
+    expect(panel.textContent).toContain('Qwen/Qwen2.5-1.5B-Instruct-GGUF');
+    expect(panel.textContent).toContain('Resolving…');
+    expect(component.downloadProgressMode(component.visibleHfDownloads[0])).toBe('indeterminate');
+    expect(fixture.nativeElement.querySelector('[data-testid="hf-row-progress"]')).toBeTruthy();
+
+    // Stream determinate byte progress
+    listeners['progress'].forEach(cb => cb({
+      data: JSON.stringify({
+        ok: true,
+        jobId: 'dl-abc123456789',
+        repository: 'Qwen/Qwen2.5-1.5B-Instruct-GGUF',
+        status: 'downloading',
+        phase: 'downloading',
+        active: true,
+        fileName: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+        bytesDownloaded: 250 * 1024 * 1024,
+        totalBytes: 500 * 1024 * 1024,
+        fileIndex: 1,
+        totalFiles: 2,
+        percent: 50.0,
+        bytesPerSecond: 25 * 1024 * 1024,
+        message: 'Downloading qwen2.5-1.5b-instruct-q4_k_m.gguf'
+      })
+    }));
+    fixture.detectChanges();
+
+    expect(component.downloadProgressMode(component.visibleHfDownloads[0])).toBe('determinate');
+    expect(component.downloadProgressValue(component.visibleHfDownloads[0])).toBe(50);
+    const pctEl = fixture.nativeElement.querySelector('[data-testid="hf-download-percent"]');
+    expect(pctEl?.textContent).toContain('50%');
+    const metaEl = fixture.nativeElement.querySelector('[data-testid="hf-download-meta"]');
+    expect(metaEl?.textContent).toContain('qwen2.5-1.5b-instruct-q4_k_m.gguf');
+    expect(metaEl?.textContent).toContain('file 1/2');
+    expect(metaEl?.textContent).toContain('250.0 MB / 500.0 MB');
+    expect(metaEl?.textContent).toContain('25.0 MB/s');
+    expect(metaEl?.textContent).toContain('~10s left');
+
+    // Complete event marks cachedLocally, closes SSE, and refreshes local models
+    listeners['complete'].forEach(cb => cb({
+      data: JSON.stringify({
+        ok: true,
+        jobId: 'dl-abc123456789',
+        repository: 'Qwen/Qwen2.5-1.5B-Instruct-GGUF',
+        status: 'completed',
+        phase: 'completed',
+        active: false,
+        bytesDownloaded: 500 * 1024 * 1024,
+        totalBytes: 500 * 1024 * 1024,
+        percent: 100.0,
+        message: 'Downloaded Qwen/Qwen2.5-1.5B-Instruct-GGUF'
+      })
+    }));
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({ ok: true, runningServers: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 1, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: '', dspDiagnosticsLevel: 'full', opTiming: false,
+        tritonVerbose: false, debug: false, verbose: false, javacppLoggerDebug: false
+      },
+      recentLogs: []
+    });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 1, downloads: [] });
+    fixture.detectChanges();
+
+    expect(fakeEs.close).toHaveBeenCalled();
+    expect(component.hfResults[0].cachedLocally).toBeTrue();
+    expect(component.downloadProgressValue(component.visibleHfDownloads[0])).toBe(100);
+
+    // Dismiss removes completed entry from panel
+    component.dismissHuggingFaceDownload('dl-abc123456789');
+    fixture.detectChanges();
+    expect(component.visibleHfDownloads.length).toBe(0);
+
+    // Cancel flow sends POST cancel and clears active state
+    component.downloadHuggingFaceModel('Org/Cancel-GGUF');
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({
+      ok: true,
+      jobId: 'dl-cancel999',
+      repository: 'Org/Cancel-GGUF',
+      status: 'downloading',
+      active: true,
+      bytesDownloaded: 1024,
+      totalBytes: 4096,
+      percent: 25
+    });
+    component.cancelHuggingFaceDownload('dl-cancel999');
+    const cancelReq = http.expectOne('/api/agents/chat/sources/local-models/downloads/dl-cancel999/cancel');
+    expect(cancelReq.request.method).toBe('POST');
+    cancelReq.flush({
+      ok: true,
+      jobId: 'dl-cancel999',
+      repository: 'Org/Cancel-GGUF',
+      status: 'cancelled',
+      active: false,
+      message: 'Download cancelled'
+    });
+    fixture.detectChanges();
+    expect(component.isRepoDownloading('Org/Cancel-GGUF')).toBeFalse();
+    expect(component.visibleHfDownloads[0].status).toBe('cancelled');
+  });
+
+  it('surfaces ok=false local-model start and restart failures as errors instead of success toasts', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    const notifySpy = spyOn<any>(component, 'notify');
+
+    component.startLocalModel('qwen3.8-flash-next');
+    const startReq = http.expectOne('/api/agents/chat/sources/local-models/start');
+    expect(startReq.request.method).toBe('POST');
+    startReq.flush({
+      ok: false,
+      error: 'GGUF staging conversion failed (exit 1) (log: /home/test/.kompile/logs/subprocesses/model-convert/run1.log)'
+    });
+
+    // Failure still refreshes real server status + recent logs (including model-convert log)
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({ ok: true, runningServers: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: '', dspDiagnosticsLevel: 'full', opTiming: false,
+        tritonVerbose: false, debug: false, verbose: false, javacppLoggerDebug: false
+      },
+      recentLogs: [{
+        label: 'Model conversion (run1.log)',
+        logId: 'subprocess:model-convert/run1.log',
+        path: '/home/test/.kompile/logs/subprocesses/model-convert/run1.log'
+      }]
+    });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
+
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(component.error).toContain('GGUF staging conversion failed');
+    expect(component.localDiagRecentLogs[0]?.logId).toBe('subprocess:model-convert/run1.log');
+
+    component.restartLocalModels('qwen3.8-flash-next');
+    const restartReq = http.expectOne('/api/agents/chat/sources/local-models/restart');
+    restartReq.flush({ ok: false, error: 'Restart failed during conversion' });
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({ ok: true, runningServers: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: '', dspDiagnosticsLevel: 'full', opTiming: false,
+        tritonVerbose: false, debug: false, verbose: false, javacppLoggerDebug: false
+      },
+      recentLogs: []
+    });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
+
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(component.error).toBe('Restart failed during conversion');
+  });
+
+  it('inspects HuggingFace repository quantizations and downloads the selected quant', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    component.activeTab = 4;
+    component.hfCustomRepo = 'unsloth/Qwen3.8-Flash-Next-GGUF';
+    fixture.detectChanges();
+
+    component.inspectHuggingFaceRepo('unsloth/Qwen3.8-Flash-Next-GGUF');
+    const inspectReq = http.expectOne(
+      '/api/agents/chat/sources/local-models/inspect?repository=unsloth/Qwen3.8-Flash-Next-GGUF'
+    );
+    expect(inspectReq.request.method).toBe('GET');
+    inspectReq.flush({
+      ok: true,
+      repository: 'unsloth/Qwen3.8-Flash-Next-GGUF',
+      revision: 'main',
+      candidateCount: 2,
+      candidates: [
+        {
+          candidateId: 'unsloth/Qwen3.8-Flash-Next-GGUF@main::UD-Q2_K_XL/model-00001-of-00002.gguf',
+          path: 'UD-Q2_K_XL/model-00001-of-00002.gguf',
+          size: 80 * 1024 * 1024 * 1024,
+          format: 'gguf',
+          quantization: 'UD-Q2_K_XL',
+          shardCount: 2,
+          recommended: false
+        },
+        {
+          candidateId: 'unsloth/Qwen3.8-Flash-Next-GGUF@main::UD-Q4_K_XL/model-00001-of-00003.gguf',
+          path: 'UD-Q4_K_XL/model-00001-of-00003.gguf',
+          size: 111 * 1024 * 1024 * 1024,
+          format: 'gguf',
+          quantization: 'UD-Q4_K_XL',
+          shardCount: 3,
+          recommended: true
+        }
+      ]
+    });
+    fixture.detectChanges();
+
+    const panel = fixture.nativeElement.querySelector('[data-testid="hf-inspect-panel"]');
+    expect(panel).toBeTruthy();
+    expect(panel.textContent).toContain('UD-Q2_K_XL');
+    expect(panel.textContent).toContain('2 shards');
+    expect(panel.textContent).toContain('UD-Q4_K_XL');
+    expect(panel.textContent).toContain('recommended');
+
+    const dlButtons = fixture.nativeElement.querySelectorAll('[data-testid="hf-quant-download-btn"]');
+    expect(dlButtons.length).toBe(2);
+    spyOn<any>(component, 'createEventSource').and.returnValue({
+      addEventListener: jasmine.createSpy('addEventListener'),
+      close: jasmine.createSpy('close')
+    } as unknown as EventSource);
+    dlButtons[0].click();
+
+    const dlReq = http.expectOne('/api/agents/chat/sources/local-models/downloads');
+    expect(dlReq.request.method).toBe('POST');
+    expect(dlReq.request.body).toEqual({
+      repository: 'unsloth/Qwen3.8-Flash-Next-GGUF',
+      revision: undefined,
+      quant: 'UD-Q2_K_XL'
+    });
+    dlReq.flush({
+      ok: true,
+      jobId: 'dl-q2kxl',
+      repository: 'unsloth/Qwen3.8-Flash-Next-GGUF',
+      quantization: 'UD-Q2_K_XL',
+      status: 'resolving',
+      active: true
+    });
+  });
+
+  it('presents sharded safetensors with shard numbers, GB sizes, total size, and companion GGUF repo link', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    component.activeTab = 4;
+    fixture.detectChanges();
+
+    expect(component.formatBytes(343344.9 * 1024 * 1024)).toContain('GB');
+
+    component.inspectHuggingFaceRepo('unsloth/Qwen3.8-Flash-Next');
+    const inspectReq = http.expectOne(
+      '/api/agents/chat/sources/local-models/inspect?repository=unsloth/Qwen3.8-Flash-Next'
+    );
+    inspectReq.flush({
+      ok: true,
+      repository: 'unsloth/Qwen3.8-Flash-Next',
+      revision: '85e350e2',
+      companionGgufRepo: 'unsloth/Qwen3.8-Flash-Next-GGUF',
+      candidateCount: 1,
+      candidates: [
+        {
+          candidateId: 'unsloth/Qwen3.8-Flash-Next@85e350e2::model-00001-of-00003.safetensors',
+          path: 'model-00001-of-00003.safetensors',
+          displayPath: 'model-00001-of-00003.safetensors … model-00003-of-00003.safetensors',
+          size: 360 * 1024 * 1024 * 1024,
+          weightsSize: 360 * 1024 * 1024 * 1024,
+          format: 'safetensors',
+          quantization: 'unquantized',
+          shardCount: 3,
+          declaredShardTotal: 3,
+          recommended: true,
+          shards: [
+            { index: 1, total: 3, path: 'model-00001-of-00003.safetensors', size: 120 * 1024 * 1024 * 1024 },
+            { index: 2, total: 3, path: 'model-00002-of-00003.safetensors', size: 120 * 1024 * 1024 * 1024 },
+            { index: 3, total: 3, path: 'model-00003-of-00003.safetensors', size: 120 * 1024 * 1024 * 1024 }
+          ]
+        }
+      ]
+    });
+    fixture.detectChanges();
+
+    const panel = fixture.nativeElement.querySelector('[data-testid="hf-inspect-panel"]');
+    expect(panel.textContent).toContain('3 shards');
+    expect(panel.textContent).toContain('360.00 GB total');
+    expect(panel.textContent).toContain('#1/3');
+    expect(panel.textContent).toContain('#3/3');
+    expect(panel.textContent).toContain('120.00 GB');
+    expect(panel.textContent).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
+  });
+
+  it('never renders stale 500MB/19.6MB or 100% mid-shard and displays per-shard progress bar', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    component.activeTab = 4;
+    component.hfDownloads = [{
+      ok: true,
+      jobId: 'dl-sharded-1',
+      repository: 'unsloth/Qwen4-35B-A3B-MLX-4bit',
+      status: 'downloading',
+      phase: 'downloading',
+      active: true,
+      fileName: 'model-00001-of-00007.safetensors',
+      fileBytesDownloaded: 500 * 1024 * 1024,
+      fileTotalBytes: 2000 * 1024 * 1024,
+      bytesDownloaded: 500 * 1024 * 1024,
+      totalBytes: 19.6 * 1024 * 1024, // stale denominator smaller than bytesDownloaded
+      fileIndex: 1,
+      totalFiles: 7,
+      percent: 100
+    }];
+    fixture.detectChanges();
+
+    const dl = component.visibleHfDownloads[0];
+    expect(component.hasValidTotalBytes(dl)).toBeFalse();
+    expect(component.downloadProgressValue(dl)).toBeLessThan(15);
+    const metaEl = fixture.nativeElement.querySelector('[data-testid="hf-download-meta"]');
+    expect(metaEl.textContent).not.toContain('19.6 MB');
+    expect(metaEl.textContent).toContain('500.0 MB downloaded');
+    expect(metaEl.textContent).toContain('file 1/7');
+    expect(fixture.nativeElement.querySelector('[data-testid="hf-download-shard-badge"]')?.textContent)
+      .toContain('Shard 1/7');
+    expect(fixture.nativeElement.querySelector('[data-testid="hf-download-shard-bar"]')).toBeTruthy();
+  });
+
+  it('uses fileTotalBytes for determinate progress and size display when single-file download omits totalBytes', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    component.activeTab = 4;
+    component.hfDownloads = [{
+      ok: true,
+      jobId: 'dl-single-1',
+      repository: 'org/single-file-model',
+      status: 'downloading',
+      phase: 'downloading',
+      active: true,
+      fileName: 'model.safetensors',
+      fileBytesDownloaded: 250 * 1024 * 1024,
+      fileTotalBytes: 1000 * 1024 * 1024,
+      bytesDownloaded: 250 * 1024 * 1024,
+      bytesPerSecond: 50 * 1024 * 1024
+    }];
+    fixture.detectChanges();
+
+    const dl = component.visibleHfDownloads[0];
+    expect(component.downloadProgressMode(dl)).toBe('determinate');
+    expect(component.downloadProgressValue(dl)).toBe(25);
+    expect(component.formatDownloadEta(dl)).toContain('15s left');
+    const metaEl = fixture.nativeElement.querySelector('[data-testid="hf-download-meta"]');
+    expect(metaEl.textContent).toContain('250.0 MB / 1000.0 MB');
+    expect(metaEl.textContent).not.toContain('downloaded');
   });
 });

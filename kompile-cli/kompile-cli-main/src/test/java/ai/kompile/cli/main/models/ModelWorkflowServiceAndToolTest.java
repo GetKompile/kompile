@@ -1,0 +1,160 @@
+/*
+ * Copyright 2026 Kompile Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ */
+package ai.kompile.cli.main.models;
+
+import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.KompileLocalServingBootstrap;
+import ai.kompile.cli.main.chat.permission.PermissionService;
+import ai.kompile.cli.main.chat.tools.DynamicToolManager;
+import ai.kompile.cli.main.chat.tools.ModelWorkflowTool;
+import ai.kompile.cli.main.chat.tools.ToolContext;
+import ai.kompile.cli.main.chat.tools.ToolResult;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class ModelWorkflowServiceAndToolTest {
+
+    private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
+
+    @Test
+    void catalogDryRunSessionExportAndRegisterWorkEndToEnd(@TempDir Path tempDir) throws Exception {
+        Path kompileHome = tempDir.resolve("home");
+        Path installRoot = tempDir.resolve("install");
+        Files.createDirectories(kompileHome);
+        Files.createDirectories(installRoot);
+
+        // 1. Catalog includes all engine-backed workflows
+        ObjectNode catalog = ModelWorkflowService.catalog(kompileHome, installRoot);
+        assertTrue(catalog.path("ok").asBoolean());
+        assertTrue(catalog.path("workflows").size() >= 9);
+        assertTrue(catalog.path("peftTypes").toString().contains("LORA"));
+        assertTrue(catalog.path("alignmentAlgorithms").toString().contains("DPO"));
+        assertTrue(catalog.path("abliterationMethods").toString().contains("PROJECTED"));
+
+        // 2. Register a synthetic model into LocalModelCatalog
+        Path srcDir = tempDir.resolve("raw-model");
+        Files.createDirectories(srcDir);
+        Files.writeString(srcDir.resolve("base-tiny.sdz"), "sdz-bytes");
+        Files.writeString(srcDir.resolve("tokenizer.json"), "{\"version\":\"1.0\"}");
+
+        ObjectNode reg = ModelWorkflowService.registerModel(
+                kompileHome, installRoot, "base-tiny", srcDir, null, "IMPORTED", false, List.of("test"));
+        assertTrue(reg.path("ok").asBoolean());
+        assertEquals("base-tiny", reg.path("model").path("id").asText());
+
+        // 3. Export a Kompile chat session to JSONL and dry-run a LoRA fine-tune
+        Path sessionsDir = kompileHome.resolve("sessions");
+        Files.createDirectories(sessionsDir);
+        Files.writeString(sessionsDir.resolve("sess-1.json"), """
+                {
+                  "id": "sess-1",
+                  "messages": [
+                    {"role": "user", "content": "How does abliteration work?"},
+                    {"role": "assistant", "content": "It projects out the refusal direction from target weights."}
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+
+        ModelWorkflowService.WorkflowRequest req = new ModelWorkflowService.WorkflowRequest(
+                "finetune", "base-tiny", "base-tiny-lora", null, null,
+                null, "all", "LORA", 8, 16.0, true,
+                2, 2, 2e-4, "adam", 128,
+                null, null, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null, null,
+                "sdz", true, false, false, true, List.of("session-sft"));
+
+        ObjectNode dry = ModelWorkflowService.startWorkflow(kompileHome, installRoot, req, null);
+        assertTrue(dry.path("ok").asBoolean());
+        assertTrue(dry.path("dryRun").asBoolean());
+        assertEquals("FINETUNE", dry.path("workflowType").asText());
+        assertEquals("base-tiny-lora", dry.path("outputModelId").asText());
+        String exportedDs = dry.path("args").path("datasetPath").asText();
+        assertTrue(Files.isRegularFile(Path.of(exportedDs)));
+        assertTrue(Files.readString(Path.of(exportedDs)).contains("How does abliteration work?"));
+
+        // 4. Dry-run abliteration without explicit dataset (uses default prompt sets)
+        ModelWorkflowService.WorkflowRequest ablitReq = new ModelWorkflowService.WorkflowRequest(
+                "abliterate", "base-tiny", null, null, null,
+                null, null, null, null, null, true,
+                null, null, null, null, null,
+                "PROJECTED", "BEST_SINGLE", null, 0.85, true,
+                null, null, null, null, 12,
+                null, null, null, null, null, null, null, null,
+                "sdz", true, false, false, true, List.of());
+        ObjectNode ablitDry = ModelWorkflowService.startWorkflow(kompileHome, installRoot, ablitReq, null);
+        assertTrue(ablitDry.path("ok").asBoolean());
+        assertEquals("ABLITERATE", ablitDry.path("workflowType").asText());
+        assertEquals("base-tiny-abliterated", ablitDry.path("outputModelId").asText());
+
+        // 5. Slash command handler works cleanly
+        ModelWorkflowService.SlashOutcome slash = ModelWorkflowService.handleSlashCommand("catalog", kompileHome, installRoot);
+        assertTrue(slash.ok());
+        assertTrue(slash.text().contains("abliterate"));
+        assertTrue(slash.text().contains("finetune"));
+    }
+
+    @Test
+    void modelWorkflowToolCatalogAndSchemaWork(@TempDir Path tempDir) throws Exception {
+        ModelWorkflowTool tool = new ModelWorkflowTool(MAPPER);
+        assertEquals("model_workflow", tool.id());
+        JsonNode schema = tool.parameterSchema();
+        JsonNode props = schema.path("properties");
+        for (String expectedProp : List.of(
+                "workflowType", "baseModelId", "outputModelId", "abliterationMethod",
+                "optimizer", "maxSeqLength", "topK", "winsorize",
+                "harmfulPrompts", "harmlessPrompts", "saveFormat", "tags",
+                "heapSize", "placement", "javaExecutable", "environment")) {
+            assertTrue(props.has(expectedProp), "ModelWorkflowTool schema missing property: " + expectedProp);
+        }
+
+        // DynamicToolManager exposes the 'models' group with model_workflow, model_library, and model_runtime
+        DynamicToolManager dtm = new DynamicToolManager();
+        assertTrue(dtm.isGroupKnown("models"), "DynamicToolManager should define a 'models' tool group");
+        dtm.register("model_workflow", "workflows", schema);
+        dtm.register("model_library", "library", MAPPER.createObjectNode());
+        List<String> activated = dtm.activateGroup("models");
+        assertTrue(activated.contains("model_workflow"));
+        assertTrue(activated.contains("model_library"));
+
+        // Worker command includes heap, JavaCPP, tmpdir, and placement flags
+        Path fakeInstall = tempDir.resolve("fake-install");
+        Files.createDirectories(fakeInstall.resolve("lib"));
+        Files.writeString(fakeInstall.resolve("lib").resolve("kompile-local-runtime.jar"), "jar");
+        Path fakeArgs = tempDir.resolve("args.json");
+        Files.writeString(fakeArgs, "{}");
+        List<String> cmd = KompileLocalServingBootstrap.buildLocalRuntimeWorkerCommand(
+                tempDir, fakeInstall, ModelWorkflowService.WORKFLOW_MAIN_CLASS, fakeArgs, "12g", null, "gpu");
+        assertTrue(cmd.contains("-Xmx12g"));
+        assertTrue(cmd.contains("-Dorg.bytedeco.javacpp.pathsFirst=true"));
+        assertTrue(cmd.contains("-Dorg.bytedeco.javacpp.nopointergc=true"));
+        assertTrue(cmd.contains("-Dorg.nd4j.gpu.priority=1000"));
+        assertTrue(cmd.contains(ModelWorkflowService.WORKFLOW_MAIN_CLASS));
+
+        PermissionService perms = new PermissionService();
+        perms.setAutoApproveAll(true);
+        ToolContext ctx = new ToolContext("test-session", null, perms, tempDir, null);
+        ObjectNode params = MAPPER.createObjectNode().put("action", "catalog");
+        ToolResult res = tool.execute(params, ctx);
+        assertFalse(res.isError(), res.getOutput());
+        JsonNode parsed = MAPPER.readTree(res.getOutput());
+        assertTrue(parsed.path("ok").asBoolean());
+        assertTrue(parsed.path("workflows").size() >= 9);
+    }
+}

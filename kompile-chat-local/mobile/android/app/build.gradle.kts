@@ -54,6 +54,9 @@ val tensorG3SourceSha256 = providers.gradleProperty("sdxTensorG3SourceSha256")
 val tensorG3ProvenanceSha256 = providers.gradleProperty("sdxTensorG3ProvenanceSha256")
 val sdxAotSdkProvenanceSha256 = providers.gradleProperty("sdxAotSdkProvenanceSha256")
 val sdxArtifactMode = providers.gradleProperty("sdxArtifactMode").orElse("source-build")
+val sdxRefreshSharedLayers = providers.gradleProperty("sdxRefreshSharedLayers")
+    .map { it.toBoolean() }
+    .orElse(true)
 val generatedJniLibsDir = providers.gradleProperty("kompileJniLibsDir")
 // Optional prepared-artifact handoff for SDZ/KProject only. Public Hugging Face
 // GGML/GGUF acquisition is app-owned; libsdx_llm only ingests it into canonical SDZ, which
@@ -215,15 +218,27 @@ fun registerSdxAarNormalization(
     }
 }
 
-val normalizedVulkanAar = registerSdxAarNormalization("vulkan", vulkanAar)
-val normalizedHexagonAar = registerSdxAarNormalization("hexagon", hexagonAar)
+val normalizedVulkanAar = registerSdxAarNormalization(
+    "vulkan",
+    vulkanAar,
+    refreshSharedLayers = sdxRefreshSharedLayers.get()
+)
+val normalizedHexagonAar = registerSdxAarNormalization(
+    "hexagon",
+    hexagonAar,
+    refreshSharedLayers = sdxRefreshSharedLayers.get()
+)
 val normalizedTensorG3Aar = registerSdxAarNormalization(
     "tensor-g3",
     tensorG3Aar,
     tensorG3SourceSha256.orElse("not-applicable"),
     refreshSharedLayers = false
 )
-val normalizedTensorG5Aar = registerSdxAarNormalization("tensor-g5", tensorG5Aar)
+val normalizedTensorG5Aar = registerSdxAarNormalization(
+    "tensor-g5",
+    tensorG5Aar,
+    refreshSharedLayers = sdxRefreshSharedLayers.get()
+)
 
 android {
     namespace = "ai.kompile.chat.local.android"

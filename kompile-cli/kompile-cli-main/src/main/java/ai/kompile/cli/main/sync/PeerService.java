@@ -107,6 +107,7 @@ public final class PeerService {
             case "search" -> search(args);
             case "read" -> readPeer(args);
             case "status", "agents", "send", "judge" -> remote(args);
+            case "host_processes", "host_enforcers", "host_terminal", "host_companions" -> remoteHostControl(args);
             default -> throw new IllegalArgumentException("Unknown peer action: " + action);
         };
     }
@@ -306,6 +307,7 @@ public final class PeerService {
                 allowModels = args.path("allowModels").asBoolean(false),
                 allowSearch = args.path("allowSearch").asBoolean(true),
                 allowLogs = args.path("allowLogs").asBoolean(true),
+                allowHostControl = args.path("allowHostControl").asBoolean(false),
                 broadcast = args.path("broadcast").asBoolean(true);
         int discoveryPort = args.path("discoveryPort").asInt(PeerDiscovery.DEFAULT_UDP_PORT);
         List<String> searchableComponents = searchableComponents(args, components);
@@ -341,6 +343,7 @@ public final class PeerService {
                         .put("allowLogs", allowLogs)
                         .put("allowArtifacts", allowArtifacts)
                         .put("allowModels", allowModels)
+                        .put("allowHostControl", allowHostControl)
                         .put("allowDelete", delete)
                         .put("allowJudge", judge)
                         .put("allowAutoPair", true);
@@ -358,7 +361,7 @@ public final class PeerService {
                         PeerTls.serverContext(identity.resolve("identity.p12"), identity.resolve("password")),
                         tokenSecret,
                         () -> handler(mounts, components, coordination, judge, delete, allowArtifacts,
-                                allowModels, allowSearch, allowLogs, searchableComponents, writeLock, null, null, workDir),
+                                allowModels, allowSearch, allowLogs, allowHostControl, searchableComponents, writeLock, null, null, workDir),
                         discoverySupplier);
             } catch (BindException bindErr) {
                 throw new IOException("Port " + requestedPort + " is already in use (another peer listener or process is already bound to it). Stop the existing process or choose another port.", bindErr);
@@ -403,6 +406,7 @@ public final class PeerService {
                     .put("allowDelete", delete)
                     .put("allowArtifacts", allowArtifacts)
                     .put("allowModels", allowModels)
+                    .put("allowHostControl", allowHostControl)
                     .put("allowSearch", allowSearch)
                     .put("broadcast", broadcast)
                     .put("discoveryPort", discoveryPort)
@@ -436,7 +440,8 @@ public final class PeerService {
                     .put("fingerprint", fp).put("homeId", homeIdentity.homeId())
                     .put("project", workDir.toString()).put("allowJudge", judge)
                     .put("allowDelete", delete)
-                    .put("allowArtifacts", allowArtifacts).put("allowSearch", allowSearch)
+                    .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
+                    .put("allowHostControl", allowHostControl).put("allowSearch", allowSearch)
                     .put("broadcast", broadcast).put("discoveryPort", discoveryPort);
             if (parentPid > 1 && parentPid != selfPid) out.put("parentPid", parentPid);
             if (!logFile.isBlank()) out.put("logFile", logFile);
@@ -827,6 +832,16 @@ public final class PeerService {
             Function<JsonNode, ObjectNode> advisoryJudge,
             PeerModelHandler.ChatExecutor modelExecutor,
             Path fallbackProjectDir) {
+        return handler(mounts, components, coordination, allowJudge, allowDelete, allowArtifacts,
+                allowModels, allowSearch, allowLogs, false, searchableComponents, writeLock, advisoryJudge, modelExecutor, fallbackProjectDir);
+    }
+    static Function<JsonNode, ObjectNode> handler(SyncPaths mounts, List<String> components,
+            CoordinationStateManager coordination, boolean allowJudge, boolean allowDelete, boolean allowArtifacts,
+            boolean allowModels, boolean allowSearch, boolean allowLogs, boolean allowHostControl, List<String> searchableComponents,
+            ReentrantLock writeLock,
+            Function<JsonNode, ObjectNode> advisoryJudge,
+            PeerModelHandler.ChatExecutor modelExecutor,
+            Path fallbackProjectDir) {
         List<String> effectiveSearchable = searchableComponents == null ? components : List.copyOf(searchableComponents);
         ReentrantLock effectiveLock = writeLock != null ? writeLock : new ReentrantLock();
         Path projectDir = coordination != null ? coordination.getProjectRoot() : fallbackProjectDir;
@@ -840,6 +855,7 @@ public final class PeerService {
             private PeerSearchHandler search;
             private PeerModelHandler models;
             private PeerLogHandler logs;
+            private PeerHostControlHandler hostControl;
             @Override public ObjectNode apply(JsonNode request) {
                 int id = request.path("id").asInt();
                 String op = request.path("op").asText();
@@ -868,12 +884,18 @@ public final class PeerService {
                                 mounts.scopeRoot(), projectDir, coordination, allowLogs);
                         return logs.handle(request);
                     }
+                    if (PeerHostControlHandler.isHostControlOp(op)) {
+                        if (hostControl == null) hostControl = new PeerHostControlHandler(
+                                mounts.scopeRoot(), projectDir, coordination, allowHostControl);
+                        return hostControl.handle(request);
+                    }
                     switch (op) {
                         case "status": {
                             var result = SyncProtocol.ok(id).put("protocol", "kompile-peer").put("version", 1)
                                     .put("allowJudge", allowJudge).put("allowDelete", allowDelete)
                                     .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
                                     .put("allowSearch", allowSearch).put("allowLogs", allowLogs)
+                                    .put("allowHostControl", allowHostControl)
                                     .put("hostname", KompileHomeIdentity.localHostname())
                                     .put("mountIdentity", mounts.mountIdentity());
                             try {
@@ -1022,6 +1044,37 @@ public final class PeerService {
             }
         }
         return resp;
+    }
+
+    private ObjectNode remoteHostControl(JsonNode args) throws Exception {
+        String action = required(args, "action");
+        String op = switch (action) {
+            case "host_processes" -> PeerHostControlHandler.OP_HOST_PROCESSES;
+            case "host_enforcers" -> PeerHostControlHandler.OP_HOST_ENFORCERS;
+            case "host_terminal" -> PeerHostControlHandler.OP_HOST_TERMINAL;
+            case "host_companions" -> PeerHostControlHandler.OP_HOST_COMPANIONS;
+            default -> throw new IllegalArgumentException("Unknown host control action: " + action);
+        };
+        String subAction = args.path("subAction").asText("").trim().toLowerCase(Locale.ROOT);
+        if (List.of("kill", "cleanup", "config_set", "set_process", "set_build", "launch", "input", "stop", "remove")
+                .contains(subAction)) {
+            confirm(args);
+        }
+        ObjectNode request = SyncProtocol.request(1, op);
+        if (!subAction.isEmpty()) {
+            request.put("subAction", subAction);
+        }
+        var fields = args.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> entry = fields.next();
+            String key = entry.getKey();
+            if (!List.of("action", "peer", "address", "fingerprint", "tokenFile", "confirmed").contains(key)) {
+                request.set(key, entry.getValue().deepCopy());
+            }
+        }
+        try (PeerConnection connection = connection(args)) {
+            return (ObjectNode) connection.request(request);
+        }
     }
 
     private ObjectNode peerArtifacts(JsonNode args) throws Exception {

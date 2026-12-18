@@ -96,6 +96,7 @@ on:
           - cli
           - cli-harness
           - mobile-harness-android
+          - mobile-apps
           - local-runtime
           - contextual-intelligence
           - coding-tools
@@ -153,6 +154,8 @@ jobs:
       native_variant: ${{ steps.plan.outputs.native_variant }}
       build_desktop_native: ${{ steps.plan.outputs.build_desktop_native }}
       build_mobile_android: ${{ steps.plan.outputs.build_mobile_android }}
+      build_mobile_android_app: ${{ steps.plan.outputs.build_mobile_android_app }}
+      build_mobile_ios_app: ${{ steps.plan.outputs.build_mobile_ios_app }}
       java_distribution: ${{ steps.plan.outputs.java_distribution }}
       java_platforms: ${{ steps.plan.outputs.java_platforms }}
       java_variants: ${{ steps.plan.outputs.java_variants }}
@@ -184,6 +187,8 @@ jobs:
           NATIVE_VARIANT="cli-only"
           BUILD_DESKTOP_NATIVE="false"
           BUILD_MOBILE_ANDROID="false"
+          BUILD_MOBILE_ANDROID_APP="false"
+          BUILD_MOBILE_IOS_APP="false"
           mobile_aot_present() {
             [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_SHA:-}" ] && \
               gh api "repos/${GITHUB_REPOSITORY}/contents/kompile-cli/kompile-cli-mobile-aot/pom.xml?ref=${GITHUB_SHA}" >/dev/null 2>&1
@@ -196,9 +201,10 @@ jobs:
             JAVA_PLATFORMS=linux-arm64,windows-x86_64,macosx-arm64
             BUILD_DESKTOP_NATIVE="true"
             if mobile_aot_present; then
-              BUILD_MOBILE_ANDROID="true"
+              BUILD_MOBILE_ANDROID_APP="true"
+              BUILD_MOBILE_IOS_APP="true"
             else
-              echo "::notice::kompile-cli/kompile-cli-mobile-aot/pom.xml is not present on ${GITHUB_SHA:-unknown}; skipping mobile-harness-aot."
+              echo "::notice::kompile-cli/kompile-cli-mobile-aot/pom.xml is not present on ${GITHUB_SHA:-unknown}; skipping mobile apps and AOT SDKs."
             fi
           else
             VERSION="${INPUT_VERSION}"
@@ -207,6 +213,9 @@ jobs:
             fi
             if [ "${INPUT_DISTRIBUTION}" = "mobile-harness-android" ]; then
               BUILD_MOBILE_ANDROID="true"
+            elif [ "${INPUT_DISTRIBUTION}" = "mobile-apps" ]; then
+              BUILD_MOBILE_ANDROID_APP="true"
+              BUILD_MOBILE_IOS_APP="true"
             else
               if [ "${INPUT_EXECUTION}" = "native" ] || [ "${INPUT_EXECUTION}" = "both" ]; then
                 BUILD_DESKTOP_NATIVE="true"
@@ -281,6 +290,8 @@ jobs:
             echo "native_variant=${NATIVE_VARIANT}"
             echo "build_desktop_native=${BUILD_DESKTOP_NATIVE}"
             echo "build_mobile_android=${BUILD_MOBILE_ANDROID}"
+            echo "build_mobile_android_app=${BUILD_MOBILE_ANDROID_APP}"
+            echo "build_mobile_ios_app=${BUILD_MOBILE_IOS_APP}"
             echo "java_distribution=${JAVA_DISTRIBUTION}"
             echo "java_platforms=${JAVA_PLATFORMS}"
             echo "java_variants=${JAVA_VARIANTS}"
@@ -327,6 +338,35 @@ jobs:
     uses: ./.github/workflows/build-mobile-harness-aot.yml
     with:
       version: ${{ needs.plan.outputs.version }}
+
+  mobile-android-app:
+    name: kompile-chat-local Android (full AOT)
+    needs: plan
+    if: needs.plan.outputs.build_mobile_android_app == 'true'
+    uses: ./.github/workflows/build-kompile-chat-local-android.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      flavors: 'vulkan'
+      buildType: 'debug'
+      embedMobileHarnessAot: true
+      embedGraphReasoningAot: true
+      uploadTestReports: false
+    secrets: inherit
+
+  mobile-ios-app:
+    name: kompile-chat-local iOS (full AOT)
+    needs: plan
+    if: needs.plan.outputs.build_mobile_ios_app == 'true'
+    uses: ./.github/workflows/build-kompile-chat-local-ios.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      targetProfile: 'ios-arm64-metal'
+      configuration: 'Release'
+      buildDeviceArchive: true
+      embedMobileHarnessAot: true
+      embedGraphReasoningAot: true
+      uploadTestReports: false
+    secrets: inherit
 
   build:
     name: build ${{ needs.plan.outputs.native_variant }} (${{ matrix.os_id }}-${{ matrix.arch }})
@@ -964,7 +1004,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist, mobile-harness-aot]
+    needs: [plan, java-distributions, build, full-dist-linux, smoke-full-dist, mobile-harness-aot, mobile-android-app, mobile-ios-app]
     runs-on: ${{ vars.KOMPILE_RELEASE_RUNNER || 'ubuntu-22.04' }}
     if: >-
       always() &&
@@ -1044,7 +1084,7 @@ jobs:
             echo "ERROR: no checksummed release archives were built." >&2
             exit 1
           fi
-          for ARCHIVE in *.zip *.tar.gz; do
+          for ARCHIVE in *.zip *.tar.gz *.apk *.ipa; do
             if [ ! -f "${ARCHIVE}.sha256" ]; then
               echo "ERROR: ${ARCHIVE} has no ${ARCHIVE}.sha256" >&2
               exit 1

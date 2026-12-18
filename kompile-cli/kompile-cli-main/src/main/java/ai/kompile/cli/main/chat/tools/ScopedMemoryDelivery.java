@@ -29,6 +29,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Action-time (just-in-time) delivery of path- and command-scoped typed memories.
@@ -44,12 +50,54 @@ public final class ScopedMemoryDelivery {
     private static final int MAX_MEMORIES_PER_CALL = 3;
     private static final int MAX_BODY_PREVIEW_CHARS = 380;
     private static final int MAX_TOTAL_CHARS = 1_400;
+    private static final int MAX_CACHED_SCOPES = 64;
+    private static final long CACHE_TTL_NANOS = TimeUnit.SECONDS.toNanos(60);
 
     private static final Set<String> FILE_TOOLS = Set.of(
             "read", "read_batch", "edit", "edit_batch", "edit_patch", "write", "patch");
     private static final Set<String> COMMAND_TOOLS = Set.of("build", "bash", "process");
 
+    private record ScopeStamp(long dirMtimeMillis, long memoryMdMtimeMillis) {}
+
+    private record CachedScope(ScopeStamp stamp, long loadedAtNanos, List<MemorySearchIndex.ScopedEntry> entries) {}
+
+    private static final ConcurrentHashMap<Path, CachedScope> SCOPE_CACHE = new ConcurrentHashMap<>();
+    private static final AtomicInteger CACHE_LOAD_COUNT = new AtomicInteger();
+
+    /** Bounded daemon thread for best-effort surfaced telemetry so tool calls never block on SQLite writes. */
+    private static final ExecutorService SURFACED_EXECUTOR = new ThreadPoolExecutor(
+            1, 1, 60L, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(256),
+            r -> {
+                Thread t = new Thread(r, "kompile-scoped-memory-telemetry");
+                t.setDaemon(true);
+                return t;
+            },
+            new ThreadPoolExecutor.DiscardPolicy());
+
+    static {
+        ((ThreadPoolExecutor) SURFACED_EXECUTOR).allowCoreThreadTimeOut(true);
+    }
+
     private ScopedMemoryDelivery() { }
+
+    /** Invalidates the cached scoped-trigger snapshot for {@code memDir} (or all scopes if null). */
+    public static void invalidateCache(Path memDir) {
+        if (memDir == null) {
+            SCOPE_CACHE.clear();
+            return;
+        }
+        SCOPE_CACHE.remove(memDir.toAbsolutePath().normalize());
+    }
+
+    static int cacheLoadCountForTest() {
+        return CACHE_LOAD_COUNT.get();
+    }
+
+    static void clearCacheForTest() {
+        SCOPE_CACHE.clear();
+        CACHE_LOAD_COUNT.set(0);
+    }
 
     /**
      * Appends matching scoped memories (not yet delivered in this session) to a successful
@@ -91,40 +139,131 @@ public final class ScopedMemoryDelivery {
         if (Files.isDirectory(globalDir) && !globalDir.equals(projectDir)) scopes.add(Map.entry("global", globalDir));
         if (scopes.isEmpty()) return List.of();
 
+        List<String> normalizedPaths = new ArrayList<>(targetPaths.size());
+        for (String path : targetPaths) {
+            if (path != null && !path.isBlank()) {
+                normalizedPaths.add(MemorySearchIndex.normalizeRelativePath(path));
+            }
+        }
+        String normalizedCmd = command == null ? "" : command.trim().toLowerCase(Locale.ROOT);
+        String commandHead = normalizedCmd.isEmpty() ? "" : MemorySearchIndex.extractCommandHead(normalizedCmd);
+
         Map<String, ScopedMatch> selected = new LinkedHashMap<>();
         for (Map.Entry<String, Path> entry : scopes) {
             if (selected.size() >= MAX_MEMORIES_PER_CALL) break;
             String scope = entry.getKey();
             Path dir = entry.getValue();
+            List<MemorySearchIndex.ScopedEntry> scopedEntries = loadScopedEntriesCached(dir);
+            if (scopedEntries.isEmpty()) continue;
+
             List<String> surfacedFiles = new ArrayList<>();
-            try (MemorySearchIndex index = new MemorySearchIndex(dir)) {
-                index.open();
-                if (!index.hasScopedTriggers()) continue;
-                List<Map<String, Object>> candidates = new ArrayList<>();
-                for (String path : targetPaths) {
-                    candidates.addAll(index.matchByPath(path, MAX_MEMORIES_PER_CALL));
+            List<Map<String, Object>> candidates = new ArrayList<>();
+            for (String normalizedPath : normalizedPaths) {
+                int matchedForPath = 0;
+                for (MemorySearchIndex.ScopedEntry item : scopedEntries) {
+                    if (item.paths().isEmpty()) continue;
+                    for (String pattern : item.paths()) {
+                        if (MemorySearchIndex.matchesGlob(pattern, normalizedPath)) {
+                            candidates.add(toMatchRow(item, "path:" + pattern));
+                            matchedForPath++;
+                            break;
+                        }
+                    }
+                    if (matchedForPath >= MAX_MEMORIES_PER_CALL) break;
                 }
-                if (!command.isEmpty()) {
-                    candidates.addAll(index.matchByCommand(command, MAX_MEMORIES_PER_CALL));
+            }
+            if (!normalizedCmd.isEmpty()) {
+                int matchedForCmd = 0;
+                for (MemorySearchIndex.ScopedEntry item : scopedEntries) {
+                    if (item.commands().isEmpty()) continue;
+                    for (String pattern : item.commands()) {
+                        if (MemorySearchIndex.matchesCommand(pattern, normalizedCmd, commandHead)) {
+                            candidates.add(toMatchRow(item, "command:" + pattern));
+                            matchedForCmd++;
+                            break;
+                        }
+                    }
+                    if (matchedForCmd >= MAX_MEMORIES_PER_CALL) break;
                 }
-                for (Map<String, Object> row : candidates) {
-                    if (selected.size() >= MAX_MEMORIES_PER_CALL) break;
-                    String file = String.valueOf(row.getOrDefault("file", ""));
-                    if (file.isEmpty()) continue;
-                    String sessionKey = scope + "/" + file;
-                    if (selected.containsKey(file)) continue;
-                    if (!context.markScopedMemoryDelivered(sessionKey)) continue;
-                    selected.put(file, new ScopedMatch(scope, row));
-                    surfacedFiles.add(file);
-                }
-                if (!surfacedFiles.isEmpty()) {
-                    index.recordSurfaced(surfacedFiles);
-                }
-            } catch (SQLException | IOException ignored) {
-                // Best-effort — never break tool execution on memory index issues.
+            }
+            for (Map<String, Object> row : candidates) {
+                if (selected.size() >= MAX_MEMORIES_PER_CALL) break;
+                String file = String.valueOf(row.getOrDefault("file", ""));
+                if (file.isEmpty()) continue;
+                String sessionKey = scope + "/" + file;
+                if (selected.containsKey(file)) continue;
+                if (!context.markScopedMemoryDelivered(sessionKey)) continue;
+                selected.put(file, new ScopedMatch(scope, row));
+                surfacedFiles.add(file);
+            }
+            if (!surfacedFiles.isEmpty()) {
+                recordSurfacedAsync(dir, surfacedFiles);
             }
         }
         return new ArrayList<>(selected.values());
+    }
+
+    private static List<MemorySearchIndex.ScopedEntry> loadScopedEntriesCached(Path dir) {
+        Path normalizedDir = dir.toAbsolutePath().normalize();
+        ScopeStamp stamp = readStamp(normalizedDir);
+        long now = System.nanoTime();
+        CachedScope cached = SCOPE_CACHE.get(normalizedDir);
+        if (cached != null && cached.stamp().equals(stamp) && (now - cached.loadedAtNanos()) < CACHE_TTL_NANOS) {
+            return cached.entries();
+        }
+        List<MemorySearchIndex.ScopedEntry> loaded;
+        try (MemorySearchIndex index = new MemorySearchIndex(normalizedDir)) {
+            index.open();
+            CACHE_LOAD_COUNT.incrementAndGet();
+            loaded = index.loadScopedEntries();
+        } catch (SQLException | IOException ignored) {
+            // Best-effort — never break tool execution on memory index issues.
+            return cached != null ? cached.entries() : List.of();
+        }
+        // Read the directory mtime AFTER closing SQLite so WAL/SHM cleanup on connection close
+        // does not immediately invalidate the stamp on the very next tool call.
+        ScopeStamp postStamp = readStamp(normalizedDir);
+        if (SCOPE_CACHE.size() >= MAX_CACHED_SCOPES && !SCOPE_CACHE.containsKey(normalizedDir)) {
+            SCOPE_CACHE.clear();
+        }
+        SCOPE_CACHE.put(normalizedDir, new CachedScope(postStamp, System.nanoTime(), loaded));
+        return loaded;
+    }
+
+    private static ScopeStamp readStamp(Path dir) {
+        return new ScopeStamp(lastModifiedMillis(dir), lastModifiedMillis(dir.resolve("MEMORY.md")));
+    }
+
+    private static long lastModifiedMillis(Path path) {
+        try {
+            return Files.exists(path) ? Files.getLastModifiedTime(path).toMillis() : -1L;
+        } catch (IOException ignored) {
+            return -1L;
+        }
+    }
+
+    private static Map<String, Object> toMatchRow(MemorySearchIndex.ScopedEntry item, String matchedTrigger) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("file", item.file());
+        row.put("name", item.name());
+        row.put("type", item.type());
+        row.put("description", item.description());
+        row.put("body", item.body());
+        row.put("matched_trigger", matchedTrigger);
+        return row;
+    }
+
+    private static void recordSurfacedAsync(Path dir, List<String> surfacedFiles) {
+        List<String> copy = List.copyOf(surfacedFiles);
+        Path normalizedDir = dir.toAbsolutePath().normalize();
+        SURFACED_EXECUTOR.execute(() -> {
+            try (MemorySearchIndex index = new MemorySearchIndex(normalizedDir)) {
+                index.openWithoutSync();
+                index.recordSurfaced(copy);
+            } catch (SQLException | IOException ignored) {
+                // Best-effort telemetry — never affect tool execution.
+            }
+        });
     }
 
     private static String renderBlock(List<ScopedMatch> matches) {

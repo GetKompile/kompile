@@ -77,8 +77,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -115,6 +117,23 @@ final class LocalGraphReasoningBridge {
             new PslProgram.GroundingLimits(2_000, 10_000, 100_000, 200_000);
     private static final double HARD_TOLERANCE = 1e-4;
     private static final int MAX_KB_RELATIONS = 25_000;
+    private static final int MAX_PATH_EXPANSIONS = 2_000;
+    private static final Set<String> STRUCTURAL_CONTAINER_RELATIONS = Set.of(
+            "containsentity", "containsdocument", "haschunk", "hasknowledgebase",
+            "mentionedin", "hasdocument", "belongstocommunity", "hasfile");
+    private static final Set<String> STRUCTURAL_CONTAINER_ENTITY_TYPES = Set.of(
+            "DOCUMENT", "CHUNK", "KNOWLEDGE_BASE", "KOMPILE_PROJECT");
+
+    record SemanticPath(
+            int hops,
+            double minConfidence,
+            List<String> formattedAtoms,
+            String pathSummary) {
+    }
+
+    private record PathStep(GraphRelation edge, boolean forward) { }
+
+    private record PathState(String nodeId, List<PathStep> steps, Set<String> visited) { }
 
     private LocalGraphReasoningBridge() { }
 
@@ -1231,5 +1250,209 @@ final class LocalGraphReasoningBridge {
 
     private static String fmt(double v) {
         return String.format(Locale.ROOT, "%.3f", v);
+    }
+
+    /**
+     * Find shortest authoritative multi-hop semantic relational paths connecting {@code sourceId}
+     * to {@code targetId} (bounded by {@code maxHops}), excluding structural container edges/nodes,
+     * heuristic code calls, negated edges, and same-predicate opposite-direction V-pivots
+     * ({@code X --R--> Z <--R-- Y}) that would conflate co-members/siblings.
+     */
+    static List<SemanticPath> findSemanticRelationalPaths(
+            UnifiedGraph graph,
+            String sourceId,
+            String targetId,
+            double minConfidence,
+            int maxHops,
+            int maxPaths) {
+        if (graph == null || sourceId == null || targetId == null || sourceId.equals(targetId)) {
+            return List.of();
+        }
+        int hopLimit = Math.max(1, Math.min(4, maxHops));
+        int pathLimit = Math.max(1, Math.min(5, maxPaths));
+        double threshold = Math.max(0.0, minConfidence);
+
+        List<SemanticPath> found = new ArrayList<>();
+        Set<String> seenSignatures = new LinkedHashSet<>();
+        Deque<PathState> queue = new ArrayDeque<>();
+        queue.addLast(new PathState(sourceId, List.of(), Set.of(sourceId)));
+
+        int shortestDepth = Integer.MAX_VALUE;
+        int expansions = 0;
+
+        while (!queue.isEmpty() && expansions < MAX_PATH_EXPANSIONS && found.size() < pathLimit) {
+            PathState current = queue.removeFirst();
+            int depth = current.steps().size();
+            if (depth > shortestDepth || depth >= hopLimit) {
+                continue;
+            }
+            expansions++;
+
+            List<GraphRelation> incident = graph.relationsOf(current.nodeId()).stream()
+                    .sorted(Comparator.comparing(GraphRelation::id))
+                    .toList();
+            for (GraphRelation rel : incident) {
+                if (!isAuthoritativeSemanticRelation(rel, threshold)) {
+                    continue;
+                }
+                boolean forward;
+                String nextId;
+                if (current.nodeId().equals(rel.sourceId())) {
+                    forward = true;
+                    nextId = rel.targetId();
+                } else if (current.nodeId().equals(rel.targetId())) {
+                    forward = false;
+                    nextId = rel.sourceId();
+                } else {
+                    continue;
+                }
+                if (nextId == null || nextId.equals(current.nodeId()) || current.visited().contains(nextId)) {
+                    continue;
+                }
+                if (!nextId.equals(targetId) && isContainerEntity(graph, nextId)) {
+                    continue;
+                }
+                // Guard against same-predicate V-pivots (X --R--> Z <--R-- Y or X <--R-- Z --R--> Y)
+                if (!current.steps().isEmpty()) {
+                    PathStep prev = current.steps().get(current.steps().size() - 1);
+                    if (PredicateNames.key(prev.edge().type()).equals(PredicateNames.key(rel.type()))
+                            && prev.forward() != forward) {
+                        continue;
+                    }
+                }
+
+                List<PathStep> nextSteps = new ArrayList<>(depth + 1);
+                nextSteps.addAll(current.steps());
+                nextSteps.add(new PathStep(rel, forward));
+
+                if (nextId.equals(targetId)) {
+                    int hops = nextSteps.size();
+                    if (hops > shortestDepth) {
+                        continue;
+                    }
+                    shortestDepth = hops;
+                    List<String> atoms = nextSteps.stream()
+                            .map(s -> formatReadableAtom(graph, s.edge()))
+                            .toList();
+                    String sig = String.join(" | ", atoms);
+                    if (seenSignatures.add(sig)) {
+                        double minConf = nextSteps.stream()
+                                .mapToDouble(s -> clamp01(s.edge().confidence()))
+                                .min().orElse(0.0);
+                        StringBuilder summary = new StringBuilder();
+                        for (int i = 0; i < nextSteps.size(); i++) {
+                            if (i > 0) {
+                                summary.append(nextSteps.get(i).forward() ? " -> " : " <- ");
+                            }
+                            summary.append(atoms.get(i));
+                        }
+                        found.add(new SemanticPath(hops, minConf, atoms, summary.toString()));
+                        if (found.size() >= pathLimit) {
+                            break;
+                        }
+                    }
+                } else if (depth + 1 < hopLimit && depth + 1 < shortestDepth) {
+                    Set<String> nextVisited = new LinkedHashSet<>(current.visited());
+                    nextVisited.add(nextId);
+                    queue.addLast(new PathState(nextId, nextSteps, nextVisited));
+                }
+            }
+        }
+        return found;
+    }
+
+    /**
+     * Find authoritative outgoing relations from {@code subjectId} matching the normalized
+     * {@code predicate} (e.g. surfacing {@code HEADQUARTERED_IN(Acme, NYC)} when verifying
+     * {@code headquarteredIn(Acme, London)}).
+     */
+    static List<String> findObservedSubjectFacts(
+            UnifiedGraph graph,
+            String subjectId,
+            String predicate,
+            double minConfidence,
+            int limit) {
+        if (graph == null || subjectId == null || predicate == null || predicate.isBlank()) {
+            return List.of();
+        }
+        String targetKey = PredicateNames.key(predicate);
+        if (targetKey.isEmpty() || STRUCTURAL_CONTAINER_RELATIONS.contains(targetKey)) {
+            return List.of();
+        }
+        double threshold = Math.max(0.0, minConfidence);
+        return graph.outgoing(subjectId).stream()
+                .filter(rel -> isAuthoritativeSemanticRelation(rel, threshold))
+                .filter(rel -> PredicateNames.key(rel.type()).equals(targetKey))
+                .sorted(Comparator.comparingDouble(GraphRelation::confidence).reversed()
+                        .thenComparing(GraphRelation::id))
+                .map(rel -> formatReadableAtom(graph, rel))
+                .distinct()
+                .limit(Math.max(1, limit))
+                .toList();
+    }
+
+    static String formatReadableAtom(UnifiedGraph graph, GraphRelation rel) {
+        return rel.type() + "(" + displayEntityLabel(graph, rel.sourceId())
+                + ", " + displayEntityLabel(graph, rel.targetId()) + ")";
+    }
+
+    static String displayEntityLabel(UnifiedGraph graph, String entityId) {
+        if (entityId == null) return "";
+        GraphEntity entity = graph.entity(entityId).orElse(null);
+        if (entity != null && entity.label() != null && !entity.label().isBlank()) {
+            return entity.label().trim();
+        }
+        return entityId;
+    }
+
+    private static final Set<String> ORG_ENTITY_SUFFIXES = Set.of(
+            "corporation", "corp", "incorporated", "inc", "limited", "ltd",
+            "llc", "llp", "group", "holdings", "company", "co", "gmbh", "plc", "ag");
+
+    static String normalizeEntityIdentifier(String value) {
+        if (value == null) return "";
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (Character.isLetterOrDigit(c)) {
+                sb.append(Character.toLowerCase(c));
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Strip trailing generic legal/organizational suffixes (e.g. "Acme Corporation" -> "acme",
+     * "Helios Group" -> "helios") for unique fallback entity resolution on open-schema crawled graphs.
+     */
+    static String normalizeEntityStem(String value) {
+        if (value == null || value.isBlank()) return "";
+        String[] rawTokens = value.trim().split("[^A-Za-z0-9]+");
+        List<String> tokens = new ArrayList<>();
+        for (String t : rawTokens) {
+            if (!t.isBlank()) {
+                tokens.add(t.toLowerCase(Locale.ROOT));
+            }
+        }
+        while (tokens.size() > 1 && ORG_ENTITY_SUFFIXES.contains(tokens.get(tokens.size() - 1))) {
+            tokens.remove(tokens.size() - 1);
+        }
+        return String.join("", tokens);
+    }
+
+    private static boolean isAuthoritativeSemanticRelation(GraphRelation rel, double minConfidence) {
+        if (rel == null || rel.type() == null || rel.type().isBlank()) return false;
+        if (isHeuristicCodeCall(rel)) return false;
+        if (!Double.isFinite(rel.confidence()) || rel.confidence() < minConfidence) return false;
+        String upper = rel.type().trim().toUpperCase(Locale.ROOT);
+        if (upper.startsWith("NOT_")) return false;
+        String key = PredicateNames.key(rel.type());
+        return !STRUCTURAL_CONTAINER_RELATIONS.contains(key);
+    }
+
+    private static boolean isContainerEntity(UnifiedGraph graph, String entityId) {
+        GraphEntity entity = graph.entity(entityId).orElse(null);
+        if (entity == null || entity.type() == null) return false;
+        return STRUCTURAL_CONTAINER_ENTITY_TYPES.contains(entity.type().trim().toUpperCase(Locale.ROOT));
     }
 }

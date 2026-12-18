@@ -89,8 +89,96 @@ public record ServingSubprocessArgs(
         Integer prefixCacheBlockSize,
 
         // Optional positive byte ceilings in logical visible-device order; null preserves limits.
-        List<Long> deviceMemoryLimitsBytes
+        List<Long> deviceMemoryLimitsBytes,
+
+        // Multi-stream continuous batching, paged KV, fail-closed memory admission, pipelined decode,
+        // and real-time serving controls (bounded queue, N-gram speculation, KV preemption/host-swap, persistent prefix).
+        Integer maxStreams,
+        Integer pagedKvBlockSize,
+        Boolean failClosedMemoryAdmission,
+        Integer decodePipelineDepth,
+        Boolean pagedKvAttention,
+        Integer maxQueueDepth,
+        Boolean enableNgramSpeculation,
+        Boolean enableKvPreemption,
+        Boolean enableKvHostSwap,
+        Boolean enablePersistentPrefixCache,
+        String kvCacheQuantFormat,
+        String activeKvQuantFormat,
+        Boolean enableAsyncDetokenization,
+        Boolean enableRuntimeLoraHooks
 ) {
+    /** Backward-compatible 41-arg constructor defaulting the 9 real-time serving controls to null (auto). */
+    public ServingSubprocessArgs(
+            int port, String host, String stagingUrl,
+            String modelId, String modelPath, String tokenizerPath, String nd4jConfigJson,
+            int memoryThresholdPercent, int memoryCriticalPercent, int memoryKillThresholdPercent,
+            long memoryCheckIntervalMs,
+            int gpuMemoryThresholdPercent, int gpuMemoryCriticalPercent, int gpuMemoryKillThresholdPercent,
+            int gpuSoftLimitPercent,
+            int offHeapThresholdPercent, int offHeapCriticalPercent, int offHeapKillThresholdPercent,
+            int maxNewTokens, Double temperature, Integer topK,
+            Boolean dspEnabled, Boolean optimizerEnabled, Boolean optimizerFp16,
+            String chatTemplate, String kvCacheType, Integer maxKvCacheLength,
+            Integer maxPrefillLength, Integer prefillChunkSize, Boolean autoSizeRuntimeEnvelope,
+            Boolean continuationEnabled, Integer continuationChunkTokens,
+            Boolean prefixCacheEnabled, Long prefixCacheMaxBytes, Integer prefixCacheBlockSize,
+            List<Long> deviceMemoryLimitsBytes,
+            Integer maxStreams, Integer pagedKvBlockSize, Boolean failClosedMemoryAdmission,
+            Integer decodePipelineDepth, Boolean pagedKvAttention) {
+        this(port, host, stagingUrl, modelId, modelPath, tokenizerPath, nd4jConfigJson,
+                memoryThresholdPercent, memoryCriticalPercent, memoryKillThresholdPercent, memoryCheckIntervalMs,
+                gpuMemoryThresholdPercent, gpuMemoryCriticalPercent, gpuMemoryKillThresholdPercent, gpuSoftLimitPercent,
+                offHeapThresholdPercent, offHeapCriticalPercent, offHeapKillThresholdPercent,
+                maxNewTokens, temperature, topK,
+                dspEnabled, optimizerEnabled, optimizerFp16,
+                chatTemplate, kvCacheType, maxKvCacheLength,
+                maxPrefillLength, prefillChunkSize, autoSizeRuntimeEnvelope,
+                continuationEnabled, continuationChunkTokens,
+                prefixCacheEnabled, prefixCacheMaxBytes, prefixCacheBlockSize,
+                deviceMemoryLimitsBytes,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth, pagedKvAttention,
+                null, null, null, null, null,
+                null, null, null, null);
+    }
+
+    /** Backward-compatible 46-arg constructor defaulting the 4 Tier 2/3/4 controls to null (auto). */
+    public ServingSubprocessArgs(
+            int port, String host, String stagingUrl,
+            String modelId, String modelPath, String tokenizerPath, String nd4jConfigJson,
+            int memoryThresholdPercent, int memoryCriticalPercent, int memoryKillThresholdPercent,
+            long memoryCheckIntervalMs,
+            int gpuMemoryThresholdPercent, int gpuMemoryCriticalPercent, int gpuMemoryKillThresholdPercent,
+            int gpuSoftLimitPercent,
+            int offHeapThresholdPercent, int offHeapCriticalPercent, int offHeapKillThresholdPercent,
+            int maxNewTokens, Double temperature, Integer topK,
+            Boolean dspEnabled, Boolean optimizerEnabled, Boolean optimizerFp16,
+            String chatTemplate, String kvCacheType, Integer maxKvCacheLength,
+            Integer maxPrefillLength, Integer prefillChunkSize, Boolean autoSizeRuntimeEnvelope,
+            Boolean continuationEnabled, Integer continuationChunkTokens,
+            Boolean prefixCacheEnabled, Long prefixCacheMaxBytes, Integer prefixCacheBlockSize,
+            List<Long> deviceMemoryLimitsBytes,
+            Integer maxStreams, Integer pagedKvBlockSize, Boolean failClosedMemoryAdmission,
+            Integer decodePipelineDepth, Boolean pagedKvAttention,
+            Integer maxQueueDepth, Boolean enableNgramSpeculation, Boolean enableKvPreemption,
+            Boolean enableKvHostSwap, Boolean enablePersistentPrefixCache) {
+        this(port, host, stagingUrl, modelId, modelPath, tokenizerPath, nd4jConfigJson,
+                memoryThresholdPercent, memoryCriticalPercent, memoryKillThresholdPercent, memoryCheckIntervalMs,
+                gpuMemoryThresholdPercent, gpuMemoryCriticalPercent, gpuMemoryKillThresholdPercent, gpuSoftLimitPercent,
+                offHeapThresholdPercent, offHeapCriticalPercent, offHeapKillThresholdPercent,
+                maxNewTokens, temperature, topK,
+                dspEnabled, optimizerEnabled, optimizerFp16,
+                chatTemplate, kvCacheType, maxKvCacheLength,
+                maxPrefillLength, prefillChunkSize, autoSizeRuntimeEnvelope,
+                continuationEnabled, continuationChunkTokens,
+                prefixCacheEnabled, prefixCacheMaxBytes, prefixCacheBlockSize,
+                deviceMemoryLimitsBytes,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth, pagedKvAttention,
+                maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
+                enablePersistentPrefixCache,
+                null, null, null, null);
+    }
+
     public ServingSubprocessArgs {
         if (deviceMemoryLimitsBytes != null) {
             if (deviceMemoryLimitsBytes.isEmpty()
@@ -98,6 +186,18 @@ public record ServingSubprocessArgs(
                 throw new IllegalArgumentException("deviceMemoryLimitsBytes must contain positive byte limits");
             }
             deviceMemoryLimitsBytes = List.copyOf(deviceMemoryLimitsBytes);
+        }
+        if (maxStreams != null && maxStreams <= 0) {
+            throw new IllegalArgumentException("maxStreams must be positive, got " + maxStreams);
+        }
+        if (pagedKvBlockSize != null && pagedKvBlockSize <= 0) {
+            throw new IllegalArgumentException("pagedKvBlockSize must be positive, got " + pagedKvBlockSize);
+        }
+        if (decodePipelineDepth != null && decodePipelineDepth <= 0) {
+            throw new IllegalArgumentException("decodePipelineDepth must be positive, got " + decodePipelineDepth);
+        }
+        if (maxQueueDepth != null && maxQueueDepth < 0) {
+            throw new IllegalArgumentException("maxQueueDepth must be >= 0, got " + maxQueueDepth);
         }
     }
 
@@ -144,7 +244,8 @@ public record ServingSubprocessArgs(
                 256, null, null,
                 null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null
+                null, null, null, null,
+                null, null, null, null, null
         );
     }
 }

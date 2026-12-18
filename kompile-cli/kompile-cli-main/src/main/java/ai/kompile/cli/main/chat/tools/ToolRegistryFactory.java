@@ -250,6 +250,9 @@ public class ToolRegistryFactory {
         registry.register(new CostTool(objectMapper));
         registry.register(new ProviderAccountsTool(objectMapper));
         registry.register(new ModelLibraryTool(objectMapper));
+        registry.register(highMemoryGuard == null
+                ? new ModelWorkflowTool(objectMapper)
+                : highMemoryGuard.wrap(new ModelWorkflowTool(objectMapper)));
         registry.register(new ToolCallCatalogTool());
         // Crawls and graphs are read from where the crawl and knowledge-graph tools read them.
         registry.register(new InsightsTool(crawlBaseUrl, baseUrl));

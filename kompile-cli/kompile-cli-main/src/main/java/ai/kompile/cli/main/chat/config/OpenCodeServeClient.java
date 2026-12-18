@@ -12,6 +12,7 @@ import ai.kompile.cli.main.chat.PassthroughStreamParser;
 import ai.kompile.cli.main.chat.ChatSessionContext;
 import ai.kompile.cli.main.chat.agent.SubagentContainment;
 import ai.kompile.cli.main.chat.agent.SubagentDelegationGuard;
+import ai.kompile.cli.common.agent.acp.AcpProtocol;
 import ai.kompile.cli.main.chat.mcp.McpDiagnostics;
 import ai.kompile.cli.main.chat.mcp.McpToolInjection;
 import ai.kompile.cli.main.chat.tools.BackgroundProcessManager;
@@ -191,6 +192,12 @@ final class OpenCodeServeClient implements AutoCloseable {
     private boolean closed;
     /** Kompile MCP launch config this client's server was booted with; removed on close. */
     private Path injectedTools;
+    /** Session-scoped external MCP servers (e.g. from ACP session/new) merged into OpenCode launch config. */
+    private volatile List<AcpProtocol.McpServerConfig> additionalMcpServers = List.of();
+
+    void setAdditionalMcpServers(List<AcpProtocol.McpServerConfig> servers) {
+        this.additionalMcpServers = servers == null ? List.of() : List.copyOf(servers);
+    }
     /** The chat's process panel; its session parents the Kompile MCP server the server starts. */
     private volatile BackgroundProcessManager processPanel;
     /** KOMPILE_SUBAGENT_DEPTH of the agent this client serves; 0 for a top-level chat. */
@@ -1529,7 +1536,8 @@ final class OpenCodeServeClient implements AutoCloseable {
     private void injectKompileTools(ProcessBuilder builder) {
         releaseInjectedTools();
         try {
-            Path tools = McpToolInjection.injectTools(workingDirectory, "opencode", null, Map.of());
+            Path tools = McpToolInjection.injectTools(
+                    workingDirectory, "opencode", null, Map.of(), additionalMcpServers);
             if (tools == null) {
                 McpDiagnostics.log("[MCP] Warning: no Kompile CLI launcher resolved; "
                         + "the OpenCode server boots without Kompile tools");

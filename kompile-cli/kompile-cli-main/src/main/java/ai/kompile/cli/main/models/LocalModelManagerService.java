@@ -27,11 +27,13 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -48,6 +50,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
@@ -211,9 +216,12 @@ public final class LocalModelManagerService {
 
         Map<String, ObjectNode> byIdLower = new LinkedHashMap<>();
 
-        // 1. HuggingFace pipeline cache (~/.cache/kompile/models/pipelines)
-        Path pipelinesDir = defaultPipelinesCacheDir();
-        if (Files.isDirectory(pipelinesDir)) {
+        // 1. HuggingFace pipeline caches (~/.cache/kompile/models/pipelines and ~/.kompile/models/pipelines)
+        Set<Path> pipelineRoots = pipelineCacheDirs(normHome);
+        for (Path pipelinesDir : pipelineRoots) {
+            if (!Files.isDirectory(pipelinesDir)) {
+                continue;
+            }
             try (Stream<Path> stream = Files.list(pipelinesDir)) {
                 stream.filter(Files::isDirectory)
                         .sorted(Comparator.comparing(p -> p.getFileName().toString()))
@@ -230,13 +238,27 @@ public final class LocalModelManagerService {
             }
         }
 
-        // 2. Local model directories (~/.kompile/models and <installRoot>/models)
+        // 1b. User local model catalog (~/.kompile/models/<id> with training-artifact.json / catalog.json)
+        Set<Path> catalogDirs = new LinkedHashSet<>();
+        for (LocalModelCatalog.Entry entry : LocalModelCatalog.list(normHome)) {
+            Path entryPath = Path.of(entry.path()).toAbsolutePath().normalize();
+            catalogDirs.add(entryPath);
+            String key = entry.id().toLowerCase(Locale.ROOT);
+            byIdLower.put(key, LocalModelCatalog.toJsonNode(entry));
+        }
+
+        // 2. Local model directories (~/.kompile/models and <installRoot>/models), excluding
+        //    the HuggingFace pipelines/ subtree and catalog dirs already indexed above.
         for (Path modelsDir : List.of(normHome.resolve("models"), normInstall.resolve("models"))) {
             if (!Files.isDirectory(modelsDir)) {
                 continue;
             }
-            try (Stream<Path> stream = Files.walk(modelsDir, 2)) {
-                stream.filter(p -> !p.equals(modelsDir))
+            Path normModelsDir = modelsDir.toAbsolutePath().normalize();
+            Path nestedPipelines = normModelsDir.resolve("pipelines");
+            try (Stream<Path> stream = Files.walk(normModelsDir, 2)) {
+                stream.filter(p -> !p.equals(normModelsDir))
+                        .filter(p -> !p.startsWith(nestedPipelines))
+                        .filter(p -> catalogDirs.stream().noneMatch(p::startsWith))
                         .filter(p -> isModelArtifactFile(p) || (Files.isDirectory(p) && hasModelPayload(p)))
                         .sorted(Comparator.comparing(Path::toString))
                         .forEach(p -> {
@@ -349,12 +371,66 @@ public final class LocalModelManagerService {
         return HuggingFaceModelSearch.search(query, ggufOnly, limit, token, cached);
     }
 
+    /**
+     * Inspects a HuggingFace repository and returns its downloadable candidates
+     * (quantizations, formats, exact byte sizes, shard counts, and asset lists).
+     */
+    public static ObjectNode inspectHuggingFaceRepo(Path kompileHome,
+                                                    Path installRoot,
+                                                    String reference,
+                                                    String revision) throws IOException, InterruptedException {
+        if (reference == null || reference.isBlank()) {
+            throw new IllegalArgumentException("HuggingFace repository id is required (e.g. unsloth/Qwen3.8-Flash-Next-GGUF).");
+        }
+        String effectiveRef = reference.strip();
+        if (revision != null && !revision.isBlank() && !effectiveRef.contains("@")) {
+            effectiveRef = effectiveRef + "@" + revision.strip();
+        }
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        Path normInstall = SafePaths.resolveTrustedPrefix(installRoot);
+        ObjectNode out = new HuggingFaceModelLibrary(normHome, normInstall).resolveReference(effectiveRef);
+        String repo = out.path("repository").asText("").trim();
+        boolean cachedLocally = false;
+        if (!repo.isEmpty()) {
+            ObjectNode localList = list(normHome, normInstall);
+            for (JsonNode m : localList.path("models")) {
+                if (repo.equalsIgnoreCase(m.path("id").asText("").trim())) {
+                    cachedLocally = true;
+                    break;
+                }
+            }
+        }
+        out.put("ok", true);
+        out.put("cachedLocally", cachedLocally);
+        return out;
+    }
+
     /** Downloads a HuggingFace repository into the shared local model cache. */
     public static ObjectNode downloadFromHuggingFace(Path kompileHome,
                                                      String repository,
                                                      String revision,
                                                      String token) throws IOException, InterruptedException {
+        return downloadFromHuggingFace(kompileHome, repository, revision, token, null, null);
+    }
+
+    /** Downloads a HuggingFace repository with optional structured byte-level progress callbacks. */
+    public static ObjectNode downloadFromHuggingFace(Path kompileHome,
+                                                     String repository,
+                                                     String revision,
+                                                     String token,
+                                                     Consumer<LocalModelDownloadProgress> progress) throws IOException, InterruptedException {
+        return downloadFromHuggingFace(kompileHome, repository, revision, token, progress, null);
+    }
+
+    /** Downloads a HuggingFace repository (optionally selecting an explicit quantization/file) with progress callbacks. */
+    public static ObjectNode downloadFromHuggingFace(Path kompileHome,
+                                                     String repository,
+                                                     String revision,
+                                                     String token,
+                                                     Consumer<LocalModelDownloadProgress> progress,
+                                                     String preferredQuant) throws IOException, InterruptedException {
         String repo = repository == null ? "" : repository.trim();
+        String quant = (preferredQuant == null || preferredQuant.isBlank()) ? null : preferredQuant.trim();
         if (!KompileLocalModels.isHuggingFaceRepoId(repo)) {
             throw new IOException("Invalid HuggingFace repository id '" + repository
                     + "' (expected owner/model, e.g. Qwen/Qwen2.5-0.5B-Instruct-GGUF).");
@@ -363,20 +439,24 @@ public final class LocalModelManagerService {
         Path directory;
         boolean usedLocalRuntime = false;
         if (InstalledCliExtensions.isLocalRuntimePresent() && System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP) == null) {
-            directory = KompileLocalModels.downloadFromHuggingFace(repo, revision, effectiveToken, null);
+            directory = KompileLocalModels.downloadFromHuggingFace(repo, revision, effectiveToken, null, progress, quant);
             usedLocalRuntime = true;
         } else {
             directory = HuggingFaceModelSearch.downloadDirectFallback(
-                    repo, revision, effectiveToken, defaultPipelinesCacheDir());
+                    repo, revision, effectiveToken, defaultPipelinesCacheDir(), progress, quant);
         }
         long size = computeDirectorySizeBounded(directory);
         ObjectNode out = MAPPER.createObjectNode();
         out.put("ok", true);
         out.put("repository", repo);
+        if (quant != null) {
+            out.put("quantization", quant);
+        }
         out.put("directory", directory.toString());
         out.put("sizeBytes", size);
         out.put("usedLocalRuntime", usedLocalRuntime);
-        out.put("message", "Downloaded '" + repo + "' into " + directory + " (" + formatBytes(size) + ").");
+        out.put("message", "Downloaded '" + repo + (quant != null ? "' (" + quant + ")" : "'")
+                + " into " + directory + " (" + formatBytes(size) + ").");
         return out;
     }
 
@@ -752,7 +832,7 @@ public final class LocalModelManagerService {
         return out;
     }
 
-    /** Deletes a cached HuggingFace model directory from {@code ~/.cache/kompile/models/pipelines}. */
+    /** Deletes a cached HuggingFace model directory from the pipeline cache roots. */
     public static ObjectNode removeCachedModel(Path kompileHome, String modelId) throws IOException {
         if (modelId == null || modelId.isBlank()) {
             throw new IllegalArgumentException("modelId is required.");
@@ -761,27 +841,44 @@ public final class LocalModelManagerService {
         // Stop any running server for this model first
         stopServer(kompileHome, cleanModel);
 
-        Path pipelinesRoot = defaultPipelinesCacheDir().toAbsolutePath().normalize();
-        String dirName = cleanModel.replace('/', '_');
-        Path candidate = pipelinesRoot.resolve(dirName).normalize();
-        if (!candidate.startsWith(pipelinesRoot) || candidate.equals(pipelinesRoot)) {
-            throw new IOException("Refusing to remove path outside model cache: " + cleanModel);
-        }
-        if (!Files.isDirectory(candidate)) {
-            // Also check double-underscore convention (owner__repo)
-            Path alt = pipelinesRoot.resolve(cleanModel.replace("/", "__")).normalize();
-            if (alt.startsWith(pipelinesRoot) && Files.isDirectory(alt)) {
-                candidate = alt;
-            } else {
-                throw new IOException("Cached HuggingFace model not found: " + cleanModel);
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        String singleUnderscore = cleanModel.replace('/', '_');
+        String doubleUnderscore = cleanModel.replace("/", "__");
+        Path matched = null;
+        for (Path pipelinesRoot : pipelineCacheDirs(normHome)) {
+            for (String dirName : List.of(singleUnderscore, doubleUnderscore)) {
+                Path candidate = pipelinesRoot.resolve(dirName).normalize();
+                if (!candidate.startsWith(pipelinesRoot) || candidate.equals(pipelinesRoot)) {
+                    throw new IOException("Refusing to remove path outside model cache: " + cleanModel);
+                }
+                if (Files.isDirectory(candidate)) {
+                    matched = candidate;
+                    break;
+                }
+            }
+            if (matched != null) {
+                break;
             }
         }
-        deleteTree(candidate);
+        if (matched == null) {
+            Optional<LocalModelCatalog.Entry> catalogEntry = LocalModelCatalog.find(normHome, cleanModel);
+            if (catalogEntry.isPresent() && LocalModelCatalog.remove(normHome, cleanModel)) {
+                ObjectNode out = MAPPER.createObjectNode();
+                out.put("ok", true);
+                out.put("removed", cleanModel);
+                out.put("source", "local-catalog");
+                out.put("directory", catalogEntry.get().path());
+                out.put("message", "Removed local catalog model '" + cleanModel + "' (" + catalogEntry.get().path() + ").");
+                return out;
+            }
+            throw new IOException("Cached HuggingFace or local catalog model not found: " + cleanModel);
+        }
+        deleteTree(matched);
         ObjectNode out = MAPPER.createObjectNode();
         out.put("ok", true);
         out.put("removed", cleanModel);
-        out.put("directory", candidate.toString());
-        out.put("message", "Removed cached model '" + cleanModel + "' (" + candidate + ").");
+        out.put("directory", matched.toString());
+        out.put("message", "Removed cached model '" + cleanModel + "' (" + matched + ").");
         return out;
     }
 
@@ -807,8 +904,20 @@ public final class LocalModelManagerService {
         String requested = normalizeRequestedModelId(modelId);
         try {
             Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+            List<RunningServer> servers = loadAndPruneServers(normHome);
+            if (requested == null || requested.isBlank()) {
+                for (RunningServer srv : servers) {
+                    String desiredSignature = desiredRuntimeSignature(normHome, srv.modelId());
+                    if (prefixCacheCompatible(srv, prefixCacheEnabled)
+                            && runtimeSignatureCompatible(srv, desiredSignature)
+                            && probeServingEndpointHealthy(srv)) {
+                        return URI.create(srv.baseUrl());
+                    }
+                }
+                return null;
+            }
             String desiredSignature = desiredRuntimeSignature(normHome, requested);
-            for (RunningServer srv : loadAndPruneServers(normHome)) {
+            for (RunningServer srv : servers) {
                 if (modelMatches(srv, requested)
                         && prefixCacheCompatible(srv, prefixCacheEnabled)
                         && runtimeSignatureCompatible(srv, desiredSignature)
@@ -960,6 +1069,66 @@ public final class LocalModelManagerService {
                     .append(m.path("ggufReady").asBoolean() ? ", gguf" : "")
                     .append(m.path("gated").asBoolean() ? ", gated" : "")
                     .append(")\n");
+        }
+        return sb.toString();
+    }
+
+    public static String formatInspectText(ObjectNode inspect) {
+        StringBuilder sb = new StringBuilder();
+        String repo = inspect.path("repository").asText(inspect.path("reference").asText(""));
+        String rev = inspect.path("revision").asText("main");
+        sb.append("Repository: ").append(repo).append(" (rev=").append(rev);
+        if (inspect.path("cachedLocally").asBoolean(false)) {
+            sb.append(", cached");
+        }
+        if (inspect.path("gated").asBoolean(false)) {
+            sb.append(", gated");
+        }
+        sb.append(")\n");
+        String companionGguf = inspect.path("companionGgufRepo").asText("");
+        if (!companionGguf.isBlank()) {
+            sb.append("GGUF quants available at: ").append(companionGguf)
+                    .append("  (run: kompile local-models inspect ").append(companionGguf).append(")\n");
+        }
+        JsonNode candidates = inspect.path("candidates");
+        sb.append("Candidates (").append(candidates.isArray() ? candidates.size() : 0).append("):\n");
+        if (!candidates.isArray() || candidates.isEmpty()) {
+            sb.append("  (No downloadable weight files found.)\n");
+            return sb.toString();
+        }
+        boolean multiCandidate = candidates.size() > 1;
+        for (JsonNode c : candidates) {
+            String quant = c.path("quantization").asText("unknown");
+            String format = c.path("format").asText("");
+            long size = c.path("size").asLong(0L);
+            int shardCount = c.path("shardCount").asInt(1);
+            boolean recommended = multiCandidate && c.path("recommended").asBoolean(false);
+            String displayPath = c.path("displayPath").asText(c.path("path").asText(""));
+            sb.append(recommended ? "  [*] " : "  [ ] ")
+                    .append(String.format("%-14s", quant))
+                    .append("  ").append(String.format("%-11s", format))
+                    .append("  ").append(size > 0L ? String.format("%10s", formatBytes(size)) : "   unknown")
+                    .append(shardCount > 1 ? "  (" + shardCount + " shards)" : "")
+                    .append("  ").append(displayPath)
+                    .append("\n");
+            JsonNode shardsNode = c.path("shards");
+            if (shardsNode.isArray() && shardsNode.size() > 1) {
+                for (JsonNode s : shardsNode) {
+                    int idx = s.path("index").asInt(0);
+                    int tot = s.path("total").asInt(shardsNode.size());
+                    long sSize = s.path("size").asLong(0L);
+                    sb.append(String.format("        #%d/%d  %10s  %s%n",
+                            idx, tot, sSize > 0L ? formatBytes(sSize) : "unknown", s.path("path").asText("")));
+                }
+                sb.append("        Total: ").append(shardCount).append(" shards, ")
+                        .append(size > 0L ? formatBytes(size) : "unknown").append("\n");
+            }
+        }
+        if (multiCandidate) {
+            sb.append("\nDownload a specific quant with:\n  kompile local-models download ")
+                    .append(repo).append(" --quant <QUANT>\n");
+        } else {
+            sb.append("\nDownload with:\n  kompile local-models download ").append(repo).append("\n");
         }
         return sb.toString();
     }
@@ -1235,7 +1404,7 @@ public final class LocalModelManagerService {
 
     static String normalizeRequestedModelId(String modelId) {
         return modelId == null || modelId.isBlank()
-                ? KompileLocalServingBootstrap.DEFAULT_MODEL
+                ? ""
                 : modelId.trim();
     }
 
@@ -1327,6 +1496,151 @@ public final class LocalModelManagerService {
                 if (Files.isRegularFile(p)) {
                     return p;
                 }
+            }
+        }
+        return null;
+    }
+
+    /** List hot-loaded runtime LoRA adapters on a running local model server (or first running server). */
+    public static ObjectNode listRuntimeAdapters(Path kompileHome, String modelId) throws IOException {
+        RunningServer server = resolveRunningServer(kompileHome, modelId);
+        ObjectNode out = MAPPER.createObjectNode();
+        if (server == null) {
+            out.put("ok", true);
+            out.put("running", false);
+            out.put("count", 0);
+            out.putArray("adapters");
+            out.put("message", "No running local model server found"
+                    + (modelId != null && !modelId.isBlank() ? " for '" + modelId + "'" : ""));
+            return out;
+        }
+        String url = stripTrailingSlash(server.baseUrl()) + "/api/llm/adapters";
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(10))
+                .GET()
+                .build();
+        try {
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            JsonNode parsed = resp.body() != null && !resp.body().isBlank() ? MAPPER.readTree(resp.body()) : null;
+            out.put("ok", resp.statusCode() >= 200 && resp.statusCode() < 300);
+            out.put("running", true);
+            out.put("modelId", server.modelId());
+            out.put("baseUrl", server.baseUrl());
+            if (parsed != null && parsed.has("adapters") && parsed.get("adapters").isArray()) {
+                out.set("adapters", parsed.get("adapters"));
+                out.put("count", parsed.get("adapters").size());
+            } else {
+                out.putArray("adapters");
+                out.put("count", 0);
+            }
+            if (parsed != null && parsed.has("error")) {
+                out.put("error", parsed.path("error").asText());
+            }
+            return out;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted querying runtime adapters on " + url, e);
+        }
+    }
+
+    /** Hot-load a PEFT SafeTensors LoRA adapter directory onto a running local model server without restart. */
+    public static ObjectNode loadRuntimeAdapter(
+            Path kompileHome, String modelId, String adapterId, String adapterPath) throws IOException {
+        if (adapterId == null || adapterId.isBlank() || adapterPath == null || adapterPath.isBlank()) {
+            throw new IllegalArgumentException("adapterId and path are required");
+        }
+        RunningServer server = resolveRunningServer(kompileHome, modelId);
+        if (server == null) {
+            throw new IllegalStateException("No running local model server found"
+                    + (modelId != null && !modelId.isBlank() ? " for '" + modelId + "'" : ""));
+        }
+        String url = stripTrailingSlash(server.baseUrl()) + "/api/llm/adapters";
+        ObjectNode payload = MAPPER.createObjectNode();
+        payload.put("adapterId", adapterId.trim());
+        payload.put("path", adapterPath.trim());
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(30))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(MAPPER.writeValueAsString(payload)))
+                .build();
+        try {
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            JsonNode parsed = resp.body() != null && !resp.body().isBlank() ? MAPPER.readTree(resp.body()) : null;
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                String err = parsed != null && parsed.has("error")
+                        ? parsed.path("error").asText() : ("HTTP " + resp.statusCode());
+                throw new IOException("Failed to load adapter '" + adapterId + "': " + err);
+            }
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("ok", true);
+            out.put("modelId", server.modelId());
+            out.put("baseUrl", server.baseUrl());
+            if (parsed != null && parsed.isObject()) {
+                out.setAll((ObjectNode) parsed);
+            }
+            out.put("message", "Loaded runtime LoRA adapter '" + adapterId.trim() + "' on " + server.modelId());
+            return out;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted loading runtime adapter on " + url, e);
+        }
+    }
+
+    /** Hot-unload and close a registered runtime LoRA adapter on a running local model server. */
+    public static ObjectNode unloadRuntimeAdapter(
+            Path kompileHome, String modelId, String adapterId) throws IOException {
+        if (adapterId == null || adapterId.isBlank()) {
+            throw new IllegalArgumentException("adapterId is required");
+        }
+        RunningServer server = resolveRunningServer(kompileHome, modelId);
+        if (server == null) {
+            throw new IllegalStateException("No running local model server found"
+                    + (modelId != null && !modelId.isBlank() ? " for '" + modelId + "'" : ""));
+        }
+        String encoded = URLEncoder.encode(adapterId.trim(), StandardCharsets.UTF_8);
+        String url = stripTrailingSlash(server.baseUrl()) + "/api/llm/adapters/" + encoded;
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .timeout(Duration.ofSeconds(15))
+                .DELETE()
+                .build();
+        try {
+            HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            JsonNode parsed = resp.body() != null && !resp.body().isBlank() ? MAPPER.readTree(resp.body()) : null;
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                String err = parsed != null && parsed.has("error")
+                        ? parsed.path("error").asText() : ("HTTP " + resp.statusCode());
+                throw new IOException("Failed to unload adapter '" + adapterId + "': " + err);
+            }
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("ok", true);
+            out.put("modelId", server.modelId());
+            out.put("adapterId", adapterId.trim());
+            out.put("removed", parsed != null && parsed.path("removed").asBoolean(true));
+            out.put("message", "Unloaded runtime LoRA adapter '" + adapterId.trim() + "' from " + server.modelId());
+            return out;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted unloading runtime adapter on " + url, e);
+        }
+    }
+
+    private static RunningServer resolveRunningServer(Path kompileHome, String modelId) {
+        List<RunningServer> servers = activeRunningServers(kompileHome);
+        if (servers.isEmpty()) {
+            return null;
+        }
+        if (modelId == null || modelId.isBlank()) {
+            return servers.get(0);
+        }
+        String needle = modelId.trim();
+        for (RunningServer srv : servers) {
+            if (needle.equalsIgnoreCase(srv.modelId())) {
+                return srv;
+            }
+        }
+        for (RunningServer srv : servers) {
+            if (srv.modelId() != null && srv.modelId().toLowerCase(Locale.ROOT).endsWith("/" + needle.toLowerCase(Locale.ROOT))) {
+                return srv;
             }
         }
         return null;
@@ -1494,10 +1808,94 @@ public final class LocalModelManagerService {
         return node;
     }
 
+    private static final Pattern SPLIT_GGUF_PATTERN =
+            Pattern.compile("^(.*)-([0-9]{5})-of-([0-9]{5})\\.gguf$", Pattern.CASE_INSENSITIVE);
+
+    private static Set<Path> pipelineCacheDirs(Path normHome) {
+        Set<Path> roots = new LinkedHashSet<>();
+        roots.add(defaultPipelinesCacheDir().toAbsolutePath().normalize());
+        if (normHome != null) {
+            roots.add(normHome.resolve("models").resolve("pipelines").toAbsolutePath().normalize());
+        }
+        return roots;
+    }
+
+    private static boolean isAuxiliaryGgufSidecar(String lowerName) {
+        return lowerName.contains("mmproj") || lowerName.startsWith("mtp-") || lowerName.startsWith("mtp_");
+    }
+
+    private static boolean hasCompleteSplitGguf(Path ggufPath) {
+        String fileName = ggufPath.getFileName().toString();
+        Matcher matcher = SPLIT_GGUF_PATTERN.matcher(fileName);
+        if (!matcher.matches()) {
+            return true;
+        }
+        int total = Integer.parseInt(matcher.group(3));
+        if (total <= 1) {
+            return true;
+        }
+        Path parent = ggufPath.getParent();
+        if (parent == null) {
+            return false;
+        }
+        String prefix = matcher.group(1);
+        for (int i = 1; i <= total; i++) {
+            String shardName = String.format("%s-%05d-of-%05d.gguf", prefix, i, total);
+            if (!Files.isRegularFile(parent.resolve(shardName))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean hasCompleteSafetensorsShards(Path modelDir) {
+        if (modelDir == null) {
+            return false;
+        }
+        Path indexPath = modelDir.resolve("model.safetensors.index.json");
+        if (!Files.isRegularFile(indexPath)) {
+            return true;
+        }
+        try {
+            JsonNode weightMap = MAPPER.readTree(indexPath.toFile()).path("weight_map");
+            if (!weightMap.isObject()) {
+                return false;
+            }
+            Set<String> shards = new LinkedHashSet<>();
+            weightMap.forEach(node -> {
+                if (node.isTextual() && !node.asText().isBlank()) {
+                    shards.add(node.asText());
+                }
+            });
+            if (shards.isEmpty()) {
+                return false;
+            }
+            for (String shard : shards) {
+                if (shard.contains("/") || shard.contains("\\") || shard.contains("..")) {
+                    return false;
+                }
+                if (!Files.isRegularFile(modelDir.resolve(shard))) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     private static boolean isModelArtifactFile(Path p) {
         if (!Files.isRegularFile(p)) return false;
         String lower = p.getFileName().toString().toLowerCase(Locale.ROOT);
-        return lower.endsWith(".gguf") || lower.endsWith(".sdz") || lower.endsWith(".safetensors");
+        if (lower.endsWith(".part")) return false;
+        if (lower.endsWith(".sdz") || lower.endsWith(".fb")) return true;
+        if (lower.endsWith(".gguf")) {
+            return !isAuxiliaryGgufSidecar(lower) && hasCompleteSplitGguf(p);
+        }
+        if (lower.endsWith(".safetensors")) {
+            return hasCompleteSafetensorsShards(p.getParent());
+        }
+        return false;
     }
 
     private static boolean hasModelPayload(Path dir) {
@@ -1520,7 +1918,7 @@ public final class LocalModelManagerService {
     }
 
     private static String stripModelExt(String fileName) {
-        for (String ext : List.of(".gguf", ".sdz", ".safetensors")) {
+        for (String ext : List.of(".gguf", ".sdz", ".fb", ".safetensors")) {
             if (fileName.toLowerCase(Locale.ROOT).endsWith(ext)) {
                 return fileName.substring(0, fileName.length() - ext.length());
             }

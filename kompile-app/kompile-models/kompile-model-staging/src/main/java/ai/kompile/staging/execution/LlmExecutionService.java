@@ -20,15 +20,34 @@ import ai.kompile.modelmanager.llm.LlmModelSet;
 import ai.kompile.staging.conversion.ggml.GgmlImporter;
 import ai.kompile.staging.conversion.ggml.GgmlModelInfo;
 import ai.kompile.staging.web.dto.*;
+import ai.kompile.utils.LocalModelMetadata;
+import ai.kompile.utils.SameDiffMetadataReader;
 import ai.kompile.utils.inference.InferenceBatchPlanner;
-import org.nd4j.common.config.ND4JSystemProperties;
+import jakarta.annotation.PreDestroy;
+import org.eclipse.deeplearning4j.llm.data.LLMModelDownloader.ModelFamily;
+import org.eclipse.deeplearning4j.llm.generation.ChatGenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.GenerationRuntimeBudget;
+import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults;
+import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults.GenerationMode;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
+import org.nd4j.autodiff.samediff.serde.ModelSizeInfo;
+import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.ggml.GGMLModelImport;
+import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.convert.GGMLToSameDiffConverter;
+import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.ggml.format.GGUFReader;
+import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -40,9 +59,19 @@ import ai.kompile.staging.web.dto.BatchGenerateResponse;
 import ai.kompile.staging.web.dto.ChatMessage;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
@@ -61,8 +90,46 @@ public class LlmExecutionService {
     private final AtomicReference<String> currentModelId = new AtomicReference<>(null);
     private final AtomicReference<GenerationPipeline> currentPipeline = new AtomicReference<>(null);
     private final AtomicReference<SamplingConfig> currentSamplingConfig = new AtomicReference<>(null);
+    private final AtomicReference<SamplingConfig> currentThinkingSamplingConfig = new AtomicReference<>(null);
     private final AtomicBoolean modelLoading = new AtomicBoolean(false);
     private final AtomicBoolean generating = new AtomicBoolean(false);
+    private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
+
+    // Dedicated single-thread device-bound execution lane (prevents CUDA device-affinity drift across Tomcat workers)
+    private final ExecutorService modelExecutionLane;
+    private final ModelDeviceContext modelDeviceContext;
+    private volatile Thread modelExecutionThread;
+    private volatile Integer modelExecutionDevice;
+
+    public LlmExecutionService() {
+        this(new Nd4jModelDeviceContext());
+    }
+
+    LlmExecutionService(ModelDeviceContext modelDeviceContext) {
+        this.modelDeviceContext = Objects.requireNonNull(modelDeviceContext, "modelDeviceContext");
+        this.modelExecutionLane = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(() -> {
+                this.modelExecutionThread = Thread.currentThread();
+                runnable.run();
+            }, "staging-llm-execution-lane");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        try {
+            unloadModel();
+        } finally {
+            modelExecutionLane.shutdownNow();
+            try {
+                modelExecutionLane.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
 
     // Speculative decoding config
     private volatile SpeculativeDecodingConfig speculativeConfig = SpeculativeDecodingConfig.builder().build();
@@ -85,6 +152,15 @@ public class LlmExecutionService {
 
     // Hidden size for the loaded model (used for memory-ceiling estimation).
     private volatile int currentHiddenSize = 0;
+
+    // Inspected local metadata (context length, thinking controls, vision support) and chat template.
+    private volatile LocalModelMetadata.ModelInfo currentModelInfo = LocalModelMetadata.ModelInfo.EMPTY;
+    private volatile String currentChatTemplate = null;
+
+    // Prefix cache configuration for STATIC KV cache reuse across multi-turn chat calls.
+    static final String PREFIX_CACHE_ENABLED_PROP = "kompile.llm.prefixCacheEnabled";
+    static final String AUTO_SIZE_PROP = "kompile.llm.autoSize";
+    private static final long PREFIX_CACHE_MAX_BYTES_DEFAULT = 128L * 1024L * 1024L;
 
     // Default sequence buckets for KV-cache / position plan reuse.
     // Configurable via system property: kompile.llm.seqBuckets (comma-separated ints).
@@ -133,96 +209,185 @@ public class LlmExecutionService {
 
         modelLoading.set(true);
         try {
-            // Unload current model if any
-            unloadModelInternal();
+            return executeOnModelLane(() -> {
+                // Unload current model if any
+                unloadModelInternal();
 
-            log.info("Loading LLM model: {} from {}", modelId, modelPath);
+                log.info("Loading LLM model: {} from {}", modelId, modelPath);
 
-            File modelFile = new File(modelPath);
-            if (!modelFile.exists()) {
-                return LlmModelStatusResponse.builder()
-                        .modelId(modelId)
-                        .loaded(false)
-                        .message("Model file not found: " + modelPath)
-                        .build();
-            }
+                File modelFile = new File(modelPath);
+                if (!modelFile.exists()) {
+                    return LlmModelStatusResponse.builder()
+                            .modelId(modelId)
+                            .loaded(false)
+                            .message("Model file not found: " + modelPath)
+                            .build();
+                }
 
-            // Resolve KV cache strategy
-            KvCacheStrategy cacheStrategy = resolveKvCacheStrategy(kvCacheType);
+                // Resolve KV cache strategy
+                KvCacheStrategy cacheStrategy = resolveKvCacheStrategy(kvCacheType);
+                Path decoderPathObj = Path.of(modelPath);
+                boolean directGguf = isDirectGgufDecoder(decoderPathObj);
 
-            // Resolve model context window and hidden size from LlmModelSet catalogue
-            // (keyed by modelId). Falls back to decoderConfig when set, otherwise uses
-            // a safe conservative default so bucketing still works for unknown models.
-            LlmModelSet modelSet = LlmModelSet.getModelSet(modelId);
-            int modelContextWindow;
-            int hiddenSize;
-            if (modelSet != null) {
-                modelContextWindow = modelSet.getMaxPositionEmbeddings();
-                hiddenSize = modelSet.getHiddenSize();
-            } else {
-                // Caller-supplied decoderConfig.maxContextLength takes priority over defaults.
-                modelContextWindow = decoderConfig.getMaxContextLength() > 0
-                        ? decoderConfig.getMaxContextLength() : 2048;
-                // Hidden size 0 → estimateMaxBatchTokens still runs but is conservative.
-                hiddenSize = 0;
-            }
+                // Select and pin the execution device for this model on the dedicated lane
+                long requiredLoadBytes = estimateModelLoadPeakBytes(decoderPathObj);
+                int executionDevice = modelDeviceContext.selectDeviceForModel(requiredLoadBytes);
+                this.modelExecutionDevice = executionDevice;
+                modelDeviceContext.switchTo(executionDevice, "model-load-start");
 
-            // KV-cache / DSP-plan position bucketing via InferenceBatchPlanner.
-            // Rounds up the context window to the nearest configured bucket,
-            // then clamps it by the native-memory ceiling so one request can't
-            // exhaust native memory (org.bytedeco.javacpp.maxphysicalbytes).
-            if (decoderConfig.getMaxContextLength() > 0) {
-                modelContextWindow = Math.min(modelContextWindow, decoderConfig.getMaxContextLength());
-            }
-            int kvBucket = computeKvBucket(modelContextWindow, hiddenSize);
-            int maxPrefillLength = resolveMaxPrefillLength(kvBucket);
+                // Resolve model context window, hidden size, thinking controls, architecture, and chat template.
+                LocalModelMetadata.ModelInfo inspected = LocalModelMetadata.inspectLocation(decoderPathObj);
+                String resolvedChatTemplate = LocalModelMetadata.readChatTemplate(decoderPathObj);
+                if (resolvedChatTemplate != null && resolvedChatTemplate.isBlank()) {
+                    resolvedChatTemplate = null;
+                }
+                String architecture = null;
+                int probedHiddenSize = 0;
+                String artifactName = decoderPathObj.getFileName() != null
+                        ? decoderPathObj.getFileName().toString() : "";
+                if (directGguf) {
+                    try (GGUFReader reader = new GGUFReader(decoderPathObj.toFile())) {
+                        architecture = reader.getHeader().getArchitecture();
+                        probedHiddenSize = reader.getHeader().getEmbeddingLength();
+                        String declaredName = reader.getHeader().getModelName();
+                        if (declaredName != null && !declaredName.isBlank()) {
+                            artifactName = artifactName + " " + declaredName;
+                        }
+                    } catch (Exception e) {
+                        log.debug("Could not read GGUF header metadata from '{}': {}", decoderPathObj, e.getMessage());
+                    }
+                } else {
+                    Map<String, String> sdMeta = SameDiffMetadataReader.readMetadata(decoderPathObj);
+                    if (!sdMeta.isEmpty()) {
+                        architecture = SameDiffMetadataReader.extractArchitecture(sdMeta).orElse(null);
+                        probedHiddenSize = SameDiffMetadataReader.extractHiddenSize(sdMeta).orElse(0);
+                        String declaredName = SameDiffMetadataReader.extractModelName(sdMeta).orElse(null);
+                        if (declaredName != null && !declaredName.isBlank()) {
+                            artifactName = artifactName + " " + declaredName;
+                        }
+                    }
+                }
 
-            // Build GenerationPipeline from model path with bucketed maxKvCacheLength and
-            // fixed-buffer maxPrefillLength so DSP prefill+decode plans freeze once and reuse.
-            SamplingConfig defaultConfig = SamplingConfig.defaultConfig();
-            int prefillChunkSize = (cacheStrategy == KvCacheStrategy.STATIC && kvBucket >= 8192 && maxPrefillLength > 2048)
-                    ? 2048
-                    : (cacheStrategy == KvCacheStrategy.STATIC && kvBucket >= 4096 && maxPrefillLength > 1024 ? 1024 : 0);
-            GenerationPipelineConfig config = GenerationPipelineConfig.builder()
-                    .decoderPath(modelPath)
-                    .samplingConfig(defaultConfig)
-                    .kvCacheStrategy(cacheStrategy)
-                    .maxKvCacheLength(kvBucket)
-                    .maxPrefillLength(maxPrefillLength)
-                    .prefillChunkSize(prefillChunkSize)
-                    .autoSizeRuntimeEnvelope(maxPrefillLength <= 0 && kvBucket <= 0)
-                    .prefillLastPositionLogitsEnabled(true)
-                    .build();
+                LlmModelSet modelSet = LlmModelSet.getModelSet(modelId);
+                int[] dims = resolveModelContextAndHiddenSize(
+                        inspected.contextLength(), probedHiddenSize, modelSet, decoderConfig.getMaxContextLength());
+                int modelContextWindow = dims[0];
+                int hiddenSize = dims[1];
 
-            GenerationPipeline pipeline = GenerationPipeline.create(config);
+                // Choose between hardware/model-aware auto-sizing (GenerationRuntimeBudget) and
+                // explicit bucket/context ceilings when configured by operator properties or decoderConfig.
+                boolean autoSize = shouldAutoSizeRuntimeEnvelope(cacheStrategy, this.decoderConfig);
+                int kvBucket;
+                int maxPrefillLength;
+                int prefillChunkSize;
+                if (autoSize) {
+                    kvBucket = 0;
+                    maxPrefillLength = 0;
+                    prefillChunkSize = 0;
+                } else {
+                    kvBucket = computeKvBucket(modelContextWindow, hiddenSize);
+                    maxPrefillLength = resolveMaxPrefillLength(kvBucket);
+                    prefillChunkSize = (cacheStrategy == KvCacheStrategy.STATIC && kvBucket >= 8192 && maxPrefillLength > 2048)
+                            ? 2048
+                            : (cacheStrategy == KvCacheStrategy.STATIC && kvBucket >= 4096 && maxPrefillLength > 1024 ? 1024 : 0);
+                }
 
-            currentPipeline.set(pipeline);
-            currentModelId.set(modelId);
-            currentSamplingConfig.set(defaultConfig);
-            this.kvCacheType = kvCacheType != null ? kvCacheType : "STATIC";
-            this.currentDecoderPath = modelPath;
-            this.currentKvBucket = kvBucket;
-            this.currentModelContextWindow = modelContextWindow;
-            this.currentHiddenSize = hiddenSize;
+                // Resolve model-family sampling defaults (non-thinking and thinking modes) and merge decoder overrides.
+                SamplingConfig.SamplingConfigBuilder defaultBuilder = modelSamplingDefaults(
+                        modelId, architecture, artifactName, GenerationMode.NON_THINKING_TEXT).toBuilder();
+                SamplingConfig.SamplingConfigBuilder thinkingBuilder = modelSamplingDefaults(
+                        modelId, architecture, artifactName, GenerationMode.THINKING_TEXT).toBuilder();
+                if (decoderConfig.getEosTokenId() >= 0) {
+                    defaultBuilder.eosTokenId(decoderConfig.getEosTokenId());
+                    thinkingBuilder.eosTokenId(decoderConfig.getEosTokenId());
+                }
+                if (decoderConfig.getSeed() >= 0) {
+                    defaultBuilder.seed(decoderConfig.getSeed());
+                    thinkingBuilder.seed(decoderConfig.getSeed());
+                }
+                SamplingConfig defaultConfig = defaultBuilder.build();
+                SamplingConfig thinkingConfig = thinkingBuilder.build();
 
-            long memoryUsage = estimateMemoryUsageMb(null);
+                boolean prefixCacheEnabled = (cacheStrategy == KvCacheStrategy.STATIC
+                        || cacheStrategy == KvCacheStrategy.PAGED) && isPrefixCacheEnabled();
+                boolean failClosedMemoryAdmission = Boolean.getBoolean("kompile.llm.failClosedMemoryAdmission");
+                int decodePipelineDepth = Math.max(1, Integer.getInteger("kompile.llm.decodePipelineDepth", 1));
+                boolean pagedKvAttention = cacheStrategy == KvCacheStrategy.PAGED
+                        || Boolean.getBoolean("kompile.llm.pagedKvAttention");
+                int pagedKvBlockSize = Math.max(1, Integer.getInteger("kompile.llm.pagedKvBlockSize", 64));
+                long fileBytesHint = 0L;
+                try {
+                    if (Files.isRegularFile(decoderPathObj)) {
+                        fileBytesHint = Files.size(decoderPathObj);
+                    }
+                } catch (IOException ignored) {
+                    // best effort
+                }
+                GenerationPipelineConfig.GenerationPipelineConfigBuilder configBuilder = GenerationPipelineConfig.builder()
+                        .decoderPath(modelPath)
+                        .samplingConfig(defaultConfig)
+                        .kvCacheStrategy(cacheStrategy)
+                        .maxKvCacheLength(kvBucket)
+                        .maxPrefillLength(maxPrefillLength)
+                        .prefillChunkSize(prefillChunkSize)
+                        .prefixCacheEnabled(prefixCacheEnabled)
+                        .prefixCacheMaxBytes(prefixCacheEnabled ? PREFIX_CACHE_MAX_BYTES_DEFAULT : 0L)
+                        .prefixCacheBlockSize(pagedKvBlockSize)
+                        .autoSizeRuntimeEnvelope(autoSize)
+                        .failClosedMemoryAdmission(failClosedMemoryAdmission)
+                        .decodePipelineDepth(decodePipelineDepth)
+                        .prefillLastPositionLogitsEnabled(true);
+                if (directGguf) {
+                    configBuilder.modelLoader(directGgufModelLoader(
+                            decoderPathObj, executionDevice, pagedKvAttention, pagedKvBlockSize));
+                }
+                if (resolvedChatTemplate != null) {
+                    configBuilder.chatTemplate(resolvedChatTemplate);
+                }
+                if (modelContextWindow > 0 || fileBytesHint > 0) {
+                    configBuilder.modelMetadata(GenerationPipeline.ModelMetadata.empty().withGeometry(
+                            modelContextWindow, 0, 0, hiddenSize, 0, 0, fileBytesHint, 0));
+                }
+                GenerationPipelineConfig config = configBuilder.build();
 
-            log.info("LLM model loaded successfully: {} (memory ~{}MB, kvBucket={}, maxPrefillLength={}, contextWindow={})",
-                    modelId, memoryUsage, kvBucket, maxPrefillLength, modelContextWindow);
+                GenerationPipeline pipeline = GenerationPipeline.create(config);
+                GenerationRuntimeBudget.RuntimeEnvelope envelope = pipeline.getRuntimeEnvelope();
+                int resolvedContextWindow = modelContextWindow;
+                int resolvedKvBucket = kvBucket;
+                if (envelope != null) {
+                    if (envelope.getDeclaredContextLength() > 0) {
+                        resolvedContextWindow = envelope.getDeclaredContextLength();
+                    }
+                    if (envelope.getMaxKvCacheLength() > 0) {
+                        resolvedKvBucket = envelope.getMaxKvCacheLength();
+                    }
+                }
 
-            return LlmModelStatusResponse.builder()
-                    .modelId(modelId)
-                    .loaded(true)
-                    .memoryUsageMb(memoryUsage)
-                    .kvCacheType(this.kvCacheType)
-                    .decoderPath(modelPath)
-                    .maxContextLength(effectiveExecutionContext(
-                            decoderConfig.getMaxContextLength(), modelContextWindow, kvBucket))
-                    .kvBucket(kvBucket)
-                    .message("Model loaded successfully")
-                    .build();
+                currentPipeline.set(pipeline);
+                currentModelId.set(modelId);
+                currentSamplingConfig.set(defaultConfig);
+                currentThinkingSamplingConfig.set(thinkingConfig);
+                this.kvCacheType = kvCacheType != null ? kvCacheType : "STATIC";
+                this.currentDecoderPath = modelPath;
+                this.currentKvBucket = resolvedKvBucket;
+                this.currentModelContextWindow = resolvedContextWindow;
+                this.currentHiddenSize = hiddenSize;
+                this.currentModelInfo = inspected;
+                this.currentChatTemplate = resolvedChatTemplate;
 
+                long memoryUsage = estimateMemoryUsageMb(null);
+
+                log.info("LLM model loaded successfully: {} (device={}, memory ~{}MB, autoSize={}, kvBucket={}, maxPrefillLength={}, contextWindow={}, prefixCache={}, chatTemplate={})",
+                        modelId, executionDevice, memoryUsage, autoSize, resolvedKvBucket,
+                        envelope != null ? envelope.getMaxPrefillLength() : maxPrefillLength,
+                        resolvedContextWindow, prefixCacheEnabled, resolvedChatTemplate != null);
+
+                return buildStatusResponse(modelId, pipeline, true, "Model loaded successfully");
+            });
         } catch (Exception e) {
+            if (currentPipeline.get() == null) {
+                this.modelExecutionDevice = null;
+            }
             log.error("Failed to load LLM model: {}", modelId, e);
             return LlmModelStatusResponse.builder()
                     .modelId(modelId)
@@ -252,14 +417,32 @@ public class LlmExecutionService {
         GenerationPipeline pipeline = currentPipeline.getAndSet(null);
         String modelId = currentModelId.getAndSet(null);
         currentSamplingConfig.set(null);
+        currentThinkingSamplingConfig.set(null);
+        cancelRequested.set(false);
         currentDecoderPath = null;
         currentKvBucket = 0;
         currentModelContextWindow = 0;
         currentHiddenSize = 0;
+        currentModelInfo = LocalModelMetadata.ModelInfo.EMPTY;
+        currentChatTemplate = null;
         if (pipeline != null) {
-            pipeline.close();
+            try {
+                executeOnModelLane(() -> {
+                    pipeline.close();
+                    trimGpuMemoryPoolsAfterOperation();
+                    return null;
+                });
+            } catch (Exception e) {
+                log.warn("Failed to close LLM pipeline cleanly on execution lane: {}", e.getMessage());
+                try {
+                    pipeline.close();
+                } catch (Exception ignored) {
+                    // best effort
+                }
+            }
             log.info("Unloaded LLM model: {}", modelId);
         }
+        this.modelExecutionDevice = null;
     }
 
     /**
@@ -269,6 +452,14 @@ public class LlmExecutionService {
         String modelId = currentModelId.get();
         GenerationPipeline pipeline = currentPipeline.get();
         boolean loaded = pipeline != null && modelId != null;
+        return buildStatusResponse(modelId, pipeline, loaded, loaded ? "Model ready" : "No model loaded");
+    }
+
+    private LlmModelStatusResponse buildStatusResponse(
+            String modelId,
+            GenerationPipeline pipeline,
+            boolean loaded,
+            String message) {
         int effectiveMaxContext = loaded
                 ? effectiveExecutionContext(
                         decoderConfig.getMaxContextLength(),
@@ -276,7 +467,7 @@ public class LlmExecutionService {
                         currentKvBucket)
                 : 0;
 
-        return LlmModelStatusResponse.builder()
+        LlmModelStatusResponse.LlmModelStatusResponseBuilder builder = LlmModelStatusResponse.builder()
                 .modelId(modelId)
                 .loaded(loaded)
                 .memoryUsageMb(loaded ? estimateMemoryUsageMb(null) : 0)
@@ -284,8 +475,95 @@ public class LlmExecutionService {
                 .decoderPath(loaded ? this.currentDecoderPath : null)
                 .maxContextLength(effectiveMaxContext)
                 .kvBucket(loaded ? this.currentKvBucket : 0)
-                .message(loaded ? "Model ready" : "No model loaded")
-                .build();
+                .message(message);
+
+        if (loaded) {
+            LocalModelMetadata.ModelInfo info = this.currentModelInfo != null
+                    ? this.currentModelInfo : LocalModelMetadata.ModelInfo.EMPTY;
+            if (info.supportsImageInput() != null) {
+                builder.supportsImageInput(info.supportsImageInput());
+            } else {
+                builder.supportsImageInput(false);
+            }
+            LocalModelMetadata.ThinkingControls thinking = info.thinking();
+            if (thinking != null && thinking.supported()) {
+                builder.thinkingVariants(thinking.values());
+                if (!thinking.labels().isEmpty()) {
+                    builder.thinkingLabels(thinking.labels());
+                }
+                if (!thinking.defaultValue().isBlank()) {
+                    builder.defaultThinking(thinking.defaultValue());
+                }
+                if (thinking.toggleArgument() != null) {
+                    builder.thinkingToggleArgument(thinking.toggleArgument());
+                }
+                if (thinking.effortArgument() != null) {
+                    builder.thinkingEffortArgument(thinking.effortArgument());
+                }
+            }
+            if (this.currentModelContextWindow > 0) {
+                builder.declaredContextLength(this.currentModelContextWindow);
+            }
+            if (pipeline != null) {
+                GenerationRuntimeBudget.RuntimeEnvelope envelope = pipeline.getRuntimeEnvelope();
+                if (envelope != null) {
+                    if (envelope.getDeclaredContextLength() > 0) {
+                        builder.declaredContextLength(envelope.getDeclaredContextLength());
+                    }
+                    if (envelope.getMaxPrefillLength() > 0) {
+                        builder.maxPrefillLength(envelope.getMaxPrefillLength());
+                    }
+                    if (envelope.getMaxKvCacheLength() > 0) {
+                        builder.maxKvCacheLength(envelope.getMaxKvCacheLength());
+                    }
+                    if (envelope.getPrefillChunkSize() > 0) {
+                        builder.prefillChunkSize(envelope.getPrefillChunkSize());
+                    }
+                    if (envelope.getSizingMode() != null) {
+                        builder.sizingMode(envelope.getSizingMode().name().toLowerCase(Locale.ROOT));
+                    }
+                    if (envelope.getSummary() != null && !envelope.getSummary().isBlank()) {
+                        builder.runtimeSizingSummary(envelope.getSummary());
+                    }
+                    if (envelope.estimatedTotalMemoryBytes() > 0) {
+                        builder.estimatedMemoryBytes(envelope.estimatedTotalMemoryBytes());
+                    }
+                    if (envelope.getAvailableMemoryBytes() > 0) {
+                        builder.availableMemoryBytes(envelope.getAvailableMemoryBytes());
+                    }
+                } else {
+                    int maxPrefill = pipeline.getEffectiveMaxPrefillLength();
+                    int maxKv = pipeline.getEffectiveMaxKvCacheLength();
+                    int prefillChunk = pipeline.getEffectivePrefillChunkSize();
+                    if (maxPrefill > 0) builder.maxPrefillLength(maxPrefill);
+                    if (maxKv > 0) builder.maxKvCacheLength(maxKv);
+                    if (prefillChunk > 0) builder.prefillChunkSize(prefillChunk);
+                }
+                var pool = pipeline.getPrefixBlockPool();
+                builder.prefixCacheStats(pool != null ? pool.toStatsMap() : Map.of("enabled", false));
+                AutoFitAdmissionPlanner.AdmissionReceipt receipt = pipeline.getAdmissionReceipt();
+                if (receipt != null) {
+                    Map<String, Object> receiptMap = new LinkedHashMap<>();
+                    receiptMap.put("admitted", receipt.isAdmitted());
+                    if (receipt.getRefusalReason() != null && !receipt.getRefusalReason().isBlank()) {
+                        receiptMap.put("refusalReason", receipt.getRefusalReason());
+                    }
+                    receiptMap.put("contextTokens", receipt.getContextTokens());
+                    receiptMap.put("parallelStreams", receipt.getParallelStreams());
+                    receiptMap.put("promptCacheBytes", receipt.getPromptCacheBytes());
+                    receiptMap.put("totalRequiredBytes", receipt.getTotalRequiredBytes());
+                    receiptMap.put("availableDeviceBytes", receipt.getAvailableDeviceBytes());
+                    receiptMap.put("headroomBytes", receipt.getHeadroomBytes());
+                    builder.admissionReceipt(receiptMap);
+                }
+                builder.decodePipelineDepth(Math.max(1, Integer.getInteger("kompile.llm.decodePipelineDepth", 1)));
+            }
+            SamplingConfig sc = currentSamplingConfig.get();
+            if (sc != null && sc.getMaxNewTokens() > 0) {
+                builder.maxOutputTokens(sc.getMaxNewTokens());
+            }
+        }
+        return builder.build();
     }
 
     /**
@@ -296,7 +574,7 @@ public class LlmExecutionService {
      */
     public synchronized ExecutionConfigurationSnapshot snapshotExecutionConfiguration(
             LlmGenerateRequest request) {
-        SamplingConfig sampling = buildSamplingConfig(request, currentSamplingConfig.get());
+        SamplingConfig sampling = buildSamplingConfig(request, currentSamplingConfig.get(), this.decoderConfig);
 
         Map<String, Object> resolvedSampling = new LinkedHashMap<>();
         resolvedSampling.put("temperature", sampling.getTemperature());
@@ -380,15 +658,16 @@ public class LlmExecutionService {
                     .finishReason("error")
                     .build();
         }
+        cancelRequested.set(false);
 
         try {
             int maxTokens = request.getMaxTokens();
             long startTime = System.currentTimeMillis();
             SamplingConfig requestSampling = buildSamplingConfig(
-                    request, currentSamplingConfig.get());
+                    request, currentSamplingConfig.get(), this.decoderConfig);
 
-            GenerationResult result = generateWithOptionalContinuation(
-                    pipeline, request.getPrompt(), maxTokens, requestSampling);
+            GenerationResult result = executeOnModelLane(() -> generateWithOptionalContinuation(
+                    pipeline, request.getPrompt(), maxTokens, requestSampling));
 
             long totalTime = System.currentTimeMillis() - startTime;
             String generatedText = result.getText();
@@ -399,12 +678,24 @@ public class LlmExecutionService {
                 generatedText = applyStopSequences(generatedText, stopSequences);
             }
 
+            int promptTokens = Math.max(0, result.getPromptTokenCount());
+            int completionTokens = Math.max(0, result.getGeneratedTokenCount());
+            int totalTokens = result.getTotalTokenCount() > 0
+                    ? result.getTotalTokenCount()
+                    : promptTokens + completionTokens;
+
+            String finishReason = cancelRequested.get()
+                    ? "cancelled"
+                    : (result.getFinishReason() != null ? result.getFinishReason().name() : "completed");
+
             return LlmGenerateResponse.builder()
                     .generatedText(generatedText)
                     .tokensPerSecond(result.getTokensPerSecond())
                     .firstTokenLatencyMs(result.getFirstTokenLatencyMs())
-                    .totalTokens(result.getTotalTokenCount())
-                    .finishReason(result.getFinishReason() != null ? result.getFinishReason().name() : "completed")
+                    .promptTokens(promptTokens)
+                    .completionTokens(completionTokens)
+                    .totalTokens(totalTokens)
+                    .finishReason(finishReason)
                     .totalTimeMs(totalTime)
                     .build();
 
@@ -416,6 +707,7 @@ public class LlmExecutionService {
                     .build();
         } finally {
             generating.set(false);
+            trimGpuMemoryPoolsOnLane();
         }
     }
 
@@ -442,35 +734,80 @@ public class LlmExecutionService {
                     .finishReason("error: generation already in progress")
                     .build();
         }
+        cancelRequested.set(false);
 
         try {
             int maxTokens = request.getMaxTokens();
             long startTime = System.currentTimeMillis();
             StringBuilder fullText = new StringBuilder();
+            AtomicInteger tokenCount = new AtomicInteger(0);
+            AtomicLong firstTokenLatencyMs = new AtomicLong(0L);
+            AtomicBoolean stoppedBySequence = new AtomicBoolean(false);
+            List<String> stopSequences = effectiveStopSequences(request);
             SamplingConfig requestSampling = buildSamplingConfig(
-                    request, currentSamplingConfig.get());
-            SamplingConfig previousSampling = pipeline.getSamplingConfig();
+                    request, currentSamplingConfig.get(), this.decoderConfig);
 
-            pipeline.setSamplingConfig(requestSampling);
-            try {
-                pipeline.generateStream(
-                        request.getPrompt(),
-                        maxTokens,
-                        token -> {
-                            fullText.append(token);
-                            tokenCallback.accept(token);
-                        }
-                );
-            } finally {
-                pipeline.setSamplingConfig(previousSampling);
-            }
+            executeOnModelLane(() -> {
+                SamplingConfig previousSampling = pipeline.getSamplingConfig();
+                pipeline.setSamplingConfig(requestSampling);
+                try {
+                    pipeline.generateStream(
+                            request.getPrompt(),
+                            maxTokens,
+                            token -> {
+                                if (token == null || stoppedBySequence.get() || cancelRequested.get()) {
+                                    return;
+                                }
+                                if (tokenCount.incrementAndGet() == 1) {
+                                    firstTokenLatencyMs.set(System.currentTimeMillis() - startTime);
+                                }
+                                int beforeLen = fullText.length();
+                                fullText.append(token);
+                                if (stopSequences != null && !stopSequences.isEmpty()) {
+                                    String truncated = applyStopSequences(fullText.toString(), stopSequences);
+                                    if (truncated.length() < fullText.length()) {
+                                        stoppedBySequence.set(true);
+                                        fullText.setLength(truncated.length());
+                                        if (truncated.length() > beforeLen && tokenCallback != null) {
+                                            tokenCallback.accept(truncated.substring(beforeLen));
+                                        }
+                                        pipeline.cancelActiveGeneration();
+                                        return;
+                                    }
+                                }
+                                if (tokenCallback != null) {
+                                    tokenCallback.accept(token);
+                                }
+                            }
+                    );
+                } finally {
+                    pipeline.setSamplingConfig(previousSampling);
+                }
+                return null;
+            });
 
             long totalTime = System.currentTimeMillis() - startTime;
+            int generatedTokens = tokenCount.get();
+            double tps = totalTime > 0 ? generatedTokens * 1000.0 / totalTime : 0.0;
+            String finishReason;
+            if (cancelRequested.get() && !stoppedBySequence.get()) {
+                finishReason = "cancelled";
+            } else if (stoppedBySequence.get()) {
+                finishReason = "stop";
+            } else if (maxTokens > 0 && generatedTokens >= maxTokens) {
+                finishReason = "length";
+            } else {
+                finishReason = "completed";
+            }
 
             return LlmGenerateResponse.builder()
                     .generatedText(fullText.toString())
+                    .tokensPerSecond(tps)
+                    .firstTokenLatencyMs(firstTokenLatencyMs.get())
+                    .completionTokens(generatedTokens)
+                    .totalTokens(generatedTokens)
                     .totalTimeMs(totalTime)
-                    .finishReason("completed")
+                    .finishReason(finishReason)
                     .build();
 
         } catch (Exception e) {
@@ -481,6 +818,200 @@ public class LlmExecutionService {
                     .build();
         } finally {
             generating.set(false);
+            trimGpuMemoryPoolsOnLane();
+        }
+    }
+
+    /**
+     * Structured chat using the loaded model's native Jinja chat template, supporting
+     * templateArguments (thinking/reasoning controls), reasoningContent splitting, and native
+     * tool calls. Falls back to {@link #chat(ChatRequest, ChatTemplateService)} when the loaded
+     * model declares no chat template.
+     */
+    public synchronized ChatResponse chatStructured(
+            List<ChatMessage> messages,
+            List<Map<String, Object>> tools,
+            String toolChoice,
+            Map<String, Object> templateArguments,
+            LlmGenerateRequest samplingRequest,
+            ChatTemplateService fallbackTemplateService) {
+        return chatStructuredInternal(
+                messages, tools, toolChoice, templateArguments, samplingRequest, fallbackTemplateService, null);
+    }
+
+    /**
+     * Structured chat with live incremental token streaming through the loaded model's native
+     * Jinja chat template. Falls back to {@link #chatStreaming(ChatRequest, ChatTemplateService, Consumer)}
+     * when the loaded model declares no chat template.
+     */
+    public synchronized ChatResponse chatStructuredStreaming(
+            List<ChatMessage> messages,
+            List<Map<String, Object>> tools,
+            String toolChoice,
+            Map<String, Object> templateArguments,
+            LlmGenerateRequest samplingRequest,
+            ChatTemplateService fallbackTemplateService,
+            Consumer<String> deltaCallback) {
+        return chatStructuredInternal(
+                messages, tools, toolChoice, templateArguments, samplingRequest, fallbackTemplateService, deltaCallback);
+    }
+
+    private ChatResponse chatStructuredInternal(
+            List<ChatMessage> messages,
+            List<Map<String, Object>> tools,
+            String toolChoice,
+            Map<String, Object> templateArguments,
+            LlmGenerateRequest samplingRequest,
+            ChatTemplateService fallbackTemplateService,
+            Consumer<String> deltaCallback) {
+        if (messages == null || messages.isEmpty()) {
+            return ChatResponse.builder()
+                    .assistantMessage("")
+                    .finishReason("error: no messages provided")
+                    .build();
+        }
+        GenerationPipeline pipeline = currentPipeline.get();
+        if (pipeline == null) {
+            return ChatResponse.builder()
+                    .assistantMessage("")
+                    .finishReason("error: no model loaded")
+                    .build();
+        }
+        if (currentChatTemplate == null || currentChatTemplate.isBlank()) {
+            ChatRequest fallback = ChatRequest.builder()
+                    .messages(messages)
+                    .maxTokens(samplingRequest.getMaxTokens())
+                    .temperature(samplingRequest.getTemperature())
+                    .topK(samplingRequest.getTopK())
+                    .topP(samplingRequest.getTopP())
+                    .repetitionPenalty(samplingRequest.getRepetitionPenalty())
+                    .doSample(samplingRequest.isDoSample())
+                    .presetName(samplingRequest.getPresetName())
+                    .stopSequences(samplingRequest.getStopSequences())
+                    .build();
+            return deltaCallback != null
+                    ? chatStreaming(fallback, fallbackTemplateService, deltaCallback)
+                    : chat(fallback, fallbackTemplateService);
+        }
+        if (generating.getAndSet(true)) {
+            return ChatResponse.builder()
+                    .assistantMessage("")
+                    .finishReason("error: generation already in progress")
+                    .build();
+        }
+        cancelRequested.set(false);
+        try {
+            long startTime = System.currentTimeMillis();
+            int maxTokens = samplingRequest.getMaxTokens() > 0 ? samplingRequest.getMaxTokens() : 256;
+            SamplingConfig modeDefaults = selectModeSamplingDefaults(templateArguments);
+            SamplingConfig requestSampling = buildSamplingConfig(
+                    samplingRequest, modeDefaults, this.decoderConfig);
+
+            List<ChatTemplate.Message> nativeMessages = new ArrayList<>(messages.size());
+            for (ChatMessage msg : messages) {
+                if (msg == null) continue;
+                String role = msg.getRole() == null || msg.getRole().isBlank()
+                        ? "user" : msg.getRole().trim().toLowerCase(Locale.ROOT);
+                nativeMessages.add(new ChatTemplate.Message(role, msg.getContent() == null ? "" : msg.getContent()));
+            }
+            List<ChatTemplate.Tool> nativeTools = toNativeTools(tools);
+            ChatTemplate.ToolChoice nativeToolChoice = parseToolChoice(toolChoice, !nativeTools.isEmpty());
+
+            ChatTemplate.Request nativeRequest = ChatTemplate.Request.builder()
+                    .messages(nativeMessages)
+                    .tools(nativeTools)
+                    .addGenerationPrompt(true)
+                    .toolDefinitionFormat(ChatTemplate.ToolDefinitionFormat.STANDARD)
+                    .toolCallFormat(ChatTemplate.ToolCallFormat.NATIVE)
+                    .toolChoice(nativeToolChoice)
+                    .templateArguments(templateArguments == null ? Map.of() : templateArguments)
+                    .build();
+
+            List<String> stopSequences = effectiveStopSequences(samplingRequest);
+            AtomicBoolean stoppedBySequence = new AtomicBoolean(false);
+            ChatGenerationResult result = executeOnModelLane(() -> {
+                if (deltaCallback == null) {
+                    return pipeline.generateChat(nativeRequest, maxTokens, requestSampling);
+                }
+                StringBuilder streamedRaw = new StringBuilder();
+                return pipeline.generateChatStream(
+                        nativeRequest,
+                        maxTokens,
+                        requestSampling,
+                        delta -> {
+                            if (delta == null || delta.isEmpty() || stoppedBySequence.get() || cancelRequested.get()) {
+                                return;
+                            }
+                            int beforeLen = streamedRaw.length();
+                            streamedRaw.append(delta);
+                            if (stopSequences != null && !stopSequences.isEmpty()) {
+                                String truncated = applyStopSequences(streamedRaw.toString(), stopSequences);
+                                if (truncated.length() < streamedRaw.length()) {
+                                    stoppedBySequence.set(true);
+                                    streamedRaw.setLength(truncated.length());
+                                    if (truncated.length() > beforeLen) {
+                                        deltaCallback.accept(truncated.substring(beforeLen));
+                                    }
+                                    pipeline.cancelActiveGeneration();
+                                    return;
+                                }
+                            }
+                            deltaCallback.accept(delta);
+                        },
+                        () -> cancelRequested.get() || stoppedBySequence.get());
+            });
+            long totalTime = System.currentTimeMillis() - startTime;
+
+            String content = result.getContent() != null ? result.getContent() : "";
+            String reasoning = result.getReasoningContent() != null ? result.getReasoningContent() : "";
+            List<Map<String, Object>> parsedToolCalls = toOpenAiToolCalls(result.getToolCalls());
+            if (content.isBlank() && reasoning.isBlank() && parsedToolCalls.isEmpty() && result.getRawText() != null) {
+                content = result.getRawText();
+            }
+
+            if (stopSequences != null && !stopSequences.isEmpty() && !content.isEmpty()) {
+                content = applyStopSequences(content, stopSequences);
+            }
+
+            GenerationResult gen = result.getGeneration();
+            int promptTokens = gen != null ? Math.max(0, gen.getPromptTokenCount()) : 0;
+            int completionTokens = gen != null ? Math.max(0, gen.getGeneratedTokenCount()) : 0;
+            int totalTokens = gen != null && gen.getTotalTokenCount() > 0
+                    ? gen.getTotalTokenCount() : promptTokens + completionTokens;
+            double tps = gen != null ? gen.getTokensPerSecond() : 0.0;
+            String finishReason;
+            if (cancelRequested.get() && !stoppedBySequence.get()) {
+                finishReason = "cancelled";
+            } else if (stoppedBySequence.get()) {
+                finishReason = "stop";
+            } else if (!parsedToolCalls.isEmpty()) {
+                finishReason = "tool_calls";
+            } else if (gen != null && gen.getFinishReason() != null) {
+                finishReason = gen.getFinishReason().name();
+            } else {
+                finishReason = "completed";
+            }
+
+            return ChatResponse.builder()
+                    .assistantMessage(content)
+                    .reasoningContent(reasoning.isEmpty() ? null : reasoning)
+                    .toolCalls(parsedToolCalls.isEmpty() ? null : parsedToolCalls)
+                    .tokensPerSecond(tps)
+                    .promptTokens(promptTokens)
+                    .completionTokens(completionTokens)
+                    .totalTokens(totalTokens)
+                    .finishReason(finishReason)
+                    .totalTimeMs(totalTime)
+                    .build();
+        } catch (Exception e) {
+            log.error("Structured chat generation failed", e);
+            return ChatResponse.builder()
+                    .assistantMessage("")
+                    .finishReason("error: " + e.getMessage())
+                    .build();
+        } finally {
+            generating.set(false);
+            trimGpuMemoryPoolsOnLane();
         }
     }
 
@@ -515,6 +1046,8 @@ public class LlmExecutionService {
                 .assistantMessage(response.getGeneratedText())
                 .formattedPrompt(formattedPrompt)
                 .tokensPerSecond(response.getTokensPerSecond())
+                .promptTokens(response.getPromptTokens())
+                .completionTokens(response.getCompletionTokens())
                 .totalTokens(response.getTotalTokens())
                 .finishReason(response.getFinishReason())
                 .totalTimeMs(response.getTotalTimeMs())
@@ -552,6 +1085,8 @@ public class LlmExecutionService {
                 .assistantMessage(response.getGeneratedText())
                 .formattedPrompt(formattedPrompt)
                 .tokensPerSecond(response.getTokensPerSecond())
+                .promptTokens(response.getPromptTokens())
+                .completionTokens(response.getCompletionTokens())
                 .totalTokens(response.getTotalTokens())
                 .finishReason(response.getFinishReason())
                 .totalTimeMs(response.getTotalTimeMs())
@@ -600,10 +1135,25 @@ public class LlmExecutionService {
     }
 
     /**
-     * Cancel any ongoing generation.
+     * Cooperatively cancel any ongoing generation.
+     *
+     * <p>Sets the cancellation flag and notifies the active {@link GenerationPipeline} without
+     * prematurely clearing {@link #isGenerating()}; the in-flight generation clears
+     * {@code generating} once its execution unwinds.</p>
      */
     public void cancelGeneration() {
-        generating.set(false);
+        cancelRequested.set(true);
+        GenerationPipeline pipeline = currentPipeline.get();
+        if (pipeline != null) {
+            pipeline.cancelActiveGeneration();
+        }
+    }
+
+    /**
+     * Whether cooperative cancellation has been requested for the active generation.
+     */
+    public boolean isCancelRequested() {
+        return cancelRequested.get();
     }
 
     /**
@@ -656,6 +1206,20 @@ public class LlmExecutionService {
                 .speculativeConfig(this.speculativeConfig);
 
         if (loaded) {
+            ModelIOConfig ioConfig = pipeline.getIoConfig();
+            if (ioConfig != null) {
+                builder.logitsOutputName(ioConfig.getLogitsOutputName());
+                if (ioConfig.getKvCacheNames() != null) {
+                    builder.kvCacheKeyNames(ioConfig.getKvCacheNames().keyNames);
+                    builder.kvCacheValueNames(ioConfig.getKvCacheNames().valueNames);
+                }
+            }
+            SameDiff decoder = pipeline.getDecoder();
+            if (decoder != null) {
+                builder.inputNames(decoder.inputs() != null ? new ArrayList<>(decoder.inputs()) : List.of());
+                builder.outputNames(decoder.outputs() != null ? new ArrayList<>(decoder.outputs()) : List.of());
+            }
+
             // Build current sampling config snapshot
             SamplingConfig sc = currentSamplingConfig.get();
             if (sc != null) {
@@ -741,10 +1305,10 @@ public class LlmExecutionService {
         creative.put("name", "creative");
         creative.put("displayName", "Creative");
         creative.put("description", "High randomness for creative/imaginative text generation.");
-        creative.put("temperature", 1.2);
-        creative.put("topK", 0);
+        creative.put("temperature", 0.9);
+        creative.put("topK", 50);
         creative.put("topP", 0.95);
-        creative.put("repetitionPenalty", 1.2);
+        creative.put("repetitionPenalty", 1.0);
         creative.put("doSample", true);
         presets.add(creative);
 
@@ -753,8 +1317,8 @@ public class LlmExecutionService {
         precise.put("displayName", "Precise");
         precise.put("description", "Low randomness for accurate, focused output.");
         precise.put("temperature", 0.3);
-        precise.put("topK", 10);
-        precise.put("topP", 0.8);
+        precise.put("topK", 0);
+        precise.put("topP", 0.85);
         precise.put("repetitionPenalty", 1.0);
         precise.put("doSample", true);
         presets.add(precise);
@@ -793,24 +1357,31 @@ public class LlmExecutionService {
 
             while (last.isTruncated()
                     && !session.isEosReached()
-                    && session.getRemainingCapacity() > 0) {
+                    && session.getRemainingCapacity() > 0
+                    && !cancelRequested.get()) {
                 int nextBudget = Math.min(chunkTokens, session.getRemainingCapacity());
                 last = session.continueGeneration(nextBudget);
                 chunks++;
             }
+            if (cancelRequested.get()) {
+                session.cancel();
+            }
 
             int[] allTokens = session.getAllTokens();
             long elapsedMs = System.currentTimeMillis() - startedAt;
+            GenerationResult.FinishReason finishReason = cancelRequested.get()
+                    ? GenerationResult.FinishReason.CANCELLED
+                    : last.getFinishReason();
             log.info("Completed retained-KV generation in {} chunk(s): generated={}, finishReason={}, "
                             + "remainingCapacity={}",
-                    chunks, allTokens.length, last.getFinishReason(), session.getRemainingCapacity());
+                    chunks, allTokens.length, finishReason, session.getRemainingCapacity());
             return GenerationResult.builder()
                     .text(session.getFullText())
                     .tokenIds(allTokens)
                     .generatedTokenCount(allTokens.length)
                     .promptTokenCount(first.getPromptTokenCount())
                     .totalTokenCount(first.getPromptTokenCount() + allTokens.length)
-                    .finishReason(last.getFinishReason())
+                    .finishReason(finishReason)
                     .firstTokenLatencyMs(first.getFirstTokenLatencyMs())
                     .generationTimeMs(elapsedMs)
                     .tokensPerSecond(elapsedMs > 0 ? allTokens.length * 1000.0 / elapsedMs : 0.0)
@@ -856,6 +1427,13 @@ public class LlmExecutionService {
     static SamplingConfig buildSamplingConfig(
             LlmGenerateRequest request,
             SamplingConfig defaults) {
+        return buildSamplingConfig(request, defaults, null);
+    }
+
+    static SamplingConfig buildSamplingConfig(
+            LlmGenerateRequest request,
+            SamplingConfig defaults,
+            DecoderConfigRequest decoder) {
         Objects.requireNonNull(request, "request");
         SamplingConfig base = defaults != null ? defaults : SamplingConfig.defaultConfig();
         int maxTokens = request.getMaxTokens();
@@ -863,27 +1441,44 @@ public class LlmExecutionService {
             throw new IllegalArgumentException("maxTokens must be positive: " + maxTokens);
         }
 
+        int effectiveMinTokens = request.getMinTokens() > 0
+                ? request.getMinTokens()
+                : (decoder != null && decoder.getMinNewTokens() > 0 ? decoder.getMinNewTokens() : 0);
+        double effectiveFreqPenalty = request.getFrequencyPenalty() != 0.0
+                ? request.getFrequencyPenalty()
+                : (decoder != null ? decoder.getFrequencyPenalty() : 0.0);
+        double effectivePresPenalty = request.getPresencePenalty() != 0.0
+                ? request.getPresencePenalty()
+                : (decoder != null ? decoder.getPresencePenalty() : 0.0);
         Long requestSeed = request.getSeed() >= 0
                 ? Long.valueOf(request.getSeed())
-                : base.getSeed();
+                : (decoder != null && decoder.getSeed() >= 0
+                        ? Long.valueOf(decoder.getSeed())
+                        : base.getSeed());
         SamplingConfig.SamplingConfigBuilder builder = base.toBuilder()
                 .maxNewTokens(maxTokens)
-                .minNewTokens(Math.min(Math.max(0, request.getMinTokens()), maxTokens))
-                .frequencyPenalty(request.getFrequencyPenalty())
-                .presencePenalty(request.getPresencePenalty())
+                .minNewTokens(Math.min(Math.max(0, effectiveMinTokens), maxTokens))
+                .frequencyPenalty(effectiveFreqPenalty)
+                .presencePenalty(effectivePresPenalty)
                 .repetitionPenalty(request.getRepetitionPenalty())
                 .seed(requestSeed);
+        if (decoder != null && decoder.getEosTokenId() >= 0) {
+            builder.eosTokenId(decoder.getEosTokenId());
+        }
 
         if (request.getPresetName() != null) {
             switch (request.getPresetName().toLowerCase(Locale.ROOT)) {
                 case "greedy":
-                    return builder.doSample(false).temperature(0.0).build();
+                    return builder.doSample(false).temperature(0.0).topK(0).topP(1.0).build();
                 case "default":
-                    return builder.temperature(0.7).topP(0.9).doSample(true).build();
+                    return builder.temperature(0.7).topK(50).topP(0.9).doSample(true).build();
                 case "creative":
                     return builder.temperature(0.9).topK(50).topP(0.95).doSample(true).build();
                 case "precise":
-                    return builder.temperature(0.3).topP(0.85).doSample(true).build();
+                    return builder.temperature(0.3).topK(0).topP(0.85).doSample(true).build();
+                case "model":
+                case "auto":
+                    return builder.build();
                 default:
                     log.warn("Unknown sampling preset '{}', using explicit parameters",
                             request.getPresetName());
@@ -897,6 +1492,419 @@ public class LlmExecutionService {
                 .topP(request.getTopP())
                 .doSample(request.isDoSample() && request.getTemperature() > 0.0)
                 .build();
+    }
+
+    static boolean isPrefixCacheEnabled() {
+        String raw = System.getProperty(PREFIX_CACHE_ENABLED_PROP);
+        if (raw == null || raw.isBlank()) {
+            return true;
+        }
+        return Boolean.parseBoolean(raw.trim());
+    }
+
+    private static void trimGpuMemoryPoolsAfterOperation() {
+        try {
+            var nativeOps = Nd4j.getNativeOps();
+            if (nativeOps == null) return;
+            var affinity = Nd4j.getAffinityManager();
+            if (affinity == null) return;
+            int numDevices = affinity.getNumberOfDevices();
+            for (int device = 0; device < numDevices; device++) {
+                nativeOps.trimMemoryPool(device);
+            }
+        } catch (Throwable ignore) {
+            // best-effort: CPU backends or unit tests without native init safely no-op
+        }
+    }
+
+    private void trimGpuMemoryPoolsOnLane() {
+        if (modelExecutionLane.isShutdown()) {
+            trimGpuMemoryPoolsAfterOperation();
+            return;
+        }
+        try {
+            executeOnModelLane(() -> {
+                trimGpuMemoryPoolsAfterOperation();
+                return null;
+            });
+        } catch (Exception ignore) {
+            // best-effort
+        }
+    }
+
+    private SamplingConfig selectModeSamplingDefaults(Map<String, Object> templateArguments) {
+        LocalModelMetadata.ModelInfo info = this.currentModelInfo;
+        boolean defaultThinking = info != null && info.thinking() != null && info.thinking().defaultThinkingEnabled();
+        boolean thinkingEnabled = LocalModelMetadata.ThinkingControls.isThinkingEnabled(
+                templateArguments, defaultThinking);
+        SamplingConfig thinking = currentThinkingSamplingConfig.get();
+        SamplingConfig nonThinking = currentSamplingConfig.get();
+        return thinkingEnabled && thinking != null ? thinking : nonThinking;
+    }
+
+    /**
+     * Decide whether to delegate KV/prefill runtime sizing to {@link GenerationRuntimeBudget}
+     * (matching {@code SameDiffLanguageModelImpl}) vs. applying explicit operator buckets/ceilings.
+     */
+    static boolean shouldAutoSizeRuntimeEnvelope(
+            KvCacheStrategy cacheStrategy,
+            DecoderConfigRequest decoder) {
+        if (cacheStrategy != KvCacheStrategy.STATIC) {
+            return false;
+        }
+        String explicitAutoSize = System.getProperty(AUTO_SIZE_PROP);
+        if (explicitAutoSize != null && !explicitAutoSize.isBlank()) {
+            return Boolean.parseBoolean(explicitAutoSize.trim());
+        }
+        if (decoder != null && decoder.getMaxContextLength() > 0) {
+            return false;
+        }
+        String seqBucketsOverride = System.getProperty(SEQ_BUCKETS_PROP);
+        if (seqBucketsOverride != null && !seqBucketsOverride.isBlank()) {
+            return false;
+        }
+        String maxPrefillOverride = System.getProperty(MAX_PREFILL_LENGTH_PROP);
+        if (maxPrefillOverride != null && !maxPrefillOverride.isBlank()) {
+            return false;
+        }
+        return true;
+    }
+
+    static SamplingConfig modelSamplingDefaults(
+            String modelId,
+            String architecture,
+            String artifactName,
+            GenerationMode mode) {
+        String identity = String.join(" ",
+                modelId == null ? "" : modelId,
+                artifactName == null ? "" : artifactName);
+        String normalizedArchitecture = architecture == null ? "" : architecture.trim();
+        Optional<ModelFamily> family = Arrays.stream(ModelFamily.values())
+                .filter(candidate -> candidate.getFamilyId().equalsIgnoreCase(normalizedArchitecture))
+                .findFirst();
+        if (family.isEmpty() && !identity.isBlank()) {
+            String normalizedIdentity = identity.toLowerCase(Locale.ROOT)
+                    .replaceAll("[^a-z0-9]", "");
+            family = Arrays.stream(ModelFamily.values())
+                    .filter(candidate -> normalizedIdentity.contains(
+                            candidate.getFamilyId().toLowerCase(Locale.ROOT)
+                                    .replaceAll("[^a-z0-9]", "")))
+                    .findFirst();
+        }
+        return family
+                .flatMap(candidate -> ModelSamplingDefaults.forModel(candidate, identity, mode))
+                .orElseGet(() -> SamplingConfig.defaultConfig());
+    }
+
+    private static boolean isDirectGgufDecoder(Path modelFile) {
+        if (modelFile == null || modelFile.getFileName() == null) {
+            return false;
+        }
+        return modelFile.getFileName().toString()
+                .toLowerCase(Locale.ROOT)
+                .endsWith(".gguf");
+    }
+
+    static long estimateModelLoadPeakBytes(Path modelFile) {
+        if (!isDirectGgufDecoder(modelFile) || !Files.isRegularFile(modelFile)) {
+            return 0L;
+        }
+        try {
+            ConversionOptions conversionOptions = ConversionOptions.forInference();
+            ModelSizeInfo modelSize = new GGMLToSameDiffConverter(conversionOptions)
+                    .estimateModelSize(modelFile.toFile());
+            long residentBytes = modelSize.getTotalBytes();
+            return residentBytes > 0 ? Math.multiplyExact(residentBytes, 2L) : 0L;
+        } catch (Throwable e) {
+            log.debug("Could not estimate GGUF load peak bytes for '{}': {}", modelFile, e.getMessage());
+            return 0L;
+        }
+    }
+
+    private static GenerationPipeline.ModelLoader directGgufModelLoader(
+            Path modelFile, int executionDevice) {
+        return directGgufModelLoader(modelFile, executionDevice, false, 64);
+    }
+
+    private static GenerationPipeline.ModelLoader directGgufModelLoader(
+            Path modelFile, int executionDevice, boolean pagedKvAttention, int pagedKvBlockSize) {
+        if (!isDirectGgufDecoder(modelFile)) {
+            return null;
+        }
+        Map<String, GenerationPipeline.ModelMetadata> metadataByPath = new ConcurrentHashMap<>();
+        return new GenerationPipeline.ModelLoader() {
+            @Override
+            public SameDiff load(String path) throws IOException {
+                try {
+                    ConversionOptions base = ConversionOptions.forInference();
+                    ConversionOptions options = ConversionOptions.builder()
+                            .quantizationMode(base.getQuantizationMode())
+                            .targetDataType(base.getTargetDataType())
+                            .embeddingDataType(base.getEmbeddingDataType())
+                            .preserveTokenizerInfo(base.isPreserveTokenizerInfo())
+                            .useMemoryMapping(base.isUseMemoryMapping())
+                            .pagedKvAttention(pagedKvAttention)
+                            .pagedKvBlockSize(pagedKvBlockSize > 0 ? pagedKvBlockSize : 64)
+                            .build();
+                    GGMLModelImport.ImportedModel imported =
+                            GGMLModelImport.importModelWithMetadata(
+                                    Path.of(path).toFile(),
+                                    options,
+                                    Nd4j.getAffinityManager().getDeviceDescriptor(executionDevice));
+                    long modelBytes = 0L;
+                    try {
+                        modelBytes = Files.size(Path.of(path));
+                    } catch (IOException ignored) {
+                        // optional size metadata
+                    }
+                    metadataByPath.put(path, generationMetadata(imported.getMetadata(), modelBytes));
+                    return imported.getModel();
+                } catch (Exception failure) {
+                    throw new IOException("Failed to import GGUF decoder: " + path, failure);
+                }
+            }
+
+            @Override
+            public GenerationPipeline.ModelMetadata getModelMetadata(String path) {
+                return metadataByPath.getOrDefault(path, GenerationPipeline.ModelMetadata.empty());
+            }
+        };
+    }
+
+    static GenerationPipeline.ModelMetadata generationMetadata(
+            GGMLMetadata.TokenizerInfo tokenizerInfo) {
+        if (tokenizerInfo == null) {
+            return GenerationPipeline.ModelMetadata.empty();
+        }
+        int eosTokenId = tokenizerInfo.getEosTokenId();
+        Set<Integer> stopTokenIds = eosTokenId >= 0 ? Set.of(eosTokenId) : Set.of();
+        return GenerationPipeline.ModelMetadata.of(
+                tokenizerInfo.getBosTokenId(),
+                eosTokenId,
+                tokenizerInfo.getPadTokenId(),
+                tokenizerInfo.getChatTemplate(),
+                stopTokenIds,
+                Set.of());
+    }
+
+    static GenerationPipeline.ModelMetadata generationMetadata(
+            GGMLMetadata metadata, long modelBytes) {
+        if (metadata == null) {
+            return GenerationPipeline.ModelMetadata.empty();
+        }
+        GenerationPipeline.ModelMetadata base = generationMetadata(metadata.getTokenizerInfo());
+        int headDim = metadata.getAttentionKeyLength() > 0
+                ? metadata.getAttentionKeyLength()
+                : (metadata.getAttentionValueLength() > 0
+                        ? metadata.getAttentionValueLength()
+                        : (metadata.getNumAttentionHeads() > 0 && metadata.getHiddenSize() > 0
+                                ? metadata.getHiddenSize() / metadata.getNumAttentionHeads()
+                                : 0));
+        int attentionLayers = countAttentionLayers(metadata);
+        return base.withGeometry(
+                metadata.getContextLength(),
+                metadata.getNumLayers(),
+                attentionLayers,
+                metadata.getHiddenSize(),
+                metadata.getNumKVHeads(),
+                headDim,
+                modelBytes,
+                0);
+    }
+
+    private static int countAttentionLayers(GGMLMetadata metadata) {
+        if (metadata == null) {
+            return 0;
+        }
+        List<Integer> kvPerLayer = metadata.getKvHeadsPerLayer();
+        if (kvPerLayer != null && !kvPerLayer.isEmpty()) {
+            int count = 0;
+            for (Integer h : kvPerLayer) {
+                if (h != null && h > 0) count++;
+            }
+            if (count > 0) return count;
+        }
+        List<String> layerTypes = metadata.getLayerTypes();
+        if (layerTypes != null && !layerTypes.isEmpty()) {
+            int count = 0;
+            for (String t : layerTypes) {
+                if (t != null && t.toLowerCase(Locale.ROOT).contains("full_attention")) {
+                    count++;
+                }
+            }
+            if (count > 0) return count;
+        }
+        if (metadata.getFullAttentionInterval() > 1 && metadata.getNumLayers() > 0) {
+            return Math.max(1, metadata.getNumLayers() / metadata.getFullAttentionInterval());
+        }
+        return metadata.getNumLayers();
+    }
+
+    <T> T executeOnModelLane(Callable<T> operation) throws Exception {
+        Callable<T> deviceBoundOperation = () -> executeOnBoundModelDevice(operation);
+        if (Thread.currentThread() == modelExecutionThread) {
+            return deviceBoundOperation.call();
+        }
+        try {
+            return modelExecutionLane.submit(deviceBoundOperation).get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for staging LLM execution", interrupted);
+        } catch (ExecutionException failed) {
+            Throwable cause = failed.getCause();
+            if (cause instanceof Exception exception) {
+                throw exception;
+            }
+            if (cause instanceof Error error) {
+                throw error;
+            }
+            throw new IllegalStateException("Staging LLM execution failed", cause);
+        }
+    }
+
+    private <T> T executeOnBoundModelDevice(Callable<T> operation) throws Exception {
+        restoreModelExecutionDevice("operation-start", true);
+        Throwable operationFailure = null;
+        try {
+            return operation.call();
+        } catch (Exception | Error failure) {
+            operationFailure = failure;
+            throw failure;
+        } finally {
+            try {
+                restoreModelExecutionDevice("operation-complete", false);
+            } catch (RuntimeException restoreFailure) {
+                if (operationFailure != null) {
+                    operationFailure.addSuppressed(restoreFailure);
+                } else {
+                    throw restoreFailure;
+                }
+            }
+        }
+    }
+
+    private void restoreModelExecutionDevice(String reason, boolean unexpectedAtBoundary) {
+        Integer expectedDevice = this.modelExecutionDevice;
+        if (expectedDevice == null) {
+            return;
+        }
+        int currentDevice = modelDeviceContext.currentDevice();
+        if (currentDevice == expectedDevice) {
+            return;
+        }
+        modelDeviceContext.switchTo(expectedDevice, reason);
+        if (unexpectedAtBoundary) {
+            log.warn("Restored staging model execution device from {} to {} at {}",
+                    currentDevice, expectedDevice, reason);
+        } else {
+            log.debug("Restored staging model execution device from {} to {} after internal execution",
+                    currentDevice, expectedDevice);
+        }
+    }
+
+    void setModelExecutionDeviceForTest(Integer deviceId) {
+        this.modelExecutionDevice = deviceId;
+    }
+
+    interface ModelDeviceContext {
+        int selectDeviceForModel(long requiredBytes);
+
+        int currentDevice();
+
+        void switchTo(int deviceId, String reason);
+    }
+
+    private static final class Nd4jModelDeviceContext implements ModelDeviceContext {
+        @Override
+        public int selectDeviceForModel(long requiredBytes) {
+            if (requiredBytes <= 0 || !Nd4j.getBackendDeviceType().isGpu()) {
+                return Nd4j.getAffinityManager().getDeviceForCurrentThread();
+            }
+            List<Integer> candidates = Nd4j.getAffinityManager().getAvailableDeviceIds();
+            DeviceMemoryManager memoryManager = DeviceMemoryManager.getInstance();
+            int selected = memoryManager.selectBestGpuForAllocation(requiredBytes, candidates);
+            if (selected == DeviceMemoryManager.NO_DEVICE_AVAILABLE) {
+                StringBuilder available = new StringBuilder();
+                for (int candidate : candidates) {
+                    if (available.length() > 0) available.append(", ");
+                    available.append("cuda:").append(candidate).append('=')
+                            .append(memoryManager.getPoolAwareFreeMemory(candidate) / (1024 * 1024))
+                            .append(" MB");
+                }
+                throw new IllegalStateException("No eligible GPU can admit the planned model-load peak of "
+                        + requiredBytes / (1024 * 1024) + " MB (pool-aware available: " + available + ")");
+            }
+            return selected;
+        }
+
+        @Override
+        public int currentDevice() {
+            return DeviceMemoryManager.getInstance().getCurrentDeviceId();
+        }
+
+        @Override
+        public void switchTo(int deviceId, String reason) {
+            DeviceMemoryManager.getInstance().switchDevice(
+                    deviceId, LlmExecutionService.class.getName(), reason);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<ChatTemplate.Tool> toNativeTools(List<Map<String, Object>> tools) {
+        if (tools == null || tools.isEmpty()) {
+            return List.of();
+        }
+        List<ChatTemplate.Tool> out = new ArrayList<>(tools.size());
+        for (Map<String, Object> raw : tools) {
+            if (raw == null) continue;
+            Map<String, Object> fn = raw.get("function") instanceof Map<?, ?> m
+                    ? (Map<String, Object>) m : raw;
+            Object rawName = fn.get("name");
+            if (rawName == null || String.valueOf(rawName).isBlank()) continue;
+            String name = String.valueOf(rawName).trim();
+            String description = fn.get("description") != null ? String.valueOf(fn.get("description")) : "";
+            Map<String, Object> params = fn.get("parameters") instanceof Map<?, ?> p
+                    ? (Map<String, Object>) p : Map.of("type", "object", "properties", Map.of());
+            out.add(ChatTemplate.Tool.function(name, description, params));
+        }
+        return out;
+    }
+
+    private static ChatTemplate.ToolChoice parseToolChoice(String toolChoice, boolean hasTools) {
+        if (!hasTools) {
+            return ChatTemplate.ToolChoice.NONE;
+        }
+        if (toolChoice == null || toolChoice.isBlank()) {
+            return ChatTemplate.ToolChoice.AUTO;
+        }
+        String normalized = toolChoice.trim().toUpperCase(Locale.ROOT);
+        if ("NONE".equals(normalized)) {
+            return ChatTemplate.ToolChoice.NONE;
+        }
+        if ("REQUIRED".equals(normalized) || "ANY".equals(normalized)) {
+            return ChatTemplate.ToolChoice.REQUIRED;
+        }
+        return ChatTemplate.ToolChoice.AUTO;
+    }
+
+    private static List<Map<String, Object>> toOpenAiToolCalls(List<ChatTemplate.ToolCall> calls) {
+        if (calls == null || calls.isEmpty()) {
+            return List.of();
+        }
+        List<Map<String, Object>> out = new ArrayList<>(calls.size());
+        for (int i = 0; i < calls.size(); i++) {
+            ChatTemplate.ToolCall call = calls.get(i);
+            if (call == null || call.getName() == null || call.getName().isBlank()) continue;
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("id", call.getId() != null && !call.getId().isBlank() ? call.getId() : "call_" + i);
+            entry.put("type", "function");
+            Map<String, Object> fn = new LinkedHashMap<>();
+            fn.put("name", call.getName());
+            fn.put("arguments", call.getArguments() != null ? call.getArguments() : Map.of());
+            entry.put("function", fn);
+            out.add(entry);
+        }
+        return out;
     }
 
     /**
@@ -946,6 +1954,38 @@ public class LlmExecutionService {
 
     private static Map<String, Object> immutableMap(Map<String, Object> values) {
         return Collections.unmodifiableMap(new LinkedHashMap<>(values));
+    }
+
+    /**
+     * Resolve effective model context window and hidden size, preferring metadata probed directly
+     * from the model artifact ({@code .sdz}/{@code .sdnb} FlatGraph metadata, GGUF header, or
+     * sibling {@code config.json}) over static {@link LlmModelSet} fallbacks.
+     */
+    public static int[] resolveModelContextAndHiddenSize(
+            int probedContextLength,
+            int probedHiddenSize,
+            LlmModelSet modelSet,
+            int decoderMaxContextLength) {
+        int modelContextWindow;
+        if (probedContextLength > 0) {
+            modelContextWindow = probedContextLength;
+        } else if (modelSet != null && modelSet.getMaxPositionEmbeddings() > 0) {
+            modelContextWindow = modelSet.getMaxPositionEmbeddings();
+        } else {
+            modelContextWindow = decoderMaxContextLength > 0 ? decoderMaxContextLength : 2048;
+        }
+        if (decoderMaxContextLength > 0) {
+            modelContextWindow = Math.min(modelContextWindow, decoderMaxContextLength);
+        }
+        int hiddenSize;
+        if (probedHiddenSize > 0) {
+            hiddenSize = probedHiddenSize;
+        } else if (modelSet != null && modelSet.getHiddenSize() > 0) {
+            hiddenSize = modelSet.getHiddenSize();
+        } else {
+            hiddenSize = 0;
+        }
+        return new int[]{modelContextWindow, hiddenSize};
     }
 
     /**

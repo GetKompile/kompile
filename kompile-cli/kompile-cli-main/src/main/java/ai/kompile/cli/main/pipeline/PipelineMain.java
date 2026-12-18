@@ -8,7 +8,8 @@ import java.util.concurrent.Callable;
 @CommandLine.Command(name = "pipeline",
         subcommands = {
                 PipelineValidate.class,
-                PipelineListSteps.class
+                PipelineListSteps.class,
+                PipelineBatch.class
         },
         modelTransformer = PipelineMain.OptionalNewStepTransformer.class,
         mixinStandardHelpOptions = false,

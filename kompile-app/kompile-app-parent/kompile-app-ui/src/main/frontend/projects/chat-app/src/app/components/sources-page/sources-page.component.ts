@@ -5,8 +5,9 @@
  * you may not use this file except in compliance with the License.
  */
 import { CommonModule } from '@angular/common';
-import { Component, OnDestroy, OnInit, Optional } from '@angular/core';
+import { Component, ElementRef, NgZone, OnDestroy, OnInit, Optional, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { ActivatedRoute, ParamMap } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatCheckboxModule } from '@angular/material/checkbox';
@@ -15,11 +16,13 @@ import { MatDialog, MatDialogModule } from '@angular/material/dialog';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatIconModule } from '@angular/material/icon';
 import { MatInputModule } from '@angular/material/input';
+import { MatProgressBarModule } from '@angular/material/progress-bar';
 import { MatProgressSpinnerModule } from '@angular/material/progress-spinner';
 import { MatSelectModule } from '@angular/material/select';
 import { MatSlideToggleModule } from '@angular/material/slide-toggle';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
 import { MatTabsModule } from '@angular/material/tabs';
+import { Subscription } from 'rxjs';
 import { finalize } from 'rxjs/operators';
 import {
   WorkspaceFolderDialogComponent,
@@ -32,9 +35,13 @@ import {
   DiscoveredPeerEntry,
   HarnessSourceEntry,
   HarnessSourcesService,
+  HuggingFaceModelCandidate,
   HuggingFaceModelEntry,
+  HuggingFaceRepoInspectResponse,
+  LocalModelAdapterDescriptor,
   LocalModelDiagnosticsLogRef,
   LocalModelDiagnosticsResponse,
+  LocalModelDownloadJob,
   LocalModelEntry,
   LocalModelsStatusResponse,
   PeerArtifactsResponse,
@@ -68,6 +75,7 @@ import {
     MatFormFieldModule,
     MatIconModule,
     MatInputModule,
+    MatProgressBarModule,
     MatProgressSpinnerModule,
     MatSelectModule,
     MatSlideToggleModule,
@@ -230,7 +238,28 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localRuntimePrefillInput = 'auto';
   localRuntimeKvInput = 'auto';
   localRuntimeChunkInput = 'auto';
+  localRuntimeStreamsInput = 'auto';
+  localRuntimePagedBlockInput = 'auto';
+  localRuntimeDecodeDepthInput = 'auto';
+  localRuntimeFailClosedInput = 'auto';
+  localRuntimePagedKvInput = 'auto';
+  localRuntimeMaxQueueInput = 'auto';
+  localRuntimeNgramSpecInput = 'auto';
+  localRuntimeKvPreemptInput = 'auto';
+  localRuntimeKvHostSwapInput = 'auto';
+  localRuntimePersistPrefixInput = 'auto';
+  localRuntimeColdKvQuantInput = 'auto';
+  localRuntimeActiveKvQuantInput = 'auto';
+  localRuntimeAsyncDetokInput = 'auto';
+  localRuntimeLoraHooksInput = 'auto';
   localRuntimeSaving = false;
+  localAdapters: LocalModelAdapterDescriptor[] = [];
+  localAdaptersModelId = '';
+  localAdaptersRunning = false;
+  localAdaptersMessage = '';
+  localAdaptersBusy = false;
+  localAdapterIdInput = '';
+  localAdapterPathInput = '';
   localDiagDspInput = '';
   localDiagDspLevel = 'full';
   localDiagServingLogLevel = 'WARN';
@@ -242,6 +271,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   localDiagConfigFile = '';
   localDiagRecentLogs: LocalModelDiagnosticsLogRef[] = [];
   localDiagSaving = false;
+  localDiagDetailsOpen = false;
+  @ViewChild('localDiagDetails') localDiagDetailsRef?: ElementRef<HTMLDetailsElement>;
+  private routeSub: Subscription | null = null;
   readonly dspDiagnosticPresets: Array<{ label: string; value: string }> = [
     { label: 'Off', value: '' },
     { label: 'ALL', value: 'ALL' },
@@ -257,6 +289,14 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   hfResults: HuggingFaceModelEntry[] = [];
   hfSearched = false;
   hfCustomRepo = '';
+  hfInspectLoading = false;
+  hfInspectTarget = '';
+  hfInspectedRepo: HuggingFaceRepoInspectResponse | null = null;
+  hfDownloads: LocalModelDownloadJob[] = [];
+  private readonly downloadEventSources = new Map<string, EventSource>();
+  private readonly dismissedDownloadIds = new Set<string>();
+  private readonly notifiedDownloadIds = new Set<string>();
+  private downloadPollHandle: ReturnType<typeof setInterval> | null = null;
   peerModelsResponse: PeerModelsResponse | null = null;
   peerModelsLoading = false;
 
@@ -289,7 +329,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   constructor(
     private readonly api: HarnessSourcesService,
     private readonly snackBar: MatSnackBar,
-    @Optional() private readonly dialog?: MatDialog
+    @Optional() private readonly dialog?: MatDialog,
+    @Optional() private readonly route?: ActivatedRoute,
+    @Optional() private readonly ngZone?: NgZone
   ) {}
 
   browseDirectoryFor(target: 'sourceRef' | 'blobLocalPath'): void {
@@ -363,11 +405,74 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.refreshAll(false);
+    if (this.route?.queryParamMap) {
+      this.routeSub = this.route.queryParamMap.subscribe(params => {
+        this.applyRouteQueryParams(params);
+      });
+    } else {
+      this.applyHashQueryParams();
+    }
     this.configurePolling();
   }
 
   ngOnDestroy(): void {
     this.stopPolling();
+    this.closeAllDownloadStreams();
+    if (this.routeSub) {
+      this.routeSub.unsubscribe();
+      this.routeSub = null;
+    }
+  }
+
+  onLocalDiagDetailsToggle(event: Event): void {
+    const target = event.target as HTMLDetailsElement | null;
+    if (target) {
+      this.localDiagDetailsOpen = target.open;
+    }
+  }
+
+  private applyRouteQueryParams(params: ParamMap): void {
+    const tab = (params.get('tab') || '').trim().toLowerCase();
+    const section = (params.get('section') || '').trim().toLowerCase();
+    this.applyDeepLink(tab, section);
+  }
+
+  private applyHashQueryParams(): void {
+    const hash = typeof window !== 'undefined' ? (window.location?.hash || '') : '';
+    const qIdx = hash.indexOf('?');
+    if (qIdx < 0) return;
+    const sp = new URLSearchParams(hash.slice(qIdx + 1));
+    this.applyDeepLink((sp.get('tab') || '').trim().toLowerCase(), (sp.get('section') || '').trim().toLowerCase());
+  }
+
+  private applyDeepLink(tab: string, section: string): void {
+    const openDiagnostics = section === 'diagnostics' || section === 'log-level' || section === 'logging';
+    let targetTab: number | null = null;
+    if (tab === 'sources' || tab === '0') targetTab = 0;
+    else if (tab === 'browse' || tab === '1') targetTab = 1;
+    else if (tab === 'search' || tab === '2') targetTab = 2;
+    else if (tab === 'peers' || tab === '3') targetTab = 3;
+    else if (tab === 'local-models' || tab === 'models' || tab === '4' || openDiagnostics) targetTab = 4;
+
+    if (openDiagnostics) {
+      this.localDiagDetailsOpen = true;
+    }
+    if (targetTab !== null && targetTab !== this.activeTab) {
+      this.onTabChange(targetTab);
+    } else if (openDiagnostics && this.activeTab === 4 && !this.localModelsStatus) {
+      this.onTabChange(4);
+    }
+    if (openDiagnostics) {
+      setTimeout(() => {
+        const el = this.localDiagDetailsRef?.nativeElement;
+        if (el) {
+          el.open = true;
+          if (typeof el.scrollIntoView === 'function') {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        }
+      }, 0);
+    }
   }
 
   toggleAutoRefresh(): void {
@@ -1058,7 +1163,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes < 1024 * 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TB`;
   }
 
   supportsArtifactCatalog(s: HarnessSourceEntry): boolean {
@@ -1223,6 +1330,26 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
         }
       });
     this.refreshLocalDiagnostics(true);
+    this.refreshLocalModelDownloads(true);
+  }
+
+  refreshLocalModelDownloads(silent = true): void {
+    if (typeof this.api.listLocalModelDownloads !== 'function') return;
+    this.api.listLocalModelDownloads(silent).subscribe({
+      next: res => {
+        const incoming = Array.isArray(res?.downloads) ? res.downloads : [];
+        for (const job of incoming) {
+          this.applyDownloadEvent(job, true);
+          if (job.active) {
+            this.attachDownloadStream(job.jobId);
+          }
+        }
+        if (!this.hfDownloads.some(d => d.active)) {
+          this.stopDownloadFallbackPolling();
+        }
+      },
+      error: () => { /* Downloads endpoint optional on older servers */ }
+    });
   }
 
   refreshLocalDiagnostics(silent = false): void {
@@ -1294,12 +1421,20 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localDiagSaving = false))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, 'Could not update ND4J/DSP diagnostics.')) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.applyLocalDiagnosticsResponse(res);
           this.notify(res.message || (reset ? 'Reset ND4J/DSP diagnostics to Off' : 'Saved ND4J/DSP diagnostics'));
           this.refreshLocalModels(true);
         },
         error: err => this.error = this.errMsg(err, 'Could not update ND4J/DSP diagnostics.')
       });
+  }
+
+  modelStudioUrl(modelId: string, workflow = 'finetune'): string {
+    return `#/models?baseModel=${encodeURIComponent(modelId)}&workflow=${encodeURIComponent(workflow)}`;
   }
 
   rawLogUrl(logId: string, download = false): string {
@@ -1320,7 +1455,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       return model.logId.trim();
     }
     if (model?.serving) {
-      const servingRef = this.localDiagRecentLogs.find(ref => ref.logId?.startsWith('subprocess:'));
+      const servingRef = this.localDiagRecentLogs.find(ref =>
+        ref.logId?.startsWith('subprocess:model-serving')
+      ) || this.localDiagRecentLogs.find(ref => ref.logId?.startsWith('subprocess:'));
       if (servingRef?.logId) {
         return servingRef.logId;
       }
@@ -1347,22 +1484,346 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       });
   }
 
-  downloadHuggingFaceModel(repoId: string): void {
+  inspectHuggingFaceRepo(repoId: string): void {
     const clean = (repoId || '').trim();
     if (!clean) return;
-    this.localModelBusyId = clean;
+    this.hfInspectLoading = true;
+    this.hfInspectTarget = clean;
     this.error = '';
-    this.api.downloadLocalModel(clean)
-      .pipe(finalize(() => this.localModelBusyId = ''))
+    this.api.inspectHuggingFaceRepo(clean)
+      .pipe(finalize(() => this.hfInspectLoading = false))
       .subscribe({
         next: res => {
-          this.notify(res.message || `Downloaded ${clean}`);
-          this.hfCustomRepo = '';
-          this.refreshLocalModels(true);
-          this.hfResults = this.hfResults.map(m => m.id === clean ? { ...m, cachedLocally: true } : m);
+          this.hfInspectedRepo = res;
         },
-        error: err => this.error = this.errMsg(err, `Failed to download '${clean}'.`)
+        error: err => {
+          this.hfInspectedRepo = null;
+          this.error = this.errMsg(err, `Failed to inspect quantizations for '${clean}'.`);
+        }
       });
+  }
+
+  closeInspectPanel(): void {
+    this.hfInspectedRepo = null;
+    this.hfInspectTarget = '';
+  }
+
+  inspectCompanionGgufRepo(repoId: string): void {
+    const clean = (repoId || '').trim();
+    if (!clean) return;
+    this.hfCustomRepo = clean;
+    this.inspectHuggingFaceRepo(clean);
+  }
+
+  candidateTitle(c: HuggingFaceModelCandidate): string {
+    const q = (c.quantization || '').trim();
+    if (q && q.toLowerCase() !== 'unknown' && q.toLowerCase() !== 'unquantized') {
+      return q;
+    }
+    if ((c.format || '').toLowerCase() === 'safetensors') {
+      return 'Full weights (SafeTensors)';
+    }
+    return c.format ? c.format.toUpperCase() : 'Weights';
+  }
+
+  quantSelectorForCandidate(c: HuggingFaceModelCandidate): string | undefined {
+    const fmt = (c.format || '').trim().toLowerCase();
+    const q = (c.quantization || '').trim();
+    if (q && q.toLowerCase() !== 'unknown' && q.toLowerCase() !== 'unquantized') {
+      return fmt === 'gguf' ? q : undefined;
+    }
+    return fmt === 'gguf' ? (c.path?.trim() || undefined) : undefined;
+  }
+
+  downloadHuggingFaceModel(repoId: string, quant?: string): void {
+    const clean = (repoId || '').trim();
+    if (!clean) return;
+    const cleanQuant = (quant || '').trim() || undefined;
+    this.localModelBusyId = clean;
+    this.error = '';
+    this.api.startLocalModelDownload(clean, undefined, cleanQuant)
+      .pipe(finalize(() => {
+        if (this.localModelBusyId === clean) {
+          this.localModelBusyId = '';
+        }
+      }))
+      .subscribe({
+        next: job => {
+          if (job?.jobId) {
+            this.dismissedDownloadIds.delete(job.jobId);
+          }
+          if (!cleanQuant && this.hfCustomRepo.trim() === clean) {
+            this.hfCustomRepo = '';
+          }
+          this.applyDownloadEvent(job, false);
+          if (job?.active && job?.jobId) {
+            this.attachDownloadStream(job.jobId);
+          }
+        },
+        error: err => this.error = this.errMsg(err, `Failed to start download for '${clean}'.`)
+      });
+  }
+
+  cancelHuggingFaceDownload(jobId: string): void {
+    const clean = (jobId || '').trim();
+    if (!clean) return;
+    this.api.cancelLocalModelDownload(clean).subscribe({
+      next: job => {
+        this.closeDownloadStream(clean);
+        this.applyDownloadEvent(job, false);
+        this.notify(`Cancelled download for ${job.repository}`);
+      },
+      error: err => this.error = this.errMsg(err, 'Failed to cancel download.')
+    });
+  }
+
+  dismissHuggingFaceDownload(jobId: string): void {
+    if (!jobId) return;
+    this.dismissedDownloadIds.add(jobId);
+    this.closeDownloadStream(jobId);
+    this.hfDownloads = this.hfDownloads.filter(d => d.jobId !== jobId);
+  }
+
+  get visibleHfDownloads(): LocalModelDownloadJob[] {
+    return this.hfDownloads.filter(d => !this.dismissedDownloadIds.has(d.jobId));
+  }
+
+  activeDownloadFor(repoId: string): LocalModelDownloadJob | undefined {
+    const clean = (repoId || '').trim().toLowerCase();
+    if (!clean) return undefined;
+    return this.hfDownloads.find(d => d.active && (d.repository || '').trim().toLowerCase() === clean);
+  }
+
+  isRepoDownloading(repoId: string): boolean {
+    return !!this.activeDownloadFor(repoId);
+  }
+
+  hasValidTotalBytes(dl: LocalModelDownloadJob): boolean {
+    return typeof dl.totalBytes === 'number'
+      && Number.isFinite(dl.totalBytes)
+      && dl.totalBytes > 0
+      && (dl.bytesDownloaded || 0) <= dl.totalBytes;
+  }
+
+  hasValidFileTotalBytes(dl: LocalModelDownloadJob): boolean {
+    return typeof dl.fileTotalBytes === 'number'
+      && Number.isFinite(dl.fileTotalBytes)
+      && dl.fileTotalBytes > 0
+      && (dl.fileBytesDownloaded || 0) <= dl.fileTotalBytes;
+  }
+
+  fileProgressValue(dl: LocalModelDownloadJob): number {
+    if (!this.hasValidFileTotalBytes(dl)) return 0;
+    return Math.max(0, Math.min(100, ((dl.fileBytesDownloaded || 0) * 100) / (dl.fileTotalBytes as number)));
+  }
+
+  downloadProgressMode(dl: LocalModelDownloadJob): 'determinate' | 'indeterminate' {
+    if (dl.status === 'completed') return 'determinate';
+    if (this.downloadProgressValueOrNull(dl) !== null) return 'determinate';
+    return 'indeterminate';
+  }
+
+  downloadProgressValue(dl: LocalModelDownloadJob): number {
+    if (dl.status === 'completed') return 100;
+    return this.downloadProgressValueOrNull(dl) ?? 0;
+  }
+
+  downloadProgressValueOrNull(dl: LocalModelDownloadJob): number | null {
+    if (dl.status === 'completed') return 100;
+    const isMultiShardMidway = !!dl.active && !!dl.totalFiles && dl.totalFiles > 1
+      && !!dl.fileIndex && dl.fileIndex < dl.totalFiles;
+    const maxPct = isMultiShardMidway ? 99.9 : 100;
+    if (this.hasValidTotalBytes(dl)) {
+      const pct = ((dl.bytesDownloaded || 0) * 100) / (dl.totalBytes as number);
+      return Math.max(0, Math.min(maxPct, Math.round(pct * 10) / 10));
+    }
+    if (dl.totalFiles && dl.totalFiles > 1 && dl.fileIndex && dl.fileIndex > 0) {
+      const shardFrac = this.hasValidFileTotalBytes(dl)
+        ? Math.max(0, Math.min(1, (dl.fileBytesDownloaded || 0) / (dl.fileTotalBytes as number)))
+        : 0;
+      const pct = ((Math.max(0, dl.fileIndex - 1) + shardFrac) * 100) / dl.totalFiles;
+      return Math.max(0, Math.min(maxPct, Math.round(pct * 10) / 10));
+    }
+    if ((!dl.totalFiles || dl.totalFiles <= 1) && this.hasValidFileTotalBytes(dl)) {
+      const pct = ((dl.fileBytesDownloaded || 0) * 100) / (dl.fileTotalBytes as number);
+      return Math.max(0, Math.min(maxPct, Math.round(pct * 10) / 10));
+    }
+    if (typeof dl.percent === 'number' && Number.isFinite(dl.percent)) {
+      if (isMultiShardMidway && dl.percent >= 100) {
+        return null;
+      }
+      return Math.max(0, Math.min(maxPct, dl.percent));
+    }
+    return null;
+  }
+
+  downloadStatusLabel(dl: LocalModelDownloadJob): string {
+    switch (dl.status) {
+      case 'resolving': return 'Resolving…';
+      case 'downloading': return 'Downloading';
+      case 'completed': return 'Completed';
+      case 'failed': return 'Failed';
+      case 'cancelled': return 'Cancelled';
+      default: return dl.status || 'Queued';
+    }
+  }
+
+  formatDownloadRate(bps?: number): string {
+    if (typeof bps !== 'number' || !Number.isFinite(bps) || bps <= 0) return '';
+    return `${this.formatBytes(bps)}/s`;
+  }
+
+  formatDownloadEta(dl: LocalModelDownloadJob): string {
+    if (!dl.active) return '';
+    if (typeof dl.bytesPerSecond !== 'number' || dl.bytesPerSecond <= 0) return '';
+    let remaining = 0;
+    if (this.hasValidTotalBytes(dl)) {
+      remaining = (dl.totalBytes as number) - (dl.bytesDownloaded || 0);
+    } else if ((!dl.totalFiles || dl.totalFiles <= 1) && this.hasValidFileTotalBytes(dl)) {
+      remaining = (dl.fileTotalBytes as number) - (dl.fileBytesDownloaded || 0);
+    } else {
+      return '';
+    }
+    if (remaining <= 0) return '';
+    const secs = Math.ceil(remaining / dl.bytesPerSecond);
+    if (secs < 60) return `~${secs}s left`;
+    const mins = Math.floor(secs / 60);
+    const remSecs = secs % 60;
+    if (mins < 60) return remSecs > 0 ? `~${mins}m ${remSecs}s left` : `~${mins}m left`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `~${hrs}h ${remMins}m left` : `~${hrs}h left`;
+  }
+
+  applyDownloadEvent(job: LocalModelDownloadJob, fromListRefresh = false): void {
+    if (!job || !job.jobId) return;
+    const prev = this.hfDownloads.find(d => d.jobId === job.jobId);
+    const wasActive = prev ? prev.active : !fromListRefresh;
+    this.upsertDownloadJob(job);
+
+    if (!job.active) {
+      this.closeDownloadStream(job.jobId);
+      if (!this.hfDownloads.some(d => d.active)) {
+        this.stopDownloadFallbackPolling();
+      }
+      if (job.status === 'completed' && !this.notifiedDownloadIds.has(job.jobId)) {
+        this.notifiedDownloadIds.add(job.jobId);
+        this.hfResults = this.hfResults.map(m =>
+          m.id.toLowerCase() === (job.repository || '').toLowerCase()
+            ? { ...m, cachedLocally: true }
+            : m
+        );
+        if (wasActive) {
+          this.notify(job.message || `Downloaded ${job.repository}`);
+          this.refreshLocalModels(true);
+        }
+      } else if (job.status === 'failed' && !this.notifiedDownloadIds.has(job.jobId)) {
+        this.notifiedDownloadIds.add(job.jobId);
+        if (wasActive) {
+          this.error = job.error || job.message || `Failed to download '${job.repository}'.`;
+        }
+      }
+    }
+  }
+
+  private upsertDownloadJob(job: LocalModelDownloadJob): void {
+    const idx = this.hfDownloads.findIndex(d => d.jobId === job.jobId);
+    if (idx >= 0) {
+      this.hfDownloads = [
+        ...this.hfDownloads.slice(0, idx),
+        job,
+        ...this.hfDownloads.slice(idx + 1)
+      ];
+    } else {
+      this.hfDownloads = [job, ...this.hfDownloads];
+    }
+  }
+
+  private attachDownloadStream(jobId: string): void {
+    if (!jobId || this.downloadEventSources.has(jobId)) return;
+    if (typeof EventSource === 'undefined') {
+      this.ensureDownloadFallbackPolling();
+      return;
+    }
+    try {
+      const url = this.api.localModelDownloadStreamUrl(jobId);
+      const es = this.createEventSource(url);
+      this.downloadEventSources.set(jobId, es);
+      const handleEvent = (raw: Event) => {
+        const msg = raw as MessageEvent;
+        if (!msg?.data) return;
+        try {
+          const parsed = JSON.parse(msg.data) as LocalModelDownloadJob;
+          this.runInZone(() => this.applyDownloadEvent(parsed, false));
+        } catch {
+          // Ignore malformed SSE payload
+        }
+      };
+      es.addEventListener('progress', handleEvent);
+      es.addEventListener('complete', handleEvent);
+      es.addEventListener('error', (evt: Event) => {
+        const msg = evt as MessageEvent;
+        if (msg?.data) {
+          handleEvent(evt);
+        } else {
+          this.runInZone(() => {
+            this.closeDownloadStream(jobId);
+            if (this.hfDownloads.some(d => d.active)) {
+              this.ensureDownloadFallbackPolling();
+            }
+          });
+        }
+      });
+      es.addEventListener('cancelled', handleEvent);
+    } catch {
+      this.ensureDownloadFallbackPolling();
+    }
+  }
+
+  private closeDownloadStream(jobId: string): void {
+    const es = this.downloadEventSources.get(jobId);
+    if (es) {
+      try { es.close(); } catch { /* ignore */ }
+      this.downloadEventSources.delete(jobId);
+    }
+  }
+
+  private closeAllDownloadStreams(): void {
+    for (const es of this.downloadEventSources.values()) {
+      try { es.close(); } catch { /* ignore */ }
+    }
+    this.downloadEventSources.clear();
+    this.stopDownloadFallbackPolling();
+  }
+
+  private ensureDownloadFallbackPolling(): void {
+    if (this.downloadPollHandle !== null) return;
+    this.downloadPollHandle = setInterval(() => {
+      if (!this.hfDownloads.some(d => d.active)) {
+        this.stopDownloadFallbackPolling();
+        return;
+      }
+      this.refreshLocalModelDownloads(true);
+    }, 1500);
+  }
+
+  private stopDownloadFallbackPolling(): void {
+    if (this.downloadPollHandle !== null) {
+      clearInterval(this.downloadPollHandle);
+      this.downloadPollHandle = null;
+    }
+  }
+
+  protected createEventSource(url: string): EventSource {
+    return new EventSource(url);
+  }
+
+  private runInZone(fn: () => void): void {
+    if (this.ngZone) {
+      this.ngZone.run(fn);
+    } else {
+      fn();
+    }
   }
 
   startLocalModel(modelId: string, viaStaging = false): void {
@@ -1372,10 +1833,17 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localModelBusyId = ''))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, `Could not start model '${modelId}'.`)) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || `Started local model ${modelId}`);
           this.refreshLocalModels(true);
         },
-        error: err => this.error = this.errMsg(err, `Could not start model '${modelId}'.`)
+        error: err => {
+          this.error = this.errMsg(err, `Could not start model '${modelId}'.`);
+          this.refreshLocalModels(true);
+        }
       });
   }
 
@@ -1386,6 +1854,28 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     this.localRuntimePrefillInput = overrides?.maxPrefillLength == null ? 'auto' : String(overrides.maxPrefillLength);
     this.localRuntimeKvInput = overrides?.maxKvCacheLength == null ? 'auto' : String(overrides.maxKvCacheLength);
     this.localRuntimeChunkInput = overrides?.prefillChunkSize == null ? 'auto' : String(overrides.prefillChunkSize);
+    this.localRuntimeStreamsInput = overrides?.maxStreams == null ? 'auto' : String(overrides.maxStreams);
+    this.localRuntimePagedBlockInput = overrides?.pagedKvBlockSize == null ? 'auto' : String(overrides.pagedKvBlockSize);
+    this.localRuntimeDecodeDepthInput = overrides?.decodePipelineDepth == null ? 'auto' : String(overrides.decodePipelineDepth);
+    this.localRuntimeFailClosedInput = overrides?.failClosedMemoryAdmission == null
+      ? 'auto' : (overrides.failClosedMemoryAdmission ? 'on' : 'off');
+    this.localRuntimePagedKvInput = overrides?.pagedKvAttention == null
+      ? 'auto' : (overrides.pagedKvAttention ? 'on' : 'off');
+    this.localRuntimeMaxQueueInput = overrides?.maxQueueDepth == null ? 'auto' : String(overrides.maxQueueDepth);
+    this.localRuntimeNgramSpecInput = overrides?.enableNgramSpeculation == null
+      ? 'auto' : (overrides.enableNgramSpeculation ? 'on' : 'off');
+    this.localRuntimeKvPreemptInput = overrides?.enableKvPreemption == null
+      ? 'auto' : (overrides.enableKvPreemption ? 'on' : 'off');
+    this.localRuntimeKvHostSwapInput = overrides?.enableKvHostSwap == null
+      ? 'auto' : (overrides.enableKvHostSwap ? 'on' : 'off');
+    this.localRuntimePersistPrefixInput = overrides?.enablePersistentPrefixCache == null
+      ? 'auto' : (overrides.enablePersistentPrefixCache ? 'on' : 'off');
+    this.localRuntimeColdKvQuantInput = overrides?.kvCacheQuantFormat || 'auto';
+    this.localRuntimeActiveKvQuantInput = overrides?.activeKvQuantFormat || 'auto';
+    this.localRuntimeAsyncDetokInput = overrides?.enableAsyncDetokenization == null
+      ? 'auto' : (overrides.enableAsyncDetokenization ? 'on' : 'off');
+    this.localRuntimeLoraHooksInput = overrides?.enableRuntimeLoraHooks == null
+      ? 'auto' : (overrides.enableRuntimeLoraHooks ? 'on' : 'off');
   }
 
   saveLocalRuntimeConfig(reset = false): void {
@@ -1399,15 +1889,98 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
           maxPrefillLength: this.localRuntimePrefillInput.trim() || 'auto',
           maxKvCacheLength: this.localRuntimeKvInput.trim() || 'auto',
           prefillChunkSize: this.localRuntimeChunkInput.trim() || 'auto',
+          maxStreams: this.localRuntimeStreamsInput.trim() || 'auto',
+          pagedKvBlockSize: this.localRuntimePagedBlockInput.trim() || 'auto',
+          decodePipelineDepth: this.localRuntimeDecodeDepthInput.trim() || 'auto',
+          failClosedMemoryAdmission: this.localRuntimeFailClosedInput || 'auto',
+          pagedKvAttention: this.localRuntimePagedKvInput || 'auto',
+          maxQueueDepth: this.localRuntimeMaxQueueInput.trim() || 'auto',
+          enableNgramSpeculation: this.localRuntimeNgramSpecInput || 'auto',
+          enableKvPreemption: this.localRuntimeKvPreemptInput || 'auto',
+          enableKvHostSwap: this.localRuntimeKvHostSwapInput || 'auto',
+          enablePersistentPrefixCache: this.localRuntimePersistPrefixInput || 'auto',
+          kvCacheQuantFormat: this.localRuntimeColdKvQuantInput || 'auto',
+          activeKvQuantFormat: this.localRuntimeActiveKvQuantInput || 'auto',
+          enableAsyncDetokenization: this.localRuntimeAsyncDetokInput || 'auto',
+          enableRuntimeLoraHooks: this.localRuntimeLoraHooksInput || 'auto',
           reset: false
         })
       .pipe(finalize(() => this.localRuntimeSaving = false))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, 'Could not update local runtime sizing.')) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || 'Updated local runtime sizing');
           this.refreshLocalModels(true);
         },
         error: err => this.error = this.errMsg(err, 'Could not update local runtime sizing.')
+      });
+  }
+
+  refreshLocalAdapters(silent = false): void {
+    const modelId = this.localRuntimeConfigModel.trim() || undefined;
+    this.api.getLocalModelAdapters(modelId, silent).subscribe({
+      next: res => {
+        this.localAdapters = res.adapters || [];
+        this.localAdaptersRunning = !!res.running;
+        this.localAdaptersModelId = res.modelId || '';
+        this.localAdaptersMessage = res.message || res.error || '';
+      },
+      error: err => {
+        if (!silent) {
+          this.error = this.errMsg(err, 'Could not query runtime LoRA adapters.');
+        }
+      }
+    });
+  }
+
+  loadLocalAdapter(): void {
+    const adapterId = this.localAdapterIdInput.trim();
+    const path = this.localAdapterPathInput.trim();
+    if (!adapterId || !path) {
+      return;
+    }
+    this.localAdaptersBusy = true;
+    this.error = '';
+    const modelId = this.localRuntimeConfigModel.trim() || undefined;
+    this.api.loadLocalModelAdapter({ modelId, adapterId, path })
+      .pipe(finalize(() => this.localAdaptersBusy = false))
+      .subscribe({
+        next: res => {
+          if (this.failIfNotOk(res, `Could not load LoRA adapter '${adapterId}'.`)) {
+            this.refreshLocalAdapters(true);
+            return;
+          }
+          this.notify(res.message || `Loaded LoRA adapter '${adapterId}'`);
+          this.localAdapterIdInput = '';
+          this.localAdapterPathInput = '';
+          this.refreshLocalAdapters(true);
+        },
+        error: err => this.error = this.errMsg(err, `Could not load LoRA adapter '${adapterId}'.`)
+      });
+  }
+
+  unloadLocalAdapter(adapterId: string): void {
+    if (!adapterId) {
+      return;
+    }
+    this.localAdaptersBusy = true;
+    this.error = '';
+    const modelId = this.localRuntimeConfigModel.trim() || undefined;
+    this.api.unloadLocalModelAdapter(adapterId, modelId)
+      .pipe(finalize(() => this.localAdaptersBusy = false))
+      .subscribe({
+        next: res => {
+          if (this.failIfNotOk(res, `Could not unload LoRA adapter '${adapterId}'.`)) {
+            this.refreshLocalAdapters(true);
+            return;
+          }
+          this.notify(res.message || `Unloaded LoRA adapter '${adapterId}'`);
+          this.refreshLocalAdapters(true);
+        },
+        error: err => this.error = this.errMsg(err, `Could not unload LoRA adapter '${adapterId}'.`)
       });
   }
 
@@ -1424,6 +1997,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localModelBusyId = ''))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, `Could not stop model '${modelId}'.`)) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || `Stopped local model ${modelId}`);
           this.refreshLocalModels(true);
         },
@@ -1456,12 +2033,21 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localModelBusyId = ''))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, modelId
+            ? `Could not restart model '${modelId}'.`
+            : 'Could not restart running local model server(s).')) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || (modelId ? `Restarted local model ${modelId}` : 'Restarted running local model server(s)'));
           this.refreshLocalModels(true);
         },
-        error: err => this.error = this.errMsg(err, modelId
-          ? `Could not restart model '${modelId}'.`
-          : 'Could not restart running local model server(s).')
+        error: err => {
+          this.error = this.errMsg(err, modelId
+            ? `Could not restart model '${modelId}'.`
+            : 'Could not restart running local model server(s).');
+          this.refreshLocalModels(true);
+        }
       });
   }
 
@@ -1472,6 +2058,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       .pipe(finalize(() => this.localModelBusyId = ''))
       .subscribe({
         next: res => {
+          if (this.failIfNotOk(res, `Could not remove model '${modelId}'.`)) {
+            this.refreshLocalModels(true);
+            return;
+          }
           this.notify(res.message || `Removed cached model ${modelId}`);
           this.refreshLocalModels(true);
         },
@@ -1551,7 +2141,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       readOnly: this.blobReadOnly,
       autoAttachSource: this.blobAutoAttach
     }).pipe(finalize(() => this.busy = false)).subscribe({
-      next: () => {
+      next: res => {
+        if (this.failIfNotOk(res, 'Failed to add blob store.')) {
+          return;
+        }
         this.notify(`Added blob store '${this.blobName.trim()}'`);
         this.blobName = '';
         this.blobLocalPath = '';
@@ -1582,12 +2175,26 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   removeBlobStore(name: string): void {
     this.busy = true;
     this.api.removeBlobStore(name).pipe(finalize(() => this.busy = false)).subscribe({
-      next: () => {
+      next: res => {
+        if (this.failIfNotOk(res, 'Could not remove blob store.')) {
+          return;
+        }
         this.notify(`Removed blob store '${name}'`);
         this.refreshAll();
       },
       error: err => this.error = this.errMsg(err, 'Could not remove blob store.')
     });
+  }
+
+  private failIfNotOk(
+    res: { ok?: boolean; error?: string; message?: string } | null | undefined,
+    fallback: string
+  ): boolean {
+    if (res && res.ok === false) {
+      this.error = res.error || res.message || fallback;
+      return true;
+    }
+    return false;
   }
 
   private notify(message: string): void {

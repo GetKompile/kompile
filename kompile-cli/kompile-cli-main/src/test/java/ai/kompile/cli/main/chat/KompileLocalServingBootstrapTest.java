@@ -1,5 +1,6 @@
 package ai.kompile.cli.main.chat;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.gc.SessionTmpPaths;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.config.ChatConfig;
@@ -182,6 +183,11 @@ class KompileLocalServingBootstrapTest {
             assertTrue(json.path("prefixCacheEnabled").isNull());
             assertTrue(json.path("prefixCacheMaxBytes").isNull());
             assertTrue(json.path("prefixCacheBlockSize").isNull());
+            assertTrue(json.path("maxStreams").isNull());
+            assertTrue(json.path("pagedKvBlockSize").isNull());
+            assertTrue(json.path("failClosedMemoryAdmission").isNull());
+            assertTrue(json.path("decodePipelineDepth").isNull());
+            assertTrue(json.path("pagedKvAttention").isNull());
             assertTrue(json.path("deviceMemoryLimitsBytes").isNull());
         } finally {
             Files.deleteIfExists(args);
@@ -213,6 +219,11 @@ class KompileLocalServingBootstrapTest {
                         Map.entry("prefixCacheEnabled", true),
                         Map.entry("prefixCacheMaxBytes", 268_435_456L),
                         Map.entry("prefixCacheBlockSize", 32),
+                        Map.entry("maxStreams", 4),
+                        Map.entry("pagedKvBlockSize", 64),
+                        Map.entry("failClosedMemoryAdmission", true),
+                        Map.entry("decodePipelineDepth", 2),
+                        Map.entry("pagedKvAttention", true),
                         Map.entry("deviceMemoryLimitsBytes", List.of(15_032_385_536L, 4_294_967_296L))));
         try {
             JsonNode json = JsonUtils.standardMapper().readTree(args.toFile());
@@ -227,6 +238,11 @@ class KompileLocalServingBootstrapTest {
             assertTrue(json.path("prefixCacheEnabled").asBoolean());
             assertEquals(268_435_456L, json.path("prefixCacheMaxBytes").asLong());
             assertEquals(32, json.path("prefixCacheBlockSize").asInt());
+            assertEquals(4, json.path("maxStreams").asInt());
+            assertEquals(64, json.path("pagedKvBlockSize").asInt());
+            assertTrue(json.path("failClosedMemoryAdmission").asBoolean());
+            assertEquals(2, json.path("decodePipelineDepth").asInt());
+            assertTrue(json.path("pagedKvAttention").asBoolean());
             assertEquals(2, json.path("deviceMemoryLimitsBytes").size());
             assertEquals(15_032_385_536L, json.path("deviceMemoryLimitsBytes").get(0).longValue());
             assertEquals(4_294_967_296L, json.path("deviceMemoryLimitsBytes").get(1).longValue());
@@ -348,7 +364,7 @@ class KompileLocalServingBootstrapTest {
 
         ChatConfig config = new ChatConfig(
                 "kompile-local", null,
-                KompileLocalServingBootstrap.DEFAULT_MODEL, null);
+                "local-test-model", null);
         KompileLocalServingBootstrap.StartupResult result =
                 new KompileLocalServingBootstrap.StartupResult(
                         "model", model, null, endpoint,
@@ -500,6 +516,15 @@ class KompileLocalServingBootstrapTest {
             assertTrue(command.contains("-Dorg.nd4j.gpu.priority=1000"), command.toString());
             assertTrue(command.contains("-Dnd4j.placement.defaultDevice=1"), command.toString());
             assertTrue(command.contains("-Dnd4j.environment.maxDeviceMemory=4096"), command.toString());
+
+            List<String> cpuCommand = KompileLocalServingBootstrap.buildCommand(
+                    KompileLocalServingBootstrap.LauncherArtifact.forClasspath(runtimeJar, harnessCp),
+                    args,
+                    properties,
+                    Map.of("servingPlacement", "cpu"));
+            assertTrue(cpuCommand.contains("-Dorg.nd4j.cpu.priority=1000"), cpuCommand.toString());
+            assertTrue(cpuCommand.contains("-Dorg.nd4j.gpu.priority=0"), cpuCommand.toString());
+            assertTrue(cpuCommand.contains("-Dnd4j.multibackend.disabled=true"), cpuCommand.toString());
         } finally {
             if (previousProp == null) {
                 System.clearProperty("org.nd4j.test.servingForwarded");
@@ -680,6 +705,192 @@ class KompileLocalServingBootstrapTest {
         assertEquals(
                 cliJar.toAbsolutePath().normalize() + File.pathSeparator + runtimeJar.toAbsolutePath().normalize(),
                 convertCp);
+    }
+
+    @Test
+    void managedDiagnosticsOffStripsInheritedEnvVarsAndSuppressesParentJvmFlags() {
+        Map<String, String> env = new java.util.LinkedHashMap<>();
+        env.put("ND4J_DSP_DIAGNOSTICS", "ALL");
+        env.put("ND4J_DSP_DIAGNOSTICS_LEVEL", "full");
+        env.put("ND4J_OP_TIMING", "true");
+        env.put("PATH", "/usr/bin");
+
+        Map<String, Object> optsOff = Map.of(
+                "nd4jConfigJson",
+                "{\"dspDiagnostics\":null,\"opTiming\":false,\"servingLogLevel\":\"WARN\"}");
+        KompileLocalServingBootstrap.applyManagedDiagnosticsEnvironment(env, optsOff);
+
+        assertFalse(env.containsKey("ND4J_DSP_DIAGNOSTICS"), "diagnostics off must strip inherited ND4J_DSP_DIAGNOSTICS");
+        assertFalse(env.containsKey("ND4J_DSP_DIAGNOSTICS_LEVEL"), "diagnostics off must strip inherited ND4J_DSP_DIAGNOSTICS_LEVEL");
+        assertFalse(env.containsKey("ND4J_OP_TIMING"), "opTiming=false must strip inherited ND4J_OP_TIMING");
+        assertEquals("/usr/bin", env.get("PATH"));
+
+        String prevDsp = System.getProperty("nd4j.dsp.diagnostics");
+        String prevOpTiming = System.getProperty("nd4j.op.timing");
+        try {
+            System.setProperty("nd4j.dsp.diagnostics", "ALL");
+            System.setProperty("nd4j.op.timing", "true");
+            List<String> cmd = new java.util.ArrayList<>();
+            KompileLocalServingBootstrap.appendManagedDiagnosticsJvmFlags(cmd, optsOff);
+            KompileLocalServingBootstrap.appendForwardedNd4jProperties(cmd, optsOff);
+
+            assertTrue(cmd.stream().noneMatch(a -> a.startsWith("-Dnd4j.dsp.diagnostics=")),
+                    "managed diagnostics off must not forward parent -Dnd4j.dsp.diagnostics: " + cmd);
+            assertTrue(cmd.stream().noneMatch(a -> a.startsWith("-Dnd4j.op.timing=")),
+                    "managed diagnostics off must not forward parent -Dnd4j.op.timing: " + cmd);
+        } finally {
+            if (prevDsp == null) System.clearProperty("nd4j.dsp.diagnostics");
+            else System.setProperty("nd4j.dsp.diagnostics", prevDsp);
+            if (prevOpTiming == null) System.clearProperty("nd4j.op.timing");
+            else System.setProperty("nd4j.op.timing", prevOpTiming);
+        }
+    }
+
+    @Test
+    void failedInlineConversionPersistsSubprocessLogAndIncludesPathInError() throws Exception {
+        if (System.getProperty("os.name", "").toLowerCase().contains("win")) {
+            return;
+        }
+        Path fakeJava = tempDir.resolve("fake-java.sh");
+        Files.writeString(fakeJava,
+                "#!/bin/sh\n"
+                        + "echo '[stage] converting qwen3.8-flash-next.gguf -> staged.sdz'\n"
+                        + "echo '[stage] conversion failed: unsupported tensor quant' >&2\n"
+                        + "exit 1\n");
+        assertTrue(fakeJava.toFile().setExecutable(true));
+
+        Path fakeJar = tempDir.resolve("kompile-local-runtime.jar");
+        Files.writeString(fakeJar, "jar");
+        Path gguf = tempDir.resolve("qwen3.8-flash-next.gguf");
+        Files.writeString(gguf, "GGUF");
+
+        Properties props = new Properties();
+        props.setProperty(KompileLocalServingBootstrap.JAVA_EXECUTABLE_PROPERTY, fakeJava.toString());
+        props.setProperty(KompileLocalServingBootstrap.SERVING_JAR_PROPERTY, fakeJar.toString());
+
+        KompileLocalServingBootstrap.ResolvedModel model =
+                new KompileLocalServingBootstrap.ResolvedModel("qwen3.8-flash-next", gguf, null);
+
+        KompileLocalServingBootstrap.BootstrapException ex = assertThrows(
+                KompileLocalServingBootstrap.BootstrapException.class,
+                () -> KompileLocalServingBootstrap.ensureStagedModel(
+                        model, tempDir, props, Map.of(), Map.of()));
+
+        assertTrue(ex.getMessage().contains("unsupported tensor quant"), ex.getMessage());
+        assertTrue(ex.getMessage().contains("model-convert"), ex.getMessage());
+
+        Path convertDir = KompileHome.homeDirectory().toPath()
+                .resolve("logs").resolve("subprocesses").resolve("model-convert");
+        assertTrue(Files.isDirectory(convertDir), "Expected model-convert log dir: " + convertDir);
+        List<Path> logFiles;
+        try (var stream = Files.list(convertDir)) {
+            logFiles = stream.filter(p -> p.getFileName().toString().endsWith(".log")).toList();
+        }
+        assertEquals(1, logFiles.size(), "Expected one conversion log file in " + convertDir);
+        String logContent = Files.readString(logFiles.get(0));
+        assertTrue(logContent.contains("converting qwen3.8-flash-next.gguf"), logContent);
+        assertTrue(logContent.contains("unsupported tensor quant"), logContent);
+
+        Path metaFile = convertDir.resolve(
+                logFiles.get(0).getFileName().toString().replace(".log", ".meta.json"));
+        assertTrue(Files.isRegularFile(metaFile), "Expected meta sidecar: " + metaFile);
+        String metaContent = Files.readString(metaFile);
+        assertTrue(metaContent.contains("\"FAILED\""), metaContent);
+        assertTrue(metaContent.contains("qwen3.8-flash-next"), metaContent);
+    }
+
+    @Test
+    void resolveLocalModelSkipsMmprojAndMtpSidecarsAndPicksFirstSplitShard() throws Exception {
+        Path modelDir = tempDir.resolve("qwen38-gguf");
+        Files.createDirectories(modelDir);
+        Files.writeString(modelDir.resolve("mmproj-BF16.gguf"), "mmproj");
+        Files.writeString(modelDir.resolve("mtp-qwen3.8-flash-next-q8_0.gguf"), "mtp");
+        Files.writeString(modelDir.resolve("qwen3.8-flash-next-ud-q2_k_xl-00002-of-00004.gguf"), "p2");
+        Files.writeString(modelDir.resolve("qwen3.8-flash-next-ud-q2_k_xl-00001-of-00004.gguf"), "p1");
+        Files.writeString(modelDir.resolve("tokenizer.json"), "{}");
+
+        KompileLocalServingBootstrap.ResolvedModel resolved =
+                KompileLocalServingBootstrap.resolveLocalModel(modelDir, "unsloth/Qwen3.8-Flash-Next-GGUF");
+
+        assertEquals("qwen3.8-flash-next-ud-q2_k_xl-00001-of-00004.gguf",
+                resolved.modelPath().getFileName().toString());
+    }
+
+    @Test
+    void resolveHuggingFaceModelEmitsLiveDownloadByteProgress() throws Exception {
+        Path modelDir = tempDir.resolve("cache").resolve("pipelines").resolve("org_demo-gguf");
+        ai.kompile.modelmanager.KompileModelManager manager =
+                new ai.kompile.modelmanager.KompileModelManager(tempDir.resolve("cache")) {
+                    @Override
+                    public boolean isPipelineModelCached(String huggingFaceRepoId) {
+                        return false;
+                    }
+
+                    @Override
+                    public Path getPipelineModelDirectory(String huggingFaceRepoId) {
+                        return modelDir;
+                    }
+
+                    @Override
+                    public Path downloadPipelineModel(
+                            String huggingFaceRepoId,
+                            String revision,
+                            String hfToken,
+                            java.util.function.Consumer<String> progressConsumer,
+                            java.util.function.Consumer<DownloadProgress> structuredProgress) throws IOException {
+                        Files.createDirectories(modelDir);
+                        if (structuredProgress != null) {
+                            structuredProgress.accept(new DownloadProgress(
+                                    "downloading", "demo-q4_k_m-00001-of-00002.gguf",
+                                    1024L, 2048L, 1024L, 4096L, 1, 2, "Downloading shard 1"));
+                            structuredProgress.accept(new DownloadProgress(
+                                    "downloading", "demo-q4_k_m-00002-of-00002.gguf",
+                                    2048L, 2048L, 4096L, 4096L, 2, 2, "Downloaded shard 2"));
+                        }
+                        Files.writeString(modelDir.resolve("demo-q4_k_m-00001-of-00002.gguf"), "p1");
+                        Files.writeString(modelDir.resolve("demo-q4_k_m-00002-of-00002.gguf"), "p2");
+                        Files.writeString(modelDir.resolve("tokenizer.json"), "{}");
+                        return modelDir;
+                    }
+                };
+
+        List<KompileLocalServingBootstrap.StartupProgress> events = new java.util.ArrayList<>();
+        KompileLocalServingBootstrap.ResolvedModel resolved =
+                KompileLocalServingBootstrap.resolveHuggingFaceModel(
+                        "org/demo-gguf", tempDir, tempDir, Map.of(), manager, events::add);
+
+        assertEquals("demo-q4_k_m-00001-of-00002.gguf", resolved.modelPath().getFileName().toString());
+        assertTrue(events.stream().anyMatch(e -> "downloading".equals(e.phase())
+                && e.totalBytes() == 4096L
+                && e.bytesDownloaded() == 1024L
+                && e.fileIndex() == 1
+                && e.totalFiles() == 2
+                && e.message().contains("25%")
+                && e.detail() != null && e.detail().contains("File 1/2")),
+                "Expected percentage + shard download progress event, got: " + events);
+    }
+
+    @Test
+    void parsesStageConverterStepLinesAndFormatsHeadlines() {
+        KompileLocalServingBootstrap.StageStep importing =
+                KompileLocalServingBootstrap.parseStageStepLine(
+                        "[stage] step=importing | Reading and importing Qwen3-35B.gguf (33.10 GB) into SameDiff graph");
+        assertNotNull(importing);
+        assertEquals("importing", importing.step());
+        assertTrue(importing.detail().contains("33.10 GB"));
+        assertTrue(KompileLocalServingBootstrap.conversionStepHeadline("org/qwen-35b", importing.step())
+                .contains("importing weights"));
+
+        KompileLocalServingBootstrap.StageStep saving =
+                KompileLocalServingBootstrap.parseStageStepLine(
+                        "[stage] step=saving | Writing staged SameDiff (.sdz) archive (1200 ops, 450 variables)");
+        assertNotNull(saving);
+        assertEquals("saving", saving.step());
+        assertTrue(KompileLocalServingBootstrap.conversionStepHeadline("org/qwen-35b", saving.step())
+                .contains("saving archive to disk"));
+
+        org.junit.jupiter.api.Assertions.assertNull(KompileLocalServingBootstrap.parseStageStepLine("[stage] converting foo -> bar"));
+        org.junit.jupiter.api.Assertions.assertNull(KompileLocalServingBootstrap.parseStageStepLine("ordinary log output"));
     }
 
     /** A SmolDocling-shaped ONNX package: vision encoder, merged decoder, embed tokens, tokenizer. */

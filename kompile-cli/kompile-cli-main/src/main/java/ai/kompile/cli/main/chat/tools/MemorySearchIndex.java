@@ -40,12 +40,14 @@ import java.util.regex.Pattern;
 public class MemorySearchIndex implements AutoCloseable {
 
     private static final String DB_NAME = ".memory-index.db";
+    private static final int BUSY_TIMEOUT_MS = 5_000;
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {};
     static final Set<String> INACTIVE_STATUSES = Set.of("superseded", "archived");
 
     private final Path memDir;
     private Connection conn;
+    private boolean synced;
 
     public MemorySearchIndex(Path memDir) {
         this.memDir = memDir;
@@ -55,6 +57,20 @@ public class MemorySearchIndex implements AutoCloseable {
      * Open or create the index, then sync it with the current memory files.
      */
     public void open() throws SQLException, IOException {
+        openConnection();
+        syncIndex();
+    }
+
+    /**
+     * Open or create the index schema without scanning/re-indexing memory files.
+     * Used by write-only telemetry updates ({@link #recordSurfaced}, {@link #recordRecalled})
+     * so recording recall usage does not re-stat every markdown file on disk.
+     */
+    public void openWithoutSync() throws SQLException, IOException {
+        openConnection();
+    }
+
+    private void openConnection() throws SQLException, IOException {
         Files.createDirectories(memDir);
         // Ensure SQLite driver is loaded
         try {
@@ -65,11 +81,11 @@ public class MemorySearchIndex implements AutoCloseable {
         String url = "jdbc:sqlite:" + memDir.resolve(DB_NAME).toAbsolutePath();
         conn = DriverManager.getConnection(url);
         try (Statement stmt = conn.createStatement()) {
+            stmt.execute("PRAGMA busy_timeout=" + BUSY_TIMEOUT_MS);
             stmt.execute("PRAGMA journal_mode=WAL");
             stmt.execute("PRAGMA synchronous=NORMAL");
         }
         ensureSchema();
-        syncIndex();
     }
 
     private void ensureSchema() throws SQLException {
@@ -148,33 +164,43 @@ public class MemorySearchIndex implements AutoCloseable {
             }
         }
 
+        List<String> toDelete = new ArrayList<>();
+        for (String fn : indexed.keySet()) {
+            if (!currentFiles.containsKey(fn)) {
+                toDelete.add(fn);
+            }
+        }
+
+        List<PendingIndexFile> toUpsert = new ArrayList<>();
+        for (var entry : currentFiles.entrySet()) {
+            String fn = entry.getKey();
+            Path path = entry.getValue();
+            long mtime = Files.getLastModifiedTime(path).toMillis();
+            long size = Files.size(path);
+
+            long[] prev = indexed.get(fn);
+            if (prev != null && prev[0] == mtime && prev[1] == size && hasMeta.contains(fn)) {
+                continue; // unchanged
+            }
+            toUpsert.add(new PendingIndexFile(fn, path, mtime, size));
+        }
+
+        if (toDelete.isEmpty() && toUpsert.isEmpty()) {
+            synced = true;
+            return;
+        }
+
         conn.setAutoCommit(false);
         try {
-            // Delete removed files
-            for (String fn : indexed.keySet()) {
-                if (!currentFiles.containsKey(fn)) {
-                    removeFile(fn, true);
-                }
+            for (String fn : toDelete) {
+                removeFile(fn, true);
             }
-
-            // Add/update changed files
-            for (var entry : currentFiles.entrySet()) {
-                String fn = entry.getKey();
-                Path path = entry.getValue();
-                long mtime = Files.getLastModifiedTime(path).toMillis();
-                long size = Files.size(path);
-
-                long[] prev = indexed.get(fn);
-                if (prev != null && prev[0] == mtime && prev[1] == size && hasMeta.contains(fn)) {
-                    continue; // unchanged
-                }
-
-                // Parse and index
-                String content = Files.readString(path, StandardCharsets.UTF_8);
-                indexFile(fn, content, mtime, size);
+            for (PendingIndexFile pending : toUpsert) {
+                String content = Files.readString(pending.path, StandardCharsets.UTF_8);
+                indexFile(pending.fileName, content, pending.mtime, pending.size);
             }
-
             conn.commit();
+            synced = true;
         } catch (Exception e) {
             conn.rollback();
             throw e;
@@ -182,6 +208,8 @@ public class MemorySearchIndex implements AutoCloseable {
             conn.setAutoCommit(true);
         }
     }
+
+    private record PendingIndexFile(String fileName, Path path, long mtime, long size) { }
 
     private void removeFile(String fileName, boolean dropUsage) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(
@@ -387,7 +415,9 @@ public class MemorySearchIndex implements AutoCloseable {
     public List<Map<String, Object>> search(String query, String typeFilter, int maxResults,
                                             boolean includeInactive)
             throws SQLException, IOException {
-        syncIndex(); // ensure up to date
+        if (!synced) {
+            syncIndex(); // ensure up to date once per open handle
+        }
 
         if (query == null || query.isBlank()) {
             if (typeFilter != null && !typeFilter.isBlank()) {
@@ -402,6 +432,138 @@ public class MemorySearchIndex implements AutoCloseable {
 
         // Fallback to LIKE for queries FTS5 can't handle
         return searchLike(query, typeFilter, maxResults, includeInactive);
+    }
+
+    /**
+     * Search across an explicit set of memory types in a single SQL query instead of
+     * issuing one query and directory sync per type.
+     */
+    public List<Map<String, Object>> searchTypes(String query, Collection<String> allowedTypes, int maxResults)
+            throws SQLException, IOException {
+        if (allowedTypes == null || allowedTypes.isEmpty() || maxResults <= 0) {
+            return List.of();
+        }
+        if (!synced) {
+            syncIndex();
+        }
+        List<String> normalizedTypes = allowedTypes.stream()
+                .filter(Objects::nonNull)
+                .map(t -> t.trim().toLowerCase(Locale.ROOT))
+                .filter(t -> !t.isEmpty())
+                .distinct()
+                .toList();
+        if (normalizedTypes.isEmpty()) {
+            return List.of();
+        }
+        if (normalizedTypes.size() == 1) {
+            return search(query, normalizedTypes.get(0), maxResults, false);
+        }
+
+        String placeholders = String.join(", ", Collections.nCopies(normalizedTypes.size(), "?"));
+        String activeClause = " AND COALESCE(m.status, 'active') = 'active'";
+        if (query == null || query.isBlank()) {
+            String sql = """
+                SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang, 0.0 AS score,
+                       COALESCE(s.last_modified, 0) AS last_modified,
+                       COALESCE(m.status, 'active') AS status,
+                       COALESCE(m.paths_json, '[]') AS paths_json,
+                       COALESCE(m.commands_json, '[]') AS commands_json,
+                       COALESCE(m.tags_json, '[]') AS tags_json,
+                       COALESCE(m.supersedes, '') AS supersedes,
+                       COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                       COALESCE(u.times_recalled, 0) AS times_recalled,
+                       COALESCE(u.last_used_at, 0) AS last_used_at
+                FROM memory_fts f
+                LEFT JOIN file_status s ON s.file_name = f.file_name
+                LEFT JOIN memory_meta m ON m.file_name = f.file_name
+                LEFT JOIN memory_usage u ON u.file_name = f.file_name
+                WHERE f.mem_type IN (""" + placeholders + ")" + activeClause + """
+                
+                ORDER BY last_modified DESC, f.rowid DESC
+                LIMIT ?""";
+            List<Map<String, Object>> results = new ArrayList<>();
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                int idx = 1;
+                for (String t : normalizedTypes) ps.setString(idx++, t);
+                ps.setInt(idx, maxResults);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) results.add(rowToMap(rs));
+                }
+            }
+            return results;
+        }
+
+        String escaped = escapeFts5(query);
+        String ftsSql = """
+            SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang,
+                   bm25(memory_fts, 0, 10, 5, 0, 1, 0) AS score,
+                   COALESCE(s.last_modified, 0) AS last_modified,
+                   COALESCE(m.status, 'active') AS status,
+                   COALESCE(m.paths_json, '[]') AS paths_json,
+                   COALESCE(m.commands_json, '[]') AS commands_json,
+                   COALESCE(m.tags_json, '[]') AS tags_json,
+                   COALESCE(m.supersedes, '') AS supersedes,
+                   COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                   COALESCE(u.times_recalled, 0) AS times_recalled,
+                   COALESCE(u.last_used_at, 0) AS last_used_at
+            FROM memory_fts f
+            LEFT JOIN file_status s ON s.file_name = f.file_name
+            LEFT JOIN memory_meta m ON m.file_name = f.file_name
+            LEFT JOIN memory_usage u ON u.file_name = f.file_name
+            WHERE memory_fts MATCH ? AND f.mem_type IN (""" + placeholders + ")" + activeClause + """
+            
+            ORDER BY score, last_modified DESC, f.rowid DESC
+            LIMIT ?""";
+        List<Map<String, Object>> ftsResults = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(ftsSql)) {
+            int idx = 1;
+            ps.setString(idx++, escaped);
+            for (String t : normalizedTypes) ps.setString(idx++, t);
+            ps.setInt(idx, maxResults);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) ftsResults.add(rowToMap(rs));
+            }
+        } catch (SQLException ignored) {
+            // Fall through to LIKE fallback.
+        }
+        if (!ftsResults.isEmpty()) {
+            return ftsResults;
+        }
+
+        String pattern = "%" + query.toLowerCase(Locale.ROOT) + "%";
+        String likeSql = """
+            SELECT f.file_name, f.name, f.description, f.mem_type, f.body, f.lang, 0.0 AS score,
+                   COALESCE(s.last_modified, 0) AS last_modified,
+                   COALESCE(m.status, 'active') AS status,
+                   COALESCE(m.paths_json, '[]') AS paths_json,
+                   COALESCE(m.commands_json, '[]') AS commands_json,
+                   COALESCE(m.tags_json, '[]') AS tags_json,
+                   COALESCE(m.supersedes, '') AS supersedes,
+                   COALESCE(u.times_surfaced, 0) AS times_surfaced,
+                   COALESCE(u.times_recalled, 0) AS times_recalled,
+                   COALESCE(u.last_used_at, 0) AS last_used_at
+            FROM memory_fts f
+            LEFT JOIN file_status s ON s.file_name = f.file_name
+            LEFT JOIN memory_meta m ON m.file_name = f.file_name
+            LEFT JOIN memory_usage u ON u.file_name = f.file_name
+            WHERE (LOWER(f.name) LIKE ? OR LOWER(f.description) LIKE ? OR LOWER(f.body) LIKE ?)
+              AND f.mem_type IN (""" + placeholders + ")" + activeClause + """
+            
+            ORDER BY last_modified DESC, f.rowid DESC
+            LIMIT ?""";
+        List<Map<String, Object>> likeResults = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(likeSql)) {
+            int idx = 1;
+            ps.setString(idx++, pattern);
+            ps.setString(idx++, pattern);
+            ps.setString(idx++, pattern);
+            for (String t : normalizedTypes) ps.setString(idx++, t);
+            ps.setInt(idx, maxResults);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) likeResults.add(rowToMap(rs));
+            }
+        }
+        return likeResults;
     }
 
     private List<Map<String, Object>> searchFts(String query, String typeFilter, int maxResults,
@@ -598,6 +760,44 @@ public class MemorySearchIndex implements AutoCloseable {
                              + "AND (paths_json != '[]' OR commands_json != '[]') LIMIT 1")) {
             return rs.next();
         }
+    }
+
+    /** Immutable projection of an active path- or command-scoped memory for in-memory matching. */
+    public record ScopedEntry(String file, String name, String type, String description, String body,
+                              List<String> paths, List<String> commands) {}
+
+    /**
+     * Load all active path- and command-scoped memories in priority order so callers (e.g.
+     * {@link ScopedMemoryDelivery}) can cache them in memory instead of opening SQLite and
+     * re-scanning the memory directory on every tool call.
+     */
+    public List<ScopedEntry> loadScopedEntries() throws SQLException {
+        List<ScopedEntry> entries = new ArrayList<>();
+        String sql = """
+            SELECT f.file_name, f.name, f.description, f.mem_type, f.body,
+                   COALESCE(s.last_modified, 0) AS last_modified,
+                   COALESCE(m.paths_json, '[]') AS paths_json,
+                   COALESCE(m.commands_json, '[]') AS commands_json
+            FROM memory_fts f
+            JOIN memory_meta m ON m.file_name = f.file_name
+            LEFT JOIN file_status s ON s.file_name = f.file_name
+            WHERE m.status = 'active' AND (m.paths_json != '[]' OR m.commands_json != '[]')
+            ORDER BY CASE f.mem_type WHEN 'feedback' THEN 0 WHEN 'user' THEN 1 ELSE 2 END,
+                     last_modified DESC""";
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                entries.add(new ScopedEntry(
+                        rs.getString("file_name"),
+                        rs.getString("name"),
+                        rs.getString("mem_type"),
+                        rs.getString("description"),
+                        rs.getString("body"),
+                        List.copyOf(fromJsonArray(rs.getString("paths_json"))),
+                        List.copyOf(fromJsonArray(rs.getString("commands_json")))));
+            }
+        }
+        return List.copyOf(entries);
     }
 
     /** Active memories whose frontmatter {@code paths} globs match {@code relativePath}. */
@@ -889,21 +1089,98 @@ public class MemorySearchIndex implements AutoCloseable {
         return m;
     }
 
+    private static final Set<String> FTS_STOPWORDS = Set.of(
+            "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+            "can", "could", "did", "do", "does", "doing", "done", "for", "from", "had",
+            "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how",
+            "i", "if", "in", "into", "is", "it", "its", "just", "me", "more", "my",
+            "no", "not", "of", "on", "or", "our", "out", "over", "she", "should", "so",
+            "some", "than", "that", "the", "their", "them", "then", "there", "these",
+            "they", "this", "those", "to", "too", "up", "us", "very", "was", "we",
+            "were", "what", "when", "where", "which", "who", "whom", "why", "will",
+            "with", "would", "you", "your");
+
+    private static final Pattern FTS_EDGE_PUNCT = Pattern.compile("^[^\\p{L}\\p{M}\\p{N}]+|[^\\p{L}\\p{M}\\p{N}]+$");
+
     /**
-     * Escape special FTS5 query syntax characters.
-     * Wraps individual tokens in double quotes to prevent FTS5 parse errors.
+     * Build a resilient SQLite FTS5 query from natural-language input:
+     * strips edge punctuation, drops high-frequency stopwords when content terms exist,
+     * and adds morphological prefix wildcards ({@code "stem"*}) for inflected English words
+     * (e.g. {@code research} matches {@code researching}/{@code researched}) while keeping
+     * exact quoted tokens so special characters never cause FTS5 syntax errors.
      */
-    private static String escapeFts5(String query) {
-        // Split into words, quote each to handle special chars
-        String[] words = query.trim().split("\\s+");
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < words.length; i++) {
-            String w = words[i].replace("\"", "\"\"");
-            if (i > 0) sb.append(" OR ");
-            // Each term searches all columns via implicit OR
-            sb.append('"').append(w).append('"');
+    static String escapeFts5(String query) {
+        String[] rawWords = query.trim().split("\\s+");
+        List<String> cleaned = new ArrayList<>(rawWords.length);
+        List<String> content = new ArrayList<>(rawWords.length);
+        for (String raw : rawWords) {
+            String stripped = FTS_EDGE_PUNCT.matcher(raw).replaceAll("");
+            if (stripped.isEmpty()) {
+                continue;
+            }
+            cleaned.add(stripped);
+            if (!FTS_STOPWORDS.contains(stripped.toLowerCase(Locale.ROOT))) {
+                content.add(stripped);
+            }
         }
-        return sb.toString();
+        List<String> terms = content.isEmpty() ? cleaned : content;
+        if (terms.isEmpty()) {
+            String fallback = query.trim().replace("\"", "\"\"");
+            return "\"" + fallback + "\"";
+        }
+        LinkedHashSet<String> clauses = new LinkedHashSet<>();
+        for (String term : terms) {
+            String quoted = term.replace("\"", "\"\"");
+            clauses.add("\"" + quoted + "\"");
+            // Add prefix match for ASCII words >= 4 chars so inflections (research -> researching,
+            // researched -> research*, adoption -> adopt*) match without altering existing FTS5 tables.
+            if (isAsciiWord(term) && term.length() >= 4) {
+                String lower = term.toLowerCase(Locale.ROOT);
+                String stem = lightEnglishStem(lower);
+                if (stem.length() >= 4) {
+                    clauses.add("\"" + stem + "\"*");
+                }
+                if (!stem.equals(lower)) {
+                    clauses.add("\"" + lower + "\"*");
+                }
+            }
+        }
+        return String.join(" OR ", clauses);
+    }
+
+    private static boolean isAsciiWord(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+                return false;
+            }
+        }
+        return !s.isEmpty();
+    }
+
+    private static String lightEnglishStem(String lower) {
+        if (lower.endsWith("ing") && lower.length() >= 7) {
+            return lower.substring(0, lower.length() - 3);
+        }
+        if (lower.endsWith("tion") && lower.length() >= 8) {
+            return lower.substring(0, lower.length() - 4);
+        }
+        if (lower.endsWith("ied") && lower.length() >= 6) {
+            return lower.substring(0, lower.length() - 3) + "y";
+        }
+        if (lower.endsWith("ed") && lower.length() >= 6) {
+            return lower.substring(0, lower.length() - 2);
+        }
+        if (lower.endsWith("ies") && lower.length() >= 6) {
+            return lower.substring(0, lower.length() - 3) + "y";
+        }
+        if (lower.endsWith("es") && lower.length() >= 6) {
+            return lower.substring(0, lower.length() - 2);
+        }
+        if (lower.endsWith("s") && !lower.endsWith("ss") && lower.length() >= 5) {
+            return lower.substring(0, lower.length() - 1);
+        }
+        return lower;
     }
 
     @Override

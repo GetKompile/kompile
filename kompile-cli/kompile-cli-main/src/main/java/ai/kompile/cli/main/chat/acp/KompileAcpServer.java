@@ -22,6 +22,7 @@ import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.VersionProvider;
 import ai.kompile.cli.main.chat.ChatHistory;
 import ai.kompile.cli.main.chat.ChatSessionMetrics;
+import ai.kompile.cli.main.chat.LocalServingRuntimePool;
 import ai.kompile.cli.main.chat.ReminderManager;
 import ai.kompile.cli.main.chat.agent.AgentConfig;
 import ai.kompile.cli.main.chat.agent.AgentRegistry;
@@ -31,7 +32,16 @@ import ai.kompile.cli.main.chat.agent.ProjectChatContext;
 import ai.kompile.cli.main.chat.config.AttachmentInput;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.DirectLlmClient;
+import ai.kompile.cli.main.chat.config.SubagentChatConfig;
+import ai.kompile.cli.main.chat.enforcer.EnforcerConfig;
+import ai.kompile.cli.main.chat.enforcer.EnforcerEvaluator;
+import ai.kompile.cli.main.chat.enforcer.EnforcerJudge;
+import ai.kompile.cli.main.chat.enforcer.EnforcerPolicy;
+import ai.kompile.cli.main.chat.enforcer.JudgementLog;
+import ai.kompile.cli.main.chat.enforcer.KeywordEnforcerEvaluator;
 import ai.kompile.cli.main.chat.harness.HarnessConfig;
+import ai.kompile.cli.main.chat.harness.JudgeBackend;
+import ai.kompile.cli.main.chat.harness.JudgeBackendFactory;
 import ai.kompile.cli.main.chat.mcp.McpBundleToolLoader;
 import ai.kompile.cli.main.chat.permission.PermissionService;
 import ai.kompile.cli.main.chat.render.TerminalRenderer;
@@ -102,7 +112,10 @@ public final class KompileAcpServer implements AutoCloseable {
             boolean skipPermissions,
             boolean enableClientFs,
             boolean enableClientTerminal,
-            Path kompileHome) {
+            Path kompileHome,
+            String credentialOverride,
+            String baseUrlOverride,
+            boolean noTools) {
 
         public Options {
             defaultWorkingDirectory = defaultWorkingDirectory == null
@@ -114,9 +127,59 @@ public final class KompileAcpServer implements AutoCloseable {
                     : kompileHome.toAbsolutePath().normalize();
         }
 
+        public Options(
+                Path defaultWorkingDirectory,
+                String defaultAgent,
+                String modelOverride,
+                String providerOverride,
+                String authOverride,
+                String thinkingOverride,
+                boolean skipPermissions,
+                boolean enableClientFs,
+                boolean enableClientTerminal,
+                Path kompileHome,
+                String credentialOverride,
+                String baseUrlOverride) {
+            this(defaultWorkingDirectory, defaultAgent, modelOverride, providerOverride, authOverride,
+                    thinkingOverride, skipPermissions, enableClientFs, enableClientTerminal, kompileHome,
+                    credentialOverride, baseUrlOverride, false);
+        }
+
+        public Options(
+                Path defaultWorkingDirectory,
+                String defaultAgent,
+                String modelOverride,
+                String providerOverride,
+                String authOverride,
+                String thinkingOverride,
+                boolean skipPermissions,
+                boolean enableClientFs,
+                boolean enableClientTerminal,
+                Path kompileHome,
+                String credentialOverride) {
+            this(defaultWorkingDirectory, defaultAgent, modelOverride, providerOverride, authOverride,
+                    thinkingOverride, skipPermissions, enableClientFs, enableClientTerminal, kompileHome,
+                    credentialOverride, null, false);
+        }
+
+        public Options(
+                Path defaultWorkingDirectory,
+                String defaultAgent,
+                String modelOverride,
+                String providerOverride,
+                String authOverride,
+                String thinkingOverride,
+                boolean skipPermissions,
+                boolean enableClientFs,
+                boolean enableClientTerminal,
+                Path kompileHome) {
+            this(defaultWorkingDirectory, defaultAgent, modelOverride, providerOverride, authOverride,
+                    thinkingOverride, skipPermissions, enableClientFs, enableClientTerminal, kompileHome, null, null, false);
+        }
+
         public static Options defaults(Path workingDirectory) {
             return new Options(workingDirectory, "coder", null, null, null, null,
-                    false, true, true, null);
+                    false, true, true, null, null, null, false);
         }
     }
 
@@ -1037,25 +1100,87 @@ public final class KompileAcpServer implements AutoCloseable {
     }
 
     private ChatConfig loadEffectiveConfig(Path cwd) {
-        ChatConfig cfg = ChatConfig.loadOrFromEnv(cwd);
-        if (cfg == null) {
-            cfg = new ChatConfig();
-        } else {
-            cfg = cfg.copy();
+        ChatConfig base = ChatConfig.loadOrFromEnv(cwd);
+        return applyOverrides(base, options);
+    }
+
+    /**
+     * Resolve ACP session configuration using the same {@link SubagentChatConfig} routing logic
+     * behind {@code resolve_model}, plus optional session-scoped {@code --credential} pinning.
+     */
+    private static final int LOCAL_SERVING_STARTUP_TIMEOUT_SECONDS = 180;
+
+    static ChatConfig applyOverrides(ChatConfig base, Options opts) {
+        ChatConfig seed = base == null ? new ChatConfig() : base.copy();
+        if (seed.getChatMode() == null || seed.getChatMode().isBlank()) {
+            seed.setChatMode("standard");
         }
-        if (options.providerOverride() != null && !options.providerOverride().isBlank()) {
-            cfg.setProvider(options.providerOverride().trim());
+        String effectiveProvider = opts.providerOverride();
+        String defaultLocalBaseUrl = null;
+        String defaultLocalAuth = null;
+        if (present(effectiveProvider)) {
+            switch (effectiveProvider.trim().toLowerCase(Locale.ROOT)) {
+                case "local" -> effectiveProvider = "kompile-local";
+                case "ollama" -> {
+                    effectiveProvider = "custom";
+                    defaultLocalBaseUrl = "http://localhost:11434/v1";
+                    defaultLocalAuth = "none";
+                }
+                case "vllm" -> {
+                    effectiveProvider = "custom";
+                    defaultLocalBaseUrl = "http://localhost:8000/v1";
+                    defaultLocalAuth = "none";
+                }
+                case "lmstudio" -> {
+                    effectiveProvider = "custom";
+                    defaultLocalBaseUrl = "http://localhost:1234/v1";
+                    defaultLocalAuth = "none";
+                }
+                case "samediff-llm" -> {
+                    effectiveProvider = "custom";
+                    defaultLocalBaseUrl = "http://localhost:8080/v1";
+                    defaultLocalAuth = "none";
+                }
+                default -> { }
+            }
         }
-        if (options.authOverride() != null && !options.authOverride().isBlank()) {
-            cfg.setAuthenticationMethod(options.authOverride().trim());
+        String effectiveAuth = present(opts.authOverride()) ? opts.authOverride() : defaultLocalAuth;
+        boolean hasRouteOverride = present(effectiveProvider)
+                || present(opts.modelOverride())
+                || present(opts.thinkingOverride())
+                || present(effectiveAuth);
+        ChatConfig cfg = hasRouteOverride
+                ? SubagentChatConfig.configure(
+                        seed,
+                        effectiveProvider,
+                        opts.modelOverride(),
+                        opts.thinkingOverride(),
+                        effectiveAuth)
+                : seed;
+        if (present(opts.baseUrlOverride())) {
+            cfg.setBaseUrl(opts.baseUrlOverride().trim());
+        } else if (defaultLocalBaseUrl != null && !present(cfg.getBaseUrl())) {
+            cfg.setBaseUrl(defaultLocalBaseUrl);
         }
-        if (options.modelOverride() != null && !options.modelOverride().isBlank()) {
-            cfg.setModel(options.modelOverride().trim());
+        if (present(opts.credentialOverride())) {
+            cfg.setAuthenticationScope("session");
+            // A named setup token moves the Claude Code route off Claude Code's own login.
+            if (cfg.isClaudeCliNative() && !present(opts.authOverride())) {
+                cfg.setAuthenticationMethod("oauth");
+            }
+            cfg.setCredentialName(opts.credentialOverride().trim());
         }
-        if (options.thinkingOverride() != null && !options.thinkingOverride().isBlank()) {
-            cfg.setThinking(options.thinkingOverride().trim());
+        if (cfg.isKompileLocalServing()
+                && !present(cfg.getBaseUrl())
+                && cfg.getLocalServingBinding() == null) {
+            cfg.setLocalServingBinding(
+                    LocalServingRuntimePool.bindingFor(cfg, LOCAL_SERVING_STARTUP_TIMEOUT_SECONDS));
         }
         return cfg;
+    }
+
+    private static boolean present(String s) {
+        return s != null && !s.isBlank();
     }
 
     // ── Default production ManagedSession backed by AgenticChatLoop ─────────
@@ -1125,6 +1250,7 @@ public final class KompileAcpServer implements AutoCloseable {
         private final McpBundleToolLoader explicitMcpLoader;
         private final AcpCapturingLlmClient llmClient;
         private final AgenticChatLoop loop;
+        private final EnforcerJudge inlineEnforcerJudge;
         private final ChatHistory history;
         private final AtomicReference<Consumer<ToolEvent>> activeToolSink = new AtomicReference<>();
         private final AtomicReference<Consumer<List<AcpProtocol.PlanEntry>>> activePlanSink = new AtomicReference<>();
@@ -1167,39 +1293,57 @@ public final class KompileAcpServer implements AutoCloseable {
             TerminalRenderer renderer = new TerminalRenderer();
             RoleManager roleManager = new RoleManager(this.cwd);
 
-            ToolRegistry toolRegistry = ToolRegistryFactory.create(
-                    mapper, "", agentRegistry, permissionService, renderer, processManager,
-                    config, roleManager, null, this.cwd, coordinationManager);
+            ToolRegistry toolRegistry;
+            if (opts.noTools()) {
+                toolRegistry = new ToolRegistry(mapper);
+                this.workspaceMcpLoader = null;
+                this.explicitMcpLoader = null;
+            } else {
+                toolRegistry = ToolRegistryFactory.create(
+                        mapper, "", agentRegistry, permissionService, renderer, processManager,
+                        config, roleManager, null, this.cwd, coordinationManager);
 
-            // Install client fs/* and terminal/* tool delegation when advertised by the ACP client.
-            AcpClientToolBridge.install(
-                    toolRegistry,
-                    sessionId,
-                    transport,
-                    clientCaps,
-                    opts.enableClientFs(),
-                    opts.enableClientTerminal(),
-                    termId -> {
-                        Consumer<ToolEvent> sink = activeToolSink.get();
-                        String cid = activeToolCallId.get();
-                        if (sink != null && cid != null) {
-                            sink.accept(new ToolEvent("terminal", cid, "bash", null, null, null, termId));
-                        }
-                    });
+                // Install client fs/* and terminal/* tool delegation when advertised by the ACP client.
+                AcpClientToolBridge.install(
+                        toolRegistry,
+                        sessionId,
+                        transport,
+                        clientCaps,
+                        opts.enableClientFs(),
+                        opts.enableClientTerminal(),
+                        termId -> {
+                            Consumer<ToolEvent> sink = activeToolSink.get();
+                            String cid = activeToolCallId.get();
+                            if (sink != null && cid != null) {
+                                sink.accept(new ToolEvent("terminal", cid, "bash", null, null, null, termId));
+                            }
+                        });
 
-            this.workspaceMcpLoader = McpBundleToolLoader.load(this.cwd, toolRegistry, sessionId);
-            this.explicitMcpLoader = McpBundleToolLoader.loadExplicit(mcpServers, this.cwd, toolRegistry, sessionId);
+                this.workspaceMcpLoader = McpBundleToolLoader.load(this.cwd, toolRegistry, sessionId);
+                this.explicitMcpLoader = McpBundleToolLoader.loadExplicit(mcpServers, this.cwd, toolRegistry, sessionId);
+            }
 
             this.llmClient = new AcpCapturingLlmClient(config, mapper, this.cwd);
+            if (opts.noTools()) {
+                this.llmClient.runToolFree(true, config.getThinking());
+            } else if (mcpServers != null && !mcpServers.isEmpty()) {
+                this.llmClient.setAdditionalMcpServers(mcpServers);
+            }
             ProjectChatContext projectContext = ProjectChatContext.load(this.cwd);
 
             this.loop = new AgenticChatLoop(
                     null, mapper, toolRegistry, permissionService, agentRegistry,
                     this.cwd, llmClient, processManager, projectContext.skillRegistry());
-            this.loop.setWorkflowGlobalEnabled(HarnessConfig.load(mapper).isJudgeGlobalEnabled());
+            this.loop.setWorkflowGlobalEnabled(
+                    !opts.noTools() && HarnessConfig.load(mapper).isJudgeGlobalEnabled());
+            if (opts.noTools()) {
+                this.loop.setMemoryMandateAllowed(false);
+            }
             this.loop.configureConversationSession(sessionId);
             this.loop.setCoordinationManager(coordinationManager);
             this.loop.setReminderManager(new ReminderManager(mapper, sessionId, this.cwd));
+            this.inlineEnforcerJudge = loadInlineEnforcerIfConfigured(
+                    this.loop, this.cwd, this.llmClient, this.mapper, sessionId, opts.noTools());
             this.loop.setAgentConfig(agentRegistry.get(currentMode));
             this.loop.setPlanningMode("planner".equalsIgnoreCase(currentMode));
 
@@ -1417,12 +1561,88 @@ public final class KompileAcpServer implements AutoCloseable {
         @Override
         public void close() {
             cancelActiveTurn();
-            try { explicitMcpLoader.close(); } catch (Exception ignored) {}
-            try { workspaceMcpLoader.close(); } catch (Exception ignored) {}
+            if (inlineEnforcerJudge != null) {
+                try { inlineEnforcerJudge.close(); } catch (Exception ignored) {}
+            }
+            if (explicitMcpLoader != null) {
+                try { explicitMcpLoader.close(); } catch (Exception ignored) {}
+            }
+            if (workspaceMcpLoader != null) {
+                try { workspaceMcpLoader.close(); } catch (Exception ignored) {}
+            }
             try { llmClient.close(); } catch (Exception ignored) {}
             try { processManager.close(); } catch (Exception ignored) {}
             try { history.close(); } catch (Exception ignored) {}
         }
+    }
+
+    /**
+     * Auto-load {@code .kompile/enforcer-config.json} into an ACP session's {@link AgenticChatLoop},
+     * matching interactive {@code ChatRepl.loadInlineEnforcer} parity for both keyword and LLM-judge
+     * rules. Returns the owned {@link EnforcerJudge} (if one was created) so the session can close it
+     * cleanly on teardown, or {@code null} when disabled or running in deterministic keyword mode.
+     */
+    static EnforcerJudge loadInlineEnforcerIfConfigured(
+            AgenticChatLoop loop,
+            Path cwd,
+            DirectLlmClient llmClient,
+            ObjectMapper mapper,
+            String sessionId,
+            boolean noTools) {
+        if (loop == null || cwd == null || noTools) {
+            return null;
+        }
+        HarnessConfig harnessConfig = HarnessConfig.load(mapper);
+        if (harnessConfig == null || !harnessConfig.isJudgeGlobalEnabled()) {
+            return null;
+        }
+        EnforcerConfig enforcerConfig = EnforcerConfig.load(cwd);
+        if (enforcerConfig == null || !enforcerConfig.isEnforcementEnabled()) {
+            return null;
+        }
+        try {
+            String rulesText = enforcerConfig.buildRulesText(cwd);
+            if (rulesText == null || rulesText.isBlank()) {
+                return null;
+            }
+            EnforcerPolicy policy = new EnforcerPolicy(rulesText, enforcerConfig.getMaxCorrections(), false);
+            if (enforcerConfig.isKeywordMode()) {
+                EnforcerEvaluator evaluator = KeywordEnforcerEvaluator.fromPolicy(policy, mapper, enforcerConfig);
+                if (evaluator != null && evaluator.isAvailable()) {
+                    loop.setInlineEnforcer(evaluator, policy, enforcerConfig.getMaxCorrections());
+                    loop.setInlineEnforcerEnabled(true);
+                }
+                return null;
+            }
+            if (enforcerConfig.getJudgeMode() != null && !enforcerConfig.getJudgeMode().isBlank()) {
+                harnessConfig.setJudgeMode(enforcerConfig.getJudgeMode());
+            }
+            if (enforcerConfig.getJudgeProvider() != null && !enforcerConfig.getJudgeProvider().isBlank()) {
+                harnessConfig.setJudgeProvider(enforcerConfig.getJudgeProvider());
+            }
+            if (enforcerConfig.getJudgeModel() != null && !enforcerConfig.getJudgeModel().isBlank()) {
+                harnessConfig.setJudgeModel(enforcerConfig.getJudgeModel());
+            }
+            if (enforcerConfig.getJudgeApiKey() != null && !enforcerConfig.getJudgeApiKey().isBlank()) {
+                harnessConfig.setJudgeApiKey(enforcerConfig.getJudgeApiKey());
+            }
+            if (enforcerConfig.getJudgeBaseUrl() != null && !enforcerConfig.getJudgeBaseUrl().isBlank()) {
+                harnessConfig.setJudgeBaseUrl(enforcerConfig.getJudgeBaseUrl());
+            }
+            JudgeBackend backend = JudgeBackendFactory.create(llmClient, harnessConfig, mapper);
+            if (backend != null && backend.isAvailable()) {
+                EnforcerJudge judge = new EnforcerJudge(backend, mapper);
+                if (sessionId != null && !sessionId.isBlank()) {
+                    judge.setJudgementLog(JudgementLog.forSession(sessionId));
+                }
+                loop.setInlineEnforcer(judge, policy, enforcerConfig.getMaxCorrections());
+                loop.setInlineEnforcerEnabled(true);
+                return judge;
+            }
+        } catch (Exception ignored) {
+            // Fail open if config is malformed or judge backend is unavailable in headless ACP mode.
+        }
+        return null;
     }
 
     private static final class AcpCapturingLlmClient extends DirectLlmClient {

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, OnInit, OnDestroy, OnChanges, Input, Output, EventEmitter, ViewChild, ElementRef, AfterViewChecked, AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, NgZone, HostListener, Optional, Inject, TemplateRef } from '@angular/core';
+import { Component, OnInit, OnDestroy, OnChanges, Input, Output, EventEmitter, ViewChild, ElementRef, AfterViewChecked, AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, NgZone, HostListener, Optional, Inject, TemplateRef, inject } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 import { HttpClient, HttpContext } from '@angular/common/http';
@@ -39,10 +39,11 @@ export type { ChatHostContext, ChatHostEvent } from './chat-host-context';
 import { isHarnessBackendMode } from '@shared/services/config.service';
 import { ServiceEndpointRouter } from '@shared/services/service-endpoint-routing';
 import { ConversationalRagService } from '@shared/services/conversational-rag.service';
-import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessRunClosedError, HarnessRunStatus, WorkflowTeam } from '@shared/services/local-agent-chat.service';
+import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, CompactChatResponse, HarnessActivity, HarnessControlAction, HarnessControlReply, HarnessPromptContext, HarnessRunClosedError, HarnessRunStatus, WorkflowTeam } from '@shared/services/local-agent-chat.service';
 import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
 import { ChatHistoryService, ChatMessageDto } from '@shared/services/chat-history.service';
+import { RealTimeAudioStreamService } from '../../services/real-time-audio-stream.service';
 import { CliTranscriptService, CliSessionSummary, CliTranscriptDetail, CliSourceInfo, ChatSyncStatus } from '@shared/services/cli-transcript.service';
 import { FolderService } from '@shared/services/folder.service';
 import { ModelContextService } from '@shared/services/model-context.service';
@@ -190,6 +191,7 @@ interface UnifiedMessage extends CommandMessageMetadata {
   /** True when the user cancelled streaming before the response completed */
   stopped?: boolean;
   tokenMetrics?: TokenMetrics;
+  promptContext?: HarnessPromptContext & { expanded?: boolean };
 }
 
 // Session for persistence
@@ -830,6 +832,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   graphMentionSelectedIndex = 0;
   @ViewChild('chatTextarea') private chatTextarea?: ElementRef<HTMLTextAreaElement>;
   private oneOffMessageListener?: (event: MessageEvent) => void;
+  private readonly realTimeAudioService = inject(RealTimeAudioStreamService, { optional: true });
+  speakingMessageIndex: number | null = null;
 
   constructor(
     private ragService: ConversationalRagService,
@@ -1194,6 +1198,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   ngOnDestroy(): void {
+    this.realTimeAudioService?.stop();
+    this.speakingMessageIndex = null;
     this.harnessViewDestroyed = true;
     if (this.oneOffMessageListener && typeof window !== 'undefined') {
       window.removeEventListener('message', this.oneOffMessageListener);
@@ -2857,10 +2863,42 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     return `${mins}m ${secs}s`;
   }
 
+  get runStatusPercent(): number | null {
+    const status = this.currentRunStatus;
+    if (!status) return null;
+    const isMultiShardMidway = status.phase === 'downloading'
+      && typeof status.totalFiles === 'number' && status.totalFiles > 1
+      && typeof status.fileIndex === 'number' && status.fileIndex > 0 && status.fileIndex < status.totalFiles;
+    const maxPct = isMultiShardMidway ? 99 : 100;
+    if (typeof status.percent === 'number' && Number.isFinite(status.percent)) {
+      if (isMultiShardMidway && status.percent >= 100) return null;
+      return Math.max(0, Math.min(maxPct, Math.round(status.percent)));
+    }
+    if (typeof status.bytesDownloaded === 'number'
+      && typeof status.totalBytes === 'number'
+      && status.totalBytes > 0
+      && status.bytesDownloaded <= status.totalBytes) {
+      return Math.max(0, Math.min(maxPct, Math.round((100 * Math.max(0, status.bytesDownloaded)) / status.totalBytes)));
+    }
+    return null;
+  }
+
+  get showRunStatusProgressBar(): boolean {
+    const phase = this.currentRunStatus?.phase || '';
+    return ['resolving', 'downloading', 'converting', 'evicting', 'starting_server', 'loading_model', 'compiling']
+      .includes(phase);
+  }
+
   get runStatusHint(): string {
     const status = this.currentRunStatus;
     if (!status) return '';
     if (status.detail && status.detail.trim()) return status.detail.trim();
+    if (status.phase === 'downloading') {
+      return 'Downloading model weights from HuggingFace — cached on disk for future chats.';
+    }
+    if (status.phase === 'resolving') {
+      return 'Checking local model cache and preparing the local runtime.';
+    }
     if (status.phase === 'loading_model' || status.phase === 'starting_server') {
       return 'First load reads model weights into memory — subsequent turns reuse the warm model.';
     }
@@ -3389,6 +3427,16 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       if (status) this.shouldScrollToBottom = true;
     });
 
+    // Persistent per-turn prompt injection & detected model capacity notice.
+    const promptContextSub = this.agentChatService.getPromptContext?.().subscribe(ctx => {
+      if (!this.streamIsCurrent(revision)) return;
+      const lastMsg = this.messages[this.messages.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant') {
+        lastMsg.promptContext = { ...ctx, expanded: ctx.severity === 'warning' };
+        this.cdr.detectChanges();
+      }
+    });
+
     // Subscribe to chat stats (token metrics)
     const statsSub = this.agentChatService.getChatStats().subscribe((stats) => {
       if (!this.streamIsCurrent(revision)) return;
@@ -3524,6 +3572,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     if (toolCallsSub) this.activeStreamingSubs.push(toolCallsSub);
     if (reasoningTrailsSub) this.activeStreamingSubs.push(reasoningTrailsSub);
     if (runStatusSub) this.activeStreamingSubs.push(runStatusSub);
+    if (promptContextSub) this.activeStreamingSubs.push(promptContextSub);
 
     // Add placeholder assistant message
     const assistantMessage: UnifiedMessage = {
@@ -5215,6 +5264,13 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
 
+  togglePromptContext(message: UnifiedMessage): void {
+    if (message.promptContext) {
+      message.promptContext.expanded = !message.promptContext.expanded;
+      this.cdr.detectChanges();
+    }
+  }
+
   toggleSources(message: UnifiedMessage): void {
     message._sourcesExpanded = !message._sourcesExpanded;
     this.cdr.detectChanges();
@@ -5894,6 +5950,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     { command: '/dashboard-tasks', description: 'Task counts, the task list and the subagent runs this chat launched' },
     { command: '/subagents', description: 'Saved durable child conversations: saved, show <id>, resume <JSON>' },
     { command: '/subagent-config', description: 'Configure subagent concurrency, model bans and failover' },
+    { command: '/process-enforcer', description: 'Configure process enforcer toggle and regex bans for process/shell commands' },
+    { command: '/build-enforcer', description: 'Configure build enforcer toggle and regex bans for build commands' },
     { command: '/subagent-breakdown', description: "Where a subagent's tokens came from: startup, skills, tool loads, results" },
     { command: '/process-logs', description: 'Browse, tail, page, search, or grep managed process & runtime logs' },
     { command: '/test-milestones', description: 'Recent session test milestones (auto capture + agent records)' },
@@ -6175,6 +6233,38 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     } else {
       this.copyToClipboard(content, index);
     }
+  }
+
+  /**
+   * Stream real-time TTS audio for an assistant message via the Kompile Web Harness audio endpoint.
+   */
+  toggleSpeakMessage(content: string, index: number): void {
+    const svc = this.realTimeAudioService;
+    if (!svc) {
+      return;
+    }
+    const id = `msg-${index}`;
+    if (this.speakingMessageIndex === index || svc.isSpeaking(id)) {
+      svc.stop();
+      this.speakingMessageIndex = null;
+      this.cdr.markForCheck();
+      return;
+    }
+    this.speakingMessageIndex = index;
+    this.cdr.markForCheck();
+    void svc.speak(id, content).then(() => {
+      if (this.speakingMessageIndex === index) {
+        this.speakingMessageIndex = null;
+      }
+      if (svc.error$.value) {
+        this.snackBar?.open(svc.error$.value, 'Dismiss', { duration: 4000 });
+      }
+      this.cdr.markForCheck();
+    });
+  }
+
+  isSpeakingMessage(index: number): boolean {
+    return this.speakingMessageIndex === index;
   }
 
   /** Public alias so the template can call it directly (e.g. tool-use copy button) */

@@ -29,6 +29,20 @@ public final class LocalRuntimeSettings {
                    /local-runtime prefill <tokens|auto|0> [global]
                    /local-runtime kv <tokens|auto|0> [global]
                    /local-runtime chunk <tokens|auto|0> [global]
+                   /local-runtime streams <count|auto> [global]
+                   /local-runtime paged-block <tokens|auto> [global]
+                   /local-runtime fail-closed <on|off|auto> [global]
+                   /local-runtime decode-depth <depth|auto> [global]
+                   /local-runtime paged-kv <on|off|auto> [global]
+                   /local-runtime max-queue <depth|auto|0> [global]
+                   /local-runtime ngram-spec <on|off|auto> [global]
+                   /local-runtime kv-preemption <on|off|auto> [global]
+                   /local-runtime kv-host-swap <on|off|auto> [global]
+                   /local-runtime persistent-prefix <on|off|auto> [global]
+                   /local-runtime kv-quant <INT8|FP8|INT4|off|auto> [global]
+                   /local-runtime active-kv-quant <INT8|FP8|INT4|off|auto> [global]
+                   /local-runtime async-detok <on|off|auto> [global]
+                   /local-runtime lora-hooks <on|off|auto> [global]
                    /local-runtime reset [global]""";
 
     public record Outcome(boolean ok, boolean changed, String message, int recycledServers) { }
@@ -80,32 +94,160 @@ public final class LocalRuntimeSettings {
             if (parts.length < 2) {
                 return new Outcome(false, false, USAGE, 0);
             }
-            Integer parsed = LocalModelRuntimeConfig.parseTokenSetting(parts[1]);
             boolean isGlobal = (parts.length >= 3 && "global".equalsIgnoreCase(parts[2]))
                     || modelId == null || modelId.isBlank();
             String targetModel = isGlobal ? null : modelId;
 
+            String valueLabel;
             switch (verb) {
                 case "prefill", "max-prefill" -> {
-                    if (isGlobal) {
-                        LocalModelRuntimeConfig.updateGlobal(kompileHome, parsed, true, null, false, null, false);
-                    } else {
-                        LocalModelRuntimeConfig.updateModel(kompileHome, targetModel, parsed, true, null, false, null, false);
-                    }
+                    Integer parsed = LocalModelRuntimeConfig.parseTokenSetting(parts[1]);
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    parsed, true, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false));
+                    valueLabel = formatTokenSetting(parsed);
                 }
                 case "kv", "max-kv", "max-kv-cache" -> {
-                    if (isGlobal) {
-                        LocalModelRuntimeConfig.updateGlobal(kompileHome, null, false, parsed, true, null, false);
-                    } else {
-                        LocalModelRuntimeConfig.updateModel(kompileHome, targetModel, null, false, parsed, true, null, false);
-                    }
+                    Integer parsed = LocalModelRuntimeConfig.parseTokenSetting(parts[1]);
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, parsed, true, null, false,
+                                    null, false, null, false, null, false, null, false, null, false));
+                    valueLabel = formatTokenSetting(parsed);
                 }
                 case "chunk", "prefill-chunk" -> {
-                    if (isGlobal) {
-                        LocalModelRuntimeConfig.updateGlobal(kompileHome, null, false, null, false, parsed, true);
-                    } else {
-                        LocalModelRuntimeConfig.updateModel(kompileHome, targetModel, null, false, null, false, parsed, true);
-                    }
+                    Integer parsed = LocalModelRuntimeConfig.parseTokenSetting(parts[1]);
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, parsed, true,
+                                    null, false, null, false, null, false, null, false, null, false));
+                    valueLabel = formatTokenSetting(parsed);
+                }
+                case "streams", "max-streams" -> {
+                    Integer parsed = LocalModelRuntimeConfig.parsePositiveIntSetting(parts[1], "maxStreams");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    parsed, true, null, false, null, false, null, false, null, false));
+                    valueLabel = parsed == null ? "auto" : String.valueOf(parsed);
+                }
+                case "paged-block", "paged-kv-block-size" -> {
+                    Integer parsed = LocalModelRuntimeConfig.parsePositiveIntSetting(parts[1], "pagedKvBlockSize");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, parsed, true, null, false, null, false, null, false));
+                    valueLabel = parsed == null ? "auto" : String.valueOf(parsed);
+                }
+                case "fail-closed", "fail-closed-admission" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "failClosedMemoryAdmission");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, parsed, true, null, false, null, false));
+                    valueLabel = formatBooleanSetting(parsed);
+                }
+                case "decode-depth", "decode-pipeline-depth" -> {
+                    Integer parsed = LocalModelRuntimeConfig.parsePositiveIntSetting(parts[1], "decodePipelineDepth");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, parsed, true, null, false));
+                    valueLabel = parsed == null ? "auto" : String.valueOf(parsed);
+                }
+                case "paged-kv", "paged-kv-attention" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "pagedKvAttention");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, parsed, true));
+                    valueLabel = formatBooleanSetting(parsed);
+                }
+                case "max-queue", "max-queue-depth" -> {
+                    Integer parsed = LocalModelRuntimeConfig.parseTokenSetting(parts[1]);
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    parsed, true, null, false, null, false, null, false, null, false));
+                    valueLabel = formatTokenSetting(parsed);
+                }
+                case "ngram-spec", "ngram-speculation", "speculative-ngram" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "enableNgramSpeculation");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, parsed, true, null, false, null, false, null, false));
+                    valueLabel = formatBooleanSetting(parsed);
+                }
+                case "kv-preemption" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "enableKvPreemption");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, parsed, true, null, false, null, false));
+                    valueLabel = formatBooleanSetting(parsed);
+                }
+                case "kv-host-swap" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "enableKvHostSwap");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, parsed, true, null, false));
+                    valueLabel = formatBooleanSetting(parsed);
+                }
+                case "persistent-prefix", "persistent-prefix-cache" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "enablePersistentPrefixCache");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, parsed, true));
+                    valueLabel = formatBooleanSetting(parsed);
+                }
+                case "kv-quant", "kv-cache-quant", "cold-kv-quant" -> {
+                    String parsed = LocalModelRuntimeConfig.parseKvQuantFormatSetting(parts[1], "kvCacheQuantFormat");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    parsed, true, null, false, null, false, null, false));
+                    valueLabel = parsed == null ? "auto" : parsed;
+                }
+                case "active-kv-quant" -> {
+                    String parsed = LocalModelRuntimeConfig.parseKvQuantFormatSetting(parts[1], "activeKvQuantFormat");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, parsed, true, null, false, null, false));
+                    valueLabel = parsed == null ? "auto" : parsed;
+                }
+                case "async-detok", "async-detokenization" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "enableAsyncDetokenization");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, parsed, true, null, false));
+                    valueLabel = formatBooleanSetting(parsed);
+                }
+                case "lora-hooks", "runtime-lora-hooks" -> {
+                    Boolean parsed = LocalModelRuntimeConfig.parseBooleanSetting(parts[1], "enableRuntimeLoraHooks");
+                    LocalModelRuntimeConfig.applyPatch(kompileHome, targetModel,
+                            new LocalModelRuntimeConfig.RuntimePatch(
+                                    null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, null, false, null, false,
+                                    null, false, null, false, null, false, parsed, true));
+                    valueLabel = formatBooleanSetting(parsed);
                 }
                 default -> {
                     return new Outcome(false, false, USAGE, 0);
@@ -113,7 +255,6 @@ public final class LocalRuntimeSettings {
             }
             int recycled = LocalModelManagerService.recycleServersForConfigChange(kompileHome, targetModel);
             String scope = targetModel == null ? "global defaults" : "model '" + targetModel + "'";
-            String valueLabel = formatTokenSetting(parsed);
             String note = "Updated local runtime " + verb + "=" + valueLabel + " for " + scope + "."
                     + (recycled > 0 ? " Recycled " + recycled + " running local server(s); next turn will start with the updated limits." : "");
             return new Outcome(true, true, note + "\n\n" + formatStatus(kompileHome, modelId, null, config), recycled);
@@ -152,7 +293,21 @@ public final class LocalRuntimeSettings {
         rows.put("Configured overrides",
                 "prefill=" + formatTokenSetting(effective.maxPrefillLength())
                         + ", kv=" + formatTokenSetting(effective.maxKvCacheLength())
-                        + ", chunk=" + formatTokenSetting(effective.prefillChunkSize()));
+                        + ", chunk=" + formatTokenSetting(effective.prefillChunkSize())
+                        + ", streams=" + (effective.maxStreams() == null ? "auto" : effective.maxStreams())
+                        + ", pagedBlock=" + (effective.pagedKvBlockSize() == null ? "auto" : effective.pagedKvBlockSize())
+                        + ", failClosed=" + formatBooleanSetting(effective.failClosedMemoryAdmission())
+                        + ", decodeDepth=" + (effective.decodePipelineDepth() == null ? "auto" : effective.decodePipelineDepth())
+                        + ", pagedKv=" + formatBooleanSetting(effective.pagedKvAttention())
+                        + ", maxQueue=" + formatTokenSetting(effective.maxQueueDepth())
+                        + ", ngramSpec=" + formatBooleanSetting(effective.enableNgramSpeculation())
+                        + ", kvPreempt=" + formatBooleanSetting(effective.enableKvPreemption())
+                        + ", kvHostSwap=" + formatBooleanSetting(effective.enableKvHostSwap())
+                        + ", persistPrefix=" + formatBooleanSetting(effective.enablePersistentPrefixCache())
+                        + ", coldKvQuant=" + (effective.kvCacheQuantFormat() == null ? "auto" : effective.kvCacheQuantFormat())
+                        + ", activeKvQuant=" + (effective.activeKvQuantFormat() == null ? "auto" : effective.activeKvQuantFormat())
+                        + ", asyncDetok=" + formatBooleanSetting(effective.enableAsyncDetokenization())
+                        + ", loraHooks=" + formatBooleanSetting(effective.enableRuntimeLoraHooks()));
         if (config != null) {
             rows.put("Local compaction", config.getLocalCompactionMode()
                     + " (change with /auto-compact local-mode tiered|fast)");
@@ -171,6 +326,11 @@ public final class LocalRuntimeSettings {
         if (value == null) return "auto";
         if (value == 0) return "0 (disabled)";
         return String.format(Locale.ROOT, "%,d", value);
+    }
+
+    public static String formatBooleanSetting(Boolean value) {
+        if (value == null) return "auto";
+        return value ? "on" : "off";
     }
 
     private static String activeLocalModel(ChatConfig config) {

@@ -3,21 +3,49 @@ package ai.kompile.chat.local.android.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import ai.kompile.chat.local.android.harness.HarnessAttachmentUi
+import ai.kompile.chat.local.android.harness.HarnessAutoCompactUi
 import ai.kompile.chat.local.android.harness.HarnessBlobStoreUi
+import ai.kompile.chat.local.android.harness.HarnessChannelConnectionUi
+import ai.kompile.chat.local.android.harness.HarnessChannelProviderUi
+import ai.kompile.chat.local.android.harness.HarnessCompanionStatusUi
 import ai.kompile.chat.local.android.harness.HarnessConfigUi
+import ai.kompile.chat.local.android.harness.HarnessContextBudgetUi
 import ai.kompile.chat.local.android.harness.HarnessDiscoveredPeerUi
+import ai.kompile.chat.local.android.harness.HarnessDiskEntryUi
+import ai.kompile.chat.local.android.harness.HarnessEnforcersUi
+import ai.kompile.chat.local.android.harness.HarnessErpConnectionUi
+import ai.kompile.chat.local.android.harness.HarnessFailoverLadderUi
+import ai.kompile.chat.local.android.harness.HarnessFailoverRungUi
+import ai.kompile.chat.local.android.harness.HarnessIntegrationProviderUi
 import ai.kompile.chat.local.android.harness.HarnessJsonParser
+import ai.kompile.chat.local.android.harness.HarnessLogEntryUi
+import ai.kompile.chat.local.android.harness.HarnessLoopUi
 import ai.kompile.chat.local.android.harness.HarnessMcpServerUi
 import ai.kompile.chat.local.android.harness.HarnessModelUi
 import ai.kompile.chat.local.android.harness.HarnessOAuthSessionUi
+import ai.kompile.chat.local.android.harness.HarnessObsidianVaultUi
+import ai.kompile.chat.local.android.harness.HarnessParityJsonParser
 import ai.kompile.chat.local.android.harness.HarnessPeerUi
+import ai.kompile.chat.local.android.harness.HarnessPermissionRowUi
 import ai.kompile.chat.local.android.harness.HarnessPluginUi
 import ai.kompile.chat.local.android.harness.HarnessProviderUi
+import ai.kompile.chat.local.android.harness.HarnessQueueItemUi
+import ai.kompile.chat.local.android.harness.HarnessRemoteProcessUi
+import ai.kompile.chat.local.android.harness.HarnessRemoteTerminalSessionUi
 import ai.kompile.chat.local.android.harness.HarnessRoleUi
+import ai.kompile.chat.local.android.harness.HarnessSessionMetricsUi
+import ai.kompile.chat.local.android.harness.HarnessSessionStateUi
 import ai.kompile.chat.local.android.harness.HarnessSessionSummaryUi
 import ai.kompile.chat.local.android.harness.HarnessSkillUi
+import ai.kompile.chat.local.android.harness.HarnessSlashCommandUi
 import ai.kompile.chat.local.android.harness.HarnessSourceUi
+import ai.kompile.chat.local.android.harness.HarnessStorageOverviewUi
+import ai.kompile.chat.local.android.harness.HarnessSubagentPolicyUi
+import ai.kompile.chat.local.android.harness.HarnessTodoItemUi
+import ai.kompile.chat.local.android.harness.HarnessUsageUi
 import ai.kompile.chat.local.android.harness.KompileHarnessClient
+import ai.kompile.chat.local.android.harness.MobileAudioStreamPlayer
 import ai.kompile.chat.local.android.harness.MobileHarnessGateway
 import ai.kompile.graph.reasoning.unified.MiniJson
 import kotlinx.coroutines.CancellationException
@@ -60,6 +88,12 @@ class HarnessViewModel @JvmOverloads constructor(
 
     private val _modelsLoading = MutableStateFlow(false)
     val modelsLoading: StateFlow<Boolean> = _modelsLoading.asStateFlow()
+
+    private val audioPlayer = MobileAudioStreamPlayer(gateway)
+    private var activeAudioJob: Job? = null
+
+    private val _speakingMessageId = MutableStateFlow<String?>(null)
+    val speakingMessageId: StateFlow<String?> = _speakingMessageId.asStateFlow()
 
     private val _oauthSession = MutableStateFlow<HarnessOAuthSessionUi?>(null)
     val oauthSession: StateFlow<HarnessOAuthSessionUi?> = _oauthSession.asStateFlow()
@@ -124,6 +158,146 @@ class HarnessViewModel @JvmOverloads constructor(
     private val _errorBanner = MutableStateFlow<String?>(null)
     val errorBanner: StateFlow<String?> = _errorBanner.asStateFlow()
 
+    // ── Web Harness Parity State Flows ────────────────────────────────────────
+
+    private val _slashCommands = MutableStateFlow<List<HarnessSlashCommandUi>>(emptyList())
+    val slashCommands: StateFlow<List<HarnessSlashCommandUi>> = _slashCommands.asStateFlow()
+
+    private val _contextBudget = MutableStateFlow(HarnessContextBudgetUi())
+    val contextBudget: StateFlow<HarnessContextBudgetUi> = _contextBudget.asStateFlow()
+
+    private val _sessionState = MutableStateFlow(HarnessSessionStateUi())
+    val sessionState: StateFlow<HarnessSessionStateUi> = _sessionState.asStateFlow()
+
+    private val _pendingAttachments = MutableStateFlow<List<HarnessAttachmentUi>>(emptyList())
+    val pendingAttachments: StateFlow<List<HarnessAttachmentUi>> = _pendingAttachments.asStateFlow()
+
+    private val _lastUsage = MutableStateFlow<HarnessUsageUi?>(null)
+    val lastUsage: StateFlow<HarnessUsageUi?> = _lastUsage.asStateFlow()
+
+    private val _subagentPolicy = MutableStateFlow(HarnessSubagentPolicyUi())
+    val subagentPolicy: StateFlow<HarnessSubagentPolicyUi> = _subagentPolicy.asStateFlow()
+
+    private val _leadFailover = MutableStateFlow(HarnessFailoverLadderUi())
+    val leadFailover: StateFlow<HarnessFailoverLadderUi> = _leadFailover.asStateFlow()
+
+    private val _childFailover = MutableStateFlow(HarnessFailoverLadderUi())
+    val childFailover: StateFlow<HarnessFailoverLadderUi> = _childFailover.asStateFlow()
+
+    private val _permissionRows = MutableStateFlow<List<HarnessPermissionRowUi>>(emptyList())
+    val permissionRows: StateFlow<List<HarnessPermissionRowUi>> = _permissionRows.asStateFlow()
+
+    private val _hooksSummary = MutableStateFlow("")
+    val hooksSummary: StateFlow<String> = _hooksSummary.asStateFlow()
+
+    private val _enforcers = MutableStateFlow(HarnessEnforcersUi())
+    val enforcers: StateFlow<HarnessEnforcersUi> = _enforcers.asStateFlow()
+
+    private val _autoCompact = MutableStateFlow(HarnessAutoCompactUi())
+    val autoCompact: StateFlow<HarnessAutoCompactUi> = _autoCompact.asStateFlow()
+
+    private val _sessionReminders = MutableStateFlow<List<String>>(emptyList())
+    val sessionReminders: StateFlow<List<String>> = _sessionReminders.asStateFlow()
+
+    private val _projectReminders = MutableStateFlow<List<String>>(emptyList())
+    val projectReminders: StateFlow<List<String>> = _projectReminders.asStateFlow()
+
+    private val _loops = MutableStateFlow<List<HarnessLoopUi>>(emptyList())
+    val loops: StateFlow<List<HarnessLoopUi>> = _loops.asStateFlow()
+
+    private val _queueItems = MutableStateFlow<List<HarnessQueueItemUi>>(emptyList())
+    val queueItems: StateFlow<List<HarnessQueueItemUi>> = _queueItems.asStateFlow()
+
+    private val _insightsOutput = MutableStateFlow("")
+    val insightsOutput: StateFlow<String> = _insightsOutput.asStateFlow()
+
+    private val _costOutput = MutableStateFlow("")
+    val costOutput: StateFlow<String> = _costOutput.asStateFlow()
+
+    private val _usageQuotaOutput = MutableStateFlow("")
+    val usageQuotaOutput: StateFlow<String> = _usageQuotaOutput.asStateFlow()
+
+    private val _dashboardOutput = MutableStateFlow("")
+    val dashboardOutput: StateFlow<String> = _dashboardOutput.asStateFlow()
+
+    private val _sessionMetrics = MutableStateFlow(HarnessSessionMetricsUi())
+    val sessionMetrics: StateFlow<HarnessSessionMetricsUi> = _sessionMetrics.asStateFlow()
+
+    private val _todos = MutableStateFlow<List<HarnessTodoItemUi>>(emptyList())
+    val todos: StateFlow<List<HarnessTodoItemUi>> = _todos.asStateFlow()
+
+    private val _progressOutput = MutableStateFlow("")
+    val progressOutput: StateFlow<String> = _progressOutput.asStateFlow()
+
+    private val _timelineOutput = MutableStateFlow("")
+    val timelineOutput: StateFlow<String> = _timelineOutput.asStateFlow()
+
+    private val _subagentsOutput = MutableStateFlow("")
+    val subagentsOutput: StateFlow<String> = _subagentsOutput.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<HarnessLogEntryUi>>(emptyList())
+    val logs: StateFlow<List<HarnessLogEntryUi>> = _logs.asStateFlow()
+
+    private val _selectedLogContent = MutableStateFlow("")
+    val selectedLogContent: StateFlow<String> = _selectedLogContent.asStateFlow()
+
+    private val _remoteProcesses = MutableStateFlow<List<HarnessRemoteProcessUi>>(emptyList())
+    val remoteProcesses: StateFlow<List<HarnessRemoteProcessUi>> = _remoteProcesses.asStateFlow()
+
+    private val _remoteProcessOutput = MutableStateFlow("")
+    val remoteProcessOutput: StateFlow<String> = _remoteProcessOutput.asStateFlow()
+
+    private val _remoteEnforcers = MutableStateFlow(HarnessEnforcersUi())
+    val remoteEnforcers: StateFlow<HarnessEnforcersUi> = _remoteEnforcers.asStateFlow()
+
+    private val _remoteTerminals = MutableStateFlow<List<HarnessRemoteTerminalSessionUi>>(emptyList())
+    val remoteTerminals: StateFlow<List<HarnessRemoteTerminalSessionUi>> = _remoteTerminals.asStateFlow()
+
+    private val _remoteTerminalTranscript = MutableStateFlow("")
+    val remoteTerminalTranscript: StateFlow<String> = _remoteTerminalTranscript.asStateFlow()
+
+    private val _remoteCompanions = MutableStateFlow(HarnessCompanionStatusUi())
+    val remoteCompanions: StateFlow<HarnessCompanionStatusUi> = _remoteCompanions.asStateFlow()
+
+    private val _integrationProviders = MutableStateFlow<List<HarnessIntegrationProviderUi>>(emptyList())
+    val integrationProviders: StateFlow<List<HarnessIntegrationProviderUi>> = _integrationProviders.asStateFlow()
+
+    private val _obsidianVaults = MutableStateFlow<List<HarnessObsidianVaultUi>>(emptyList())
+    val obsidianVaults: StateFlow<List<HarnessObsidianVaultUi>> = _obsidianVaults.asStateFlow()
+
+    private val _erpConnections = MutableStateFlow<List<HarnessErpConnectionUi>>(emptyList())
+    val erpConnections: StateFlow<List<HarnessErpConnectionUi>> = _erpConnections.asStateFlow()
+
+    private val _integrationsOutput = MutableStateFlow("")
+    val integrationsOutput: StateFlow<String> = _integrationsOutput.asStateFlow()
+
+    private val _channelProviders = MutableStateFlow<List<HarnessChannelProviderUi>>(emptyList())
+    val channelProviders: StateFlow<List<HarnessChannelProviderUi>> = _channelProviders.asStateFlow()
+
+    private val _channelConnections = MutableStateFlow<List<HarnessChannelConnectionUi>>(emptyList())
+    val channelConnections: StateFlow<List<HarnessChannelConnectionUi>> = _channelConnections.asStateFlow()
+
+    private val _channelControlPlaneUrl = MutableStateFlow("")
+    val channelControlPlaneUrl: StateFlow<String> = _channelControlPlaneUrl.asStateFlow()
+
+    private val _channelsOutput = MutableStateFlow("")
+    val channelsOutput: StateFlow<String> = _channelsOutput.asStateFlow()
+
+    private val _storageOverview = MutableStateFlow(HarnessStorageOverviewUi())
+    val storageOverview: StateFlow<HarnessStorageOverviewUi> = _storageOverview.asStateFlow()
+
+    private val _storageEntries = MutableStateFlow<List<HarnessDiskEntryUi>>(emptyList())
+    val storageEntries: StateFlow<List<HarnessDiskEntryUi>> = _storageEntries.asStateFlow()
+
+    private val _storageBrowsePath = MutableStateFlow("")
+    val storageBrowsePath: StateFlow<String> = _storageBrowsePath.asStateFlow()
+
+    private val _gcOutput = MutableStateFlow("")
+    val gcOutput: StateFlow<String> = _gcOutput.asStateFlow()
+
+    private val _gcConfigJson = MutableStateFlow("")
+    val gcConfigJson: StateFlow<String> = _gcConfigJson.asStateFlow()
+
     private var activeTurnId: String? = null
     private var activeChatJob: Job? = null
     private var oauthPollJob: Job? = null
@@ -144,6 +318,8 @@ class HarnessViewModel @JvmOverloads constructor(
             refreshSourcesAndBlobs()
             refreshComponents()
             refreshSessions()
+            refreshSlashCommands()
+            refreshSessionStateAndBudget()
         }
     }
 
@@ -827,7 +1003,21 @@ class HarnessViewModel @JvmOverloads constructor(
         val cfg = _activeConfig.value
         val sessionId = _activeSessionId.value
 
-        _messages.value = _messages.value + UiMessage(role = "user", content = text)
+        // Intercept built-in slash commands (skills stay on the LLM turn for template expansion).
+        if (text.startsWith("/")) {
+            val cmdName = text.substring(1).substringBefore(' ').trim().lowercase()
+            val isKnownSkill = _skills.value.any { it.name.equals(cmdName, ignoreCase = true) }
+            if (!isKnownSkill && cmdName.isNotBlank()) {
+                executeSlashCommand(text)
+                return
+            }
+        }
+
+        val attached = _pendingAttachments.value
+        _pendingAttachments.value = emptyList()
+        val displayText = if (attached.isEmpty()) text else "$text\n[Attached: ${attached.joinToString { it.name }}]"
+
+        _messages.value = _messages.value + UiMessage(role = "user", content = displayText)
         _isGenerating.value = true
         _errorBanner.value = null
         _streamingState.value = StreamingUiState(phase = "starting")
@@ -850,6 +1040,16 @@ class HarnessViewModel @JvmOverloads constructor(
                     }.getOrNull()
                 }
 
+                val attachPayload = attached.takeIf { it.isNotEmpty() }?.map { a ->
+                    mapOf(
+                        "path" to a.path,
+                        "mimeType" to a.mimeType,
+                        "isImage" to a.isImage,
+                        "base64Data" to a.base64Data,
+                        "textContent" to a.textContent,
+                    )
+                }
+
                 val startPayload = json(
                     "sessionId" to sessionId,
                     "message" to text,
@@ -858,9 +1058,12 @@ class HarnessViewModel @JvmOverloads constructor(
                     "baseUrl" to cfg.baseUrl.takeIf(String::isNotBlank),
                     "credentialName" to cfg.credentialName.takeIf(String::isNotBlank),
                     "role" to _activeRole.value.takeIf(String::isNotBlank),
+                    "thinking" to (_sessionState.value.thinking.ifBlank { cfg.thinking }).takeIf(String::isNotBlank),
+                    "planMode" to _sessionState.value.planMode,
                     "enableTools" to true,
                     "includeMemory" to cfg.defaultMemory,
                     "hostTools" to hostTools,
+                    "attachments" to attachPayload,
                 )
 
                 val startObj = HarnessJsonParser.parseObject(gateway.chatStart(startPayload))
@@ -938,6 +1141,13 @@ class HarnessViewModel @JvmOverloads constructor(
                                     isError = res.isFailure,
                                 )
                             }
+                            "usage" -> {
+                                _lastUsage.value = HarnessUsageUi(
+                                    promptTokens = HarnessJsonParser.longVal(ev, "promptTokens"),
+                                    completionTokens = HarnessJsonParser.longVal(ev, "completionTokens"),
+                                    totalTokens = HarnessJsonParser.longVal(ev, "totalTokens"),
+                                )
+                            }
                             "error" -> {
                                 _errorBanner.value = HarnessJsonParser.str(ev, "error", "Provider error")
                                 done = true
@@ -958,6 +1168,7 @@ class HarnessViewModel @JvmOverloads constructor(
                     if (HarnessJsonParser.bool(pollObj, "finished")) done = true
                 }
                 refreshSessions()
+                refreshSessionStateAndBudget()
             } catch (_: CancellationException) {
             } catch (e: Exception) {
                 _errorBanner.value = e.message ?: "Chat request failed"
@@ -966,6 +1177,830 @@ class HarnessViewModel @JvmOverloads constructor(
                 _streamingState.value = null
                 _isGenerating.value = false
             }
+        }
+    }
+
+    // ── Slash Commands, Session State, Compaction & Attachments ───────────────
+
+    fun refreshSlashCommands() {
+        viewModelScope.launch {
+            runCatching {
+                _slashCommands.value = HarnessParityJsonParser.parseSlashCommands(gateway.callJson("command.catalog"))
+            }
+        }
+    }
+
+    fun executeSlashCommand(command: String) {
+        val trimmed = command.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            _messages.value = _messages.value + UiMessage(role = "user", content = trimmed)
+            runCatching {
+                val raw = gateway.callJson(
+                    "command.execute",
+                    json("sessionId" to _activeSessionId.value, "command" to trimmed),
+                )
+                val obj = HarnessJsonParser.parseObject(raw)
+                val body = HarnessJsonParser.str(obj, "text")
+                    .ifBlank { HarnessJsonParser.str(obj, "error") }
+                    .ifBlank { raw }
+                _messages.value = _messages.value + UiMessage(role = "assistant", content = body)
+                refreshSessionStateAndBudget()
+                refreshTodos()
+            }.onFailure {
+                _errorBanner.value = it.message ?: "Slash command failed"
+            }
+        }
+    }
+
+    fun refreshSessionStateAndBudget() {
+        viewModelScope.launch {
+            val sid = _activeSessionId.value
+            runCatching {
+                _sessionState.value = HarnessParityJsonParser.parseSessionState(
+                    gateway.callJson("sessions.state_get", json("sessionId" to sid))
+                )
+            }
+            runCatching {
+                _contextBudget.value = HarnessParityJsonParser.parseContextBudget(
+                    gateway.callJson("chat.context_budget", json("sessionId" to sid))
+                )
+            }
+        }
+    }
+
+    fun setPlanMode(enabled: Boolean) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson(
+                    "sessions.state_set",
+                    json("sessionId" to _activeSessionId.value, "planMode" to enabled),
+                )
+                _sessionState.value = HarnessParityJsonParser.parseSessionState(raw)
+                _statusBanner.value = if (enabled) "Plan mode enabled" else "Standard mode enabled"
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun setThinking(level: String) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson(
+                    "sessions.state_set",
+                    json("sessionId" to _activeSessionId.value, "thinking" to level),
+                )
+                _sessionState.value = HarnessParityJsonParser.parseSessionState(raw)
+                gateway.callJson("config.set", json("thinking" to level))
+                refreshProvidersAndConfig()
+                _statusBanner.value = "Thinking effort set to ${level.ifBlank { "default" }}"
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun compactSession() {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson("chat.compact", json("sessionId" to _activeSessionId.value))
+                val obj = HarnessJsonParser.parseObject(raw)
+                _statusBanner.value = HarnessJsonParser.str(obj, "message", "Compacted context")
+                refreshSessionStateAndBudget()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun renameSession(sessionId: String, title: String) {
+        if (title.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                gateway.callJson("sessions.rename", json("sessionId" to sessionId, "title" to title.trim()))
+                refreshSessions()
+                _statusBanner.value = "Renamed session"
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun clearSessionContext(sessionId: String = _activeSessionId.value) {
+        viewModelScope.launch {
+            runCatching {
+                gateway.callJson("sessions.clear_context", json("sessionId" to sessionId))
+                _statusBanner.value = "Cleared session context"
+                refreshSessionStateAndBudget()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun addAttachment(attachment: HarnessAttachmentUi) {
+        _pendingAttachments.value = _pendingAttachments.value + attachment
+    }
+
+    fun removeAttachment(path: String) {
+        _pendingAttachments.value = _pendingAttachments.value.filterNot { it.path == path }
+    }
+
+    fun clearAttachments() {
+        _pendingAttachments.value = emptyList()
+    }
+
+    // ── Session Config, Failover, Safety, Enforcers, Reminders, Loops, Queue ──
+
+    fun refreshSessionConfig() {
+        viewModelScope.launch {
+            val sid = _activeSessionId.value
+            runCatching { _subagentPolicy.value = HarnessParityJsonParser.parseSubagentPolicy(gateway.callJson("settings.subagents_get")) }
+            runCatching { _leadFailover.value = HarnessParityJsonParser.parseFailover(gateway.callJson("settings.failover_get", json("target" to "lead", "sessionId" to sid))) }
+            runCatching { _childFailover.value = HarnessParityJsonParser.parseFailover(gateway.callJson("settings.failover_get", json("target" to "child", "sessionId" to sid))) }
+            runCatching { _permissionRows.value = HarnessParityJsonParser.parsePermissions(gateway.callJson("settings.permissions_get", json("sessionId" to sid))) }
+            runCatching {
+                val h = HarnessJsonParser.parseObject(gateway.callJson("settings.hooks_get", json("sessionId" to sid)))
+                _hooksSummary.value = HarnessJsonParser.str(h, "text", "No hooks configured.")
+            }
+            runCatching { _enforcers.value = HarnessParityJsonParser.parseEnforcers(gateway.callJson("settings.enforcers_get")) }
+            runCatching { _autoCompact.value = HarnessParityJsonParser.parseAutoCompact(gateway.callJson("settings.autocompact_get")) }
+            runCatching {
+                val r = HarnessJsonParser.parseObject(gateway.callJson("reminders.list", json("sessionId" to sid)))
+                _sessionReminders.value = HarnessJsonParser.stringList(r["sessionReminders"])
+                _projectReminders.value = HarnessJsonParser.stringList(r["projectReminders"])
+            }
+            runCatching { _loops.value = HarnessParityJsonParser.parseLoops(gateway.callJson("loops.list", json("sessionId" to sid))) }
+            runCatching { _queueItems.value = HarnessParityJsonParser.parseQueue(gateway.callJson("queue.list", json("sessionId" to sid))) }
+        }
+    }
+
+    fun saveSubagentPolicy(maxConcurrent: Int, bannedModels: List<String>) {
+        viewModelScope.launch {
+            runCatching {
+                val payload = mapOf("maxConcurrent" to maxConcurrent, "bannedModels" to bannedModels)
+                val raw = gateway.callJson("settings.subagents_set", json("payload" to payload))
+                _subagentPolicy.value = HarnessParityJsonParser.parseSubagentPolicy(raw)
+                _statusBanner.value = "Saved subagent policy"
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun saveFailoverLadder(target: String, enabled: Boolean, rungs: List<HarnessFailoverRungUi>) {
+        viewModelScope.launch {
+            runCatching {
+                val rungMaps = rungs.map {
+                    mapOf("provider" to it.provider, "model" to it.model, "credentialName" to it.credentialName, "label" to it.label)
+                }
+                val raw = gateway.callJson(
+                    "settings.failover_set",
+                    json("target" to target, "sessionId" to _activeSessionId.value, "enabled" to enabled, "rungs" to rungMaps),
+                )
+                val parsed = HarnessParityJsonParser.parseFailover(raw)
+                if (target == "child") _childFailover.value = parsed else _leadFailover.value = parsed
+                _statusBanner.value = "Saved $target failover ladder"
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun savePermissions(overrides: Map<String, String>) {
+        viewModelScope.launch {
+            runCatching {
+                val payload = mapOf("overrides" to overrides, "confirmed" to true)
+                val raw = gateway.callJson(
+                    "settings.permissions_set",
+                    json("sessionId" to _activeSessionId.value, "op" to "save", "payload" to payload),
+                )
+                val obj = HarnessJsonParser.parseObject(raw)
+                if (HarnessJsonParser.bool(obj, "ok")) {
+                    _permissionRows.value = HarnessParityJsonParser.parsePermissions(raw)
+                    _statusBanner.value = "Saved permission policy"
+                } else {
+                    _errorBanner.value = HarnessJsonParser.str(obj, "error", "Failed to save permissions")
+                }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun mutateHook(action: String, payload: Map<String, Any?>) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson(
+                    "settings.hooks_mutate",
+                    json("sessionId" to _activeSessionId.value, "action" to action, "payload" to payload),
+                )
+                val obj = HarnessJsonParser.parseObject(raw)
+                _hooksSummary.value = HarnessJsonParser.str(obj, "text", raw)
+                if (HarnessJsonParser.bool(obj, "ok")) _statusBanner.value = "Updated hooks"
+                else _errorBanner.value = HarnessJsonParser.str(obj, "error", "Hook update rejected")
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun saveEnforcer(kind: String, enabled: Boolean, bannedPatterns: List<String>, judgeMode: String? = null) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson(
+                    "settings.enforcers_set",
+                    json("kind" to kind, "enabled" to enabled, "bannedPatterns" to bannedPatterns, "mode" to judgeMode),
+                )
+                _enforcers.value = HarnessParityJsonParser.parseEnforcers(raw)
+                _statusBanner.value = "Saved $kind enforcer"
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun saveAutoCompact(enabled: Boolean, thresholdPercent: Int, localMode: String) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson(
+                    "settings.autocompact_set",
+                    json("enabled" to enabled, "threshold" to "$thresholdPercent%", "localMode" to localMode),
+                )
+                _autoCompact.value = HarnessParityJsonParser.parseAutoCompact(raw)
+                _statusBanner.value = "Saved auto-compact settings"
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun addReminder(scope: String, text: String) {
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                val r = HarnessJsonParser.parseObject(
+                    gateway.callJson("reminders.add", json("sessionId" to _activeSessionId.value, "scope" to scope, "text" to text.trim()))
+                )
+                _sessionReminders.value = HarnessJsonParser.stringList(r["sessionReminders"])
+                _projectReminders.value = HarnessJsonParser.stringList(r["projectReminders"])
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun removeReminder(scope: String, oneBasedIndex: Int) {
+        viewModelScope.launch {
+            runCatching {
+                val r = HarnessJsonParser.parseObject(
+                    gateway.callJson("reminders.remove", json("sessionId" to _activeSessionId.value, "scope" to scope, "index" to oneBasedIndex))
+                )
+                _sessionReminders.value = HarnessJsonParser.stringList(r["sessionReminders"])
+                _projectReminders.value = HarnessJsonParser.stringList(r["projectReminders"])
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun addLoop(schedule: String, prompt: String) {
+        if (schedule.isBlank() || prompt.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson("loops.add", json("sessionId" to _activeSessionId.value, "schedule" to schedule.trim(), "prompt" to prompt.trim()))
+                _loops.value = HarnessParityJsonParser.parseLoops(raw)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun mutateLoop(action: String, loopId: String) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson("loops.$action", json("sessionId" to _activeSessionId.value, "id" to loopId))
+                _loops.value = HarnessParityJsonParser.parseLoops(raw)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun addQueueItem(content: String) {
+        if (content.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson("queue.add", json("sessionId" to _activeSessionId.value, "content" to content.trim()))
+                _queueItems.value = HarnessParityJsonParser.parseQueue(raw)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun removeQueueItem(id: String) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson("queue.remove", json("sessionId" to _activeSessionId.value, "id" to id))
+                _queueItems.value = HarnessParityJsonParser.parseQueue(raw)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun clearQueue() {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson("queue.clear", json("sessionId" to _activeSessionId.value))
+                _queueItems.value = HarnessParityJsonParser.parseQueue(raw)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    // ── Insights, Dashboard, Cost & Usage Quota ───────────────────────────────
+
+    fun refreshInsights(topic: String = "overview", period: String = "7d", days: Int = 7) {
+        viewModelScope.launch {
+            val sid = _activeSessionId.value
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("insights.query", json("topic" to topic, "days" to days, "sessionId" to sid))
+                )
+                _insightsOutput.value = HarnessJsonParser.str(obj, "rendered")
+                    .ifBlank { HarnessJsonParser.str(obj, "headline", "No insights recorded yet.") }
+            }
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("insights.cost", json("period" to period, "sessionId" to sid))
+                )
+                _costOutput.value = HarnessJsonParser.str(obj, "rendered", "No cost records yet.")
+            }
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(gateway.callJson("insights.usage"))
+                _usageQuotaOutput.value = HarnessJsonParser.str(obj, "text")
+                    .ifBlank { HarnessJsonParser.str(obj, "note", "No live vendor quota snapshot.") }
+            }
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("insights.dashboard", json("topic" to "summary", "sessionId" to sid, "days" to days))
+                )
+                _dashboardOutput.value = HarnessJsonParser.str(obj, "rendered")
+                    .ifBlank { HarnessJsonParser.str(obj, "text", "No dashboard data.") }
+            }
+            runCatching {
+                _sessionMetrics.value = HarnessParityJsonParser.parseSessionMetrics(
+                    gateway.callJson("metrics.summary", json("sessionId" to sid))
+                )
+            }
+        }
+    }
+
+    fun queryDashboardTopic(topic: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("insights.dashboard", json("topic" to topic, "sessionId" to _activeSessionId.value))
+                )
+                _dashboardOutput.value = HarnessJsonParser.str(obj, "rendered")
+                    .ifBlank { HarnessJsonParser.str(obj, "text", "No data for $topic.") }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    // ── Tasks, Subagents, Logs & Peer-Delegated Host Controls ─────────────────
+
+    fun refreshTodos() {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson("tasks.todos", json("sessionId" to _activeSessionId.value))
+                _todos.value = HarnessParityJsonParser.parseTodos(raw)
+            }
+        }
+    }
+
+    fun editTodo(arguments: String) {
+        viewModelScope.launch {
+            runCatching {
+                val raw = gateway.callJson("tasks.todos", json("sessionId" to _activeSessionId.value, "arguments" to arguments))
+                _todos.value = HarnessParityJsonParser.parseTodos(raw)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun refreshTasksSubagentsAndLogs() {
+        viewModelScope.launch {
+            val sid = _activeSessionId.value
+            refreshTodos()
+            runCatching {
+                val p = HarnessJsonParser.parseObject(gateway.callJson("tasks.progress", json("sessionId" to sid)))
+                _progressOutput.value = HarnessJsonParser.str(p, "text", "No progress reports yet.")
+            }
+            runCatching {
+                val t = HarnessJsonParser.parseObject(gateway.callJson("tasks.timeline", json("sessionId" to sid)))
+                _timelineOutput.value = HarnessJsonParser.str(t, "text", "No timeline events recorded.")
+            }
+            runCatching {
+                val s = HarnessJsonParser.parseObject(gateway.callJson("subagents.manage", json("action" to "saved")))
+                _subagentsOutput.value = HarnessJsonParser.str(s, "text", "No saved durable subagents.")
+            }
+            runCatching {
+                _logs.value = HarnessParityJsonParser.parseLogs(gateway.callJson("logs.list", json("scope" to "all", "limit" to 100)))
+            }
+        }
+    }
+
+    fun readLog(logId: String, mode: String = "tail", query: String = "") {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("logs.read", json("logId" to logId, "mode" to mode, "tail" to 200, "query" to query.takeIf(String::isNotBlank)))
+                )
+                _selectedLogContent.value = HarnessJsonParser.str(obj, "content")
+                    .ifBlank { HarnessJsonParser.str(obj, "text") }
+                    .ifBlank { HarnessJsonParser.str(obj, "error", "Empty log") }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun resumeSubagent(subagentSessionId: String, prompt: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("subagents.manage", json("action" to "resume", "sessionId" to subagentSessionId, "prompt" to prompt))
+                )
+                _subagentsOutput.value = HarnessJsonParser.str(obj, "text", HarnessJsonParser.str(obj, "error"))
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    // Peer-delegated desktop host controls (opt-in on paired desktop peer)
+    fun refreshRemotePeerHost(peerName: String) {
+        if (peerName.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                _remoteProcesses.value = HarnessParityJsonParser.parseRemoteProcesses(
+                    gateway.callJson("peer.execute", json("action" to "host_processes", "subAction" to "list", "peer" to peerName))
+                )
+            }
+            runCatching {
+                _remoteEnforcers.value = HarnessParityJsonParser.parseEnforcers(
+                    gateway.callJson("peer.execute", json("action" to "host_enforcers", "subAction" to "get", "peer" to peerName))
+                )
+            }
+            runCatching {
+                _remoteTerminals.value = HarnessParityJsonParser.parseRemoteTerminals(
+                    gateway.callJson("peer.execute", json("action" to "host_terminal", "subAction" to "list", "peer" to peerName))
+                )
+            }
+            runCatching {
+                _remoteCompanions.value = HarnessParityJsonParser.parseCompanions(
+                    gateway.callJson("peer.execute", json("action" to "host_companions", "subAction" to "status", "peer" to peerName))
+                )
+            }
+        }
+    }
+
+    fun readRemoteProcessOutput(peerName: String, processId: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("peer.execute", json("action" to "host_processes", "subAction" to "output", "peer" to peerName, "processId" to processId, "tail" to 200))
+                )
+                _remoteProcessOutput.value = HarnessJsonParser.str(obj, "output", HarnessJsonParser.str(obj, "error"))
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun killRemoteProcess(peerName: String, processId: String) {
+        viewModelScope.launch {
+            runCatching {
+                gateway.callJson("peer.execute", json("action" to "host_processes", "subAction" to "kill", "peer" to peerName, "processId" to processId, "confirmed" to true))
+                _statusBanner.value = "Sent kill to remote process $processId"
+                refreshRemotePeerHost(peerName)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun saveRemoteEnforcer(peerName: String, kind: String, enabled: Boolean, patterns: List<String>) {
+        viewModelScope.launch {
+            runCatching {
+                val sub = if (kind == "build") "set_build" else "set_process"
+                gateway.callJson("peer.execute", json("action" to "host_enforcers", "subAction" to sub, "peer" to peerName, "enabled" to enabled, "bannedPatterns" to patterns, "confirmed" to true))
+                _statusBanner.value = "Updated remote $kind enforcer on $peerName"
+                refreshRemotePeerHost(peerName)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun launchRemoteCompanion(peerName: String, module: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("peer.execute", json("action" to "host_companions", "subAction" to "launch", "peer" to peerName, "module" to module, "confirmed" to true))
+                )
+                if (HarnessJsonParser.bool(obj, "ok")) {
+                    _statusBanner.value = "Companion $module running at ${HarnessJsonParser.str(obj, "url")}"
+                } else {
+                    _errorBanner.value = HarnessJsonParser.str(obj, "error", "Failed to launch $module")
+                }
+                refreshRemotePeerHost(peerName)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun launchRemoteTerminal(peerName: String, command: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("peer.execute", json("action" to "host_terminal", "subAction" to "launch", "peer" to peerName, "command" to command, "confirmed" to true))
+                )
+                if (HarnessJsonParser.bool(obj, "ok")) {
+                    _statusBanner.value = "Launched remote terminal on $peerName"
+                    refreshRemotePeerHost(peerName)
+                } else {
+                    _errorBanner.value = HarnessJsonParser.str(obj, "error", "Failed to launch terminal")
+                }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun readRemoteTerminalTranscript(peerName: String, sessionId: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("peer.execute", json("action" to "host_terminal", "subAction" to "transcript", "peer" to peerName, "sessionId" to sessionId, "tail" to 400))
+                )
+                _remoteTerminalTranscript.value = HarnessJsonParser.str(obj, "transcript", HarnessJsonParser.str(obj, "error"))
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun sendRemoteTerminalInput(peerName: String, sessionId: String, input: String) {
+        viewModelScope.launch {
+            runCatching {
+                gateway.callJson("peer.execute", json("action" to "host_terminal", "subAction" to "input", "peer" to peerName, "sessionId" to sessionId, "input" to input, "confirmed" to true))
+                readRemoteTerminalTranscript(peerName, sessionId)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun stopRemoteTerminal(peerName: String, sessionId: String, remove: Boolean = false) {
+        viewModelScope.launch {
+            runCatching {
+                val sub = if (remove) "remove" else "stop"
+                gateway.callJson("peer.execute", json("action" to "host_terminal", "subAction" to sub, "peer" to peerName, "sessionId" to sessionId, "confirmed" to true))
+                refreshRemotePeerHost(peerName)
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    // ── Integrations & Channels ───────────────────────────────────────────────
+
+    fun refreshIntegrations() {
+        viewModelScope.launch {
+            runCatching {
+                val (providers, vaults, erps) = HarnessParityJsonParser.parseIntegrations(gateway.callJson("integrations.status"))
+                _integrationProviders.value = providers
+                _obsidianVaults.value = vaults
+                _erpConnections.value = erps
+            }
+        }
+    }
+
+    fun saveOAuthClient(providerId: String, clientId: String, clientSecret: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("auth.client_set", json("provider" to providerId, "clientId" to clientId, "clientSecret" to clientSecret))
+                )
+                if (HarnessJsonParser.bool(obj, "ok")) {
+                    _statusBanner.value = "Saved OAuth client for $providerId"
+                    refreshIntegrations()
+                    refreshProvidersAndConfig()
+                } else {
+                    _errorBanner.value = HarnessJsonParser.str(obj, "error", "Failed to save OAuth client")
+                }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun saveObsidianVault(name: String, path: String, restUrl: String = "") {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("integrations.obsidian_save", json("name" to name, "path" to path, "restUrl" to restUrl.takeIf(String::isNotBlank), "enabled" to true))
+                )
+                if (HarnessJsonParser.bool(obj, "ok")) {
+                    _statusBanner.value = "Saved Obsidian vault '$name'"
+                    refreshIntegrations()
+                } else {
+                    _errorBanner.value = HarnessJsonParser.str(obj, "error", "Failed to save vault")
+                }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun removeObsidianVault(name: String) {
+        viewModelScope.launch {
+            runCatching {
+                gateway.callJson("integrations.obsidian_remove", json("name" to name))
+                refreshIntegrations()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun saveErpConnection(name: String, type: String, baseUrl: String, token: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("integrations.erp_save", json("name" to name, "type" to type, "baseUrl" to baseUrl, "token" to token))
+                )
+                if (HarnessJsonParser.bool(obj, "ok")) {
+                    _statusBanner.value = "Saved ERP connection '$name'"
+                    refreshIntegrations()
+                } else {
+                    _errorBanner.value = HarnessJsonParser.str(obj, "error", "Failed to save ERP connection")
+                }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun removeErpConnection(name: String) {
+        viewModelScope.launch {
+            runCatching {
+                gateway.callJson("integrations.erp_remove", json("name" to name))
+                refreshIntegrations()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun runIntegrationAction(action: String, extras: Map<String, Any?> = emptyMap()) {
+        viewModelScope.launch {
+            runCatching {
+                val params = LinkedHashMap<String, Any?>(extras)
+                params["action"] = action
+                val obj = HarnessJsonParser.parseObject(gateway.callJson("integrations.execute", HarnessJsonParser.writeJson(params)))
+                _integrationsOutput.value = HarnessJsonParser.str(obj, "output", HarnessJsonParser.str(obj, "error"))
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun setChannelControlPlaneUrl(url: String) {
+        _channelControlPlaneUrl.value = url.trim()
+        refreshChannels()
+    }
+
+    fun refreshChannels() {
+        viewModelScope.launch {
+            val cp = _channelControlPlaneUrl.value.takeIf(String::isNotBlank)
+            runCatching {
+                _channelProviders.value = HarnessParityJsonParser.parseChannelProviders(
+                    gateway.callJson("channels.providers", json("controlPlaneUrl" to cp))
+                )
+            }
+            runCatching {
+                _channelConnections.value = HarnessParityJsonParser.parseChannelConnections(
+                    gateway.callJson("channels.list", json("controlPlaneUrl" to cp))
+                )
+            }
+        }
+    }
+
+    fun saveChannel(name: String, provider: String, botToken: String, defaultTarget: String, webhookUrl: String) {
+        viewModelScope.launch {
+            runCatching {
+                val cp = _channelControlPlaneUrl.value.takeIf(String::isNotBlank)
+                val raw = gateway.callJson(
+                    "channels.save",
+                    json(
+                        "controlPlaneUrl" to cp,
+                        "name" to name.trim(),
+                        "provider" to provider.trim(),
+                        "botToken" to botToken.takeIf(String::isNotBlank),
+                        "defaultTarget" to defaultTarget.takeIf(String::isNotBlank),
+                        "webhookUrl" to webhookUrl.takeIf(String::isNotBlank),
+                        "enabled" to true,
+                    ),
+                )
+                val obj = HarnessJsonParser.parseObject(raw)
+                if (HarnessJsonParser.bool(obj, "ok")) {
+                    _statusBanner.value = "Saved channel '$name'"
+                    refreshChannels()
+                } else {
+                    _errorBanner.value = HarnessJsonParser.str(obj, "error", "Failed to save channel")
+                }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun toggleChannel(name: String, enable: Boolean) {
+        viewModelScope.launch {
+            runCatching {
+                val cp = _channelControlPlaneUrl.value.takeIf(String::isNotBlank)
+                gateway.callJson(if (enable) "channels.enable" else "channels.disable", json("controlPlaneUrl" to cp, "name" to name))
+                refreshChannels()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun deleteChannel(name: String) {
+        viewModelScope.launch {
+            runCatching {
+                val cp = _channelControlPlaneUrl.value.takeIf(String::isNotBlank)
+                gateway.callJson("channels.delete", json("controlPlaneUrl" to cp, "name" to name))
+                refreshChannels()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun testChannel(name: String, deliver: Boolean = false, message: String = "Kompile mobile test") {
+        viewModelScope.launch {
+            runCatching {
+                val cp = _channelControlPlaneUrl.value.takeIf(String::isNotBlank)
+                val raw = gateway.callJson(
+                    if (deliver) "channels.deliver" else "channels.test",
+                    json("controlPlaneUrl" to cp, "name" to name, "message" to message),
+                )
+                val obj = HarnessJsonParser.parseObject(raw)
+                _channelsOutput.value = HarnessJsonParser.str(obj, "message")
+                    .ifBlank { HarnessJsonParser.str(obj, "error") }
+                    .ifBlank { raw }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    // ── Storage & GC ──────────────────────────────────────────────────────────
+
+    fun refreshStorage(path: String = _storageBrowsePath.value) {
+        viewModelScope.launch {
+            runCatching {
+                _storageOverview.value = HarnessParityJsonParser.parseStorageOverview(gateway.callJson("storage.overview"))
+            }
+            runCatching {
+                _storageBrowsePath.value = path
+                _storageEntries.value = HarnessParityJsonParser.parseDiskEntries(
+                    gateway.callJson("storage.browse", json("path" to path, "limit" to 100))
+                )
+            }
+            runCatching {
+                _gcConfigJson.value = gateway.callJson("storage.config_get")
+            }
+        }
+    }
+
+    fun runGc(action: String = "report", apply: Boolean = false, targets: List<String> = emptyList()) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson(
+                        "storage.gc",
+                        json("action" to action, "apply" to apply, "targets" to targets.takeIf { it.isNotEmpty() }),
+                    )
+                )
+                _gcOutput.value = HarnessJsonParser.str(obj, "output", HarnessJsonParser.str(obj, "error"))
+                refreshStorage()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun clearStorageCaches(tmpOnly: Boolean) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson(if (tmpOnly) "storage.tmp_clear" else "storage.caches_clear")
+                )
+                _statusBanner.value = "Reclaimed ${HarnessJsonParser.str(obj, "reclaimedFormatted", "0 B")}"
+                refreshStorage()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    // ── Sources, Blobs, Roles & Peers Parity Completions ──────────────────────
+
+    fun testBlobStore(name: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(gateway.callJson("blob.test", json("name" to name)))
+                _sourcesOutput.value = HarnessJsonParser.str(obj, "message", HarnessJsonParser.str(obj, "error"))
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun saveRole(name: String, displayName: String, description: String, systemPrompt: String) {
+        viewModelScope.launch {
+            runCatching {
+                val obj = HarnessJsonParser.parseObject(
+                    gateway.callJson("roles.save", json("name" to name, "displayName" to displayName, "description" to description, "systemPrompt" to systemPrompt))
+                )
+                if (HarnessJsonParser.bool(obj, "ok")) {
+                    _statusBanner.value = "Saved role '$name'"
+                    refreshComponents()
+                } else {
+                    _errorBanner.value = HarnessJsonParser.str(obj, "error", "Failed to save role")
+                }
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun deleteRole(name: String) {
+        viewModelScope.launch {
+            runCatching {
+                gateway.callJson("roles.delete", json("name" to name))
+                refreshComponents()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun runSourceAction(action: String, extras: Map<String, Any?> = emptyMap()) {
+        viewModelScope.launch {
+            runCatching {
+                val params = LinkedHashMap<String, Any?>(extras)
+                params["action"] = action
+                val obj = HarnessJsonParser.parseObject(gateway.callJson("sources.execute", HarnessJsonParser.writeJson(params)))
+                _sourcesOutput.value = HarnessJsonParser.str(obj, "output", HarnessJsonParser.str(obj, "error"))
+                refreshSourcesAndBlobs()
+            }.onFailure { _errorBanner.value = it.message }
+        }
+    }
+
+    fun runPeerAction(action: String, extras: Map<String, Any?> = emptyMap()) {
+        viewModelScope.launch {
+            runCatching {
+                val params = LinkedHashMap<String, Any?>(extras)
+                params["action"] = action
+                val raw = gateway.callJson("peer.execute", HarnessJsonParser.writeJson(params))
+                _peerOutput.value = raw
+                refreshPeers()
+            }.onFailure { _errorBanner.value = it.message }
         }
     }
 
@@ -981,9 +2016,68 @@ class HarnessViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Toggle real-time streaming TTS audio for a chat message via Kompile Model Staging
+     * (`/v1/audio/speech` raw PCM16LE) through the embedded AOT mobile harness.
+     */
+    fun toggleSpeakMessage(
+        messageId: String,
+        text: String,
+        stagingBaseUrl: String,
+        voice: String = "",
+        language: String = "",
+        speed: Double? = null,
+        sampleRate: Int? = null,
+    ) {
+        if (_speakingMessageId.value == messageId) {
+            stopSpeaking()
+            return
+        }
+        val baseUrl = stagingBaseUrl.trim()
+        if (baseUrl.isBlank()) {
+            _errorBanner.value = "Configure a Kompile Model Staging URL in Settings to use real-time audio."
+            return
+        }
+        val trimmedText = text.trim()
+        if (trimmedText.isBlank()) return
+
+        activeAudioJob?.cancel()
+        audioPlayer.stopImmediate()
+        _speakingMessageId.value = messageId
+        activeAudioJob = viewModelScope.launch {
+            try {
+                audioPlayer.streamAndPlay(
+                    baseUrl = baseUrl,
+                    text = trimmedText,
+                    voice = voice,
+                    language = language,
+                    speed = speed,
+                    sampleRate = sampleRate,
+                )
+            } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                _errorBanner.value = e.message ?: "Real-time audio playback failed"
+            } finally {
+                if (_speakingMessageId.value == messageId) {
+                    _speakingMessageId.value = null
+                }
+            }
+        }
+    }
+
+    fun stopSpeaking() {
+        activeAudioJob?.cancel()
+        activeAudioJob = null
+        _speakingMessageId.value = null
+        audioPlayer.stopImmediate()
+        viewModelScope.launch { audioPlayer.stop() }
+    }
+
     override fun onCleared() {
         oauthPollJob?.cancel()
         activeChatJob?.cancel()
+        activeAudioJob?.cancel()
+        audioPlayer.stopImmediate()
         (gateway as? KompileHarnessClient)?.close()
         super.onCleared()
     }

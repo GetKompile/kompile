@@ -670,6 +670,7 @@ public class McpSocketSession implements Runnable {
         register(map, new CostTool(om), om, wd);
         register(map, new ProviderAccountsTool(om), om, wd);
         register(map, new ModelLibraryTool(om), om, wd);
+        register(map, new ModelWorkflowTool(om), om, wd);
         register(map, new InsightsTool(), om, wd);
 
         // Full knowledge graph CRUD + graph capabilities

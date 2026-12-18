@@ -212,7 +212,8 @@ public final class LocalModelMetadata {
     /**
      * The file holding the template the serving engine renders for this model, in engine order:
      * {@code tokenizer_config.json} with a {@code chat_template}, then {@code chat_template.jinja},
-     * then a GGUF (the model itself or one beside it).
+     * then a GGUF (the model itself or one beside it), then a SameDiff artifact ({@code .sdz}/
+     * {@code .sdnb}) with embedded {@code tokenizer.chat_template} metadata.
      */
     public static Path templateSource(Path location) {
         if (location == null) return null;
@@ -225,14 +226,45 @@ public final class LocalModelMetadata {
         Path jinja = directory.resolve("chat_template.jinja");
         if (Files.isRegularFile(jinja)) return jinja;
         if (Files.isRegularFile(location) && isGguf(location)) return location;
-        return findGgufInDirectory(directory);
+        Path gguf = findGgufInDirectory(directory);
+        if (gguf != null) return gguf;
+        Path sameDiff = SameDiffMetadataReader.resolveTargetFile(location);
+        if (sameDiff != null && SameDiffMetadataReader.isSameDiffArtifact(sameDiff)
+                && SameDiffMetadataReader.readChatTemplate(sameDiff).isPresent()) {
+            return sameDiff;
+        }
+        return null;
     }
 
     /**
-     * Context length declared in {@code config.json} or the model's GGUF header, or 0 when unknown.
+     * Read the raw Jinja chat template declared beside or inside {@code location}
+     * ({@code tokenizer_config.json}, {@code chat_template.jinja}, GGUF header, or SameDiff
+     * metadata), or empty string when none is declared.
+     */
+    public static String readChatTemplate(Path location) {
+        Path source = templateSource(location);
+        return source == null ? "" : readTemplate(source);
+    }
+
+    /**
+     * Context length declared in the model file itself (SameDiff {@code .sdz}/{@code .sdnb}
+     * FlatGraph metadata or GGUF header) or sibling {@code config.json}, or 0 when unknown.
      */
     public static int readContextLength(Path location) {
         if (location == null) return 0;
+        if (Files.isRegularFile(location)) {
+            if (SameDiffMetadataReader.isSameDiffArtifact(location)) {
+                Optional<Integer> fromSd = SameDiffMetadataReader.readContextLength(location);
+                if (fromSd.isPresent() && fromSd.get() > 0) {
+                    return fromSd.get();
+                }
+            } else if (isGguf(location)) {
+                Optional<Integer> fromGguf = GgufMetadataReader.readContextLength(location);
+                if (fromGguf.isPresent() && fromGguf.get() > 0) {
+                    return fromGguf.get();
+                }
+            }
+        }
         Path directory = Files.isDirectory(location) ? location : location.toAbsolutePath().getParent();
         if (directory != null) {
             Path configJson = directory.resolve("config.json");
@@ -240,14 +272,16 @@ public final class LocalModelMetadata {
                 int fromConfig = readContextLengthFromConfigJson(configJson);
                 if (fromConfig > 0) return fromConfig;
             }
-        }
-        Path gguf = Files.isRegularFile(location) && isGguf(location)
-                ? location
-                : (directory == null ? null : findGgufInDirectory(directory));
-        if (gguf != null) {
-            Optional<Integer> fromGguf = GgufMetadataReader.readContextLength(gguf);
-            if (fromGguf.isPresent() && fromGguf.get() > 0) {
-                return fromGguf.get();
+            Optional<Integer> fromDirSd = SameDiffMetadataReader.readContextLength(directory);
+            if (fromDirSd.isPresent() && fromDirSd.get() > 0) {
+                return fromDirSd.get();
+            }
+            Path gguf = findGgufInDirectory(directory);
+            if (gguf != null) {
+                Optional<Integer> fromGguf = GgufMetadataReader.readContextLength(gguf);
+                if (fromGguf.isPresent() && fromGguf.get() > 0) {
+                    return fromGguf.get();
+                }
             }
         }
         return 0;
@@ -339,6 +373,9 @@ public final class LocalModelMetadata {
         String name = source.getFileName().toString();
         if ("tokenizer_config.json".equals(name)) return readTokenizerConfigTemplate(source);
         if (isGguf(source)) return GgufMetadataReader.readString(source, GGUF_CHAT_TEMPLATE_KEY).orElse("");
+        if (SameDiffMetadataReader.isSameDiffArtifact(source)) {
+            return SameDiffMetadataReader.readChatTemplate(source).orElse("");
+        }
         try {
             return Files.readString(source);
         } catch (IOException unreadable) {

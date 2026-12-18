@@ -67,6 +67,9 @@ separately in `../APPLE_IOS_SOURCE_SDK.md`.
    - tokenizer-owned chat-template rendering
    - one long-lived OS-thread executor for the Graal isolate handle
    - local generation through the SDX/libnd4j runtime
+3. kompile-harness-ios-arm64.xcframework (optional, for full Kompile Web Harness parity)
+   - embedded GraalVM AOT `kmh_*` C ABI (`kompile-cli/kompile-cli-mobile-aot`)
+   - provides sessions, slash commands, providers/OAuth, sources, peers (including opt-in fail-closed desktop host-control bridges), insights, tasks/logs, integrations, channels, and storage management over the C ABI without any Swift HTTP client
 
 The source still compiles with guarded imports when frameworks are absent, but chat remains
 MODEL REQUIRED; it never switches to a remote inference route.

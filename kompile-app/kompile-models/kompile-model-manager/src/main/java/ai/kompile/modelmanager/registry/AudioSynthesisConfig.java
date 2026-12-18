@@ -17,6 +17,9 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.List;
+import java.util.Map;
+
 /**
  * Typed serving ABI for a model that emits a completed audio waveform.
  *
@@ -34,8 +37,13 @@ import lombok.NoArgsConstructor;
 public class AudioSynthesisConfig {
 
     public static final String SAMEDIFF_WAVEFORM_BACKEND = "samediff_waveform";
+    public static final String KOKORO_TTS_BACKEND = "kokoro_tts";
+    public static final String PIPER_TTS_BACKEND = "piper_tts";
     public static final String HUGGING_FACE_TOKENIZER = "hugging_face";
     public static final String UTF8_BYTES_TOKENIZER = "utf8_bytes";
+    public static final String PHONEMIZER_PASSTHROUGH = "passthrough";
+    public static final String PHONEMIZER_ESPEAK_NG = "espeak_ng";
+    public static final String PHONEMIZER_ESPEAK_NG_IPA = "espeak_ng_ipa";
 
     @Builder.Default
     private String backend = SAMEDIFF_WAVEFORM_BACKEND;
@@ -110,6 +118,55 @@ public class AudioSynthesisConfig {
      * Fixed BCP-47-style language label supported by this registered graph.
      */
     private String language;
+
+    @JsonProperty("voices_file")
+    private String voicesFile;
+
+    @JsonProperty("config_file")
+    private String configFile;
+
+    @JsonProperty("phonemizer")
+    private String phonemizer;
+
+    @JsonProperty("espeak_executable")
+    private String espeakExecutable;
+
+    @JsonProperty("graph_cache_file")
+    private String graphCacheFile;
+
+    @JsonProperty("max_phonemes_per_chunk")
+    private Integer maxPhonemesPerChunk;
+
+    @JsonProperty("inter_chunk_pause_seconds")
+    private Float interChunkPauseSeconds;
+
+    @JsonProperty("noise_scale")
+    private Float noiseScale;
+
+    @JsonProperty("length_scale")
+    private Float lengthScale;
+
+    @JsonProperty("noise_w")
+    private Float noiseW;
+
+    @JsonProperty("pronunciation_replacements")
+    private Map<String, String> pronunciationReplacements;
+
+    @JsonProperty("pronunciation_dictionary_file")
+    private String pronunciationDictionaryFile;
+
+    @JsonProperty("pronunciation_case_sensitive")
+    private Boolean pronunciationCaseSensitive;
+
+    @JsonProperty("pronunciation_mode")
+    private String pronunciationMode;
+
+    @JsonProperty("phoneme_map_overrides")
+    private Map<String, List<String>> phonemeMapOverrides;
+
+    @JsonProperty("default_speed")
+    @Builder.Default
+    private float defaultSpeed = 1.0f;
 
     @JsonProperty("default_confidence")
     @Builder.Default

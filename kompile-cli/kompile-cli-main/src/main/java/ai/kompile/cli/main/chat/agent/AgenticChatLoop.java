@@ -348,6 +348,9 @@ public class AgenticChatLoop {
     // re-project memory, count via a provider, or retain another copy of prompt contents.
     private volatile Long diagnosticSystemChars;
     private volatile LocalContextInventory.SchemaSize diagnosticToolSchemas;
+    private volatile java.util.function.Consumer<PromptInjectionBudget.Report> promptContextListener;
+    private volatile PromptInjectionBudget.SystemPromptAssembly lastSystemPromptAssembly;
+    private volatile String lastEmittedPromptContextSignature;
 
     // Cancel signal - set by ChatRepl when user presses Escape
     private volatile AtomicBoolean cancelSignal;
@@ -1399,30 +1402,67 @@ public class AgenticChatLoop {
      * durable index instead of rewriting this prompt after every tool call.
      */
     String buildSystemPrompt(AgentConfig agent) {
+        PromptInjectionBudget.SystemPromptAssembly assembly =
+                assembleSystemPrompt(agent, activePromptBudgetPolicy());
+        lastSystemPromptAssembly = assembly;
+        diagnosticSystemChars = (long) assembly.prompt().length();
+        return assembly.prompt();
+    }
+
+    PromptInjectionBudget.SystemPromptAssembly assembleSystemPrompt(
+            AgentConfig agent, PromptInjectionBudget.Policy policy) {
         StringBuilder sb = new StringBuilder();
 
-        String base = agent.getSystemPrompt();
+        String rawBase = agent.getSystemPrompt();
+        boolean compactCoder = policy.useCompactCoderPrompt()
+                && "coder".equalsIgnoreCase(agent.getName())
+                && rawBase != null && rawBase.length() > PromptInjectionBudget.COMPACT_LOCAL_CODER_PROMPT.length();
+        String base = compactCoder ? PromptInjectionBudget.COMPACT_LOCAL_CODER_PROMPT : rawBase;
+        long baseTokens = PromptInjectionBudget.estimateTokens(base);
+        long baseSavedTokens = compactCoder
+                ? Math.max(0L, PromptInjectionBudget.estimateTokens(rawBase) - baseTokens)
+                : 0L;
         if (base != null && !base.isBlank()) {
             sb.append(base.strip());
         }
 
-        String projectPrompt = projectChatContext.renderSystemPrompt(
+        String rawProject = projectChatContext.renderSystemPrompt(
                 directLlmClient != null && directLlmClient.getChatConfig().isClaudeCliNative());
-        if (!projectPrompt.isBlank()) {
-            sb.append("\n\n").append(projectPrompt);
+        long rawProjectTokens = PromptInjectionBudget.estimateTokens(rawProject);
+        long projectTokens = 0L;
+        long projectOmittedTokens = 0L;
+        boolean omittedProject = false;
+        boolean trimmedProject = false;
+        if (!rawProject.isBlank()) {
+            if (policy.maxProjectContextChars() <= 0) {
+                omittedProject = true;
+                projectOmittedTokens = rawProjectTokens;
+            } else if (rawProject.length() > policy.maxProjectContextChars()) {
+                trimmedProject = true;
+                String trimmed = rawProject.substring(0, policy.maxProjectContextChars())
+                        + "\n... (trimmed for local model context budget)";
+                sb.append("\n\n").append(trimmed);
+                projectTokens = PromptInjectionBudget.estimateTokens(trimmed);
+                projectOmittedTokens = Math.max(0L, rawProjectTokens - projectTokens);
+            } else {
+                sb.append("\n\n").append(rawProject);
+                projectTokens = rawProjectTokens;
+            }
         }
 
         String workflowPrompt = workflowController.activeSystemPrompt();
         if (!workflowPrompt.isBlank()) {
             sb.append("\n\n").append(workflowPrompt);
+            baseTokens += PromptInjectionBudget.estimateTokens(workflowPrompt);
         }
 
-        if (toolRegistry != null) {
+        if (toolRegistry != null && policy.profile() != PromptInjectionBudget.Profile.COMPACT_SMALL) {
             String ciUrl = ai.kompile.cli.common.routing.CompanionModuleDetector.detect()
                     .activeContextualIntelligenceUrl();
             String ciGuidance = ContextualIntelligenceGuidance.forActiveTools(toolRegistry.ids(), ciUrl);
             if (!ciGuidance.isBlank()) {
                 sb.append("\n\n").append(ciGuidance);
+                baseTokens += PromptInjectionBudget.estimateTokens(ciGuidance);
             }
         }
 
@@ -1432,23 +1472,110 @@ public class AgenticChatLoop {
         // task tool still enforces every delegation in code.
         WorkflowSessionContext workflowTeam = WorkflowSessionContext.current();
         if (workflowTeam != null) {
-            sb.append("\n\n").append(workflowTeam.systemPromptSection(
-                    directLlmClient == null ? null : directLlmClient.getChatConfig()));
+            String teamSection = workflowTeam.systemPromptSection(
+                    directLlmClient == null ? null : directLlmClient.getChatConfig());
+            sb.append("\n\n").append(teamSection);
+            baseTokens += PromptInjectionBudget.estimateTokens(teamSection);
         }
 
-        if (toolResultStore != null) {
-            sb.append("\n\n# Tool Result Files\n\n");
-            sb.append("All tool call outputs for this session are saved to: ")
+        if (toolResultStore != null && policy.profile() != PromptInjectionBudget.Profile.COMPACT_SMALL) {
+            StringBuilder toolFiles = new StringBuilder();
+            toolFiles.append("# Tool Result Files\n\n");
+            toolFiles.append("All tool call outputs for this session are saved to: ")
                     .append(toolResultStore.getResultDir()).append("\n");
-            sb.append("After context compaction, use the `read` tool with a saved result path.\n");
-            sb.append("Use `glob` with pattern \"").append(toolResultStore.getResultDir())
+            toolFiles.append("After context compaction, use the `read` tool with a saved result path.\n");
+            toolFiles.append("Use `glob` with pattern \"").append(toolResultStore.getResultDir())
                     .append("/*.txt\" to list results, or read ")
                     .append(toolResultStore.getResultDir().resolve("_index.txt"))
                     .append(" for the complete index.\n");
+            sb.append("\n\n").append(toolFiles);
+            baseTokens += PromptInjectionBudget.estimateTokens(toolFiles.toString());
         }
 
-        diagnosticSystemChars = (long) sb.length();
-        return sb.toString();
+        return new PromptInjectionBudget.SystemPromptAssembly(
+                sb.toString(),
+                baseTokens,
+                baseSavedTokens,
+                projectTokens,
+                projectOmittedTokens,
+                compactCoder,
+                omittedProject,
+                trimmedProject);
+    }
+
+    public void setPromptContextListener(java.util.function.Consumer<PromptInjectionBudget.Report> listener) {
+        this.promptContextListener = listener;
+    }
+
+    PromptInjectionBudget.Policy activePromptBudgetPolicy() {
+        String model = activeModelForBudget();
+        int window = compactionService.getMaxTokens();
+        if (directLlmClient != null) {
+            int resolved = resolvedContextWindowTokens();
+            if (resolved > 0) {
+                window = resolved;
+            }
+        }
+        return PromptInjectionBudget.resolvePolicy(isLocalProviderRoute(), model, window);
+    }
+
+    private String activeModelForBudget() {
+        String override = activeModelOverride();
+        if (override != null && !override.isBlank()) {
+            return override;
+        }
+        if (directLlmClient != null) {
+            ChatConfig cfg = directLlmClient.getChatConfig();
+            if (cfg != null && cfg.getModel() != null && !cfg.getModel().isBlank()) {
+                return cfg.getModel();
+            }
+            String configured = directLlmClient.getConfiguredModel();
+            if (configured != null && !configured.isBlank()) {
+                return configured;
+            }
+        }
+        return "";
+    }
+
+    private String activeProviderForBudget() {
+        if (directLlmClient == null) return "";
+        ChatConfig cfg = directLlmClient.getChatConfig();
+        if (cfg != null && cfg.routeProvider() != null && !cfg.routeProvider().isBlank()) {
+            return cfg.routeProvider();
+        }
+        String configured = directLlmClient.getConfiguredProvider();
+        return configured == null ? "" : configured;
+    }
+
+    private void emitPromptContextNotice(long rawToolTokens, long effectiveToolTokens,
+                                         int toolCount, boolean toolsCompacted,
+                                         String outboundUserMessage) {
+        PromptInjectionBudget.Policy policy = activePromptBudgetPolicy();
+        PromptInjectionBudget.Report report = PromptInjectionBudget.buildReport(
+                activeModelForBudget(),
+                activeProviderForBudget(),
+                policy,
+                lastSystemPromptAssembly,
+                rawToolTokens,
+                effectiveToolTokens,
+                toolCount,
+                toolsCompacted,
+                outboundUserMessage);
+        if (!report.shouldNotifyUser()) {
+            return;
+        }
+        java.util.function.Consumer<PromptInjectionBudget.Report> listener = promptContextListener;
+        if (listener != null) {
+            listener.accept(report);
+            return;
+        }
+        String signature = report.dedupSignature();
+        if (signature.equals(lastEmittedPromptContextSignature)) {
+            return;
+        }
+        lastEmittedPromptContextSignature = signature;
+        String line = "  " + report.summaryLine();
+        emitLine(report.warnings().isEmpty() ? renderer.dim(line) : renderer.yellow(line));
     }
 
     /**
@@ -2860,19 +2987,31 @@ public class AgenticChatLoop {
     }
 
     /**
-     * Adaptive prompt defense for tight local context windows ({@code <= 8192} tokens):
-     * when system prompt + tool definitions consume &gt;50% of the active ceiling, trim verbose
-     * prose descriptions inside a copy of {@code toolDefs} while preserving every tool name,
-     * parameter name, type, and required list so Turn-1 tool calling remains functional.
+     * Compact verbose local-model tool schemas when they exceed this token budget even if the
+     * model advertises a large context window (e.g. 128k small GGUFs where multi-thousand-token
+     * tool prose slows prefill and degrades tool-calling quality).
+     */
+    static final long LOCAL_TOOL_COMPACTION_THRESHOLD_TOKENS = 2_000L;
+
+    /**
+     * Adaptive prompt defense for local provider routes: trims verbose prose descriptions inside
+     * a copy of {@code toolDefs} while preserving every tool name, parameter name, type, and
+     * required list whenever either (a) a tight window ({@code <= 8192} tokens) would exceed 50%
+     * utilization on system + tool tokens, or (b) tool schemas alone exceed
+     * {@link #LOCAL_TOOL_COMPACTION_THRESHOLD_TOKENS}.
      */
     ArrayNode adaptToolDefinitionsForLocalWindow(ArrayNode toolDefs, String systemPrompt) {
-        int window = compactionService.getMaxTokens();
-        if (toolDefs == null || toolDefs.isEmpty() || window <= 0 || window > 8_192) {
+        if (toolDefs == null || toolDefs.isEmpty()) {
             return toolDefs;
         }
-        long systemTokens = compactionService.estimateTextTokens(systemPrompt);
+        int window = compactionService.getMaxTokens();
         long toolTokens = compactionService.estimateTextTokens(toolDefs.toString());
-        if (systemTokens + toolTokens <= (long) Math.floor(window * 0.50d)) {
+        long threshold = Math.min(LOCAL_TOOL_COMPACTION_THRESHOLD_TOKENS,
+                activePromptBudgetPolicy().toolCompactionThresholdTokens());
+        boolean tightWindowExceeded = window > 0 && window <= 8_192
+                && compactionService.estimateTextTokens(systemPrompt) + toolTokens
+                > (long) Math.floor(window * 0.50d);
+        if (!tightWindowExceeded && toolTokens <= threshold) {
             return toolDefs;
         }
         return compactToolDefinitionsForTightWindow(toolDefs, 120, 64);
@@ -3471,8 +3610,20 @@ public class AgenticChatLoop {
             toolDefs = iteration == 1
                     ? initialToolDefs
                     : toolDefinitions(agent, progressiveToolLoading);
+            long rawToolTokens = toolDefs == null || toolDefs.isEmpty()
+                    ? 0L : compactionService.estimateTextTokens(toolDefs.toString());
+            boolean toolsCompacted = false;
             if (isLocalProviderRoute() && toolDefs != null && !toolDefs.isEmpty()) {
-                toolDefs = adaptToolDefinitionsForLocalWindow(toolDefs, systemPrompt);
+                ArrayNode adapted = adaptToolDefinitionsForLocalWindow(toolDefs, systemPrompt);
+                toolsCompacted = adapted != toolDefs;
+                toolDefs = adapted;
+            }
+            if (iteration == 1 && isDirectMode()) {
+                long effectiveToolTokens = toolsCompacted
+                        ? compactionService.estimateTextTokens(toolDefs.toString())
+                        : rawToolTokens;
+                int toolCount = toolDefs == null ? 0 : toolDefs.size();
+                emitPromptContextNotice(rawToolTokens, effectiveToolTokens, toolCount, toolsCompacted, currentMessage);
             }
             if (pendingQueuedInput != null) {
                 if (!pendingQueuedInput.accept()) {
@@ -6633,7 +6784,8 @@ public class AgenticChatLoop {
                 + directResult.compactionCacheReadTokens - reportedCacheRead.get());
         long remainingCacheCreation = Math.max(0, directResult.cacheCreationTokens
                 + directResult.compactionCacheCreationTokens - reportedCacheCreation.get());
-        if (sessionMetrics != null) {
+        if (sessionMetrics != null && (remainingInput > 0 || remainingOutput > 0
+                || remainingCacheRead > 0 || remainingCacheCreation > 0)) {
             sessionMetrics.recordTokenUsage(remainingInput, remainingOutput,
                     remainingCacheRead, remainingCacheCreation);
         }

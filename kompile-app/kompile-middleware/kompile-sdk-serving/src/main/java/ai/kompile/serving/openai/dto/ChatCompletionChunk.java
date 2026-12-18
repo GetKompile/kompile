@@ -1,5 +1,6 @@
 package ai.kompile.serving.openai.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -12,6 +13,7 @@ import java.util.List;
 @NoArgsConstructor
 @AllArgsConstructor
 @Builder
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public class ChatCompletionChunk {
 
     private String id;
@@ -19,6 +21,7 @@ public class ChatCompletionChunk {
     private long created;
     private String model;
     private List<Choice> choices;
+    private ChatCompletionResponse.Usage usage;
 
     @Data
     @NoArgsConstructor
@@ -36,8 +39,11 @@ public class ChatCompletionChunk {
     @NoArgsConstructor
     @AllArgsConstructor
     @Builder
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class Delta {
         private String role;
         private String content;
+        @JsonProperty("tool_calls")
+        private List<ChatCompletionResponse.ToolCall> toolCalls;
     }
 }

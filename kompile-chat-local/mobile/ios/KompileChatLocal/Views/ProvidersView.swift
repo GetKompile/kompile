@@ -1,0 +1,279 @@
+import SwiftUI
+
+struct ProvidersView: View {
+    @EnvironmentObject var harnessVm: HarnessViewModel
+    @State private var credentialTarget: HarnessProvider?
+    @State private var routeTarget: HarnessProvider?
+    @State private var showOAuthAppSheet: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Active Chat Route") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(harnessVm.activeConfig.isLocalRoute
+                             ? "On-Device Local Model (SDX)"
+                             : "\(harnessVm.activeConfig.provider)\(harnessVm.activeConfig.model.isEmpty ? "" : " / \(harnessVm.activeConfig.model)")")
+                            .font(.headline)
+                        if !harnessVm.activeConfig.credentialName.isEmpty {
+                            Text("Account: \(harnessVm.activeConfig.credentialName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Button("Use On-Device Local") {
+                                Task { await harnessVm.setActiveRoute(provider: "local", model: "") }
+                            }
+                            .buttonStyle(.bordered)
+                            Button("OAuth App Config") {
+                                showOAuthAppSheet = true
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if let banner = harnessVm.statusBanner {
+                    Section {
+                        Text(banner).font(.caption).foregroundStyle(.green)
+                    }
+                }
+                if let err = harnessVm.errorBanner {
+                    Section {
+                        Text(err).font(.caption).foregroundStyle(.red)
+                    }
+                }
+
+                if let oauth = harnessVm.oauthSession {
+                    Section("Active OAuth Login (\(oauth.provider))") {
+                        Text("Status: \(oauth.status)").font(.subheadline.bold())
+                        if !oauth.userCode.isEmpty {
+                            Text("Code: \(oauth.userCode)")
+                                .font(.system(.body, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                        if !oauth.verificationUri.isEmpty, let url = URL(string: oauth.verificationUri) {
+                            Link("Open Verification Page", destination: url)
+                        } else if !oauth.authorizeUrl.isEmpty, let url = URL(string: oauth.authorizeUrl) {
+                            Link("Open Authorization Page", destination: url)
+                        }
+                        HStack {
+                            Button("Check Status") {
+                                Task { await harnessVm.pollOAuth() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("Cancel", role: .destructive) {
+                                Task { await harnessVm.cancelOAuth() }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+
+                Section("Providers") {
+                    if harnessVm.providers.isEmpty {
+                        Text("Link KompileHarness.xcframework or refresh to configure providers.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(harnessVm.providers) { provider in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(provider.displayName).font(.headline)
+                                Spacer()
+                                Text(provider.hasCredentials ? "Configured" : "Not configured")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(provider.hasCredentials ? .green : .secondary)
+                            }
+                            if !provider.accounts.isEmpty {
+                                Text("Accounts: \(provider.accounts.joined(separator: ", "))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 8) {
+                                if provider.supportsApiKey {
+                                    Button("Set Key") {
+                                        credentialTarget = provider
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                if provider.supportsOAuth {
+                                    Button("OAuth Login") {
+                                        Task { await harnessVm.startOAuth(provider: provider.name) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                Button("Select Model") {
+                                    routeTarget = provider
+                                    Task { await harnessVm.discoverModels(provider: provider.name) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .font(.caption)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .navigationTitle("Providers & Auth")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        Task { await harnessVm.refreshProvidersAndConfig() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+            }
+            .task {
+                await harnessVm.refreshProvidersAndConfig()
+            }
+            .sheet(item: $credentialTarget) { provider in
+                ProviderCredentialSheet(provider: provider) { account, secret in
+                    Task { await harnessVm.saveProviderCredential(provider: provider.name, account: account, secret: secret) }
+                }
+            }
+            .sheet(item: $routeTarget) { provider in
+                ProviderModelPickerSheet(provider: provider)
+            }
+            .sheet(isPresented: $showOAuthAppSheet) {
+                OAuthAppRegistrationSheet { provider, clientId, clientSecret, redirectUri in
+                    Task {
+                        await harnessVm.saveOAuthClient(
+                            provider: provider,
+                            clientId: clientId,
+                            clientSecret: clientSecret,
+                            redirectUri: redirectUri
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct ProviderCredentialSheet: View {
+    let provider: HarnessProvider
+    let onSave: (String, String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var account: String = "default"
+    @State private var secret: String = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Account label", text: $account)
+                SecureField("Provider credential", text: $secret)
+            }
+            .navigationTitle("Credential: \(provider.displayName)")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(account, secret)
+                        dismiss()
+                    }
+                    .disabled(secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+private struct ProviderModelPickerSheet: View {
+    let provider: HarnessProvider
+    @EnvironmentObject var harnessVm: HarnessViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var customModel: String = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Custom Model ID") {
+                    TextField("Model ID", text: $customModel)
+                    Button("Use Custom Model") {
+                        Task {
+                            await harnessVm.setActiveRoute(
+                                provider: provider.name,
+                                model: customModel,
+                                credentialName: provider.activeAccount
+                            )
+                            dismiss()
+                        }
+                    }
+                    .disabled(customModel.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+
+                Section("Discovered Models") {
+                    if harnessVm.modelsLoading {
+                        ProgressView()
+                    } else if harnessVm.discoveredModels.isEmpty {
+                        Text("No models returned.").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(harnessVm.discoveredModels) { model in
+                            Button {
+                                Task {
+                                    await harnessVm.setActiveRoute(
+                                        provider: provider.name,
+                                        model: model.id,
+                                        credentialName: provider.activeAccount
+                                    )
+                                    dismiss()
+                                }
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Text(model.name).font(.body)
+                                    Text("\(model.id) • ctx \(model.contextWindow)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Select \(provider.displayName) Model")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+struct OAuthAppRegistrationSheet: View {
+    let onSave: (String, String, String, String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var provider: String = "google"
+    @State private var clientId: String = ""
+    @State private var clientSecret: String = ""
+    @State private var redirectUri: String = "http://localhost:8743/oauth/callback"
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Provider (e.g. google, github, openai)", text: $provider)
+                TextField("Client ID", text: $clientId)
+                SecureField("Client secret", text: $clientSecret)
+                TextField("Redirect URI", text: $redirectUri)
+            }
+            .navigationTitle("Register OAuth App")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(provider, clientId, clientSecret, redirectUri)
+                        dismiss()
+                    }
+                    .disabled(provider.isEmpty || clientId.isEmpty)
+                }
+            }
+        }
+    }
+}

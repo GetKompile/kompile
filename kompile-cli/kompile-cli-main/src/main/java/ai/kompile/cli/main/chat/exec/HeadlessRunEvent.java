@@ -52,6 +52,7 @@ public record HeadlessRunEvent(
         CONTROL,
         ACTIVITY,
         STATUS,
+        PROMPT_CONTEXT,
         TURN_STARTED,
         TURN_COMPLETE,
         SESSION_READY,
@@ -205,6 +206,13 @@ public record HeadlessRunEvent(
 
     public static HeadlessRunEvent status(String sessionId, String phase, String message,
                                           String model, String detail, long elapsedMs) {
+        return status(sessionId, phase, message, model, detail, elapsedMs, -1L, -1L, 0, 0);
+    }
+
+    public static HeadlessRunEvent status(String sessionId, String phase, String message,
+                                          String model, String detail, long elapsedMs,
+                                          long bytesDownloaded, long totalBytes,
+                                          int fileIndex, int totalFiles) {
         ObjectNode payload = JsonUtils.standardMapper().createObjectNode();
         payload.put("phase", phase == null ? "" : phase);
         payload.put("message", message == null ? "" : message);
@@ -217,8 +225,26 @@ public record HeadlessRunEvent(
         if (elapsedMs > 0) {
             payload.put("elapsedMs", elapsedMs);
         }
+        if (bytesDownloaded >= 0L) {
+            payload.put("bytesDownloaded", bytesDownloaded);
+        }
+        if (totalBytes > 0L) {
+            payload.put("totalBytes", totalBytes);
+            int percent = (int) Math.min(100L, Math.max(0L, Math.round(100.0 * Math.max(0L, bytesDownloaded) / totalBytes)));
+            payload.put("percent", percent);
+        }
+        if (totalFiles > 0) {
+            payload.put("fileIndex", Math.max(0, fileIndex));
+            payload.put("totalFiles", totalFiles);
+        }
         return new HeadlessRunEvent(0, Type.STATUS, sessionId, "", "", "",
                 "", true, Math.max(0L, elapsedMs), 0, "", Map.of(), payload);
+    }
+
+    /** Persistent per-turn prompt-injection & detected model-capacity notice for CLI/web chat. */
+    public static HeadlessRunEvent promptContext(String sessionId, ObjectNode payload) {
+        return new HeadlessRunEvent(0, Type.PROMPT_CONTEXT, sessionId, "", "", "",
+                "", true, 0, 0, "", Map.of(), payload);
     }
 
     public static HeadlessRunEvent completed(String sessionId, String text,

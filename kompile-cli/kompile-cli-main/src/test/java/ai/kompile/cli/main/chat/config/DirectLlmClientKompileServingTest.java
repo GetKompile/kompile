@@ -105,6 +105,38 @@ class DirectLlmClientKompileServingTest {
     }
 
     @Test
+    void recordsPromptAndCompletionTokenUsageFromServingChatResponse() throws Exception {
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/chat", exchange -> {
+            try {
+                byte[] response = """
+                        {"rawText":"hi","content":"hi","toolCalls":[],"parseErrors":[],
+                         "finishReason":"completed","totalTimeMs":12,
+                         "promptTokens":120,"completionTokens":35,"totalTokens":155}
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try {
+            DirectLlmClient client = new DirectLlmClient(preparedConfig(server), mapper);
+            client.setOutputConsumer(ignored -> { });
+            DirectLlmClient.StreamResult result = client.streamChat("hello", null, null, null);
+            assertEquals("hi", result.text);
+            assertEquals(120L, result.inputTokens);
+            assertEquals(35L, result.outputTokens);
+            assertEquals(120L, result.lastRequestInputTokens);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void sendsTheChosenThinkingLevelAsTheModelsOwnTemplateArguments(@TempDir Path modelDir)
             throws Exception {
         Files.writeString(modelDir.resolve("chat_template.jinja"),
@@ -261,6 +293,29 @@ class DirectLlmClientKompileServingTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void estimateInputTokensSupportsKompileLocalRoute() {
+        ChatConfig cfg = new ChatConfig(
+                "kompile-local", null, "lfm2.5-1.2b-instruct", "http://127.0.0.1:41397");
+        DirectLlmClient client = new DirectLlmClient(cfg, mapper);
+        com.fasterxml.jackson.databind.node.ArrayNode toolDefs = mapper.createArrayNode();
+        com.fasterxml.jackson.databind.node.ObjectNode tool = toolDefs.addObject();
+        tool.put("name", "read");
+        tool.put("description", "Read a file from disk");
+        tool.putObject("inputSchema").put("type", "object");
+
+        TokenCountResult estimate = client.estimateInputTokens(
+                "hello world ".repeat(40),
+                "You are a helpful coding assistant. ".repeat(20),
+                toolDefs,
+                null,
+                null,
+                List.of());
+
+        assertTrue(estimate.supported(), "kompile-local must support input token estimation for Tier 1 pruning/compaction");
+        assertTrue(estimate.inputTokens() > 200L, "expected non-trivial token estimate, got " + estimate.inputTokens());
     }
 
     private int countRole(JsonNode request, String role) {

@@ -50,8 +50,8 @@ public final class SafeHttpTransport implements AutoCloseable {
         PoolingHttpClientConnectionManager connectionManager =
                 PoolingHttpClientConnectionManagerBuilder.create()
                         .setDnsResolver(Objects.requireNonNull(resolver, "resolver"))
-                        .setMaxConnTotal(20)
-                        .setMaxConnPerRoute(5)
+                        .setMaxConnTotal(128)
+                        .setMaxConnPerRoute(64)
                         .build();
         client = HttpClients.custom()
                 .setConnectionManager(connectionManager)

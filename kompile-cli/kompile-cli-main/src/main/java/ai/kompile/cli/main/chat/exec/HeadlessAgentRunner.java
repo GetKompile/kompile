@@ -471,7 +471,11 @@ public final class HeadlessAgentRunner {
                             progress.message(),
                             progress.modelId(),
                             progress.detail(),
-                            progress.elapsedMs()));
+                            progress.elapsedMs(),
+                            progress.bytesDownloaded(),
+                            progress.totalBytes(),
+                            progress.fileIndex(),
+                            progress.totalFiles()));
                 };
         if (!serverMode && !durableResume && config.isKompileLocalServing()
                 && config.getLocalServingBinding() == null
@@ -809,6 +813,11 @@ public final class HeadlessAgentRunner {
                 opts.workingDirectory());
         loop.setSessionMetrics(metrics);
         loop.setMemoryMandateAllowed(opts.memoryEnabled());
+        loop.setPromptContextListener(report -> {
+            if (!events.isClosed() && report != null) {
+                events.publish(HeadlessRunEvent.promptContext(opts.sessionId(), report.toJson(mapper)));
+            }
+        });
 
         AtomicBoolean cancel = new AtomicBoolean(false);
         loop.setCancelSignal(cancel);
@@ -890,15 +899,27 @@ public final class HeadlessAgentRunner {
                 .orElse(opts.prompt());
         ChatMemory chatMemory = new ChatMemory(
                 null, opts.sessionId(), opts.memoryEnabled(), opts.workingDirectory());
-        String memoryContext = productPolicy == null ? chatMemory.buildMemoryContext(resolvedPrompt) : null;
+        String memoryContext = productPolicy == null
+                ? (config.isKompileLocalServing()
+                        ? chatMemory.buildMemoryContext(resolvedPrompt,
+                                ai.kompile.cli.main.chat.agent.PromptInjectionBudget.memoryBudgetChars(
+                                        config.getModel(), loop.resolvedContextWindowTokens()))
+                        : chatMemory.buildMemoryContext(resolvedPrompt))
+                : null;
         String effectivePrompt = memoryContext == null || memoryContext.isBlank()
                 ? resolvedPrompt
                 : "<memory_context>\n" + memoryContext
                 + "</memory_context>\n\n" + resolvedPrompt;
-        // Decorate once here: the transcript records the outbound text and the agentic
-        // loop's idempotent decoration will not tick or stack a second block.
+        // Decorate once here: the agentic loop's idempotent decoration will not tick or stack
+        // a second block. Persist only the user's actual prompt to the transcript so web-chat
+        // history and cross-session transcript search do not echo injected wrappers.
         String outboundPrompt = productPolicy == null ? reminderManager.decorateUserTurn(effectivePrompt) : "";
-        if (productPolicy == null) history.logUserMessage(outboundPrompt);
+        if (productPolicy == null) {
+            String loggedUserPrompt = opts.webInput() != null && !opts.webInput().rawInput().isBlank()
+                    ? opts.webInput().rawInput()
+                    : resolvedPrompt;
+            history.logUserMessage(loggedUserPrompt);
+        }
 
         // ── Run; the public wrapper already routed terminal chrome off stdout ─
 
@@ -1574,13 +1595,13 @@ public final class HeadlessAgentRunner {
     // ========================================================================
 
     /** Assigns a monotonic sequence and serializes delivery to each consumer. */
-    private static final class EventPublisher {
+    static final class EventPublisher {
         private final HeadlessRunEventSink sink;
         private final AtomicLong sequence = new AtomicLong();
         private volatile Runnable onActivity;
         private boolean closed;
 
-        private EventPublisher(HeadlessRunEventSink sink) {
+        EventPublisher(HeadlessRunEventSink sink) {
             this.sink = sink;
         }
 
@@ -1702,8 +1723,10 @@ public final class HeadlessAgentRunner {
         public void recordTokenUsage(long input, long output,
                                      long cacheRead, long cacheCreation) {
             super.recordTokenUsage(input, output, cacheRead, cacheCreation);
-            events.publish(HeadlessRunEvent.tokenUsage(
-                    sessionId, input, output, cacheRead, cacheCreation));
+            if (input > 0 || output > 0 || cacheRead > 0 || cacheCreation > 0) {
+                events.publish(HeadlessRunEvent.tokenUsage(
+                        sessionId, input, output, cacheRead, cacheCreation));
+            }
         }
     }
 }

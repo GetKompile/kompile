@@ -67,6 +67,7 @@ public final class AcpCliClient implements AutoCloseable {
     private volatile Map<String, String> extraEnv = Map.of();
     private volatile List<AcpProtocol.McpServerConfig> mcpServers = List.of();
     private volatile boolean mcpServersExplicit = false;
+    private volatile List<AcpProtocol.McpServerConfig> additionalMcpServers = List.of();
     private volatile boolean exposeClientFs = true;
     private volatile boolean exposeClientTerminal = true;
     private volatile boolean skipPermissions = true;
@@ -127,6 +128,10 @@ public final class AcpCliClient implements AutoCloseable {
     public void setMcpServers(List<AcpProtocol.McpServerConfig> mcpServers) {
         this.mcpServers = mcpServers == null ? List.of() : List.copyOf(mcpServers);
         this.mcpServersExplicit = true;
+    }
+
+    public void setAdditionalMcpServers(List<AcpProtocol.McpServerConfig> additionalMcpServers) {
+        this.additionalMcpServers = additionalMcpServers == null ? List.of() : List.copyOf(additionalMcpServers);
     }
 
     public void setExposeClientFs(boolean expose) {
@@ -267,11 +272,13 @@ public final class AcpCliClient implements AutoCloseable {
                 : AcpClientHandlers.policyPermissionHandler(skipPermissions);
         AcpProtocol.ClientCapabilities caps = new AcpProtocol.ClientCapabilities(
                 exposeClientFs, exposeClientFs, exposeClientTerminal);
-        // Avoid injecting kompile mcp-stdio into kompile acp itself (which already has native Kompile tools).
+        // Avoid injecting kompile mcp-stdio into kompile acp itself (which already has native Kompile tools),
+        // while still forwarding any explicit session-scoped external MCP servers (e.g. from ACP session/new).
         List<AcpProtocol.McpServerConfig> resolvedMcps = mcpServersExplicit
                 ? mcpServers
                 : defaultKompileMcpServers(workingDirectory);
-        List<AcpProtocol.McpServerConfig> effectiveMcps = isSelfKompileAcp() ? List.of() : resolvedMcps;
+        List<AcpProtocol.McpServerConfig> baseMcps = isSelfKompileAcp() ? List.of() : resolvedMcps;
+        List<AcpProtocol.McpServerConfig> effectiveMcps = mergeMcpServers(baseMcps, additionalMcpServers);
         return new AcpClientSession.Launch(
                 command,
                 args,
@@ -284,6 +291,31 @@ public final class AcpCliClient implements AutoCloseable {
                 exposeClientFs ? localHandlers : null,
                 exposeClientTerminal ? localHandlers : null,
                 null);
+    }
+
+    /** Merges base MCP servers with additional session-scoped MCP servers (preserving order, deduping by name). */
+    static List<AcpProtocol.McpServerConfig> mergeMcpServers(
+            List<AcpProtocol.McpServerConfig> base,
+            List<AcpProtocol.McpServerConfig> extras) {
+        if ((base == null || base.isEmpty()) && (extras == null || extras.isEmpty())) {
+            return List.of();
+        }
+        Map<String, AcpProtocol.McpServerConfig> merged = new LinkedHashMap<>();
+        if (base != null) {
+            for (AcpProtocol.McpServerConfig s : base) {
+                if (s != null && s.name() != null && !s.name().isBlank()) {
+                    merged.put(s.name().trim(), s);
+                }
+            }
+        }
+        if (extras != null) {
+            for (AcpProtocol.McpServerConfig s : extras) {
+                if (s != null && s.name() != null && !s.name().isBlank()) {
+                    merged.put(s.name().trim(), s);
+                }
+            }
+        }
+        return List.copyOf(merged.values());
     }
 
     /** Optional Streamable HTTP MCP URL (e.g. {@code http://127.0.0.1:8787/mcp}) passed via ACP {@code session/new}. */

@@ -22,7 +22,8 @@ import java.util.Map;
 
 /** Direct, atomic, checksum-verifying component acquisition for managed model manifests. */
 public final class ManagedModelArtifactDownloader {
-    private static final int BUFFER_SIZE = 64 * 1024;
+    private static final int BUFFER_SIZE = 256 * 1024;
+    private static final int VERIFY_BUFFER_SIZE = 1024 * 1024;
     private static final int CONNECT_TIMEOUT_MS = 30_000;
     private static final int READ_TIMEOUT_MS = 120_000;
     private static final int MAX_REDIRECTS = 8;
@@ -141,14 +142,31 @@ public final class ManagedModelArtifactDownloader {
                     + " > " + byteLimit + " bytes");
         }
 
+        if (target.getParent() != null) {
+            Files.createDirectories(target.getParent());
+        }
         Path temp = Files.createTempFile(target.getParent(), target.getFileName().toString(), ".part");
         try {
-            try (InputStream input = new BufferedInputStream(connection.getInputStream());
-                 OutputStream output = new BufferedOutputStream(Files.newOutputStream(temp))) {
-                copyBounded(input, output, byteLimit);
+            MessageDigest inlineDigest = (expectedSha256 != null && !expectedSha256.isBlank())
+                    ? newSha256Digest() : null;
+            long written;
+            try (InputStream input = new BufferedInputStream(connection.getInputStream(), BUFFER_SIZE);
+                 OutputStream output = new BufferedOutputStream(Files.newOutputStream(temp), BUFFER_SIZE)) {
+                written = copyBounded(input, output, byteLimit, inlineDigest);
             }
-            verifySize(temp, expectedBytes);
-            verifyChecksum(temp, expectedSha256);
+            if (expectedBytes > 0 && written != expectedBytes) {
+                throw new IOException("Size mismatch for " + temp.getFileName()
+                        + ": expected " + expectedBytes + " bytes but got " + written);
+            }
+            if (inlineDigest != null) {
+                String actual = HexFormat.of().formatHex(inlineDigest.digest());
+                if (!expectedSha256.equalsIgnoreCase(actual)) {
+                    throw new IOException("SHA-256 mismatch for " + temp.getFileName()
+                            + ": expected " + expectedSha256 + " but got " + actual);
+                }
+            } else if (written == 0L) {
+                throw new IOException("Downloaded model component is empty: " + temp);
+            }
             try {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING,
                         StandardCopyOption.ATOMIC_MOVE);
@@ -162,6 +180,12 @@ public final class ManagedModelArtifactDownloader {
     }
 
     static long copyBounded(InputStream input, OutputStream output, long maxBytes)
+            throws IOException {
+        return copyBounded(input, output, maxBytes, null);
+    }
+
+    private static long copyBounded(
+            InputStream input, OutputStream output, long maxBytes, MessageDigest digest)
             throws IOException {
         if (maxBytes <= 0) {
             throw new IllegalArgumentException("maxBytes must be positive");
@@ -177,6 +201,9 @@ public final class ManagedModelArtifactDownloader {
                 throw new IOException("Managed model download exceeded " + maxBytes + " bytes");
             }
             output.write(buffer, 0, read);
+            if (digest != null) {
+                digest.update(buffer, 0, read);
+            }
             total += read;
         }
         return total;
@@ -225,40 +252,23 @@ public final class ManagedModelArtifactDownloader {
         return expectedSha256.equalsIgnoreCase(sha256(target));
     }
 
-    private static void verifySize(Path file, long expectedBytes) throws IOException {
-        if (expectedBytes > 0 && Files.size(file) != expectedBytes) {
-            throw new IOException("Size mismatch for " + file.getFileName()
-                    + ": expected " + expectedBytes + " bytes but got " + Files.size(file));
-        }
-    }
-
-    private static void verifyChecksum(Path file, String expectedSha256) throws IOException {
-        if (expectedSha256 == null || expectedSha256.isBlank()) {
-            if (Files.size(file) == 0) {
-                throw new IOException("Downloaded model component is empty: " + file);
-            }
-            return;
-        }
-        String actual = sha256(file);
-        if (!expectedSha256.equalsIgnoreCase(actual)) {
-            throw new IOException("SHA-256 mismatch for " + file.getFileName()
-                    + ": expected " + expectedSha256 + " but got " + actual);
+    private static MessageDigest newSha256Digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
     }
 
     public static String sha256(Path file) throws IOException {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            try (InputStream input = Files.newInputStream(file)) {
-                byte[] buffer = new byte[BUFFER_SIZE];
-                int read;
-                while ((read = input.read(buffer)) >= 0) {
-                    digest.update(buffer, 0, read);
-                }
+        MessageDigest digest = newSha256Digest();
+        try (InputStream input = Files.newInputStream(file)) {
+            byte[] buffer = new byte[VERIFY_BUFFER_SIZE];
+            int read;
+            while ((read = input.read(buffer)) >= 0) {
+                digest.update(buffer, 0, read);
             }
-            return HexFormat.of().formatHex(digest.digest());
-        } catch (java.security.NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("SHA-256 unavailable", impossible);
         }
+        return HexFormat.of().formatHex(digest.digest());
     }
 }

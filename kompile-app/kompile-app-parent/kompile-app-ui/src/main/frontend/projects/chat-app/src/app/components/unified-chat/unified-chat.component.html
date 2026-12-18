@@ -1182,6 +1182,15 @@
                   <mat-icon>{{ copiedIndex === i ? 'check' : 'content_copy' }}</mat-icon>
                 </button>
 
+                <!-- Real-time TTS speak/stop button -->
+                <button *ngIf="message.role === 'assistant' && message.content" mat-icon-button type="button" class="action-btn"
+                  data-testid="speak-message-btn"
+                  (click)="toggleSpeakMessage(message.content, i)"
+                  [title]="isSpeakingMessage(i) ? 'Stop speaking' : 'Speak message (real-time audio)'"
+                  [class.speaking]="isSpeakingMessage(i)">
+                  <mat-icon>{{ isSpeakingMessage(i) ? 'stop_circle' : 'volume_up' }}</mat-icon>
+                </button>
+
                 <!-- Fork button (creates new conversation from this point) -->
                 <button *ngIf="!managedEmbedding && !workspaceChat" mat-icon-button type="button" class="action-btn" (click)="forkFromMessage(i)"
                   title="Fork conversation from here">
@@ -1408,14 +1417,24 @@
             <!-- CLI command outcomes render as plain status text; the interactive
                  pickers live in the Session Configuration modal (settings sidebar). -->
 
-            <!-- Live runtime status while a local model is loading from disk, staging, or compiling -->
+            <!-- Live runtime status while a local model is bootstrapping, downloading, converting, or loading -->
             <div *ngIf="showInlineRunStatus(message) && currentRunStatus as status"
               class="model-loading-status" role="status" aria-live="polite" data-testid="model-loading-status"
               [attr.data-phase]="status.phase">
               <div class="model-loading-status-row">
                 <span class="model-loading-spinner" aria-hidden="true"></span>
                 <span class="model-loading-message">{{ status.message }}</span>
+                <span *ngIf="runStatusPercent !== null" class="model-loading-percent" data-testid="model-loading-percent">{{ runStatusPercent }}%</span>
                 <span *ngIf="runStatusElapsedText as elapsed" class="model-loading-elapsed" data-testid="model-loading-elapsed">{{ elapsed }}</span>
+              </div>
+              <div *ngIf="showRunStatusProgressBar" class="model-loading-progress-track"
+                role="progressbar"
+                [attr.aria-valuenow]="runStatusPercent !== null ? runStatusPercent : null"
+                aria-valuemin="0" aria-valuemax="100"
+                data-testid="model-loading-progress">
+                <div class="model-loading-progress-fill"
+                  [class.indeterminate]="runStatusPercent === null"
+                  [style.width.%]="runStatusPercent !== null ? runStatusPercent : 35"></div>
               </div>
               <div *ngIf="runStatusHint as hint" class="model-loading-detail" data-testid="model-loading-detail">{{ hint }}</div>
             </div>
@@ -1458,6 +1477,39 @@
               <span class="metric-label">Model:</span>
               <span class="metric-value metric-model">{{ message.tokenMetrics?.model }}</span>
             </span>
+          </div>
+
+          <!-- Prompt Context / Injection Notice -->
+          <div *ngIf="message.role === 'assistant' && message.promptContext as pc"
+            class="query-info-bar prompt-context-bar"
+            [class.is-warning]="pc.severity === 'warning'"
+            data-testid="prompt-context-bar">
+            <span class="query-info-toggle" (click)="togglePromptContext(message)">
+              <span class="query-info-icon" aria-hidden="true">{{ pc.severity === 'warning' ? '⚠️' : 'ℹ️' }}</span>
+              <span class="query-info-label">{{ pc.summary }}</span>
+              <span class="query-info-chevron">{{ pc.expanded ? '&#x25BC;' : '&#x25B6;' }}</span>
+            </span>
+            <div *ngIf="pc.expanded" class="query-info-detail">
+              <div class="query-info-row" *ngIf="pc.sections as sec">
+                <span class="query-info-field">Injected:</span>
+                <span class="query-info-value">
+                  System ~{{ sec.systemTokens || 0 }} tok
+                  <ng-container *ngIf="sec.projectTokens"> · Project/skills ~{{ sec.projectTokens }} tok</ng-container>
+                  <ng-container *ngIf="sec.toolTokens"> · Tools ~{{ sec.toolTokens }} tok ({{ sec.toolCount || 0 }}{{ sec.toolsCompacted ? ', compacted' : '' }})</ng-container>
+                  <ng-container *ngIf="sec.memoryTokens"> · Memory ~{{ sec.memoryTokens }} tok</ng-container>
+                  <ng-container *ngIf="sec.reminderTokens"> · Reminders ~{{ sec.reminderTokens }} tok</ng-container>
+                  <ng-container *ngIf="pc.contextWindow"> · Total ~{{ sec.totalInjectedTokens || 0 }} / {{ formatTokenCount(pc.contextWindow) }} ({{ sec.percentOfWindow || 0 }}%)</ng-container>
+                </span>
+              </div>
+              <div class="query-info-row" *ngIf="pc.adjustments && pc.adjustments.length > 0">
+                <span class="query-info-field">Adjusted:</span>
+                <span class="query-info-value">{{ pc.adjustments.join('; ') }}</span>
+              </div>
+              <div class="query-info-row prompt-context-warning" *ngIf="pc.warnings && pc.warnings.length > 0">
+                <span class="query-info-field">Warning:</span>
+                <span class="query-info-value">{{ pc.warnings.join('; ') }}</span>
+              </div>
+            </div>
           </div>
 
           <!-- Query Transformation Info -->

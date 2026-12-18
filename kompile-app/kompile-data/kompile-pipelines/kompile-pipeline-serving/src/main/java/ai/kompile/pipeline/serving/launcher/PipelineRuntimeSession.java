@@ -7,6 +7,7 @@ package ai.kompile.pipeline.serving.launcher;
 import ai.kompile.app.subprocess.SubprocessProtocolChannel;
 import ai.kompile.app.subprocess.SubprocessSignals;
 import ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition;
+import ai.kompile.pipeline.serving.protocol.AudioStreamChunk;
 import ai.kompile.pipeline.serving.protocol.PipelineRuntimeProtocol;
 import ai.kompile.pipeline.serving.protocol.PipelineRuntimeProtocol.Message;
 import ai.kompile.cli.common.logs.AgentLogRecord;
@@ -65,6 +66,8 @@ public final class PipelineRuntimeSession implements AutoCloseable {
     private final ConcurrentHashMap<String, CompletableFuture<Message>> pending =
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Consumer<Message>> progressListeners =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Consumer<Message>> streamListeners =
             new ConcurrentHashMap<>();
     private final CompletableFuture<Message> ready = new CompletableFuture<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -156,6 +159,7 @@ public final class PipelineRuntimeSession implements AutoCloseable {
             } finally {
                 pending.remove(requestId, response);
                 progressListeners.remove(requestId);
+                streamListeners.remove(requestId);
             }
         }
 
@@ -168,6 +172,16 @@ public final class PipelineRuntimeSession implements AutoCloseable {
                     new CancellationException("Pipeline runtime execution cancelled"));
             return cancelled;
         }
+
+        /**
+         * Request cooperative cancellation (e.g. conversational audio barge-in) so a streaming
+         * step stops cleanly between chunks and keeps the warm subprocess alive for the next
+         * utterance. Falls back to process termination only if the child fails to stop within
+         * {@code timeout}.
+         */
+        public boolean cancelCooperative(Duration timeout) {
+            return PipelineRuntimeSession.this.cancelCooperative(requestId, response, timeout);
+        }
     }
 
     public Execution start(Map<String, Object> request) throws IOException {
@@ -175,11 +189,22 @@ public final class PipelineRuntimeSession implements AutoCloseable {
     }
 
     public Execution start(Map<String, Object> request, Consumer<Message> progress) throws IOException {
+        return startStreaming(request, null, progress);
+    }
+
+    /**
+     * Start an execution that streams incremental {@link PipelineRuntimeProtocol#STREAM_CHUNK}
+     * frames to {@code streamChunkListener} as soon as each chunk is produced by the subprocess.
+     */
+    public Execution startStreaming(Map<String, Object> request,
+                                    Consumer<Message> streamChunkListener,
+                                    Consumer<Message> progress) throws IOException {
         if (!isAlive()) throw new IOException("Pipeline runtime is not running");
         String requestId = UUID.randomUUID().toString();
         CompletableFuture<Message> response = new CompletableFuture<>();
         pending.put(requestId, response);
         if (progress != null) progressListeners.put(requestId, progress);
+        if (streamChunkListener != null) streamListeners.put(requestId, streamChunkListener);
         try {
             send(PipelineRuntimeProtocol.message(PipelineRuntimeProtocol.EXECUTE,
                     requestId, definition.getPipelineId(),
@@ -188,12 +213,62 @@ public final class PipelineRuntimeSession implements AutoCloseable {
         } catch (IOException failure) {
             pending.remove(requestId, response);
             progressListeners.remove(requestId);
+            streamListeners.remove(requestId);
             throw failure;
         }
     }
 
+    /**
+     * Start a real-time audio streaming execution against a Piper, Kokoro, or SameDiff audio
+     * pipeline, delivering decoded {@link AudioStreamChunk} frames as each chunk finishes
+     * synthesis without waiting for the complete utterance.
+     */
+    public Execution startAudioStream(Map<String, Object> request,
+                                      Consumer<AudioStreamChunk> chunkConsumer,
+                                      Consumer<Message> progress) throws IOException {
+        Map<String, Object> streamingRequest = new LinkedHashMap<>();
+        if (request != null) {
+            streamingRequest.putAll(request);
+        }
+        streamingRequest.putIfAbsent("stream", true);
+        Consumer<Message> rawChunkListener = chunkConsumer == null ? null : message -> {
+            if (AudioStreamChunk.isAudioChunk(message)) {
+                chunkConsumer.accept(AudioStreamChunk.fromMessage(message));
+            }
+        };
+        return startStreaming(streamingRequest, rawChunkListener, progress);
+    }
+
     public Map<String, Object> execute(Map<String, Object> request, Duration timeout) throws Exception {
         return start(request).await(timeout);
+    }
+
+    public Execution startBatch(java.util.List<Map<String, Object>> items,
+                                boolean continueOnError,
+                                Consumer<Message> progress) throws IOException {
+        if (!isAlive()) throw new IOException("Pipeline runtime is not running");
+        String requestId = UUID.randomUUID().toString();
+        CompletableFuture<Message> response = new CompletableFuture<>();
+        pending.put(requestId, response);
+        if (progress != null) progressListeners.put(requestId, progress);
+        try {
+            Map<String, Object> payload = new java.util.LinkedHashMap<>();
+            payload.put("items", items == null ? java.util.List.of() : items);
+            payload.put("continueOnError", continueOnError);
+            send(PipelineRuntimeProtocol.message(PipelineRuntimeProtocol.EXECUTE_BATCH,
+                    requestId, definition.getPipelineId(), payload), response);
+            return new Execution(requestId, response);
+        } catch (IOException failure) {
+            pending.remove(requestId, response);
+            progressListeners.remove(requestId);
+            throw failure;
+        }
+    }
+
+    public Map<String, Object> executeBatch(java.util.List<Map<String, Object>> items,
+                                            boolean continueOnError,
+                                            Duration timeout) throws Exception {
+        return startBatch(items, continueOnError, null).await(timeout);
     }
 
     private Map<String, Object> output(Message response) {
@@ -226,6 +301,57 @@ public final class PipelineRuntimeSession implements AutoCloseable {
             // Process termination below is therefore the source of truth.
         }
         return terminate(timeout, "cancelled");
+    }
+
+    /**
+     * Cooperatively cancel an active request while keeping the warm subprocess alive.
+     * Sends {@code CANCEL} with {@code cooperative=true} and waits up to {@code timeout} for
+     * the in-flight execution to settle cleanly. If the child does not finish within
+     * {@code timeout}, falls back to terminating the subprocess so the caller is never wedged.
+     */
+    public boolean cancelCooperative(String requestId, Duration timeout) {
+        if (requestId == null || requestId.isBlank()) return false;
+        return cancelCooperative(requestId, pending.get(requestId), timeout);
+    }
+
+    private boolean cancelCooperative(String requestId,
+                                      CompletableFuture<Message> executionFuture,
+                                      Duration timeout) {
+        if (requestId == null || requestId.isBlank()) return false;
+        long budgetMillis = Math.max(500L, timeout == null ? 2_000L : timeout.toMillis());
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
+        try {
+            Message ack = request(PipelineRuntimeProtocol.CANCEL,
+                    Map.of("targetRequestId", requestId, "cooperative", true),
+                    Duration.ofMillis(Math.max(200L, budgetMillis / 2)));
+            if (PipelineRuntimeProtocol.CANCELLED.equals(ack.type())) {
+                if (executionFuture == null || executionFuture.isDone()) {
+                    return true;
+                }
+                long waitMs = remainingMillis(deadline);
+                if (waitMs > 0L) {
+                    try {
+                        executionFuture.get(waitMs, TimeUnit.MILLISECONDS);
+                        return true;
+                    } catch (TimeoutException ignored) {
+                        // Child did not settle in time; fall back to hard termination below.
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    } catch (Exception ignored) {
+                        // Execution completed with an error/cancellation while child stayed alive.
+                        return isAlive();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall through to hard termination if the child could not handle cooperative cancel.
+        }
+        boolean terminated = terminate(Duration.ofMillis(Math.max(500L, remainingMillis(deadline))), "cancelled");
+        if (executionFuture != null) {
+            executionFuture.completeExceptionally(
+                    new CancellationException("Pipeline runtime execution cancelled"));
+        }
+        return terminated;
     }
 
     public void onProgress(Consumer<Message> listener) {
@@ -320,6 +446,14 @@ public final class PipelineRuntimeSession implements AutoCloseable {
         } else if (PipelineRuntimeProtocol.ERROR.equals(message.type())
                 && message.requestId() == null && !ready.isDone()) {
             ready.completeExceptionally(runtimeFailure(message));
+        } else if (PipelineRuntimeProtocol.STREAM_CHUNK.equals(message.type())) {
+            Consumer<Message> chunkListener = message.requestId() == null
+                    ? null : streamListeners.get(message.requestId());
+            try {
+                if (chunkListener != null) chunkListener.accept(message);
+            } catch (RuntimeException ignored) {
+                // A caller callback must not stop protocol draining for pooled runtimes.
+            }
         } else if (PipelineRuntimeProtocol.PROGRESS.equals(message.type())) {
             Consumer<Message> requestListener = message.requestId() == null
                     ? null : progressListeners.get(message.requestId());
@@ -428,6 +562,7 @@ public final class PipelineRuntimeSession implements AutoCloseable {
         pending.values().forEach(future -> future.completeExceptionally(error));
         pending.clear();
         progressListeners.clear();
+        streamListeners.clear();
     }
 
     private RuntimeFailure runtimeFailure(Message message) {

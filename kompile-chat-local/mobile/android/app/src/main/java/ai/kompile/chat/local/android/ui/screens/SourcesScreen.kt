@@ -180,6 +180,13 @@ private fun SourcesTab(
             }
         }
 
+        item {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = { harnessVm.runSourceAction("discover") }) { Text("Discover Backends") }
+                OutlinedButton(onClick = { harnessVm.runSourceAction("auto_attach") }) { Text("Auto-Attach") }
+            }
+        }
+
         items(sources, key = { it.name }) { s ->
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -189,7 +196,10 @@ private fun SourcesTab(
                     Text("${s.name} (${s.type} • ${s.mode})", style = MaterialTheme.typography.titleSmall)
                     Text("Ref: ${s.ref}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(onClick = { harnessVm.runSourceAction("test", mapOf("source" to s.name)) }) { Text("Test") }
+                        OutlinedButton(onClick = { harnessVm.runSourceAction("items", mapOf("source" to s.name, "component" to "memories")) }) { Text("Browse") }
                         OutlinedButton(onClick = { harnessVm.pullFromSource(s.name, "memories") }) { Text("Pull Memories") }
+                        OutlinedButton(onClick = { harnessVm.runSourceAction("push", mapOf("source" to s.name, "component" to "memories")) }) { Text("Push") }
                         OutlinedButton(onClick = { harnessVm.pullFromSource(s.name, "skills") }) { Text("Pull Skills") }
                         OutlinedButton(onClick = { harnessVm.pullFromSource(s.name, "roles") }) { Text("Pull Roles") }
                         TextButton(onClick = { harnessVm.removeSource(s.name) }) { Text("Remove") }
@@ -260,7 +270,10 @@ private fun BlobStoresTab(
                         Text("${s.name} (${s.provider})", style = MaterialTheme.typography.titleSmall)
                         Text(s.endpoint.ifBlank { s.localPath }, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                     }
-                    TextButton(onClick = { harnessVm.removeBlobStore(s.name) }) { Text("Remove") }
+                    Row {
+                        TextButton(onClick = { harnessVm.testBlobStore(s.name) }) { Text("Test") }
+                        TextButton(onClick = { harnessVm.removeBlobStore(s.name) }) { Text("Remove") }
+                    }
                 }
             }
         }

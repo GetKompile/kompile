@@ -32,18 +32,23 @@ import org.springframework.http.ResponseEntity;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * Native-image-safe HTTP adapter for the four serving-subprocess endpoints.
@@ -67,8 +72,12 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
     private static final String STATUS_PATH = "/api/llm/status";
     private static final String GENERATE_PATH = "/api/llm/generate";
     private static final String CHAT_PATH = "/api/llm/chat";
+    private static final String CHAT_STREAM_PATH = "/api/llm/chat/stream";
+    private static final String CANCEL_PATH = "/api/llm/cancel";
+    private static final String ADAPTERS_PATH = "/api/llm/adapters";
     private static final String UNLOAD_PATH = "/api/llm/unload";
     private static final String HEALTH_PATH = "/health";
+    private static final String METRICS_PATH = "/metrics";
     private static final Set<String> HOP_BY_HOP_HEADERS = Set.of(
             "connection", "content-length", "keep-alive", "proxy-authenticate",
             "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade");
@@ -107,6 +116,37 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
             @Override
             public ResponseEntity<Map<String, Object>> chat(Map<String, Object> request) {
                 return generateController.chat(request);
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> chatStream(
+                    Map<String, Object> request, Consumer<String> deltaCallback) {
+                return generateController.chatStream(request, deltaCallback);
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> cancel() {
+                return generateController.cancel();
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> cancel(String requestId) {
+                return generateController.cancel(requestId);
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> listAdapters() {
+                return generateController.listAdapters();
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> loadAdapter(Map<String, Object> request) {
+                return generateController.loadAdapter(request);
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> deleteAdapter(String adapterId) {
+                return generateController.deleteAdapter(adapterId);
             }
 
             @Override
@@ -174,11 +214,22 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         httpServer.createContext(CHAT_PATH, exchange -> adapter.handle(
                 exchange, CHAT_PATH, "POST", Operation.CHAT, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
+        httpServer.createContext(CHAT_STREAM_PATH, exchange -> adapter.handle(
+                exchange, CHAT_STREAM_PATH, "POST", Operation.CHAT_STREAM, objectMapper, api,
+                maxRequestBytes, maxResponseBytes));
+        httpServer.createContext(CANCEL_PATH, exchange -> adapter.handle(
+                exchange, CANCEL_PATH, "POST", Operation.CANCEL, objectMapper, api,
+                maxRequestBytes, maxResponseBytes));
+        httpServer.createContext(ADAPTERS_PATH, exchange -> adapter.handleAdapters(
+                exchange, objectMapper, api, maxRequestBytes, maxResponseBytes));
         httpServer.createContext(UNLOAD_PATH, exchange -> adapter.handle(
                 exchange, UNLOAD_PATH, "POST", Operation.UNLOAD, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
         httpServer.createContext(HEALTH_PATH, exchange -> adapter.handle(
                 exchange, HEALTH_PATH, "GET", Operation.HEALTH, objectMapper, api,
+                maxRequestBytes, maxResponseBytes));
+        httpServer.createContext(METRICS_PATH, exchange -> adapter.handle(
+                exchange, METRICS_PATH, "GET", Operation.METRICS, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
         httpServer.setExecutor(httpExecutor);
         httpServer.start();
@@ -188,6 +239,57 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
 
     int port() {
         return server.getAddress().getPort();
+    }
+
+    private void handleAdapters(
+            HttpExchange exchange,
+            ObjectMapper objectMapper,
+            Api api,
+            long maxRequestBytes,
+            long maxResponseBytes) {
+        try {
+            String path = exchange.getRequestURI().getPath();
+            String method = exchange.getRequestMethod();
+            if ("OPTIONS".equalsIgnoreCase(method)) {
+                exchange.getResponseHeaders().set("Allow", "GET, POST, DELETE, OPTIONS");
+                exchange.sendResponseHeaders(204, -1);
+                return;
+            }
+            ResponseEntity<Map<String, Object>> response;
+            if ("GET".equalsIgnoreCase(method) && ADAPTERS_PATH.equals(path)) {
+                response = api.listAdapters();
+            } else if ("POST".equalsIgnoreCase(method) && ADAPTERS_PATH.equals(path)) {
+                if (!hasJsonContentType(exchange)) {
+                    sendJson(exchange, 415, Map.of("error", "Content-Type must be application/json"),
+                            objectMapper, maxResponseBytes);
+                    return;
+                }
+                Map<String, Object> body = readMapRequest(exchange, objectMapper, maxRequestBytes);
+                response = api.loadAdapter(body);
+            } else if ("DELETE".equalsIgnoreCase(method) && path.startsWith(ADAPTERS_PATH + "/")) {
+                String adapterId = path.substring((ADAPTERS_PATH + "/").length());
+                if (adapterId.isBlank() || adapterId.contains("/")) {
+                    sendJson(exchange, 404, Map.of("error", "not found"), objectMapper, maxResponseBytes);
+                    return;
+                }
+                response = api.deleteAdapter(adapterId);
+            } else {
+                exchange.getResponseHeaders().set("Allow", "GET, POST, DELETE, OPTIONS");
+                sendJson(exchange, 405, Map.of("error", "method not allowed"), objectMapper, maxResponseBytes);
+                return;
+            }
+            int status = response != null ? response.getStatusCode().value() : 500;
+            Map<String, Object> payload = response != null && response.getBody() != null
+                    ? response.getBody()
+                    : Map.of("success", false, "error", "empty response");
+            sendJson(exchange, status, payload, objectMapper, maxResponseBytes);
+        } catch (Throwable failure) {
+            logger.warn("Serving subprocess /api/llm/adapters failed: {}", failure.getMessage());
+            sendJsonQuietly(exchange, 500, Map.of("success", false, "error", String.valueOf(failure.getMessage())),
+                    objectMapper, maxResponseBytes);
+        } finally {
+            exchange.close();
+        }
     }
 
     private void handle(
@@ -220,13 +322,34 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
                 return;
             }
 
+            if (operation == Operation.CHAT_STREAM) {
+                Map<String, Object> request = readMapRequest(exchange, objectMapper, maxRequestBytes);
+                handleChatStream(exchange, request, objectMapper, api);
+                return;
+            }
+            if (operation == Operation.METRICS) {
+                String metricsText = api.metrics();
+                byte[] bytes = (metricsText == null ? "" : metricsText).getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+                exchange.sendResponseHeaders(200, bytes.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(bytes);
+                }
+                return;
+            }
+
             ResponseEntity<Map<String, Object>> response = switch (operation) {
                 case LOAD -> api.load(readLoadRequest(exchange, objectMapper, maxRequestBytes));
                 case STATUS -> api.status();
                 case GENERATE -> api.generate(readMapRequest(exchange, objectMapper, maxRequestBytes));
                 case CHAT -> api.chat(readMapRequest(exchange, objectMapper, maxRequestBytes));
+                case CANCEL -> {
+                    String cancelReqId = extractQueryParam(exchange.getRequestURI().getRawQuery(), "requestId");
+                    yield cancelReqId != null ? api.cancel(cancelReqId) : api.cancel();
+                }
                 case UNLOAD -> api.unload();
                 case HEALTH -> api.health();
+                case CHAT_STREAM, METRICS -> throw new AssertionError("handled above");
             };
             Map<String, Object> body = response.getBody() != null ? response.getBody() : Map.of();
             copyResponseHeaders(exchange, response);
@@ -244,6 +367,65 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
                     objectMapper, maxResponseBytes);
         } finally {
             exchange.close();
+        }
+    }
+
+    private static void handleChatStream(
+            HttpExchange exchange,
+            Map<String, Object> request,
+            ObjectMapper objectMapper,
+            Api api) throws IOException {
+        exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+        exchange.getResponseHeaders().set("Cache-Control", "no-cache");
+        exchange.getResponseHeaders().set("X-Accel-Buffering", "no");
+        exchange.sendResponseHeaders(200, 0);
+
+        AtomicBoolean clientDisconnected = new AtomicBoolean(false);
+        Map<String, Object> streamRequest = new LinkedHashMap<>(request);
+        Object existingReqId = streamRequest.get("requestId");
+        String streamRequestId = existingReqId != null && !String.valueOf(existingReqId).isBlank()
+                ? String.valueOf(existingReqId).trim()
+                : "sse-" + UUID.randomUUID();
+        streamRequest.put("requestId", streamRequestId);
+        try (OutputStream output = exchange.getResponseBody()) {
+            ResponseEntity<Map<String, Object>> finalResponse = api.chatStream(streamRequest, delta -> {
+                if (delta == null || delta.isEmpty() || clientDisconnected.get()) {
+                    return;
+                }
+                try {
+                    String payload = "event: delta\ndata: "
+                            + objectMapper.writeValueAsString(Map.of("text", delta)) + "\n\n";
+                    output.write(payload.getBytes(StandardCharsets.UTF_8));
+                    output.flush();
+                } catch (IOException disconnected) {
+                    if (clientDisconnected.compareAndSet(false, true)) {
+                        logger.debug("SSE client disconnected during chat stream {}; cancelling stream",
+                                streamRequestId);
+                        try {
+                            api.cancel(streamRequestId);
+                        } catch (Exception ignored) {
+                            // Best-effort cancellation on disconnect.
+                        }
+                    }
+                }
+            });
+            if (!clientDisconnected.get()) {
+                Map<String, Object> body = finalResponse != null && finalResponse.getBody() != null
+                        ? finalResponse.getBody() : Map.of();
+                String doneEvent = "event: done\ndata: "
+                        + objectMapper.writeValueAsString(body) + "\n\n";
+                output.write(doneEvent.getBytes(StandardCharsets.UTF_8));
+                output.flush();
+            }
+        } catch (IOException disconnected) {
+            if (clientDisconnected.compareAndSet(false, true)) {
+                try {
+                    api.cancel(streamRequestId);
+                } catch (Exception ignored) {
+                    // Best-effort cancellation on disconnect.
+                }
+            }
+            logger.debug("SSE response stream closed by client for {}: {}", streamRequestId, disconnected.getMessage());
         }
     }
 
@@ -480,6 +662,20 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         }
     }
 
+    private static String extractQueryParam(String rawQuery, String paramName) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return null;
+        }
+        for (String pair : rawQuery.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && paramName.equals(pair.substring(0, eq))) {
+                String val = pair.substring(eq + 1).trim();
+                return val.isEmpty() ? null : val;
+            }
+        }
+        return null;
+    }
+
     interface Api {
         ResponseEntity<Map<String, Object>> load(LoadRequest request);
 
@@ -489,10 +685,49 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
 
         ResponseEntity<Map<String, Object>> chat(Map<String, Object> request);
 
+        default ResponseEntity<Map<String, Object>> chatStream(
+                Map<String, Object> request, Consumer<String> deltaCallback) {
+            ResponseEntity<Map<String, Object>> resp = chat(request);
+            if (deltaCallback != null && resp != null && resp.getBody() != null) {
+                Object content = resp.getBody().get("content");
+                Object rawText = resp.getBody().get("rawText");
+                String text = content instanceof String s && !s.isEmpty()
+                        ? s : (rawText instanceof String r ? r : "");
+                if (!text.isEmpty()) {
+                    deltaCallback.accept(text);
+                }
+            }
+            return resp;
+        }
+
+        default ResponseEntity<Map<String, Object>> cancel() {
+            return ResponseEntity.ok(Map.of("success", true, "cancelled", false));
+        }
+
+        default ResponseEntity<Map<String, Object>> cancel(String requestId) {
+            return cancel();
+        }
+
+        default ResponseEntity<Map<String, Object>> listAdapters() {
+            return ResponseEntity.ok(Map.of("success", true, "count", 0, "adapters", List.of()));
+        }
+
+        default ResponseEntity<Map<String, Object>> loadAdapter(Map<String, Object> request) {
+            return ResponseEntity.status(501).body(Map.of("success", false, "error", "adapters unsupported"));
+        }
+
+        default ResponseEntity<Map<String, Object>> deleteAdapter(String adapterId) {
+            return ResponseEntity.ok(Map.of("success", true, "adapterId", adapterId == null ? "" : adapterId, "removed", false));
+        }
+
         ResponseEntity<Map<String, Object>> unload();
 
         default ResponseEntity<Map<String, Object>> health() {
             return ResponseEntity.ok(Map.of("status", "ok"));
+        }
+
+        default String metrics() {
+            return "";
         }
     }
 
@@ -501,8 +736,11 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         STATUS(false),
         GENERATE(true),
         CHAT(true),
+        CHAT_STREAM(true),
+        CANCEL(false),
         UNLOAD(false),
-        HEALTH(false);
+        HEALTH(false),
+        METRICS(false);
 
         private final boolean requiresJsonBody;
 

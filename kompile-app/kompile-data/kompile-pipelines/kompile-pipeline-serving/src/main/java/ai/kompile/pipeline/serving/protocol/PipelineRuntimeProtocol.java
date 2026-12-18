@@ -27,7 +27,9 @@ public final class PipelineRuntimeProtocol {
     public static final String LOAD_PIPELINE = "LOAD_PIPELINE";
     public static final String LOADED = "LOADED";
     public static final String EXECUTE = "EXECUTE";
+    public static final String EXECUTE_BATCH = "EXECUTE_BATCH";
     public static final String PROGRESS = "PROGRESS";
+    public static final String STREAM_CHUNK = "STREAM_CHUNK";
     public static final String RESULT = "RESULT";
     public static final String ERROR = "ERROR";
     public static final String CANCEL = "CANCEL";

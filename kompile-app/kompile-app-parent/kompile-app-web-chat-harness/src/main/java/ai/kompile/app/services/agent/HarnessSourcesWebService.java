@@ -25,6 +25,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -35,12 +36,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -78,7 +82,9 @@ public class HarnessSourcesWebService {
             "agent-cli", "app-cli", "model-cli", "component-cli", "remote-cli",
             "chat", "chat-harness", "serving", "runtime", "harness", "cli-all", "all");
     private static final int DEFAULT_TIMEOUT_SECONDS = 30;
-    private static final int ARTIFACT_TRANSFER_TIMEOUT_SECONDS = 600;
+    /** {@code <= 0} disables wall-clock killing for long-running model downloads, starts, and artifact transfers. */
+    private static final int NO_TIMEOUT_SECONDS = 0;
+    private static final long COMPLETED_DOWNLOAD_RETENTION_MS = 15 * 60_000L;
     private static final long READ_CACHE_TTL_MS = 8_000L;
     private static final int MAX_READ_CACHE_ENTRIES = 64;
     private static final Set<String> WORKER_ELIGIBLE_ROOTS = Set.of("sources", "explain", "peer");
@@ -96,15 +102,22 @@ public class HarnessSourcesWebService {
         Process start(List<String> cliArgs, Path logFile) throws IOException;
     }
 
+    @FunctionalInterface
+    public interface StreamingLauncher {
+        Process start(List<String> cliArgs) throws IOException;
+    }
+
     public record CommandOutcome(int exitCode, String stdout, String stderr) { }
 
     private final CommandRunner runner;
     private final DetachedLauncher detachedLauncher;
+    private volatile StreamingLauncher streamingLauncher = HarnessSourcesWebService::launchStreamingViaResolvedLauncher;
     private final Path kompileHome;
     private final boolean enableReadCache;
     private final boolean useWarmWorker;
     private final Map<String, CachedNode> readCache = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<ObjectNode>> inFlightReads = new ConcurrentHashMap<>();
+    private final Map<String, LocalModelDownloadJob> downloadJobs = new ConcurrentHashMap<>();
     private final AtomicReference<Process> managedListenerProcess = new AtomicReference<>();
     private final AtomicReference<Thread> listenerShutdownHook = new AtomicReference<>();
     @Autowired(required = false) private HarnessAuthWebService authWorker;
@@ -134,6 +147,12 @@ public class HarnessSourcesWebService {
 
     void setAuthWorker(HarnessAuthWebService authWorker) {
         this.authWorker = authWorker;
+    }
+
+    public void setStreamingLauncher(StreamingLauncher streamingLauncher) {
+        this.streamingLauncher = streamingLauncher != null
+                ? streamingLauncher
+                : HarnessSourcesWebService::launchStreamingViaResolvedLauncher;
     }
 
     @FunctionalInterface
@@ -476,7 +495,7 @@ public class HarnessSourcesWebService {
             args.add("--yes");
         }
         args.add("--json");
-        return runJson(args, apply ? ARTIFACT_TRANSFER_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
+        return runJson(args, apply ? NO_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
     }
 
     public ObjectNode listPeers() throws IOException {
@@ -572,7 +591,25 @@ public class HarnessSourcesWebService {
         return runJson(args);
     }
 
+    public ObjectNode inspectHuggingFaceModel(String repository, String revision) throws IOException {
+        String repo = cleanValue(repository, "repository");
+        if (!repo.matches("[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")) {
+            throw new IllegalArgumentException("repository must be a HuggingFace owner/model id");
+        }
+        List<String> args = new ArrayList<>(List.of("local-models", "inspect", repo));
+        if (revision != null && !revision.isBlank()) {
+            args.add("--revision");
+            args.add(cleanValue(revision, "revision"));
+        }
+        args.add("--json");
+        return runJson(args);
+    }
+
     public ObjectNode downloadLocalModel(String repository, String revision) throws IOException {
+        return downloadLocalModel(repository, revision, null);
+    }
+
+    public ObjectNode downloadLocalModel(String repository, String revision, String quant) throws IOException {
         String repo = cleanValue(repository, "repository");
         if (!repo.matches("[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")) {
             throw new IllegalArgumentException("repository must be a HuggingFace owner/model id");
@@ -582,8 +619,477 @@ public class HarnessSourcesWebService {
             args.add("--revision");
             args.add(cleanValue(revision, "revision"));
         }
+        if (quant != null && !quant.isBlank()) {
+            args.add("--quant");
+            args.add(cleanValue(quant, "quant"));
+        }
         args.add("--json");
-        return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+        return runJson(args, NO_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * Starts an asynchronous HuggingFace model download tracked with real-time byte-level progress.
+     * If the same repository is already actively downloading, returns the existing active job snapshot.
+     */
+    public ObjectNode startLocalModelDownload(String repository, String revision) throws IOException {
+        return startLocalModelDownload(repository, revision, null);
+    }
+
+    public ObjectNode startLocalModelDownload(String repository, String revision, String quant) throws IOException {
+        String repo = cleanValue(repository, "repository");
+        if (!repo.matches("[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")) {
+            throw new IllegalArgumentException("repository must be a HuggingFace owner/model id");
+        }
+        String cleanRev = (revision != null && !revision.isBlank()) ? cleanValue(revision, "revision") : null;
+        String cleanQuant = (quant != null && !quant.isBlank()) ? cleanValue(quant, "quant") : null;
+        pruneExpiredDownloadJobs();
+
+        for (LocalModelDownloadJob existing : downloadJobs.values()) {
+            if (existing.isActive() && existing.repository.equalsIgnoreCase(repo)) {
+                ObjectNode snap = existing.toSnapshot();
+                snap.put("alreadyRunning", true);
+                return snap;
+            }
+        }
+
+        String jobId = "dl-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        LocalModelDownloadJob job = new LocalModelDownloadJob(jobId, repo, cleanRev, cleanQuant);
+        downloadJobs.put(jobId, job);
+
+        List<String> args = new ArrayList<>(List.of("local-models", "download", repo));
+        if (cleanRev != null) {
+            args.add("--revision");
+            args.add(cleanRev);
+        }
+        if (cleanQuant != null) {
+            args.add("--quant");
+            args.add(cleanQuant);
+        }
+        args.add("--progress-jsonl");
+        args.add("--json");
+
+        Thread worker = new Thread(() -> runStreamingDownloadJob(job, scoped(args)),
+                "kompile-web-hf-download-" + jobId);
+        worker.setDaemon(true);
+        worker.start();
+        return job.toSnapshot();
+    }
+
+    /** Lists active and recently completed/failed HuggingFace model download jobs (newest first, active first). */
+    public ObjectNode listLocalModelDownloads() {
+        pruneExpiredDownloadJobs();
+        List<LocalModelDownloadJob> ordered = new ArrayList<>(downloadJobs.values());
+        ordered.sort(Comparator
+                .comparing((LocalModelDownloadJob j) -> !j.isActive())
+                .thenComparing(Comparator.comparingLong((LocalModelDownloadJob j) -> j.startedAtMs).reversed()));
+        ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("count", ordered.size());
+        ArrayNode arr = out.putArray("downloads");
+        for (LocalModelDownloadJob job : ordered) {
+            arr.add(job.toSnapshot());
+        }
+        return out;
+    }
+
+    /** Returns the latest snapshot for a single download job, or null if not found. */
+    public ObjectNode getLocalModelDownload(String jobId) {
+        String cleanId = cleanValue(jobId, "jobId");
+        LocalModelDownloadJob job = downloadJobs.get(cleanId);
+        return job == null ? null : job.toSnapshot();
+    }
+
+    /** Attaches an SSE stream to a download job, immediately emitting the current state and subsequent updates. */
+    public void streamLocalModelDownload(String jobId, SseEmitter emitter) {
+        String cleanId = cleanValue(jobId, "jobId");
+        LocalModelDownloadJob job = downloadJobs.get(cleanId);
+        if (job == null) {
+            try {
+                ObjectNode err = MAPPER.createObjectNode()
+                        .put("ok", false)
+                        .put("jobId", cleanId)
+                        .put("status", "not_found")
+                        .put("error", "Download job not found: " + cleanId);
+                emitter.send(SseEmitter.event().name("error").data(err));
+            } catch (IOException ignored) {
+                // Client disconnected.
+            } finally {
+                emitter.complete();
+            }
+            return;
+        }
+        emitter.onCompletion(() -> job.emitters.remove(emitter));
+        emitter.onTimeout(() -> {
+            job.emitters.remove(emitter);
+            emitter.complete();
+        });
+        emitter.onError(ex -> job.emitters.remove(emitter));
+
+        job.emitters.add(emitter);
+        try {
+            emitter.send(SseEmitter.event().name(job.sseEventName()).data(job.toSnapshot()));
+            if (!job.isActive()) {
+                job.emitters.remove(emitter);
+                emitter.complete();
+            }
+        } catch (IOException ignored) {
+            job.emitters.remove(emitter);
+            emitter.complete();
+        }
+    }
+
+    /** Cancels an active HuggingFace download job and terminates its CLI subprocess tree. */
+    public ObjectNode cancelLocalModelDownload(String jobId) {
+        String cleanId = cleanValue(jobId, "jobId");
+        LocalModelDownloadJob job = downloadJobs.get(cleanId);
+        if (job == null) {
+            throw new IllegalArgumentException("Download job not found: " + cleanId);
+        }
+        if (job.isActive()) {
+            job.markCancelled();
+            Process proc = job.process.getAndSet(null);
+            if (proc != null) {
+                terminateProcessTree(proc);
+            }
+            job.broadcast();
+        }
+        return job.toSnapshot();
+    }
+
+    private void runStreamingDownloadJob(LocalModelDownloadJob job, List<String> cliArgs) {
+        Process proc = null;
+        StringBuilder stderrBuf = new StringBuilder();
+        StringBuilder rawStdoutBuf = new StringBuilder();
+        try {
+            proc = streamingLauncher.start(cliArgs);
+            job.process.set(proc);
+            if ("cancelled".equals(job.status)) {
+                terminateProcessTree(proc);
+                return;
+            }
+            Thread tErr = readStream(proc.getErrorStream(), stderrBuf);
+            boolean sawComplete = false;
+            String errorText = null;
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (rawStdoutBuf.length() < 64 * 1024) {
+                        if (!rawStdoutBuf.isEmpty()) rawStdoutBuf.append('\n');
+                        rawStdoutBuf.append(line);
+                    }
+                    String trimmed = line.trim();
+                    if (!trimmed.startsWith("{")) {
+                        continue;
+                    }
+                    try {
+                        JsonNode node = MAPPER.readTree(trimmed);
+                        if (!(node instanceof ObjectNode obj)) {
+                            continue;
+                        }
+                        String type = obj.path("type").asText("");
+                        if ("progress".equals(type)) {
+                            job.applyProgressEvent(obj);
+                            job.broadcast();
+                        } else if ("complete".equals(type)
+                                || (type.isEmpty() && obj.path("ok").asBoolean(false) && obj.has("repository"))) {
+                            sawComplete = true;
+                            job.applyCompletionEvent(obj);
+                        } else if ("error".equals(type)
+                                || (type.isEmpty() && obj.has("ok") && !obj.path("ok").asBoolean(true))) {
+                            String msg = obj.path("error").asText(obj.path("message").asText(""));
+                            if (!msg.isBlank()) {
+                                errorText = msg;
+                            }
+                        }
+                    } catch (IOException ignored) {
+                        // Ignore non-JSON log noise on stdout.
+                    }
+                }
+            }
+            proc.waitFor();
+            tErr.join(2000);
+            if ("cancelled".equals(job.status)) {
+                return;
+            }
+            int exitCode = proc.exitValue();
+            if (exitCode == 0 && (sawComplete || errorText == null)) {
+                readCache.clear();
+                job.markCompleted();
+                job.broadcast();
+            } else {
+                String msg = (errorText != null && !errorText.isBlank())
+                        ? errorText
+                        : summarizeCliError(stderrBuf.toString(), rawStdoutBuf.toString(), exitCode);
+                job.markFailed(msg);
+                job.broadcast();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (proc != null) terminateProcessTree(proc);
+            if (!"cancelled".equals(job.status)) {
+                job.markFailed("Download interrupted");
+                job.broadcast();
+            }
+        } catch (IOException | RuntimeException e) {
+            if (proc != null) terminateProcessTree(proc);
+            if (!"cancelled".equals(job.status)) {
+                job.markFailed(e.getMessage() != null ? e.getMessage() : e.toString());
+                job.broadcast();
+            }
+        } finally {
+            job.process.set(null);
+        }
+    }
+
+    private void pruneExpiredDownloadJobs() {
+        long cutoff = System.currentTimeMillis() - COMPLETED_DOWNLOAD_RETENTION_MS;
+        downloadJobs.entrySet().removeIf(entry -> {
+            LocalModelDownloadJob j = entry.getValue();
+            return !j.isActive() && j.completedAtMs > 0L && j.completedAtMs < cutoff;
+        });
+    }
+
+    private static final class LocalModelDownloadJob {
+        final String jobId;
+        final String repository;
+        final String revision;
+        final String quantization;
+        final long startedAtMs;
+        volatile String status = "resolving";
+        volatile String phase = "resolving";
+        volatile String fileName;
+        volatile long bytesDownloaded = 0L;
+        volatile long totalBytes = -1L;
+        volatile long fileBytesDownloaded = 0L;
+        volatile long fileTotalBytes = -1L;
+        volatile int fileIndex = 0;
+        volatile int totalFiles = 0;
+        volatile Double percent;
+        volatile Long bytesPerSecond;
+        volatile String message;
+        volatile String error;
+        volatile String directory;
+        volatile long sizeBytes = 0L;
+        volatile long updatedAtMs;
+        volatile long completedAtMs = 0L;
+        final AtomicReference<Process> process = new AtomicReference<>();
+        final CopyOnWriteArrayList<SseEmitter> emitters = new CopyOnWriteArrayList<>();
+
+        LocalModelDownloadJob(String jobId, String repository, String revision, String quantization) {
+            this.jobId = jobId;
+            this.repository = repository;
+            this.revision = revision;
+            this.quantization = quantization;
+            this.startedAtMs = System.currentTimeMillis();
+            this.updatedAtMs = this.startedAtMs;
+            this.message = "Starting download for " + repository
+                    + (quantization != null && !quantization.isBlank() ? " (" + quantization + ")" : "") + "…";
+        }
+
+        boolean isActive() {
+            String s = status;
+            return "queued".equals(s) || "resolving".equals(s) || "downloading".equals(s);
+        }
+
+        String sseEventName() {
+            return switch (status) {
+                case "completed" -> "complete";
+                case "failed" -> "error";
+                case "cancelled" -> "cancelled";
+                default -> "progress";
+            };
+        }
+
+        void applyProgressEvent(ObjectNode obj) {
+            if (!isActive()) return;
+            String p = obj.path("phase").asText("downloading");
+            this.phase = p;
+            this.status = "resolving".equals(p) ? "resolving" : "downloading";
+            if (obj.hasNonNull("fileName")) {
+                this.fileName = obj.path("fileName").asText("");
+            }
+            if (obj.hasNonNull("bytesDownloaded")) {
+                this.bytesDownloaded = Math.max(0L, obj.path("bytesDownloaded").asLong(this.bytesDownloaded));
+            }
+            if (obj.hasNonNull("totalBytes") && obj.path("totalBytes").asLong(-1L) > 0L) {
+                long incomingTotal = obj.path("totalBytes").asLong();
+                this.totalBytes = incomingTotal >= this.bytesDownloaded ? incomingTotal : -1L;
+            } else {
+                // Never retain a stale totalBytes from an earlier probing/sidecar file (e.g. tokenizer.json).
+                this.totalBytes = -1L;
+            }
+            if (obj.hasNonNull("fileBytesDownloaded")) {
+                this.fileBytesDownloaded = Math.max(0L, obj.path("fileBytesDownloaded").asLong(this.fileBytesDownloaded));
+            }
+            if (obj.hasNonNull("fileTotalBytes") && obj.path("fileTotalBytes").asLong(-1L) > 0L) {
+                this.fileTotalBytes = obj.path("fileTotalBytes").asLong();
+            } else if (obj.has("fileName") && !obj.hasNonNull("fileTotalBytes")) {
+                this.fileTotalBytes = -1L;
+            }
+            if (obj.hasNonNull("fileIndex") && obj.path("fileIndex").asInt(0) > 0) {
+                this.fileIndex = obj.path("fileIndex").asInt();
+            } else if ("resolving".equals(p)) {
+                this.fileIndex = 0;
+            }
+            if (obj.hasNonNull("totalFiles") && obj.path("totalFiles").asInt(0) > 0) {
+                this.totalFiles = obj.path("totalFiles").asInt();
+            } else if ("resolving".equals(p)) {
+                this.totalFiles = 0;
+            }
+            double maxActivePct = (this.totalFiles > 1 && this.fileIndex > 0 && this.fileIndex < this.totalFiles)
+                    ? 99.9 : 100.0;
+            if (obj.hasNonNull("percent") && obj.path("percent").isNumber()) {
+                double pct = obj.path("percent").asDouble();
+                this.percent = Math.min(maxActivePct, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
+            } else if (this.totalBytes > 0L && this.bytesDownloaded <= this.totalBytes) {
+                double pct = (this.bytesDownloaded * 100.0) / this.totalBytes;
+                this.percent = Math.min(maxActivePct, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
+            } else if (this.totalFiles > 1 && this.fileIndex > 0) {
+                double shardFrac = (this.fileTotalBytes > 0L && this.fileBytesDownloaded >= 0L)
+                        ? Math.min(1.0, Math.max(0.0, (double) this.fileBytesDownloaded / this.fileTotalBytes))
+                        : 0.0;
+                double pct = ((Math.max(0, this.fileIndex - 1) + shardFrac) * 100.0) / this.totalFiles;
+                this.percent = Math.min(maxActivePct, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
+            } else if (this.fileTotalBytes > 0L && this.totalFiles <= 1
+                    && this.fileBytesDownloaded >= 0L && this.fileBytesDownloaded <= this.fileTotalBytes) {
+                double pct = (this.fileBytesDownloaded * 100.0) / this.fileTotalBytes;
+                this.percent = Math.min(maxActivePct, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
+            } else {
+                this.percent = null;
+            }
+            if (obj.hasNonNull("bytesPerSecond") && obj.path("bytesPerSecond").asLong(0L) > 0L) {
+                this.bytesPerSecond = obj.path("bytesPerSecond").asLong();
+            }
+            if (obj.hasNonNull("message")) {
+                this.message = obj.path("message").asText(this.message);
+            }
+            this.updatedAtMs = System.currentTimeMillis();
+        }
+
+        void applyCompletionEvent(ObjectNode obj) {
+            if (obj.hasNonNull("directory")) {
+                this.directory = obj.path("directory").asText("");
+            }
+            if (obj.hasNonNull("sizeBytes")) {
+                this.sizeBytes = Math.max(0L, obj.path("sizeBytes").asLong(0L));
+            }
+            if (obj.hasNonNull("message")) {
+                this.message = obj.path("message").asText(this.message);
+            }
+            this.updatedAtMs = System.currentTimeMillis();
+        }
+
+        void markCompleted() {
+            this.status = "completed";
+            this.phase = "completed";
+            if (this.sizeBytes > 0L) {
+                if (this.bytesDownloaded <= 0L) {
+                    this.bytesDownloaded = this.sizeBytes;
+                }
+                if (this.totalBytes <= 0L) {
+                    this.totalBytes = this.sizeBytes;
+                }
+            } else if (this.bytesDownloaded > 0L && this.totalBytes <= 0L) {
+                this.totalBytes = this.bytesDownloaded;
+            }
+            this.percent = 100.0;
+            if (this.message == null || this.message.isBlank()) {
+                this.message = "Downloaded " + repository;
+            }
+            this.completedAtMs = System.currentTimeMillis();
+            this.updatedAtMs = this.completedAtMs;
+        }
+
+        void markFailed(String errMsg) {
+            this.status = "failed";
+            this.phase = "failed";
+            this.error = (errMsg != null && !errMsg.isBlank()) ? errMsg : "Download failed";
+            this.message = this.error;
+            this.completedAtMs = System.currentTimeMillis();
+            this.updatedAtMs = this.completedAtMs;
+        }
+
+        void markCancelled() {
+            this.status = "cancelled";
+            this.phase = "cancelled";
+            this.message = "Download cancelled";
+            this.completedAtMs = System.currentTimeMillis();
+            this.updatedAtMs = this.completedAtMs;
+        }
+
+        ObjectNode toSnapshot() {
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("ok", !"failed".equals(status));
+            out.put("jobId", jobId);
+            out.put("repository", repository);
+            if (revision != null && !revision.isBlank()) {
+                out.put("revision", revision);
+            }
+            if (quantization != null && !quantization.isBlank()) {
+                out.put("quantization", quantization);
+            }
+            out.put("status", status);
+            out.put("phase", phase);
+            out.put("active", isActive());
+            if (fileName != null && !fileName.isBlank()) {
+                out.put("fileName", fileName);
+            }
+            out.put("bytesDownloaded", bytesDownloaded);
+            if (totalBytes > 0L) {
+                out.put("totalBytes", totalBytes);
+            }
+            out.put("fileBytesDownloaded", fileBytesDownloaded);
+            if (fileTotalBytes > 0L) {
+                out.put("fileTotalBytes", fileTotalBytes);
+            }
+            if (fileIndex > 0) {
+                out.put("fileIndex", fileIndex);
+            }
+            if (totalFiles > 0) {
+                out.put("totalFiles", totalFiles);
+            }
+            if (percent != null) {
+                out.put("percent", percent);
+            }
+            if (bytesPerSecond != null && bytesPerSecond > 0L) {
+                out.put("bytesPerSecond", bytesPerSecond);
+            }
+            if (message != null && !message.isBlank()) {
+                out.put("message", message);
+            }
+            if (error != null && !error.isBlank()) {
+                out.put("error", error);
+            }
+            if (directory != null && !directory.isBlank()) {
+                out.put("directory", directory);
+            }
+            if (sizeBytes > 0L) {
+                out.put("sizeBytes", sizeBytes);
+            }
+            out.put("startedAtMs", startedAtMs);
+            out.put("updatedAtMs", updatedAtMs);
+            if (completedAtMs > 0L) {
+                out.put("completedAtMs", completedAtMs);
+            }
+            return out;
+        }
+
+        void broadcast() {
+            if (emitters.isEmpty()) return;
+            ObjectNode snap = toSnapshot();
+            String eventName = sseEventName();
+            boolean terminal = !isActive();
+            for (SseEmitter emitter : emitters) {
+                try {
+                    emitter.send(SseEmitter.event().name(eventName).data(snap));
+                    if (terminal) {
+                        emitters.remove(emitter);
+                        emitter.complete();
+                    }
+                } catch (IOException | IllegalStateException ignored) {
+                    emitters.remove(emitter);
+                }
+            }
+        }
     }
 
     public ObjectNode startLocalModel(String modelId, Integer port, boolean viaStaging) throws IOException {
@@ -623,7 +1129,7 @@ public class HarnessSourcesWebService {
             args.add(Integer.toString(prefillChunkSize));
         }
         args.add("--json");
-        return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+        return runJson(args, NO_TIMEOUT_SECONDS);
     }
 
     public ObjectNode getLocalModelRuntimeConfig(String modelId) throws IOException {
@@ -641,6 +1147,71 @@ public class HarnessSourcesWebService {
             String maxKvCacheLength,
             String prefillChunkSize,
             boolean reset) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                null, null, null, null, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth, pagedKvAttention,
+                null, null, null, null, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention,
+            String maxQueueDepth,
+            String enableNgramSpeculation,
+            String enableKvPreemption,
+            String enableKvHostSwap,
+            String enablePersistentPrefixCache) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth, pagedKvAttention,
+                maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
+                enablePersistentPrefixCache, null, null, null, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention,
+            String maxQueueDepth,
+            String enableNgramSpeculation,
+            String enableKvPreemption,
+            String enableKvHostSwap,
+            String enablePersistentPrefixCache,
+            String kvCacheQuantFormat,
+            String activeKvQuantFormat,
+            String enableAsyncDetokenization,
+            String enableRuntimeLoraHooks) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "config"));
         if (modelId != null && !modelId.isBlank()) {
             args.add(cleanValue(modelId, "modelId"));
@@ -660,9 +1231,89 @@ public class HarnessSourcesWebService {
                 args.add("--prefill-chunk");
                 args.add(cleanTokenLimit(prefillChunkSize, "prefillChunkSize"));
             }
+            if (maxStreams != null && !maxStreams.isBlank()) {
+                args.add("--max-streams");
+                args.add(cleanPositiveOrAuto(maxStreams, "maxStreams"));
+            }
+            if (pagedKvBlockSize != null && !pagedKvBlockSize.isBlank()) {
+                args.add("--paged-kv-block-size");
+                args.add(cleanPositiveOrAuto(pagedKvBlockSize, "pagedKvBlockSize"));
+            }
+            if (failClosedMemoryAdmission != null && !failClosedMemoryAdmission.isBlank()) {
+                args.add("--fail-closed-admission");
+                args.add(cleanBooleanOrAuto(failClosedMemoryAdmission, "failClosedMemoryAdmission"));
+            }
+            if (decodePipelineDepth != null && !decodePipelineDepth.isBlank()) {
+                args.add("--decode-pipeline-depth");
+                args.add(cleanPositiveOrAuto(decodePipelineDepth, "decodePipelineDepth"));
+            }
+            if (pagedKvAttention != null && !pagedKvAttention.isBlank()) {
+                args.add("--paged-kv-attention");
+                args.add(cleanBooleanOrAuto(pagedKvAttention, "pagedKvAttention"));
+            }
+            if (maxQueueDepth != null && !maxQueueDepth.isBlank()) {
+                args.add("--max-queue-depth");
+                args.add(cleanTokenLimit(maxQueueDepth, "maxQueueDepth"));
+            }
+            if (enableNgramSpeculation != null && !enableNgramSpeculation.isBlank()) {
+                args.add("--ngram-speculation");
+                args.add(cleanBooleanOrAuto(enableNgramSpeculation, "enableNgramSpeculation"));
+            }
+            if (enableKvPreemption != null && !enableKvPreemption.isBlank()) {
+                args.add("--kv-preemption");
+                args.add(cleanBooleanOrAuto(enableKvPreemption, "enableKvPreemption"));
+            }
+            if (enableKvHostSwap != null && !enableKvHostSwap.isBlank()) {
+                args.add("--kv-host-swap");
+                args.add(cleanBooleanOrAuto(enableKvHostSwap, "enableKvHostSwap"));
+            }
+            if (enablePersistentPrefixCache != null && !enablePersistentPrefixCache.isBlank()) {
+                args.add("--persistent-prefix-cache");
+                args.add(cleanBooleanOrAuto(enablePersistentPrefixCache, "enablePersistentPrefixCache"));
+            }
+            if (kvCacheQuantFormat != null && !kvCacheQuantFormat.isBlank()) {
+                args.add("--kv-cache-quant");
+                args.add(cleanKvQuantFormatOrAuto(kvCacheQuantFormat, "kvCacheQuantFormat"));
+            }
+            if (activeKvQuantFormat != null && !activeKvQuantFormat.isBlank()) {
+                args.add("--active-kv-quant");
+                args.add(cleanKvQuantFormatOrAuto(activeKvQuantFormat, "activeKvQuantFormat"));
+            }
+            if (enableAsyncDetokenization != null && !enableAsyncDetokenization.isBlank()) {
+                args.add("--async-detok");
+                args.add(cleanBooleanOrAuto(enableAsyncDetokenization, "enableAsyncDetokenization"));
+            }
+            if (enableRuntimeLoraHooks != null && !enableRuntimeLoraHooks.isBlank()) {
+                args.add("--runtime-lora-hooks");
+                args.add(cleanBooleanOrAuto(enableRuntimeLoraHooks, "enableRuntimeLoraHooks"));
+            }
         }
         args.add("--json");
         return runJson(args);
+    }
+
+    private static String cleanKvQuantFormatOrAuto(String raw, String field) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!trimmed.matches("(?i)(auto|default|none|off|fp16|bf16|fp32|int8|fp8|int4)")) {
+            throw new IllegalArgumentException(field + " must be 'auto', 'off', INT8, FP8, or INT4");
+        }
+        return trimmed;
+    }
+
+    private static String cleanPositiveOrAuto(String raw, String field) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!trimmed.matches("(?i)(auto|default|[1-9][0-9]{0,5})")) {
+            throw new IllegalArgumentException(field + " must be 'auto' or a positive integer");
+        }
+        return trimmed;
+    }
+
+    private static String cleanBooleanOrAuto(String raw, String field) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (!trimmed.matches("(?i)(auto|default|true|false|on|off|yes|no|0|1)")) {
+            throw new IllegalArgumentException(field + " must be 'auto', true/false, or on/off");
+        }
+        return trimmed;
     }
 
     private static String cleanTokenLimit(String raw, String field) {
@@ -671,6 +1322,39 @@ public class HarnessSourcesWebService {
             throw new IllegalArgumentException(field + " must be 'auto', 0, or a positive token count (e.g. 16384 or 16k)");
         }
         return trimmed;
+    }
+
+    public ObjectNode listLocalModelAdapters(String modelId) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "adapters"));
+        if (modelId != null && !modelId.isBlank()) {
+            args.add(cleanValue(modelId, "modelId"));
+        }
+        args.add("--json");
+        return runJson(args);
+    }
+
+    public ObjectNode loadLocalModelAdapter(String modelId, String adapterId, String path) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "adapters"));
+        if (modelId != null && !modelId.isBlank()) {
+            args.add(cleanValue(modelId, "modelId"));
+        }
+        args.add("--adapter-id");
+        args.add(cleanValue(adapterId, "adapterId"));
+        args.add("--adapter-path");
+        args.add(cleanValue(path, "path"));
+        args.add("--json");
+        return runJson(args);
+    }
+
+    public ObjectNode unloadLocalModelAdapter(String modelId, String adapterId) throws IOException {
+        List<String> args = new ArrayList<>(List.of("local-models", "adapters"));
+        if (modelId != null && !modelId.isBlank()) {
+            args.add(cleanValue(modelId, "modelId"));
+        }
+        args.add("--unload-adapter");
+        args.add(cleanValue(adapterId, "adapterId"));
+        args.add("--json");
+        return runJson(args);
     }
 
     public ObjectNode getLocalModelDiagnostics() throws IOException {
@@ -772,7 +1456,7 @@ public class HarnessSourcesWebService {
             args.add(cleanValue(modelId, "modelId"));
         }
         args.add("--json");
-        return runJson(args, ARTIFACT_TRANSFER_TIMEOUT_SECONDS);
+        return runJson(args, NO_TIMEOUT_SECONDS);
     }
 
     public ObjectNode removeLocalModel(String modelId) throws IOException {
@@ -830,7 +1514,7 @@ public class HarnessSourcesWebService {
             args.add("--apply");
             args.add("--yes");
         }
-        return runJson(args, apply ? ARTIFACT_TRANSFER_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
+        return runJson(args, apply ? NO_TIMEOUT_SECONDS : DEFAULT_TIMEOUT_SECONDS);
     }
 
     public ObjectNode removePeer(String name) throws IOException {
@@ -980,6 +1664,16 @@ public class HarnessSourcesWebService {
      */
     @PreDestroy
     public void shutdownManagedListener() {
+        for (LocalModelDownloadJob job : downloadJobs.values()) {
+            if (job.isActive()) {
+                job.markCancelled();
+                Process dlProc = job.process.getAndSet(null);
+                if (dlProc != null) {
+                    terminateProcessTree(dlProc);
+                }
+                job.broadcast();
+            }
+        }
         Process tracked = managedListenerProcess.getAndSet(null);
         if (tracked != null) {
             terminateProcessTree(tracked);
@@ -1213,7 +1907,8 @@ public class HarnessSourcesWebService {
 
     private ObjectNode runJson(List<String> args, int timeoutSeconds) throws IOException {
         // Any direct non-cached call (add/remove/sync/pull/push/listener control) clears the read cache.
-        ObjectNode out = runJsonInternal(scoped(args), timeoutSeconds, timeoutSeconds <= DEFAULT_TIMEOUT_SECONDS);
+        boolean allowWorker = timeoutSeconds > 0 && timeoutSeconds <= DEFAULT_TIMEOUT_SECONDS;
+        ObjectNode out = runJsonInternal(scoped(args), timeoutSeconds, allowWorker);
         readCache.clear();
         return out;
     }
@@ -1299,9 +1994,13 @@ public class HarnessSourcesWebService {
         Thread tOut = readStream(proc.getInputStream(), out);
         Thread tErr = readStream(proc.getErrorStream(), err);
         try {
-            if (!proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-                proc.destroyForcibly();
-                throw new IOException("Kompile CLI timed out after " + timeoutSeconds + "s");
+            if (timeoutSeconds > 0) {
+                if (!proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly();
+                    throw new IOException("Kompile CLI timed out after " + timeoutSeconds + "s");
+                }
+            } else {
+                proc.waitFor();
             }
             tOut.join(2000);
             tErr.join(2000);
@@ -1328,6 +2027,13 @@ public class HarnessSourcesWebService {
         t.setDaemon(true);
         t.start();
         return t;
+    }
+
+    private static Process launchStreamingViaResolvedLauncher(List<String> cliArgs) throws IOException {
+        List<String> fullCmd = new ArrayList<>(KompileCliHarnessClient.resolveLauncher());
+        fullCmd.addAll(cliArgs);
+        ProcessBuilder pb = new ProcessBuilder(fullCmd);
+        return pb.start();
     }
 
     private static Process launchDetachedViaResolvedLauncher(List<String> cliArgs, Path logFile) throws IOException {

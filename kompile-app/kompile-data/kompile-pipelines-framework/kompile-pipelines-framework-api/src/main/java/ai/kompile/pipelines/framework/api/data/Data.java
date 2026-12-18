@@ -280,6 +280,32 @@ public interface Data extends Configuration {
     Image getImage(String key);
     Image getImage(String key, Image defaultValue);
 
+    default void put(String key, Audio value) {
+        put(key, (Object) value);
+    }
+
+    default Audio getAudio(String key) {
+        return get(key);
+    }
+
+    default Audio getAudio(String key, Audio defaultValue) {
+        Audio value = getAudio(key);
+        return value != null ? value : defaultValue;
+    }
+
+    default void put(String key, Video value) {
+        put(key, (Object) value);
+    }
+
+    default Video getVideo(String key) {
+        return get(key);
+    }
+
+    default Video getVideo(String key, Video defaultValue) {
+        Video value = getVideo(key);
+        return value != null ? value : defaultValue;
+    }
+
     Point getPoint(String key);
     Point getPoint(String key, Point defaultValue);
 

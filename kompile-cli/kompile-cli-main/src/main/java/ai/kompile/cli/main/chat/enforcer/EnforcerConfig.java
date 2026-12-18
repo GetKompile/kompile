@@ -168,6 +168,14 @@ public class EnforcerConfig {
     @JsonProperty
     private String memoryBeforeResponseMode = "smart";
 
+    /**
+     * Block subsequent unrelated operations whenever an edit fails until every failed edit
+     * has been applied cleanly. On by default; projects opt out with
+     * {@code /enforcer failed-edit off} or {@code enforcer_config set field=block_on_failed_edit value=false}.
+     */
+    @JsonProperty
+    private boolean blockOnFailedEdit = true;
+
     // ── Direction monitoring (goal-drift judge) ────────────────────────────
     // Strictly opt-in: directionMonitoring defaults to false and is never enabled
     // implicitly. When enabled, a direction judge watches whether the conversation

@@ -1,48 +1,218 @@
 name: Build kompile-chat-local Android
 
-# Modeled on dl4j android workflows:
-#   .github/workflows/build-deploy-android-arm64.yml
-#   .github/workflows/build-deploy-android-x86_64.yml
+# Builds and tests the kompile-chat-local Android app (Jetpack Compose + embedded
+# Kompile Mobile Harness AOT + SDX accelerator flavors: vulkan, hexagon, tensorG3, tensorG5).
 #
-# Key choices versus dl4j:
-#   - Uses ubuntu-22.04 (LTS, emulator-stable)
-#   - JDK 17 Temurin (NOT GraalVM — GraalVM jlink breaks AGP 8.5 transforms)
-#   - AGP 8.5.2, compileSdk=35, Gradle 8.9
-#   - Emulator: android-35 google_apis x86_64, gpu=host, KVM required
-#   - Maven prereqs installed from kompile parent chain before Gradle build
+# Key design choices:
+#   - Uses JDK 17 Temurin for Android Gradle (NEVER GraalVM — GraalVM jlink breaks AGP 8.5).
+#   - Reuses ./.github/workflows/build-mobile-harness-aot.yml (GraalVM 21 + NDK r28b) when
+#     embedding libkompile_harness_android.so into jniLibs/arm64-v8a.
+#   - Supports real provider AARs via DL4J SDK release manifest (sdxReleaseTag) or direct URL
+#     (sdxAarUrl), and falls back to a clearly-labeled compile/unit-test-only AAR from
+#     DL4J_MAVEN_REPOSITORY_URL on PRs so Kotlin/Compose compilation and unit tests run on every PR.
 
 on:
   push:
     branches: ["main", "feat/**"]
     paths:
-      - "kompile-chat-local/**"
+      - "kompile-chat-local/kompile-chat-local-core/**"
+      - "kompile-chat-local/mobile/android/**"
+      - "kompile-cli/kompile-cli-mobile-aot/**"
       - ".github/workflows/build-kompile-chat-local-android.yml"
   pull_request:
     paths:
-      - "kompile-chat-local/**"
+      - "kompile-chat-local/kompile-chat-local-core/**"
+      - "kompile-chat-local/mobile/android/**"
+      - "kompile-cli/kompile-cli-mobile-aot/**"
+      - ".github/workflows/build-kompile-chat-local-android.yml"
+  workflow_call:
+    inputs:
+      version:
+        description: "Version label (without leading v)"
+        required: false
+        default: "0.1.0-dev"
+        type: string
+      flavors:
+        description: "Comma-separated accelerator flavors (vulkan,hexagon,tensorG3,tensorG5)"
+        required: false
+        default: "vulkan"
+        type: string
+      buildType:
+        description: "Android build type: debug or release"
+        required: false
+        default: "debug"
+        type: string
+      embedMobileHarnessAot:
+        description: "Build and embed arm64-v8a libkompile_harness_android.so via GraalVM AOT"
+        required: false
+        default: true
+        type: boolean
+      embedGraphReasoningAot:
+        description: "Build and embed arm64-v8a libkompile_reasoning_android.so via GraalVM AOT"
+        required: false
+        default: true
+        type: boolean
+      sdxReleaseTag:
+        description: "Optional DL4J SDK GitHub Release tag (e.g. sdk-v1.0.0-M3) for real provider AARs"
+        required: false
+        default: ""
+        type: string
+      sdxAarUrl:
+        description: "Optional direct HTTPS URL to a provider SDX AAR"
+        required: false
+        default: ""
+        type: string
+      sdxAarSha256:
+        description: "Optional expected lowercase SHA-256 of sdxAarUrl"
+        required: false
+        default: ""
+        type: string
+      uploadTestReports:
+        description: "Upload non-release JUnit test report artifacts on success (disable when called from release.yml)"
+        required: false
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
-      runEmulatorTests:
-        description: "Run emulator APK install + smoke test (requires KVM)"
+      version:
+        description: "Version label (without leading v)"
         required: false
-        default: "true"
+        default: "0.1.0-dev"
+        type: string
+      flavors:
+        description: "Comma-separated accelerator flavors (vulkan,hexagon,tensorG3,tensorG5)"
+        required: false
+        default: "vulkan"
+        type: string
+      buildType:
+        description: "Android build type (debug or release)"
+        required: false
+        default: "debug"
+        type: choice
+        options:
+          - debug
+          - release
+      embedMobileHarnessAot:
+        description: "Build and embed arm64-v8a libkompile_harness_android.so via GraalVM AOT"
+        required: false
+        default: true
+        type: boolean
+      embedGraphReasoningAot:
+        description: "Build and embed arm64-v8a libkompile_reasoning_android.so via GraalVM AOT"
+        required: false
+        default: true
+        type: boolean
+      sdxReleaseTag:
+        description: "Optional DL4J SDK GitHub Release tag (e.g. sdk-v1.0.0-M3) for real provider AARs"
+        required: false
+        default: ""
+        type: string
+      sdxAarUrl:
+        description: "Optional direct HTTPS URL to a provider SDX AAR"
+        required: false
+        default: ""
+        type: string
+      sdxAarSha256:
+        description: "Optional expected lowercase SHA-256 of sdxAarUrl"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-kompile-chat-local-android-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow != 'release' }}
+
+env:
+  DL4J_MAVEN_REPOSITORY_URL: ${{ vars.DL4J_MAVEN_REPOSITORY_URL || 'https://central.sonatype.com/repository/maven-snapshots/' }}
+  MAVEN_CENTRAL_MIRROR_URL: https://maven-central.storage-download.googleapis.com/maven2
+  ANDROID_NDK_REVISION: "28.1.13356709"
 
 jobs:
-  build-apk:
-    name: Build debug APK
-    runs-on: ubuntu-22.04
-
+  plan:
+    name: Plan Android build matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      flavors_json: ${{ steps.plan.outputs.flavors_json }}
+      build_type: ${{ steps.plan.outputs.build_type }}
+      embed_aot: ${{ steps.plan.outputs.embed_aot }}
+      embed_graph_aot: ${{ steps.plan.outputs.embed_graph_aot }}
     steps:
-      # ── Checkout ──────────────────────────────────────────────────────────────
-      - uses: actions/checkout@v4
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Compute build parameters
+        id: plan
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version || '0.1.0-dev' }}
+          INPUT_FLAVORS: ${{ inputs.flavors || 'vulkan' }}
+          INPUT_BUILD_TYPE: ${{ inputs.buildType || 'debug' }}
+          INPUT_EMBED_AOT: ${{ inputs.embedMobileHarnessAot }}
+          INPUT_EMBED_GRAPH_AOT: ${{ inputs.embedGraphReasoningAot }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          version = os.environ["INPUT_VERSION"].strip() or "0.1.0-dev"
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version):
+              sys.exit(f"Invalid version: {version}")
+
+          allowed = {"vulkan", "hexagon", "tensorG3", "tensorG5"}
+          flavors = [f.strip() for f in os.environ["INPUT_FLAVORS"].split(",") if f.strip()]
+          if not flavors:
+              flavors = ["vulkan"]
+          for f in flavors:
+              if f not in allowed:
+                  sys.exit(f"Unsupported Android flavor '{f}'. Allowed: {sorted(allowed)}")
+
+          build_type = os.environ["INPUT_BUILD_TYPE"].strip().lower() or "debug"
+          if build_type not in {"debug", "release"}:
+              sys.exit(f"Unsupported buildType '{build_type}'")
+
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          raw_embed = os.environ["INPUT_EMBED_AOT"].strip().lower()
+          raw_embed_graph = os.environ["INPUT_EMBED_GRAPH_AOT"].strip().lower()
+          is_release_push = (event_name == "push" and (ref_name == "refs/heads/main" or ref_name.startswith("refs/tags/")))
+          embed_aot = (raw_embed == "true") if raw_embed in {"true", "false"} else is_release_push
+          embed_graph_aot = (raw_embed_graph == "true") if raw_embed_graph in {"true", "false"} else is_release_push
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"flavors_json={json.dumps(flavors)}\n")
+              fh.write(f"build_type={build_type}\n")
+              fh.write(f"embed_aot={'true' if embed_aot else 'false'}\n")
+              fh.write(f"embed_graph_aot={'true' if embed_graph_aot else 'false'}\n")
+          PY
+
+  mobile-aot-unit-tests:
+    name: Mobile AOT harness & peer bridge JVM tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      # ── JDK 17 Temurin (NOT GraalVM — GraalVM jlink breaks AGP 8.5) ─────────
       - name: Set up JDK 17 Temurin
         uses: actions/setup-java@v4
         with:
@@ -50,229 +220,613 @@ jobs:
           distribution: "temurin"
           cache: "maven"
 
-      # ── Maven: install kompile parent chain ──────────────────────────────────
-      # We need kompile-chat-local-core and its transitive parents in mavenLocal.
-      # Install in dependency order, stopping short of the full app build.
-      - name: Install Maven parent POMs to mavenLocal
-        working-directory: ${{ github.workspace }}
+      - name: Drop snapshots and Kompile artifacts from restored Maven cache
+        uses: ./.github/actions/prune-maven-cache
+
+      - name: Configure DL4J snapshot repository for Maven
+        shell: bash
         run: |
           set -euo pipefail
-          MVN="mvn -B -q -DskipTests -Dkompile.skip.native=true"
+          mkdir -p "$HOME/.m2/repository"
+          find "$HOME/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete || true
+          cat > "$HOME/.m2/settings.xml" <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>${MAVEN_CENTRAL_MIRROR_URL}</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+            <profiles>
+              <profile>
+                <id>dl4j-snapshots</id>
+                <repositories>
+                  <repository>
+                    <id>central-snapshots</id>
+                    <url>${DL4J_MAVEN_REPOSITORY_URL}</url>
+                    <releases><enabled>false</enabled></releases>
+                    <snapshots><enabled>true</enabled></snapshots>
+                  </repository>
+                </repositories>
+              </profile>
+            </profiles>
+            <activeProfiles>
+              <activeProfile>dl4j-snapshots</activeProfile>
+            </activeProfiles>
+          </settings>
+          EOF
 
-          # Layer 1: root BOM + parent
-          $MVN -f pom.xml install -pl kompile-bom,kompile-parent --also-make
+      - name: Run peer host-bridge and mobile-aot parity tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -T 1C install \
+            -pl kompile-cli/kompile-cli-mobile-aot \
+            -am \
+            -DskipTests \
+            -Dkompile.skip.native=true \
+            -Dkompile.skip.nd4j.backend=true \
+            -Dkompile.cli.skipShade=true \
+            -DskipManPages=true \
+            -Danserini.skip.frontend=true \
+            -Danserini.skip.fatjar=true \
+            -Dshade.skip=true \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
+          mvn -B -ntp test \
+            -pl kompile-cli/kompile-cli-main \
+            -Dtest=PeerHostBridgeTest,PeerLogClientTest \
+            -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dkompile.skip.native=true \
+            -Dkompile.skip.nd4j.backend=true \
+            -Dkompile.cli.skipShade=true \
+            -DskipManPages=true \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
+          mvn -B -ntp test \
+            -pl kompile-cli/kompile-cli-mobile-aot \
+            -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dkompile.skip.native=true \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
 
-          # Layer 2: kompile-utils (depended on by graph-reasoning)
-          $MVN -f pom.xml install -pl kompile-utils --also-make
+      - name: Drop snapshots and Kompile artifacts before saving Maven cache
+        if: always() && steps.checkout.outcome == 'success'
+        uses: ./.github/actions/prune-maven-cache
 
-          # Layer 3: graph reasoning library (no Spring, no infra)
-          $MVN -f pom.xml install \
-            -pl kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning \
-            --also-make
+  mobile-harness-aot:
+    name: Build Android arm64 AOT harness library
+    needs: [plan]
+    if: needs.plan.outputs.embed_aot == 'true'
+    uses: ./.github/workflows/build-mobile-harness-aot.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
 
-          # Layer 4: graph reasoning local (LocalReasoningSession etc.)
-          $MVN -f pom.xml install \
-            -pl kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local \
-            --also-make
+  graph-reasoning-aot:
+    name: Build Android arm64 AOT graph reasoning library
+    needs: [plan]
+    if: needs.plan.outputs.embed_graph_aot == 'true'
+    uses: ./.github/workflows/build-graph-reasoning-aot.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
 
-          # Layer 5: chat-local-core (ChatEngine, GraphToolBridge, etc.)
-          $MVN -f pom.xml install \
-            -pl kompile-chat-local/kompile-chat-local-core \
-            --also-make
-
-      # ── Gradle wrapper permissions ────────────────────────────────────────────
-      - name: Make gradlew executable
-        run: chmod +x kompile-chat-local/mobile/android/gradlew
-
-      # ── Gradle: build debug APK ───────────────────────────────────────────────
-      - name: Build debug APK
-        working-directory: kompile-chat-local/mobile/android
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
-        env:
-          JAVA_HOME: ${{ env.JAVA_HOME }}
-          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
-
-      # ── Upload APK artifact ───────────────────────────────────────────────────
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: kompile-chat-local-debug-apk
-          path: kompile-chat-local/mobile/android/app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 7
-
-  emulator-smoke-test:
-    name: Emulator smoke test
-    needs: build-apk
-    # Only run on push to main or explicit dispatch; skip PRs from forks (no KVM).
-    if: |
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && github.event.inputs.runEmulatorTests == 'true')
-    runs-on: ubuntu-22.04
-
+  build-android:
+    name: Android (${{ matrix.flavor }} / ${{ needs.plan.outputs.build_type }})
+    needs: [plan, mobile-aot-unit-tests, mobile-harness-aot, graph-reasoning-aot]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.mobile-aot-unit-tests.result == 'success' &&
+      (needs.mobile-harness-aot.result == 'success' || needs.mobile-harness-aot.result == 'skipped') &&
+      (needs.graph-reasoning-aot.result == 'success' || needs.graph-reasoning-aot.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: ${{ fromJson(needs.plan.outputs.flavors_json) }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Set up JDK 17 Temurin
+      - name: Set up JDK 17 Temurin (AGP 8.5 requires non-Graal JDK 17)
         uses: actions/setup-java@v4
         with:
           java-version: "17"
           distribution: "temurin"
+          cache: "maven"
 
-      # ── Enable KVM (required for x86_64 emulator at usable speed) ────────────
-      - name: Enable KVM
+      - name: Drop snapshots and Kompile artifacts from restored Maven cache
+        uses: ./.github/actions/prune-maven-cache
+
+      - name: Ensure Android SDK platform 35 and build-tools
+        shell: bash
         run: |
-          echo "KERNEL==\"kvm\", GROUP=\"kvm\", MODE=\"0666\", OPTIONS+=\"static_node=kvm\"" \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          test -d "${SDK_ROOT}"
+          SDKMANAGER=""
+          for candidate in \
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "${SDK_ROOT}/cmdline-tools/bin/sdkmanager" \
+            "$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"; do
+            if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+              SDKMANAGER="${candidate}"
+              break
+            fi
+          done
+          if [[ -n "${SDKMANAGER}" ]]; then
+            yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          fi
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "Using Android SDK at ${SDK_ROOT}"
 
-      # ── Download built APK from previous job ─────────────────────────────────
-      - name: Download debug APK
+      - name: Configure DL4J snapshot repository for Maven
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2/repository"
+          find "$HOME/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete || true
+          cat > "$HOME/.m2/settings.xml" <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>${MAVEN_CENTRAL_MIRROR_URL}</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+            <profiles>
+              <profile>
+                <id>dl4j-snapshots</id>
+                <repositories>
+                  <repository>
+                    <id>central-snapshots</id>
+                    <url>${DL4J_MAVEN_REPOSITORY_URL}</url>
+                    <releases><enabled>false</enabled></releases>
+                    <snapshots><enabled>true</enabled></snapshots>
+                  </repository>
+                </repositories>
+              </profile>
+            </profiles>
+            <activeProfiles>
+              <activeProfile>dl4j-snapshots</activeProfile>
+            </activeProfiles>
+          </settings>
+          EOF
+
+      - name: Install Kompile core Maven dependencies to mavenLocal
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -T 1C -DskipTests -Dkompile.skip.native=true \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
+            install \
+            -pl kompile-chat-local/kompile-chat-local-core \
+            -am
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Download embedded arm64-v8a mobile harness AOT library
+        if: needs.mobile-harness-aot.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          name: kompile-chat-local-debug-apk
-          path: apk/
+          name: kompile-cli-mobile-aot-${{ needs.plan.outputs.version }}-android-arm64
+          path: ${{ runner.temp }}/mobile-harness-aot
 
-      # ── Android SDK: install emulator + system image ──────────────────────────
-      - name: Set up Android SDK packages
-        uses: android-actions/setup-android@v3
+      - name: Download embedded arm64-v8a graph reasoning AOT library
+        if: needs.graph-reasoning-aot.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: kompile-graph-reasoning-local-${{ needs.plan.outputs.version }}-android-arm64
+          path: ${{ runner.temp }}/graph-reasoning-aot
 
-      - name: Install emulator + system image
+      - name: Ensure Android NDK ${{ env.ANDROID_NDK_REVISION }} for JNI bridge compilation
+        id: ndk
+        if: needs.mobile-harness-aot.result == 'success' || needs.graph-reasoning-aot.result == 'success'
+        shell: bash
         run: |
-          sdkmanager --install \
-            "emulator" \
-            "platform-tools" \
-            "system-images;android-35;google_apis;x86_64"
-          echo "y" | sdkmanager --licenses
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="${SDK_ROOT}/ndk/${ANDROID_NDK_REVISION}"
+          if [ ! -f "${NDK_DIR}/source.properties" ]; then
+            SDKMANAGER=""
+            for candidate in \
+              "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+              "${SDK_ROOT}/cmdline-tools/bin/sdkmanager" \
+              "$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"; do
+              if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+                SDKMANAGER="${candidate}"
+                break
+              fi
+            done
+            test -n "${SDKMANAGER}"
+            yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "ndk;${ANDROID_NDK_REVISION}"
+          fi
+          test -f "${NDK_DIR}/source.properties"
+          echo "ndk_dir=${NDK_DIR}" >> "$GITHUB_OUTPUT"
 
-      # ── Create AVD ────────────────────────────────────────────────────────────
-      - name: Create AVD kompile_test_35
+      - name: Stage and compile arm64-v8a AOT + JNI libraries
+        id: jni
+        if: needs.mobile-harness-aot.result == 'success' || needs.graph-reasoning-aot.result == 'success'
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk_dir }}
+          HAS_HARNESS_AOT: ${{ needs.mobile-harness-aot.result == 'success' }}
+          HAS_GRAPH_AOT: ${{ needs.graph-reasoning-aot.result == 'success' }}
         run: |
-          echo "no" | avdmanager create avd \
-            -n kompile_test_35 \
-            -k "system-images;android-35;google_apis;x86_64" \
-            --device "pixel_4" \
-            --force
+          set -euo pipefail
+          STAGE_ROOT="${RUNNER_TEMP}/jniLibs"
+          ABI_DIR="${STAGE_ROOT}/arm64-v8a"
+          mkdir -p "${ABI_DIR}"
 
-      # ── Start OpenAI stub (runs in background on :8971) ───────────────────────
-      - name: Start OpenAI stub server
-        run: |
-          python3 kompile-chat-local/mobile/android/tools/openai_stub.py --port 8971 &
-          echo "STUB_PID=$!" >> "$GITHUB_ENV"
-          # Wait for stub to be ready
-          for i in $(seq 1 10); do
-            curl -sf http://localhost:8971/health && break || sleep 1
-          done
-
-      # ── Boot emulator headless ────────────────────────────────────────────────
-      - name: Boot emulator
-        timeout-minutes: 10
-        run: |
-          $ANDROID_SDK_ROOT/emulator/emulator \
-            -avd kompile_test_35 \
-            -no-window -no-audio -no-boot-anim \
-            -no-snapshot \
-            -gpu swiftshader_indirect \
-            -memory 2048 \
-            -cores 2 \
-            > /tmp/emulator.log 2>&1 &
-          echo "EMULATOR_PID=$!" >> "$GITHUB_ENV"
-
-          # Wait for adb device + full boot
-          adb wait-for-device
-          until adb shell getprop sys.boot_completed 2>/dev/null | grep -q "^1$"; do
-            sleep 5
-          done
-          echo "Emulator booted"
-
-      # ── Install APK ──────────────────────────────────────────────────────────
-      - name: Install APK
-        run: adb install -r apk/app-debug.apk
-
-      # ── Seed SharedPreferences via run-as ─────────────────────────────────────
-      # Tells the app to use the OpenAI stub on 10.0.2.2:8971 (host alias).
-      - name: Seed app preferences
-        run: |
-          PKG="ai.kompile.chat.local.android.debug"
-          PREFS_DIR="/data/data/$PKG/shared_prefs"
-          PREFS_FILE="$PREFS_DIR/kompile_chat_prefs.xml"
-
-          adb shell "run-as $PKG mkdir -p $PREFS_DIR"
-          adb shell "run-as $PKG sh -c 'cat > $PREFS_FILE'" << 'XML'
-          <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-          <map>
-              <string name="remote_base_url">http://10.0.2.2:8971</string>
-              <string name="remote_model">stub-model</string>
-              <string name="remote_api_key"></string>
-              <string name="kgraph_path"></string>
-              <string name="model_path"></string>
-              <int name="max_tool_rounds" value="3" />
-              <float name="temperature" value="0.7" />
-              <int name="max_tokens" value="512" />
-              <boolean name="bootstrap_done" value="true" />
-          </map>
-          XML
-
-      # ── Launch app + send message via UIAutomator ─────────────────────────────
-      - name: Launch app and send test message
-        run: |
-          PKG="ai.kompile.chat.local.android.debug"
-          ACTIVITY="ai.kompile.chat.local.android.MainActivity"
-
-          # Launch
-          adb shell am start -n "$PKG/$ACTIVITY"
-          sleep 3
-
-          # Type message via uiautomator input
-          adb shell input text "Who_does_Alice_work_for?"
-          sleep 1
-          # Send (tap Enter / send button)
-          adb shell input keyevent 66
-          # Wait for response (up to 30s)
-          sleep 30
-
-      # ── Screenshot ───────────────────────────────────────────────────────────
-      - name: Capture screenshot
-        run: |
-          adb shell screencap -p /sdcard/chat_result.png
-          adb pull /sdcard/chat_result.png chat_result.png
-
-      # ── Capture logcat ────────────────────────────────────────────────────────
-      - name: Capture logcat
-        if: always()
-        run: |
-          adb logcat -d -t 200 > logcat.txt 2>&1
-
-      # ── Verify tool-call round appeared in logcat ─────────────────────────────
-      - name: Verify tool-call round trip
-        run: |
-          if grep -q "ask_graph_query\|tool_call\|ToolRound" logcat.txt; then
-            echo "Tool-call round-trip confirmed in logcat"
-          else
-            echo "WARNING: tool-call not found in logcat — check screenshot"
+          if [[ "${HAS_HARNESS_AOT}" == "true" ]]; then
+            HARNESS_EXTRACT="${RUNNER_TEMP}/mobile-harness-aot/extracted"
+            mkdir -p "${HARNESS_EXTRACT}"
+            (
+              cd "${RUNNER_TEMP}/mobile-harness-aot"
+              sha256sum -c "kompile-cli-mobile-aot-${VERSION}-android-arm64.zip.sha256"
+            )
+            unzip -oq "${RUNNER_TEMP}/mobile-harness-aot/kompile-cli-mobile-aot-${VERSION}-android-arm64.zip" -d "${HARNESS_EXTRACT}"
+            bash kompile-chat-local/mobile/android/tools/build-harness-jni.sh \
+              --android-ndk "${ANDROID_NDK_ROOT}" \
+              --harness-library "${HARNESS_EXTRACT}/jni/arm64-v8a/libkompile_harness_android.so" \
+              --harness-header "${HARNESS_EXTRACT}/include/kompile_harness.h" \
+              --output-dir "${ABI_DIR}"
+            test -s "${ABI_DIR}/libkompile_harness_android.so"
+            test -s "${ABI_DIR}/libjnikompile_harness.so"
           fi
 
-      # ── Upload evidence ───────────────────────────────────────────────────────
-      - name: Upload test evidence
-        if: always()
+          if [[ "${HAS_GRAPH_AOT}" == "true" ]]; then
+            GRAPH_EXTRACT="${RUNNER_TEMP}/graph-reasoning-aot/extracted"
+            mkdir -p "${GRAPH_EXTRACT}"
+            (
+              cd "${RUNNER_TEMP}/graph-reasoning-aot"
+              sha256sum -c "kompile-graph-reasoning-local-${VERSION}-android-arm64.zip.sha256"
+            )
+            unzip -oq "${RUNNER_TEMP}/graph-reasoning-aot/kompile-graph-reasoning-local-${VERSION}-android-arm64.zip" -d "${GRAPH_EXTRACT}"
+            JAVACPP_JAR="$HOME/.m2/repository/org/bytedeco/javacpp/1.5.13/javacpp-1.5.13.jar"
+            if [[ ! -s "${JAVACPP_JAR}" ]]; then
+              mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get \
+                -Dartifact=org.bytedeco:javacpp:1.5.13:jar
+            fi
+            bash kompile-chat-local/mobile/android/tools/build-graph-javacpp.sh \
+              --android-ndk "${ANDROID_NDK_ROOT}" \
+              --graph-library "${GRAPH_EXTRACT}/jni/arm64-v8a/libkompile_reasoning_android.so" \
+              --graph-header "${GRAPH_EXTRACT}/include/kompile_reasoning.h" \
+              --graph-verifier "${GRAPH_EXTRACT}/bin/verify-android-ndk.sh" \
+              --javacpp-jar "${JAVACPP_JAR}" \
+              --output-dir "${ABI_DIR}"
+            test -s "${ABI_DIR}/libkompile_reasoning_android.so"
+            test -s "${ABI_DIR}/libjnikompile_graph.so"
+          fi
+
+          READELF="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if "$READELF" -d "${ABI_DIR}"/*.so 2>/dev/null | grep -Fq 'libc++_shared.so'; then
+            cp -f "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+              "${ABI_DIR}/libc++_shared.so"
+          fi
+
+          ls -lh "${ABI_DIR}"
+          echo "jni_dir=${STAGE_ROOT}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve SDX provider AAR for ${{ matrix.flavor }}
+        id: sdx
+        shell: bash
+        env:
+          FLAVOR: ${{ matrix.flavor }}
+          SDX_RELEASE_TAG: ${{ inputs.sdxReleaseTag || '' }}
+          SDX_AAR_URL: ${{ inputs.sdxAarUrl || '' }}
+          SDX_AAR_SHA256: ${{ inputs.sdxAarSha256 || '' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/sdx-aar/${FLAVOR}"
+          mkdir -p "${OUT_DIR}"
+          AAR_PATH="${OUT_DIR}/sdx-runtime-android-arm64-${FLAVOR}.aar"
+          ARTIFACT_MODE="source-build"
+          AAR_KIND="ci-compile-only"
+
+          if [[ -n "${SDX_AAR_URL}" ]]; then
+            echo "Downloading SDX provider AAR from direct URL..."
+            curl -fLsS "${SDX_AAR_URL}" -o "${AAR_PATH}"
+            if [[ -n "${SDX_AAR_SHA256}" ]]; then
+              echo "${SDX_AAR_SHA256}  ${AAR_PATH}" | sha256sum -c -
+            fi
+            ARTIFACT_MODE="release-consumer"
+            AAR_KIND="release-provider"
+          elif [[ -n "${SDX_RELEASE_TAG}" ]]; then
+            echo "Resolving ${FLAVOR} AAR from deeplearning4j release ${SDX_RELEASE_TAG}..."
+            MANIFEST="${OUT_DIR}/sdx-sdk-manifest.json"
+            gh release download "${SDX_RELEASE_TAG}" \
+              --repo deeplearning4j/deeplearning4j \
+              --pattern "sdx-sdk-manifest.json" \
+              --dir "${OUT_DIR}"
+            python3 - <<'PY' "${MANIFEST}" "${FLAVOR}" "${OUT_DIR}"
+          import json, os, sys
+          manifest_path, flavor, out_dir = sys.argv[1:4]
+          with open("kompile-chat-local/mobile/android/accelerators.json", encoding="utf-8") as fh:
+              sel = json.load(fh)["variants"][flavor]["releaseSelector"]
+          with open(manifest_path, encoding="utf-8") as fh:
+              records = json.load(fh).get("artifacts", [])
+          matches = [
+              r for r in records
+              if r.get("component") == sel["component"]
+              and r.get("packageRole") == sel["packageRole"]
+              and r.get("platform") == sel["platform"]
+              and r.get("variant") == sel["variant"]
+          ]
+          if len(matches) != 1:
+              sys.exit(f"Expected 1 manifest record for {flavor}, found {len(matches)}")
+          rec = matches[0]
+          with open(os.path.join(out_dir, "selected.env"), "w", encoding="utf-8") as fh:
+              fh.write(f"SELECTED_FILE={rec['fileName']}\n")
+              fh.write(f"SELECTED_SHA256={rec['sha256']}\n")
+          PY
+            # shellcheck disable=SC1091
+            source "${OUT_DIR}/selected.env"
+            gh release download "${SDX_RELEASE_TAG}" \
+              --repo deeplearning4j/deeplearning4j \
+              --pattern "${SELECTED_FILE}" \
+              --dir "${OUT_DIR}"
+            mv "${OUT_DIR}/${SELECTED_FILE}" "${AAR_PATH}"
+            echo "${SELECTED_SHA256}  ${AAR_PATH}" | sha256sum -c -
+            ARTIFACT_MODE="release-consumer"
+            AAR_KIND="release-provider"
+          else
+            # First try resolving the verified device-only provider AAR published to
+            # Central Snapshots (org.eclipse.deeplearning4j:nd4j-sdx:1.0.0-SNAPSHOT:aar:android-arm64-<variant>).
+            case "${FLAVOR}" in
+              vulkan)   SDX_AAR_VARIANT="vulkan" ;;
+              hexagon)  SDX_AAR_VARIANT="hexagon" ;;
+              tensorG3) SDX_AAR_VARIANT="tensor-g3" ;;
+              tensorG5) SDX_AAR_VARIANT="google-tensor-g5" ;;
+              *)        SDX_AAR_VARIANT="" ;;
+            esac
+            SNAPSHOT_AAR_RESOLVED=0
+            if [[ -n "${SDX_AAR_VARIANT}" ]]; then
+              SNAP_DIR="${OUT_DIR}/snapshot-aar"
+              mkdir -p "${SNAP_DIR}"
+              if mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+                -Dartifact="org.eclipse.deeplearning4j:nd4j-sdx:1.0.0-SNAPSHOT:aar:android-arm64-${SDX_AAR_VARIANT}" \
+                -DoutputDirectory="${SNAP_DIR}" \
+                -Dmdep.stripVersion=true \
+                -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"; then
+                CANDIDATE_AAR="$(find "${SNAP_DIR}" -maxdepth 1 -name '*.aar' | head -n 1)"
+                if [[ -s "${CANDIDATE_AAR}" ]] && unzip -Z1 "${CANDIDATE_AAR}" | grep -Eq '^jni/arm64-v8a/lib(nd4j|litert)'; then
+                  cp -f "${CANDIDATE_AAR}" "${AAR_PATH}"
+                  ARTIFACT_MODE="release-consumer"
+                  AAR_KIND="release-provider"
+                  SNAPSHOT_AAR_RESOLVED=1
+                  echo "Resolved verified provider AAR from Central Snapshots: android-arm64-${SDX_AAR_VARIANT}"
+                  unzip -Z1 "${AAR_PATH}" | grep '^jni/arm64-v8a/' || true
+                fi
+              fi
+            fi
+
+            if [[ "${SNAPSHOT_AAR_RESOLVED}" != "1" ]]; then
+              echo "::notice::No published provider AAR found for ${FLAVOR}; synthesizing compile/unit-test-only SDX AAR from ${DL4J_MAVEN_REPOSITORY_URL}."
+              JARS_DIR="${OUT_DIR}/jars"
+              MERGED_DIR="${OUT_DIR}/merged"
+              mkdir -p "${JARS_DIR}" "${MERGED_DIR}"
+              for artifact in \
+                "org.eclipse.deeplearning4j:nd4j-sdx-preset:1.0.0-SNAPSHOT:jar" \
+                "org.eclipse.deeplearning4j:nd4j-sdx-model:1.0.0-SNAPSHOT:jar" \
+                "org.eclipse.deeplearning4j:nd4j-sdx:1.0.0-SNAPSHOT:jar" \
+                "org.eclipse.deeplearning4j:tokenizers-native:1.0.0-SNAPSHOT:jar" \
+                "org.eclipse.deeplearning4j:tokenizers-native-preset:1.0.0-SNAPSHOT:jar"; do
+                mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+                  -Dartifact="${artifact}" \
+                  -DoutputDirectory="${JARS_DIR}" \
+                  -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
+              done
+              for jar_file in "${JARS_DIR}"/*.jar; do
+                unzip -oq "${jar_file}" -d "${MERGED_DIR}"
+              done
+              rm -rf "${MERGED_DIR}/META-INF" \
+                "${MERGED_DIR}/org/nd4j/dsp/runtime/SdxLlm.class" \
+                "${MERGED_DIR}/org/nd4j/dsp/runtime/"SdxLlm'$'*.class
+              (cd "${MERGED_DIR}" && jar cf "${OUT_DIR}/classes.jar" .)
+              cat > "${OUT_DIR}/AndroidManifest.xml" <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="org.eclipse.deeplearning4j.sdx.ci" />
+          XML
+              (cd "${OUT_DIR}" && zip -q "${AAR_PATH}" AndroidManifest.xml classes.jar)
+            fi
+          fi
+
+          AAR_SHA="$(sha256sum "${AAR_PATH}" | awk '{print $1}')"
+          echo "aar_path=${AAR_PATH}" >> "$GITHUB_OUTPUT"
+          echo "aar_sha256=${AAR_SHA}" >> "$GITHUB_OUTPUT"
+          echo "artifact_mode=${ARTIFACT_MODE}" >> "$GITHUB_OUTPUT"
+          echo "aar_kind=${AAR_KIND}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests and assemble Android APK (${{ matrix.flavor }})
+        id: gradle
+        working-directory: kompile-chat-local/mobile/android
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME }}
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
+          FLAVOR: ${{ matrix.flavor }}
+          BUILD_TYPE: ${{ needs.plan.outputs.build_type }}
+          AAR_PATH: ${{ steps.sdx.outputs.aar_path }}
+          AAR_SHA: ${{ steps.sdx.outputs.aar_sha256 }}
+          ARTIFACT_MODE: ${{ steps.sdx.outputs.artifact_mode }}
+          AAR_KIND: ${{ steps.sdx.outputs.aar_kind }}
+          JNI_DIR: ${{ steps.jni.outputs.jni_dir }}
+          APK_BUILD_ID: ${{ github.run_number }}-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+
+          case "${FLAVOR}" in
+            vulkan)
+              FLAVOR_CAP="Vulkan"
+              AAR_PROP="-PsdxVulkanAar=${AAR_PATH}"
+              ;;
+            hexagon)
+              FLAVOR_CAP="Hexagon"
+              AAR_PROP="-PsdxHexagonAar=${AAR_PATH}"
+              ;;
+            tensorG3)
+              FLAVOR_CAP="TensorG3"
+              AAR_PROP="-PsdxTensorG3Aar=${AAR_PATH}"
+              ;;
+            tensorG5)
+              FLAVOR_CAP="TensorG5"
+              AAR_PROP="-PsdxTensorG5Aar=${AAR_PATH}"
+              ;;
+            *)
+              echo "Unsupported flavor: ${FLAVOR}" >&2
+              exit 2
+              ;;
+          esac
+
+          BUILD_CAP="$(echo "${BUILD_TYPE}" | awk '{print toupper(substr($0,1,1)) tolower(substr($0,2))}')"
+
+          GRADLE_ARGS=(
+            --no-daemon
+            --stacktrace
+            "${AAR_PROP}"
+            "-PsdxArtifactMode=${ARTIFACT_MODE}"
+            "-PapkBuildId=${APK_BUILD_ID}"
+          )
+          if [[ "${AAR_KIND}" == "ci-compile-only" ]]; then
+            GRADLE_ARGS+=("-PsdxRefreshSharedLayers=false")
+          fi
+          if [[ "${FLAVOR}" == "tensorG3" ]]; then
+            GRADLE_ARGS+=(
+              "-PsdxTensorG3SourceSha256=${AAR_SHA}"
+              "-PsdxTensorG3ProvenanceSha256=${AAR_SHA}"
+              "-PsdxAotSdkProvenanceSha256=${AAR_SHA}"
+            )
+          fi
+          if [[ -n "${JNI_DIR}" ]]; then
+            GRADLE_ARGS+=("-PkompileJniLibsDir=${JNI_DIR}")
+          fi
+
+          ./gradlew \
+            ":app:test${FLAVOR_CAP}DebugUnitTest" \
+            ":app:assemble${FLAVOR_CAP}${BUILD_CAP}" \
+            "${GRADLE_ARGS[@]}"
+
+          APK_FILE="$(find "app/build/outputs/apk/${FLAVOR}/${BUILD_TYPE}" -maxdepth 1 -name '*.apk' | head -n 1)"
+          test -f "${APK_FILE}"
+          APK_ENTRIES="$(unzip -Z1 "${APK_FILE}")"
+          if [[ -n "${JNI_DIR}" && -d "${JNI_DIR}/arm64-v8a" ]]; then
+            for so_path in "${JNI_DIR}/arm64-v8a"/*.so; do
+              [[ -f "${so_path}" ]] || continue
+              so_name="$(basename "${so_path}")"
+              if ! grep -Fxq "lib/arm64-v8a/${so_name}" <<< "${APK_ENTRIES}"; then
+                echo "ERROR: Expected AOT/JNI library missing from APK: lib/arm64-v8a/${so_name}" >&2
+                exit 1
+              fi
+            done
+          fi
+          if [[ "${AAR_KIND}" == "release-provider" ]]; then
+            REQUIRED_PROVIDER_SOS=(
+              "libjnisdx.so"
+              "libjnitokenizers.so"
+              "libtokenizers_wrapper.so"
+              "libtokenizers_ffi.so"
+            )
+            case "${FLAVOR}" in
+              vulkan)   REQUIRED_PROVIDER_SOS+=("libnd4jvulkan.so") ;;
+              tensorG3) REQUIRED_PROVIDER_SOS+=("libnd4jnnapi.so" "libarm_compute.so") ;;
+            esac
+            for so_name in "${REQUIRED_PROVIDER_SOS[@]}"; do
+              if ! grep -Fxq "lib/arm64-v8a/${so_name}" <<< "${APK_ENTRIES}"; then
+                echo "ERROR: Expected SDX provider library missing from APK: lib/arm64-v8a/${so_name}" >&2
+                exit 1
+              fi
+            done
+          fi
+          echo "Verified embedded arm64-v8a native libraries inside ${APK_FILE}:"
+          grep '^lib/arm64-v8a/' <<< "${APK_ENTRIES}" || true
+          echo "apk_file=kompile-chat-local/mobile/android/${APK_FILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign release APK (when signing secrets are configured)
+        if: >-
+          needs.plan.outputs.build_type == 'release' &&
+          env.HAS_KEYSTORE == 'true'
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          APK_FILE: ${{ steps.gradle.outputs.apk_file }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYSTORE="${RUNNER_TEMP}/android-release.keystore"
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE}"
+          APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "${APKSIGNER}" sign \
+            --ks "${KEYSTORE}" \
+            --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
+            --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+            --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
+            "${APK_FILE}"
+          "${APKSIGNER}" verify --verbose "${APK_FILE}"
+          rm -f "${KEYSTORE}"
+
+      - name: Stage APK and SHA-256 checksum
+        id: stage
+        shell: bash
+        env:
+          APK_FILE: ${{ steps.gradle.outputs.apk_file }}
+          FLAVOR: ${{ matrix.flavor }}
+          BUILD_TYPE: ${{ needs.plan.outputs.build_type }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          AAR_KIND: ${{ steps.sdx.outputs.aar_kind }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/android-dist"
+          mkdir -p "${STAGE_DIR}"
+          OUT_NAME="kompile-chat-local-${VERSION}-android-${FLAVOR}-${BUILD_TYPE}-${AAR_KIND}.apk"
+          cp "${APK_FILE}" "${STAGE_DIR}/${OUT_NAME}"
+          (
+            cd "${STAGE_DIR}"
+            sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256"
+            sha256sum -c "${OUT_NAME}.sha256"
+          )
+          echo "stage_dir=${STAGE_DIR}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=kompile-chat-local-android-${FLAVOR}-${BUILD_TYPE}-${AAR_KIND}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: emulator-test-evidence
-          path: |
-            chat_result.png
-            logcat.txt
-            /tmp/emulator.log
-          retention-days: 7
+          name: ${{ steps.stage.outputs.artifact_name }}
+          path: ${{ steps.stage.outputs.stage_dir }}/*
+          retention-days: 14
+          if-no-files-found: error
 
-      # ── Stop emulator (exact PID only — never broad pkill) ────────────────────
-      - name: Stop emulator
-        if: always()
-        run: |
-          if [ -n "${EMULATOR_PID:-}" ]; then
-            adb -s emulator-5554 emu kill 2>/dev/null || kill "$EMULATOR_PID" 2>/dev/null || true
-          fi
-          if [ -n "${STUB_PID:-}" ]; then
-            kill "$STUB_PID" 2>/dev/null || true
-          fi
+      - name: Upload Android unit test reports
+        if: always() && (failure() || inputs.uploadTestReports != false)
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-unit-tests-${{ matrix.flavor }}
+          path: kompile-chat-local/mobile/android/app/build/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Drop snapshots and Kompile artifacts before saving Maven cache
+        if: always() && steps.checkout.outcome == 'success'
+        uses: ./.github/actions/prune-maven-cache

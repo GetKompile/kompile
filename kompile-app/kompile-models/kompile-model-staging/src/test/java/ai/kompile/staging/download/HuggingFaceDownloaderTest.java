@@ -388,6 +388,84 @@ class HuggingFaceDownloaderTest {
     }
 
     @Test
+    void parallelRangeDownloadReassemblesMultiChunkModelAndComputesPipelinedSha256(@TempDir Path tempDir)
+            throws Exception {
+        final int payloadSize = 64 * 1024;
+        final int chunkSize = 8 * 1024;
+        byte[] expected = new byte[payloadSize];
+        for (int i = 0; i < payloadSize; i++) {
+            expected[i] = (byte) ((i * 37 + 13) & 0xFF);
+        }
+        String expectedSha = "sha256:" + java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(expected));
+
+        java.util.List<String> rangeHeaders = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.concurrent.ExecutorService serverPool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        HttpServer server = startServer();
+        server.setExecutor(serverPool);
+        server.createContext("/api/models/owner/repo/revision/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", exchange ->
+                respond(exchange, 200, "{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                        + "\"siblings\":[{\"rfilename\":\"model.bin\",\"size\":" + payloadSize + "}]}"));
+        server.createContext("/owner/repo/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/model.bin", exchange -> {
+            String range = exchange.getRequestHeaders().getFirst("Range");
+            rangeHeaders.add(String.valueOf(range));
+            if (range != null && range.startsWith("bytes=")) {
+                String[] parts = range.substring("bytes=".length()).split("-");
+                int start = Integer.parseInt(parts[0]);
+                int end = Math.min(payloadSize - 1, Integer.parseInt(parts[1]));
+                int len = end - start + 1;
+                exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + payloadSize);
+                exchange.sendResponseHeaders(206, len);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(expected, start, len);
+                }
+                return;
+            }
+            exchange.sendResponseHeaders(200, payloadSize);
+            try (var out = exchange.getResponseBody()) {
+                out.write(expected);
+            }
+        });
+        server.start();
+
+        String prevConc = System.getProperty("kompile.hf.download.concurrency");
+        String prevChunk = System.getProperty("kompile.hf.download.chunkBytes");
+        String prevMin = System.getProperty("kompile.hf.download.parallelMinBytes");
+        System.setProperty("kompile.hf.download.concurrency", "4");
+        System.setProperty("kompile.hf.download.chunkBytes", Integer.toString(chunkSize));
+        System.setProperty("kompile.hf.download.parallelMinBytes", "16384");
+        try {
+            DownloadRequest request = DownloadRequest.builder()
+                    .modelId("parallel-staging-test")
+                    .source("huggingface")
+                    .repository("owner/repo")
+                    .revision("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .format("bin")
+                    .files(Map.of(TextModelAssetMap.MODEL, "model.bin"))
+                    .expectedChecksums(Map.of(TextModelAssetMap.MODEL, expectedSha))
+                    .build();
+
+            DownloadResult result = testDownloader(server).download(request, tempDir.resolve("parallel"));
+            assertTrue(result.isSuccess(), result.getErrorMessage());
+            assertEquals(payloadSize, result.getTotalBytes());
+            assertEquals(expectedSha, result.getChecksum());
+            org.junit.jupiter.api.Assertions.assertArrayEquals(
+                    expected, java.nio.file.Files.readAllBytes(result.getModelPath()));
+            assertEquals(payloadSize / chunkSize, rangeHeaders.size(),
+                    "expected all chunks fetched via Range requests: " + rangeHeaders);
+        } finally {
+            if (prevConc == null) System.clearProperty("kompile.hf.download.concurrency");
+            else System.setProperty("kompile.hf.download.concurrency", prevConc);
+            if (prevChunk == null) System.clearProperty("kompile.hf.download.chunkBytes");
+            else System.setProperty("kompile.hf.download.chunkBytes", prevChunk);
+            if (prevMin == null) System.clearProperty("kompile.hf.download.parallelMinBytes");
+            else System.setProperty("kompile.hf.download.parallelMinBytes", prevMin);
+            server.stop(0);
+            serverPool.shutdownNow();
+        }
+    }
+
+    @Test
     void repositoryMustRemainOwnerAndRepositoryOnly() {
         assertThrows(IllegalArgumentException.class,
                 () -> HuggingFaceDownloader.requireRepositoryId(

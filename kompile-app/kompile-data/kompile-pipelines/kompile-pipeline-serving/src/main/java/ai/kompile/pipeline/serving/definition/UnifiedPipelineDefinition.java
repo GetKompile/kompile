@@ -60,7 +60,8 @@ public class UnifiedPipelineDefinition {
      * the framework Pipeline from domain-specific config.
      */
     public enum PipelineKind {
-        LLM, VLM, RAG, GENERIC, TRANSLATION
+        LLM, VLM, RAG, GENERIC, TRANSLATION,
+        IMAGE_GENERATION, AUDIO_GENERATION, VIDEO_GENERATION, MULTIMODAL
     }
 
     /**
@@ -232,11 +233,20 @@ public class UnifiedPipelineDefinition {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public static class ServingConfig {
 
-        /** JVM heap size for the subprocess (e.g., "8g", "16g") */
+        /** JVM heap size for the subprocess (e.g., "8g", "16g", "512m") */
         @Builder.Default
         private String heapSize = "8g";
 
         /** GPU device ID(s) to use ("0", "0,1", "auto") */
         private String gpuDeviceId;
+
+        /** Optional cap on CPU inference threads (propagated to OMP/OpenBLAS/ND4J, e.g. 2 on Pi 4). */
+        private Integer maxCpuThreads;
+
+        /** Optional POSIX process niceness (-20..19, e.g. 19 for background audiobook rendering). */
+        private Integer processNice;
+
+        /** Optional idle unload TTL in seconds so warm subprocesses release RAM back to the OS. */
+        private Long idleUnloadSeconds;
     }
 }

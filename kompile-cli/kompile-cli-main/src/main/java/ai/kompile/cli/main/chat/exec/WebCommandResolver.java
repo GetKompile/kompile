@@ -3,6 +3,7 @@ package ai.kompile.cli.main.chat.exec;
 import ai.kompile.cli.main.chat.BoundedLoopManager;
 import ai.kompile.cli.main.chat.ChatCommandCatalog;
 import ai.kompile.cli.main.chat.ContinueManager;
+import ai.kompile.cli.main.chat.HarnessEvalGatewaySlashCommands;
 import ai.kompile.cli.main.chat.MessageQueue;
 import ai.kompile.cli.main.chat.PolicyEnforceManager;
 import ai.kompile.cli.main.chat.ReminderManager;
@@ -224,6 +225,12 @@ public final class WebCommandResolver {
             if ("subagent-config".equals(name)) {
                 return WebHarnessSettings.subagents(raw.substring(Math.min(end, raw.length())));
             }
+            if ("build-enforcer".equals(name)) {
+                return WebHarnessSettings.buildEnforcer(raw.substring(Math.min(end, raw.length())));
+            }
+            if ("process-enforcer".equals(name)) {
+                return WebHarnessSettings.processEnforcer(raw.substring(Math.min(end, raw.length())));
+            }
             if ("test-milestones".equals(name)) {
                 return WebTestMilestones.resolve(raw.substring(end), input.sessionId(), directory);
             }
@@ -337,6 +344,19 @@ public final class WebCommandResolver {
                 case "blob-store" -> { return blobStore(command, rest, input, permissions, stateStore, directory, configOverride); }
                 case "sources", "source" -> { return sources(command, rest, input, permissions, stateStore, directory, configOverride); }
                 case "integrations", "integration" -> { return integrations(command, rest, input, permissions, stateStore, directory, configOverride); }
+                case "eval" -> { return evalCommand(command, rest, directory); }
+                case "model-workflows" -> {
+                    var outcome = ai.kompile.cli.main.models.ModelWorkflowService.handleSlashCommand(
+                            rest,
+                            KompileHome.homeDirectory().toPath().toAbsolutePath().normalize(),
+                            KompileHome.installDirectory().toPath().toAbsolutePath().normalize());
+                    return new Resolution(
+                            outcome.ok() ? Status.COMPLETED : Status.INVALID,
+                            command,
+                            outcome.text(),
+                            null,
+                            outcome.data());
+                }
                 case "extension", "extensions", "plugin", "plugins" -> {
                     return resolveExtensionCommand(command, rest, managementAllowed(directory, permissions, configOverride));
                 }
@@ -621,6 +641,16 @@ public final class WebCommandResolver {
         Resolution run = directTool(command, "sources " + parsed.params(), input, permissions, stateStore, directory, configOverride);
         if (!parsed.dryRunNotice() || run.status() != Status.COMPLETED) return run;
         return new Resolution(run.status(), command, "Dry run — add --yes to apply.\n" + run.text(), null, run.data());
+    }
+
+    /** Web {@code /eval}: delegates to {@link HarnessEvalGatewaySlashCommands#handleEval} for both suite and built-in evals. */
+    private static Resolution evalCommand(String command, String rest, Path directory) {
+        var baos = new java.io.ByteArrayOutputStream();
+        try (var ps = new java.io.PrintStream(baos, true, java.nio.charset.StandardCharsets.UTF_8)) {
+            HarnessEvalGatewaySlashCommands.handleEval(rest, directory != null ? directory : Path.of("."), ps);
+        }
+        String text = baos.toString(java.nio.charset.StandardCharsets.UTF_8).stripTrailing();
+        return new Resolution(Status.COMPLETED, command, text.isEmpty() ? "(no output)" : text, null);
     }
 
     private static Resolution integrations(String command, String rest, WebChatInput input, RunPermissions permissions,
@@ -1648,6 +1678,18 @@ public final class WebCommandResolver {
         } catch (java.io.IOException invalidPolicy) {
             data.putObject("subagents").put("menu", "subagent-config")
                     .put("error", "Subagent configuration could not be read; no default policy was substituted.");
+        }
+        try {
+            data.set("processEnforcer", WebHarnessSettings.processEnforcer());
+        } catch (java.io.IOException invalidPolicy) {
+            data.putObject("processEnforcer").put("menu", "process-enforcer")
+                    .put("error", "Process enforcer configuration could not be read; no default policy was substituted.");
+        }
+        try {
+            data.set("buildEnforcer", WebHarnessSettings.buildEnforcer());
+        } catch (java.io.IOException invalidPolicy) {
+            data.putObject("buildEnforcer").put("menu", "build-enforcer")
+                    .put("error", "Build enforcer configuration could not be read; no default policy was substituted.");
         }
         try {
             data.set("durableSubagents", new WebDurableSubagents().list(workDir,

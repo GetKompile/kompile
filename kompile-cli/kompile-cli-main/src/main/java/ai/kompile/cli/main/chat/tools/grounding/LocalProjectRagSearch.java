@@ -37,6 +37,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /** Hybrid semantic/lexical search over crawl artifacts from exactly one project directory. */
@@ -44,6 +45,20 @@ final class LocalProjectRagSearch {
     private static final int INDEX_VERSION = 1;
     private static final int EMBEDDING_BATCH_SIZE = 32;
     private static final String INDEX_FILE = "semantic-index.jsonl";
+    private static final double BM25_K1 = 0.9;
+    private static final double BM25_B = 0.75;
+    private static final double BM25_MIN_IDF = 0.08;
+    private static final Set<String> STOPWORDS = Set.of(
+            "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with",
+            "by", "from", "as", "is", "was", "are", "were", "be", "been", "being", "have", "has",
+            "had", "do", "does", "did", "will", "would", "shall", "should", "can", "could", "may",
+            "might", "must", "not", "no", "nor", "so", "if", "it", "its", "this", "that", "these",
+            "those", "there", "their", "they", "them", "we", "our", "us", "you", "your", "he",
+            "she", "his", "her", "who", "whom", "whose", "which", "what", "when", "where", "why",
+            "how", "than", "then", "into", "over", "under", "about", "between", "through",
+            "during", "before", "after", "above", "below", "up", "down", "out", "off", "all",
+            "any", "both", "each", "few", "more", "most", "other", "some", "such", "only", "own",
+            "same", "very");
 
     interface EmbeddingRuntime extends AutoCloseable {
         String modelId();
@@ -499,18 +514,21 @@ final class LocalProjectRagSearch {
 
     private List<Hit> hybridHits(List<Chunk> chunks, Map<String, VectorEntry> vectors,
                                  float[] queryVector, String query, int limit) {
-        List<String> terms = queryTerms(query);
-        int maxLexical = chunks.stream().mapToInt(chunk -> lexicalScore(chunk.content(), query, terms))
-                .max().orElse(0);
+        double[] lexicalScores = bm25Scores(chunks, query);
+        double maxLexical = 0.0;
+        for (double score : lexicalScores) {
+            maxLexical = Math.max(maxLexical, score);
+        }
         List<Hit> hits = new ArrayList<>();
-        for (Chunk chunk : chunks) {
+        for (int i = 0; i < chunks.size(); i++) {
+            Chunk chunk = chunks.get(i);
             VectorEntry vector = vectors.get(chunk.knowledgeBase() + "\u0000" + chunk.key());
             if (vector == null) {
                 continue;
             }
-            int lexical = lexicalScore(chunk.content(), query, terms);
+            double lexical = lexicalScores[i];
             double semantic = Math.max(0.0, cosine(queryVector, vector.vector()));
-            double lexicalNormalized = maxLexical == 0 ? 0.0 : (double) lexical / maxLexical;
+            double lexicalNormalized = maxLexical <= 0.0 ? 0.0 : lexical / maxLexical;
             hits.add(new Hit(chunk, 0.85 * semantic + 0.15 * lexicalNormalized,
                     semantic, lexical));
         }
@@ -518,19 +536,19 @@ final class LocalProjectRagSearch {
     }
 
     private List<Hit> lexicalHits(List<Chunk> chunks, String query, int limit) {
-        List<String> terms = queryTerms(query);
+        double[] lexicalScores = bm25Scores(chunks, query);
         List<Hit> hits = new ArrayList<>();
-        int max = 0;
-        for (Chunk chunk : chunks) {
-            int lexical = lexicalScore(chunk.content(), query, terms);
-            if (lexical > 0) {
+        double max = 0.0;
+        for (int i = 0; i < chunks.size(); i++) {
+            double lexical = lexicalScores[i];
+            if (lexical > 0.0) {
                 max = Math.max(max, lexical);
-                hits.add(new Hit(chunk, lexical, 0.0, lexical));
+                hits.add(new Hit(chunks.get(i), lexical, 0.0, lexical));
             }
         }
-        int denominator = Math.max(1, max);
+        double denominator = max <= 0.0 ? 1.0 : max;
         List<Hit> normalized = hits.stream()
-                .map(hit -> new Hit(hit.chunk(), (double) hit.lexicalScore() / denominator,
+                .map(hit -> new Hit(hit.chunk(), hit.lexicalScore() / denominator,
                         0.0, hit.lexicalScore()))
                 .toList();
         return limit(normalized, limit);
@@ -632,27 +650,89 @@ final class LocalProjectRagSearch {
         return result;
     }
 
-    private int lexicalScore(String content, String query, List<String> terms) {
-        String normalized = content.toLowerCase(Locale.ROOT);
-        int score = 0;
-        String phrase = query.toLowerCase(Locale.ROOT).strip();
-        if (phrase.length() > 2 && normalized.contains(phrase)) score += 8;
-        for (String term : terms) {
-            int from = 0;
-            while ((from = normalized.indexOf(term, from)) >= 0) {
-                score++;
-                from += term.length();
-            }
+    private double[] bm25Scores(List<Chunk> chunks, String query) {
+        double[] scores = new double[chunks.size()];
+        if (chunks.isEmpty()) {
+            return scores;
         }
-        return score;
+        List<String> terms = queryTerms(query);
+        String phrase = query.toLowerCase(Locale.ROOT).strip();
+        if (terms.isEmpty() && phrase.length() <= 2) {
+            return scores;
+        }
+
+        int n = chunks.size();
+        List<Map<String, Integer>> docTermFreqs = new ArrayList<>(n);
+        String[] normalizedDocs = new String[n];
+        int[] docLengths = new int[n];
+        long totalLength = 0L;
+        for (int i = 0; i < n; i++) {
+            String rawContent = chunks.get(i).content();
+            String normalized = rawContent.toLowerCase(Locale.ROOT);
+            normalizedDocs[i] = normalized;
+            Map<String, Integer> tf = new HashMap<>();
+            int len = 0;
+            for (String token : GraphQueryEngine.tokenizeUnicodeLexical(rawContent)) {
+                if (token.isEmpty()) continue;
+                len++;
+                tf.merge(token, 1, Integer::sum);
+            }
+            docTermFreqs.add(tf);
+            docLengths[i] = len;
+            totalLength += len;
+        }
+        double avgDocLen = totalLength == 0L ? 1.0 : (double) totalLength / n;
+
+        Map<String, Double> idfByTerm = new HashMap<>(terms.size());
+        for (String term : terms) {
+            int df = 0;
+            for (int i = 0; i < n; i++) {
+                if (docTermFreqs.get(i).containsKey(term)
+                        || (term.length() >= 4 && normalizedDocs[i].contains(term))) {
+                    df++;
+                }
+            }
+            // Robertson-Sparck Jones BM25 IDF with a small positive floor so terms appearing in
+            // >50% of chunks (e.g. generic "year"/"amount") never drown out rare discriminative
+            // terms even on small corpora (N = 2..10), while still allowing all-common queries to match.
+            double idf = Math.max(BM25_MIN_IDF, Math.log((n - df + 1.0) / (df + 0.5)));
+            idfByTerm.put(term, idf);
+        }
+
+        for (int i = 0; i < n; i++) {
+            Map<String, Integer> tfMap = docTermFreqs.get(i);
+            double normFactor = BM25_K1 * (1.0 - BM25_B + BM25_B * (docLengths[i] / avgDocLen));
+            double score = 0.0;
+            for (String term : terms) {
+                double idf = idfByTerm.getOrDefault(term, 0.0);
+                int exactTf = tfMap.getOrDefault(term, 0);
+                if (exactTf > 0) {
+                    score += idf * ((exactTf * (BM25_K1 + 1.0)) / (exactTf + normFactor));
+                } else if (term.length() >= 4 && normalizedDocs[i].contains(term)) {
+                    // Mild partial credit for morphological variants or identifier substrings (e.g. CamelCase)
+                    score += 0.35 * idf * ((1.0 * (BM25_K1 + 1.0)) / (1.0 + normFactor));
+                }
+            }
+            if (phrase.length() > 2 && normalizedDocs[i].contains(phrase)) {
+                score += 2.0;
+            }
+            scores[i] = score;
+        }
+        return scores;
     }
 
     private List<String> queryTerms(String query) {
-        LinkedHashSet<String> terms = new LinkedHashSet<>();
-        for (String term : query.toLowerCase(Locale.ROOT).split("[^a-z0-9_]+")) {
-            if (term.length() > 1) terms.add(term);
+        LinkedHashSet<String> all = new LinkedHashSet<>();
+        LinkedHashSet<String> filtered = new LinkedHashSet<>();
+        for (String term : GraphQueryEngine.tokenizeUnicodeLexical(query)) {
+            if (term.length() > 1) {
+                all.add(term);
+                if (!STOPWORDS.contains(term)) {
+                    filtered.add(term);
+                }
+            }
         }
-        return new ArrayList<>(terms);
+        return new ArrayList<>(filtered.isEmpty() ? all : filtered);
     }
 
     private static float[] singleEmbedding(List<float[]> embeddings) throws IOException {
@@ -798,6 +878,6 @@ final class LocalProjectRagSearch {
     private record VectorEntry(String key, String contentHash, float[] vector) {
     }
 
-    private record Hit(Chunk chunk, double score, double semanticScore, int lexicalScore) {
+    private record Hit(Chunk chunk, double score, double semanticScore, double lexicalScore) {
     }
 }

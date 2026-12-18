@@ -453,8 +453,72 @@ public class ChatRepl implements AutoCloseable {
     private volatile Terminal activeTerminal;
     private volatile boolean modelPickerActive;
     private final AtomicBoolean modelSelectionPending = new AtomicBoolean();
+    /**
+     * Bounded daemon pool for draining disposed child processes and performance flushes after
+     * {@code /clear} so the fresh conversation prompt appears immediately without waiting on
+     * old subprocess exit grace periods. A JVM shutdown hook drains pending tasks on exit.
+     */
+    private static final java.util.concurrent.ExecutorService ASYNC_CLEAR_TEARDOWN = createAsyncClearTeardownPool();
+    private static final Set<java.util.concurrent.Future<?>> PENDING_CLEAR_TEARDOWNS = ConcurrentHashMap.newKeySet();
+    private static final java.util.concurrent.atomic.AtomicInteger CLEAR_TEARDOWN_SEQ =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private static java.util.concurrent.ExecutorService createAsyncClearTeardownPool() {
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+            Thread t = new Thread(r, "chat-clear-teardown-" + CLEAR_TEARDOWN_SEQ.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> drainPendingClearTeardowns(5_000L),
+                    "chat-clear-teardown-shutdown"));
+        } catch (IllegalStateException ignored) {
+            // JVM already shutting down.
+        }
+        return pool;
+    }
+
+    static void submitAsyncClearTeardown(Runnable task) {
+        if (task == null) return;
+        java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<?>> ref =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        try {
+            java.util.concurrent.Future<?> future = ASYNC_CLEAR_TEARDOWN.submit(() -> {
+                try {
+                    task.run();
+                } catch (Throwable ignored) {
+                    // Best-effort background cleanup for a cleared conversation.
+                } finally {
+                    java.util.concurrent.Future<?> f = ref.get();
+                    if (f != null) PENDING_CLEAR_TEARDOWNS.remove(f);
+                }
+            });
+            ref.set(future);
+            if (!future.isDone()) {
+                PENDING_CLEAR_TEARDOWNS.add(future);
+            }
+        } catch (java.util.concurrent.RejectedExecutionException rejected) {
+            try { task.run(); } catch (Throwable ignored) { }
+        }
+    }
+
+    static void drainPendingClearTeardowns(long timeoutMillis) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
+        for (java.util.concurrent.Future<?> future : List.copyOf(PENDING_CLEAR_TEARDOWNS)) {
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (remainingMs <= 0L) break;
+            try {
+                future.get(remainingMs, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+                // Best-effort drain on JVM shutdown or test barrier.
+            }
+        }
+    }
+
     /** Set by /clear or /recover fork so the owning ChatCommand transitions transcripts in this JVM. */
     private volatile boolean newConversationRequested;
+    /** Background provider context-window metadata refresh; cancelled on teardown. */
+    private volatile Thread metadataRefreshThread;
     /** When non-null alongside newConversationRequested, resume this freshly forked session ID. */
     private volatile String forkedConversationSessionId;
 
@@ -1638,24 +1702,37 @@ public class ChatRepl implements AutoCloseable {
     }
 
     private void closeAuxiliaryRepls() {
-        if (performanceHarness != null) {
-            performanceHarness.shutdown();
-        }
-        if (directToolJudge != null) directToolJudge.close();
-        EnforcerJudge judge = enforcerJudge;
-        if (judge != null) judge.close();
+        closeAuxiliaryRepls(false);
+    }
+
+    private void closeAuxiliaryRepls(boolean asyncClear) {
         saveAuxiliaryMetricsFile(judgeRepl, "judge");
         saveAuxiliaryMetricsFile(enforcerRepl, "enforcer");
         saveAuxiliaryMetricsFile(directionRepl, "direction");
+        PerformanceHarness harness = performanceHarness;
+        JudgeLlmEvaluator toolJudge = directToolJudge;
+        EnforcerJudge judge = enforcerJudge;
         AuxiliaryChatRepl judgeChat = judgeRepl;
-        if (judgeChat != null) judgeChat.close();
         AuxiliaryChatRepl enforcer = enforcerRepl;
-        if (enforcer != null) enforcer.close();
         AuxiliaryChatRepl direction = directionRepl;
-        if (direction != null) direction.close();
         ai.kompile.cli.main.chat.enforcer.DirectionJudge dj = directionJudge;
-        if (dj != null) dj.close();
-        judgeRepl.close();
+        Runnable closeWork = () -> {
+            if (harness != null) harness.shutdown();
+            if (toolJudge != null) toolJudge.close();
+            if (judge != null) judge.close();
+            if (judgeChat != null) judgeChat.close();
+            if (enforcer != null) enforcer.close();
+            if (direction != null) direction.close();
+            if (dj != null) dj.close();
+        };
+        if (asyncClear && ((harness != null && harness.isInitialized())
+                || toolJudge != null || judge != null
+                || enforcer != null || direction != null || dj != null
+                || (judgeChat != null && judgeChat.isAvailable()))) {
+            submitAsyncClearTeardown(closeWork);
+        } else {
+            closeWork.run();
+        }
     }
 
     /** Persist a supervisory session's token metrics next to the transcript, if any were recorded. */
@@ -1673,13 +1750,44 @@ public class ChatRepl implements AutoCloseable {
         }
     }
 
+    /** Package-private seam for tests to observe/intercept asynchronous context metadata refresh. */
+    static volatile Consumer<ChatConfig> contextMetadataRefresher =
+            ai.kompile.cli.main.chat.config.ModelDiscoveryHttp::refreshContextMetadata;
+
     private void refreshProviderContextMetadata() {
         if (directClient == null || chatConfig == null) return;
         try {
-            ai.kompile.cli.main.chat.config.ModelDiscoveryHttp.refreshContextMetadata(chatConfig);
+            // Apply cached/static limits immediately (0 ms I/O) before starting the prompt.
             agenticLoop.refreshCompactionPolicy();
         } catch (RuntimeException ignored) {
-            // Discovery is bounded and optional; the provider's next usage report still wins.
+            // Best-effort initial policy refresh.
+        }
+        if (!ai.kompile.cli.main.chat.config.ModelDiscoveryHttp.needsContextMetadataRefresh(chatConfig)) {
+            return;
+        }
+        ChatConfig snapshot = chatConfig.copy();
+        Consumer<ChatConfig> refresher = contextMetadataRefresher;
+        Thread refresh = new Thread(() -> {
+            try {
+                refresher.accept(snapshot);
+                if (!resourcesClosed.get() && !interactiveFinished) {
+                    agenticLoop.refreshCompactionPolicy();
+                    sessionContext.wrap(this::refreshTokenSummaries).run();
+                }
+            } catch (RuntimeException ignored) {
+                // Discovery is bounded and optional; the provider's next usage report still wins.
+            }
+        }, "chat-metadata-refresh");
+        refresh.setDaemon(true);
+        metadataRefreshThread = refresh;
+        refresh.start();
+    }
+
+    private void cancelMetadataRefresh() {
+        Thread refresh = metadataRefreshThread;
+        metadataRefreshThread = null;
+        if (refresh != null && refresh.isAlive()) {
+            refresh.interrupt();
         }
     }
 
@@ -2015,6 +2123,7 @@ public class ChatRepl implements AutoCloseable {
     @Override
     public void close() {
         if (!resourcesClosed.compareAndSet(false, true)) return;
+        cancelMetadataRefresh();
         cancelTitleGeneration();
         try {
             if (interactiveInitialized && !interactiveFinished) finishInteractive(false, null);
@@ -2922,6 +3031,7 @@ public class ChatRepl implements AutoCloseable {
         LineReader reader = retainedReader;
         Terminal terminal = retainedTerminal;
         try {
+            cancelMetadataRefresh();
             acceptingProcessWakeups.set(false);
             agenticLoop.setBackgroundEligibilityListener(null);
             messageHandler.shutdown();
@@ -2929,7 +3039,7 @@ public class ChatRepl implements AutoCloseable {
             auxiliaryActivityRedraw = () -> { };
             if (testMilestoneDisplay != null) testMilestoneDisplay.close();
             projectActivityController.close();
-            closeAuxiliaryRepls();
+            closeAuxiliaryRepls(newConversationRequested);
             processManager.removeMonitorListener(processExitWakeListener);
             closeSubagentIdleWatchdog();
             shutdownScheduledLoops();
@@ -3006,13 +3116,24 @@ public class ChatRepl implements AutoCloseable {
             modelPickerActive = false;
 
             // Clean up provider-owned native processes before the general process manager.
+            // On /clear the JVM stays alive: tear down old vendor subprocesses asynchronously
+            // so the fresh prompt does not stall waiting on child exit grace periods.
             if (directClient != null) {
-                directClient.close();
+                if (newConversationRequested) {
+                    DirectLlmClient closingClient = directClient;
+                    submitAsyncClearTeardown(closingClient::close);
+                } else {
+                    directClient.close();
+                }
             }
 
             // Close project MCP children before the general process manager.
             dashboardController.close();
-            mcpBundleTools.close();
+            if (newConversationRequested && mcpBundleTools.hasActiveClients()) {
+                mcpBundleTools.closeAsync(ChatRepl::submitAsyncClearTeardown);
+            } else {
+                mcpBundleTools.close();
+            }
             mcpLogCleanup.run();
 
             // Stop mirroring before closing the manager it feeds.
@@ -4689,6 +4810,34 @@ public class ChatRepl implements AutoCloseable {
                 ChatCompleter.printAbove(SubagentConfigCommands.command(path, input));
             }
         } catch (IllegalArgumentException | IOException e) { ChatCompleter.showNotice(e.getMessage()); }
+    }
+
+    void handleCommandEnforcerCommand(CommandEnforcerCommands.Kind kind, String arguments) {
+        String input = arguments == null ? "" : arguments.strip();
+        Path path = kind.defaultPath();
+        try {
+            if (input.isEmpty()) {
+                if (activeReader == null) {
+                    ChatCompleter.showNotice("The settings wizard needs an interactive terminal. Use "
+                            + kind.slashCommand() + " status to inspect settings.");
+                    return;
+                }
+                PickerHistoryState history = beginPickerHistory(activeReader);
+                ChatCompleter.setTemporaryWindowActive(true);
+                try {
+                    CommandEnforcerCommands.wizard(kind, activeReader, path,
+                            tui::updateTemporaryWindow, tui::closeTemporaryWindow);
+                } finally {
+                    endPickerHistory(activeReader, history);
+                    ChatCompleter.setTemporaryWindowActive(false);
+                    tui.closeTemporaryWindow();
+                }
+            } else {
+                ChatCompleter.printAbove(CommandEnforcerCommands.command(kind, path, input));
+            }
+        } catch (IllegalArgumentException | IOException e) {
+            ChatCompleter.showNotice(e.getMessage());
+        }
     }
 
     void openModelFailoverWizard(SessionModelLadder ladder) {

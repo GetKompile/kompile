@@ -42,7 +42,8 @@ import java.util.function.Consumer;
 public class HttpDownloader implements DownloadService {
 
     private static final Logger log = LoggerFactory.getLogger(HttpDownloader.class);
-    private static final int BUFFER_SIZE = 8192;
+    private static final int BUFFER_SIZE = 256 * 1024;
+    private static final int SHA256_BUFFER_SIZE = 1024 * 1024;
     private static final int CONNECTION_TIMEOUT = 30000;
     private static final int READ_TIMEOUT = 120000;
 
@@ -99,17 +100,19 @@ public class HttpDownloader implements DownloadService {
                 url = buildGitHubReleaseUrl(request);
             }
 
-            // Download the file
+            // Download the file (hashing inline when not an archive to avoid re-reading multi-GB payloads)
             String fileName = getFileName(url);
             Path downloadPath = destination.resolve(fileName);
+            boolean isTarGz = fileName.endsWith(".tar.gz") || fileName.endsWith(".tgz");
+            MessageDigest inlineDigest = isTarGz ? null : MessageDigest.getInstance("SHA-256");
 
             long bytesDownloaded = downloadFile(url, downloadPath, request.getAuthToken(),
-                    progress -> progressCallback.accept(progress));
+                    inlineDigest, progress -> progressCallback.accept(progress));
 
             downloadedFiles.put("archive", downloadPath);
 
             // Extract if it's an archive
-            if (fileName.endsWith(".tar.gz") || fileName.endsWith(".tgz")) {
+            if (isTarGz) {
                 progressCallback.accept(DownloadProgress.extracting(fileName));
                 extractTarGz(downloadPath, destination);
                 Files.deleteIfExists(downloadPath);
@@ -123,10 +126,11 @@ public class HttpDownloader implements DownloadService {
                 downloadedFiles.put("model", downloadPath);
             }
 
-            // Calculate checksum
+            // Use inline checksum when available; otherwise compute on extracted model file
             Path modelPath = downloadedFiles.get("model");
-            String checksum = modelPath != null && Files.exists(modelPath)
-                    ? calculateSha256(modelPath) : null;
+            String checksum = inlineDigest != null
+                    ? formatSha256(inlineDigest.digest())
+                    : (modelPath != null && Files.exists(modelPath) ? calculateSha256(modelPath) : null);
 
             // Verify checksum if expected
             if (request.getExpectedChecksum() != null && checksum != null) {
@@ -231,16 +235,19 @@ public class HttpDownloader implements DownloadService {
                 destination,
                 requestHeaders,
                 maximumBytes,
+                null,
                 progress -> { });
     }
 
     private long downloadFile(String urlStr, Path destination, String authToken,
+                             MessageDigest inlineDigest,
                              Consumer<DownloadProgress> progressCallback) throws IOException {
         return downloadFile(
                 urlStr,
                 destination,
                 requestHeaders(authToken),
                 limits.getTotalBytes(),
+                inlineDigest,
                 progressCallback);
     }
 
@@ -249,6 +256,7 @@ public class HttpDownloader implements DownloadService {
             Path destination,
             Map<String, String> headers,
             long maximumBytes,
+            MessageDigest inlineDigest,
             Consumer<DownloadProgress> progressCallback) throws IOException {
         URI uri;
         try {
@@ -276,8 +284,8 @@ public class HttpDownloader implements DownloadService {
             }
             String fileName = destination.getFileName().toString();
 
-            try (InputStream in = new BufferedInputStream(response.body());
-                 OutputStream out = new BufferedOutputStream(Files.newOutputStream(destination))) {
+            try (InputStream in = new BufferedInputStream(response.body(), BUFFER_SIZE);
+                 OutputStream out = new BufferedOutputStream(Files.newOutputStream(destination), BUFFER_SIZE)) {
                 byte[] buffer = new byte[BUFFER_SIZE];
                 long bytesDownloaded = 0;
                 int bytesRead;
@@ -295,6 +303,9 @@ public class HttpDownloader implements DownloadService {
                                 "Remote download exceeded its configured byte limit");
                     }
                     out.write(buffer, 0, bytesRead);
+                    if (inlineDigest != null) {
+                        inlineDigest.update(buffer, 0, bytesRead);
+                    }
 
                     long now = System.currentTimeMillis();
                     if (now - lastProgressUpdate >= 500) {
@@ -382,14 +393,17 @@ public class HttpDownloader implements DownloadService {
 
     private String calculateSha256(Path file) throws IOException, NoSuchAlgorithmException {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (InputStream is = new BufferedInputStream(Files.newInputStream(file))) {
-            byte[] buffer = new byte[BUFFER_SIZE];
+        try (InputStream is = new BufferedInputStream(Files.newInputStream(file), SHA256_BUFFER_SIZE)) {
+            byte[] buffer = new byte[SHA256_BUFFER_SIZE];
             int bytesRead;
             while ((bytesRead = is.read(buffer)) != -1) {
                 digest.update(buffer, 0, bytesRead);
             }
         }
-        byte[] hashBytes = digest.digest();
+        return formatSha256(digest.digest());
+    }
+
+    private static String formatSha256(byte[] hashBytes) {
         StringBuilder sb = new StringBuilder("sha256:");
         for (byte b : hashBytes) {
             sb.append(String.format("%02x", b));

@@ -1,6 +1,7 @@
 package ai.kompile.cli.main.chat.exec;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.CommandEnforcerCommands;
 import ai.kompile.cli.main.chat.SessionModelLadder;
 import ai.kompile.cli.main.chat.SessionModelLadder.ModelRung;
 import ai.kompile.cli.main.chat.SubagentConfigCommands;
@@ -8,6 +9,8 @@ import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
 import ai.kompile.cli.main.chat.config.SubagentConfig;
 import ai.kompile.cli.main.chat.config.SubagentHarnessConfig;
 import ai.kompile.cli.main.chat.config.SubagentRoutes;
+import ai.kompile.cli.main.chat.enforcer.BuildEnforcerPolicy;
+import ai.kompile.cli.main.chat.enforcer.CommandEnforcerConfig;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -20,6 +23,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 import static ai.kompile.cli.main.chat.exec.WebCommandResolver.Status.*;
 
@@ -121,6 +125,84 @@ public final class WebHarnessSettings {
                     "/subagent-config", text, null, subagents());
         } catch (IOException | IllegalArgumentException error) {
             return invalid("/subagent-config");
+        }
+    }
+
+    public static ObjectNode buildEnforcer() throws IOException {
+        return commandEnforcerSnapshot(CommandEnforcerCommands.Kind.BUILD, CommandEnforcerConfig.buildPath());
+    }
+
+    public static ObjectNode processEnforcer() throws IOException {
+        return commandEnforcerSnapshot(CommandEnforcerCommands.Kind.PROCESS, CommandEnforcerConfig.processPath());
+    }
+
+    public static ObjectNode commandEnforcerSnapshot(CommandEnforcerCommands.Kind kind, Path path) throws IOException {
+        CommandEnforcerConfig config = CommandEnforcerCommands.load(kind, path);
+        ObjectNode data = JsonUtils.standardMapper().createObjectNode();
+        data.put("menu", kind == CommandEnforcerCommands.Kind.BUILD ? "build-enforcer" : "process-enforcer");
+        data.put("enabled", config.enabled());
+        data.put("path", path.toString());
+        data.set("bannedPatterns", JsonUtils.standardMapper().valueToTree(config.bannedPatterns()));
+        if (kind == CommandEnforcerCommands.Kind.BUILD) {
+            data.set("builtInBuildTools", JsonUtils.standardMapper()
+                    .valueToTree(new TreeSet<>(BuildEnforcerPolicy.BUILD_TOOL_HEADS)));
+        }
+        return data;
+    }
+
+    public static WebCommandResolver.Resolution buildEnforcer(String arguments) {
+        return commandEnforcer(CommandEnforcerCommands.Kind.BUILD, CommandEnforcerConfig.buildPath(), arguments);
+    }
+
+    public static WebCommandResolver.Resolution processEnforcer(String arguments) {
+        return commandEnforcer(CommandEnforcerCommands.Kind.PROCESS, CommandEnforcerConfig.processPath(), arguments);
+    }
+
+    public static WebCommandResolver.Resolution commandEnforcer(
+            CommandEnforcerCommands.Kind kind, Path path, String arguments) {
+        String rest = arguments == null ? "" : arguments.strip();
+        String cmd = kind.slashCommand();
+        try {
+            boolean menu = rest.isEmpty() || rest.equalsIgnoreCase("status");
+            String text;
+            if (rest.startsWith("save ")) {
+                JsonNode draft = object(rest.substring(5), Set.of("enabled", "bannedPatterns"));
+                boolean enabled = bool(draft, "enabled");
+                JsonNode patternsNode = draft.path("bannedPatterns");
+                if (!patternsNode.isArray()) {
+                    throw new IllegalArgumentException("bannedPatterns must be an array of regex strings");
+                }
+                List<String> patterns = new ArrayList<>();
+                for (JsonNode item : patternsNode) {
+                    if (!item.isTextual()) {
+                        throw new IllegalArgumentException("Ban patterns must be strings");
+                    }
+                    patterns.add(item.textValue());
+                }
+                CommandEnforcerConfig updated = new CommandEnforcerConfig(enabled, patterns);
+                CommandEnforcerCommands.save(kind, path, updated);
+                text = kind.label() + " configuration saved; applies immediately.";
+            } else if (menu) {
+                CommandEnforcerConfig current = CommandEnforcerCommands.load(kind, path);
+                text = CommandEnforcerCommands.status(kind, path, current);
+            } else {
+                text = CommandEnforcerCommands.command(kind, path, rest);
+            }
+            return new WebCommandResolver.Resolution(menu ? INTERACTION_REQUIRED : COMPLETED,
+                    cmd, text, null, commandEnforcerSnapshot(kind, path));
+        } catch (IllegalArgumentException error) {
+            String msg = error.getMessage();
+            String safeMessage = (msg != null && (msg.startsWith("Invalid regex pattern")
+                    || msg.startsWith("Ban patterns")
+                    || msg.startsWith("No ban pattern found")
+                    || msg.startsWith("Usage:")))
+                    ? msg
+                    : "Invalid " + kind.label().toLowerCase(Locale.ROOT)
+                            + " settings; no changes saved. Use status, on, off, ban <regex>, unban <regex>, clear-bans, or save <JSON>.";
+            return new WebCommandResolver.Resolution(INVALID, cmd, safeMessage, null);
+        } catch (IOException error) {
+            return new WebCommandResolver.Resolution(INVALID, cmd,
+                    "Could not read or save " + kind.label().toLowerCase(Locale.ROOT) + " settings.", null);
         }
     }
 

@@ -526,6 +526,7 @@ public class PerformanceHarness {
         }
     }
 
+    public boolean isInitialized() { return initialized; }
     public HarnessConfig getConfig() { return config; }
     public ModelPerformanceStore getStore() { ensureInitialized(); return store; }
     public ModelRouter getRouter() { ensureInitialized(); return router; }

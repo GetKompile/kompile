@@ -18,7 +18,12 @@ import ai.kompile.cli.main.auth.oauth.OAuthCredentialManager;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderRegistry;
 import ai.kompile.cli.main.blob.BlobStoreRegistry;
+import ai.kompile.cli.main.chat.ChatCommandCatalog;
 import ai.kompile.cli.main.chat.ChatHistory;
+import ai.kompile.cli.main.chat.ReminderManager;
+import ai.kompile.cli.main.chat.SessionModelLadder;
+import ai.kompile.cli.main.chat.agent.AgentConfig;
+import ai.kompile.cli.main.chat.config.AttachmentInput;
 import ai.kompile.cli.main.chat.config.ChatConfig;
 import ai.kompile.cli.main.chat.config.ChatProvider;
 import ai.kompile.cli.main.chat.config.ChatProviderRegistry;
@@ -35,11 +40,21 @@ import ai.kompile.cli.main.chat.skill.CustomSkillLoader;
 import ai.kompile.cli.main.chat.skill.SkillConfig;
 import ai.kompile.cli.main.chat.skill.SkillRegistry;
 import ai.kompile.cli.main.chat.tools.CliTool;
+import ai.kompile.cli.main.chat.tools.CostTool;
+import ai.kompile.cli.main.chat.tools.EnforcerConfigTool;
+import ai.kompile.cli.main.chat.tools.GcTool;
+import ai.kompile.cli.main.chat.tools.HooksTool;
+import ai.kompile.cli.main.chat.tools.IntegrationsTool;
 import ai.kompile.cli.main.chat.tools.MemoryTool;
 import ai.kompile.cli.main.chat.tools.PeerTool;
+import ai.kompile.cli.main.chat.tools.ProgressTool;
+import ai.kompile.cli.main.chat.tools.ProviderAccountsTool;
 import ai.kompile.cli.main.chat.tools.SourcesTool;
+import ai.kompile.cli.main.chat.tools.TodoReadTool;
+import ai.kompile.cli.main.chat.tools.TodoWriteTool;
 import ai.kompile.cli.main.chat.tools.ToolContext;
 import ai.kompile.cli.main.chat.tools.ToolResult;
+import ai.kompile.cli.main.chat.tools.TranscriptSearchTool;
 import ai.kompile.cli.main.chat.tools.WebFetchTool;
 import ai.kompile.cli.main.chat.tools.WebSearchTool;
 import ai.kompile.cli.main.coordination.CoordinationStateManager;
@@ -68,6 +83,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -97,6 +113,12 @@ public final class MobileHarnessEngine implements AutoCloseable {
     private final Path workDir;
     private final int installedCaCertCount;
     private final CoordinationStateManager coordination;
+    private final MobileSettingsBridge settingsBridge;
+    private final MobileInsightsBridge insightsBridge;
+    private final MobileTasksAndLogsBridge tasksAndLogsBridge;
+    private final MobileIntegrationsAndChannelsBridge integrationsAndChannelsBridge;
+    private final MobileStorageBridge storageBridge;
+    private final MobileAudioBridge audioBridge = new MobileAudioBridge();
     private final MobileOAuthSessionManager oauthSessions = new MobileOAuthSessionManager();
     private final Map<String, ChatTurnSession> activeTurns = new ConcurrentHashMap<>();
     private final Map<String, DirectLlmClient> sessionClients = new ConcurrentHashMap<>();
@@ -113,6 +135,11 @@ public final class MobileHarnessEngine implements AutoCloseable {
         Files.createDirectories(this.workDir);
         this.installedCaCertCount = MobileTrustStoreInstaller.installFromPemBundle(caCertsPem);
         this.coordination = new CoordinationStateManager(this.kompileHome.resolve("coordination"), "mobile-harness", MAPPER);
+        this.settingsBridge = new MobileSettingsBridge(this.kompileHome, this.workDir);
+        this.insightsBridge = new MobileInsightsBridge(this.kompileHome, this.workDir);
+        this.tasksAndLogsBridge = new MobileTasksAndLogsBridge(this.kompileHome, this.workDir, this.coordination);
+        this.integrationsAndChannelsBridge = new MobileIntegrationsAndChannelsBridge(this.kompileHome);
+        this.storageBridge = new MobileStorageBridge(this.kompileHome, this.workDir);
     }
 
     public Path kompileHome() {
@@ -196,6 +223,101 @@ public final class MobileHarnessEngine implements AutoCloseable {
             case "sessions.rename" -> handleSessionsRename(params);
             case "sessions.delete" -> handleSessionsDelete(params);
             case "sessions.clear_context" -> handleSessionsClearContext(params);
+            case "sessions.state_get" -> settingsBridge.getSessionState(params.path("sessionId").asText("default"));
+            case "sessions.state_set" -> settingsBridge.updateSessionState(params);
+            // Slash Commands & Chat Capabilities / Compaction
+            case "command.catalog" -> handleCommandCatalog();
+            case "command.execute" -> handleCommandExecute(params);
+            case "chat.capabilities" -> handleChatCapabilities();
+            case "chat.context_budget" -> handleContextBudget(params);
+            case "chat.compact" -> handleCompact(params);
+            // Session Config, Failover, Safety (Permissions & Hooks), Enforcer, Reminders, Loops, Queue
+            case "settings.subagents_get" -> settingsBridge.getSubagentPolicy();
+            case "settings.subagents_set" -> settingsBridge.saveSubagentPolicy(params);
+            case "settings.failover_get" -> settingsBridge.getFailover(params);
+            case "settings.failover_set" -> settingsBridge.saveFailover(params);
+            case "settings.permissions_get" -> settingsBridge.getPermissions(mobileToolContext(params.path("sessionId").asText("default")));
+            case "settings.permissions_set" -> settingsBridge.mutatePermissions(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "settings.hooks_get" -> settingsBridge.getHooks(mobileToolContext(params.path("sessionId").asText("default")));
+            case "settings.hooks_mutate" -> settingsBridge.mutateHooks(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "settings.enforcers_get" -> settingsBridge.getEnforcers();
+            case "settings.enforcers_set" -> settingsBridge.saveEnforcer(params);
+            case "settings.autocompact_get" -> settingsBridge.getAutoCompact(loadConfig());
+            case "settings.autocompact_set" -> settingsBridge.setAutoCompact(loadConfig(), params);
+            case "reminders.list" -> settingsBridge.listReminders(params);
+            case "reminders.add" -> settingsBridge.addReminder(params);
+            case "reminders.remove" -> settingsBridge.removeReminder(params);
+            case "reminders.clear" -> settingsBridge.clearReminders(params);
+            case "loops.list" -> settingsBridge.listLoops(params);
+            case "loops.add" -> settingsBridge.addLoop(params);
+            case "loops.remove" -> settingsBridge.mutateLoop("remove", params);
+            case "loops.pause" -> settingsBridge.mutateLoop("pause", params);
+            case "loops.resume" -> settingsBridge.mutateLoop("resume", params);
+            case "queue.list" -> settingsBridge.listQueue(params);
+            case "queue.add" -> settingsBridge.addQueueItem(params);
+            case "queue.remove" -> settingsBridge.removeQueueItem(params);
+            case "queue.clear" -> settingsBridge.clearQueue(params);
+            // Dashboard, Insights, Cost & Metrics
+            case "insights.query" -> insightsBridge.queryInsights(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "insights.config_get" -> insightsBridge.getInsightsConfig();
+            case "insights.config_set" -> insightsBridge.saveInsightsConfig(params);
+            case "insights.cost" -> insightsBridge.getCostReport(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "insights.usage" -> insightsBridge.getUsageQuota(loadConfig());
+            case "insights.dashboard" -> insightsBridge.getDashboard(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "metrics.summary" -> insightsBridge.getSessionMetrics(params);
+            // Tasks, Durable Subagents & Logs
+            case "tasks.todos" -> tasksAndLogsBridge.handleTodos(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "tasks.progress" -> tasksAndLogsBridge.handleProgressReports(params);
+            case "tasks.timeline" -> tasksAndLogsBridge.handleTimeline(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "subagents.manage" -> tasksAndLogsBridge.handleSubagents(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "subagents.breakdown" -> tasksAndLogsBridge.handleSubagentBreakdown(params);
+            case "logs.list" -> tasksAndLogsBridge.listLogs(params);
+            case "logs.read" -> tasksAndLogsBridge.readLog(params);
+            // Auth Extensions (OAuth Client Registration) + Integrations & Channels
+            case "auth.client_set" -> handleAuthMutation("client-set", params);
+            case "auth.client_remove" -> handleAuthMutation("client-remove", params);
+            case "integrations.status" -> integrationsAndChannelsBridge.integrationsStatus(credentialStore());
+            case "integrations.client_set" -> integrationsAndChannelsBridge.integrationsAction("client-set", params, credentialStore());
+            case "integrations.client_remove" -> integrationsAndChannelsBridge.integrationsAction("client-remove", params, credentialStore());
+            case "integrations.obsidian_save" -> integrationsAndChannelsBridge.integrationsAction("obsidian-save", params, credentialStore());
+            case "integrations.obsidian_remove" -> integrationsAndChannelsBridge.integrationsAction("obsidian-remove", params, credentialStore());
+            case "integrations.erp_save" -> integrationsAndChannelsBridge.integrationsAction("erp-save", params, credentialStore());
+            case "integrations.erp_remove" -> integrationsAndChannelsBridge.integrationsAction("erp-remove", params, credentialStore());
+            case "integrations.execute" -> integrationsAndChannelsBridge.integrationsExecuteTool(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "channels.providers" -> integrationsAndChannelsBridge.channelProviders(params);
+            case "channels.list" -> integrationsAndChannelsBridge.listChannels(params);
+            case "channels.save" -> integrationsAndChannelsBridge.saveChannel(params);
+            case "channels.enable" -> integrationsAndChannelsBridge.toggleChannel(params, true);
+            case "channels.disable" -> integrationsAndChannelsBridge.toggleChannel(params, false);
+            case "channels.delete" -> integrationsAndChannelsBridge.deleteChannel(params);
+            case "channels.test" -> integrationsAndChannelsBridge.testOrDeliverChannel(params, false);
+            case "channels.deliver" -> integrationsAndChannelsBridge.testOrDeliverChannel(params, true);
+            case "channels.telegram_start_pairing" -> integrationsAndChannelsBridge.telegramAction("start_pairing", params);
+            case "channels.telegram_get_pairing" -> integrationsAndChannelsBridge.telegramAction("get_pairing", params);
+            case "channels.telegram_approve_pairing" -> integrationsAndChannelsBridge.telegramAction("approve_pairing", params);
+            case "channels.telegram_reject_pairing" -> integrationsAndChannelsBridge.telegramAction("reject_pairing", params);
+            case "channels.telegram_diagnostics" -> integrationsAndChannelsBridge.telegramAction("diagnostics", params);
+            case "channels.telegram_webhook_get" -> integrationsAndChannelsBridge.telegramAction("webhook_get", params);
+            case "channels.telegram_webhook_delete" -> integrationsAndChannelsBridge.telegramAction("webhook_delete", params);
+            // Storage & Disk Space / GC
+            case "storage.overview" -> storageBridge.overview();
+            case "storage.browse" -> storageBridge.browse(params);
+            case "storage.gc" -> storageBridge.runGc(params, mobileToolContext(params.path("sessionId").asText("default")));
+            case "storage.config_get" -> storageBridge.getGcConfig();
+            case "storage.config_set" -> storageBridge.saveGcConfig(params);
+            case "storage.log_retention_set" -> storageBridge.saveLogRetention(params);
+            case "storage.caches_clear" -> storageBridge.clearCachesOrTmp(false);
+            case "storage.tmp_clear" -> storageBridge.clearCachesOrTmp(true);
+            case "storage.session_tmp_clear" -> storageBridge.clearSessionTmp(params);
+            // Blob test & Skill expand & Role CRUD
+            case "blob.test" -> handleBlobTest(params);
+            case "skills.expand" -> handleSkillsExpand(params);
+            case "roles.save" -> handleRolesSave(params);
+            case "roles.delete" -> handleRolesDelete(params);
+            // Real-time audio synthesis streaming
+            case "audio.stream_start" -> audioBridge.startStream(params);
+            case "audio.stream_poll" -> audioBridge.pollStream(params);
+            case "audio.stream_cancel" -> audioBridge.cancelStream(params);
             default -> errorNode("Unknown mobile harness method: " + method);
         };
     }
@@ -679,12 +801,337 @@ public final class MobileHarnessEngine implements AutoCloseable {
         if (sessionId.isEmpty()) {
             closeSessionClients();
         } else {
-            DirectLlmClient removed = sessionClients.remove(sessionId);
-            if (removed != null) {
-                try { removed.close(); } catch (Exception ignored) { }
-            }
+            sessionClients.entrySet().removeIf(entry -> {
+                if (entry.getKey().startsWith(sessionId + "::") || entry.getKey().equals(sessionId)) {
+                    try { entry.getValue().close(); } catch (Exception ignored) { }
+                    return true;
+                }
+                return false;
+            });
         }
         return ok().put("sessionId", sessionId);
+    }
+
+    // ── Slash Commands, Capabilities, Context Budget & Compaction ─────────────
+
+    private ObjectNode handleCommandCatalog() {
+        ObjectNode out = ok();
+        ArrayNode commands = out.putArray("commands");
+        for (ChatCommandCatalog.Entry entry : ChatCommandCatalog.entries()) {
+            if (entry.webSupport() == ChatCommandCatalog.WebSupport.SUPPORTED) {
+                ObjectNode item = commands.addObject();
+                item.put("name", entry.name());
+                item.put("command", "/" + entry.name());
+                item.put("support", entry.webSupport().name());
+            }
+        }
+        for (SkillConfig skill : loadSkillRegistry().all()) {
+            ObjectNode item = commands.addObject();
+            item.put("name", skill.getName());
+            item.put("command", "/" + skill.getName());
+            item.put("support", "SKILL");
+            item.put("description", nullToEmpty(skill.getDescription()));
+        }
+        return out;
+    }
+
+    private ObjectNode handleCommandExecute(JsonNode params) throws Exception {
+        String raw = params.path("command").asText("").trim();
+        if (raw.isEmpty()) {
+            raw = params.path("input").asText("").trim();
+        }
+        if (raw.isEmpty()) {
+            return errorNode("Command text is required.");
+        }
+        if (!raw.startsWith("/")) {
+            raw = "/" + raw;
+        }
+        String sessionId = params.path("sessionId").asText("default").trim();
+        if (sessionId.isEmpty()) sessionId = "default";
+
+        String body = raw.substring(1).trim();
+        int sp = body.indexOf(' ');
+        String name = (sp >= 0 ? body.substring(0, sp) : body).toLowerCase(Locale.ROOT);
+        String args = sp >= 0 ? body.substring(sp + 1).trim() : "";
+
+        ObjectNode req = MAPPER.createObjectNode();
+        req.put("sessionId", sessionId);
+        req.put("arguments", args);
+
+        ObjectNode out = switch (name) {
+            case "help" -> buildHelpCommandOutput();
+            case "status" -> dispatch("config.get", req);
+            case "stats", "cost" -> dispatch("insights.cost", req);
+            case "insights" -> dispatch("insights.query", req);
+            case "dashboard" -> {
+                req.put("topic", args.isEmpty() ? "overview" : args);
+                yield dispatch("insights.dashboard", req);
+            }
+            case "todos", "todo" -> dispatch("tasks.todos", req);
+            case "progress-reports" -> {
+                req.put("subagentsOnly", false);
+                yield dispatch("tasks.progress", req);
+            }
+            case "progress-reports-subagents" -> {
+                req.put("subagentsOnly", true);
+                yield dispatch("tasks.progress", req);
+            }
+            case "timeline" -> dispatch("tasks.timeline", req);
+            case "subagents" -> dispatch("subagents.manage", req);
+            case "subagent-breakdown" -> dispatch("subagents.breakdown", req);
+            case "logs" -> dispatch("logs.list", req);
+            case "plan" -> {
+                if ("on".equalsIgnoreCase(args) || "true".equalsIgnoreCase(args)) {
+                    req.put("planMode", true);
+                    yield dispatch("sessions.state_set", req);
+                } else if ("off".equalsIgnoreCase(args) || "false".equalsIgnoreCase(args)) {
+                    req.put("planMode", false);
+                    yield dispatch("sessions.state_set", req);
+                } else {
+                    yield dispatch("sessions.state_get", req);
+                }
+            }
+            case "mode" -> {
+                if (!args.isEmpty()) {
+                    req.put("mode", args);
+                    yield dispatch("sessions.state_set", req);
+                }
+                yield dispatch("sessions.state_get", req);
+            }
+            case "thinking" -> {
+                if (!args.isEmpty()) {
+                    req.put("thinking", args);
+                    yield dispatch("sessions.state_set", req);
+                }
+                yield dispatch("sessions.state_get", req);
+            }
+            case "auto-compact" -> {
+                if ("on".equalsIgnoreCase(args) || "off".equalsIgnoreCase(args)) {
+                    req.put("enabled", "on".equalsIgnoreCase(args));
+                    yield dispatch("settings.autocompact_set", req);
+                }
+                yield dispatch("settings.autocompact_get", req);
+            }
+            case "compact" -> dispatch("chat.compact", req);
+            case "clear" -> dispatch("sessions.clear_context", req);
+            case "title" -> {
+                req.put("title", args);
+                yield dispatch("sessions.rename", req);
+            }
+            case "sessions" -> dispatch("sessions.list", req);
+            case "permissions" -> dispatch("settings.permissions_get", req);
+            case "hooks" -> dispatch("settings.hooks_get", req);
+            case "enforcer" -> dispatch("settings.enforcers_get", req);
+            case "reminders", "reminder" -> dispatch("reminders.list", req);
+            case "loop", "loops" -> dispatch("loops.list", req);
+            case "queue" -> dispatch("queue.list", req);
+            case "skills" -> dispatch("skills.list", req);
+            case "roles" -> dispatch("roles.list", req);
+            case "sources" -> {
+                req.put("action", "list");
+                yield dispatch("sources.execute", req);
+            }
+            case "peers" -> {
+                req.put("action", "list");
+                yield dispatch("peer.execute", req);
+            }
+            case "integrations" -> dispatch("integrations.status", req);
+            case "channels" -> dispatch("channels.list", req);
+            case "storage" -> dispatch("storage.overview", req);
+            case "gc" -> {
+                req.put("dryRun", !args.contains("apply") && !args.contains("run"));
+                yield dispatch("storage.gc", req);
+            }
+            default -> {
+                req.put("name", name);
+                req.put("arguments", args);
+                ObjectNode skillExpanded = handleSkillsExpand(req);
+                if (skillExpanded.path("ok").asBoolean(false)) {
+                    skillExpanded.put("status", "MODEL_INPUT");
+                    skillExpanded.put("command", "/" + name);
+                    skillExpanded.put("handled", true);
+                    skillExpanded.put("text", "Expanded skill /" + name);
+                    yield skillExpanded;
+                }
+                ObjectNode unknown = ok();
+                unknown.put("status", "UNKNOWN_COMMAND");
+                unknown.put("command", "/" + name);
+                unknown.put("handled", true);
+                unknown.put("text", "Unknown command: /" + name + ". Type /help for supported commands.");
+                yield unknown;
+            }
+        };
+        if (!out.has("command")) out.put("command", "/" + name);
+        if (!out.has("handled")) out.put("handled", true);
+        if (!out.has("text") && !out.has("output")) {
+            out.put("text", out.toPrettyString());
+        }
+        if (!out.has("output") && out.has("text")) {
+            out.put("output", out.path("text").asText(""));
+        }
+        out.put("sessionId", sessionId);
+        return out;
+    }
+
+    private ObjectNode buildHelpCommandOutput() {
+        ObjectNode out = ok();
+        StringBuilder sb = new StringBuilder("Available commands:\n");
+        for (ChatCommandCatalog.Entry entry : ChatCommandCatalog.entries()) {
+            if (entry.webSupport() == ChatCommandCatalog.WebSupport.SUPPORTED) {
+                sb.append("  /").append(entry.name()).append('\n');
+            }
+        }
+        out.put("status", "COMPLETED");
+        out.put("text", sb.toString().trim());
+        out.put("output", sb.toString().trim());
+        return out;
+    }
+
+    private ObjectNode handleChatCapabilities() {
+        ObjectNode out = ok();
+        out.put("slashCommands", true);
+        out.put("attachments", true);
+        out.put("planMode", true);
+        out.put("thinkingControl", true);
+        out.put("failoverLadders", true);
+        out.put("compaction", true);
+        out.put("insights", true);
+        out.put("storageGc", true);
+        out.put("integrations", true);
+        out.put("channels", true);
+        out.put("peerHostControl", true);
+        out.set("commands", handleCommandCatalog().path("commands"));
+        return out;
+    }
+
+    private ObjectNode handleContextBudget(JsonNode params) {
+        String sessionId = params.path("sessionId").asText("default").trim();
+        ChatConfig cfg = loadConfig();
+        int contextWindow = cfg.getContextWindowTokens() > 0 ? cfg.getContextWindowTokens() : 128_000;
+        int maxOutput = cfg.getMaxOutputTokens() > 0 ? cfg.getMaxOutputTokens() : 8_192;
+        long estimatedTokens = 0L;
+        try {
+            ChatHistory history = new ChatHistory(sessionId);
+            long totalChars = 0L;
+            for (ChatHistory.Turn t : history.readTurns()) {
+                totalChars += nullToEmpty(t.content()).length();
+            }
+            estimatedTokens = totalChars / 4L;
+        } catch (Exception ignored) {
+        }
+        double pct = contextWindow > 0 ? Math.min(100.0, (estimatedTokens * 100.0) / contextWindow) : 0.0;
+        ObjectNode out = ok();
+        out.put("sessionId", sessionId);
+        out.put("estimatedTokens", estimatedTokens);
+        out.put("contextWindowTokens", contextWindow);
+        out.put("maxOutputTokens", maxOutput);
+        out.put("percentUsed", Math.round(pct * 10.0) / 10.0);
+        out.put("autoCompactEnabled", cfg.isAutoCompactEnabled());
+        out.put("autoCompactThreshold", cfg.getAutoCompactThreshold());
+        return out;
+    }
+
+    private ObjectNode handleCompact(JsonNode params) {
+        String sessionId = params.path("sessionId").asText("default").trim();
+        DirectLlmClient activeClient = null;
+        for (Map.Entry<String, DirectLlmClient> e : sessionClients.entrySet()) {
+            if (e.getKey().startsWith(sessionId + "::")) {
+                activeClient = e.getValue();
+                break;
+            }
+        }
+        if (activeClient != null) {
+            try {
+                DirectLlmClient.NativeCompactionResult res = activeClient.tryNativeCompact(null);
+                if (res != null && res.applied()) {
+                    return ok()
+                            .put("sessionId", sessionId)
+                            .put("compacted", true)
+                            .put("strategy", "native")
+                            .put("message", "Compacted session context natively.");
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        handleSessionsClearContext(MAPPER.createObjectNode().put("sessionId", sessionId));
+        return ok()
+                .put("sessionId", sessionId)
+                .put("compacted", true)
+                .put("strategy", "reset")
+                .put("message", "Reset in-memory session context window; transcript history preserved on disk.");
+    }
+
+    private ObjectNode handleBlobTest(JsonNode params) throws IOException {
+        String name = params.path("name").asText("").trim();
+        if (name.isEmpty()) {
+            return errorNode("Blob store name is required.");
+        }
+        BlobStoreConfig cfg = BlobStoreConfig.load(BlobStoreConfig.configFile(kompileHome));
+        BlobStoreConfig.StoreEntry entry = cfg.stores.get(name);
+        if (entry == null) {
+            return errorNode("Unknown blob store: " + name);
+        }
+        String provider = nullToEmpty(entry.provider).toLowerCase(Locale.ROOT);
+        if ("local".equals(provider) || "filesystem".equals(provider)) {
+            Path p = Path.of(nullToEmpty(entry.localPath));
+            boolean exists = Files.exists(p);
+            return ok()
+                    .put("name", name)
+                    .put("reachable", exists)
+                    .put("message", exists ? "Local blob store directory exists." : "Local directory does not exist yet: " + p);
+        }
+        boolean configured = entry.bucket != null && !entry.bucket.isBlank();
+        return ok()
+                .put("name", name)
+                .put("reachable", configured)
+                .put("message", configured
+                        ? "Blob store '" + name + "' (" + entry.provider + ") configuration validated for bucket '" + entry.bucket + "'."
+                        : "Blob store '" + name + "' is missing bucket configuration.");
+    }
+
+    private ObjectNode handleSkillsExpand(JsonNode params) {
+        String name = params.path("name").asText("").trim();
+        String args = params.path("arguments").asText("").trim();
+        SkillConfig skill = loadSkillRegistry().get(name);
+        if (skill == null) {
+            return errorNode("Unknown skill: " + name);
+        }
+        return ok()
+                .put("name", name)
+                .put("expanded", skill.expandTemplate(args));
+    }
+
+    private ObjectNode handleRolesSave(JsonNode params) throws IOException {
+        String name = params.path("name").asText("").trim();
+        String systemPrompt = params.path("systemPrompt").asText("").trim();
+        if (name.isEmpty() || systemPrompt.isEmpty()) {
+            return errorNode("Both role name and systemPrompt are required.");
+        }
+        if (!name.matches("[A-Za-z0-9._-]{1,64}")) {
+            return errorNode("Invalid role name.");
+        }
+        String displayName = params.path("displayName").asText(name).trim();
+        String description = params.path("description").asText("").trim();
+        Path rolesDir = kompileHome.resolve("roles");
+        Files.createDirectories(rolesDir);
+        StringBuilder md = new StringBuilder();
+        md.append("---\n")
+                .append("name: ").append(name).append("\n")
+                .append("displayName: ").append(displayName).append("\n")
+                .append("description: ").append(description).append("\n")
+                .append("---\n\n")
+                .append(systemPrompt).append("\n");
+        Files.writeString(rolesDir.resolve(name + ".md"), md.toString(), StandardCharsets.UTF_8);
+        return ok().put("name", name).put("message", "Saved role '" + name + "'.");
+    }
+
+    private ObjectNode handleRolesDelete(JsonNode params) throws IOException {
+        String name = params.path("name").asText("").trim();
+        if (name.isEmpty() || !name.matches("[A-Za-z0-9._-]{1,64}")) {
+            return errorNode("Invalid role name.");
+        }
+        boolean deleted = Files.deleteIfExists(kompileHome.resolve("roles").resolve(name + ".md"));
+        return ok().put("name", name).put("deleted", deleted);
     }
 
     // ── Streaming Agentic Chat (Cloud Providers + Kompile Peer + Host Tools) ──
@@ -713,6 +1160,10 @@ public final class MobileHarnessEngine implements AutoCloseable {
             String baseUrlOverride = blankToNull(params.path("baseUrl").asText(null));
             String credentialOverride = blankToNull(params.path("credentialName").asText(null));
             String roleOverride = blankToNull(params.path("role").asText(null));
+            String thinkingOverride = blankToNull(params.path("thinking").asText(null));
+            boolean planMode = params.has("planMode")
+                    ? params.path("planMode").asBoolean(false)
+                    : settingsBridge.sessionStateStore().loadPlanMode(sessionId, workDir);
             boolean enableTools = params.path("enableTools").asBoolean(true);
             boolean includeMemory = params.path("includeMemory").asBoolean(cfg.isDefaultMemory());
 
@@ -720,6 +1171,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
             if (modelOverride != null) cfg.setModel(modelOverride);
             if (baseUrlOverride != null) cfg.setBaseUrl(baseUrlOverride);
             if (credentialOverride != null) cfg.setCredentialName(credentialOverride);
+            if (thinkingOverride != null) cfg.setThinking(thinkingOverride);
 
             if (cfg.getProvider() == null || cfg.getProvider().isBlank()) {
                 return MAPPER.writeValueAsString(errorNode("No remote or peer provider selected."));
@@ -735,9 +1187,24 @@ public final class MobileHarnessEngine implements AutoCloseable {
                 }
             }
 
+            List<AttachmentInput> attachments = new ArrayList<>();
+            JsonNode attachNode = params.path("attachments");
+            if (attachNode.isArray()) {
+                for (JsonNode n : attachNode) {
+                    if (n.isObject()) {
+                        attachments.add(new AttachmentInput(
+                                n.path("path").asText(""),
+                                n.path("mimeType").asText("text/plain"),
+                                n.path("isImage").asBoolean(false),
+                                n.hasNonNull("base64Data") ? n.get("base64Data").asText() : null,
+                                n.hasNonNull("textContent") ? n.get("textContent").asText() : null));
+                    }
+                }
+            }
+
             ChatTurnSession turn = new ChatTurnSession(
                     turnId, sessionId, userMessage, cfg, roleOverride,
-                    enableTools, includeMemory, hostToolDefs);
+                    planMode, enableTools, includeMemory, hostToolDefs, attachments);
             activeTurns.put(turnId, turn);
             turn.start();
 
@@ -797,9 +1264,11 @@ public final class MobileHarnessEngine implements AutoCloseable {
         private final String userMessage;
         private final ChatConfig config;
         private final String roleOverride;
+        private final boolean planMode;
         private final boolean enableTools;
         private final boolean includeMemory;
         private final List<ObjectNode> hostToolDefs;
+        private final List<AttachmentInput> attachments;
 
         private final BlockingQueue<ObjectNode> events = new LinkedBlockingQueue<>();
         private final Map<String, CompletableFuture<ToolCallResultInput>> pendingHostCalls = new ConcurrentHashMap<>();
@@ -813,17 +1282,21 @@ public final class MobileHarnessEngine implements AutoCloseable {
                 String userMessage,
                 ChatConfig config,
                 String roleOverride,
+                boolean planMode,
                 boolean enableTools,
                 boolean includeMemory,
-                List<ObjectNode> hostToolDefs) {
+                List<ObjectNode> hostToolDefs,
+                List<AttachmentInput> attachments) {
             this.turnId = turnId;
             this.sessionId = sessionId;
             this.userMessage = userMessage;
             this.config = config;
             this.roleOverride = roleOverride;
+            this.planMode = planMode;
             this.enableTools = enableTools;
             this.includeMemory = includeMemory;
             this.hostToolDefs = hostToolDefs;
+            this.attachments = attachments == null ? List.of() : List.copyOf(attachments);
         }
 
         void start() {
@@ -845,9 +1318,10 @@ public final class MobileHarnessEngine implements AutoCloseable {
             try {
                 emit("phase", n -> n.put("phase", "preparing"));
 
-                // Expand /skill invocation if present.
+                // Expand /skill invocation if present and apply session/project reminders.
                 String effectiveMessage = expandSkillInvocation(userMessage);
-                String systemPrompt = buildMobileSystemPrompt(roleOverride, includeMemory);
+                effectiveMessage = new ReminderManager(MAPPER, sessionId, workDir).decorateUserTurn(effectiveMessage);
+                String systemPrompt = buildMobileSystemPrompt(roleOverride, includeMemory, planMode);
 
                 ChatHistory history = sessionHistories.computeIfAbsent(sessionId, id -> {
                     ChatHistory h = new ChatHistory(id);
@@ -916,8 +1390,55 @@ public final class MobileHarnessEngine implements AutoCloseable {
                             currentUserInput,
                             systemPrompt,
                             toolDefs.isEmpty() ? null : toolDefs,
-                            pendingResults);
+                            pendingResults,
+                            null,
+                            round == 0 ? attachments : List.of());
+                    if (result.failed && !result.cancelled && !cancelled.get()) {
+                        SessionModelLadder ladder = SessionModelLadder.load(sessionId, workDir);
+                        if (ladder.enabled() && !ladder.rungs().isEmpty()) {
+                            for (SessionModelLadder.ModelRung rung : ladder.rungs()) {
+                                if (cancelled.get()) break;
+                                String rungModel = rung.model();
+                                if (rungModel == null || rungModel.isBlank()) continue;
+                                emit("phase", n -> n.put("phase", "failover:" + rungModel));
+                                ChatConfig fallbackCfg = loadConfig();
+                                if (rung.provider() != null && !rung.provider().isBlank()) {
+                                    fallbackCfg.setProvider(rung.provider());
+                                }
+                                fallbackCfg.setModel(rungModel);
+                                if (rung.credentialName() != null && !rung.credentialName().isBlank()) {
+                                    fallbackCfg.setCredentialName(rung.credentialName());
+                                }
+                                try (DirectLlmClient fallbackClient = new DirectLlmClient(fallbackCfg, MAPPER, workDir)) {
+                                    fallbackClient.setTranscriptSessionId(sessionId);
+                                    fallbackClient.setCancelSignal(cancelled);
+                                    fallbackClient.setOutputConsumer(chunk -> {
+                                        if (chunk != null && !chunk.isEmpty()) emit("text", n -> n.put("delta", chunk));
+                                    });
+                                    fallbackClient.setThinkingConsumer(chunk -> {
+                                        if (chunk != null && !chunk.isEmpty()) emit("thinking", n -> n.put("delta", chunk));
+                                    });
+                                    DirectLlmClient.StreamResult retryRes = fallbackClient.streamChat(
+                                            currentUserInput, systemPrompt, toolDefs.isEmpty() ? null : toolDefs,
+                                            pendingResults, rungModel, round == 0 ? attachments : List.of());
+                                    if (!retryRes.failed) {
+                                        result = retryRes;
+                                        break;
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                    }
                     lastResult = result;
+                    if (result.inputTokens > 0 || result.outputTokens > 0) {
+                        final long pTok = result.inputTokens;
+                        final long cTok = result.outputTokens;
+                        emit("usage", n -> n
+                                .put("promptTokens", pTok)
+                                .put("completionTokens", cTok)
+                                .put("totalTokens", pTok + cTok));
+                    }
 
                     if (result.text != null && !result.text.isEmpty()) {
                         if (fullAnswer.length() > 0) fullAnswer.append("\n");
@@ -928,10 +1449,11 @@ public final class MobileHarnessEngine implements AutoCloseable {
                         return;
                     }
                     if (result.failed) {
-                        String err = (result.failureMessage != null && !result.failureMessage.isBlank())
+                        final String err = (result.failureMessage != null && !result.failureMessage.isBlank())
                                 ? result.failureMessage
                                 : "Provider request failed (" + result.failureKind + ")";
-                        emit("error", n -> n.put("error", err).put("statusCode", result.failureStatusCode));
+                        final int statusCode = result.failureStatusCode;
+                        emit("error", n -> n.put("error", err).put("statusCode", statusCode));
                         return;
                     }
                     if (result.toolCalls == null || result.toolCalls.isEmpty()) {
@@ -1080,6 +1602,16 @@ public final class MobileHarnessEngine implements AutoCloseable {
         list.add(new SourcesTool());
         list.add(new WebFetchTool());
         list.add(new WebSearchTool());
+        list.add(new TodoWriteTool());
+        list.add(new TodoReadTool());
+        list.add(new ProgressTool());
+        list.add(new CostTool(MAPPER));
+        list.add(new HooksTool());
+        list.add(new EnforcerConfigTool());
+        list.add(new IntegrationsTool());
+        list.add(new GcTool(MAPPER));
+        list.add(new ProviderAccountsTool(MAPPER));
+        list.add(new TranscriptSearchTool());
         return list;
     }
 
@@ -1094,10 +1626,16 @@ public final class MobileHarnessEngine implements AutoCloseable {
         return skill == null ? message : skill.expandTemplate(args);
     }
 
-    private String buildMobileSystemPrompt(String roleOverride, boolean includeMemory) {
+    private String buildMobileSystemPrompt(String roleOverride, boolean includeMemory, boolean planMode) {
         StringBuilder sb = new StringBuilder();
         sb.append("You are Kompile Mobile, a local-first AI assistant with access to persistent memory, ")
-                .append("paired Kompile peers, unified harness sources, skills, roles, and local knowledge graphs.\n");
+                .append("paired Kompile peers, unified harness sources, tasks/todos, progress reports, ")
+                .append("integrations, skills, roles, and local knowledge graphs.\n");
+        if (planMode) {
+            sb.append("\n## Plan Mode Active\n")
+                    .append("Do not execute mutating operations before presenting a clear step-by-step plan ")
+                    .append("and obtaining user confirmation.\n");
+        }
 
         RoleManager rm = new RoleManager(workDir);
         RoleConfig role = roleOverride != null ? rm.getRole(roleOverride) : rm.getActiveRole();
@@ -1149,7 +1687,11 @@ public final class MobileHarnessEngine implements AutoCloseable {
     private ToolContext mobileToolContext(String sessionId) {
         PermissionService perms = new PermissionService();
         perms.setAutoApproveAll(true);
-        ToolContext ctx = new ToolContext(sessionId, null, perms, workDir, null);
+        AgentConfig principal = AgentConfig.builder("mobile-harness")
+                .description("Kompile Mobile Harness Principal")
+                .enabledTools(Set.of("*"))
+                .build();
+        ToolContext ctx = new ToolContext(sessionId, principal, perms, workDir, null);
         ctx.bindCoordinator(coordination);
         return ctx;
     }
@@ -1176,6 +1718,8 @@ public final class MobileHarnessEngine implements AutoCloseable {
         }
         activeTurns.clear();
         oauthSessions.closeAll();
+        audioBridge.close();
+        settingsBridge.close();
         closeSessionClients();
         sessionHistories.clear();
     }

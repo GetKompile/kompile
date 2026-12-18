@@ -36,6 +36,10 @@ public enum ModelType {
     LLM_GGML("llm_ggml"),
     /** Text-to-speech model that materializes a completed audio file. */
     AUDIO_SYNTHESIS("audio_synthesis"),
+    /** Text/conditioned image generation model (single-shot or diffusion/flow). */
+    IMAGE_GENERATION("image_generation"),
+    /** Text/conditioned video generation model (single-shot or spatio-temporal diffusion/flow). */
+    VIDEO_GENERATION("video_generation"),
     /** Knowledge-Graph Embedding model (RotatE, TransE, SGNS, etc.) */
     KGE("kge"),
     /** Probabilistic Soft Logic weight set */
@@ -87,6 +91,10 @@ public enum ModelType {
                 return "cross-encoders";
             case AUDIO_SYNTHESIS:
                 return "audio-synthesis";
+            case IMAGE_GENERATION:
+                return "image-generation";
+            case VIDEO_GENERATION:
+                return "video-generation";
             default:
                 return value.replace("_", "-") + "s";
         }
@@ -117,6 +125,18 @@ public enum ModelType {
         return this == AUDIO_SYNTHESIS;
     }
 
+    public boolean isImageGeneration() {
+        return this == IMAGE_GENERATION;
+    }
+
+    public boolean isVideoGeneration() {
+        return this == VIDEO_GENERATION;
+    }
+
+    public boolean isMediaGeneration() {
+        return this == AUDIO_SYNTHESIS || this == IMAGE_GENERATION || this == VIDEO_GENERATION;
+    }
+
     public String getDisplayName() {
         switch (this) {
             case DENSE_ENCODER:
@@ -143,6 +163,10 @@ public enum ModelType {
                 return "LLM (GGML)";
             case AUDIO_SYNTHESIS:
                 return "Audio Synthesis";
+            case IMAGE_GENERATION:
+                return "Image Generation";
+            case VIDEO_GENERATION:
+                return "Video Generation";
             case KGE:
                 return "Knowledge-Graph Embedding";
             case PSL:

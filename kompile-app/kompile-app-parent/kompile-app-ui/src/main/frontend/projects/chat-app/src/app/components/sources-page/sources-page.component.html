@@ -1070,6 +1070,104 @@
                   <mat-label>Prefill Chunk</mat-label>
                   <input matInput [(ngModel)]="localRuntimeChunkInput" placeholder="auto">
                 </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 120px;">
+                  <mat-label>Max Streams</mat-label>
+                  <input matInput [(ngModel)]="localRuntimeStreamsInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 125px;">
+                  <mat-label>Paged Block</mat-label>
+                  <input matInput [(ngModel)]="localRuntimePagedBlockInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 125px;">
+                  <mat-label>Decode Depth</mat-label>
+                  <input matInput [(ngModel)]="localRuntimeDecodeDepthInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 150px;">
+                  <mat-label>Fail-Closed Admission</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeFailClosedInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 130px;">
+                  <mat-label>Paged KV</mat-label>
+                  <mat-select [(ngModel)]="localRuntimePagedKvInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 130px;">
+                  <mat-label>Max Queue</mat-label>
+                  <input matInput [(ngModel)]="localRuntimeMaxQueueInput" placeholder="auto">
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 145px;">
+                  <mat-label>N-gram Speculation</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeNgramSpecInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 140px;">
+                  <mat-label>KV Preemption</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeKvPreemptInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 140px;">
+                  <mat-label>KV Host Swap</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeKvHostSwapInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 150px;">
+                  <mat-label>Persistent Prefix</mat-label>
+                  <mat-select [(ngModel)]="localRuntimePersistPrefixInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 155px;">
+                  <mat-label>Cold KV Quant</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeColdKvQuantInput">
+                    <mat-option value="auto">Auto (FP16/32)</mat-option>
+                    <mat-option value="INT8">INT8 (2x)</mat-option>
+                    <mat-option value="FP8">FP8 (2x)</mat-option>
+                    <mat-option value="INT4">INT4 (4x)</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 155px;">
+                  <mat-label>Active KV Quant</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeActiveKvQuantInput">
+                    <mat-option value="auto">Auto (FP16/32)</mat-option>
+                    <mat-option value="INT8">INT8 (2x)</mat-option>
+                    <mat-option value="FP8">FP8 (2x)</mat-option>
+                    <mat-option value="INT4">INT4 (4x)</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 145px;">
+                  <mat-label>Async Detok</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeAsyncDetokInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field appearance="outline" style="width: 155px;">
+                  <mat-label>Runtime LoRA</mat-label>
+                  <mat-select [(ngModel)]="localRuntimeLoraHooksInput">
+                    <mat-option value="auto">Auto</mat-option>
+                    <mat-option value="on">On</mat-option>
+                    <mat-option value="off">Off</mat-option>
+                  </mat-select>
+                </mat-form-field>
                 <button mat-flat-button color="primary" type="button" (click)="saveLocalRuntimeConfig(false)"
                         [disabled]="localRuntimeSaving" data-testid="save-local-runtime-config-btn">
                   {{ localRuntimeSaving ? 'Saving…' : 'Save' }}
@@ -1082,7 +1180,66 @@
             </div>
           </details>
 
-          <details class="runtime-sizing-details" style="margin-top: 10px;" data-testid="local-diagnostics-details">
+          <details class="runtime-sizing-details" style="margin-top: 10px;"
+                   (toggle)="$any($event.target).open && refreshLocalAdapters(true)"
+                   data-testid="local-lora-adapters-details">
+            <summary class="muted small" style="cursor: pointer;">
+              <strong>Runtime Multi-LoRA Adapters</strong> —
+              {{ localAdapters.length === 0 ? 'None loaded' : localAdapters.length + ' loaded' }}
+              <span *ngIf="localAdaptersModelId"> on <code>{{ localAdaptersModelId }}</code></span>
+              · hot-load PEFT SafeTensors without restarting
+            </summary>
+            <div style="margin-top: 10px;">
+              <p class="muted small" style="margin-bottom: 8px;">
+                Hot-load HuggingFace PEFT LoRA adapters (<code>adapter_config.json</code> + <code>adapter_model.safetensors</code>)
+                onto a running local model server. Callers can target an adapter via <code>adapter_id</code> or
+                OpenAI <code>model="{{ localAdaptersModelId || 'base' }}:&lt;adapter_id&gt;"</code> syntax.
+              </p>
+              <div class="toolbar-row">
+                <mat-form-field appearance="outline" style="width: 170px;">
+                  <mat-label>Adapter ID</mat-label>
+                  <input matInput [(ngModel)]="localAdapterIdInput" placeholder="e.g. finance-v1">
+                </mat-form-field>
+                <mat-form-field appearance="outline" class="grow-field" style="min-width: 240px;">
+                  <mat-label>PEFT Adapter Directory</mat-label>
+                  <input matInput [(ngModel)]="localAdapterPathInput" placeholder="/path/to/peft-adapter-dir">
+                </mat-form-field>
+                <button mat-flat-button color="primary" type="button" (click)="loadLocalAdapter()"
+                        [disabled]="localAdaptersBusy || !localAdapterIdInput.trim() || !localAdapterPathInput.trim()"
+                        data-testid="load-local-adapter-btn">
+                  {{ localAdaptersBusy ? 'Loading…' : 'Hot-Load' }}
+                </button>
+                <button mat-stroked-button type="button" (click)="refreshLocalAdapters(false)"
+                        [disabled]="localAdaptersBusy">
+                  Refresh
+                </button>
+              </div>
+              <div *ngIf="!localAdaptersRunning && localAdaptersMessage" class="muted small" style="margin-top: 6px;">
+                {{ localAdaptersMessage }}
+              </div>
+              <div *ngIf="localAdapters.length > 0" style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px;">
+                <div *ngFor="let ad of localAdapters" class="row-title"
+                     style="justify-content: space-between; padding: 6px 10px; border: 1px solid rgba(128,128,128,0.22); border-radius: 4px;">
+                  <span class="small">
+                    <strong>{{ ad.adapterId }}</strong>
+                    · rank {{ ad.rank }} · alpha {{ ad.alpha }}
+                    <span *ngIf="ad.projectionTargets?.length"> · {{ ad.projectionTargets?.length }} layer target(s)</span>
+                    <span *ngIf="ad.hasLmHead"> · lm_head</span>
+                  </span>
+                  <button mat-stroked-button color="warn" type="button"
+                          (click)="unloadLocalAdapter(ad.adapterId)"
+                          [disabled]="localAdaptersBusy"
+                          style="min-width: auto; line-height: 24px; height: 24px; padding: 0 8px; font-size: 12px;">
+                    Unload
+                  </button>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <details #localDiagDetails class="runtime-sizing-details" style="margin-top: 10px;"
+                   [open]="localDiagDetailsOpen" (toggle)="onLocalDiagDetailsToggle($event)"
+                   data-testid="local-diagnostics-details">
             <summary class="muted small" style="cursor: pointer;">
               <strong>DSP &amp; Native Diagnostics Logging</strong> —
               <span data-testid="local-diagnostics-summary">{{ localDiagnosticsSummary }}</span>
@@ -1172,14 +1329,201 @@
 
           <div class="toolbar-row">
             <mat-form-field appearance="outline" class="grow-field">
-              <mat-label>Or download directly by repo ID (owner/model)</mat-label>
-              <input matInput [(ngModel)]="hfCustomRepo" placeholder="Qwen/Qwen2.5-0.5B-Instruct-GGUF">
+              <mat-label>Or inspect / download by repo ID (owner/model)</mat-label>
+              <input matInput [(ngModel)]="hfCustomRepo" placeholder="unsloth/Qwen3.8-Flash-Next-GGUF"
+                     (keyup.enter)="inspectHuggingFaceRepo(hfCustomRepo)">
             </mat-form-field>
+            <button mat-stroked-button type="button"
+                    (click)="inspectHuggingFaceRepo(hfCustomRepo)"
+                    [disabled]="!hfCustomRepo.trim() || hfInspectLoading"
+                    data-testid="hf-inspect-repo-btn">
+              <mat-icon>tune</mat-icon>
+              {{ hfInspectLoading && hfInspectTarget === hfCustomRepo.trim() ? 'Inspecting…' : 'Inspect Quants' }}
+            </button>
             <button mat-stroked-button color="primary" type="button"
                     (click)="downloadHuggingFaceModel(hfCustomRepo)"
-                    [disabled]="!hfCustomRepo.trim() || !!localModelBusyId">
-              <mat-icon>download</mat-icon> {{ localModelBusyId === hfCustomRepo.trim() ? 'Downloading…' : 'Download Repo' }}
+                    [disabled]="!hfCustomRepo.trim() || isRepoDownloading(hfCustomRepo.trim()) || localModelBusyId === hfCustomRepo.trim()"
+                    data-testid="hf-download-repo-btn">
+              <mat-icon>download</mat-icon>
+              <ng-container *ngIf="activeDownloadFor(hfCustomRepo.trim()) as customDl; else customIdleLabel">
+                {{ downloadProgressMode(customDl) === 'determinate' ? ('Downloading ' + (downloadProgressValue(customDl) | number:'1.0-0') + '%') : 'Downloading…' }}
+              </ng-container>
+              <ng-template #customIdleLabel>
+                {{ localModelBusyId === hfCustomRepo.trim() ? 'Starting…' : 'Download Default' }}
+              </ng-template>
             </button>
+          </div>
+
+          <!-- Repository Quantization Discovery Panel -->
+          <div class="hf-inspect-panel" *ngIf="hfInspectLoading || hfInspectedRepo" data-testid="hf-inspect-panel">
+            <div class="hf-inspect-header">
+              <div class="row-title">
+                <strong>{{ hfInspectedRepo?.repository || hfInspectTarget }}</strong>
+                <span class="badge muted-badge" *ngIf="hfInspectedRepo?.revision">{{ hfInspectedRepo?.revision }}</span>
+                <span class="badge warn-badge" *ngIf="hfInspectedRepo?.gated">gated</span>
+                <span class="badge ok-badge" *ngIf="hfInspectedRepo?.cachedLocally">cached</span>
+                <span class="muted small" *ngIf="hfInspectedRepo && !hfInspectLoading">
+                  ({{ hfInspectedRepo.candidates.length }} option{{ hfInspectedRepo.candidates.length === 1 ? '' : 's' }})
+                </span>
+              </div>
+              <button mat-icon-button type="button" aria-label="Close quant discovery"
+                      (click)="closeInspectPanel()" data-testid="hf-inspect-close-btn">
+                <mat-icon>close</mat-icon>
+              </button>
+            </div>
+            <div *ngIf="hfInspectLoading" class="hf-inspect-loading muted small">
+              <mat-spinner diameter="18"></mat-spinner>
+              <span>Inspecting repository files &amp; quantizations…</span>
+            </div>
+            <div *ngIf="!hfInspectLoading && hfInspectedRepo?.companionGgufRepo as ggufRepo"
+                 class="hf-companion-banner" data-testid="hf-companion-gguf-banner">
+              <span class="small">
+                This repository contains full weights (no GGUF). Quantized GGUF builds are available in
+                <code>{{ ggufRepo }}</code>.
+              </span>
+              <button mat-stroked-button color="primary" type="button" class="compact-btn"
+                      (click)="inspectCompanionGgufRepo(ggufRepo)"
+                      data-testid="hf-inspect-companion-gguf-btn">
+                <mat-icon>tune</mat-icon> Inspect GGUF Quants
+              </button>
+            </div>
+            <p *ngIf="!hfInspectLoading && hfInspectedRepo && hfInspectedRepo.candidates.length === 0" class="muted small">
+              No downloadable GGUF or weight files were detected in this repository.
+            </p>
+            <div class="item-list" *ngIf="!hfInspectLoading && hfInspectedRepo && hfInspectedRepo.candidates.length > 0">
+              <div class="row-item hf-quant-row" *ngFor="let c of hfInspectedRepo.candidates" data-testid="hf-quant-row">
+                <div class="row-main">
+                  <div class="row-title">
+                    <strong class="hf-quant-name">{{ candidateTitle(c) }}</strong>
+                    <span class="badge ok-badge" *ngIf="hfInspectedRepo.candidates.length > 1 && c.recommended">recommended</span>
+                    <span class="badge muted-badge">{{ c.format }}</span>
+                    <span class="badge" *ngIf="c.shardCount && c.shardCount > 1" data-testid="hf-shard-count-badge">
+                      {{ c.shardCount }} shards
+                    </span>
+                    <span class="badge" *ngIf="c.size > 0" data-testid="hf-total-size-badge">
+                      {{ formatBytes(c.size) }}<ng-container *ngIf="c.shardCount && c.shardCount > 1"> total</ng-container>
+                    </span>
+                  </div>
+                  <div class="muted small hf-quant-path"><code>{{ c.displayPath || c.path }}</code></div>
+                  <details class="hf-shards-details"
+                           *ngIf="c.shards && c.shards.length > 1"
+                           [open]="hfInspectedRepo.candidates.length === 1"
+                           data-testid="hf-shards-details">
+                    <summary class="small muted">
+                      Shards: {{ c.shards.length }} file{{ c.shards.length === 1 ? '' : 's' }} · {{ formatBytes(c.weightsSize || c.size) }} total
+                    </summary>
+                    <div class="hf-shards-list">
+                      <div class="hf-shard-row small" *ngFor="let s of c.shards" data-testid="hf-shard-row">
+                        <span class="hf-shard-idx">#{{ s.index }}/{{ s.total }}</span>
+                        <code class="hf-shard-path">{{ s.path }}</code>
+                        <span class="hf-shard-size">{{ s.size > 0 ? formatBytes(s.size) : '—' }}</span>
+                      </div>
+                    </div>
+                    <div class="hf-shards-total small">
+                      <span>{{ c.shards.length }} shards</span>
+                      <span>Total: {{ formatBytes(c.size) }}</span>
+                    </div>
+                  </details>
+                </div>
+                <div class="row-actions">
+                  <button mat-flat-button [color]="(hfInspectedRepo.candidates.length === 1 || c.recommended) ? 'primary' : undefined" type="button"
+                          (click)="downloadHuggingFaceModel(hfInspectedRepo.repository, quantSelectorForCandidate(c))"
+                          [disabled]="isRepoDownloading(hfInspectedRepo.repository) || localModelBusyId === hfInspectedRepo.repository"
+                          data-testid="hf-quant-download-btn">
+                    <mat-icon>download</mat-icon>
+                    {{ isRepoDownloading(hfInspectedRepo.repository) ? 'Downloading…' : 'Download' }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active & recent HuggingFace model downloads -->
+          <div class="hf-downloads-panel" *ngIf="visibleHfDownloads.length > 0" data-testid="hf-downloads-panel">
+            <div class="hf-download-item" *ngFor="let dl of visibleHfDownloads"
+                 [attr.data-testid]="'hf-download-item-' + dl.jobId">
+              <div class="hf-download-header">
+                <div class="row-title">
+                  <strong>{{ dl.repository }}</strong>
+                  <span class="badge muted-badge" *ngIf="dl.quantization">{{ dl.quantization }}</span>
+                  <span class="badge"
+                        [class.ok-badge]="dl.status === 'completed'"
+                        [class.warn-badge]="dl.status === 'failed'"
+                        [class.muted-badge]="dl.status === 'cancelled'">
+                    {{ downloadStatusLabel(dl) }}
+                  </span>
+                  <span class="badge muted-badge"
+                        *ngIf="dl.fileIndex && dl.totalFiles && dl.totalFiles > 1"
+                        data-testid="hf-download-shard-badge">
+                    Shard {{ dl.fileIndex }}/{{ dl.totalFiles }}
+                  </span>
+                  <span class="hf-download-percent"
+                        *ngIf="downloadProgressMode(dl) === 'determinate'"
+                        data-testid="hf-download-percent">
+                    {{ downloadProgressValue(dl) | number:'1.0-1' }}%
+                  </span>
+                </div>
+                <div class="hf-download-actions">
+                  <button *ngIf="dl.active" mat-stroked-button color="warn" type="button"
+                          class="compact-btn"
+                          (click)="cancelHuggingFaceDownload(dl.jobId)"
+                          data-testid="hf-download-cancel-btn">
+                    <mat-icon>cancel</mat-icon> Cancel
+                  </button>
+                  <button *ngIf="!dl.active" mat-icon-button type="button"
+                          aria-label="Dismiss download"
+                          (click)="dismissHuggingFaceDownload(dl.jobId)"
+                          data-testid="hf-download-dismiss-btn">
+                    <mat-icon>close</mat-icon>
+                  </button>
+                </div>
+              </div>
+              <mat-progress-bar
+                [mode]="downloadProgressMode(dl)"
+                [value]="downloadProgressValue(dl)"
+                [color]="dl.status === 'failed' ? 'warn' : 'primary'"
+                data-testid="hf-download-progress-bar">
+              </mat-progress-bar>
+              <div class="hf-download-meta muted small" data-testid="hf-download-meta">
+                <span *ngIf="dl.fileName">
+                  <code>{{ dl.fileName }}</code>
+                  <ng-container *ngIf="dl.fileIndex && dl.totalFiles"> (file {{ dl.fileIndex }}/{{ dl.totalFiles }})</ng-container>
+                  <ng-container *ngIf="dl.totalFiles && dl.totalFiles > 1 && hasValidFileTotalBytes(dl)">
+                    [{{ formatBytes(dl.fileBytesDownloaded || 0) }} / {{ formatBytes(dl.fileTotalBytes || 0) }}]
+                  </ng-container>
+                </span>
+                <span *ngIf="hasValidTotalBytes(dl)">
+                  {{ formatBytes(dl.bytesDownloaded || 0) }} / {{ formatBytes(dl.totalBytes || 0) }}
+                </span>
+                <span *ngIf="!hasValidTotalBytes(dl) && (!dl.totalFiles || dl.totalFiles <= 1) && hasValidFileTotalBytes(dl)">
+                  {{ formatBytes(dl.fileBytesDownloaded || 0) }} / {{ formatBytes(dl.fileTotalBytes || 0) }}
+                </span>
+                <span *ngIf="!hasValidTotalBytes(dl) && !((!dl.totalFiles || dl.totalFiles <= 1) && hasValidFileTotalBytes(dl)) && dl.bytesDownloaded && dl.bytesDownloaded > 0">
+                  {{ formatBytes(dl.bytesDownloaded) }} downloaded
+                </span>
+                <span *ngIf="dl.active && formatDownloadRate(dl.bytesPerSecond) as rate">
+                  {{ rate }}
+                </span>
+                <span *ngIf="dl.active && formatDownloadEta(dl) as eta">
+                  {{ eta }}
+                </span>
+                <span *ngIf="dl.status === 'failed' && (dl.error || dl.message)" class="hf-download-error">
+                  {{ dl.error || dl.message }}
+                </span>
+                <span *ngIf="dl.status !== 'failed' && !dl.fileName && dl.message">
+                  {{ dl.message }}
+                </span>
+              </div>
+              <div class="hf-download-shard-bar"
+                   *ngIf="dl.active && dl.totalFiles && dl.totalFiles > 1 && hasValidFileTotalBytes(dl)"
+                   data-testid="hf-download-shard-bar">
+                <mat-progress-bar
+                  mode="determinate"
+                  [value]="fileProgressValue(dl)"
+                  color="accent">
+                </mat-progress-bar>
+              </div>
+            </div>
           </div>
 
           <div *ngIf="hfSearchLoading" class="center-pad">
@@ -1199,13 +1543,47 @@
                   downloads: {{ m.downloads | number }} · likes: {{ m.likes | number }}
                   <span *ngIf="m.pipelineTag"> · {{ m.pipelineTag }}</span>
                 </div>
+                <div class="hf-inline-progress" *ngIf="activeDownloadFor(m.id) as rowDl" data-testid="hf-row-progress">
+                  <mat-progress-bar
+                    [mode]="downloadProgressMode(rowDl)"
+                    [value]="downloadProgressValue(rowDl)"
+                    color="primary">
+                  </mat-progress-bar>
+                  <div class="muted small">
+                    <span *ngIf="downloadProgressMode(rowDl) === 'determinate'">{{ downloadProgressValue(rowDl) | number:'1.0-1' }}%</span>
+                    <span *ngIf="rowDl.fileIndex && rowDl.totalFiles && rowDl.totalFiles > 1">
+                      · shard {{ rowDl.fileIndex }}/{{ rowDl.totalFiles }}
+                    </span>
+                    <span *ngIf="hasValidTotalBytes(rowDl)">
+                      · {{ formatBytes(rowDl.bytesDownloaded || 0) }} / {{ formatBytes(rowDl.totalBytes || 0) }}
+                    </span>
+                    <span *ngIf="!hasValidTotalBytes(rowDl) && (!rowDl.totalFiles || rowDl.totalFiles <= 1) && hasValidFileTotalBytes(rowDl)">
+                      · {{ formatBytes(rowDl.fileBytesDownloaded || 0) }} / {{ formatBytes(rowDl.fileTotalBytes || 0) }}
+                    </span>
+                    <span *ngIf="!hasValidTotalBytes(rowDl) && !((!rowDl.totalFiles || rowDl.totalFiles <= 1) && hasValidFileTotalBytes(rowDl)) && rowDl.bytesDownloaded && rowDl.bytesDownloaded > 0">
+                      · {{ formatBytes(rowDl.bytesDownloaded) }} downloaded
+                    </span>
+                    <span *ngIf="rowDl.fileName"> · {{ rowDl.fileName }}</span>
+                  </div>
+                </div>
               </div>
               <div class="row-actions">
+                <button mat-stroked-button type="button"
+                        (click)="inspectHuggingFaceRepo(m.id)"
+                        [disabled]="hfInspectLoading && hfInspectTarget === m.id"
+                        data-testid="hf-row-inspect-btn">
+                  <mat-icon>tune</mat-icon> Quants
+                </button>
                 <button mat-flat-button color="primary" type="button"
                         (click)="downloadHuggingFaceModel(m.id)"
-                        [disabled]="!!localModelBusyId || !!m.cachedLocally">
+                        [disabled]="isRepoDownloading(m.id) || localModelBusyId === m.id || !!m.cachedLocally">
                   <mat-icon>download</mat-icon>
-                  {{ localModelBusyId === m.id ? 'Downloading…' : (m.cachedLocally ? 'Cached' : 'Download') }}
+                  <ng-container *ngIf="activeDownloadFor(m.id) as btnDl; else rowIdleLabel">
+                    {{ downloadProgressMode(btnDl) === 'determinate' ? ((downloadProgressValue(btnDl) | number:'1.0-0') + '%') : 'Downloading…' }}
+                  </ng-container>
+                  <ng-template #rowIdleLabel>
+                    {{ localModelBusyId === m.id ? 'Starting…' : (m.cachedLocally ? 'Cached' : 'Download') }}
+                  </ng-template>
                 </button>
               </div>
             </div>
@@ -1231,7 +1609,10 @@
                 <div class="row-title">
                   <strong>{{ m.id }}</strong>
                   <span class="badge">{{ m.source }}</span>
+                  <span class="badge" *ngIf="m.workflowType" data-testid="local-model-workflow-badge">{{ m.workflowType }}</span>
+                  <span class="badge warn-badge" *ngIf="m.artifactKind === 'PEFT_ADAPTER'">PEFT Adapter</span>
                   <span class="badge ok-badge" *ngIf="m.serving">running</span>
+                  <span class="muted small" *ngIf="m.baseModelId">base: <code>{{ m.baseModelId }}</code></span>
                   <span class="badge warn-badge" *ngIf="m.serving && m.diagnosticsDrift"
                         data-testid="local-model-logging-stale-badge"
                         title="This running server was launched with different diagnostics/logging settings than currently saved">
@@ -1254,7 +1635,13 @@
                 </div>
               </div>
               <div class="row-actions">
-                <button *ngIf="!m.serving" mat-flat-button color="primary" type="button"
+                <a mat-stroked-button
+                   [href]="modelStudioUrl(m.id, 'finetune')"
+                   data-testid="local-model-studio-link"
+                   title="Fine-tune, abliterate, align, or optimize this model in Model Studio">
+                  <mat-icon>model_training</mat-icon> Studio
+                </a>
+                <button *ngIf="!m.serving && m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER'" mat-flat-button color="primary" type="button"
                         (click)="startLocalModel(m.id, false)"
                         [disabled]="!!localModelBusyId || !localModelsStatus?.modelServingInstalled">
                   <mat-icon>play_arrow</mat-icon> {{ localModelBusyId === m.id ? 'Starting…' : 'Start' }}

@@ -46,14 +46,85 @@ public final class LocalModelRuntimeConfig {
     public record RuntimeOverrides(
             Integer maxPrefillLength,
             Integer maxKvCacheLength,
-            Integer prefillChunkSize) {
+            Integer prefillChunkSize,
+            Integer maxStreams,
+            Integer pagedKvBlockSize,
+            Boolean failClosedMemoryAdmission,
+            Integer decodePipelineDepth,
+            Boolean pagedKvAttention,
+            Integer maxQueueDepth,
+            Boolean enableNgramSpeculation,
+            Boolean enableKvPreemption,
+            Boolean enableKvHostSwap,
+            Boolean enablePersistentPrefixCache,
+            String kvCacheQuantFormat,
+            String activeKvQuantFormat,
+            Boolean enableAsyncDetokenization,
+            Boolean enableRuntimeLoraHooks) {
 
-        public static final RuntimeOverrides AUTO = new RuntimeOverrides(null, null, null);
+        public static final RuntimeOverrides AUTO = new RuntimeOverrides(
+                null, null, null, null, null, null, null, null,
+                null, null, null, null, null,
+                null, null, null, null);
+
+        public RuntimeOverrides(
+                Integer maxPrefillLength,
+                Integer maxKvCacheLength,
+                Integer prefillChunkSize) {
+            this(maxPrefillLength, maxKvCacheLength, prefillChunkSize,
+                    null, null, null, null, null,
+                    null, null, null, null, null,
+                    null, null, null, null);
+        }
+
+        public RuntimeOverrides(
+                Integer maxPrefillLength,
+                Integer maxKvCacheLength,
+                Integer prefillChunkSize,
+                Integer maxStreams,
+                Integer pagedKvBlockSize,
+                Boolean failClosedMemoryAdmission,
+                Integer decodePipelineDepth,
+                Boolean pagedKvAttention) {
+            this(maxPrefillLength, maxKvCacheLength, prefillChunkSize,
+                    maxStreams, pagedKvBlockSize, failClosedMemoryAdmission,
+                    decodePipelineDepth, pagedKvAttention,
+                    null, null, null, null, null,
+                    null, null, null, null);
+        }
+
+        public RuntimeOverrides(
+                Integer maxPrefillLength,
+                Integer maxKvCacheLength,
+                Integer prefillChunkSize,
+                Integer maxStreams,
+                Integer pagedKvBlockSize,
+                Boolean failClosedMemoryAdmission,
+                Integer decodePipelineDepth,
+                Boolean pagedKvAttention,
+                Integer maxQueueDepth,
+                Boolean enableNgramSpeculation,
+                Boolean enableKvPreemption,
+                Boolean enableKvHostSwap,
+                Boolean enablePersistentPrefixCache) {
+            this(maxPrefillLength, maxKvCacheLength, prefillChunkSize,
+                    maxStreams, pagedKvBlockSize, failClosedMemoryAdmission,
+                    decodePipelineDepth, pagedKvAttention,
+                    maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
+                    enablePersistentPrefixCache,
+                    null, null, null, null);
+        }
 
         public RuntimeOverrides {
             maxPrefillLength = sanitize(maxPrefillLength);
             maxKvCacheLength = sanitize(maxKvCacheLength);
             prefillChunkSize = sanitize(prefillChunkSize);
+            maxStreams = sanitizePositive(maxStreams, "maxStreams");
+            pagedKvBlockSize = sanitizePositive(pagedKvBlockSize, "pagedKvBlockSize");
+            decodePipelineDepth = sanitizePositive(decodePipelineDepth, "decodePipelineDepth");
+            maxQueueDepth = sanitize(maxQueueDepth);
+            kvCacheQuantFormat = sanitizeKvQuantFormat(kvCacheQuantFormat, "kvCacheQuantFormat");
+            activeKvQuantFormat = sanitizeKvQuantFormat(activeKvQuantFormat, "activeKvQuantFormat");
         }
 
         private static Integer sanitize(Integer value) {
@@ -66,8 +137,38 @@ public final class LocalModelRuntimeConfig {
             return value;
         }
 
+        private static Integer sanitizePositive(Integer value, String name) {
+            if (value == null) {
+                return null;
+            }
+            if (value <= 0) {
+                throw new IllegalArgumentException(name + " must be > 0, got " + value);
+            }
+            return value;
+        }
+
+        private static String sanitizeKvQuantFormat(String value, String name) {
+            return parseKvQuantFormatSetting(value, name);
+        }
+
         public boolean isAllAuto() {
-            return maxPrefillLength == null && maxKvCacheLength == null && prefillChunkSize == null;
+            return maxPrefillLength == null
+                    && maxKvCacheLength == null
+                    && prefillChunkSize == null
+                    && maxStreams == null
+                    && pagedKvBlockSize == null
+                    && failClosedMemoryAdmission == null
+                    && decodePipelineDepth == null
+                    && pagedKvAttention == null
+                    && maxQueueDepth == null
+                    && enableNgramSpeculation == null
+                    && enableKvPreemption == null
+                    && enableKvHostSwap == null
+                    && enablePersistentPrefixCache == null
+                    && kvCacheQuantFormat == null
+                    && activeKvQuantFormat == null
+                    && enableAsyncDetokenization == null
+                    && enableRuntimeLoraHooks == null;
         }
 
         /** Merge non-null fields from {@code this} over {@code fallback}. */
@@ -78,7 +179,21 @@ public final class LocalModelRuntimeConfig {
             return new RuntimeOverrides(
                     maxPrefillLength != null ? maxPrefillLength : fallback.maxPrefillLength,
                     maxKvCacheLength != null ? maxKvCacheLength : fallback.maxKvCacheLength,
-                    prefillChunkSize != null ? prefillChunkSize : fallback.prefillChunkSize);
+                    prefillChunkSize != null ? prefillChunkSize : fallback.prefillChunkSize,
+                    maxStreams != null ? maxStreams : fallback.maxStreams,
+                    pagedKvBlockSize != null ? pagedKvBlockSize : fallback.pagedKvBlockSize,
+                    failClosedMemoryAdmission != null ? failClosedMemoryAdmission : fallback.failClosedMemoryAdmission,
+                    decodePipelineDepth != null ? decodePipelineDepth : fallback.decodePipelineDepth,
+                    pagedKvAttention != null ? pagedKvAttention : fallback.pagedKvAttention,
+                    maxQueueDepth != null ? maxQueueDepth : fallback.maxQueueDepth,
+                    enableNgramSpeculation != null ? enableNgramSpeculation : fallback.enableNgramSpeculation,
+                    enableKvPreemption != null ? enableKvPreemption : fallback.enableKvPreemption,
+                    enableKvHostSwap != null ? enableKvHostSwap : fallback.enableKvHostSwap,
+                    enablePersistentPrefixCache != null ? enablePersistentPrefixCache : fallback.enablePersistentPrefixCache,
+                    kvCacheQuantFormat != null ? kvCacheQuantFormat : fallback.kvCacheQuantFormat,
+                    activeKvQuantFormat != null ? activeKvQuantFormat : fallback.activeKvQuantFormat,
+                    enableAsyncDetokenization != null ? enableAsyncDetokenization : fallback.enableAsyncDetokenization,
+                    enableRuntimeLoraHooks != null ? enableRuntimeLoraHooks : fallback.enableRuntimeLoraHooks);
         }
 
         public ObjectNode toJson() {
@@ -86,6 +201,20 @@ public final class LocalModelRuntimeConfig {
             putNullableInt(node, "maxPrefillLength", maxPrefillLength);
             putNullableInt(node, "maxKvCacheLength", maxKvCacheLength);
             putNullableInt(node, "prefillChunkSize", prefillChunkSize);
+            putNullableInt(node, "maxStreams", maxStreams);
+            putNullableInt(node, "pagedKvBlockSize", pagedKvBlockSize);
+            putNullableBoolean(node, "failClosedMemoryAdmission", failClosedMemoryAdmission);
+            putNullableInt(node, "decodePipelineDepth", decodePipelineDepth);
+            putNullableBoolean(node, "pagedKvAttention", pagedKvAttention);
+            putNullableInt(node, "maxQueueDepth", maxQueueDepth);
+            putNullableBoolean(node, "enableNgramSpeculation", enableNgramSpeculation);
+            putNullableBoolean(node, "enableKvPreemption", enableKvPreemption);
+            putNullableBoolean(node, "enableKvHostSwap", enableKvHostSwap);
+            putNullableBoolean(node, "enablePersistentPrefixCache", enablePersistentPrefixCache);
+            putNullableString(node, "kvCacheQuantFormat", kvCacheQuantFormat);
+            putNullableString(node, "activeKvQuantFormat", activeKvQuantFormat);
+            putNullableBoolean(node, "enableAsyncDetokenization", enableAsyncDetokenization);
+            putNullableBoolean(node, "enableRuntimeLoraHooks", enableRuntimeLoraHooks);
             return node;
         }
 
@@ -96,13 +225,127 @@ public final class LocalModelRuntimeConfig {
             return new RuntimeOverrides(
                     readNullableNonNegativeInt(node, "maxPrefillLength"),
                     readNullableNonNegativeInt(node, "maxKvCacheLength"),
-                    readNullableNonNegativeInt(node, "prefillChunkSize"));
+                    readNullableNonNegativeInt(node, "prefillChunkSize"),
+                    readNullablePositiveInt(node, "maxStreams"),
+                    readNullablePositiveInt(node, "pagedKvBlockSize"),
+                    readNullableBoolean(node, "failClosedMemoryAdmission"),
+                    readNullablePositiveInt(node, "decodePipelineDepth"),
+                    readNullableBoolean(node, "pagedKvAttention"),
+                    readNullableNonNegativeInt(node, "maxQueueDepth"),
+                    readNullableBoolean(node, "enableNgramSpeculation"),
+                    readNullableBoolean(node, "enableKvPreemption"),
+                    readNullableBoolean(node, "enableKvHostSwap"),
+                    readNullableBoolean(node, "enablePersistentPrefixCache"),
+                    readNullableKvQuantFormat(node, "kvCacheQuantFormat"),
+                    readNullableKvQuantFormat(node, "activeKvQuantFormat"),
+                    readNullableBoolean(node, "enableAsyncDetokenization"),
+                    readNullableBoolean(node, "enableRuntimeLoraHooks"));
         }
 
         public String signature() {
-            return "p=" + (maxPrefillLength == null ? "auto" : maxPrefillLength)
-                    + ",k=" + (maxKvCacheLength == null ? "auto" : maxKvCacheLength)
-                    + ",c=" + (prefillChunkSize == null ? "auto" : prefillChunkSize);
+            StringBuilder sb = new StringBuilder();
+            sb.append("p=").append(maxPrefillLength == null ? "auto" : maxPrefillLength)
+                    .append(",k=").append(maxKvCacheLength == null ? "auto" : maxKvCacheLength)
+                    .append(",c=").append(prefillChunkSize == null ? "auto" : prefillChunkSize);
+            if (maxStreams != null) sb.append(",streams=").append(maxStreams);
+            if (pagedKvBlockSize != null) sb.append(",pagedBlock=").append(pagedKvBlockSize);
+            if (failClosedMemoryAdmission != null) sb.append(",failClosed=").append(failClosedMemoryAdmission);
+            if (decodePipelineDepth != null) sb.append(",decodeDepth=").append(decodePipelineDepth);
+            if (pagedKvAttention != null) sb.append(",pagedAttn=").append(pagedKvAttention);
+            if (maxQueueDepth != null) sb.append(",maxQueue=").append(maxQueueDepth);
+            if (enableNgramSpeculation != null) sb.append(",ngramSpec=").append(enableNgramSpeculation);
+            if (enableKvPreemption != null) sb.append(",kvPreempt=").append(enableKvPreemption);
+            if (enableKvHostSwap != null) sb.append(",kvHostSwap=").append(enableKvHostSwap);
+            if (enablePersistentPrefixCache != null) sb.append(",persistPrefix=").append(enablePersistentPrefixCache);
+            if (kvCacheQuantFormat != null) sb.append(",coldKvQuant=").append(kvCacheQuantFormat);
+            if (activeKvQuantFormat != null) sb.append(",activeKvQuant=").append(activeKvQuantFormat);
+            if (enableAsyncDetokenization != null) sb.append(",asyncDetok=").append(enableAsyncDetokenization);
+            if (enableRuntimeLoraHooks != null) sb.append(",loraHooks=").append(enableRuntimeLoraHooks);
+            return sb.toString();
+        }
+    }
+
+    /** Field-selective update patch for {@link #applyPatch(Path, String, RuntimePatch)}. */
+    public record RuntimePatch(
+            Integer maxPrefillLength, boolean setMaxPrefillLength,
+            Integer maxKvCacheLength, boolean setMaxKvCacheLength,
+            Integer prefillChunkSize, boolean setPrefillChunkSize,
+            Integer maxStreams, boolean setMaxStreams,
+            Integer pagedKvBlockSize, boolean setPagedKvBlockSize,
+            Boolean failClosedMemoryAdmission, boolean setFailClosedMemoryAdmission,
+            Integer decodePipelineDepth, boolean setDecodePipelineDepth,
+            Boolean pagedKvAttention, boolean setPagedKvAttention,
+            Integer maxQueueDepth, boolean setMaxQueueDepth,
+            Boolean enableNgramSpeculation, boolean setEnableNgramSpeculation,
+            Boolean enableKvPreemption, boolean setEnableKvPreemption,
+            Boolean enableKvHostSwap, boolean setEnableKvHostSwap,
+            Boolean enablePersistentPrefixCache, boolean setEnablePersistentPrefixCache,
+            String kvCacheQuantFormat, boolean setKvCacheQuantFormat,
+            String activeKvQuantFormat, boolean setActiveKvQuantFormat,
+            Boolean enableAsyncDetokenization, boolean setEnableAsyncDetokenization,
+            Boolean enableRuntimeLoraHooks, boolean setEnableRuntimeLoraHooks) {
+
+        public RuntimePatch(
+                Integer maxPrefillLength, boolean setMaxPrefillLength,
+                Integer maxKvCacheLength, boolean setMaxKvCacheLength,
+                Integer prefillChunkSize, boolean setPrefillChunkSize,
+                Integer maxStreams, boolean setMaxStreams,
+                Integer pagedKvBlockSize, boolean setPagedKvBlockSize,
+                Boolean failClosedMemoryAdmission, boolean setFailClosedMemoryAdmission,
+                Integer decodePipelineDepth, boolean setDecodePipelineDepth,
+                Boolean pagedKvAttention, boolean setPagedKvAttention) {
+            this(maxPrefillLength, setMaxPrefillLength, maxKvCacheLength, setMaxKvCacheLength,
+                    prefillChunkSize, setPrefillChunkSize, maxStreams, setMaxStreams,
+                    pagedKvBlockSize, setPagedKvBlockSize, failClosedMemoryAdmission, setFailClosedMemoryAdmission,
+                    decodePipelineDepth, setDecodePipelineDepth, pagedKvAttention, setPagedKvAttention,
+                    null, false, null, false, null, false, null, false, null, false,
+                    null, false, null, false, null, false, null, false);
+        }
+
+        public RuntimePatch(
+                Integer maxPrefillLength, boolean setMaxPrefillLength,
+                Integer maxKvCacheLength, boolean setMaxKvCacheLength,
+                Integer prefillChunkSize, boolean setPrefillChunkSize,
+                Integer maxStreams, boolean setMaxStreams,
+                Integer pagedKvBlockSize, boolean setPagedKvBlockSize,
+                Boolean failClosedMemoryAdmission, boolean setFailClosedMemoryAdmission,
+                Integer decodePipelineDepth, boolean setDecodePipelineDepth,
+                Boolean pagedKvAttention, boolean setPagedKvAttention,
+                Integer maxQueueDepth, boolean setMaxQueueDepth,
+                Boolean enableNgramSpeculation, boolean setEnableNgramSpeculation,
+                Boolean enableKvPreemption, boolean setEnableKvPreemption,
+                Boolean enableKvHostSwap, boolean setEnableKvHostSwap,
+                Boolean enablePersistentPrefixCache, boolean setEnablePersistentPrefixCache) {
+            this(maxPrefillLength, setMaxPrefillLength, maxKvCacheLength, setMaxKvCacheLength,
+                    prefillChunkSize, setPrefillChunkSize, maxStreams, setMaxStreams,
+                    pagedKvBlockSize, setPagedKvBlockSize, failClosedMemoryAdmission, setFailClosedMemoryAdmission,
+                    decodePipelineDepth, setDecodePipelineDepth, pagedKvAttention, setPagedKvAttention,
+                    maxQueueDepth, setMaxQueueDepth, enableNgramSpeculation, setEnableNgramSpeculation,
+                    enableKvPreemption, setEnableKvPreemption, enableKvHostSwap, setEnableKvHostSwap,
+                    enablePersistentPrefixCache, setEnablePersistentPrefixCache,
+                    null, false, null, false, null, false, null, false);
+        }
+
+        public RuntimeOverrides applyTo(RuntimeOverrides existing) {
+            RuntimeOverrides base = existing == null ? RuntimeOverrides.AUTO : existing;
+            return new RuntimeOverrides(
+                    setMaxPrefillLength ? maxPrefillLength : base.maxPrefillLength(),
+                    setMaxKvCacheLength ? maxKvCacheLength : base.maxKvCacheLength(),
+                    setPrefillChunkSize ? prefillChunkSize : base.prefillChunkSize(),
+                    setMaxStreams ? maxStreams : base.maxStreams(),
+                    setPagedKvBlockSize ? pagedKvBlockSize : base.pagedKvBlockSize(),
+                    setFailClosedMemoryAdmission ? failClosedMemoryAdmission : base.failClosedMemoryAdmission(),
+                    setDecodePipelineDepth ? decodePipelineDepth : base.decodePipelineDepth(),
+                    setPagedKvAttention ? pagedKvAttention : base.pagedKvAttention(),
+                    setMaxQueueDepth ? maxQueueDepth : base.maxQueueDepth(),
+                    setEnableNgramSpeculation ? enableNgramSpeculation : base.enableNgramSpeculation(),
+                    setEnableKvPreemption ? enableKvPreemption : base.enableKvPreemption(),
+                    setEnableKvHostSwap ? enableKvHostSwap : base.enableKvHostSwap(),
+                    setEnablePersistentPrefixCache ? enablePersistentPrefixCache : base.enablePersistentPrefixCache(),
+                    setKvCacheQuantFormat ? kvCacheQuantFormat : base.kvCacheQuantFormat(),
+                    setActiveKvQuantFormat ? activeKvQuantFormat : base.activeKvQuantFormat(),
+                    setEnableAsyncDetokenization ? enableAsyncDetokenization : base.enableAsyncDetokenization(),
+                    setEnableRuntimeLoraHooks ? enableRuntimeLoraHooks : base.enableRuntimeLoraHooks());
         }
     }
 
@@ -199,17 +442,9 @@ public final class LocalModelRuntimeConfig {
             Integer maxPrefill, boolean setPrefill,
             Integer maxKv, boolean setKv,
             Integer prefillChunk, boolean setChunk) throws IOException {
-        synchronized (IO_LOCK) {
-            LocalModelRuntimeConfig current = load(kompileHome);
-            RuntimeOverrides d = current.defaults();
-            RuntimeOverrides updatedDefaults = new RuntimeOverrides(
-                    setPrefill ? maxPrefill : d.maxPrefillLength(),
-                    setKv ? maxKv : d.maxKvCacheLength(),
-                    setChunk ? prefillChunk : d.prefillChunkSize());
-            LocalModelRuntimeConfig next = new LocalModelRuntimeConfig(updatedDefaults, current.models());
-            save(kompileHome, next);
-            return next;
-        }
+        return applyPatch(kompileHome, null, new RuntimePatch(
+                maxPrefill, setPrefill, maxKv, setKv, prefillChunk, setChunk,
+                null, false, null, false, null, false, null, false, null, false));
     }
 
     public static LocalModelRuntimeConfig updateModel(
@@ -218,24 +453,33 @@ public final class LocalModelRuntimeConfig {
             Integer maxPrefill, boolean setPrefill,
             Integer maxKv, boolean setKv,
             Integer prefillChunk, boolean setChunk) throws IOException {
+        return applyPatch(kompileHome, modelId, new RuntimePatch(
+                maxPrefill, setPrefill, maxKv, setKv, prefillChunk, setChunk,
+                null, false, null, false, null, false, null, false, null, false));
+    }
+
+    /** Apply a field-selective patch to global defaults (when {@code modelId} is null/blank) or one model. */
+    public static LocalModelRuntimeConfig applyPatch(
+            Path kompileHome, String modelId, RuntimePatch patch) throws IOException {
+        Objects.requireNonNull(patch, "patch");
         String key = normalizeModelKey(modelId);
-        if (key.isEmpty()) {
-            return updateGlobal(kompileHome, maxPrefill, setPrefill, maxKv, setKv, prefillChunk, setChunk);
-        }
         synchronized (IO_LOCK) {
             LocalModelRuntimeConfig current = load(kompileHome);
-            Map<String, RuntimeOverrides> nextModels = new LinkedHashMap<>(current.models());
-            RuntimeOverrides existing = nextModels.getOrDefault(key, RuntimeOverrides.AUTO);
-            RuntimeOverrides updated = new RuntimeOverrides(
-                    setPrefill ? maxPrefill : existing.maxPrefillLength(),
-                    setKv ? maxKv : existing.maxKvCacheLength(),
-                    setChunk ? prefillChunk : existing.prefillChunkSize());
-            if (updated.isAllAuto()) {
-                nextModels.remove(key);
+            LocalModelRuntimeConfig next;
+            if (key.isEmpty()) {
+                RuntimeOverrides updatedDefaults = patch.applyTo(current.defaults());
+                next = new LocalModelRuntimeConfig(updatedDefaults, current.models());
             } else {
-                nextModels.put(key, updated);
+                Map<String, RuntimeOverrides> nextModels = new LinkedHashMap<>(current.models());
+                RuntimeOverrides existing = nextModels.getOrDefault(key, RuntimeOverrides.AUTO);
+                RuntimeOverrides updated = patch.applyTo(existing);
+                if (updated.isAllAuto()) {
+                    nextModels.remove(key);
+                } else {
+                    nextModels.put(key, updated);
+                }
+                next = new LocalModelRuntimeConfig(current.defaults(), nextModels);
             }
-            LocalModelRuntimeConfig next = new LocalModelRuntimeConfig(current.defaults(), nextModels);
             save(kompileHome, next);
             return next;
         }
@@ -317,6 +561,75 @@ public final class LocalModelRuntimeConfig {
         }
     }
 
+    /**
+     * Parse a CLI/chat positive-integer argument: {@code "auto"} / {@code "default"} / blank -> {@code null};
+     * positive integer -> exact value.
+     */
+    public static Integer parsePositiveIntSetting(String raw, String name) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        if (trimmed.isEmpty() || "auto".equals(trimmed) || "default".equals(trimmed)) {
+            return null;
+        }
+        try {
+            int parsed = Integer.parseInt(trimmed);
+            if (parsed <= 0) {
+                throw new IllegalArgumentException(name + " must be > 0 (or 'auto'): " + raw);
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "Invalid " + name + " '" + raw + "' — expected a positive integer or 'auto'.", e);
+        }
+    }
+
+    /**
+     * Parse a CLI/chat three-state boolean argument: {@code "auto"} / {@code "default"} / blank -> {@code null};
+     * {@code "true"} / {@code "on"} / {@code "yes"} / {@code "1"} -> {@code Boolean.TRUE};
+     * {@code "false"} / {@code "off"} / {@code "no"} / {@code "0"} -> {@code Boolean.FALSE}.
+     */
+    public static Boolean parseBooleanSetting(String raw, String name) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        if (trimmed.isEmpty() || "auto".equals(trimmed) || "default".equals(trimmed)) {
+            return null;
+        }
+        if ("true".equals(trimmed) || "on".equals(trimmed) || "yes".equals(trimmed) || "1".equals(trimmed)) {
+            return Boolean.TRUE;
+        }
+        if ("false".equals(trimmed) || "off".equals(trimmed) || "no".equals(trimmed) || "0".equals(trimmed)) {
+            return Boolean.FALSE;
+        }
+        throw new IllegalArgumentException(
+                "Invalid " + name + " '" + raw + "' — expected true/false, on/off, or 'auto'.");
+    }
+
+    /**
+     * Parse a KV quantization format argument: {@code "auto"} / {@code "default"} / {@code "none"} /
+     * {@code "off"} / {@code "fp16"} / {@code "bf16"} / {@code "fp32"} / blank -> {@code null};
+     * {@code "INT8"} / {@code "FP8"} / {@code "INT4"} -> canonical uppercase string.
+     */
+    public static String parseKvQuantFormatSetting(String raw, String name) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim().toUpperCase(Locale.ROOT);
+        if (trimmed.isEmpty() || "AUTO".equals(trimmed) || "DEFAULT".equals(trimmed)
+                || "NONE".equals(trimmed) || "OFF".equals(trimmed)
+                || "FP16".equals(trimmed) || "BF16".equals(trimmed) || "FP32".equals(trimmed)) {
+            return null;
+        }
+        if ("INT8".equals(trimmed) || "FP8".equals(trimmed) || "INT4".equals(trimmed)) {
+            return trimmed;
+        }
+        throw new IllegalArgumentException(
+                "Invalid " + name + " '" + raw + "' — expected INT8, FP8, INT4, off, or 'auto'.");
+    }
+
     public static String normalizeModelKey(String modelId) {
         if (modelId == null) {
             return "";
@@ -334,6 +647,57 @@ public final class LocalModelRuntimeConfig {
         } else {
             node.put(field, value);
         }
+    }
+
+    private static void putNullableBoolean(ObjectNode node, String field, Boolean value) {
+        if (value == null) {
+            node.putNull(field);
+        } else {
+            node.put(field, value);
+        }
+    }
+
+    private static void putNullableString(ObjectNode node, String field, String value) {
+        if (value == null) {
+            node.putNull(field);
+        } else {
+            node.put(field, value);
+        }
+    }
+
+    private static String readNullableKvQuantFormat(JsonNode node, String field) {
+        JsonNode child = node.get(field);
+        if (child == null || child.isNull() || !child.isTextual()) {
+            return null;
+        }
+        try {
+            return parseKvQuantFormatSetting(child.asText(), field);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private static Integer readNullablePositiveInt(JsonNode node, String field) {
+        Integer value = readNullableNonNegativeInt(node, field);
+        return (value != null && value > 0) ? value : null;
+    }
+
+    private static Boolean readNullableBoolean(JsonNode node, String field) {
+        JsonNode child = node.get(field);
+        if (child == null || child.isNull()) {
+            return null;
+        }
+        if (child.isBoolean()) {
+            return child.asBoolean();
+        }
+        if (child.isTextual()) {
+            try {
+                return parseBooleanSetting(child.asText(), field);
+            } catch (IllegalArgumentException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static Integer readNullableNonNegativeInt(JsonNode node, String field) {

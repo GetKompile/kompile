@@ -29,16 +29,20 @@ import java.util.concurrent.Callable;
         name = "local-models",
         aliases = {"local-model"},
         mixinStandardHelpOptions = true,
-        description = "Search/download HuggingFace models, start/stop local model servers, and list peer-hosted models.")
+        description = "Manage local models, catalog artifacts, HuggingFace downloads, serving, and model workflows (finetune, abliterate, align, distill, peft, optimize, evaluate).")
 public final class LocalModelsCommand implements Callable<Integer> {
 
     @CommandLine.Parameters(index = "0", arity = "0..1", defaultValue = "status",
-            description = "Action: status | list | search | download | start | stop | remove | config | diagnostics | peers")
+            description = "Action: status | list | search | inspect | download | bootstrap | presets | select | register | workflows | finetune | abliterate | align | distill | peft-create | peft-merge | optimize | pretrain | evaluate | jobs | job | cancel-job | start | stop | restart | remove | config | diagnostics | adapters | peers")
     private String action;
 
     @CommandLine.Parameters(index = "1", arity = "0..1",
-            description = "Query (for search), HuggingFace repo id (for download), model id (for start/stop/remove/config), or peer name (for peers).")
+            description = "Query (for search), HuggingFace repo id (for inspect/download), slot name (for select), model id (for start/stop/remove/config), or peer name (for peers).")
     private String target;
+
+    @CommandLine.Parameters(index = "2", arity = "0..1",
+            description = "For select: model reference (owner/model, local path, active-provider, or none).")
+    private String secondTarget;
 
     @CommandLine.Option(names = "--gguf-only", negatable = true, defaultValue = "true",
             description = "For search: filter HuggingFace results to GGUF-ready repos (default: true; pass --no-gguf-only for all).")
@@ -49,8 +53,12 @@ public final class LocalModelsCommand implements Callable<Integer> {
     private int limit = 20;
 
     @CommandLine.Option(names = "--revision",
-            description = "For download: optional HuggingFace branch, tag, or commit.")
+            description = "For inspect/download: optional HuggingFace branch, tag, or commit.")
     private String revision;
+
+    @CommandLine.Option(names = {"--quant", "--quantization"},
+            description = "For download: explicit quantization or file path to download (e.g. UD-Q2_K_XL, Q4_K_M, UD-IQ1_S).")
+    private String quant;
 
     @CommandLine.Option(names = "--host", defaultValue = "127.0.0.1",
             description = "For start: bind host (default: 127.0.0.1).")
@@ -75,6 +83,74 @@ public final class LocalModelsCommand implements Callable<Integer> {
     @CommandLine.Option(names = "--prefill-chunk",
             description = "For start/config: prefillChunkSize token limit (e.g. 2048, 1024, 0 for monolithic, or 'auto').")
     private String prefillChunk;
+
+    @CommandLine.Option(names = "--max-streams",
+            description = "For config: maxStreams concurrent continuous-batching slots (e.g. 4, 8, or 'auto').")
+    private String maxStreams;
+
+    @CommandLine.Option(names = "--paged-kv-block-size",
+            description = "For config: tokens per physical paged KV block (e.g. 64, 32, or 'auto').")
+    private String pagedKvBlockSize;
+
+    @CommandLine.Option(names = "--fail-closed-admission",
+            description = "For config: enforce fail-closed pre-allocation memory admission (on | off | auto).")
+    private String failClosedAdmission;
+
+    @CommandLine.Option(names = "--decode-pipeline-depth",
+            description = "For config: pipelined decode feedback depth (e.g. 1, 2, or 'auto').")
+    private String decodePipelineDepth;
+
+    @CommandLine.Option(names = "--paged-kv-attention",
+            description = "For config: enable paged KV attention graphs for GGUF imports (on | off | auto).")
+    private String pagedKvAttention;
+
+    @CommandLine.Option(names = "--max-queue-depth",
+            description = "For config: max queued requests before HTTP 429 backpressure (e.g. 16, 0 for unbounded, or 'auto').")
+    private String maxQueueDepth;
+
+    @CommandLine.Option(names = "--ngram-speculation",
+            description = "For config: enable zero-VRAM N-gram speculative drafting (on | off | auto).")
+    private String ngramSpeculation;
+
+    @CommandLine.Option(names = "--kv-preemption",
+            description = "For config: enable KV-pressure preemption for active streams (on | off | auto).")
+    private String kvPreemption;
+
+    @CommandLine.Option(names = "--kv-host-swap",
+            description = "For config: swap preempted KV blocks to pinned host RAM instead of recomputing (on | off | auto).")
+    private String kvHostSwap;
+
+    @CommandLine.Option(names = "--persistent-prefix-cache",
+            description = "For config: keep idle prefix blocks in persistent LRU pool across turns (on | off | auto).")
+    private String persistentPrefixCache;
+
+    @CommandLine.Option(names = "--kv-cache-quant",
+            description = "For config: cold persistent KV prefix quantization format (INT8 | FP8 | INT4 | off | auto).")
+    private String kvCacheQuantFormat;
+
+    @CommandLine.Option(names = "--active-kv-quant",
+            description = "For config: active paged KV pool quantization format (INT8 | FP8 | INT4 | off | auto).")
+    private String activeKvQuantFormat;
+
+    @CommandLine.Option(names = "--async-detok",
+            description = "For config: decouple UTF-8 detokenization onto a background thread (on | off | auto).")
+    private String asyncDetokenization;
+
+    @CommandLine.Option(names = "--runtime-lora-hooks",
+            description = "For config: emit in-graph per-layer Q/K/V runtime LoRA hooks in paged decode graph (on | off | auto).")
+    private String runtimeLoraHooks;
+
+    @CommandLine.Option(names = "--adapter-id",
+            description = "For adapters: runtime LoRA adapter identifier to hot-load.")
+    private String adapterId;
+
+    @CommandLine.Option(names = "--adapter-path",
+            description = "For adapters: path to PEFT SafeTensors LoRA adapter directory.")
+    private String adapterPath;
+
+    @CommandLine.Option(names = "--unload-adapter",
+            description = "For adapters: runtime LoRA adapter identifier to hot-unload.")
+    private String unloadAdapterId;
 
     @CommandLine.Option(names = "--reset",
             description = "For config/diagnostics: reset overrides back to defaults.")
@@ -120,26 +196,286 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "Confirm destructive actions such as remove.")
     private boolean yes;
 
+    @CommandLine.Option(names = "--workspace",
+            description = "For status/presets/bootstrap/select: workspace directory containing config/model-presets.json (default: current directory).")
+    private Path workspace;
+
+    @CommandLine.Option(names = "--preset",
+            description = "For status/presets/bootstrap/select: explicit path to a model-presets.json file.")
+    private Path presetFile;
+
+    @CommandLine.Option(names = "--scope", defaultValue = "shared",
+            description = "For bootstrap: storage scope (shared | workspace). Default: ${DEFAULT-VALUE}")
+    private String scope = "shared";
+
+    @CommandLine.Option(names = "--slot",
+            description = "For bootstrap: specific slot name(s) to bootstrap (repeatable).")
+    private java.util.List<String> slots = new java.util.ArrayList<>();
+
+    @CommandLine.Option(names = "--all",
+            description = "For bootstrap: include optional slots in addition to bootstrapByDefault slots.")
+    private boolean includeAll;
+
+    @CommandLine.Option(names = "--dry-run",
+            description = "For bootstrap: inspect remote metadata and plan downloads without writing files.")
+    private boolean dryRun;
+
+    @CommandLine.Option(names = "--force",
+            description = "For bootstrap: re-acquire even if a slot already appears ready on disk.")
+    private boolean force;
+
+    @CommandLine.Option(names = "--convert", negatable = true, defaultValue = "true",
+            description = "For bootstrap: auto-convert ONNX/SafeTensors to SameDiff when local-runtime is installed (use --no-convert to skip).")
+    private boolean autoConvert = true;
+
     @CommandLine.Option(names = "--json",
             description = "Emit machine-readable JSON output.")
     private boolean json;
+
+    @CommandLine.Option(names = "--progress-jsonl",
+            description = "For download/workflows: stream newline-delimited JSON progress events to stdout followed by a final complete/error event.")
+    private boolean progressJsonl;
+
+    // ── Workflow & Local Model Catalog Options ────────────────────────────────
+
+    @CommandLine.Option(names = {"-o", "--output", "--as"},
+            description = "For workflows/register: output model id in the local model catalog.")
+    private String outputModelId;
+
+    @CommandLine.Option(names = "--base-model",
+            description = "For register: optional base model id to inherit companion tokenizer/config files from.")
+    private String baseModelId;
+
+    @CommandLine.Option(names = "--workflow",
+            description = "For register: workflow lineage tag (e.g. FINETUNE, ABLITERATION, LORA, ALIGNMENT, IMPORTED).")
+    private String workflowTag;
+
+    @CommandLine.Option(names = "--dataset",
+            description = "For finetune/align/distill/pretrain/evaluate: path to JSONL/CSV/text dataset.")
+    private String datasetPath;
+
+    @CommandLine.Option(names = "--from-sessions",
+            description = "For finetune: export Kompile chat sessions ('all' or a session id) as the training dataset.")
+    private String fromSessions;
+
+    @CommandLine.Option(names = "--peft",
+            description = "For finetune/align/peft-create: FULL | LORA | QLORA | DORA | ADALORA | DYLORA | IA3 | PROMPT_TUNING | PREFIX_TUNING.")
+    private String peftType;
+
+    @CommandLine.Option(names = "--rank",
+            description = "For LoRA/PEFT workflows: adapter rank r (default: 8).")
+    private Integer loraRank;
+
+    @CommandLine.Option(names = "--alpha",
+            description = "For LoRA/PEFT or distillation: LoRA alpha or distillation loss alpha.")
+    private Double alphaParam;
+
+    @CommandLine.Option(names = "--merge", negatable = true, defaultValue = "true",
+            description = "For PEFT fine-tuning: merge adapter into a standalone catalog model (use --no-merge for adapter-only).")
+    private boolean mergeAdapter = true;
+
+    @CommandLine.Option(names = "--adapter-only",
+            description = "For register/finetune: mark output as a non-standalone PEFT adapter.")
+    private boolean adapterOnly;
+
+    @CommandLine.Option(names = "--epochs",
+            description = "For training/alignment/distillation/pretrain: number of epochs.")
+    private Integer epochs;
+
+    @CommandLine.Option(names = "--batch-size",
+            description = "For training/alignment/distillation/pretrain: mini-batch size.")
+    private Integer batchSize;
+
+    @CommandLine.Option(names = "--lr",
+            description = "For training/alignment/distillation/pretrain: learning rate.")
+    private Double learningRate;
+
+    @CommandLine.Option(names = "--optimizer",
+            description = "For training: optimizer (adam | sgd | rmsprop | nadam).")
+    private String optimizer;
+
+    @CommandLine.Option(names = "--max-seq-length",
+            description = "For training/abliteration: max sequence length.")
+    private Integer maxSeqLength;
+
+    @CommandLine.Option(names = "--method",
+            description = "For abliterate: PROJECTED | DIFF_IN_MEANS | PCA.")
+    private String abliterationMethod;
+
+    @CommandLine.Option(names = "--layer-selection",
+            description = "For abliterate: BEST_SINGLE | TOP_K | ALL_LAYERS.")
+    private String layerSelection;
+
+    @CommandLine.Option(names = "--top-k",
+            description = "For abliterate: number of top directions when --layer-selection=TOP_K.")
+    private Integer topK;
+
+    @CommandLine.Option(names = "--strength",
+            description = "For abliterate: ablation strength multiplier (0.0-2.0, default 1.0).")
+    private Double ablationStrength;
+
+    @CommandLine.Option(names = "--winsorize",
+            description = "For abliterate: winsorize outlier activations before direction computation.")
+    private Boolean winsorize;
+
+    @CommandLine.Option(names = "--harmful",
+            description = "For abliterate: optional text/JSONL file of harmful prompts (defaults to built-in set).")
+    private String harmfulPromptsFile;
+
+    @CommandLine.Option(names = "--harmless",
+            description = "For abliterate: optional text/JSONL file of harmless prompts (defaults to built-in set).")
+    private String harmlessPromptsFile;
+
+    @CommandLine.Option(names = "--max-prompts",
+            description = "For abliterate: max prompts per set (default: 16).")
+    private Integer maxPrompts;
+
+    @CommandLine.Option(names = "--algorithm",
+            description = "For align: DPO | ORPO | KTO | SIMPO | GRPO | DRGRPO | DAPO | GSPO | PPO.")
+    private String alignmentAlgorithm;
+
+    @CommandLine.Option(names = "--beta",
+            description = "For align: KL/preference beta coefficient (default: 0.1).")
+    private Double alignmentBeta;
+
+    @CommandLine.Option(names = "--teacher",
+            description = "For distill: teacher model id or local path.")
+    private String teacherModelId;
+
+    @CommandLine.Option(names = "--reward-model",
+            description = "For align: optional reward model id or local path.")
+    private String rewardModelId;
+
+    @CommandLine.Option(names = "--temperature",
+            description = "For distill: softmax temperature (default: 2.0).")
+    private Double distillationTemperature;
+
+    @CommandLine.Option(names = "--profile",
+            description = "For optimize: DEFAULT | INFERENCE | QUANTIZATION | AGGRESSIVE.")
+    private String optimizationProfile;
+
+    @CommandLine.Option(names = "--dtype",
+            description = "For optimize: optional weight dtype cast (fp32 | fp16 | bf16).")
+    private String optimizationDtype;
+
+    @CommandLine.Option(names = "--benchmark",
+            description = "For evaluate: perplexity | mmlu | gsm8k | arc | hellaswag | truthfulqa | winogrande | custom.")
+    private String evalBenchmark;
+
+    @CommandLine.Option(names = "--save-format", defaultValue = "sdz",
+            description = "For workflows: output artifact format (sdz | fb). Default: ${DEFAULT-VALUE}")
+    private String saveFormat = "sdz";
+
+    @CommandLine.Option(names = "--save-to-catalog", negatable = true, defaultValue = "true",
+            description = "For workflows: save and register the output model in ~/.kompile/models (default: true).")
+    private boolean saveToCatalog = true;
+
+    @CommandLine.Option(names = "--wait",
+            description = "For workflows: wait synchronously for completion instead of detaching.")
+    private boolean waitForCompletion;
+
+    @CommandLine.Option(names = "--status-filter", defaultValue = "all",
+            description = "For jobs: filter by status (all | running | completed | failed | cancelled).")
+    private String statusFilter = "all";
+
+    @CommandLine.Option(names = "--tail", defaultValue = "100",
+            description = "For job: number of recent log/event lines to include.")
+    private int tailLines = 100;
+
+    @CommandLine.Option(names = "--tag",
+            description = "For workflows/register: repeatable catalog tag.")
+    private java.util.List<String> tags = new java.util.ArrayList<>();
+
+    @CommandLine.Option(names = "--heap-size",
+            description = "For workflows: worker JVM heap size override (e.g. 8g, 16g).")
+    private String heapSize;
+
+    @CommandLine.Option(names = "--placement",
+            description = "For workflows: compute placement override (e.g. gpu, cpu, gpu:0).")
+    private String placement;
 
     @Override
     public Integer call() {
         Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
         Path installRoot = KompileHome.installDirectory().toPath().toAbsolutePath().normalize();
+        Path effectiveWorkspace = workspace != null
+                ? workspace.toAbsolutePath().normalize()
+                : Path.of(System.getProperty("user.dir")).toAbsolutePath().normalize();
         String act = action == null ? "status" : action.trim().toLowerCase(Locale.ROOT);
         try {
             ObjectNode result = switch (act) {
-                case "status" -> LocalModelManagerService.status(home, installRoot);
+                case "status" -> {
+                    ObjectNode statusNode = LocalModelManagerService.status(home, installRoot);
+                    if (workspace != null || presetFile != null
+                            || java.nio.file.Files.isRegularFile(effectiveWorkspace.resolve("config").resolve("model-presets.json"))
+                            || java.nio.file.Files.isRegularFile(effectiveWorkspace.resolve("config").resolve("model-selections.json"))) {
+                        LocalModelBootstrapService bootstrap = new LocalModelBootstrapService(home, installRoot);
+                        statusNode.set("slotBootstrap", bootstrap.status(effectiveWorkspace, presetFile));
+                    }
+                    yield statusNode;
+                }
+                case "presets", "slots" -> new LocalModelBootstrapService(home, installRoot)
+                        .status(effectiveWorkspace, presetFile);
+                case "bootstrap", "install" -> {
+                    java.util.List<String> requestedSlots = new java.util.ArrayList<>(slots == null ? java.util.List.of() : slots);
+                    if (target != null && !target.isBlank() && requestedSlots.isEmpty()) {
+                        requestedSlots.add(target.trim());
+                    }
+                    LocalModelBootstrapService bootstrap = new LocalModelBootstrapService(home, installRoot);
+                    yield bootstrap.bootstrap(new LocalModelBootstrapService.BootstrapRequest(
+                            effectiveWorkspace,
+                            presetFile,
+                            LocalModelBootstrapService.Scope.parse(scope),
+                            requestedSlots,
+                            includeAll,
+                            dryRun,
+                            force,
+                            autoConvert,
+                            null));
+                }
+                case "select" -> {
+                    if (target == null || target.isBlank() || secondTarget == null || secondTarget.isBlank()) {
+                        throw new IllegalArgumentException(
+                                "Usage: kompile local-models select <slot> <owner/model|path|active-provider|none> [--workspace DIR]");
+                    }
+                    yield new LocalModelBootstrapService(home, installRoot)
+                            .select(effectiveWorkspace, presetFile, target.trim(), secondTarget.trim());
+                }
                 case "list", "ls" -> LocalModelManagerService.list(home, installRoot);
                 case "search", "hf" -> LocalModelManagerService.searchHuggingFace(
                         home, installRoot, target == null ? "" : target, ggufOnly, limit);
+                case "inspect", "discover" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException("Usage: kompile local-models inspect <owner/model> [--revision REV]");
+                    }
+                    yield LocalModelManagerService.inspectHuggingFaceRepo(home, installRoot, target, revision);
+                }
                 case "download", "pull" -> {
                     if (target == null || target.isBlank()) {
-                        throw new IllegalArgumentException("Usage: kompile local-models download <owner/model>");
+                        throw new IllegalArgumentException("Usage: kompile local-models download <owner/model> [--quant QUANT]");
                     }
-                    yield LocalModelManagerService.downloadFromHuggingFace(home, target, revision, null);
+                    if (progressJsonl) {
+                        var mapper = JsonUtils.standardMapper();
+                        long startedAtNanos = System.nanoTime();
+                        String repo = target.trim();
+                        ObjectNode res = LocalModelManagerService.downloadFromHuggingFace(
+                                home, repo, revision, null,
+                                p -> {
+                                    try {
+                                        System.out.println(mapper.writeValueAsString(
+                                                p.toJsonEvent(mapper, repo, startedAtNanos)));
+                                        System.out.flush();
+                                    } catch (Exception ignored) {
+                                        // Do not fail download on progress formatting errors.
+                                    }
+                                },
+                                quant);
+                        res.put("type", "complete");
+                        System.out.println(mapper.writeValueAsString(res));
+                        System.out.flush();
+                        yield res;
+                    }
+                    yield LocalModelManagerService.downloadFromHuggingFace(home, target, revision, null, null, quant);
                 }
                 case "start", "serve" -> {
                     if (target == null || target.isBlank()) {
@@ -154,6 +490,7 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 }
                 case "config", "sizing" -> handleConfig(home);
                 case "diagnostics", "diag" -> handleDiagnostics(home);
+                case "adapters", "lora" -> handleAdapters(home);
                 case "restart" -> LocalModelManagerService.restartServers(home, installRoot, target, timeoutSeconds);
                 case "stop" -> {
                     if (target == null || target.isBlank()) {
@@ -170,22 +507,67 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     }
                     yield LocalModelManagerService.removeCachedModel(home, target);
                 }
+                case "register", "save" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException(
+                                "Usage: kompile local-models register <path> --as <model-id> [--base-model <id>] [--workflow <type>] [--adapter-only]");
+                    }
+                    String regId = (outputModelId != null && !outputModelId.isBlank())
+                            ? outputModelId.trim()
+                            : (secondTarget != null && !secondTarget.isBlank() ? secondTarget.trim() : null);
+                    if (regId == null || regId.isBlank()) {
+                        throw new IllegalArgumentException("Pass --as <model-id> (or second positional arg) to name the catalog model.");
+                    }
+                    yield ModelWorkflowService.registerModel(
+                            home, installRoot, regId, Path.of(target.trim()),
+                            baseModelId, workflowTag, adapterOnly, tags);
+                }
+                case "workflows", "workflow-catalog" -> ModelWorkflowService.catalog(home, installRoot);
+                case "finetune", "fine-tune", "sft",
+                     "abliterate", "abliteration",
+                     "align", "alignment",
+                     "distill", "distillation",
+                     "peft-create", "peft-merge",
+                     "optimize", "quantize",
+                     "pretrain", "continued-pretraining",
+                     "evaluate", "eval" -> handleWorkflowAction(act, home, installRoot);
+                case "jobs", "workflow-jobs" -> ModelWorkflowService.listJobs(home, statusFilter);
+                case "job", "workflow-job" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException("Usage: kompile local-models job <job-id> [--tail N]");
+                    }
+                    yield ModelWorkflowService.getJob(home, target.trim(), tailLines);
+                }
+                case "cancel-job", "workflow-cancel" -> {
+                    if (target == null || target.isBlank()) {
+                        throw new IllegalArgumentException("Usage: kompile local-models cancel-job <job-id>");
+                    }
+                    yield ModelWorkflowService.cancelJob(home, target.trim());
+                }
                 case "peers", "peer-list" -> (target != null && !target.isBlank())
                         ? PeerModelClient.listPeerModels(home, target.trim())
                         : PeerModelClient.discoverAllPeerModels(home);
                 default -> throw new IllegalArgumentException(
                         "Unknown local-models action: " + action
-                                + " (expected: status, list, search, download, start, stop, remove, config, diagnostics, peers)");
+                                + " (expected: status, list, search, inspect, download, bootstrap, presets, select, register, workflows, finetune, abliterate, align, distill, peft-create, peft-merge, optimize, pretrain, evaluate, jobs, job, cancel-job, start, stop, restart, remove, config, diagnostics, adapters, peers)");
             };
 
-            if (json) {
+            if (progressJsonl && ("download".equals(act) || "pull".equals(act))) {
+                // Already emitted NDJSON progress + final complete line above.
+            } else if (progressJsonl && isWorkflowRunAction(act)) {
+                // Already emitted NDJSON events + final complete line.
+            } else if (json) {
                 System.out.println(result.toPrettyString());
             } else {
                 printText(act, result);
             }
             return result.path("ok").asBoolean(true) ? 0 : 1;
         } catch (Exception e) {
-            if (json) {
+            if (progressJsonl) {
+                System.out.println("{\"type\":\"error\",\"ok\":false,\"error\":"
+                        + quoteJson(e.getMessage() != null ? e.getMessage() : e.toString()) + "}");
+                System.out.flush();
+            } else if (json) {
                 System.out.println("{\"ok\":false,\"error\":" + quoteJson(e.getMessage() != null ? e.getMessage() : e.toString()) + "}");
             } else {
                 System.err.println("Error: " + (e.getMessage() != null ? e.getMessage() : e.toString()));
@@ -196,9 +578,38 @@ public final class LocalModelsCommand implements Callable<Integer> {
 
     private static void printText(String act, ObjectNode result) {
         switch (act) {
-            case "status" -> System.out.print(LocalModelManagerService.formatStatusText(result));
+            case "status" -> {
+                System.out.print(LocalModelManagerService.formatStatusText(result));
+                JsonNode slotBootstrap = result.path("slotBootstrap");
+                if (slotBootstrap.isObject()) {
+                    System.out.println();
+                    System.out.print(LocalModelBootstrapService.formatStatusText((ObjectNode) slotBootstrap));
+                }
+            }
+            case "presets", "slots", "select" -> System.out.print(LocalModelBootstrapService.formatStatusText(result));
+            case "bootstrap", "install" -> {
+                System.out.println("Model Bootstrap (" + result.path("scope").asText("shared")
+                        + (result.path("dryRun").asBoolean(false) ? ", dry-run" : "") + "):");
+                for (JsonNode step : result.path("actions")) {
+                    System.out.println("  [" + step.path("action").asText() + "] "
+                            + step.path("slot").asText() + " -> " + step.path("model").asText()
+                            + (step.hasNonNull("path") ? " (" + step.path("path").asText() + ")" : "")
+                            + (step.hasNonNull("error") ? " — " + step.path("error").asText() : ""));
+                }
+                for (JsonNode warn : result.path("warnings")) {
+                    System.out.println("  [WARN] " + warn.asText());
+                }
+                JsonNode status = result.path("status");
+                if (status.isObject()) {
+                    System.out.println();
+                    System.out.print(LocalModelBootstrapService.formatStatusText((ObjectNode) status));
+                }
+            }
             case "list", "ls" -> System.out.print(LocalModelManagerService.formatListText(result));
             case "search", "hf" -> System.out.print(LocalModelManagerService.formatSearchText(result));
+            case "inspect", "discover" -> System.out.print(LocalModelManagerService.formatInspectText(result));
+            case "workflows", "workflow-catalog" -> System.out.print(ModelWorkflowService.formatWorkflowCatalogText(result));
+            case "jobs", "workflow-jobs" -> System.out.print(ModelWorkflowService.formatJobsText(result));
             case "peers", "peer-list" -> {
                 JsonNode models = result.path("models");
                 System.out.println("Peer-Hosted Models (" + result.path("count").asInt(0) + "):");
@@ -216,10 +627,107 @@ public final class LocalModelsCommand implements Callable<Integer> {
         }
     }
 
+    private static boolean isWorkflowRunAction(String act) {
+        return switch (act) {
+            case "finetune", "fine-tune", "sft", "abliterate", "abliteration",
+                 "align", "alignment", "distill", "distillation",
+                 "peft-create", "peft-merge", "optimize", "quantize",
+                 "pretrain", "continued-pretraining", "evaluate", "eval" -> true;
+            default -> false;
+        };
+    }
+
+    private ObjectNode handleWorkflowAction(String act, Path home, Path installRoot) throws Exception {
+        String modelTarget = (target != null && !target.isBlank())
+                ? target.trim()
+                : (baseModelId != null && !baseModelId.isBlank() ? baseModelId.trim() : null);
+        if (modelTarget == null || modelTarget.isBlank()) {
+            throw new IllegalArgumentException("Usage: kompile local-models " + act + " <model-id> [options]");
+        }
+        boolean effMerge = !adapterOnly && mergeAdapter;
+        ModelWorkflowService.WorkflowRequest req = new ModelWorkflowService.WorkflowRequest(
+                act,
+                modelTarget,
+                outputModelId,
+                teacherModelId,
+                rewardModelId,
+                datasetPath,
+                fromSessions,
+                peftType,
+                loraRank,
+                alphaParam,
+                effMerge,
+                epochs,
+                batchSize,
+                learningRate,
+                optimizer,
+                maxSeqLength,
+                abliterationMethod,
+                layerSelection,
+                topK,
+                ablationStrength,
+                winsorize,
+                harmfulPromptsFile,
+                harmlessPromptsFile,
+                null,
+                null,
+                maxPrompts,
+                alignmentAlgorithm,
+                alignmentBeta,
+                distillationTemperature,
+                alphaParam,
+                optimizationProfile,
+                optimizationDtype,
+                evalBenchmark,
+                limit > 0 ? limit : null,
+                saveFormat,
+                saveToCatalog,
+                viaStaging,
+                waitForCompletion || progressJsonl,
+                dryRun,
+                tags,
+                heapSize,
+                null,
+                placement,
+                null
+        );
+        if (progressJsonl) {
+            var mapper = JsonUtils.standardMapper();
+            ObjectNode res = ModelWorkflowService.startWorkflow(home, installRoot, req, ev -> {
+                try {
+                    System.out.println(mapper.writeValueAsString(ev));
+                    System.out.flush();
+                } catch (Exception ignored) {}
+            });
+            res.put("type", "complete");
+            System.out.println(mapper.writeValueAsString(res));
+            System.out.flush();
+            return res;
+        }
+        return ModelWorkflowService.startWorkflow(home, installRoot, req, null);
+    }
+
     private ObjectNode handleConfig(Path home) throws Exception {
         String modelTarget = (target == null || target.isBlank() || "global".equalsIgnoreCase(target.trim()))
                 ? null : target.trim();
-        boolean hasMutation = resetConfig || maxPrefill != null || maxKvCache != null || prefillChunk != null;
+        boolean hasMutation = resetConfig
+                || maxPrefill != null
+                || maxKvCache != null
+                || prefillChunk != null
+                || maxStreams != null
+                || pagedKvBlockSize != null
+                || failClosedAdmission != null
+                || decodePipelineDepth != null
+                || pagedKvAttention != null
+                || maxQueueDepth != null
+                || ngramSpeculation != null
+                || kvPreemption != null
+                || kvHostSwap != null
+                || persistentPrefixCache != null
+                || kvCacheQuantFormat != null
+                || activeKvQuantFormat != null
+                || asyncDetokenization != null
+                || runtimeLoraHooks != null;
         int recycled = 0;
         LocalModelRuntimeConfig updated;
         if (resetConfig) {
@@ -229,13 +737,53 @@ public final class LocalModelsCommand implements Callable<Integer> {
             Integer reqPrefill = maxPrefill != null ? LocalModelRuntimeConfig.parseTokenSetting(maxPrefill) : null;
             Integer reqKv = maxKvCache != null ? LocalModelRuntimeConfig.parseTokenSetting(maxKvCache) : null;
             Integer reqChunk = prefillChunk != null ? LocalModelRuntimeConfig.parseTokenSetting(prefillChunk) : null;
-            if (modelTarget == null) {
-                updated = LocalModelRuntimeConfig.updateGlobal(
-                        home, reqPrefill, maxPrefill != null, reqKv, maxKvCache != null, reqChunk, prefillChunk != null);
-            } else {
-                updated = LocalModelRuntimeConfig.updateModel(
-                        home, modelTarget, reqPrefill, maxPrefill != null, reqKv, maxKvCache != null, reqChunk, prefillChunk != null);
-            }
+            Integer reqStreams = maxStreams != null
+                    ? LocalModelRuntimeConfig.parsePositiveIntSetting(maxStreams, "maxStreams") : null;
+            Integer reqPagedBlock = pagedKvBlockSize != null
+                    ? LocalModelRuntimeConfig.parsePositiveIntSetting(pagedKvBlockSize, "pagedKvBlockSize") : null;
+            Boolean reqFailClosed = failClosedAdmission != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(failClosedAdmission, "failClosedMemoryAdmission") : null;
+            Integer reqDecodeDepth = decodePipelineDepth != null
+                    ? LocalModelRuntimeConfig.parsePositiveIntSetting(decodePipelineDepth, "decodePipelineDepth") : null;
+            Boolean reqPagedAttn = pagedKvAttention != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(pagedKvAttention, "pagedKvAttention") : null;
+            Integer reqMaxQueue = maxQueueDepth != null
+                    ? LocalModelRuntimeConfig.parseTokenSetting(maxQueueDepth) : null;
+            Boolean reqNgramSpec = ngramSpeculation != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(ngramSpeculation, "enableNgramSpeculation") : null;
+            Boolean reqKvPreempt = kvPreemption != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(kvPreemption, "enableKvPreemption") : null;
+            Boolean reqKvHostSwap = kvHostSwap != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(kvHostSwap, "enableKvHostSwap") : null;
+            Boolean reqPersistPrefix = persistentPrefixCache != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(persistentPrefixCache, "enablePersistentPrefixCache") : null;
+            String reqColdKvQuant = kvCacheQuantFormat != null
+                    ? LocalModelRuntimeConfig.parseKvQuantFormatSetting(kvCacheQuantFormat, "kvCacheQuantFormat") : null;
+            String reqActiveKvQuant = activeKvQuantFormat != null
+                    ? LocalModelRuntimeConfig.parseKvQuantFormatSetting(activeKvQuantFormat, "activeKvQuantFormat") : null;
+            Boolean reqAsyncDetok = asyncDetokenization != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(asyncDetokenization, "enableAsyncDetokenization") : null;
+            Boolean reqRuntimeLora = runtimeLoraHooks != null
+                    ? LocalModelRuntimeConfig.parseBooleanSetting(runtimeLoraHooks, "enableRuntimeLoraHooks") : null;
+            updated = LocalModelRuntimeConfig.applyPatch(home, modelTarget,
+                    new LocalModelRuntimeConfig.RuntimePatch(
+                            reqPrefill, maxPrefill != null,
+                            reqKv, maxKvCache != null,
+                            reqChunk, prefillChunk != null,
+                            reqStreams, maxStreams != null,
+                            reqPagedBlock, pagedKvBlockSize != null,
+                            reqFailClosed, failClosedAdmission != null,
+                            reqDecodeDepth, decodePipelineDepth != null,
+                            reqPagedAttn, pagedKvAttention != null,
+                            reqMaxQueue, maxQueueDepth != null,
+                            reqNgramSpec, ngramSpeculation != null,
+                            reqKvPreempt, kvPreemption != null,
+                            reqKvHostSwap, kvHostSwap != null,
+                            reqPersistPrefix, persistentPrefixCache != null,
+                            reqColdKvQuant, kvCacheQuantFormat != null,
+                            reqActiveKvQuant, activeKvQuantFormat != null,
+                            reqAsyncDetok, asyncDetokenization != null,
+                            reqRuntimeLora, runtimeLoraHooks != null));
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
         } else {
             updated = LocalModelRuntimeConfig.load(home);
@@ -258,6 +806,22 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 + (recycled > 0 ? " (recycled " + recycled + " running server(s))." : ".")
                 : "Local runtime sizing (" + scope + "): " + updated.resolveForModel(modelTarget).signature()));
         return out;
+    }
+
+    private ObjectNode handleAdapters(Path home) throws Exception {
+        String modelTarget = (target == null || target.isBlank() || "global".equalsIgnoreCase(target.trim()))
+                ? null : target.trim();
+        if (unloadAdapterId != null && !unloadAdapterId.isBlank()) {
+            return LocalModelManagerService.unloadRuntimeAdapter(home, modelTarget, unloadAdapterId.trim());
+        }
+        if ((adapterId != null && !adapterId.isBlank()) || (adapterPath != null && !adapterPath.isBlank())) {
+            if (adapterId == null || adapterId.isBlank() || adapterPath == null || adapterPath.isBlank()) {
+                throw new IllegalArgumentException(
+                        "Usage: kompile local-models adapters [model-id] --adapter-id <id> --adapter-path <dir>");
+            }
+            return LocalModelManagerService.loadRuntimeAdapter(home, modelTarget, adapterId.trim(), adapterPath.trim());
+        }
+        return LocalModelManagerService.listRuntimeAdapters(home, modelTarget);
     }
 
     private ObjectNode handleDiagnostics(Path home) throws Exception {

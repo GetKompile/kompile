@@ -251,6 +251,18 @@ document ("This chunk is from the introduction of a paper about...").
 Disabled by default (`enabled=false`). Config persisted to
 `~/.kompile/config/contextual-rag-config.json`.
 
+## Choosing a Retrieval Mode (Benchmark-Backed Recommendations)
+
+Based on Kompile's **118-suite live benchmark campaign** (`2026-12-17` baseline on Claude Opus 5.5 `--effort low`, `0` runtime errors), pick the lightest retrieval tier that matches your query pattern:
+
+- **Start with `$0` BM25 + header-preserving chunking** (`knowledge_search`, `preserveHeadings` / `preserveTableHeaders`) for routine Q&A, legal contracts, support manuals, and multilingual corpora (`48/48` Rank #1 across 18 languages / 11 scripts; beats full-document `oracle-docs` on `RAGBench` and `LegalBench MAUD` at `~2–5s` median latency).
+- **Add `$0` deterministic table `.kgraph` (`LocalTableGraphExtractor` + `graph_aggregate`)** for spreadsheets, financial filings, and CSV/ASCII tables so counts and rollups execute deterministically instead of prompting over raw Markdown.
+- **Escalate to hybrid dense vector + semantic `.kgraph` (`VECTOR_INDEXING` + `graph_search` / `kompile-kb-agent`)** when queries span multiple documents (`MuSiQue` / `2Wiki` / `RoG-CWQ`), exceed `100 KB` per document (`NarrativeQA` / `LongBench v2`), or omit literal entity anchors (`AdversarialQA` watchout, where pure BM25 drops to `Hits@4 0.615`). Keep `optimizerFp16: false` in `nd4j-environment-config.json` for local BGE embeddings.
+- **Add symbolic verification (`ask_graph_verify`)** whenever missing evidence must produce an explicit `UNKNOWN` verdict rather than a guessed answer.
+
+> [!NOTE]
+> **Benchmark Disclaimer:** These recommendations come from a dated `2026-12-17` single-model baseline (Claude Opus 5.5 `--effort low` + Claude Haiku extractor) on stratified `N = 4–20` RAG slices and full-dataset memory suites (`LongMemEval-S`, `LoCoMo`). Always re-run `evals/run.sh` on your own model and corpus before locking production retrieval settings. See the full decision matrix and caveats in **[Practical Recommendations: Choosing the Right Mode →](./graph-benchmarks.md#practical-recommendations)**, **[Graphs & Grounded Reasoning →](./graphs-and-reasoning.md)**, **[Ingestion Pipeline →](./ingestion-pipeline.md)**, and **[Long-Term Memory Benchmarks →](./memory-benchmarks.md)**.
+
 ## Memory deduplication and compaction
 
 `memory action=save` does not add a second copy of a memory. When the new memory is a

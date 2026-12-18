@@ -99,13 +99,13 @@ final class SdxLlmService: ObservableObject {
     /// immutable bundle through SdxRuntime/SdxTextSession; advanced loose GGUF/GGML imports
     /// retain the explicit legacy importer path. Both use the same tokenizer-owned template.
     func loadModel(bundle: LocalModelBundle) async {
+        #if canImport(SdxLlm)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             inferenceThread.async { [weak self] in
                 guard let self else {
                     continuation.resume()
                     return
                 }
-                #if canImport(SdxLlm)
                 guard let rt = self.runtime else {
                     DispatchQueue.main.async {
                         self.isModelLoaded = false
@@ -177,15 +177,14 @@ final class SdxLlmService: ObservableObject {
                     self.loadError = error
                     continuation.resume()
                 }
-                #else
-                DispatchQueue.main.async {
-                    self.isModelLoaded = false
-                    self.loadError = "SdxLlm xcframework is not linked."
-                    continuation.resume()
-                }
-                #endif
             }
         }
+        #else
+        await MainActor.run {
+            self.isModelLoaded = false
+            self.loadError = "SdxLlm xcframework is not linked."
+        }
+        #endif
     }
 
     func unloadModel() {

@@ -5,12 +5,17 @@
  */
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.main.models.HuggingFaceModelLibrary;
+import ai.kompile.cli.main.models.LocalModelBootstrapService;
+import ai.kompile.cli.main.models.ModelWorkflowService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -22,29 +27,39 @@ import java.util.function.Supplier;
 
 /**
  * MCP tool exposing local model inventory and HuggingFace model discovery, candidate resolution,
- * async acquisition, cancellation, preparation, and cache management backed by
- * {@link HuggingFaceModelLibrary}.
+ * async acquisition, cancellation, preparation, slot presets/bootstrapping, and cache management
+ * backed by {@link HuggingFaceModelLibrary} and {@link LocalModelBootstrapService}.
  */
 public final class ModelLibraryTool implements CliTool {
     private static final Set<String> ACTIONS = Set.of(
-            "status", "list", "search", "inspect", "resolve", "acquire", "cancel", "prepare", "download", "remove");
+            "status", "list", "search", "inspect", "resolve", "acquire", "cancel", "prepare",
+            "download", "register", "remove", "slots", "select", "bootstrap");
     private static final Set<String> MUTATING_ACTIONS = Set.of(
-            "acquire", "cancel", "prepare", "download", "remove");
+            "acquire", "cancel", "prepare", "download", "register", "remove", "select", "bootstrap");
     private static final int MAX_TRACKED_JOBS = 64;
     private static final int MAX_CACHED_CANDIDATES = 512;
 
     private final ObjectMapper mapper;
     private final Supplier<HuggingFaceModelLibrary> librarySupplier;
+    private final Supplier<LocalModelBootstrapService> bootstrapSupplier;
     private final ConcurrentHashMap<String, CandidateRef> candidates = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AcquireJob> jobs = new ConcurrentHashMap<>();
 
     public ModelLibraryTool(ObjectMapper mapper) {
-        this(mapper, HuggingFaceModelLibrary::new);
+        this(mapper, HuggingFaceModelLibrary::new, LocalModelBootstrapService::new);
     }
 
     ModelLibraryTool(ObjectMapper mapper, Supplier<HuggingFaceModelLibrary> librarySupplier) {
+        this(mapper, librarySupplier, LocalModelBootstrapService::new);
+    }
+
+    public ModelLibraryTool(
+            ObjectMapper mapper,
+            Supplier<HuggingFaceModelLibrary> librarySupplier,
+            Supplier<LocalModelBootstrapService> bootstrapSupplier) {
         this.mapper = mapper;
         this.librarySupplier = librarySupplier;
+        this.bootstrapSupplier = bootstrapSupplier != null ? bootstrapSupplier : LocalModelBootstrapService::new;
     }
 
     @Override
@@ -54,14 +69,15 @@ public final class ModelLibraryTool implements CliTool {
 
     @Override
     public String description() {
-        return "Discover, inspect, resolve, asynchronously acquire, prepare, list, and manage "
-                + "local/HuggingFace model artifacts in Kompile's shared model library cache "
-                + "(status, list, search, inspect, resolve, acquire, cancel, prepare, download, remove).";
+        return "Discover, inspect, resolve, asynchronously acquire, prepare, bootstrap slot presets, "
+                + "list, and manage local/HuggingFace model artifacts in Kompile's shared model library cache "
+                + "(status, list, search, inspect, resolve, acquire, cancel, prepare, download, remove, "
+                + "slots, select, bootstrap). Works in any folder without a project or application server.";
     }
 
     @Override
     public String compactHint() {
-        return "action=status|list|search|inspect|resolve|acquire|cancel|prepare|download|remove";
+        return "action=status|list|search|inspect|resolve|acquire|cancel|prepare|download|remove|slots|select|bootstrap";
     }
 
     @Override
@@ -92,7 +108,32 @@ public final class ModelLibraryTool implements CliTool {
         props.putObject("filename").put("type", "string")
                 .put("description", "download: optional specific file to download from the repository.");
         props.putObject("modelId").put("type", "string")
-                .put("description", "prepare/download/remove: local model identifier in Kompile's model cache.");
+                .put("description", "prepare/download/remove/select: local model identifier or HuggingFace repo id.");
+        props.putObject("slot").put("type", "string")
+                .put("description", "select/bootstrap: model slot name (e.g. embeddingEnglish, speech, reranker, visionOcr).");
+        props.putObject("slots").put("type", "array")
+                .put("description", "bootstrap: optional list of slot names to bootstrap.")
+                .putObject("items").put("type", "string");
+        props.putObject("scope").put("type", "string").put("default", "shared")
+                .put("description", "bootstrap: storage scope (shared | workspace).");
+        props.putObject("all").put("type", "boolean").put("default", false)
+                .put("description", "bootstrap: include optional slots in addition to bootstrapByDefault slots.");
+        props.putObject("dryRun").put("type", "boolean").put("default", false)
+                .put("description", "bootstrap: inspect remote metadata and plan downloads without modifying files.");
+        props.putObject("force").put("type", "boolean").put("default", false)
+                .put("description", "bootstrap: re-acquire slots even if already ready.");
+        props.putObject("convert").put("type", "boolean").put("default", true)
+                .put("description", "bootstrap: auto-convert ONNX/SafeTensors to SameDiff when local-runtime is installed.");
+        props.putObject("presetPath").put("type", "string")
+                .put("description", "slots/select/bootstrap: optional explicit path to a model-presets.json file.");
+        props.putObject("sourcePath").put("type", "string")
+                .put("description", "register: local model file or directory path to register in ~/.kompile/models.");
+        props.putObject("baseModelId").put("type", "string")
+                .put("description", "register: optional base model id to copy companion tokenizer/config files from.");
+        props.putObject("workflowType").put("type", "string")
+                .put("description", "register: lineage tag (FINETUNE, ABLITERATION, LORA, ALIGNMENT, DISTILLATION, OPTIMIZED, IMPORTED).");
+        props.putObject("adapterOnly").put("type", "boolean").put("default", false)
+                .put("description", "register: true when registering a non-standalone PEFT adapter.");
         schema.putArray("required").add("action");
         return schema;
     }
@@ -119,8 +160,51 @@ public final class ModelLibraryTool implements CliTool {
         }
         try {
             HuggingFaceModelLibrary library = librarySupplier.get();
+            Path workspace = context != null && context.getWorkingDirectory() != null
+                    ? context.getWorkingDirectory().toAbsolutePath().normalize() : null;
+            String presetStr = optionalText(params, "presetPath");
+            Path presetFile = presetStr != null ? Path.of(presetStr) : null;
             ObjectNode result = switch (action) {
-                case "status" -> statusAction(library, optionalText(params, "jobId"));
+                case "status" -> {
+                    ObjectNode status = statusAction(library, optionalText(params, "jobId"));
+                    if (optionalText(params, "jobId") == null && workspace != null
+                            && (presetFile != null
+                                || Files.isRegularFile(workspace.resolve("config").resolve("model-presets.json"))
+                                || Files.isRegularFile(workspace.resolve("config").resolve("model-selections.json")))) {
+                        status.set("slotBootstrap", bootstrapSupplier.get().status(workspace, presetFile));
+                    }
+                    yield status;
+                }
+                case "slots" -> bootstrapSupplier.get().status(workspace, presetFile);
+                case "select" -> bootstrapSupplier.get().select(
+                        workspace,
+                        presetFile,
+                        requiredText(params, "slot"),
+                        optionalText(params, "modelId") != null
+                                ? optionalText(params, "modelId")
+                                : requiredText(params, "reference"));
+                case "bootstrap" -> {
+                    List<String> targetSlots = new ArrayList<>();
+                    String singleSlot = optionalText(params, "slot");
+                    if (singleSlot != null) targetSlots.add(singleSlot);
+                    JsonNode slotsNode = params.path("slots");
+                    if (slotsNode.isArray()) {
+                        for (JsonNode s : slotsNode) {
+                            String v = s.asText("").trim();
+                            if (!v.isEmpty()) targetSlots.add(v);
+                        }
+                    }
+                    yield bootstrapSupplier.get().bootstrap(new LocalModelBootstrapService.BootstrapRequest(
+                            workspace,
+                            presetFile,
+                            LocalModelBootstrapService.Scope.parse(optionalText(params, "scope")),
+                            targetSlots,
+                            params.path("all").asBoolean(false),
+                            params.path("dryRun").asBoolean(false),
+                            params.path("force").asBoolean(false),
+                            params.path("convert").asBoolean(true),
+                            optionalText(params, "token")));
+                }
                 case "list" -> library.listLocal();
                 case "search" -> library.search(
                         optionalText(params, "query"),
@@ -141,6 +225,15 @@ public final class ModelLibraryTool implements CliTool {
                                 ? optionalText(params, "revision")
                                 : optionalText(params, "filename"),
                         optionalText(params, "token"));
+                case "register" -> ModelWorkflowService.registerModel(
+                        KompileHome.homeDirectory().toPath().toAbsolutePath().normalize(),
+                        KompileHome.installDirectory().toPath().toAbsolutePath().normalize(),
+                        requiredText(params, "modelId"),
+                        Path.of(requiredText(params, "sourcePath")),
+                        optionalText(params, "baseModelId"),
+                        optionalText(params, "workflowType"),
+                        params.path("adapterOnly").asBoolean(false),
+                        List.of());
                 case "remove" -> library.removeCached(requiredText(params, "modelId"));
                 default -> throw new IllegalStateException("Unhandled action: " + action);
             };

@@ -114,7 +114,7 @@ public class ChatCommandRouter {
 
     private static final Set<String> JUDGE_CONTROL_COMMANDS = Set.of(
             "status", "show", "on", "enable", "resume", "off", "disable", "pause",
-            "global", "workflow", "direction", "memory", "policy", "init", "setup", "config",
+            "global", "workflow", "direction", "memory", "failed-edit", "failed_edit", "policy", "init", "setup", "config",
             "rules", "reload", "delete", "remove", "run", "start", "launch", "chat",
             "talk", "ask", "feedback", "guidance", "override", "bypass", "allow-next",
             "approve", "judgements", "history", "cost", "restart", "agent", "help", "usage");
@@ -708,6 +708,14 @@ public class ChatCommandRouter {
                 System.out.println(processManager.configureLimits(rest.trim()));
                 return true;
 
+            case "/process-enforcer":
+                repl.handleCommandEnforcerCommand(CommandEnforcerCommands.Kind.PROCESS, rest);
+                return true;
+
+            case "/build-enforcer":
+                repl.handleCommandEnforcerCommand(CommandEnforcerCommands.Kind.BUILD, rest);
+                return true;
+
             case "/statusbar":
                 toggleStatusBar();
                 return true;
@@ -835,6 +843,15 @@ public class ChatCommandRouter {
                 HarnessEvalGatewaySlashCommands.handleEval(rest,
                         repl != null ? repl.getWorkingDirectory() : Path.of("."), System.out);
                 return true;
+
+            case "/model-workflows": {
+                var outcome = ai.kompile.cli.main.models.ModelWorkflowService.handleSlashCommand(
+                        rest,
+                        ai.kompile.cli.common.KompileHome.homeDirectory().toPath().toAbsolutePath().normalize(),
+                        ai.kompile.cli.common.KompileHome.installDirectory().toPath().toAbsolutePath().normalize());
+                System.out.println(outcome.text());
+                return true;
+            }
 
             case "/perf":
                 HarnessEvalGatewaySlashCommands.handlePerf(rest, System.out);
@@ -1957,6 +1974,10 @@ public class ChatCommandRouter {
             handleMemoryMandateCommand(rest);
             return;
         }
+        if ("failed-edit".equals(subCmd) || "failed_edit".equals(subCmd)) {
+            handleFailedEditMandateCommand(rest);
+            return;
+        }
         if ("cost".equals(subCmd)) {
             System.out.print(UsageCostCommand.judgeChatReport(rest, repl.getWorkingDirectory(), sessionId));
             return;
@@ -2259,6 +2280,41 @@ public class ChatCommandRouter {
                 ? renderer.green("  Memory mandate ON: every response must follow a memory call this turn (max "
                         + settings.maxCorrections() + " corrections). /enforcer memory off opts this project out.")
                 : renderer.yellow("  Memory mandate OFF for this project. /enforcer memory on re-enables it."));
+    }
+
+    private void handleFailedEditMandateCommand(String args) {
+        String sub = args == null || args.isBlank() ? "status" : args.trim().toLowerCase(Locale.ROOT);
+        Path wd = repl.getWorkingDirectory();
+        try {
+            switch (sub) {
+                case "status", "show" -> { }
+                case "on", "enable", "off", "disable" -> {
+                    EnforcerConfig config = EnforcerConfig.load(wd);
+                    if (config == null) {
+                        if (EnforcerConfig.exists(wd)) {
+                            System.out.println(renderer.red("  " + EnforcerConfig.resolveConfigPath(wd)
+                                    + " could not be read; fix it before changing the failed-edit mandate."));
+                            return;
+                        }
+                        config = new EnforcerConfig();
+                    }
+                    config.setBlockOnFailedEdit("on".equals(sub) || "enable".equals(sub));
+                    config.save(wd);
+                }
+                default -> {
+                    System.out.println("Usage: /enforcer failed-edit [status|on|off]");
+                    return;
+                }
+            }
+        } catch (java.io.IOException e) {
+            System.out.println(renderer.red("  Could not save the failed-edit mandate setting: " + e.getMessage()));
+            return;
+        }
+        ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Settings settings =
+                ai.kompile.cli.main.chat.enforcer.FailedEditMandate.Settings.load(wd);
+        System.out.println(settings.enabled()
+                ? renderer.green("  Failed-edit mandate ON: any failed edit blocks unrelated operations until every failed edit is applied cleanly. /enforcer failed-edit off opts this project out.")
+                : renderer.yellow("  Failed-edit mandate OFF for this project. /enforcer failed-edit on re-enables it."));
     }
 
     // ========================================================================

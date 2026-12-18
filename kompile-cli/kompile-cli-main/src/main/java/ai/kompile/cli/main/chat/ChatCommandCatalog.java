@@ -31,8 +31,8 @@ public final class ChatCommandCatalog {
             "queue-move", "queue-clear", "queue-status", "loop", "loop-global", "loop-bounded",
             "loop-broadcast", "message-broadcast", "jobs", "jobs-remove",
             "jobs-clear", "activity", "processes", "process-kill", "process-output", "process-logs", "process-log", "process-status",
-            "process-monitors", "process-config", "statusbar", "auto-dequeue", "stats", "usage", "cost", "passthrough", "resume", "resume-all", "mode", "menu",
-            "skills", "roles", "role", "model", "thinking", "fast", "ultracode", "mcp", "acp", "enforce", "enforcer", "judge", "judge-global",
+            "process-monitors", "process-config", "process-enforcer", "build-enforcer", "statusbar", "auto-dequeue", "stats", "usage", "cost", "passthrough", "resume", "resume-all", "mode", "menu",
+            "skills", "roles", "role", "model", "model-workflows", "thinking", "fast", "ultracode", "mcp", "acp", "enforce", "enforcer", "judge", "judge-global",
             "direction", "deflection", "forward", "image", "file", "attach", "attachments");
     // /workflow runs the interactive team wizard; web gate approvals use their own workflowApprove input.
     private static final Set<String> TERMINAL = Set.of("quit", "exit", "setup", "install", "menu", "copy", "statusbar",
@@ -48,6 +48,7 @@ public final class ChatCommandCatalog {
      */
     private static final Set<String> MAINTENANCE = Set.of("title", "memory", "auto-compact", "local-runtime", "gc", "blob-store",
             "sources", "source", "integrations", "integration", "extension", "extensions", "plugin", "plugins", "mcp",
+            "model-workflows",
             "agent", "local-agent", "mode", "enforce", "enforcer");
     /**
      * Reports, listings and agent messages answered from the same owners the terminal reads, keyed
@@ -122,7 +123,9 @@ public final class ChatCommandCatalog {
         return name != null && PASSTHROUGH_REPORTS.contains(name.toLowerCase(Locale.ROOT));
     }
     public static WebSupport webSupport(String name) {
-        if ("hooks".equals(name) || "permissions".equals(name) || "test-milestones".equals(name) || "subagents".equals(name) || "subagent-config".equals(name) || "help".equals(name) || "usage".equals(name) || "cost".equals(name) || "skills".equals(name) || "model".equals(name)
+        if ("hooks".equals(name) || "permissions".equals(name) || "test-milestones".equals(name) || "subagents".equals(name) || "subagent-config".equals(name)
+                || "build-enforcer".equals(name) || "process-enforcer".equals(name)
+                || "help".equals(name) || "usage".equals(name) || "cost".equals(name) || "skills".equals(name) || "model".equals(name)
                 || "role".equals(name) || "thinking".equals(name) || "fast".equals(name) || "ultracode".equals(name)
                 || "reminder".equals(name) || "reminder-global".equals(name)
                 || "policy-enforce".equals(name) || "policy-enforce-global".equals(name)
@@ -151,6 +154,7 @@ public final class ChatCommandCatalog {
                 + "for the session; later MODEL_INPUT turns use it."
                 + "\n/subagents saved lists this workspace's durable children; show <session-id> reads bounded history, and resume <JSON> continues the child through the host's normal delegation policy."
                 + "\n/subagent-config edits shared concurrency, model bans and child failover; /model failover edits this session's fallback routes. Both are available in Settings, with staged Save/Cancel and credential references only."
+                + "\n/build-enforcer and /process-enforcer toggle deterministic build/process enforcement and manage regex command bans (status, on, off, ban <regex>, unban <regex>, clear-bans, save <JSON>); also editable in Settings and Processes -> Limits & Policy."
                 + "\n/usage reads the selected vendor account's credits/allowance windows and resets (when exposed), not session token estimates."
                 + "\n/cost reports journaled model requests for this project in what they spend: subscription quota"
                 + " (each row's share of the window, split per week) for plan requests, dollars only for API-key"

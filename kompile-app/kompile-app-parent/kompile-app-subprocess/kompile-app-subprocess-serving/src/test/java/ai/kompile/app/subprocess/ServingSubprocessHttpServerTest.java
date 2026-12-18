@@ -18,9 +18,13 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -221,6 +225,67 @@ class ServingSubprocessHttpServerTest {
         assertEquals(true, valuesSerialized.get() < 10_000);
     }
 
+    @Test
+    void streamsSseDeltasAndSupportsCancelEndpoint() throws Exception {
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        RecordingApi api = new RecordingApi() {
+            @Override
+            public ResponseEntity<Map<String, Object>> chatStream(
+                    Map<String, Object> request, Consumer<String> deltaConsumer) {
+                deltaConsumer.accept("Hel");
+                deltaConsumer.accept("lo!");
+                return ResponseEntity.ok(Map.of(
+                        "rawText", "Hello!",
+                        "content", "Hello!",
+                        "finishReason", "completed",
+                        "promptTokens", 12,
+                        "completionTokens", 2,
+                        "totalTokens", 14));
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> cancel() {
+                cancelled.set(true);
+                return ResponseEntity.ok(Map.of("cancelled", true));
+            }
+        };
+        start(api, 1024 * 1024, 65536);
+
+        HttpResponse<String> streamResp = request(
+                "POST",
+                "/api/llm/chat/stream",
+                "{\"request\":{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]},\"maxTokens\":16}");
+        assertEquals(200, streamResp.statusCode());
+        assertTrue(streamResp.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream"));
+        String body = streamResp.body();
+        assertTrue(body.contains("event: delta\ndata: {\"text\":\"Hel\"}"), body);
+        assertTrue(body.contains("event: delta\ndata: {\"text\":\"lo!\"}"), body);
+        assertTrue(body.contains("event: done\ndata: "), body);
+        assertTrue(body.contains("\"completionTokens\":2"), body);
+
+        HttpResponse<String> cancelResp = request("POST", "/api/llm/cancel", "");
+        assertEquals(200, cancelResp.statusCode());
+        assertTrue(cancelled.get());
+        assertEquals(true, objectMapper.readTree(cancelResp.body()).path("cancelled").asBoolean());
+    }
+
+    @Test
+    void metricsEndpointReturnsPrometheusTextFormat() throws Exception {
+        RecordingApi api = new RecordingApi() {
+            @Override
+            public String metrics() {
+                return "# TYPE kompile_llm_kv_pool_utilization gauge\n"
+                        + "kompile_llm_kv_pool_utilization{model=\"m1\"} 0.2500\n";
+            }
+        };
+        start(api, 1024L * 1024L, 1024L * 1024L);
+
+        HttpResponse<String> resp = request("GET", "/metrics", null, null);
+        assertEquals(200, resp.statusCode());
+        assertTrue(resp.headers().firstValue("Content-Type").orElse("").contains("text/plain"));
+        assertTrue(resp.body().contains("kompile_llm_kv_pool_utilization{model=\"m1\"} 0.2500"), resp.body());
+    }
+
     private void start(
             ServingSubprocessHttpServer.Api api,
             long maxRequestBytes,
@@ -295,6 +360,53 @@ class ServingSubprocessHttpServerTest {
         public ResponseEntity<Map<String, Object>> unload() {
             return ResponseEntity.ok(Map.of("unloaded", true));
         }
+    }
+
+    @Test
+    void runtimeAdaptersCrudOverHttp() throws Exception {
+        Map<String, Map<String, Object>> registered = new ConcurrentHashMap<>();
+        start(new RecordingApi() {
+            @Override
+            public ResponseEntity<Map<String, Object>> listAdapters() {
+                return ResponseEntity.ok(Map.of(
+                        "success", true,
+                        "count", registered.size(),
+                        "adapters", new ArrayList<>(registered.values())));
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> loadAdapter(Map<String, Object> request) {
+                String id = String.valueOf(request.get("adapterId"));
+                Map<String, Object> row = Map.of("adapterId", id, "path", String.valueOf(request.get("path")), "rank", 4);
+                registered.put(id, row);
+                return ResponseEntity.ok(Map.of("success", true, "adapter", row));
+            }
+
+            @Override
+            public ResponseEntity<Map<String, Object>> deleteAdapter(String adapterId) {
+                boolean removed = registered.remove(adapterId) != null;
+                return ResponseEntity.ok(Map.of("success", true, "adapterId", adapterId, "removed", removed));
+            }
+        }, 4096, 4096);
+
+        HttpResponse<String> initial = request("GET", "/api/llm/adapters", null, null);
+        assertEquals(200, initial.statusCode());
+        assertTrue(initial.body().contains("\"count\":0"), initial.body());
+
+        HttpResponse<String> loaded = request(
+                "POST", "/api/llm/adapters",
+                "{\"adapterId\":\"tenant-a\",\"path\":\"/tmp/lora-a\"}",
+                "application/json");
+        assertEquals(200, loaded.statusCode());
+        assertTrue(loaded.body().contains("\"adapterId\":\"tenant-a\""), loaded.body());
+
+        HttpResponse<String> listed = request("GET", "/api/llm/adapters", null, null);
+        assertEquals(200, listed.statusCode());
+        assertTrue(listed.body().contains("\"count\":1"), listed.body());
+
+        HttpResponse<String> deleted = request("DELETE", "/api/llm/adapters/tenant-a", null, null);
+        assertEquals(200, deleted.statusCode());
+        assertTrue(deleted.body().contains("\"removed\":true"), deleted.body());
     }
 
     private static final class CountingIterable implements Iterable<String> {

@@ -16,12 +16,14 @@
 
 package ai.kompile.pipelines.framework.core.data;
 
+import ai.kompile.pipelines.framework.api.data.Audio;
 import ai.kompile.pipelines.framework.api.data.BoundingBox;
 import ai.kompile.pipelines.framework.api.data.Data;
 import ai.kompile.pipelines.framework.api.data.Image;
 import ai.kompile.pipelines.framework.api.data.NDArray;
 import ai.kompile.pipelines.framework.api.data.Point;
 import ai.kompile.pipelines.framework.api.data.ValueType;
+import ai.kompile.pipelines.framework.api.data.Video;
 import ai.kompile.pipelines.framework.api.kvcache.KVCache;
 
 import java.nio.ByteBuffer;
@@ -42,6 +44,8 @@ class JDataValueInferer {
         if (value instanceof ByteBuffer) return ValueType.BYTES; // Will be converted to byte[] by JData
         if (value instanceof NDArray) return ValueType.NDARRAY;
         if (value instanceof Image) return ValueType.IMAGE;
+        if (value instanceof Audio) return ValueType.AUDIO;
+        if (value instanceof Video) return ValueType.VIDEO;
         if (value instanceof Point) return ValueType.POINT;
         if (value instanceof BoundingBox) return ValueType.BOUNDING_BOX;
         if (value instanceof KVCache) return ValueType.KV_CACHE;

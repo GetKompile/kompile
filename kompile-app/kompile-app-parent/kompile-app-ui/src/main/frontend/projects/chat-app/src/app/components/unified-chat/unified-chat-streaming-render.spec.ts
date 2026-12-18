@@ -195,6 +195,22 @@ describe('UnifiedChat streaming render cache', () => {
         message: 'Converting model...'
       });
       expect(component.runStatusHint).toContain('One-time conversion');
+      expect(component.showRunStatusProgressBar).toBeTrue();
+      expect(component.runStatusPercent).toBeNull();
+
+      (component as any).updateRunStatus({
+        phase: 'downloading',
+        message: 'Downloading unsloth/Qwen3.8-Flash-Next-GGUF (37% — 41.2 GB / 111.3 GB)',
+        bytesDownloaded: 41_200,
+        totalBytes: 111_300,
+        fileIndex: 2,
+        totalFiles: 4,
+        detail: 'File 2/4: Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf'
+      });
+      expect(component.showRunStatusProgressBar).toBeTrue();
+      expect(component.runStatusPercent).toBe(37);
+      expect(component.streamingHeaderLabel(message('', true))).toBe('downloading model (37%)...');
+      expect(component.runStatusHint).toContain('File 2/4');
     });
   });
 });

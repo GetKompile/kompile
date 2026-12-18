@@ -145,6 +145,62 @@
 .snippet { font-size: 12px; margin-top: 4px; font-family: monospace; }
 .center-pad { padding: 24px; display: flex; justify-content: center; }
 
+.hf-downloads-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0;
+}
+.hf-download-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hf-download-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.hf-download-percent {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.hf-download-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.hf-download-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-variant-numeric: tabular-nums;
+}
+.hf-download-error {
+  color: #c62828;
+}
+.hf-inline-progress {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 420px;
+}
+.compact-btn {
+  min-width: auto;
+  line-height: 28px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
 @media (max-width: 820px) {
   .split-pane { grid-template-columns: 1fr; }
 }
@@ -333,4 +389,114 @@
   .form-actions button[mat-flat-button] {
     flex: 1 1 auto;
   }
+}
+
+.hf-inspect-panel {
+  margin: 8px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  border-radius: 10px;
+  background: rgba(59, 130, 246, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hf-inspect-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hf-inspect-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+}
+
+.hf-quant-row {
+  padding: 8px 10px;
+}
+
+.hf-quant-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.hf-quant-path {
+  word-break: break-all;
+}
+
+.hf-companion-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+}
+
+.hf-shards-details {
+  margin-top: 6px;
+  border: 1px solid rgba(128, 128, 128, 0.22);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: rgba(128, 128, 128, 0.04);
+}
+
+.hf-shards-details > summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+}
+
+.hf-shards-list {
+  margin-top: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hf-shard-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 8px;
+  align-items: baseline;
+  padding: 2px 4px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.12);
+}
+
+.hf-shard-idx {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: rgba(128, 128, 128, 0.9);
+  min-width: 54px;
+}
+
+.hf-shard-path {
+  word-break: break-all;
+}
+
+.hf-shard-size {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  white-space: nowrap;
+}
+
+.hf-shards-total {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(128, 128, 128, 0.22);
+  font-weight: 600;
+}
+
+.hf-download-shard-bar {
+  margin-top: 4px;
+  opacity: 0.78;
 }

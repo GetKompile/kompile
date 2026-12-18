@@ -7,6 +7,7 @@
 package ai.kompile.cli.main.models;
 
 import ai.kompile.cli.common.util.JsonUtils;
+import ai.kompile.cli.main.chat.LocalServingRuntimePool;
 import ai.kompile.cli.main.chat.agent.AgenticChatLoop;
 import ai.kompile.cli.main.chat.config.AutoCompactSettings;
 import ai.kompile.cli.main.chat.config.ChatConfig;
@@ -20,7 +21,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -175,5 +178,71 @@ class LocalRuntimeSizingAndCompactionTest {
         assertEquals("string", compacted.get(0).path("input_schema").path("properties").path("file_path").path("type").asText());
         assertEquals("file_path", compacted.get(0).path("input_schema").path("required").get(0).asText());
         assertTrue(compacted.get(0).path("input_schema").path("properties").path("file_path").path("description").asText().length() <= 50);
+    }
+
+    @Test
+    void localRuntimeSlashCommandPersistsContinuousBatchingAndAdmissionKnobs(@TempDir Path home) {
+        ChatConfig cfg = new ChatConfig("kompile-local", null, "qwen3-8b", null);
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "streams 4", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "paged-block 64", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "fail-closed on", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "decode-depth 2", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "paged-kv on", true).ok());
+
+        LocalModelRuntimeConfig.RuntimeOverrides resolved =
+                LocalModelRuntimeConfig.resolveForModel(home, "qwen3-8b");
+        assertEquals(4, resolved.maxStreams());
+        assertEquals(64, resolved.pagedKvBlockSize());
+        assertEquals(Boolean.TRUE, resolved.failClosedMemoryAdmission());
+        assertEquals(2, resolved.decodePipelineDepth());
+        assertEquals(Boolean.TRUE, resolved.pagedKvAttention());
+
+        Map<String, Object> opts = new LinkedHashMap<>();
+        LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, "qwen3-8b", home);
+        assertEquals(4, opts.get("maxStreams"));
+        assertEquals(64, opts.get("pagedKvBlockSize"));
+        assertEquals(Boolean.TRUE, opts.get("failClosedMemoryAdmission"));
+        assertEquals(2, opts.get("decodePipelineDepth"));
+        assertEquals(Boolean.TRUE, opts.get("pagedKvAttention"));
+
+        LocalRuntimeSettings.Outcome status = LocalRuntimeSettings.execute(home, cfg, "status", true);
+        assertTrue(status.ok());
+        assertTrue(status.message().contains("streams=4"));
+        assertTrue(status.message().contains("pagedBlock=64"));
+        assertTrue(status.message().contains("failClosed=on"));
+        assertTrue(status.message().contains("decodeDepth=2"));
+        assertTrue(status.message().contains("pagedKv=on"));
+    }
+
+    @Test
+    void localRuntimeSlashCommandPersistsTier4QuantAndLoraHooksKnobs(@TempDir Path home) {
+        ChatConfig cfg = new ChatConfig("kompile-local", null, "qwen3-8b", null);
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "kv-quant int8", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "active-kv-quant fp8", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "async-detok off", true).ok());
+        assertTrue(LocalRuntimeSettings.execute(home, cfg, "lora-hooks on", true).ok());
+
+        LocalModelRuntimeConfig.RuntimeOverrides resolved =
+                LocalModelRuntimeConfig.resolveForModel(home, "qwen3-8b");
+        assertEquals("INT8", resolved.kvCacheQuantFormat());
+        assertEquals("FP8", resolved.activeKvQuantFormat());
+        assertEquals(Boolean.FALSE, resolved.enableAsyncDetokenization());
+        assertEquals(Boolean.TRUE, resolved.enableRuntimeLoraHooks());
+
+        Map<String, Object> opts = new LinkedHashMap<>();
+        LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, "qwen3-8b", home);
+        assertEquals("INT8", opts.get("kvCacheQuantFormat"));
+        assertEquals("FP8", opts.get("activeKvQuantFormat"));
+        assertEquals(Boolean.FALSE, opts.get("enableAsyncDetokenization"));
+        assertEquals(Boolean.TRUE, opts.get("enableRuntimeLoraHooks"));
+
+        LocalRuntimeSettings.Outcome status = LocalRuntimeSettings.execute(home, cfg, "status", true);
+        assertTrue(status.ok());
+        assertTrue(status.message().contains("coldKvQuant=INT8"));
+        assertTrue(status.message().contains("activeKvQuant=FP8"));
+        assertTrue(status.message().contains("asyncDetok=off"));
+        assertTrue(status.message().contains("loraHooks=on"));
+
+        assertFalse(LocalRuntimeSettings.execute(home, cfg, "active-kv-quant bogus", true).ok());
     }
 }

@@ -150,10 +150,12 @@ export class AppComponent implements OnInit, OnDestroy {
     { label: 'Sources & Peers',       shortLabel: 'Sources',      icon: 'devices',             route: '/sources' },
     { label: 'Integrations',          shortLabel: 'Integrations', icon: 'extension',           route: '/integrations' },
     { label: 'Channels',              shortLabel: 'Channels',     icon: 'forum',               route: '/channels' },
+    { label: 'Built-In Evals',        shortLabel: 'Evals',        icon: 'science',             route: '/evals' },
+    { label: 'Model Studio',          shortLabel: 'Models',       icon: 'model_training',      route: '/models' },
     { label: 'Storage & Disk',        shortLabel: 'Storage',      icon: 'storage',             route: '/storage' }
   ];
 
-  private readonly harnessNavRoutes = new Set(['/chat', '/insights', '/processes', '/logs', '/sources', '/integrations', '/channels', '/storage']);
+  private readonly harnessNavRoutes = new Set(['/chat', '/insights', '/processes', '/logs', '/sources', '/integrations', '/channels', '/evals', '/models', '/storage']);
   visibleNavItems: ShellNavItem[] = this.navItems;
 
   private rebuildNavItems(): void {

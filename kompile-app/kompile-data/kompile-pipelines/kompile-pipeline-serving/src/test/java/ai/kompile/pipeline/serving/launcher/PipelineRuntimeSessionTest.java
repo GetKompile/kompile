@@ -2,6 +2,7 @@ package ai.kompile.pipeline.serving.launcher;
 
 import ai.kompile.app.subprocess.SubprocessProtocolChannel;
 import ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition;
+import ai.kompile.pipeline.serving.protocol.AudioStreamChunk;
 import ai.kompile.pipeline.serving.protocol.PipelineRuntimeProtocol;
 import ai.kompile.pipeline.serving.protocol.PipelineRuntimeProtocol.Message;
 import org.junit.jupiter.api.AfterEach;
@@ -38,6 +39,7 @@ import java.util.function.Predicate;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -420,6 +422,117 @@ class PipelineRuntimeSessionTest {
 
         assertEquals(2, child.destroyCalls.get(), "it ignored SIGTERM and was killed");
         assertMarkerLoggedBeforeTheEndRecord();
+    }
+
+    @Test
+    void startAudioStreamDeliversChunksIncrementallyBeforeFinalResult() throws Exception {
+        FakeChild child = child();
+        PipelineRuntimeSession session = readySession(child);
+
+        BlockingQueue<AudioStreamChunk> received = new LinkedBlockingQueue<>();
+        PipelineRuntimeSession.Execution execution = session.startAudioStream(
+                Map.of("text", "Hello world. Second sentence.", "voice", "af_heart"),
+                received::add,
+                null);
+
+        Message execute = child.nextCommand();
+        assertEquals(PipelineRuntimeProtocol.EXECUTE, execute.type());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> input = (Map<String, Object>) execute.payload().get("input");
+        assertEquals(Boolean.TRUE, input.get("stream"));
+
+        byte[] chunk0Bytes = new byte[]{0x10, 0x20, 0x30, 0x40};
+        AudioStreamChunk chunk0 = new AudioStreamChunk(
+                0, 2, false, 24_000, 1, "pcm_s16le", "audio/pcm",
+                2, 0.083d, chunk0Bytes, "af_heart", "kokoro_tts", Map.of());
+        child.emit(line(PipelineRuntimeProtocol.STREAM_CHUNK, execute.requestId(), chunk0.toProtocolPayload()));
+
+        // Chunk 0 MUST arrive in real time before the subprocess emits chunk 1 or RESULT
+        AudioStreamChunk first = received.poll(5, TimeUnit.SECONDS);
+        assertNotNull(first, "First audio chunk should arrive immediately before final RESULT");
+        assertEquals(0, first.chunkIndex());
+        assertFalse(first.finalChunk());
+        assertEquals(24_000, first.sampleRateHz());
+        assertArrayEquals(chunk0Bytes, first.pcm16Le());
+
+        byte[] chunk1Bytes = new byte[]{0x50, 0x60, 0x70, 0x7F};
+        AudioStreamChunk chunk1 = new AudioStreamChunk(
+                1, 2, true, 24_000, 1, "pcm_s16le", "audio/pcm",
+                2, 0.083d, chunk1Bytes, "af_heart", "kokoro_tts", Map.of());
+        child.emit(line(PipelineRuntimeProtocol.STREAM_CHUNK, execute.requestId(), chunk1.toProtocolPayload()));
+        child.emit(line(PipelineRuntimeProtocol.RESULT, execute.requestId(),
+                Map.of("output", Map.of("streamed", true, "chunk_count", 2, "sample_rate_hz", 24_000))));
+
+        Map<String, Object> summary = execution.await(Duration.ofSeconds(5));
+        assertEquals(Boolean.TRUE, summary.get("streamed"));
+        AudioStreamChunk second = received.poll(5, TimeUnit.SECONDS);
+        assertNotNull(second);
+        assertEquals(1, second.chunkIndex());
+        assertTrue(second.finalChunk());
+        assertArrayEquals(chunk1Bytes, second.pcm16Le());
+        assertTrue(session.isAlive());
+    }
+
+    @Test
+    void cooperativeCancelStopsActiveStreamAndKeepsWarmSubprocessAliveForNextUtterance() throws Exception {
+        FakeChild child = child();
+        PipelineRuntimeSession session = readySession(child);
+
+        BlockingQueue<AudioStreamChunk> received = new LinkedBlockingQueue<>();
+        PipelineRuntimeSession.Execution firstExec = session.startAudioStream(
+                Map.of("text", "Long utterance that will be barged in."),
+                received::add,
+                null);
+        Message firstCmd = child.nextCommand();
+
+        // Emit first chunk, then user barges in via cooperative cancel
+        AudioStreamChunk chunk0 = new AudioStreamChunk(
+                0, 4, false, 22_050, 1, "pcm_s16le", "audio/pcm",
+                2, 0.09d, new byte[]{1, 2, 3, 4}, "0", "piper_tts", Map.of());
+        child.emit(line(PipelineRuntimeProtocol.STREAM_CHUNK, firstCmd.requestId(), chunk0.toProtocolPayload()));
+        assertNotNull(received.poll(5, TimeUnit.SECONDS));
+
+        CompletableFuture<Boolean> cancelFuture = CompletableFuture.supplyAsync(
+                () -> firstExec.cancelCooperative(Duration.ofSeconds(5)));
+
+        Message cancelCmd = child.nextCommand();
+        assertEquals(PipelineRuntimeProtocol.CANCEL, cancelCmd.type());
+        assertEquals(firstCmd.requestId(), cancelCmd.payload().get("targetRequestId"));
+        assertEquals(Boolean.TRUE, cancelCmd.payload().get("cooperative"));
+
+        // Child acknowledges cooperative cancel and finishes utterance cleanly
+        child.emit(line(PipelineRuntimeProtocol.CANCELLED, cancelCmd.requestId(),
+                Map.of("targetRequestId", firstCmd.requestId(), "cancelled", true, "cooperative", true)));
+        child.emit(line(PipelineRuntimeProtocol.RESULT, firstCmd.requestId(),
+                Map.of("output", Map.of("streamed", true, "cancelled", true, "chunk_count", 1))));
+
+        assertTrue(cancelFuture.get(5, TimeUnit.SECONDS));
+        assertTrue(session.isAlive(), "Cooperative barge-in must keep warm TTS subprocess alive");
+        assertEquals(0, child.destroyCalls.get(), "Warm subprocess must not be terminated on cooperative cancel");
+
+        // Second utterance immediately runs on the SAME warm subprocess without restart
+        PipelineRuntimeSession.Execution secondExec = session.startAudioStream(
+                Map.of("text", "New utterance after barge-in"),
+                received::add,
+                null);
+        Message secondCmd = child.nextCommand();
+        child.emit(line(PipelineRuntimeProtocol.RESULT, secondCmd.requestId(),
+                Map.of("output", Map.of("streamed", true, "cancelled", false, "chunk_count", 1))));
+        Map<String, Object> secondOut = secondExec.await(Duration.ofSeconds(5));
+        assertEquals(Boolean.FALSE, secondOut.get("cancelled"));
+    }
+
+    @Test
+    void cooperativeCancelFallsBackToTerminationWhenChildIsWedged() throws Exception {
+        FakeChild child = child();
+        PipelineRuntimeSession session = readySession(child);
+        PipelineRuntimeSession.Execution exec = session.startAudioStream(
+                Map.of("text", "Wedged synthesis"), ignored -> { }, null);
+        child.nextCommand();
+
+        // Child never responds to CANCEL or completes the execution -> falls back to termination
+        assertTrue(exec.cancelCooperative(Duration.ofMillis(600)));
+        assertFalse(session.isAlive(), "Wedged child must be terminated when cooperative cancel times out");
     }
 
     private FakeChild child() throws IOException {

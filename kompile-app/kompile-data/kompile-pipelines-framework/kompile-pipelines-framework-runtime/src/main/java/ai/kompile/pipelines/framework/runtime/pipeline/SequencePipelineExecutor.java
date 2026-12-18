@@ -22,7 +22,9 @@ import ai.kompile.pipelines.framework.api.PipelineExecutor;
 import ai.kompile.pipelines.framework.api.PipelineStepRunner;
 import ai.kompile.pipelines.framework.api.StepConfig;
 import ai.kompile.pipelines.framework.api.context.Context;
+import ai.kompile.pipelines.framework.api.context.PipelineCancellationToken;
 import ai.kompile.pipelines.framework.api.context.PipelineProgressListener;
+import ai.kompile.pipelines.framework.api.context.PipelineStreamListener;
 import ai.kompile.pipelines.framework.api.data.Data;
 import ai.kompile.pipelines.framework.api.data.DataFactory;
 import ai.kompile.pipelines.framework.api.data.PipelineDataConstants;
@@ -224,8 +226,7 @@ public class SequencePipelineExecutor extends BasePipelineExecutor {
             String stepName = currentStepConfig.runnerClassName() != null ? currentStepConfig.runnerClassName() :
                     (runner.getClass().getSimpleName() + "[" + i + "]");
             Context stepContext = currentPipelineContext.child(stepName + "-exec-" + System.nanoTime());
-            currentPipelineContext.get(PipelineProgressListener.CONTEXT_KEY, PipelineProgressListener.class)
-                    .ifPresent(listener -> stepContext.put(PipelineProgressListener.CONTEXT_KEY, listener));
+            propagateRequestCallbacks(currentPipelineContext, stepContext);
 
             Data stepOutput;
             try {
@@ -341,8 +342,7 @@ public class SequencePipelineExecutor extends BasePipelineExecutor {
                 String stepName = currentStepConfig.runnerClassName() != null ? currentStepConfig.runnerClassName() :
                         (runner.getClass().getSimpleName() + "[" + currentStepIndex + "]");
                 Context stepContext = streamContext.child(stepName + "-streamTurn-" + System.nanoTime());
-                streamContext.get(PipelineProgressListener.CONTEXT_KEY, PipelineProgressListener.class)
-                        .ifPresent(listener -> stepContext.put(PipelineProgressListener.CONTEXT_KEY, listener));
+                propagateRequestCallbacks(streamContext, stepContext);
 
                 try {
                     Data stepOutput;
@@ -390,5 +390,14 @@ public class SequencePipelineExecutor extends BasePipelineExecutor {
             throw new IllegalArgumentException("SequencePipelineExecutor is bound to a specific pipeline instance for streaming due to initialized runners.");
         }
         return execStream(initialInput, context);
+    }
+
+    private static void propagateRequestCallbacks(Context parent, Context child) {
+        parent.get(PipelineProgressListener.CONTEXT_KEY, PipelineProgressListener.class)
+                .ifPresent(listener -> child.put(PipelineProgressListener.CONTEXT_KEY, listener));
+        parent.get(PipelineStreamListener.CONTEXT_KEY, PipelineStreamListener.class)
+                .ifPresent(listener -> child.put(PipelineStreamListener.CONTEXT_KEY, listener));
+        parent.get(PipelineCancellationToken.CONTEXT_KEY, PipelineCancellationToken.class)
+                .ifPresent(token -> child.put(PipelineCancellationToken.CONTEXT_KEY, token));
     }
 }

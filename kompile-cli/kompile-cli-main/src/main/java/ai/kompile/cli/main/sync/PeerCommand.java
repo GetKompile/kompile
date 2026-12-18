@@ -71,6 +71,7 @@ public final class PeerCommand implements Callable<Integer> {
     @Option(names = "--allow-judge", description = "Listener may run local configured judge at peer request (costs provider usage)") boolean allowJudge;
     @Option(names = "--allow-artifacts", description = "Listener may accept allowlisted runtime artifact updates (bin/kompile, lib/*.jar)") boolean allowArtifacts;
     @Option(names = "--allow-models", description = "Listener may expose local/staged models for authenticated peer chat inference") boolean allowModels;
+    @Option(names = "--allow-host-control", description = "Listener may expose host processes, enforcers, remote terminal, and companion controls to authenticated peers") boolean allowHostControl;
     @Option(names = "--yes", description = "Explicit operator authorization for pairing/listening/applying/secrets/judge/bootstrap serving") boolean yes;
 
     @Override public Integer call() throws Exception {
@@ -137,6 +138,7 @@ public final class PeerCommand implements Callable<Integer> {
                 .put("bind", effectiveBind).put("port", effectivePort).put("dryRun", !apply).put("direction", direction).put("conflict", conflict)
                 .put("allowDelete", allowDelete).put("allowJudge", allowJudge).put("allowArtifacts", allowArtifacts)
                 .put("allowModels", allowModels)
+                .put("allowHostControl", allowHostControl)
                 .put("allowSearch", !noSearch).put("allowLogs", !noLogs).put("includeLocal", !noLocal)
                 .put("broadcast", !noBroadcast)
                 .put("artifactsOnly", artifactsOnly).put("backend", backend)

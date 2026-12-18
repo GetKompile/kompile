@@ -42,6 +42,21 @@ public final class LocalServingRuntimePool {
     public static final String MAX_KV_CACHE_LENGTH_PROPERTY = "kompile.local.serving.maxKvCacheLength";
     public static final String PREFILL_CHUNK_SIZE_PROPERTY = "kompile.local.serving.prefillChunkSize";
     public static final String AUTO_SIZE_PROPERTY = "kompile.local.serving.autoSize";
+    public static final String MAX_STREAMS_PROPERTY = "kompile.local.serving.maxStreams";
+    public static final String PAGED_KV_BLOCK_SIZE_PROPERTY = "kompile.local.serving.pagedKvBlockSize";
+    public static final String FAIL_CLOSED_MEMORY_ADMISSION_PROPERTY =
+            "kompile.local.serving.failClosedMemoryAdmission";
+    public static final String DECODE_PIPELINE_DEPTH_PROPERTY = "kompile.local.serving.decodePipelineDepth";
+    public static final String PAGED_KV_ATTENTION_PROPERTY = "kompile.local.serving.pagedKvAttention";
+    public static final String MAX_QUEUE_DEPTH_PROPERTY = "kompile.local.serving.maxQueueDepth";
+    public static final String NGRAM_SPECULATION_PROPERTY = "kompile.local.serving.speculativeNgram";
+    public static final String KV_PREEMPTION_PROPERTY = "kompile.local.serving.kvPreemption";
+    public static final String KV_HOST_SWAP_PROPERTY = "kompile.local.serving.kvHostSwap";
+    public static final String PERSISTENT_PREFIX_CACHE_PROPERTY = "kompile.local.serving.persistentPrefixCache";
+    public static final String KV_CACHE_QUANT_FORMAT_PROPERTY = "kompile.local.serving.kvCacheQuantFormat";
+    public static final String ACTIVE_KV_QUANT_FORMAT_PROPERTY = "kompile.local.serving.activeKvQuantFormat";
+    public static final String ASYNC_DETOKENIZATION_PROPERTY = "kompile.local.serving.enableAsyncDetokenization";
+    public static final String RUNTIME_LORA_HOOKS_PROPERTY = "kompile.local.serving.enableRuntimeLoraHooks";
 
     private static final long DEFAULT_IDLE_MILLIS = 120_000L;
     private static final int DEFAULT_MAX_RUNTIMES = 1;
@@ -318,6 +333,49 @@ public final class LocalServingRuntimePool {
         if (prefillChunk != null) {
             options.put("prefillChunkSize", prefillChunk);
         }
+
+        if (effective.maxStreams() != null) {
+            options.put("maxStreams", effective.maxStreams());
+        }
+        if (effective.pagedKvBlockSize() != null) {
+            options.put("pagedKvBlockSize", effective.pagedKvBlockSize());
+        }
+        if (effective.failClosedMemoryAdmission() != null) {
+            options.put("failClosedMemoryAdmission", effective.failClosedMemoryAdmission());
+        }
+        if (effective.decodePipelineDepth() != null) {
+            options.put("decodePipelineDepth", effective.decodePipelineDepth());
+        }
+        if (effective.pagedKvAttention() != null) {
+            options.put("pagedKvAttention", effective.pagedKvAttention());
+        }
+        if (effective.maxQueueDepth() != null) {
+            options.put("maxQueueDepth", effective.maxQueueDepth());
+        }
+        if (effective.enableNgramSpeculation() != null) {
+            options.put("enableNgramSpeculation", effective.enableNgramSpeculation());
+        }
+        if (effective.enableKvPreemption() != null) {
+            options.put("enableKvPreemption", effective.enableKvPreemption());
+        }
+        if (effective.enableKvHostSwap() != null) {
+            options.put("enableKvHostSwap", effective.enableKvHostSwap());
+        }
+        if (effective.enablePersistentPrefixCache() != null) {
+            options.put("enablePersistentPrefixCache", effective.enablePersistentPrefixCache());
+        }
+        if (effective.kvCacheQuantFormat() != null) {
+            options.put("kvCacheQuantFormat", effective.kvCacheQuantFormat());
+        }
+        if (effective.activeKvQuantFormat() != null) {
+            options.put("activeKvQuantFormat", effective.activeKvQuantFormat());
+        }
+        if (effective.enableAsyncDetokenization() != null) {
+            options.put("enableAsyncDetokenization", effective.enableAsyncDetokenization());
+        }
+        if (effective.enableRuntimeLoraHooks() != null) {
+            options.put("enableRuntimeLoraHooks", effective.enableRuntimeLoraHooks());
+        }
     }
 
     /**
@@ -335,7 +393,51 @@ public final class LocalServingRuntimePool {
                 options, "maxKvCacheLength", MAX_KV_CACHE_LENGTH_PROPERTY, persisted.maxKvCacheLength());
         Integer prefillChunk = resolveNullableNonNegativeInt(
                 options, "prefillChunkSize", PREFILL_CHUNK_SIZE_PROPERTY, persisted.prefillChunkSize());
-        return new LocalModelRuntimeConfig.RuntimeOverrides(maxPrefill, maxKv, prefillChunk);
+        Integer maxStreams = resolveNullablePositiveInt(
+                options, "maxStreams", MAX_STREAMS_PROPERTY, persisted.maxStreams());
+        Integer pagedKvBlockSize = resolveNullablePositiveInt(
+                options, "pagedKvBlockSize", PAGED_KV_BLOCK_SIZE_PROPERTY, persisted.pagedKvBlockSize());
+        Boolean failClosed = resolveNullableBoolean(
+                options, "failClosedMemoryAdmission", FAIL_CLOSED_MEMORY_ADMISSION_PROPERTY,
+                persisted.failClosedMemoryAdmission());
+        Integer decodePipelineDepth = resolveNullablePositiveInt(
+                options, "decodePipelineDepth", DECODE_PIPELINE_DEPTH_PROPERTY,
+                persisted.decodePipelineDepth());
+        Boolean pagedKvAttention = resolveNullableBoolean(
+                options, "pagedKvAttention", PAGED_KV_ATTENTION_PROPERTY,
+                persisted.pagedKvAttention());
+        Integer maxQueueDepth = resolveNullableNonNegativeInt(
+                options, "maxQueueDepth", MAX_QUEUE_DEPTH_PROPERTY, persisted.maxQueueDepth());
+        Boolean enableNgramSpeculation = resolveNullableBoolean(
+                options, "enableNgramSpeculation", NGRAM_SPECULATION_PROPERTY,
+                persisted.enableNgramSpeculation());
+        Boolean enableKvPreemption = resolveNullableBoolean(
+                options, "enableKvPreemption", KV_PREEMPTION_PROPERTY,
+                persisted.enableKvPreemption());
+        Boolean enableKvHostSwap = resolveNullableBoolean(
+                options, "enableKvHostSwap", KV_HOST_SWAP_PROPERTY,
+                persisted.enableKvHostSwap());
+        Boolean enablePersistentPrefixCache = resolveNullableBoolean(
+                options, "enablePersistentPrefixCache", PERSISTENT_PREFIX_CACHE_PROPERTY,
+                persisted.enablePersistentPrefixCache());
+        String kvCacheQuantFormat = resolveNullableKvQuantFormat(
+                options, "kvCacheQuantFormat", KV_CACHE_QUANT_FORMAT_PROPERTY,
+                persisted.kvCacheQuantFormat());
+        String activeKvQuantFormat = resolveNullableKvQuantFormat(
+                options, "activeKvQuantFormat", ACTIVE_KV_QUANT_FORMAT_PROPERTY,
+                persisted.activeKvQuantFormat());
+        Boolean enableAsyncDetokenization = resolveNullableBoolean(
+                options, "enableAsyncDetokenization", ASYNC_DETOKENIZATION_PROPERTY,
+                persisted.enableAsyncDetokenization());
+        Boolean enableRuntimeLoraHooks = resolveNullableBoolean(
+                options, "enableRuntimeLoraHooks", RUNTIME_LORA_HOOKS_PROPERTY,
+                persisted.enableRuntimeLoraHooks());
+        return new LocalModelRuntimeConfig.RuntimeOverrides(
+                maxPrefill, maxKv, prefillChunk,
+                maxStreams, pagedKvBlockSize, failClosed, decodePipelineDepth, pagedKvAttention,
+                maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
+                enablePersistentPrefixCache,
+                kvCacheQuantFormat, activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks);
     }
 
     /** Deterministic signature of effective sizing + diagnostics overrides for warm-server reuse matching. */
@@ -383,6 +485,58 @@ public final class LocalServingRuntimePool {
                 return null;
             }
             return parseNullableNonNegativeInt(prop, persistedDefault);
+        }
+        return persistedDefault;
+    }
+
+    private static Integer resolveNullablePositiveInt(
+            Map<String, Object> options, String key, String sysProp, Integer persistedDefault) {
+        Integer value = resolveNullableNonNegativeInt(options, key, sysProp, persistedDefault);
+        return (value != null && value > 0) ? value : null;
+    }
+
+    private static Boolean resolveNullableBoolean(
+            Map<String, Object> options, String key, String sysProp, Boolean persistedDefault) {
+        if (options != null && options.containsKey(key)) {
+            Object raw = options.get(key);
+            if (raw == null) {
+                return null;
+            }
+            if (raw instanceof Boolean b) {
+                return b;
+            }
+            return Boolean.parseBoolean(raw.toString().trim());
+        }
+        String prop = System.getProperty(sysProp);
+        if (prop != null && !prop.isBlank()) {
+            if ("auto".equalsIgnoreCase(prop.trim())) {
+                return null;
+            }
+            return Boolean.parseBoolean(prop.trim());
+        }
+        return persistedDefault;
+    }
+
+    private static String resolveNullableKvQuantFormat(
+            Map<String, Object> options, String key, String sysProp, String persistedDefault) {
+        if (options != null && options.containsKey(key)) {
+            Object raw = options.get(key);
+            if (raw == null) {
+                return null;
+            }
+            try {
+                return LocalModelRuntimeConfig.parseKvQuantFormatSetting(raw.toString(), key);
+            } catch (IllegalArgumentException ignored) {
+                return persistedDefault;
+            }
+        }
+        String prop = System.getProperty(sysProp);
+        if (prop != null && !prop.isBlank()) {
+            try {
+                return LocalModelRuntimeConfig.parseKvQuantFormatSetting(prop, key);
+            } catch (IllegalArgumentException ignored) {
+                return persistedDefault;
+            }
         }
         return persistedDefault;
     }
@@ -477,7 +631,7 @@ public final class LocalServingRuntimePool {
 
     private static String normalizeModelId(String modelId) {
         return modelId == null || modelId.isBlank()
-                ? KompileLocalServingBootstrap.DEFAULT_MODEL : modelId.trim();
+                ? "" : modelId.trim();
     }
 
     private static Path normalize(Path path) {

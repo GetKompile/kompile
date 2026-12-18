@@ -16,10 +16,14 @@
 
 package ai.kompile.staging.web.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+
+import java.util.List;
+import java.util.Map;
 
 /**
  * Response DTO for LLM model status.
@@ -44,4 +48,41 @@ public class LlmModelStatusResponse {
      * 0 = not yet set (model not loaded or bucketing not applicable).
      */
     private int kvBucket;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Integer maxOutputTokens;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean supportsImageInput;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private List<String> thinkingVariants;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Map<String, String> thinkingLabels;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String defaultThinking;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String thinkingToggleArgument;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String thinkingEffortArgument;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Integer declaredContextLength;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Integer maxPrefillLength;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Integer maxKvCacheLength;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Integer prefillChunkSize;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String sizingMode;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String runtimeSizingSummary;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Long estimatedMemoryBytes;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Long availableMemoryBytes;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Map<String, Object> prefixCacheStats;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Map<String, Object> admissionReceipt;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Integer decodePipelineDepth;
 }

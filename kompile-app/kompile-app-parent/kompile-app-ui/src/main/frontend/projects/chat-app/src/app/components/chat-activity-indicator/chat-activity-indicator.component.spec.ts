@@ -18,7 +18,15 @@ describe('CLI-style chat activity indicator', () => {
     expect(chatActivity({ streaming: false, loading: true }).label).toBe('Working');
   });
 
-  it('surfaces local model loading, conversion, compilation, and generation phases', () => {
+  it('surfaces local model bootstrapping, downloading, loading, conversion, compilation, and generation phases', () => {
+    expect(chatActivity({
+      streaming: true,
+      runStatus: { phase: 'resolving', message: 'Bootstrapping local model unsloth/Qwen3.8-Flash-Next-GGUF...' }
+    }).label).toBe('Bootstrapping model');
+    expect(chatActivity({
+      streaming: true,
+      runStatus: { phase: 'downloading', message: 'Downloading...', percent: 42 }
+    }).label).toBe('Downloading model (42%)');
     expect(chatActivity({
       streaming: true,
       runStatus: { phase: 'loading_model', message: 'Loading Qwen3-4B from disk...' }

@@ -147,6 +147,11 @@ public class MemoryTool implements CliTool {
 
     private final Path claudeHome;
     private final ExternalHarnessMemoryDiscovery harnessDiscovery;
+    private volatile MemoryObserverService.LlmCompleter observerCompleter;
+
+    public void setObserverCompleter(MemoryObserverService.LlmCompleter completer) {
+        this.observerCompleter = completer;
+    }
 
     public MemoryTool() {
         this(Paths.get(System.getProperty("user.home"), ".claude"),
@@ -211,7 +216,7 @@ public class MemoryTool implements CliTool {
 
         addStringProp(props, "action",
                 "Action. Flat: read|write|append|list|search. "
-                        + "Typed: save|forget|recall|types|compact|merge|stats|prune|sync_index|changelog. "
+                        + "Typed: save|forget|recall|types|compact|merge|stats|prune|sync_index|changelog|timeline|observe. "
                         + "Third-party harness memory: discover_harnesses|read_harness|import_harness|scan_providers|read_claude. "
                         + "Graph: create_entity|create_relation|add_observation|"
                         + "delete_entity|delete_relation|delete_observation|"
@@ -502,6 +507,10 @@ public class MemoryTool implements CliTool {
                     return syncIndexMemory(memDir, scope, context.getSessionId());
                 case "changelog":
                     return changelogMemory(memDir, scope, params);
+                case "timeline":
+                    return timelineMemory(memDir, scope, params, context.getSessionId());
+                case "observe":
+                    return observeMemory(memDir, scope, params);
 
                 // Third-party harness memory discovery (Hermes, Claude, Codex, Antigravity/agy, Gemini, Qwen, OpenCode)
                 case "discover_harnesses":
@@ -2111,6 +2120,7 @@ public class MemoryTool implements CliTool {
             return ToolResult.error("No memory file at: " + file);
         }
         Files.delete(file);
+        ScopedMemoryDelivery.invalidateCache(memDir);
 
         updateIndex(memDir, fileName, null, null, null, false);
         new MemoryChangeLog(memDir).record("forget", scope, fileName,
@@ -2419,7 +2429,7 @@ public class MemoryTool implements CliTool {
     static void recordUsageBestEffort(Path memDir, Collection<String> fileNames, boolean surfacedOnly) {
         if (memDir == null || fileNames == null || fileNames.isEmpty() || !Files.isDirectory(memDir)) return;
         try (MemorySearchIndex index = new MemorySearchIndex(memDir)) {
-            index.open();
+            index.openWithoutSync();
             if (surfacedOnly) index.recordSurfaced(fileNames);
             else index.recordRecalled(fileNames);
         } catch (SQLException | IOException ignored) { }
@@ -2452,14 +2462,95 @@ public class MemoryTool implements CliTool {
 
         List<Map<String, Object>> matches = rankedRecall(memDir, workDir, scope, mergeScopes,
                 query, typeFilter, maxResults);
-        if (matches.isEmpty()) {
+        String temporalSupplement = "";
+        if (!query.isEmpty() && ChronologicalMemoryTimeline.hasTemporalCue(query)) {
+            int temporalCap = Math.min(bodyLimit * 2, 16_000);
+            temporalSupplement = ChronologicalMemoryTimeline.selectTemporalShards(memDir, query, temporalCap);
+        }
+        if (matches.isEmpty() && temporalSupplement.isBlank()) {
             return ToolResult.success("No memory matches for query='" + query
                     + "' type='" + typeFilter + "'");
         }
-        recordMatchesUsage(matches, memDir, workDir, scope, false);
+        if (!matches.isEmpty()) {
+            recordMatchesUsage(matches, memDir, workDir, scope, false);
+        }
+        StringBuilder rendered = new StringBuilder();
+        if (!matches.isEmpty()) {
+            rendered.append(renderRecall(matches, bodyLimit));
+        }
+        if (!temporalSupplement.isBlank()) {
+            if (rendered.length() > 0) rendered.append("\n");
+            rendered.append("## Chronological Timeline / Temporal Window\n\n")
+                    .append(temporalSupplement).append("\n");
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("scope", reportedScope);
+        meta.put("matches", matches.size());
+        meta.put("top_k", maxResults);
+        if (!temporalSupplement.isBlank()) {
+            meta.put("temporalBoost", true);
+        }
         return ToolResult.success("memory: recall " + matches.size() + " matches",
-                renderRecall(matches, bodyLimit),
-                Map.of("scope", reportedScope, "matches", matches.size(), "top_k", maxResults));
+                rendered.toString().trim(), meta);
+    }
+
+    private ToolResult timelineMemory(Path memDir, String scope, JsonNode params, String sessionId)
+            throws IOException {
+        String content = params.path("content").asText("").trim();
+        if (!content.isEmpty()) {
+            String dateLabel = params.path("description").asText("").trim();
+            String speaker = params.path("name").asText("user").trim();
+            Path timeline = ChronologicalMemoryTimeline.appendTurn(
+                    memDir, sessionId, dateLabel, speaker, content);
+            reconcileIndexBestEffort(memDir);
+            return ToolResult.success("memory: timeline updated",
+                    "Appended chronological turn to " + timeline.getFileName() + " (scope=" + scope + ").",
+                    Map.of("scope", scope, "file", timeline.getFileName().toString()));
+        }
+        String query = params.path("query").asText("").trim();
+        int cap = params.path("full").asBoolean(false)
+                ? ChronologicalMemoryTimeline.DEFAULT_TIMELINE_MAX_CHARS : 12_000;
+        String text = !query.isEmpty()
+                ? ChronologicalMemoryTimeline.selectTemporalShards(memDir, query, cap)
+                : readTimelineOverview(memDir, cap);
+        if (text.isBlank()) {
+            return ToolResult.success("memory: timeline empty",
+                    "No chronological timeline recorded yet in scope=" + scope
+                            + ". Pass content='...' to record a dated turn.",
+                    Map.of("scope", scope, "empty", true));
+        }
+        return ToolResult.success("memory: timeline", text, Map.of("scope", scope));
+    }
+
+    private static String readTimelineOverview(Path memDir, int maxChars) throws IOException {
+        Path timeline = memDir.resolve(ChronologicalMemoryTimeline.TIMELINE_FILE_NAME);
+        if (!Files.isRegularFile(timeline)) return "";
+        String body = ChronologicalMemoryTimeline.stripFrontmatter(Files.readString(timeline, StandardCharsets.UTF_8));
+        return body.length() <= maxChars ? body : body.substring(0, maxChars).trim();
+    }
+
+    private ToolResult observeMemory(Path memDir, String scope, JsonNode params) throws IOException {
+        MemoryObserverService.LlmCompleter completer = this.observerCompleter;
+        if (completer == null) {
+            List<Path> obsShards = Files.isDirectory(memDir)
+                    ? ChronologicalMemoryTimeline.listShards(memDir, "o\\d{4}_obs\\.md") : List.of();
+            boolean hasMaster = Files.isRegularFile(
+                    memDir.resolve(ChronologicalMemoryTimeline.OBSERVATIONS_MASTER_FILE));
+            return ToolResult.success("memory: observe status",
+                    "Observer consolidation is opt-in ($0 by default). Existing observation shards: "
+                            + obsShards.size() + ", observations_master.md=" + hasMaster
+                            + ". Configure an observer LLM completer to distill session shards.",
+                    Map.of("scope", scope, "observationShards", obsShards.size(), "hasMaster", hasMaster));
+        }
+        MemoryObserverService.ConsolidationResult res =
+                MemoryObserverService.consolidateDirectory(memDir, completer);
+        reconcileIndexBestEffort(memDir);
+        return ToolResult.success("memory: observe consolidated",
+                "Observed " + res.sessionsObserved() + " session shards into "
+                        + res.windowsWritten() + " observation window(s) (reflected=" + res.reflected()
+                        + ", masterChars=" + res.masterChars() + ").",
+                Map.of("scope", scope, "sessionsObserved", res.sessionsObserved(),
+                        "windowsWritten", res.windowsWritten(), "reflected", res.reflected()));
     }
 
     private static void recordMatchesUsage(List<Map<String, Object>> matches, Path memDir, Path workDir,
@@ -2696,14 +2787,8 @@ public class MemoryTool implements CliTool {
             if (typeFilter.isEmpty()) {
                 // Recall is the typed-memory API: exclude raw markdown files
                 // unless they carry one of the supported typed frontmatter types.
-                for (String type : MEMORY_TYPES) {
-                    results.addAll(index.search(query, type, maxResults));
-                }
-                Map<String, Map<String, Object>> unique = new LinkedHashMap<>();
-                for (Map<String, Object> result : results) {
-                    unique.putIfAbsent(String.valueOf(result.get("file")), result);
-                }
-                results = new ArrayList<>(unique.values());
+                int candidateLimit = Math.max(maxResults, maxResults * MEMORY_TYPES.size());
+                results.addAll(index.searchTypes(query, MEMORY_TYPES, candidateLimit));
             } else {
                 results.addAll(index.search(query, typeFilter, maxResults));
             }
@@ -3385,6 +3470,7 @@ public class MemoryTool implements CliTool {
             } catch (AtomicMoveNotSupportedException e) {
                 Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
             }
+            ScopedMemoryDelivery.invalidateCache(dir);
         } finally {
             Files.deleteIfExists(temporary);
         }

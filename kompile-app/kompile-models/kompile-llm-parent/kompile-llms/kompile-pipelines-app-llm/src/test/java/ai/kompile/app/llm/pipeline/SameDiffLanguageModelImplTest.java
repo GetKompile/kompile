@@ -1,5 +1,6 @@
 package ai.kompile.app.llm.pipeline;
 
+import ai.kompile.core.llm.StructuredChatLanguageModel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -7,6 +8,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.eclipse.deeplearning4j.llm.generation.ChatGenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.sampling.ModelSamplingDefaults.GenerationMode;
@@ -18,6 +20,7 @@ import org.springframework.ai.chat.model.ChatResponse;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -25,6 +28,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -83,9 +87,16 @@ class SameDiffLanguageModelImplTest {
         assertEquals(268_435_456L, options.maxBytes());
         assertEquals(32, options.blockSize());
 
+        SameDiffLanguageModelImpl.PrefixCacheOptions pagedOptions =
+                SameDiffLanguageModelImpl.prefixCacheOptions(
+                        Map.of("prefixCacheEnabled", true, "prefixCacheBlockSize", 64),
+                        KvCacheStrategy.PAGED);
+        assertTrue(pagedOptions.enabled());
+        assertEquals(64, pagedOptions.blockSize());
+
         assertThrows(IllegalArgumentException.class,
                 () -> SameDiffLanguageModelImpl.prefixCacheOptions(
-                        Map.of("prefixCacheEnabled", true), KvCacheStrategy.PAGED));
+                        Map.of("prefixCacheEnabled", true), KvCacheStrategy.QUANTIZED));
         assertThrows(IllegalArgumentException.class,
                 () -> SameDiffLanguageModelImpl.prefixCacheOptions(
                         Map.of("prefixCacheMaxBytes", -1), KvCacheStrategy.STATIC));
@@ -655,6 +666,62 @@ class SameDiffLanguageModelImplTest {
 
         assertTrue(target.isLoaded());
         assertEquals(modelId, target.getLoadedModelId());
+    }
+
+    @Test
+    void samplingOverridesApplySelectivelyAndTruncateStopSequences() {
+        SamplingConfig base = SamplingConfig.builder()
+                .temperature(0.7)
+                .topK(40)
+                .topP(0.95)
+                .minP(0.05)
+                .repetitionPenalty(1.1)
+                .eosTokenId(151645)
+                .doSample(true)
+                .build();
+
+        SameDiffLanguageModelImpl.SamplingOverrides overrides =
+                new SameDiffLanguageModelImpl.SamplingOverrides(
+                        0.0, null, 0.8, null, null, null, null, 42L, null, List.of("STOP", "END"));
+        SamplingConfig merged = overrides.applyTo(base, 64);
+
+        assertEquals(0.0, merged.getTemperature(), 1e-6);
+        assertFalse(merged.isDoSample(), "temperature=0 must disable sampling unless explicitly enabled");
+        assertEquals(40, merged.getTopK(), "unset topK must preserve base");
+        assertEquals(0.8, merged.getTopP(), 1e-6);
+        assertEquals(151645, merged.getEosTokenId(), "EOS token ID must be preserved");
+        assertEquals(42L, merged.getSeed());
+        assertEquals("hello ", overrides.applyStopSequences("hello STOP world END"));
+    }
+
+    @Test
+    void generateChatStreamingAndCancelDelegateToLoadedBackend() throws Exception {
+        injectLoadedModel(impl, "stream-model", mockStructuredBackend);
+        when(mockStructuredBackend.generateChatStream(any(), eq(64), any(), any()))
+                .thenAnswer(inv -> {
+                    Consumer<String> cb = inv.getArgument(3);
+                    cb.accept("chunk-1");
+                    cb.accept("chunk-2");
+                    return new ChatGenerationResult(
+                            "chunk-1chunk-2", "chunk-1chunk-2", "", List.of(), List.of());
+                });
+
+        List<String> deltas = new ArrayList<>();
+        StructuredChatLanguageModel.Request req = new StructuredChatLanguageModel.Request(
+                List.of(new StructuredChatLanguageModel.Message("user", "hi")),
+                List.of(), true,
+                StructuredChatLanguageModel.ToolDefinitionFormat.STANDARD,
+                StructuredChatLanguageModel.ToolCallFormat.NATIVE,
+                StructuredChatLanguageModel.ToolChoice.NONE,
+                Map.of());
+
+        StructuredChatLanguageModel.Response resp = impl.generateChatStreaming(
+                req, 64, SameDiffLanguageModelImpl.SamplingOverrides.EMPTY, deltas::add);
+        assertEquals("chunk-1chunk-2", resp.content());
+        assertEquals(List.of("chunk-1", "chunk-2"), deltas);
+
+        impl.cancelActiveGeneration();
+        verify(mockStructuredBackend).cancelGeneration();
     }
 
     private static void bindModelExecutionDevice(

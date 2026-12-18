@@ -19,6 +19,7 @@ package ai.kompile.staging.compiler;
 import ai.kompile.modelmanager.registry.ModelMetadata;
 import ai.kompile.modelmanager.registry.RegistryService;
 import ai.kompile.utils.FormatUtils;
+import ai.kompile.utils.SameDiffMetadataReader;
 import ai.kompile.staging.config.StagingPropertyKeys;
 import ai.kompile.staging.web.dto.*;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -384,7 +385,7 @@ public class CompilerService {
             }
 
             try {
-                saveSameDiffModel(optimized, new File(outputPath));
+                saveSameDiffModel(optimized, modelFile, new File(outputPath));
             } catch (Exception saveEx) {
                 log.error("Failed to save optimized model for {}, restoring backup", modelId, saveEx);
                 if (backupFile != null && Files.exists(Path.of(backupFile))) {
@@ -1232,7 +1233,7 @@ public class CompilerService {
             outputDir.mkdirs();
             String ext = modelFile.getName().endsWith(".sdz") ? ".sdz" : ".fb";
             String outputPath = new File(outputDir, request.getOutputModelId() + ext).getAbsolutePath();
-            saveSameDiffModel(optimized, new File(outputPath));
+            saveSameDiffModel(optimized, modelFile, new File(outputPath));
 
             int afterOps = optimized.getOps().size();
             int afterVars = optimized.variables().size();
@@ -1393,13 +1394,17 @@ public class CompilerService {
     }
 
     /**
-     * Save a SameDiff model, preserving the original format based on file extension.
+     * Save a SameDiff model, preserving the original format based on file extension and any
+     * embedded {@code FlatGraph} metadata from {@code sourceModelFile}.
      * .sdz files are saved with SDZSerializer, .fb files with FlatBuffers.
      */
-    private void saveSameDiffModel(SameDiff sd, File outputFile) throws IOException {
+    private void saveSameDiffModel(SameDiff sd, File sourceModelFile, File outputFile) throws IOException {
         String name = outputFile.getName().toLowerCase();
         if (name.endsWith(".sdz")) {
-            SDZSerializer.save(sd, outputFile, true, Collections.emptyMap());
+            Map<String, String> preservedMetadata = sourceModelFile != null
+                    ? SameDiffMetadataReader.readPreservableMetadata(sourceModelFile.toPath())
+                    : Collections.emptyMap();
+            SDZSerializer.save(sd, outputFile, true, preservedMetadata);
         } else {
             sd.asFlatFile(outputFile);
         }
@@ -1701,7 +1706,7 @@ public class CompilerService {
             }
 
             try {
-                saveSameDiffModel(optimized, new File(outputPath));
+                saveSameDiffModel(optimized, modelFile, new File(outputPath));
             } catch (Exception saveEx) {
                 log.error("Failed to save optimized model, restoring backup", saveEx);
                 emitLog(jobId, "ERROR", "COMPILATION", "Save failed: " + saveEx.getMessage());

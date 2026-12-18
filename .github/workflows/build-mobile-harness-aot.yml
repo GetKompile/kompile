@@ -34,6 +34,8 @@ env:
   GRAALVM_ANDROID_JAVA_VERSION: '21.0.10'
   ANDROID_NDK_REVISION: '28.1.13356709'
   ANDROID_API_LEVEL: '28'
+  DL4J_MAVEN_REPOSITORY_URL: ${{ vars.DL4J_MAVEN_REPOSITORY_URL || 'https://central.sonatype.com/repository/maven-snapshots/' }}
+  MAVEN_CENTRAL_MIRROR_URL: https://maven-central.storage-download.googleapis.com/maven2
 
 jobs:
   build-android-arm64:
@@ -62,6 +64,41 @@ jobs:
 
       - name: Drop snapshots and Kompile artifacts from the restored Maven cache
         uses: ./.github/actions/prune-maven-cache
+
+      - name: Configure Maven Central GCS mirror and DL4J snapshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2/repository"
+          find "$HOME/.m2/repository" \( -name '_remote.repositories' -o -name '*.lastUpdated' \) -delete || true
+          cat > "$HOME/.m2/settings.xml" <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>${MAVEN_CENTRAL_MIRROR_URL}</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+            <profiles>
+              <profile>
+                <id>dl4j-snapshots</id>
+                <repositories>
+                  <repository>
+                    <id>central-snapshots</id>
+                    <url>${DL4J_MAVEN_REPOSITORY_URL}</url>
+                    <releases><enabled>false</enabled></releases>
+                    <snapshots><enabled>true</enabled></snapshots>
+                  </repository>
+                </repositories>
+              </profile>
+            </profiles>
+            <activeProfiles>
+              <activeProfile>dl4j-snapshots</activeProfile>
+            </activeProfiles>
+          </settings>
+          EOF
 
       - name: Install native cross-build host packages
         shell: bash
@@ -117,6 +154,14 @@ jobs:
         with:
           path: kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/target/android-ndk-aot/clibraries/bionic
           key: android-bionic-support-v1-ndk${{ env.ANDROID_NDK_REVISION }}-graal${{ env.GRAALVM_ANDROID_JAVA_VERSION }}-${{ hashFiles('kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/build-android-ndk.sh', 'kompile-app/kompile-data/kompile-graphs/kompile-graph-reasoning-local/src/main/android/**') }}
+          restore-keys: |
+            android-bionic-support-v1-ndk${{ env.ANDROID_NDK_REVISION }}-graal${{ env.GRAALVM_ANDROID_JAVA_VERSION }}-
+
+      - name: Cache Android bionic CAP probe results
+        uses: actions/cache@v4
+        with:
+          path: kompile-cli/kompile-cli-mobile-aot/target/android-ndk-work/capcache
+          key: android-harness-capcache-v1-ndk${{ env.ANDROID_NDK_REVISION }}-api${{ env.ANDROID_API_LEVEL }}-graal${{ env.GRAALVM_ANDROID_JAVA_VERSION }}
 
       - name: Validate and stamp reactor version
         id: ver
@@ -147,11 +192,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp install \
-            -pl kompile-cli/kompile-cli-mobile-aot \
-            -am \
-            -DskipTests \
-            -Dkompile.skip.native=true
+          for attempt in 1 2 3; do
+            if mvn -B -ntp -T 1C install \
+              -pl kompile-cli/kompile-cli-mobile-aot \
+              -am \
+              -DskipTests \
+              -Dkompile.skip.native=true \
+              -Dkompile.skip.nd4j.backend=true \
+              -Dkompile.cli.skipShade=true \
+              -DskipManPages=true \
+              -Danserini.skip.frontend=true \
+              -Danserini.skip.fatjar=true \
+              -Dshade.skip=true \
+              -Daether.connector.http.retryHandler.count=5 \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              exit 1
+            fi
+            echo "Transient Maven failure on attempt ${attempt}; retrying after 10s..." >&2
+            find "$HOME/.m2/repository" -name '*.lastUpdated' -delete || true
+            sleep 10
+          done
 
       - name: Build and verify Android arm64 AOT harness SDK
         shell: bash

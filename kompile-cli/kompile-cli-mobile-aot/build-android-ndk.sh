@@ -39,7 +39,7 @@ if [[ -z "$MAVEN_BIN" ]]; then
     fi
 fi
 ANDROID_API=28
-JOBS=2
+JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 4)}"
 WORK_DIR="$SCRIPT_DIR/target/android-ndk-work"
 REUSE_SUPPORT=""
 REUSE_OBJECT=""
@@ -236,8 +236,9 @@ mkdir -p "$IMAGE_TMP" "$GENERATED_DIR"
 
 ANDROID_NDK="$ANDROID_NDK" ANDROID_API="$ANDROID_API" \
 QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}" \
-"$STAGED_GRAAL/bin/native-image" \
+    "$STAGED_GRAAL/bin/native-image" \
     -J-Xmx"$NATIVE_IMAGE_MAX_HEAP" \
+    -J-XX:+UseParallelGC \
     -J-Djava.io.tmpdir="$NATIVE_IMAGE_TMP_ROOT" \
     -J-XX:ActiveProcessorCount="$JOBS" \
     --shared --no-fallback \

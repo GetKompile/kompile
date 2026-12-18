@@ -1,0 +1,1687 @@
+import Foundation
+
+// MARK: - Core & Provider Models
+
+struct HarnessProvider: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let displayName: String
+    let supportsApiKey: Bool
+    let supportsOAuth: Bool
+    let hasCredentials: Bool
+    let activeAccount: String
+    let accounts: [String]
+}
+
+struct HarnessModel: Identifiable, Equatable, Codable {
+    let id: String
+    let name: String
+    let contextWindow: Int
+}
+
+struct HarnessActiveConfig: Equatable, Codable {
+    var provider: String = "local"
+    var model: String = ""
+    var credentialName: String = ""
+    var planMode: Bool = false
+    var thinking: String = "off"
+
+    var isLocalRoute: Bool {
+        provider.isEmpty || provider.lowercased() == "local"
+    }
+}
+
+struct HarnessOAuthSession: Equatable, Codable {
+    let sessionId: String
+    let provider: String
+    let status: String
+    let verificationUri: String
+    let userCode: String
+    let authorizeUrl: String
+    let message: String
+}
+
+struct HarnessSlashCommand: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let description: String
+    let usage: String
+    let category: String
+}
+
+struct HarnessCapabilities: Equatable, Codable {
+    let version: String
+    let commands: [HarnessSlashCommand]
+    let features: [String]
+}
+
+// MARK: - Chat & Session Models
+
+struct HarnessChatAttachment: Identifiable, Equatable, Codable {
+    var id: String { name + "::" + mimeType }
+    let name: String
+    let mimeType: String
+    let textContent: String
+    let base64Content: String
+    let byteCount: Int
+}
+
+struct HarnessSessionSummary: Identifiable, Equatable, Codable {
+    let id: String
+    var title: String
+    let updatedAt: String
+    let messageCount: Int
+}
+
+struct HarnessContextBudget: Equatable, Codable {
+    let sessionId: String
+    let usedTokens: Int
+    let maxTokens: Int
+    let percentUsed: Double
+    let autoCompactEnabled: Bool
+    let messageCount: Int
+}
+
+struct HarnessChatTurnMessage: Identifiable, Equatable {
+    let id: UUID
+    let role: String
+    var content: String
+    var thinking: String
+    var inputTokens: Int
+    var outputTokens: Int
+    var timestamp: Date
+
+    init(
+        id: UUID = UUID(),
+        role: String,
+        content: String,
+        thinking: String = "",
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.thinking = thinking
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.timestamp = timestamp
+    }
+}
+
+struct HarnessChatEvent: Equatable {
+    let type: String
+    let text: String
+    let callId: String
+    let toolName: String
+    let argsJson: String
+    let error: String
+    let inputTokens: Int
+    let outputTokens: Int
+}
+
+// MARK: - Sources & Peers Models
+
+struct HarnessSource: Identifiable, Equatable, Codable {
+    let id: String
+    let name: String
+    let kind: String
+    let pathOrUrl: String
+    let status: String
+    let lastSynced: String
+}
+
+struct HarnessBlobBackend: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let provider: String
+    let localPath: String
+    let status: String
+}
+
+struct HarnessPeer: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let host: String
+    let port: Int
+    let status: String
+    let allowHostControl: Bool
+}
+
+struct HarnessPeerArtifact: Identifiable, Equatable, Codable {
+    var id: String { path }
+    let path: String
+    let sizeBytes: Int64
+    let sha256: String
+}
+
+struct HarnessPeerAgent: Identifiable, Equatable, Codable {
+    let id: String
+    let name: String
+    let status: String
+    let model: String
+}
+
+struct HarnessPeerInboxItem: Identifiable, Equatable, Codable {
+    let id: String
+    let from: String
+    let body: String
+    let timestamp: String
+}
+
+// MARK: - Settings, Safety, Hooks, Enforcers, Automation Models
+
+struct HarnessSubagentSettings: Equatable, Codable {
+    var maxConcurrent: Int = 4
+    var defaultModel: String = ""
+    var childProvider: String = ""
+    var childModel: String = ""
+    var allowNested: Bool = false
+}
+
+struct HarnessPermissionRule: Identifiable, Equatable, Codable {
+    var id: String { tool + "::" + decision + "::" + pattern }
+    let tool: String
+    let decision: String
+    let pattern: String
+}
+
+struct HarnessPermissionsState: Equatable, Codable {
+    var defaultPolicy: String = "ask"
+    var rules: [HarnessPermissionRule] = []
+}
+
+struct HarnessHookRule: Identifiable, Equatable, Codable {
+    let id: String
+    let event: String
+    let command: String
+    let enabled: Bool
+}
+
+struct HarnessEnforcerState: Equatable, Codable {
+    var processEnforcementEnabled: Bool = false
+    var buildEnforcementEnabled: Bool = false
+    var judgeEnforcementEnabled: Bool = false
+    var summary: String = ""
+}
+
+struct HarnessModelFailoverState: Equatable, Codable {
+    var leadLadder: [String] = []
+    var childLadder: [String] = []
+}
+
+struct HarnessSessionSettings: Equatable, Codable {
+    var mode: String = "normal"
+    var autoCompactEnabled: Bool = true
+    var autoCompactThresholdPct: Int = 80
+    var planMode: Bool = false
+    var thinking: String = "off"
+}
+
+struct HarnessReminder: Identifiable, Equatable, Codable {
+    let id: String
+    let text: String
+    let enabled: Bool
+}
+
+struct HarnessScheduledLoop: Identifiable, Equatable, Codable {
+    let id: String
+    let name: String
+    let schedule: String
+    let prompt: String
+    let paused: Bool
+}
+
+struct HarnessQueuedMessage: Identifiable, Equatable, Codable {
+    let id: String
+    let text: String
+    let createdAt: String
+}
+
+struct HarnessSkill: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let description: String
+    let source: String
+}
+
+struct HarnessRole: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let description: String
+    let systemPrompt: String
+    let model: String
+}
+
+// MARK: - Tasks, Subagents, Logs, Host Control Models
+
+struct HarnessTodoItem: Identifiable, Equatable, Codable {
+    let id: String
+    let title: String
+    let status: String
+    let priority: String
+}
+
+struct HarnessProgressReport: Identifiable, Equatable, Codable {
+    let id: String
+    let title: String
+    let agent: String
+    let source: String
+    let summary: String
+    let timestamp: String
+}
+
+struct HarnessTimelineItem: Identifiable, Equatable, Codable {
+    let id: String
+    let kind: String
+    let label: String
+    let detail: String
+    let timestamp: String
+}
+
+struct HarnessSubagentRun: Identifiable, Equatable, Codable {
+    let id: String
+    let role: String
+    let status: String
+    let model: String
+    let summary: String
+}
+
+struct HarnessLogSource: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let path: String
+    let sizeBytes: Int64
+}
+
+struct HarnessHostProcess: Identifiable, Equatable, Codable {
+    let id: String
+    let command: String
+    let status: String
+    let pid: Int
+    let exitCode: Int?
+}
+
+struct HarnessHostEnforcer: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let enabled: Bool
+    let status: String
+}
+
+struct HarnessHostTerminal: Identifiable, Equatable, Codable {
+    let id: String
+    let title: String
+    let status: String
+    let outputTail: String
+}
+
+struct HarnessHostCompanion: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let port: Int
+    let running: Bool
+    let url: String
+}
+
+// MARK: - Insights, Integrations, Channels, Storage Models
+
+struct HarnessInsightsState: Equatable, Codable {
+    let summaryText: String
+    let toolCallsTotal: Int
+    let milestonesCompleted: Int
+    let estimatedCostUsd: Double
+    let vendorUsageText: String
+    let topics: [String]
+}
+
+struct HarnessSessionInsights: Equatable, Codable {
+    let sessionId: String
+    let inputTokens: Int
+    let outputTokens: Int
+    let totalTokens: Int
+    let estimatedCostUsd: Double
+    let turns: Int
+    let model: String
+}
+
+struct HarnessIntegrationItem: Identifiable, Equatable, Codable {
+    var id: String { name }
+    let name: String
+    let displayName: String
+    let connected: Bool
+    let status: String
+    let account: String
+}
+
+struct HarnessChannelConnection: Identifiable, Equatable, Codable {
+    let id: String
+    let kind: String
+    let name: String
+    let status: String
+    let mode: String
+}
+
+struct HarnessChannelMessage: Identifiable, Equatable, Codable {
+    let id: String
+    let sender: String
+    let body: String
+    let timestamp: String
+}
+
+struct HarnessStorageDiskItem: Identifiable, Equatable, Codable {
+    var id: String { label }
+    let label: String
+    let path: String
+    let sizeBytes: Int64
+}
+
+struct HarnessStorageBrowseItem: Identifiable, Equatable, Codable {
+    var id: String { path }
+    let name: String
+    let path: String
+    let isDirectory: Bool
+    let sizeBytes: Int64
+}
+
+struct HarnessStorageGcSummary: Equatable, Codable {
+    let dryRun: Bool
+    let reclaimedBytes: Int64
+    let itemsAffected: Int
+    let report: String
+}
+
+struct HarnessStorageState: Equatable, Codable {
+    let totalBytes: Int64
+    let subsystems: [HarnessStorageDiskItem]
+    let gcRetentionDays: Int
+    let logRetentionDays: Int
+}
+
+// MARK: - Gateway Protocol
+
+protocol MobileHarnessGateway {
+    var isAvailable: Bool { get }
+    func initialise()
+
+    // Core RPC
+    func callRaw(method: String, params: [String: Any]) async -> [String: Any]
+
+    // Capabilities & Commands
+    func fetchCapabilities() async -> HarnessCapabilities
+    func executeCommand(input: String, sessionId: String) async -> (handled: Bool, output: String, error: String?)
+
+    // Providers, Auth, Models
+    func fetchProviders() async -> [HarnessProvider]
+    func fetchActiveConfig() async -> HarnessActiveConfig
+    func setActiveRoute(provider: String, model: String, credentialName: String) async -> Result<Void, Error>
+    func saveProviderCredential(provider: String, account: String, secret: String) async -> Result<Void, Error>
+    func deleteProviderAccount(provider: String, account: String) async -> Result<Void, Error>
+    func discoverModels(provider: String) async -> [HarnessModel]
+    func startOAuth(provider: String) async -> Result<HarnessOAuthSession, Error>
+    func pollOAuth(sessionId: String) async -> Result<HarnessOAuthSession, Error>
+    func cancelOAuth(sessionId: String) async
+    func saveOAuthClient(provider: String, clientId: String, clientSecret: String, redirectUri: String) async -> Result<Void, Error>
+
+    // Chat & Sessions
+    func listSessions() async -> [HarnessSessionSummary]
+    func createSession(title: String) async -> HarnessSessionSummary?
+    func renameSession(sessionId: String, title: String) async -> Result<Void, Error>
+    func clearSessionContext(sessionId: String) async -> Result<Void, Error>
+    func deleteSession(sessionId: String) async -> Result<Void, Error>
+    func fetchContextBudget(sessionId: String) async -> HarnessContextBudget
+    func compactSession(sessionId: String) async -> Result<String, Error>
+    func startChatTurn(
+        sessionId: String,
+        prompt: String,
+        planMode: Bool,
+        thinking: String,
+        attachments: [HarnessChatAttachment]
+    ) async -> Result<String, Error>
+    func pollChatTurn(turnId: String, timeoutMs: Int64) async -> [HarnessChatEvent]
+    func submitChatToolResult(turnId: String, callId: String, resultJson: String, isError: Bool) async
+    func cancelChatTurn(turnId: String) async
+
+    // Settings, Permissions, Hooks, Enforcers, Automation
+    func fetchSubagentSettings() async -> HarnessSubagentSettings
+    func saveSubagentSettings(_ settings: HarnessSubagentSettings) async -> Result<Void, Error>
+    func fetchFailoverLadders() async -> HarnessModelFailoverState
+    func saveFailoverLadders(_ state: HarnessModelFailoverState) async -> Result<Void, Error>
+    func fetchPermissions() async -> HarnessPermissionsState
+    func savePermissions(_ state: HarnessPermissionsState) async -> Result<Void, Error>
+    func fetchHooks() async -> [HarnessHookRule]
+    func saveHook(event: String, command: String, enabled: Bool) async -> Result<Void, Error>
+    func deleteHook(id: String) async -> Result<Void, Error>
+    func fetchEnforcers() async -> HarnessEnforcerState
+    func saveEnforcers(_ state: HarnessEnforcerState) async -> Result<Void, Error>
+    func fetchSessionSettings(sessionId: String) async -> HarnessSessionSettings
+    func saveSessionSettings(sessionId: String, settings: HarnessSessionSettings) async -> Result<Void, Error>
+    func fetchReminders() async -> [HarnessReminder]
+    func addReminder(text: String) async -> Result<Void, Error>
+    func deleteReminder(id: String) async -> Result<Void, Error>
+    func fetchScheduledLoops() async -> [HarnessScheduledLoop]
+    func createScheduledLoop(name: String, schedule: String, prompt: String) async -> Result<Void, Error>
+    func toggleScheduledLoop(id: String, paused: Bool) async -> Result<Void, Error>
+    func deleteScheduledLoop(id: String) async -> Result<Void, Error>
+    func fetchQueuedMessages(sessionId: String) async -> [HarnessQueuedMessage]
+    func enqueueMessage(sessionId: String, text: String) async -> Result<Void, Error>
+    func clearQueuedMessages(sessionId: String) async -> Result<Void, Error>
+    func fetchSkills() async -> [HarnessSkill]
+    func fetchRoles() async -> [HarnessRole]
+    func saveRole(_ role: HarnessRole) async -> Result<Void, Error>
+    func deleteRole(name: String) async -> Result<Void, Error>
+
+    // Sources & Blobs
+    func fetchSources() async -> [HarnessSource]
+    func addSource(name: String, kind: String, pathOrUrl: String) async -> Result<Void, Error>
+    func removeSource(id: String) async -> Result<Void, Error>
+    func syncSource(id: String) async -> Result<String, Error>
+    func discoverSources() async -> [HarnessSource]
+    func autoAttachSources() async -> Result<String, Error>
+    func testSource(id: String) async -> Result<String, Error>
+    func browseSource(id: String, path: String) async -> [String]
+    func pushSource(id: String) async -> Result<String, Error>
+    func fetchBlobBackends() async -> [HarnessBlobBackend]
+    func testBlobBackend(name: String) async -> Result<String, Error>
+
+    // Peers & Peer-Delegated Desktop Host Control
+    func fetchPeers() async -> [HarnessPeer]
+    func addPeer(name: String, host: String, port: Int) async -> Result<Void, Error>
+    func removePeer(name: String) async -> Result<Void, Error>
+    func testPeer(name: String) async -> Result<String, Error>
+    func discoverPeers() async -> [HarnessPeer]
+    func fetchPeerStatus() async -> String
+    func fetchPeerArtifacts(peerName: String) async -> [HarnessPeerArtifact]
+    func fetchPeerLogs(peerName: String, tail: Int) async -> String
+    func fetchPeerAgents(peerName: String) async -> [HarnessPeerAgent]
+    func fetchPeerInbox(peerName: String) async -> [HarnessPeerInboxItem]
+
+    func fetchHostProcesses(peerName: String) async -> Result<[HarnessHostProcess], Error>
+    func controlHostProcess(peerName: String, action: String, processId: String?, command: String?) async -> Result<String, Error>
+    func fetchHostEnforcers(peerName: String) async -> Result<[HarnessHostEnforcer], Error>
+    func setHostEnforcer(peerName: String, name: String, enabled: Bool) async -> Result<String, Error>
+    func fetchHostTerminals(peerName: String) async -> Result<[HarnessHostTerminal], Error>
+    func hostTerminalAction(peerName: String, action: String, terminalId: String?, input: String?) async -> Result<String, Error>
+    func fetchHostCompanions(peerName: String) async -> Result<[HarnessHostCompanion], Error>
+    func controlHostCompanion(peerName: String, name: String, action: String) async -> Result<String, Error>
+
+    // Tasks, Subagents, Logs
+    func fetchTodos(sessionId: String) async -> [HarnessTodoItem]
+    func addTodo(sessionId: String, title: String, priority: String) async -> Result<Void, Error>
+    func updateTodoStatus(sessionId: String, id: String, status: String) async -> Result<Void, Error>
+    func fetchProgressReports(source: String) async -> [HarnessProgressReport]
+    func fetchTimeline(sessionId: String) async -> [HarnessTimelineItem]
+    func fetchDurableSubagents() async -> [HarnessSubagentRun]
+    func fetchLogSources() async -> [HarnessLogSource]
+    func fetchLogContent(name: String, tail: Int) async -> String
+
+    // Insights
+    func fetchInsights() async -> HarnessInsightsState
+    func fetchSessionInsights(sessionId: String) async -> HarnessSessionInsights
+    func fetchDashboardTopic(topic: String) async -> String
+
+    // Integrations & Channels
+    func fetchIntegrations() async -> [HarnessIntegrationItem]
+    func connectIntegration(name: String, secret: String) async -> Result<String, Error>
+    func disconnectIntegration(name: String) async -> Result<Void, Error>
+    func testIntegration(name: String) async -> Result<String, Error>
+
+    func fetchChannels() async -> [HarnessChannelConnection]
+    func connectChannel(kind: String, name: String, endpoint: String, token: String) async -> Result<Void, Error>
+    func disconnectChannel(id: String) async -> Result<Void, Error>
+    func testChannel(id: String) async -> Result<String, Error>
+    func fetchChannelMessages(id: String) async -> [HarnessChannelMessage]
+    func sendChannelMessage(id: String, body: String) async -> Result<Void, Error>
+
+    // Storage
+    func fetchStorageSummary() async -> HarnessStorageState
+    func browseStorage(path: String) async -> [HarnessStorageBrowseItem]
+    func runStorageGc(dryRun: Bool) async -> HarnessStorageGcSummary
+    func clearStorageCaches() async -> Result<String, Error>
+    func clearStorageTmp() async -> Result<String, Error>
+    func saveStorageConfig(gcRetentionDays: Int, logRetentionDays: Int) async -> Result<Void, Error>
+}
+
+// MARK: - Embedded AOT Implementation
+
+enum HarnessGatewayError: LocalizedError {
+    case rpcFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .rpcFailed(let msg): return msg
+        }
+    }
+}
+
+final class KompileHarnessGateway: MobileHarnessGateway {
+    private let runtime: KompileHarnessRuntime
+
+    init(runtime: KompileHarnessRuntime = KompileHarnessRuntime()) {
+        self.runtime = runtime
+    }
+
+    var isAvailable: Bool { runtime.isAvailable }
+
+    func initialise() {
+        runtime.initialise()
+    }
+
+    func callRaw(method: String, params: [String: Any] = [:]) async -> [String: Any] {
+        let jsonStr = Self.encodeJson(params)
+        let response = await runtime.call(method: method, paramsJson: jsonStr)
+        return Self.decodeJsonObject(response)
+    }
+
+    // MARK: Capabilities & Commands
+
+    func fetchCapabilities() async -> HarnessCapabilities {
+        let res = await callRaw(method: "chat.capabilities")
+        let data = Self.payload(res)
+        let rawCmds = (data["commands"] as? [[String: Any]]) ?? []
+        let cmds = rawCmds.map { item in
+            HarnessSlashCommand(
+                name: Self.str(item, "name"),
+                description: Self.str(item, "description"),
+                usage: Self.str(item, "usage"),
+                category: Self.str(item, "category", fallback: "general")
+            )
+        }
+        let features = (data["features"] as? [String]) ?? []
+        return HarnessCapabilities(
+            version: Self.str(data, "version", fallback: "mobile-aot"),
+            commands: cmds,
+            features: features
+        )
+    }
+
+    func executeCommand(input: String, sessionId: String) async -> (handled: Bool, output: String, error: String?) {
+        let res = await callRaw(method: "command.execute", params: [
+            "input": input,
+            "sessionId": sessionId
+        ])
+        if let err = Self.errorMessage(res) {
+            return (true, "", err)
+        }
+        let data = Self.payload(res)
+        let handled = (data["handled"] as? Bool) ?? true
+        let output = Self.str(data, "output", fallback: Self.str(data, "message"))
+        return (handled, output, nil)
+    }
+
+    // MARK: Providers, Auth, Models
+
+    func fetchProviders() async -> [HarnessProvider] {
+        let res = await callRaw(method: "auth.status")
+        let data = Self.payload(res)
+        let items = (data["providers"] as? [[String: Any]]) ?? []
+        return items.map { item in
+            HarnessProvider(
+                name: Self.str(item, "name"),
+                displayName: Self.str(item, "displayName", fallback: Self.str(item, "name")),
+                supportsApiKey: (item["supportsApiKey"] as? Bool) ?? true,
+                supportsOAuth: (item["supportsOAuth"] as? Bool) ?? false,
+                hasCredentials: (item["hasCredentials"] as? Bool) ?? false,
+                activeAccount: Self.str(item, "activeAccount"),
+                accounts: (item["accounts"] as? [String]) ?? []
+            )
+        }
+    }
+
+    func fetchActiveConfig() async -> HarnessActiveConfig {
+        let res = await callRaw(method: "config.get")
+        let data = Self.payload(res)
+        return HarnessActiveConfig(
+            provider: Self.str(data, "provider", fallback: "local"),
+            model: Self.str(data, "model"),
+            credentialName: Self.str(data, "credentialName"),
+            planMode: (data["planMode"] as? Bool) ?? false,
+            thinking: Self.str(data, "thinking", fallback: "off")
+        )
+    }
+
+    func setActiveRoute(provider: String, model: String, credentialName: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "config.set", params: [
+            "provider": provider,
+            "model": model,
+            "credentialName": credentialName
+        ])
+        return Self.voidResult(res)
+    }
+
+    func saveProviderCredential(provider: String, account: String, secret: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "auth.api_key", params: [
+            "provider": provider,
+            "account": account,
+            "apiKey": secret
+        ])
+        return Self.voidResult(res)
+    }
+
+    func deleteProviderAccount(provider: String, account: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "auth.logout", params: [
+            "provider": provider,
+            "account": account
+        ])
+        return Self.voidResult(res)
+    }
+
+    func discoverModels(provider: String) async -> [HarnessModel] {
+        let res = await callRaw(method: "providers.models", params: ["provider": provider])
+        let data = Self.payload(res)
+        let items = (data["models"] as? [[String: Any]]) ?? []
+        return items.map { item in
+            HarnessModel(
+                id: Self.str(item, "id"),
+                name: Self.str(item, "name", fallback: Self.str(item, "id")),
+                contextWindow: Self.int(item, "contextWindow", fallback: 128_000)
+            )
+        }
+    }
+
+    func startOAuth(provider: String) async -> Result<HarnessOAuthSession, Error> {
+        let res = await callRaw(method: "auth.oauth_start", params: ["provider": provider])
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        let data = Self.payload(res)
+        return .success(Self.parseOAuthSession(data, fallbackProvider: provider))
+    }
+
+    func pollOAuth(sessionId: String) async -> Result<HarnessOAuthSession, Error> {
+        let res = await callRaw(method: "auth.oauth_poll", params: ["sessionId": sessionId])
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        return .success(Self.parseOAuthSession(Self.payload(res), fallbackProvider: ""))
+    }
+
+    func cancelOAuth(sessionId: String) async {
+        _ = await callRaw(method: "auth.oauth_cancel", params: ["sessionId": sessionId])
+    }
+
+    func saveOAuthClient(provider: String, clientId: String, clientSecret: String, redirectUri: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "auth.client_set", params: [
+            "provider": provider,
+            "clientId": clientId,
+            "clientSecret": clientSecret,
+            "redirectUri": redirectUri
+        ])
+        return Self.voidResult(res)
+    }
+
+    // MARK: Chat & Sessions
+
+    func listSessions() async -> [HarnessSessionSummary] {
+        let res = await callRaw(method: "sessions.list")
+        let data = Self.payload(res)
+        let items = (data["sessions"] as? [[String: Any]]) ?? []
+        return items.map { item in
+            HarnessSessionSummary(
+                id: Self.str(item, "id"),
+                title: Self.str(item, "title", fallback: "Untitled"),
+                updatedAt: Self.str(item, "updatedAt"),
+                messageCount: Self.int(item, "messageCount")
+            )
+        }
+    }
+
+    func createSession(title: String) async -> HarnessSessionSummary? {
+        let res = await callRaw(method: "sessions.create", params: ["title": title])
+        guard Self.errorMessage(res) == nil else { return nil }
+        let data = Self.payload(res)
+        let id = Self.str(data, "id")
+        guard !id.isEmpty else { return nil }
+        return HarnessSessionSummary(
+            id: id,
+            title: Self.str(data, "title", fallback: title),
+            updatedAt: Self.str(data, "updatedAt"),
+            messageCount: Self.int(data, "messageCount")
+        )
+    }
+
+    func renameSession(sessionId: String, title: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "sessions.rename", params: ["sessionId": sessionId, "title": title])
+        return Self.voidResult(res)
+    }
+
+    func clearSessionContext(sessionId: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "sessions.clear_context", params: ["sessionId": sessionId])
+        return Self.voidResult(res)
+    }
+
+    func deleteSession(sessionId: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "sessions.delete", params: ["sessionId": sessionId])
+        return Self.voidResult(res)
+    }
+
+    func fetchContextBudget(sessionId: String) async -> HarnessContextBudget {
+        let res = await callRaw(method: "chat.context_budget", params: ["sessionId": sessionId])
+        let data = Self.payload(res)
+        return HarnessContextBudget(
+            sessionId: sessionId,
+            usedTokens: Self.int(data, "usedTokens"),
+            maxTokens: Self.int(data, "maxTokens", fallback: 128_000),
+            percentUsed: (data["percentUsed"] as? Double) ?? 0.0,
+            autoCompactEnabled: (data["autoCompactEnabled"] as? Bool) ?? true,
+            messageCount: Self.int(data, "messageCount")
+        )
+    }
+
+    func compactSession(sessionId: String) async -> Result<String, Error> {
+        let res = await callRaw(method: "chat.compact", params: ["sessionId": sessionId])
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        let data = Self.payload(res)
+        return .success(Self.str(data, "summary", fallback: "Session compacted."))
+    }
+
+    func startChatTurn(
+        sessionId: String,
+        prompt: String,
+        planMode: Bool,
+        thinking: String,
+        attachments: [HarnessChatAttachment]
+    ) async -> Result<String, Error> {
+        let attList: [[String: Any]] = attachments.map {
+            [
+                "name": $0.name,
+                "mimeType": $0.mimeType,
+                "textContent": $0.textContent,
+                "base64Content": $0.base64Content
+            ]
+        }
+        let params: [String: Any] = [
+            "sessionId": sessionId,
+            "prompt": prompt,
+            "planMode": planMode,
+            "thinking": thinking,
+            "attachments": attList
+        ]
+        let raw = await runtime.chatStart(paramsJson: Self.encodeJson(params))
+        let res = Self.decodeJsonObject(raw)
+        if let err = Self.errorMessage(res) {
+            return .failure(HarnessGatewayError.rpcFailed(err))
+        }
+        let data = Self.payload(res)
+        let turnId = Self.str(data, "turnId", fallback: Self.str(res, "turnId"))
+        guard !turnId.isEmpty else {
+            return .failure(HarnessGatewayError.rpcFailed("No turnId returned by harness."))
+        }
+        return .success(turnId)
+    }
+
+    func pollChatTurn(turnId: String, timeoutMs: Int64 = 150) async -> [HarnessChatEvent] {
+        let raw = await runtime.chatPoll(turnId: turnId, timeoutMs: timeoutMs)
+        let res = Self.decodeJsonObject(raw)
+        let data = Self.payload(res)
+        let items = (data["events"] as? [[String: Any]]) ?? (res["events"] as? [[String: Any]]) ?? []
+        return items.map { item in
+            HarnessChatEvent(
+                type: Self.str(item, "type"),
+                text: Self.str(item, "text", fallback: Self.str(item, "delta")),
+                callId: Self.str(item, "callId"),
+                toolName: Self.str(item, "toolName", fallback: Self.str(item, "name")),
+                argsJson: Self.str(item, "argsJson", fallback: "{}"),
+                error: Self.str(item, "error"),
+                inputTokens: Self.int(item, "inputTokens"),
+                outputTokens: Self.int(item, "outputTokens")
+            )
+        }
+    }
+
+    func submitChatToolResult(turnId: String, callId: String, resultJson: String, isError: Bool) async {
+        _ = await runtime.chatToolResult(turnId: turnId, callId: callId, resultJson: resultJson, isError: isError)
+    }
+
+    func cancelChatTurn(turnId: String) async {
+        _ = await runtime.chatCancel(turnId: turnId)
+    }
+
+    // MARK: Settings, Permissions, Hooks, Enforcers, Automation
+
+    func fetchSubagentSettings() async -> HarnessSubagentSettings {
+        let data = Self.payload(await callRaw(method: "settings.subagents_get"))
+        return HarnessSubagentSettings(
+            maxConcurrent: Self.int(data, "maxConcurrent", fallback: 4),
+            defaultModel: Self.str(data, "defaultModel"),
+            childProvider: Self.str(data, "childProvider"),
+            childModel: Self.str(data, "childModel"),
+            allowNested: (data["allowNested"] as? Bool) ?? false
+        )
+    }
+
+    func saveSubagentSettings(_ settings: HarnessSubagentSettings) async -> Result<Void, Error> {
+        let res = await callRaw(method: "settings.subagents_set", params: [
+            "maxConcurrent": settings.maxConcurrent,
+            "defaultModel": settings.defaultModel,
+            "childProvider": settings.childProvider,
+            "childModel": settings.childModel,
+            "allowNested": settings.allowNested
+        ])
+        return Self.voidResult(res)
+    }
+
+    func fetchFailoverLadders() async -> HarnessModelFailoverState {
+        let data = Self.payload(await callRaw(method: "settings.failover_get"))
+        return HarnessModelFailoverState(
+            leadLadder: (data["leadLadder"] as? [String]) ?? [],
+            childLadder: (data["childLadder"] as? [String]) ?? []
+        )
+    }
+
+    func saveFailoverLadders(_ state: HarnessModelFailoverState) async -> Result<Void, Error> {
+        let res = await callRaw(method: "settings.failover_set", params: [
+            "leadLadder": state.leadLadder,
+            "childLadder": state.childLadder
+        ])
+        return Self.voidResult(res)
+    }
+
+    func fetchPermissions() async -> HarnessPermissionsState {
+        let data = Self.payload(await callRaw(method: "settings.permissions_get"))
+        let rulesRaw = (data["rules"] as? [[String: Any]]) ?? []
+        let rules = rulesRaw.map {
+            HarnessPermissionRule(
+                tool: Self.str($0, "tool"),
+                decision: Self.str($0, "decision", fallback: "ask"),
+                pattern: Self.str($0, "pattern")
+            )
+        }
+        return HarnessPermissionsState(
+            defaultPolicy: Self.str(data, "defaultPolicy", fallback: "ask"),
+            rules: rules
+        )
+    }
+
+    func savePermissions(_ state: HarnessPermissionsState) async -> Result<Void, Error> {
+        let encodedRules: [[String: Any]] = state.rules.map {
+            ["tool": $0.tool, "decision": $0.decision, "pattern": $0.pattern]
+        }
+        let res = await callRaw(method: "settings.permissions_set", params: [
+            "defaultPolicy": state.defaultPolicy,
+            "rules": encodedRules
+        ])
+        return Self.voidResult(res)
+    }
+
+    func fetchHooks() async -> [HarnessHookRule] {
+        let data = Self.payload(await callRaw(method: "settings.hooks_get"))
+        let items = (data["hooks"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessHookRule(
+                id: Self.str($0, "id", fallback: UUID().uuidString),
+                event: Self.str($0, "event"),
+                command: Self.str($0, "command"),
+                enabled: ($0["enabled"] as? Bool) ?? true
+            )
+        }
+    }
+
+    func saveHook(event: String, command: String, enabled: Bool) async -> Result<Void, Error> {
+        let res = await callRaw(method: "settings.hooks_mutate", params: [
+            "action": "add",
+            "event": event,
+            "command": command,
+            "enabled": enabled
+        ])
+        return Self.voidResult(res)
+    }
+
+    func deleteHook(id: String) async -> Result<Void, Error> {
+        let res = await callRaw(method: "settings.hooks_mutate", params: ["action": "remove", "id": id])
+        return Self.voidResult(res)
+    }
+
+    func fetchEnforcers() async -> HarnessEnforcerState {
+        let data = Self.payload(await callRaw(method: "settings.enforcers_get"))
+        return HarnessEnforcerState(
+            processEnforcementEnabled: (data["processEnforcementEnabled"] as? Bool) ?? false,
+            buildEnforcementEnabled: (data["buildEnforcementEnabled"] as? Bool) ?? false,
+            judgeEnforcementEnabled: (data["judgeEnforcementEnabled"] as? Bool) ?? false,
+            summary: Self.str(data, "summary")
+        )
+    }
+
+    func saveEnforcers(_ state: HarnessEnforcerState) async -> Result<Void, Error> {
+        let res = await callRaw(method: "settings.enforcers_set", params: [
+            "processEnforcementEnabled": state.processEnforcementEnabled,
+            "buildEnforcementEnabled": state.buildEnforcementEnabled,
+            "judgeEnforcementEnabled": state.judgeEnforcementEnabled
+        ])
+        return Self.voidResult(res)
+    }
+
+    func fetchSessionSettings(sessionId: String) async -> HarnessSessionSettings {
+        let data = Self.payload(await callRaw(method: "sessions.state_get", params: ["sessionId": sessionId]))
+        return HarnessSessionSettings(
+            mode: Self.str(data, "mode", fallback: "normal"),
+            autoCompactEnabled: (data["autoCompactEnabled"] as? Bool) ?? true,
+            autoCompactThresholdPct: Self.int(data, "autoCompactThresholdPct", fallback: 80),
+            planMode: (data["planMode"] as? Bool) ?? false,
+            thinking: Self.str(data, "thinking", fallback: "off")
+        )
+    }
+
+    func saveSessionSettings(sessionId: String, settings: HarnessSessionSettings) async -> Result<Void, Error> {
+        let res = await callRaw(method: "sessions.state_set", params: [
+            "sessionId": sessionId,
+            "mode": settings.mode,
+            "autoCompactEnabled": settings.autoCompactEnabled,
+            "autoCompactThresholdPct": settings.autoCompactThresholdPct,
+            "planMode": settings.planMode,
+            "thinking": settings.thinking
+        ])
+        return Self.voidResult(res)
+    }
+
+    func fetchReminders() async -> [HarnessReminder] {
+        let data = Self.payload(await callRaw(method: "reminders.list"))
+        let items = (data["reminders"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessReminder(
+                id: Self.str($0, "id", fallback: UUID().uuidString),
+                text: Self.str($0, "text"),
+                enabled: ($0["enabled"] as? Bool) ?? true
+            )
+        }
+    }
+
+    func addReminder(text: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "reminders.add", params: ["text": text]))
+    }
+
+    func deleteReminder(id: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "reminders.remove", params: ["id": id]))
+    }
+
+    func fetchScheduledLoops() async -> [HarnessScheduledLoop] {
+        let data = Self.payload(await callRaw(method: "loops.list"))
+        let items = (data["loops"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessScheduledLoop(
+                id: Self.str($0, "id"),
+                name: Self.str($0, "name"),
+                schedule: Self.str($0, "schedule"),
+                prompt: Self.str($0, "prompt"),
+                paused: ($0["paused"] as? Bool) ?? false
+            )
+        }
+    }
+
+    func createScheduledLoop(name: String, schedule: String, prompt: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "loops.add", params: [
+            "name": name,
+            "schedule": schedule,
+            "prompt": prompt
+        ]))
+    }
+
+    func toggleScheduledLoop(id: String, paused: Bool) async -> Result<Void, Error> {
+        let method = paused ? "loops.pause" : "loops.resume"
+        return Self.voidResult(await callRaw(method: method, params: ["id": id]))
+    }
+
+    func deleteScheduledLoop(id: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "loops.remove", params: ["id": id]))
+    }
+
+    func fetchQueuedMessages(sessionId: String) async -> [HarnessQueuedMessage] {
+        let data = Self.payload(await callRaw(method: "queue.list", params: ["sessionId": sessionId]))
+        let items = (data["messages"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessQueuedMessage(
+                id: Self.str($0, "id", fallback: UUID().uuidString),
+                text: Self.str($0, "text"),
+                createdAt: Self.str($0, "createdAt")
+            )
+        }
+    }
+
+    func enqueueMessage(sessionId: String, text: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "queue.add", params: [
+            "sessionId": sessionId,
+            "text": text
+        ]))
+    }
+
+    func clearQueuedMessages(sessionId: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "queue.clear", params: ["sessionId": sessionId]))
+    }
+
+    func fetchSkills() async -> [HarnessSkill] {
+        let data = Self.payload(await callRaw(method: "skills.list"))
+        let items = (data["skills"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessSkill(
+                name: Self.str($0, "name"),
+                description: Self.str($0, "description"),
+                source: Self.str($0, "source")
+            )
+        }
+    }
+
+    func fetchRoles() async -> [HarnessRole] {
+        let data = Self.payload(await callRaw(method: "roles.list"))
+        let items = (data["roles"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessRole(
+                name: Self.str($0, "name"),
+                description: Self.str($0, "description"),
+                systemPrompt: Self.str($0, "systemPrompt"),
+                model: Self.str($0, "model")
+            )
+        }
+    }
+
+    func saveRole(_ role: HarnessRole) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "roles.save", params: [
+            "name": role.name,
+            "description": role.description,
+            "systemPrompt": role.systemPrompt,
+            "model": role.model
+        ]))
+    }
+
+    func deleteRole(name: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "roles.delete", params: ["name": name]))
+    }
+
+    // MARK: Sources & Blobs
+
+    func fetchSources() async -> [HarnessSource] {
+        let data = Self.payload(await callRaw(method: "sources.execute", params: ["action": "list"]))
+        let items = (data["sources"] as? [[String: Any]]) ?? []
+        return items.map { Self.parseSource($0) }
+    }
+
+    func addSource(name: String, kind: String, pathOrUrl: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "sources.execute", params: [
+            "action": "add",
+            "name": name,
+            "kind": kind,
+            "path": pathOrUrl
+        ]))
+    }
+
+    func removeSource(id: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "sources.execute", params: ["action": "remove", "id": id]))
+    }
+
+    func syncSource(id: String) async -> Result<String, Error> {
+        let res = await callRaw(method: "sources.execute", params: ["action": "sync", "id": id])
+        return Self.messageResult(res, fallback: "Source synced.")
+    }
+
+    func discoverSources() async -> [HarnessSource] {
+        let data = Self.payload(await callRaw(method: "sources.execute", params: ["action": "discover"]))
+        let items = (data["sources"] as? [[String: Any]]) ?? []
+        return items.map { Self.parseSource($0) }
+    }
+
+    func autoAttachSources() async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "sources.execute", params: ["action": "auto_attach"]), fallback: "Auto-attach complete.")
+    }
+
+    func testSource(id: String) async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "sources.execute", params: ["action": "test", "id": id]), fallback: "Source reachable.")
+    }
+
+    func browseSource(id: String, path: String) async -> [String] {
+        let data = Self.payload(await callRaw(method: "sources.execute", params: ["action": "browse", "id": id, "path": path]))
+        return (data["entries"] as? [String]) ?? []
+    }
+
+    func pushSource(id: String) async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "sources.execute", params: ["action": "push", "id": id]), fallback: "Pushed.")
+    }
+
+    func fetchBlobBackends() async -> [HarnessBlobBackend] {
+        let data = Self.payload(await callRaw(method: "blob.list"))
+        let items = (data["stores"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessBlobBackend(
+                name: Self.str($0, "name"),
+                provider: Self.str($0, "provider"),
+                localPath: Self.str($0, "localPath"),
+                status: Self.str($0, "status", fallback: "ready")
+            )
+        }
+    }
+
+    func testBlobBackend(name: String) async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "blob.test", params: ["name": name]), fallback: "Blob backend OK.")
+    }
+
+    // MARK: Peers & Host Control
+
+    func fetchPeers() async -> [HarnessPeer] {
+        let data = Self.payload(await callRaw(method: "peer.execute", params: ["action": "list"]))
+        let items = (data["peers"] as? [[String: Any]]) ?? []
+        return items.map { Self.parsePeer($0) }
+    }
+
+    func addPeer(name: String, host: String, port: Int) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "peer.execute", params: [
+            "action": "add",
+            "name": name,
+            "host": host,
+            "port": port
+        ]))
+    }
+
+    func removePeer(name: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "peer.execute", params: ["action": "remove", "name": name]))
+    }
+
+    func testPeer(name: String) async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "peer.execute", params: ["action": "test", "name": name]), fallback: "Peer reachable.")
+    }
+
+    func discoverPeers() async -> [HarnessPeer] {
+        let data = Self.payload(await callRaw(method: "peer.execute", params: ["action": "discover"]))
+        let items = (data["peers"] as? [[String: Any]]) ?? []
+        return items.map { Self.parsePeer($0) }
+    }
+
+    func fetchPeerStatus() async -> String {
+        let data = Self.payload(await callRaw(method: "peer.execute", params: ["action": "status"]))
+        return Self.str(data, "status", fallback: Self.str(data, "summary", fallback: "Idle"))
+    }
+
+    func fetchPeerArtifacts(peerName: String) async -> [HarnessPeerArtifact] {
+        let data = Self.payload(await callRaw(method: "peer.execute", params: ["action": "artifacts", "peer": peerName]))
+        let items = (data["artifacts"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessPeerArtifact(
+                path: Self.str($0, "path"),
+                sizeBytes: Self.int64($0, "sizeBytes"),
+                sha256: Self.str($0, "sha256")
+            )
+        }
+    }
+
+    func fetchPeerLogs(peerName: String, tail: Int) async -> String {
+        let data = Self.payload(await callRaw(method: "peer.execute", params: ["action": "logs", "peer": peerName, "tail": tail]))
+        return Self.str(data, "content", fallback: Self.str(data, "logs"))
+    }
+
+    func fetchPeerAgents(peerName: String) async -> [HarnessPeerAgent] {
+        let data = Self.payload(await callRaw(method: "peer.execute", params: ["action": "agents", "peer": peerName]))
+        let items = (data["agents"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessPeerAgent(
+                id: Self.str($0, "id", fallback: Self.str($0, "name")),
+                name: Self.str($0, "name"),
+                status: Self.str($0, "status"),
+                model: Self.str($0, "model")
+            )
+        }
+    }
+
+    func fetchPeerInbox(peerName: String) async -> [HarnessPeerInboxItem] {
+        let data = Self.payload(await callRaw(method: "peer.execute", params: ["action": "inbox", "peer": peerName]))
+        let items = (data["messages"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessPeerInboxItem(
+                id: Self.str($0, "id", fallback: UUID().uuidString),
+                from: Self.str($0, "from"),
+                body: Self.str($0, "body"),
+                timestamp: Self.str($0, "timestamp")
+            )
+        }
+    }
+
+    func fetchHostProcesses(peerName: String) async -> Result<[HarnessHostProcess], Error> {
+        let res = await callRaw(method: "peer.execute", params: ["action": "host_processes", "peer": peerName, "subAction": "list"])
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        let data = Self.payload(res)
+        let items = (data["processes"] as? [[String: Any]]) ?? []
+        return .success(items.map {
+            HarnessHostProcess(
+                id: Self.str($0, "id"),
+                command: Self.str($0, "command"),
+                status: Self.str($0, "status"),
+                pid: Self.int($0, "pid"),
+                exitCode: $0["exitCode"] as? Int
+            )
+        })
+    }
+
+    func controlHostProcess(peerName: String, action: String, processId: String?, command: String?) async -> Result<String, Error> {
+        var params: [String: Any] = ["action": "host_processes", "peer": peerName, "subAction": action]
+        if let processId { params["processId"] = processId }
+        if let command { params["command"] = command }
+        return Self.messageResult(await callRaw(method: "peer.execute", params: params), fallback: "OK")
+    }
+
+    func fetchHostEnforcers(peerName: String) async -> Result<[HarnessHostEnforcer], Error> {
+        let res = await callRaw(method: "peer.execute", params: ["action": "host_enforcers", "peer": peerName, "subAction": "list"])
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        let data = Self.payload(res)
+        let items = (data["enforcers"] as? [[String: Any]]) ?? []
+        return .success(items.map {
+            HarnessHostEnforcer(
+                name: Self.str($0, "name"),
+                enabled: ($0["enabled"] as? Bool) ?? false,
+                status: Self.str($0, "status")
+            )
+        })
+    }
+
+    func setHostEnforcer(peerName: String, name: String, enabled: Bool) async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "peer.execute", params: [
+            "action": "host_enforcers",
+            "peer": peerName,
+            "subAction": "set",
+            "name": name,
+            "enabled": enabled
+        ]), fallback: "Updated")
+    }
+
+    func fetchHostTerminals(peerName: String) async -> Result<[HarnessHostTerminal], Error> {
+        let res = await callRaw(method: "peer.execute", params: ["action": "host_terminal", "peer": peerName, "subAction": "list"])
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        let data = Self.payload(res)
+        let items = (data["terminals"] as? [[String: Any]]) ?? []
+        return .success(items.map {
+            HarnessHostTerminal(
+                id: Self.str($0, "id"),
+                title: Self.str($0, "title", fallback: Self.str($0, "id")),
+                status: Self.str($0, "status"),
+                outputTail: Self.str($0, "outputTail", fallback: Self.str($0, "output"))
+            )
+        })
+    }
+
+    func hostTerminalAction(peerName: String, action: String, terminalId: String?, input: String?) async -> Result<String, Error> {
+        var params: [String: Any] = ["action": "host_terminal", "peer": peerName, "subAction": action]
+        if let terminalId { params["terminalId"] = terminalId }
+        if let input { params["input"] = input }
+        return Self.messageResult(await callRaw(method: "peer.execute", params: params), fallback: "")
+    }
+
+    func fetchHostCompanions(peerName: String) async -> Result<[HarnessHostCompanion], Error> {
+        let res = await callRaw(method: "peer.execute", params: ["action": "host_companions", "peer": peerName, "subAction": "list"])
+        if let err = Self.errorMessage(res) { return .failure(HarnessGatewayError.rpcFailed(err)) }
+        let data = Self.payload(res)
+        let items = (data["companions"] as? [[String: Any]]) ?? []
+        return .success(items.map {
+            HarnessHostCompanion(
+                name: Self.str($0, "name"),
+                port: Self.int($0, "port"),
+                running: ($0["running"] as? Bool) ?? false,
+                url: Self.str($0, "url")
+            )
+        })
+    }
+
+    func controlHostCompanion(peerName: String, name: String, action: String) async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "peer.execute", params: [
+            "action": "host_companions",
+            "peer": peerName,
+            "name": name,
+            "subAction": action
+        ]), fallback: "OK")
+    }
+
+    // MARK: Tasks, Subagents, Logs
+
+    func fetchTodos(sessionId: String) async -> [HarnessTodoItem] {
+        let data = Self.payload(await callRaw(method: "tasks.todos", params: ["sessionId": sessionId]))
+        let items = (data["todos"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessTodoItem(
+                id: Self.str($0, "id", fallback: UUID().uuidString),
+                title: Self.str($0, "title", fallback: Self.str($0, "content")),
+                status: Self.str($0, "status", fallback: "pending"),
+                priority: Self.str($0, "priority", fallback: "medium")
+            )
+        }
+    }
+
+    func addTodo(sessionId: String, title: String, priority: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "tasks.todos", params: [
+            "sessionId": sessionId,
+            "action": "add",
+            "title": title,
+            "priority": priority
+        ]))
+    }
+
+    func updateTodoStatus(sessionId: String, id: String, status: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "tasks.todos", params: [
+            "sessionId": sessionId,
+            "action": "update",
+            "id": id,
+            "status": status
+        ]))
+    }
+
+    func fetchProgressReports(source: String) async -> [HarnessProgressReport] {
+        let data = Self.payload(await callRaw(method: "tasks.progress", params: ["source": source]))
+        let items = (data["reports"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessProgressReport(
+                id: Self.str($0, "id", fallback: UUID().uuidString),
+                title: Self.str($0, "title", fallback: "Report"),
+                agent: Self.str($0, "agent"),
+                source: Self.str($0, "source", fallback: source),
+                summary: Self.str($0, "summary"),
+                timestamp: Self.str($0, "timestamp")
+            )
+        }
+    }
+
+    func fetchTimeline(sessionId: String) async -> [HarnessTimelineItem] {
+        let data = Self.payload(await callRaw(method: "tasks.timeline", params: ["sessionId": sessionId]))
+        let items = (data["items"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessTimelineItem(
+                id: Self.str($0, "id", fallback: UUID().uuidString),
+                kind: Self.str($0, "kind"),
+                label: Self.str($0, "label"),
+                detail: Self.str($0, "detail"),
+                timestamp: Self.str($0, "timestamp")
+            )
+        }
+    }
+
+    func fetchDurableSubagents() async -> [HarnessSubagentRun] {
+        let data = Self.payload(await callRaw(method: "subagents.manage", params: ["action": "saved"]))
+        let items = (data["subagents"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessSubagentRun(
+                id: Self.str($0, "id"),
+                role: Self.str($0, "role"),
+                status: Self.str($0, "status"),
+                model: Self.str($0, "model"),
+                summary: Self.str($0, "summary")
+            )
+        }
+    }
+
+    func fetchLogSources() async -> [HarnessLogSource] {
+        let data = Self.payload(await callRaw(method: "logs.list"))
+        let items = (data["logs"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessLogSource(
+                name: Self.str($0, "name"),
+                path: Self.str($0, "path"),
+                sizeBytes: Self.int64($0, "sizeBytes")
+            )
+        }
+    }
+
+    func fetchLogContent(name: String, tail: Int) async -> String {
+        let data = Self.payload(await callRaw(method: "logs.read", params: ["logId": name, "tail": tail]))
+        return Self.str(data, "content")
+    }
+
+    // MARK: Insights
+
+    func fetchInsights() async -> HarnessInsightsState {
+        let data = Self.payload(await callRaw(method: "insights.query"))
+        return HarnessInsightsState(
+            summaryText: Self.str(data, "summary", fallback: "No insights collected yet."),
+            toolCallsTotal: Self.int(data, "toolCallsTotal"),
+            milestonesCompleted: Self.int(data, "milestonesCompleted"),
+            estimatedCostUsd: (data["estimatedCostUsd"] as? Double) ?? 0.0,
+            vendorUsageText: Self.str(data, "vendorUsage"),
+            topics: (data["topics"] as? [String]) ?? ["overview", "tools", "milestones", "disk", "cost"]
+        )
+    }
+
+    func fetchSessionInsights(sessionId: String) async -> HarnessSessionInsights {
+        let data = Self.payload(await callRaw(method: "metrics.summary", params: ["sessionId": sessionId]))
+        return HarnessSessionInsights(
+            sessionId: sessionId,
+            inputTokens: Self.int(data, "inputTokens"),
+            outputTokens: Self.int(data, "outputTokens"),
+            totalTokens: Self.int(data, "totalTokens"),
+            estimatedCostUsd: (data["estimatedCostUsd"] as? Double) ?? 0.0,
+            turns: Self.int(data, "turns"),
+            model: Self.str(data, "model")
+        )
+    }
+
+    func fetchDashboardTopic(topic: String) async -> String {
+        let data = Self.payload(await callRaw(method: "insights.dashboard", params: ["topic": topic]))
+        return Self.str(data, "report", fallback: Self.str(data, "output"))
+    }
+
+    // MARK: Integrations & Channels
+
+    func fetchIntegrations() async -> [HarnessIntegrationItem] {
+        let data = Self.payload(await callRaw(method: "integrations.status"))
+        let items = (data["integrations"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessIntegrationItem(
+                name: Self.str($0, "name"),
+                displayName: Self.str($0, "displayName", fallback: Self.str($0, "name")),
+                connected: ($0["connected"] as? Bool) ?? false,
+                status: Self.str($0, "status"),
+                account: Self.str($0, "account")
+            )
+        }
+    }
+
+    func connectIntegration(name: String, secret: String) async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "integrations.execute", params: [
+            "action": "connect",
+            "name": name,
+            "token": secret
+        ]), fallback: "Connected.")
+    }
+
+    func disconnectIntegration(name: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "integrations.execute", params: ["action": "disconnect", "name": name]))
+    }
+
+    func testIntegration(name: String) async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "integrations.execute", params: ["action": "test", "name": name]), fallback: "Integration OK.")
+    }
+
+    func fetchChannels() async -> [HarnessChannelConnection] {
+        let data = Self.payload(await callRaw(method: "channels.list"))
+        let items = (data["channels"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessChannelConnection(
+                id: Self.str($0, "id"),
+                kind: Self.str($0, "kind"),
+                name: Self.str($0, "name"),
+                status: Self.str($0, "status", fallback: "local"),
+                mode: Self.str($0, "mode", fallback: "offline")
+            )
+        }
+    }
+
+    func connectChannel(kind: String, name: String, endpoint: String, token: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "channels.save", params: [
+            "kind": kind,
+            "name": name,
+            "endpoint": endpoint,
+            "token": token
+        ]))
+    }
+
+    func disconnectChannel(id: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "channels.delete", params: ["id": id]))
+    }
+
+    func testChannel(id: String) async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "channels.test", params: ["id": id]), fallback: "Channel OK.")
+    }
+
+    func fetchChannelMessages(id: String) async -> [HarnessChannelMessage] {
+        let data = Self.payload(await callRaw(method: "channels.list", params: ["id": id, "includeMessages": true]))
+        let items = (data["messages"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessChannelMessage(
+                id: Self.str($0, "id", fallback: UUID().uuidString),
+                sender: Self.str($0, "sender"),
+                body: Self.str($0, "body"),
+                timestamp: Self.str($0, "timestamp")
+            )
+        }
+    }
+
+    func sendChannelMessage(id: String, body: String) async -> Result<Void, Error> {
+        return Self.voidResult(await callRaw(method: "channels.deliver", params: ["id": id, "body": body]))
+    }
+
+    // MARK: Storage
+
+    func fetchStorageSummary() async -> HarnessStorageState {
+        let data = Self.payload(await callRaw(method: "storage.overview"))
+        let rawSub = (data["subsystems"] as? [[String: Any]]) ?? []
+        let subs = rawSub.map {
+            HarnessStorageDiskItem(
+                label: Self.str($0, "label"),
+                path: Self.str($0, "path"),
+                sizeBytes: Self.int64($0, "sizeBytes")
+            )
+        }
+        return HarnessStorageState(
+            totalBytes: Self.int64(data, "totalBytes"),
+            subsystems: subs,
+            gcRetentionDays: Self.int(data, "gcRetentionDays", fallback: 14),
+            logRetentionDays: Self.int(data, "logRetentionDays", fallback: 7)
+        )
+    }
+
+    func browseStorage(path: String) async -> [HarnessStorageBrowseItem] {
+        let data = Self.payload(await callRaw(method: "storage.browse", params: ["path": path]))
+        let items = (data["entries"] as? [[String: Any]]) ?? []
+        return items.map {
+            HarnessStorageBrowseItem(
+                name: Self.str($0, "name"),
+                path: Self.str($0, "path"),
+                isDirectory: ($0["isDirectory"] as? Bool) ?? false,
+                sizeBytes: Self.int64($0, "sizeBytes")
+            )
+        }
+    }
+
+    func runStorageGc(dryRun: Bool) async -> HarnessStorageGcSummary {
+        let data = Self.payload(await callRaw(method: "storage.gc", params: ["dryRun": dryRun]))
+        return HarnessStorageGcSummary(
+            dryRun: dryRun,
+            reclaimedBytes: Self.int64(data, "reclaimedBytes"),
+            itemsAffected: Self.int(data, "itemsAffected"),
+            report: Self.str(data, "report", fallback: "GC finished.")
+        )
+    }
+
+    func clearStorageCaches() async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "storage.caches_clear"), fallback: "Caches cleared.")
+    }
+
+    func clearStorageTmp() async -> Result<String, Error> {
+        return Self.messageResult(await callRaw(method: "storage.tmp_clear"), fallback: "Temp files cleared.")
+    }
+
+    func saveStorageConfig(gcRetentionDays: Int, logRetentionDays: Int) async -> Result<Void, Error> {
+        let gcRes = await callRaw(method: "storage.config_set", params: ["gcRetentionDays": gcRetentionDays])
+        if case .failure(let err) = Self.voidResult(gcRes) { return .failure(err) }
+        return Self.voidResult(await callRaw(method: "storage.log_retention_set", params: ["logRetentionDays": logRetentionDays]))
+    }
+
+    // MARK: JSON Helpers
+
+    static func encodeJson(_ object: [String: Any]) -> String {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+
+    static func decodeJsonObject(_ json: String) -> [String: Any] {
+        guard let data = json.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ["ok": false, "error": "Invalid JSON returned from harness"]
+        }
+        return parsed
+    }
+
+    private static func payload(_ root: [String: Any]) -> [String: Any] {
+        if let data = root["data"] as? [String: Any] { return data }
+        return root
+    }
+
+    private static func errorMessage(_ root: [String: Any]) -> String? {
+        if let ok = root["ok"] as? Bool, !ok {
+            return (root["error"] as? String) ?? "Harness request failed."
+        }
+        if let err = root["error"] as? String, !err.isEmpty {
+            return err
+        }
+        return nil
+    }
+
+    private static func voidResult(_ root: [String: Any]) -> Result<Void, Error> {
+        if let err = errorMessage(root) {
+            return .failure(HarnessGatewayError.rpcFailed(err))
+        }
+        return .success(())
+    }
+
+    private static func messageResult(_ root: [String: Any], fallback: String) -> Result<String, Error> {
+        if let err = errorMessage(root) {
+            return .failure(HarnessGatewayError.rpcFailed(err))
+        }
+        let data = payload(root)
+        let msg = str(data, "message", fallback: str(data, "output", fallback: fallback))
+        return .success(msg)
+    }
+
+    private static func str(_ dict: [String: Any], _ key: String, fallback: String = "") -> String {
+        if let v = dict[key] as? String { return v }
+        if let n = dict[key] as? NSNumber { return n.stringValue }
+        return fallback
+    }
+
+    private static func int(_ dict: [String: Any], _ key: String, fallback: Int = 0) -> Int {
+        if let v = dict[key] as? Int { return v }
+        if let n = dict[key] as? NSNumber { return n.intValue }
+        return fallback
+    }
+
+    private static func int64(_ dict: [String: Any], _ key: String, fallback: Int64 = 0) -> Int64 {
+        if let v = dict[key] as? Int64 { return v }
+        if let v = dict[key] as? Int { return Int64(v) }
+        if let n = dict[key] as? NSNumber { return n.int64Value }
+        return fallback
+    }
+
+    private static func parseOAuthSession(_ data: [String: Any], fallbackProvider: String) -> HarnessOAuthSession {
+        HarnessOAuthSession(
+            sessionId: str(data, "sessionId"),
+            provider: str(data, "provider", fallback: fallbackProvider),
+            status: str(data, "status", fallback: "pending"),
+            verificationUri: str(data, "verificationUri"),
+            userCode: str(data, "userCode"),
+            authorizeUrl: str(data, "authorizeUrl"),
+            message: str(data, "message")
+        )
+    }
+
+    private static func parseSource(_ item: [String: Any]) -> HarnessSource {
+        HarnessSource(
+            id: str(item, "id", fallback: str(item, "name")),
+            name: str(item, "name"),
+            kind: str(item, "kind", fallback: "local"),
+            pathOrUrl: str(item, "path", fallback: str(item, "url")),
+            status: str(item, "status", fallback: "ready"),
+            lastSynced: str(item, "lastSynced")
+        )
+    }
+
+    private static func parsePeer(_ item: [String: Any]) -> HarnessPeer {
+        HarnessPeer(
+            name: str(item, "name"),
+            host: str(item, "host"),
+            port: int(item, "port", fallback: 8742),
+            status: str(item, "status", fallback: "configured"),
+            allowHostControl: (item["allowHostControl"] as? Bool) ?? false
+        )
+    }
+}

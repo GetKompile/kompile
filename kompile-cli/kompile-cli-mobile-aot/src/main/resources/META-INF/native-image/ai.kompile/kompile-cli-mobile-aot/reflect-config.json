@@ -6,6 +6,31 @@
     "allDeclaredFields": true
   },
   {
+    "name": "ai.kompile.cli.mobile.MobileSettingsBridge",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "ai.kompile.cli.mobile.MobileInsightsBridge",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "ai.kompile.cli.mobile.MobileTasksAndLogsBridge",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "ai.kompile.cli.mobile.MobileIntegrationsAndChannelsBridge",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true
+  },
+  {
+    "name": "ai.kompile.cli.mobile.MobileStorageBridge",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true
+  },
+  {
     "name": "ai.kompile.cli.mobile.MobileOAuthSessionManager",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true
@@ -33,6 +58,18 @@
     "allDeclaredFields": true
   },
   {
+    "name": "ai.kompile.cli.main.chat.config.SubagentConfig",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "ai.kompile.cli.main.chat.config.SubagentHarnessConfig",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
     "name": "ai.kompile.cli.main.chat.enforcer.EnforcerConfig",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true,
@@ -46,6 +83,30 @@
   },
   {
     "name": "ai.kompile.cli.main.chat.ToolCallRecord",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "ai.kompile.cli.main.chat.SessionModelLadder$ModelRung",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "ai.kompile.cli.common.gc.GcConfig",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "ai.kompile.cli.insights.InsightsConfig",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "ai.kompile.cli.insights.InsightReport",
     "allDeclaredConstructors": true,
     "allDeclaredMethods": true,
     "allDeclaredFields": true

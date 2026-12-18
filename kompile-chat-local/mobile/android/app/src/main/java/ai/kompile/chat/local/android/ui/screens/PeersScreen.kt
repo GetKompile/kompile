@@ -240,6 +240,21 @@ fun PeersScreen(
                                     harnessVm.selectRoute("kompile-peer")
                                     onUsePeerModels()
                                 }) { Text("Chat via Peer") }
+                                OutlinedButton(onClick = { harnessVm.runPeerAction("status", mapOf("peer" to peer.name)) }) {
+                                    Text("Status")
+                                }
+                                OutlinedButton(onClick = { harnessVm.runPeerAction("artifacts", mapOf("peer" to peer.name)) }) {
+                                    Text("Artifacts")
+                                }
+                                OutlinedButton(onClick = { harnessVm.runPeerAction("logs", mapOf("peer" to peer.name)) }) {
+                                    Text("Peer Logs")
+                                }
+                                OutlinedButton(onClick = { harnessVm.runPeerAction("agents", mapOf("peer" to peer.name)) }) {
+                                    Text("Agents")
+                                }
+                                OutlinedButton(onClick = { harnessVm.runPeerAction("inbox") }) {
+                                    Text("Inbox")
+                                }
                                 TextButton(onClick = { harnessVm.removePeer(peer.name) }) {
                                     Text("Remove")
                                 }

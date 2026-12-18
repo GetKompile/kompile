@@ -1,5 +1,6 @@
 package ai.kompile.pipeline.serving;
 
+import ai.kompile.pipeline.serving.protocol.AudioStreamChunk;
 import ai.kompile.pipeline.serving.protocol.PipelineRuntimeProtocol;
 import org.junit.jupiter.api.Test;
 
@@ -60,6 +61,34 @@ class PipelineRuntimeProtocolTest {
         assertEquals(2, decoded.payload().get("currentPage"));
         assertEquals(4, decoded.payload().get("totalPages"));
         assertEquals(128, ((Map<?, ?>) decoded.payload().get("metrics")).get("generatedTokens"));
+    }
+
+    @Test
+    void streamChunkRoundTripsAudioPcmPayloadWithoutProtocolBump() throws Exception {
+        byte[] pcm = new byte[]{0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+        AudioStreamChunk original = new AudioStreamChunk(
+                0, 3, false, 24_000, 1, "pcm_s16le", "audio/pcm",
+                3, 0.125d, pcm, "af_heart*0.6+af_bella*0.4", "kokoro_tts", Map.of());
+
+        PipelineRuntimeProtocol.Message decoded = PipelineRuntimeProtocol.decode(
+                PipelineRuntimeProtocol.encode(PipelineRuntimeProtocol.message(
+                        PipelineRuntimeProtocol.STREAM_CHUNK, "req-audio-1", "kokoro-stream",
+                        original.toProtocolPayload())));
+
+        assertEquals(PipelineRuntimeProtocol.VERSION, decoded.version());
+        assertEquals(PipelineRuntimeProtocol.STREAM_CHUNK, decoded.type());
+        assertTrue(AudioStreamChunk.isAudioChunk(decoded));
+        AudioStreamChunk parsed = AudioStreamChunk.fromMessage(decoded);
+        assertEquals(0, parsed.chunkIndex());
+        assertEquals(3, parsed.totalChunks());
+        assertFalse(parsed.finalChunk());
+        assertEquals(24_000, parsed.sampleRateHz());
+        assertEquals(1, parsed.channels());
+        assertEquals("pcm_s16le", parsed.sampleFormat());
+        assertEquals("audio/pcm", parsed.mediaType());
+        assertEquals("af_heart*0.6+af_bella*0.4", parsed.voice());
+        assertEquals("kokoro_tts", parsed.backend());
+        assertArrayEquals(pcm, parsed.pcm16Le());
     }
 
     @Test

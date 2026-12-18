@@ -109,6 +109,10 @@ public class DynamicToolManager {
                 Set.of("crawl_discover", "model_runtime", "pipeline", "crawl_documents", "crawl_source",
                         "crawl_control", "crawl_result", "knowledge_status", "insights")));
 
+        GROUPS.put("models", new ToolGroup("models",
+                "Local model library, runtime conversion/optimization, and model adaptation/evaluation workflows (finetune, abliterate, align, distill, PEFT, optimize, pretrain, evaluate)",
+                Set.of("model_library", "model_workflow", "model_runtime", "pipeline")));
+
         GROUPS.put("graph_query", new ToolGroup("graph_query",
                 "Search and reason over the knowledge graph without mutating it",
                 Set.of("knowledge_graph", "graph_search", "graph_reason", "graph_reasoning_query",
@@ -126,8 +130,8 @@ public class DynamicToolManager {
                         "graph_import", "graph_export", "graph_extraction")));
 
         GROUPS.put("evaluation", new ToolGroup("evaluation",
-                "Test milestones and their trends, performance harnesses, and agent evaluation",
-                Set.of("test_milestone", "insights", "performance_harness", "eval")));
+                "Test milestones and their trends, performance harnesses, agent evaluation, and built-in benchmark suites",
+                Set.of("test_milestone", "insights", "performance_harness", "eval", "builtin_eval")));
 
         GROUPS.put("other", new ToolGroup("other",
                 "Everything else: garbage collection of Kompile home stores (gc) and miscellany",
@@ -142,6 +146,9 @@ public class DynamicToolManager {
 
     /** Currently activated groups (per session). */
     private final Set<String> activatedGroups = ConcurrentHashMap.newKeySet();
+
+    /** Explicitly activated individual tools (e.g. session-scoped ACP mcpServers tools). */
+    private final Set<String> activatedTools = ConcurrentHashMap.newKeySet();
 
     /** All registered tools (full set). */
     private final Map<String, ToolInfo> allTools = new LinkedHashMap<>();
@@ -181,6 +188,14 @@ public class DynamicToolManager {
     /** Remove a tool from the live catalog. */
     public void unregister(String id) {
         allTools.remove(id);
+        activatedTools.remove(id);
+    }
+
+    /** Explicitly activate a single registered tool so it appears in the active tool surface immediately. */
+    public void activateTool(String id) {
+        if (id != null && !id.isBlank()) {
+            activatedTools.add(id);
+        }
     }
 
     /**
@@ -222,6 +237,13 @@ public class DynamicToolManager {
 
         if (activatedGroups.contains("other")) {
             active.addAll(ungroupedToolIds());
+        }
+
+        if (!activatedTools.isEmpty()) {
+            activatedTools.stream()
+                    .filter(allTools::containsKey)
+                    .sorted()
+                    .forEach(active::add);
         }
 
         return active;

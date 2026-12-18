@@ -369,6 +369,20 @@ export interface LocalModelRuntimeOverrides {
   maxPrefillLength?: number | null;
   maxKvCacheLength?: number | null;
   prefillChunkSize?: number | null;
+  maxStreams?: number | null;
+  pagedKvBlockSize?: number | null;
+  failClosedMemoryAdmission?: boolean | null;
+  decodePipelineDepth?: number | null;
+  pagedKvAttention?: boolean | null;
+  maxQueueDepth?: number | null;
+  enableNgramSpeculation?: boolean | null;
+  enableKvPreemption?: boolean | null;
+  enableKvHostSwap?: boolean | null;
+  enablePersistentPrefixCache?: boolean | null;
+  kvCacheQuantFormat?: string | null;
+  activeKvQuantFormat?: string | null;
+  enableAsyncDetokenization?: boolean | null;
+  enableRuntimeLoraHooks?: boolean | null;
 }
 
 export interface LocalModelRuntimeConfigPayload {
@@ -439,6 +453,12 @@ export interface LocalModelEntry {
   runtimeOverrides?: LocalModelRuntimeOverrides;
   activeDiagnosticsSignature?: string;
   diagnosticsDrift?: boolean;
+  artifactKind?: string;
+  workflowType?: string;
+  baseModelId?: string;
+  deployable?: boolean;
+  createdAt?: string;
+  metrics?: Record<string, any>;
 }
 
 export interface LocalModelsListResponse {
@@ -469,6 +489,78 @@ export interface HuggingFaceSearchResponse {
   models: HuggingFaceModelEntry[];
 }
 
+export interface HuggingFaceModelShard {
+  index: number;
+  total: number;
+  path: string;
+  size: number;
+}
+
+export interface HuggingFaceModelCandidate {
+  candidateId: string;
+  path: string;
+  displayPath?: string;
+  size: number;
+  weightsSize?: number;
+  format: string;
+  quantization: string;
+  shardCount?: number;
+  declaredShardTotal?: number;
+  recommended?: boolean;
+  shards?: HuggingFaceModelShard[];
+  assets?: string[];
+}
+
+export interface HuggingFaceRepoInspectResponse {
+  ok: boolean;
+  reference?: string;
+  repository: string;
+  revision: string;
+  downloads?: number;
+  likes?: number;
+  pipelineTag?: string;
+  gated?: boolean;
+  private?: boolean;
+  cachedLocally?: boolean;
+  companionGgufRepo?: string;
+  candidateCount?: number;
+  candidates: HuggingFaceModelCandidate[];
+}
+
+export interface LocalModelDownloadJob {
+  ok: boolean;
+  jobId: string;
+  repository: string;
+  revision?: string;
+  quantization?: string;
+  status: 'queued' | 'resolving' | 'downloading' | 'completed' | 'failed' | 'cancelled' | string;
+  phase?: string;
+  active: boolean;
+  alreadyRunning?: boolean;
+  fileName?: string;
+  bytesDownloaded?: number;
+  totalBytes?: number;
+  fileBytesDownloaded?: number;
+  fileTotalBytes?: number;
+  fileIndex?: number;
+  totalFiles?: number;
+  percent?: number;
+  bytesPerSecond?: number;
+  message?: string;
+  error?: string;
+  directory?: string;
+  sizeBytes?: number;
+  startedAtMs?: number;
+  updatedAtMs?: number;
+  completedAtMs?: number;
+}
+
+export interface LocalModelDownloadsResponse {
+  ok: boolean;
+  count: number;
+  downloads: LocalModelDownloadJob[];
+}
+
 export interface PeerModelEntry {
   id: string;
   peer: string;
@@ -496,6 +588,26 @@ export interface LocalModelDiagnosticsState {
   javacppLoggerDebug: boolean;
   servingLogLevel?: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | string;
   anyEnabled?: boolean;
+}
+
+export interface LocalModelAdapterDescriptor {
+  adapterId: string;
+  rank: number;
+  alpha: number;
+  hasLmHead?: boolean;
+  hasLogits?: boolean;
+  projectionTargets?: string[];
+}
+
+export interface LocalModelAdaptersResponse {
+  ok: boolean;
+  running: boolean;
+  modelId?: string;
+  baseUrl?: string;
+  count: number;
+  adapters: LocalModelAdapterDescriptor[];
+  message?: string;
+  error?: string;
 }
 
 export interface LocalModelDiagnosticsLogRef {
@@ -728,11 +840,44 @@ export class HarnessSourcesService {
     return this.http.get<HuggingFaceSearchResponse>(`${this.base}/local-models/search`, { params });
   }
 
-  downloadLocalModel(repository: string, revision?: string): Observable<any> {
+  inspectHuggingFaceRepo(repository: string, revision?: string): Observable<HuggingFaceRepoInspectResponse> {
+    let params = new HttpParams().set('repository', repository.trim());
+    if (revision?.trim()) params = params.set('revision', revision.trim());
+    return this.http.get<HuggingFaceRepoInspectResponse>(`${this.base}/local-models/inspect`, { params });
+  }
+
+  downloadLocalModel(repository: string, revision?: string, quant?: string): Observable<any> {
     return this.http.post(`${this.base}/local-models/download`, {
       repository,
-      revision: revision?.trim() || undefined
+      revision: revision?.trim() || undefined,
+      ...(quant?.trim() ? { quant: quant.trim() } : {})
     });
+  }
+
+  startLocalModelDownload(repository: string, revision?: string, quant?: string): Observable<LocalModelDownloadJob> {
+    return this.http.post<LocalModelDownloadJob>(`${this.base}/local-models/downloads`, {
+      repository,
+      revision: revision?.trim() || undefined,
+      ...(quant?.trim() ? { quant: quant.trim() } : {})
+    });
+  }
+
+  listLocalModelDownloads(silent = false): Observable<LocalModelDownloadsResponse> {
+    return this.http.get<LocalModelDownloadsResponse>(
+      `${this.base}/local-models/downloads`,
+      this.opts(silent)
+    );
+  }
+
+  cancelLocalModelDownload(jobId: string): Observable<LocalModelDownloadJob> {
+    return this.http.post<LocalModelDownloadJob>(
+      `${this.base}/local-models/downloads/${encodeURIComponent(jobId)}/cancel`,
+      {}
+    );
+  }
+
+  localModelDownloadStreamUrl(jobId: string): string {
+    return `${this.base}/local-models/downloads/${encodeURIComponent(jobId)}/stream`;
   }
 
   startLocalModel(modelId: string, port?: number, viaStaging = false): Observable<any> {
@@ -754,9 +899,40 @@ export class HarnessSourcesService {
     maxPrefillLength?: string;
     maxKvCacheLength?: string;
     prefillChunkSize?: string;
+    maxStreams?: string;
+    pagedKvBlockSize?: string;
+    failClosedMemoryAdmission?: string;
+    decodePipelineDepth?: string;
+    pagedKvAttention?: string;
+    maxQueueDepth?: string;
+    enableNgramSpeculation?: string;
+    enableKvPreemption?: string;
+    enableKvHostSwap?: string;
+    enablePersistentPrefixCache?: string;
+    kvCacheQuantFormat?: string;
+    activeKvQuantFormat?: string;
+    enableAsyncDetokenization?: string;
+    enableRuntimeLoraHooks?: string;
     reset?: boolean;
   }): Observable<any> {
     return this.http.post(`${this.base}/local-models/config`, body);
+  }
+
+  getLocalModelAdapters(modelId?: string, silent = false): Observable<LocalModelAdaptersResponse> {
+    const q = modelId ? `?modelId=${encodeURIComponent(modelId)}` : '';
+    return this.http.get<LocalModelAdaptersResponse>(
+      `${this.base}/local-models/adapters${q}`,
+      this.opts(silent)
+    );
+  }
+
+  loadLocalModelAdapter(body: { modelId?: string; adapterId: string; path: string }): Observable<any> {
+    return this.http.post(`${this.base}/local-models/adapters`, body);
+  }
+
+  unloadLocalModelAdapter(adapterId: string, modelId?: string): Observable<any> {
+    const q = modelId ? `?modelId=${encodeURIComponent(modelId)}` : '';
+    return this.http.delete(`${this.base}/local-models/adapters/${encodeURIComponent(adapterId)}${q}`);
   }
 
   getLocalModelsDiagnostics(silent = false): Observable<LocalModelDiagnosticsResponse> {

@@ -1,53 +1,65 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Main chat screen.
-///
-/// Features:
-///   - Message bubble list with auto-scroll to bottom.
-///   - Collapsible ToolRoundCard rows for each tool dispatch.
-///   - LOCAL / MODEL REQUIRED route badge in the nav bar.
-///   - Graph-loaded banner showing OVERVIEW summary when a .kgraph is open.
-///   - UIDocumentPicker import for .kgraph and model files (via Settings nav link).
+/// Main chat screen supporting both on-device SDX local inference and the embedded
+/// Kompile Mobile Harness (`kmh_*` C ABI) with full web-harness controls:
+/// slash-command autocomplete, sessions (create/rename/clear-context/delete),
+/// plan mode, thinking level, context budget + manual compaction, attachments,
+/// Session Config & Safety sheet, and Session Insights sheet.
 struct ChatView: View {
 
     @EnvironmentObject var appSettings: AppSettings
     @EnvironmentObject var inferenceRouter: InferenceRouter
     @EnvironmentObject var graphReasoningService: GraphReasoningService
+    @EnvironmentObject var harnessVm: HarnessViewModel
 
-    // MARK: - State
-
+    // MARK: - Local SDX State
     @State private var messages: [ChatMessage] = []
     @State private var toolRoundsByTurn: [UUID: [ToolRound]] = [:]
     @State private var inputText: String = ""
     @State private var isGenerating: Bool = false
     @State private var errorMessage: String? = nil
-
-    // MARK: - ChatEngine (built lazily after router is configured)
-
     @State private var chatEngine: ChatEngine? = nil
 
-    // MARK: - Body
+    // MARK: - Harness Sheets & Pickers
+    @State private var showSessionConfig = false
+    @State private var showSessionsSheet = false
+    @State private var showSessionInsights = false
+    @State private var showAttachmentImporter = false
+
+    private var useHarnessRoute: Bool {
+        !harnessVm.activeConfig.isLocalRoute || inputText.trimmingCharacters(in: .whitespaces).hasPrefix("/")
+    }
+
+    private var slashSuggestions: [HarnessSlashCommand] {
+        harnessVm.matchingSlashCommands(for: inputText)
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Graph banner
+                harnessControlBar
+
                 if graphReasoningService.isLoaded, let overview = graphReasoningService.overviewSummary {
                     graphBannerView(overview: overview)
                 }
 
-                // Error banner
-                if let err = errorMessage {
+                if let err = errorMessage ?? harnessVm.errorBanner {
                     errorBannerView(message: err)
                 }
 
-                // Message list
                 messageListView
+
+                if !harnessVm.pendingAttachments.isEmpty {
+                    attachmentsBar
+                }
+
+                if !slashSuggestions.isEmpty {
+                    slashAutocompleteBar
+                }
 
                 Divider()
 
-                // Input row
                 inputRowView
             }
             .navigationTitle("Kompile Chat")
@@ -62,50 +74,115 @@ struct ChatView: View {
                     } label: {
                         Image(systemName: "trash")
                     }
-                    .disabled(messages.isEmpty || isGenerating)
+                    .disabled((messages.isEmpty && harnessVm.harnessMessages.isEmpty) || isGenerating || harnessVm.isStreamingTurn)
                 }
             }
         }
         .onAppear {
             ensureChatEngine()
         }
+        .sheet(isPresented: $showSessionConfig) {
+            SessionConfigView()
+        }
+        .sheet(isPresented: $showSessionsSheet) {
+            SessionsSheetView()
+        }
+        .sheet(isPresented: $showSessionInsights) {
+            SessionInsightsSheet()
+        }
+        .fileImporter(
+            isPresented: $showAttachmentImporter,
+            allowedContentTypes: [.plainText, .json, .sourceCode, .pdf, .image, .data],
+            allowsMultipleSelection: false
+        ) { result in
+            handleAttachmentImport(result)
+        }
     }
 
-    // MARK: - Sub-views
+    // MARK: - Harness Control Bar
+
+    private var harnessControlBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    showSessionsSheet = true
+                } label: {
+                    Label("Sessions", systemImage: "tray.full")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showSessionConfig = true
+                } label: {
+                    Label("Config & Safety", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    Task { await harnessVm.togglePlanMode() }
+                } label: {
+                    Label(harnessVm.activeConfig.planMode ? "Plan: ON" : "Plan: OFF", systemImage: "list.bullet.clipboard")
+                }
+                .buttonStyle(.bordered)
+                .tint(harnessVm.activeConfig.planMode ? .accentColor : .secondary)
+
+                Button {
+                    Task { await harnessVm.cycleThinkingLevel() }
+                } label: {
+                    Label("Think: \(harnessVm.activeConfig.thinking)", systemImage: "sparkles")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    Task { await harnessVm.compactActiveSession() }
+                } label: {
+                    Label(String(format: "Ctx %.0f%%", harnessVm.contextBudget.percentUsed), systemImage: "arrow.down.right.and.arrow.up.left")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showSessionInsights = true
+                } label: {
+                    Label("Insights", systemImage: "chart.bar")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showAttachmentImporter = true
+                } label: {
+                    Label("Attach", systemImage: "paperclip")
+                }
+                .buttonStyle(.bordered)
+            }
+            .font(.caption)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+        .background(Color(.secondarySystemBackground).opacity(0.6))
+    }
+
+    // MARK: - Message List
+
+    private var totalMessageCount: Int {
+        messages.count + harnessVm.harnessMessages.count
+    }
+
+    private var isAnyTurnActive: Bool {
+        isGenerating || harnessVm.isStreamingTurn
+    }
 
     private var messageListView: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if messages.isEmpty {
-                        emptyStateView
-                    } else {
-                        ForEach(messages) { msg in
-                            if msg.role != .system && msg.role != .toolResult {
-                                messageBubble(msg)
-                                // Show tool rounds after an assistant turn that had them
-                                if msg.role == .assistant,
-                                   let rounds = toolRoundsByTurn[msg.id],
-                                   !rounds.isEmpty {
-                                    ForEach(rounds) { round in
-                                        ToolRoundCard(round: round)
-                                            .padding(.horizontal, 16)
-                                    }
-                                }
-                            }
-                        }
-                        if isGenerating {
-                            typingIndicatorView
-                                .id("typing")
-                        }
-                    }
+                    messageListContent
                 }
                 .padding(.vertical, 12)
             }
-            .onChange(of: messages.count) { _ in
+            .onChange(of: totalMessageCount) { _ in
                 withAnimation { scrollToLast(proxy: proxy) }
             }
-            .onChange(of: isGenerating) { generating in
+            .onChange(of: isAnyTurnActive) { generating in
                 if generating {
                     withAnimation { proxy.scrollTo("typing", anchor: .bottom) }
                 }
@@ -114,9 +191,64 @@ struct ChatView: View {
     }
 
     @ViewBuilder
+    private var messageListContent: some View {
+        if !harnessVm.activeConfig.isLocalRoute {
+            harnessOnlyMessageStack
+        } else if messages.isEmpty && harnessVm.harnessMessages.isEmpty {
+            emptyStateView
+        } else {
+            localAndHarnessMessageStack
+        }
+    }
+
+    @ViewBuilder
+    private var harnessOnlyMessageStack: some View {
+        if harnessVm.harnessMessages.isEmpty {
+            emptyStateView
+        } else {
+            ForEach(harnessVm.harnessMessages) { msg in
+                harnessMessageBubble(msg)
+            }
+            if harnessVm.isStreamingTurn {
+                typingIndicatorView.id("typing")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var localAndHarnessMessageStack: some View {
+        ForEach(messages) { msg in
+            localMessageRow(msg)
+        }
+        ForEach(harnessVm.harnessMessages) { msg in
+            harnessMessageBubble(msg)
+        }
+        if isAnyTurnActive {
+            typingIndicatorView.id("typing")
+        }
+    }
+
+    @ViewBuilder
+    private func localMessageRow(_ msg: ChatMessage) -> some View {
+        if msg.role != .system && msg.role != .tool {
+            messageBubble(msg)
+            if msg.role == .assistant,
+               let rounds = toolRoundsByTurn[msg.id],
+               !rounds.isEmpty {
+                ForEach(rounds) { round in
+                    ToolRoundCard(round: round)
+                        .padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func messageBubble(_ msg: ChatMessage) -> some View {
         let isUser = msg.role == .user
-        HStack {
+        let speakId = "local-\(msg.id.uuidString)"
+        let isSpeaking = harnessVm.speakingMessageId == speakId
+        HStack(alignment: .bottom, spacing: 6) {
             if isUser { Spacer(minLength: 60) }
             Text(msg.content)
                 .padding(.horizontal, 14)
@@ -125,15 +257,132 @@ struct ChatView: View {
                 .foregroundStyle(isUser ? Color.white : Color.primary)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .textSelection(.enabled)
-            if !isUser { Spacer(minLength: 60) }
+            if !isUser && !msg.content.isEmpty {
+                Button {
+                    harnessVm.toggleSpeakMessage(
+                        id: speakId,
+                        text: msg.content,
+                        stagingBaseURL: appSettings.modelStagingBaseUrl
+                    )
+                } label: {
+                    Image(systemName: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                        .font(.subheadline)
+                        .foregroundStyle(isSpeaking ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSpeaking ? "Stop speaking" : "Speak message")
+            }
+            if !isUser { Spacer(minLength: 36) }
         }
         .padding(.horizontal, 16)
+    }
+
+    @ViewBuilder
+    private func harnessMessageBubble(_ msg: HarnessChatTurnMessage) -> some View {
+        let isUser = msg.role == "user"
+        let speakId = "harness-\(msg.id.uuidString)"
+        let isSpeaking = harnessVm.speakingMessageId == speakId
+        HStack(alignment: .bottom, spacing: 6) {
+            if isUser { Spacer(minLength: 60) }
+            VStack(alignment: .leading, spacing: 6) {
+                if !msg.thinking.isEmpty {
+                    Text(msg.thinking)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(6)
+                        .background(Color(.tertiarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                Text(msg.content.isEmpty ? "…" : msg.content)
+                    .textSelection(.enabled)
+                if msg.inputTokens > 0 || msg.outputTokens > 0 {
+                    Text("tokens: \(msg.inputTokens) in / \(msg.outputTokens) out")
+                        .font(.caption2)
+                        .foregroundStyle(isUser ? Color.white.opacity(0.8) : Color.secondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(isUser ? Color.accentColor : Color(.secondarySystemBackground))
+            .foregroundStyle(isUser ? Color.white : Color.primary)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            if !isUser && !msg.content.isEmpty {
+                Button {
+                    harnessVm.toggleSpeakMessage(
+                        id: speakId,
+                        text: msg.content,
+                        stagingBaseURL: appSettings.modelStagingBaseUrl
+                    )
+                } label: {
+                    Image(systemName: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                        .font(.subheadline)
+                        .foregroundStyle(isSpeaking ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSpeaking ? "Stop speaking" : "Speak message")
+            }
+            if !isUser { Spacer(minLength: 36) }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var attachmentsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(harnessVm.pendingAttachments) { att in
+                    HStack(spacing: 4) {
+                        Text(att.name).font(.caption2)
+                        Button {
+                            harnessVm.pendingAttachments.removeAll { $0.id == att.id }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill").font(.caption2)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.15))
+                    .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var slashAutocompleteBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(slashSuggestions.prefix(8)) { cmd in
+                    Button {
+                        let prefix = cmd.name.hasPrefix("/") ? cmd.name : "/\(cmd.name)"
+                        inputText = prefix + " "
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(cmd.name.hasPrefix("/") ? cmd.name : "/\(cmd.name)")
+                                .font(.caption.bold())
+                            if !cmd.description.isEmpty {
+                                Text(cmd.description)
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
     }
 
     private var typingIndicatorView: some View {
         HStack {
             HStack(spacing: 4) {
-                ForEach(0..<3, id: \.self) { i in
+                ForEach(0..<3, id: \.self) { _ in
                     Circle()
                         .fill(Color.secondary)
                         .frame(width: 7, height: 7)
@@ -155,11 +404,12 @@ struct ChatView: View {
             Image(systemName: "brain.head.profile")
                 .font(.system(size: 56))
                 .foregroundStyle(.secondary)
-            Text("Ask about your knowledge graph")
+            Text("Ask about your knowledge graph or run /commands")
                 .font(.title3.weight(.semibold))
-            Text(inferenceRouter.activeRoute == .unavailable
+                .multilineTextAlignment(.center)
+            Text(inferenceRouter.activeRoute == .unavailable && harnessVm.activeConfig.isLocalRoute
                  ? "Import a compatible local model in Settings to get started."
-                 : "Type a message below.")
+                 : "Type a message or /slash command below.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -171,7 +421,7 @@ struct ChatView: View {
 
     private var inputRowView: some View {
         HStack(spacing: 10) {
-            TextField("Message…", text: $inputText, axis: .vertical)
+            TextField("Message or /command…", text: $inputText, axis: .vertical)
                 .lineLimit(1...6)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -179,15 +429,25 @@ struct ChatView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .disabled(isGenerating)
 
-            Button {
-                sendMessage()
-            } label: {
-                Image(systemName: isGenerating ? "stop.circle.fill" : "arrow.up.circle.fill")
-                    .font(.system(size: 30))
-                    .foregroundStyle(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isGenerating
-                                     ? Color.secondary : Color.accentColor)
+            if harnessVm.isStreamingTurn {
+                Button {
+                    Task { await harnessVm.cancelActiveTurn() }
+                } label: {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.red)
+                }
+            } else {
+                Button {
+                    sendMessage()
+                } label: {
+                    Image(systemName: isGenerating ? "stop.circle.fill" : "arrow.up.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isGenerating
+                                         ? Color.secondary : Color.accentColor)
+                }
+                .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isGenerating)
             }
-            .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isGenerating)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -195,6 +455,9 @@ struct ChatView: View {
 
     private var routeBadgeView: some View {
         let (label, color): (String, Color) = {
+            if !harnessVm.activeConfig.isLocalRoute {
+                return (harnessVm.activeConfig.provider.uppercased(), .blue)
+            }
             switch inferenceRouter.activeRoute {
             case .local: return ("LOCAL", .green)
             case .unavailable: return ("MODEL REQUIRED", .red)
@@ -232,7 +495,10 @@ struct ChatView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(3)
             Spacer()
-            Button { errorMessage = nil } label: {
+            Button {
+                errorMessage = nil
+                harnessVm.errorBanner = nil
+            } label: {
                 Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
             }
         }
@@ -245,7 +511,18 @@ struct ChatView: View {
 
     private func sendMessage() {
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isGenerating else { return }
+        guard !trimmed.isEmpty, !isGenerating, !harnessVm.isStreamingTurn else { return }
+
+        if useHarnessRoute {
+            inputText = ""
+            errorMessage = nil
+            Task {
+                await harnessVm.sendHarnessPrompt(trimmed) { tool, argsJson in
+                    await graphReasoningService.dispatch(tool: tool, argsJson: argsJson)
+                }
+            }
+            return
+        }
 
         guard let engine = chatEngine else {
             errorMessage = "Chat engine not ready. Check Settings."
@@ -258,7 +535,6 @@ struct ChatView: View {
         errorMessage = nil
         isGenerating = true
 
-        // Snapshot history excluding the message just added (engine appends it internally)
         let historySnapshot = messages.dropLast().map { $0 }
         let options = GenOptions.from(appSettings)
 
@@ -286,15 +562,38 @@ struct ChatView: View {
         }
     }
 
+    private func handleAttachmentImport(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let url = urls.first else { return }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else { return }
+        let maxBytes = 1024 * 1024
+        let clipped = data.prefix(maxBytes)
+        let textContent = String(data: clipped, encoding: .utf8) ?? ""
+        let b64 = textContent.isEmpty ? clipped.base64EncodedString() : ""
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        let attachment = HarnessChatAttachment(
+            name: url.lastPathComponent,
+            mimeType: mime,
+            textContent: textContent,
+            base64Content: b64,
+            byteCount: clipped.count
+        )
+        harnessVm.pendingAttachments.append(attachment)
+    }
+
     private func clearHistory() {
         messages = []
         toolRoundsByTurn = [:]
+        harnessVm.harnessMessages = []
         errorMessage = nil
     }
 
     private func scrollToLast(proxy: ScrollViewProxy) {
-        if isGenerating {
+        if isGenerating || harnessVm.isStreamingTurn {
             proxy.scrollTo("typing", anchor: .bottom)
+        } else if let lastHarness = harnessVm.harnessMessages.last?.id {
+            proxy.scrollTo(lastHarness, anchor: .bottom)
         } else if let lastId = messages.last?.id {
             proxy.scrollTo(lastId, anchor: .bottom)
         }
@@ -310,9 +609,90 @@ struct ChatView: View {
     }
 }
 
+private struct SessionsSheetView: View {
+    @EnvironmentObject var harnessVm: HarnessViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var newTitle = ""
+    @State private var renameTitle = ""
+    @State private var renameTargetId: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("New Session") {
+                    HStack {
+                        TextField("Session title", text: $newTitle)
+                        Button("Create") {
+                            let t = newTitle.isEmpty ? "Mobile Session" : newTitle
+                            newTitle = ""
+                            Task { await harnessVm.createSession(title: t) }
+                        }
+                    }
+                }
+
+                Section("Sessions") {
+                    ForEach(harnessVm.sessions) { session in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(session.title).font(.headline)
+                                Spacer()
+                                if session.id == harnessVm.activeSessionId {
+                                    Text("Active").font(.caption.bold()).foregroundStyle(.green)
+                                }
+                            }
+                            Text("\(session.messageCount) messages • \(session.updatedAt)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Button("Open") {
+                                    Task {
+                                        await harnessVm.selectSession(session.id)
+                                        dismiss()
+                                    }
+                                }
+                                Button("Rename") {
+                                    renameTargetId = session.id
+                                    renameTitle = session.title
+                                }
+                                Button("Clear Ctx") {
+                                    Task { await harnessVm.clearSessionContext(sessionId: session.id) }
+                                }
+                                Button("Delete", role: .destructive) {
+                                    Task { await harnessVm.deleteSession(sessionId: session.id) }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                if let targetId = renameTargetId {
+                    Section("Rename Session") {
+                        TextField("New title", text: $renameTitle)
+                        Button("Save Name") {
+                            let t = renameTitle
+                            renameTargetId = nil
+                            Task { await harnessVm.renameSession(sessionId: targetId, title: t) }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Chat Sessions")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
 #Preview {
     ChatView()
         .environmentObject(AppSettings())
         .environmentObject(InferenceRouter())
         .environmentObject(GraphReasoningService())
+        .environmentObject(HarnessViewModel())
 }
