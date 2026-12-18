@@ -80,62 +80,91 @@ public class PipelineBatch implements Callable<Integer> {
 
     @Override
     public Integer call() throws Exception {
-        ObjectMapper mapper = JsonUtils.standardMapper();
-        Path projectRoot = KompileHome.resolvedProjectDirectory().toPath().toAbsolutePath().normalize();
-        UnifiedPipelineDefinition definition = resolveDefinition(projectRoot, mapper);
-        List<BatchInputItem> items = BatchJobStore.loadInputItems(inputFile);
-
-        BatchJobStore store = outputDir != null
-                ? new BatchJobStore(outputDir)
-                : BatchJobStore.forProject(projectRoot);
-        BatchPipelineRunner runner = new BatchPipelineRunner(store);
-        BatchPipelineRunner.Options options = new BatchPipelineRunner.Options(
-                batchId,
-                definition.getPipelineId(),
-                definition.getDefinitionVersion(),
-                inputFile.toAbsolutePath().normalize().toString(),
-                chunkSize,
-                !failFast,
-                maxRetries,
-                resume);
-
-        Duration timeout = Duration.ofMinutes(Math.max(1, timeoutMinutes));
-        AtomicBoolean cancelFlag = new AtomicBoolean(false);
-        BatchJobManifest manifest;
-
-        if (PipelineDefinitionValidator.isChatModel(definition)) {
-            manifest = runner.run(items, options, item -> {
-                String text = ChatModelPipelineRunner.executeDefinition(
-                        projectRoot, definition, item.input(), null, null);
-                return Map.of("text", text != null ? text : "", "execution", "CHAT_MODEL");
-            }, cancelFlag, progress -> System.err.printf(
-                    "Batch %s: %d/%d completed (%d failed)%n",
-                    progress.getBatchId(), progress.getCompletedItems(),
-                    progress.getTotalItems(), progress.getFailedItems()));
-        } else {
-            try (PipelineRuntimeSupervisor.Lease lease = PipelineRuntimeSupervisor.acquire(definition, timeout)) {
-                manifest = runner.run(items, options,
-                        item -> lease.execute(item.input(), timeout),
-                        cancelFlag,
-                        progress -> System.err.printf(
-                                "Batch %s: %d/%d completed (%d failed)%n",
-                                progress.getBatchId(), progress.getCompletedItems(),
-                                progress.getTotalItems(), progress.getFailedItems()));
-            }
+        try {
+            return Executor.run(
+                    pipelineRef, inputFile, batchId, outputDir,
+                    chunkSize, resume, failFast, maxRetries, timeoutMinutes);
+        } catch (NoClassDefFoundError missing) {
+            System.err.println("Offline pipeline batch execution requires the pipeline-serving extension "
+                    + "(install with: kompile install pipeline-serving). Missing class: " + missing.getMessage());
+            return 1;
         }
-
-        System.out.println(mapper.writerWithDefaultPrettyPrinter().writeValueAsString(manifest));
-        return manifest.getStatus() == BatchJobManifest.Status.COMPLETED ? 0 : 1;
     }
 
-    private UnifiedPipelineDefinition resolveDefinition(Path projectRoot, ObjectMapper mapper) throws Exception {
-        Path maybeFile = Path.of(pipelineRef);
-        if (Files.isRegularFile(maybeFile)) {
-            return mapper.readValue(maybeFile.toFile(), UnifiedPipelineDefinition.class);
+    /**
+     * Kept in a separate nested class so {@link PipelineBatch} itself has no method signatures or
+     * synthetic lambda methods referencing optional {@code kompile-pipeline-serving} types —
+     * Picocli reflects {@code getDeclaredMethods()} on every registered subcommand during
+     * {@code kompile --version} startup in the slim {@code cli-harness} distribution.
+     */
+    private static final class Executor {
+        private static int run(String pipelineRef,
+                               Path inputFile,
+                               String batchId,
+                               Path outputDir,
+                               int chunkSize,
+                               boolean resume,
+                               boolean failFast,
+                               int maxRetries,
+                               int timeoutMinutes) throws Exception {
+            ObjectMapper mapper = JsonUtils.standardMapper();
+            Path projectRoot = KompileHome.resolvedProjectDirectory().toPath().toAbsolutePath().normalize();
+            UnifiedPipelineDefinition definition = resolveDefinition(pipelineRef, projectRoot, mapper);
+            List<BatchInputItem> items = BatchJobStore.loadInputItems(inputFile);
+
+            BatchJobStore store = outputDir != null
+                    ? new BatchJobStore(outputDir)
+                    : BatchJobStore.forProject(projectRoot);
+            BatchPipelineRunner runner = new BatchPipelineRunner(store);
+            BatchPipelineRunner.Options options = new BatchPipelineRunner.Options(
+                    batchId,
+                    definition.getPipelineId(),
+                    definition.getDefinitionVersion(),
+                    inputFile.toAbsolutePath().normalize().toString(),
+                    chunkSize,
+                    !failFast,
+                    maxRetries,
+                    resume);
+
+            Duration timeout = Duration.ofMinutes(Math.max(1, timeoutMinutes));
+            AtomicBoolean cancelFlag = new AtomicBoolean(false);
+            BatchJobManifest manifest;
+
+            if (PipelineDefinitionValidator.isChatModel(definition)) {
+                manifest = runner.run(items, options, item -> {
+                    String text = ChatModelPipelineRunner.executeDefinition(
+                            projectRoot, definition, item.input(), null, null);
+                    return Map.of("text", text != null ? text : "", "execution", "CHAT_MODEL");
+                }, cancelFlag, progress -> System.err.printf(
+                        "Batch %s: %d/%d completed (%d failed)%n",
+                        progress.getBatchId(), progress.getCompletedItems(),
+                        progress.getTotalItems(), progress.getFailedItems()));
+            } else {
+                try (PipelineRuntimeSupervisor.Lease lease = PipelineRuntimeSupervisor.acquire(definition, timeout)) {
+                    manifest = runner.run(items, options,
+                            item -> lease.execute(item.input(), timeout),
+                            cancelFlag,
+                            progress -> System.err.printf(
+                                    "Batch %s: %d/%d completed (%d failed)%n",
+                                    progress.getBatchId(), progress.getCompletedItems(),
+                                    progress.getTotalItems(), progress.getFailedItems()));
+                }
+            }
+
+            System.out.println(mapper.writerWithDefaultPrettyPrinter().writeValueAsString(manifest));
+            return manifest.getStatus() == BatchJobManifest.Status.COMPLETED ? 0 : 1;
         }
-        PipelineDefinitionStore store = new PipelineDefinitionStore(
-                projectRoot.resolve("data/pipelines"), mapper);
-        return store.active(pipelineRef).orElseThrow(() ->
-                new IllegalArgumentException("Unknown pipeline ID or file: " + pipelineRef));
+
+        private static UnifiedPipelineDefinition resolveDefinition(
+                String pipelineRef, Path projectRoot, ObjectMapper mapper) throws Exception {
+            Path maybeFile = Path.of(pipelineRef);
+            if (Files.isRegularFile(maybeFile)) {
+                return mapper.readValue(maybeFile.toFile(), UnifiedPipelineDefinition.class);
+            }
+            PipelineDefinitionStore store = new PipelineDefinitionStore(
+                    projectRoot.resolve("data/pipelines"), mapper);
+            return store.active(pipelineRef).orElseThrow(() ->
+                    new IllegalArgumentException("Unknown pipeline ID or file: " + pipelineRef));
+        }
     }
 }
