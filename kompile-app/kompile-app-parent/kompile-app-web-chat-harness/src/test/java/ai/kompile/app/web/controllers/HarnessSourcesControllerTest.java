@@ -755,4 +755,49 @@ class HarnessSourcesControllerTest {
         pipeOut.close();
         allowExit.countDown();
     }
+
+    @Test
+    void streamingDownloadJobComputesPercentFromFileTotalWhenSingleFileOmitsOverallTotal() throws Exception {
+        java.io.PipedOutputStream pipeOut = new java.io.PipedOutputStream();
+        java.io.PipedInputStream pipeIn = new java.io.PipedInputStream(pipeOut);
+        java.util.concurrent.CountDownLatch allowExit = new java.util.concurrent.CountDownLatch(1);
+        HarnessSourcesWebService service = new HarnessSourcesWebService(
+                (args, timeout) -> new HarnessSourcesWebService.CommandOutcome(0, "{\"ok\":true}", ""),
+                temp);
+        service.setStreamingLauncher(args -> new Process() {
+            @Override public java.io.OutputStream getOutputStream() { return java.io.OutputStream.nullOutputStream(); }
+            @Override public java.io.InputStream getInputStream() { return pipeIn; }
+            @Override public java.io.InputStream getErrorStream() { return java.io.InputStream.nullInputStream(); }
+            @Override public int waitFor() throws InterruptedException { allowExit.await(); return 0; }
+            @Override public int exitValue() { return 0; }
+            @Override public void destroy() { allowExit.countDown(); }
+            @Override public boolean isAlive() { return allowExit.getCount() > 0; }
+        });
+        HarnessSourcesController controller = new HarnessSourcesController(service);
+        ObjectNode started = controller.startLocalModelDownload(
+                new HarnessSourcesController.LocalModelDownloadRequest("org/single-file-model", null));
+        String jobId = started.path("jobId").asText();
+
+        String line = "{\"type\":\"progress\",\"phase\":\"downloading\",\"fileName\":\"model.safetensors\","
+                + "\"fileBytesDownloaded\":250000000,\"fileTotalBytes\":1000000000,"
+                + "\"bytesDownloaded\":250000000}\n";
+        pipeOut.write(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        pipeOut.flush();
+
+        ObjectNode snap = null;
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (System.currentTimeMillis() < deadline) {
+            snap = service.getLocalModelDownload(jobId);
+            if ("model.safetensors".equals(snap.path("fileName").asText(""))) {
+                break;
+            }
+            Thread.sleep(20);
+        }
+        assertNotNull(snap);
+        assertEquals(1_000_000_000L, snap.path("fileTotalBytes").asLong());
+        assertEquals(25.0, snap.path("percent").asDouble(), 0.1);
+
+        pipeOut.close();
+        allowExit.countDown();
+    }
 }

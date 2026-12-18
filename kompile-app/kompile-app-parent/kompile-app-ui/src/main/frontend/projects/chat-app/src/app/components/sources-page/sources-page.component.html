@@ -1495,7 +1495,10 @@
                 <span *ngIf="hasValidTotalBytes(dl)">
                   {{ formatBytes(dl.bytesDownloaded || 0) }} / {{ formatBytes(dl.totalBytes || 0) }}
                 </span>
-                <span *ngIf="!hasValidTotalBytes(dl) && dl.bytesDownloaded && dl.bytesDownloaded > 0">
+                <span *ngIf="!hasValidTotalBytes(dl) && (!dl.totalFiles || dl.totalFiles <= 1) && hasValidFileTotalBytes(dl)">
+                  {{ formatBytes(dl.fileBytesDownloaded || 0) }} / {{ formatBytes(dl.fileTotalBytes || 0) }}
+                </span>
+                <span *ngIf="!hasValidTotalBytes(dl) && !((!dl.totalFiles || dl.totalFiles <= 1) && hasValidFileTotalBytes(dl)) && dl.bytesDownloaded && dl.bytesDownloaded > 0">
                   {{ formatBytes(dl.bytesDownloaded) }} downloaded
                 </span>
                 <span *ngIf="dl.active && formatDownloadRate(dl.bytesPerSecond) as rate">
@@ -1554,7 +1557,10 @@
                     <span *ngIf="hasValidTotalBytes(rowDl)">
                       · {{ formatBytes(rowDl.bytesDownloaded || 0) }} / {{ formatBytes(rowDl.totalBytes || 0) }}
                     </span>
-                    <span *ngIf="!hasValidTotalBytes(rowDl) && rowDl.bytesDownloaded && rowDl.bytesDownloaded > 0">
+                    <span *ngIf="!hasValidTotalBytes(rowDl) && (!rowDl.totalFiles || rowDl.totalFiles <= 1) && hasValidFileTotalBytes(rowDl)">
+                      · {{ formatBytes(rowDl.fileBytesDownloaded || 0) }} / {{ formatBytes(rowDl.fileTotalBytes || 0) }}
+                    </span>
+                    <span *ngIf="!hasValidTotalBytes(rowDl) && !((!rowDl.totalFiles || rowDl.totalFiles <= 1) && hasValidFileTotalBytes(rowDl)) && rowDl.bytesDownloaded && rowDl.bytesDownloaded > 0">
                       · {{ formatBytes(rowDl.bytesDownloaded) }} downloaded
                     </span>
                     <span *ngIf="rowDl.fileName"> · {{ rowDl.fileName }}</span>

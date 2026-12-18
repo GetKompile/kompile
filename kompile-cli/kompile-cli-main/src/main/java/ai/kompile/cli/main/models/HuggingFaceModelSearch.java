@@ -242,7 +242,11 @@ public final class HuggingFaceModelSearch {
             if (!"file".equalsIgnoreCase(type)) {
                 continue;
             }
-            long size = entry.path("size").asLong(0L);
+            long size = entry.has("size") ? entry.path("size").asLong(-1L) : -1L;
+            long lfsSize = entry.path("lfs").path("size").asLong(-1L);
+            if (lfsSize > size) {
+                size = lfsSize;
+            }
             String lower = filePath.toLowerCase(Locale.ROOT);
             if (lower.endsWith(".gguf")) {
                 if (isMmprojGguf(lower)) {
@@ -383,15 +387,15 @@ public final class HuggingFaceModelSearch {
         Files.createDirectories(targetDir);
 
         long knownTotal = 0L;
-        boolean allSizesKnown = !toDownload.isEmpty();
+        boolean allWeightSizesKnown = !toDownload.isEmpty();
         for (RepoFile file : toDownload) {
-            if (file.size() > 0L) {
+            if (file.size() >= 0L) {
                 knownTotal += file.size();
-            } else {
-                allSizesKnown = false;
+            } else if (!isSupportFile(file.path().toLowerCase(Locale.ROOT))) {
+                allWeightSizesKnown = false;
             }
         }
-        long overallTotalBytes = allSizesKnown && knownTotal > 0L ? knownTotal : -1L;
+        long overallTotalBytes = allWeightSizesKnown && knownTotal > 0L ? knownTotal : -1L;
         long overallDownloaded = 0L;
         int totalFiles = toDownload.size();
         int fileIndex = 0;
@@ -508,8 +512,8 @@ public final class HuggingFaceModelSearch {
                     ? cr.totalLength()
                     : (headerLen > 0L ? headerLen : (knownFileSize > 0L ? knownFileSize : -1L));
             long effectiveTotal = overallTotalBytes > 0L
-                    ? overallTotalBytes
-                    : (totalFiles == 1 && fileTotal > 0L ? fileTotal : -1L);
+                    ? Math.max(overallTotalBytes, fileTotal > 0L ? overallDownloadedBefore + fileTotal : overallTotalBytes)
+                    : (totalFiles == 1 && fileTotal > 0L ? overallDownloadedBefore + fileTotal : -1L);
             boolean useParallel = lastStatus == 206
                     && cr != null
                     && cr.totalLength() > cr.end() + 1L

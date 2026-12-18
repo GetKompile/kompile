@@ -1644,6 +1644,10 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       const pct = ((Math.max(0, dl.fileIndex - 1) + shardFrac) * 100) / dl.totalFiles;
       return Math.max(0, Math.min(maxPct, Math.round(pct * 10) / 10));
     }
+    if ((!dl.totalFiles || dl.totalFiles <= 1) && this.hasValidFileTotalBytes(dl)) {
+      const pct = ((dl.fileBytesDownloaded || 0) * 100) / (dl.fileTotalBytes as number);
+      return Math.max(0, Math.min(maxPct, Math.round(pct * 10) / 10));
+    }
     if (typeof dl.percent === 'number' && Number.isFinite(dl.percent)) {
       if (isMultiShardMidway && dl.percent >= 100) {
         return null;
@@ -1671,9 +1675,15 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
 
   formatDownloadEta(dl: LocalModelDownloadJob): string {
     if (!dl.active) return '';
-    if (!this.hasValidTotalBytes(dl)) return '';
     if (typeof dl.bytesPerSecond !== 'number' || dl.bytesPerSecond <= 0) return '';
-    const remaining = (dl.totalBytes as number) - (dl.bytesDownloaded || 0);
+    let remaining = 0;
+    if (this.hasValidTotalBytes(dl)) {
+      remaining = (dl.totalBytes as number) - (dl.bytesDownloaded || 0);
+    } else if ((!dl.totalFiles || dl.totalFiles <= 1) && this.hasValidFileTotalBytes(dl)) {
+      remaining = (dl.fileTotalBytes as number) - (dl.fileBytesDownloaded || 0);
+    } else {
+      return '';
+    }
     if (remaining <= 0) return '';
     const secs = Math.ceil(remaining / dl.bytesPerSecond);
     if (secs < 60) return `~${secs}s left`;

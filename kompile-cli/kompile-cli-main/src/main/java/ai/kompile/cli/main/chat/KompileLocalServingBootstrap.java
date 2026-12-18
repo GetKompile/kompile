@@ -2276,8 +2276,18 @@ public final class KompileLocalServingBootstrap {
                             long elapsed = Math.max(0L, System.currentTimeMillis() - downloadStart);
                             String headline = formatDownloadHeadline(repository, dl);
                             String detail = formatDownloadDetail(dl);
+                            long reportedDownloaded = dl.bytesDownloaded();
+                            long reportedTotal = dl.totalBytes();
+                            if ((reportedTotal <= 0L || reportedDownloaded > reportedTotal)
+                                    && dl.totalFiles() <= 1
+                                    && dl.fileTotalBytes() > 0L
+                                    && dl.fileBytesDownloaded() >= 0L
+                                    && dl.fileBytesDownloaded() <= dl.fileTotalBytes()) {
+                                reportedDownloaded = dl.fileBytesDownloaded();
+                                reportedTotal = dl.fileTotalBytes();
+                            }
                             emitProgress(progress, "downloading", headline, repository, detail, elapsed,
-                                    dl.bytesDownloaded(), dl.totalBytes(), dl.fileIndex(), dl.totalFiles());
+                                    reportedDownloaded, reportedTotal, dl.fileIndex(), dl.totalFiles());
                         });
             } catch (NoSuchMethodError | NoClassDefFoundError legacyRuntime) {
                 // Installed local-runtime extension predates the 5-arg DownloadProgress overload.
@@ -2308,6 +2318,12 @@ public final class KompileLocalServingBootstrap {
             int pct = (int) Math.min(maxPct, Math.round(100.0 * downloaded / total));
             return "Downloading " + repository + " (" + pct + "% — "
                     + formatByteCount(downloaded) + " / " + formatByteCount(total) + shardSuffix + ")";
+        }
+        if (dl.totalFiles() <= 1 && dl.fileTotalBytes() > 0L
+                && dl.fileBytesDownloaded() >= 0L && dl.fileBytesDownloaded() <= dl.fileTotalBytes()) {
+            int pct = (int) Math.min(100, Math.round(100.0 * dl.fileBytesDownloaded() / dl.fileTotalBytes()));
+            return "Downloading " + repository + " (" + pct + "% — "
+                    + formatByteCount(dl.fileBytesDownloaded()) + " / " + formatByteCount(dl.fileTotalBytes()) + ")";
         }
         if (downloaded > 0L) {
             return "Downloading " + repository + " (" + formatByteCount(downloaded) + " downloaded" + shardSuffix + ")";

@@ -845,7 +845,7 @@ class LocalModelManagerServiceTest {
         System.setProperty("kompile.hf.download.chunkBytes", "8192");
         System.setProperty("kompile.hf.download.parallelMinBytes", "16384");
         try {
-            List<LocalModelDownloadProgress> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+            List<LocalModelDownloadProgress> events = new CopyOnWriteArrayList<>();
             Path dir = HuggingFaceModelSearch.downloadDirectFallback(
                     "org/fast-gguf", "main", null, tempDir.resolve("pipelines"), events::add, null);
             org.junit.jupiter.api.Assertions.assertArrayEquals(expected, Files.readAllBytes(dir.resolve("fast-q4_k_m.gguf")));
@@ -866,6 +866,63 @@ class LocalModelManagerServiceTest {
             if (prevMin == null) System.clearProperty("kompile.hf.download.parallelMinBytes");
             else System.setProperty("kompile.hf.download.parallelMinBytes", prevMin);
             serverPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void downloadDirectFallbackKeepsTotalBytesWithZeroByteSupportFileAndProgressUsesFileTotalWhenSingleFile(@TempDir Path tempDir) throws Exception {
+        byte[] ggufPayload = new byte[4096];
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/api/models/org/zero-aux-gguf/tree/main".equals(path)) {
+                byte[] body = ("[{\"type\":\"file\",\"path\":\"model-q4_k_m.gguf\",\"size\":0,\"lfs\":{\"size\":" + ggufPayload.length + "}},"
+                        + "{\"type\":\"file\",\"path\":\"chat_template.jinja\",\"size\":0}]")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if ("/org/zero-aux-gguf/resolve/main/model-q4_k_m.gguf".equals(path)) {
+                exchange.sendResponseHeaders(200, ggufPayload.length);
+                try (var out = exchange.getResponseBody()) { out.write(ggufPayload); }
+                return;
+            }
+            if ("/org/zero-aux-gguf/resolve/main/chat_template.jinja".equals(path)) {
+                exchange.sendResponseHeaders(200, 0);
+                exchange.close();
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prevBase = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        try {
+            List<LocalModelDownloadProgress> events = new CopyOnWriteArrayList<>();
+            HuggingFaceModelSearch.downloadDirectFallback(
+                    "org/zero-aux-gguf", "main", null, tempDir.resolve("pipelines"), events::add, null);
+            LocalModelDownloadProgress ggufEv = events.stream()
+                    .filter(e -> "model-q4_k_m.gguf".equals(e.fileName()))
+                    .findFirst().orElseThrow();
+            assertEquals(ggufPayload.length, ggufEv.totalBytes());
+            assertEquals(ggufPayload.length, ggufEv.fileTotalBytes());
+
+            // Also verify LocalModelDownloadProgress computes determinate percent for single-file events (totalFiles == 0)
+            LocalModelDownloadProgress singleFile = new LocalModelDownloadProgress(
+                    "downloading", "tokenizer.json", 5_000_000L, 20_000_000L,
+                    5_000_000L, -1L, 0, 0, "Downloading: tokenizer.json");
+            var json = singleFile.toJsonEvent(JsonUtils.standardMapper(), "org/zero-aux-gguf", 0L);
+            assertEquals(20_000_000L, json.path("fileTotalBytes").asLong());
+            assertEquals(25.0, json.path("percent").asDouble(), 0.1);
+        } finally {
+            if (prevBase == null) System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            else System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prevBase);
         }
     }
 }

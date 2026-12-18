@@ -943,7 +943,7 @@ describe('SourcesPageComponent', () => {
 
     component.inspectHuggingFaceRepo('unsloth/Qwen3.8-Flash-Next-GGUF');
     const inspectReq = http.expectOne(
-      '/api/agents/chat/sources/local-models/inspect?repository=unsloth%2FQwen3.8-Flash-Next-GGUF'
+      '/api/agents/chat/sources/local-models/inspect?repository=unsloth/Qwen3.8-Flash-Next-GGUF'
     );
     expect(inspectReq.request.method).toBe('GET');
     inspectReq.flush({
@@ -1016,7 +1016,7 @@ describe('SourcesPageComponent', () => {
 
     component.inspectHuggingFaceRepo('unsloth/Qwen3.8-Flash-Next');
     const inspectReq = http.expectOne(
-      '/api/agents/chat/sources/local-models/inspect?repository=unsloth%2FQwen3.8-Flash-Next'
+      '/api/agents/chat/sources/local-models/inspect?repository=unsloth/Qwen3.8-Flash-Next'
     );
     inspectReq.flush({
       ok: true,
@@ -1087,5 +1087,33 @@ describe('SourcesPageComponent', () => {
     expect(fixture.nativeElement.querySelector('[data-testid="hf-download-shard-badge"]')?.textContent)
       .toContain('Shard 1/7');
     expect(fixture.nativeElement.querySelector('[data-testid="hf-download-shard-bar"]')).toBeTruthy();
+  });
+
+  it('uses fileTotalBytes for determinate progress and size display when single-file download omits totalBytes', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    component.activeTab = 4;
+    component.hfDownloads = [{
+      ok: true,
+      jobId: 'dl-single-1',
+      repository: 'org/single-file-model',
+      status: 'downloading',
+      phase: 'downloading',
+      active: true,
+      fileName: 'model.safetensors',
+      fileBytesDownloaded: 250 * 1024 * 1024,
+      fileTotalBytes: 1000 * 1024 * 1024,
+      bytesDownloaded: 250 * 1024 * 1024,
+      bytesPerSecond: 50 * 1024 * 1024
+    }];
+    fixture.detectChanges();
+
+    const dl = component.visibleHfDownloads[0];
+    expect(component.downloadProgressMode(dl)).toBe('determinate');
+    expect(component.downloadProgressValue(dl)).toBe(25);
+    expect(component.formatDownloadEta(dl)).toContain('15s left');
+    const metaEl = fixture.nativeElement.querySelector('[data-testid="hf-download-meta"]');
+    expect(metaEl.textContent).toContain('250.0 MB / 1000.0 MB');
+    expect(metaEl.textContent).not.toContain('downloaded');
   });
 });

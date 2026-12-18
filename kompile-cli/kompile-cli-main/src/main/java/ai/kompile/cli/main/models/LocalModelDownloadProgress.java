@@ -69,7 +69,7 @@ public record LocalModelDownloadProgress(
             double maxPct = (fileIndex < totalFiles && !"completed".equalsIgnoreCase(phase)) ? 99.9 : 100.0;
             double pct = Math.min(maxPct, Math.max(0.0, rawPct));
             node.put("percent", Math.round(pct * 10.0) / 10.0);
-        } else if (fileTotalBytes > 0L && totalFiles == 1) {
+        } else if (fileTotalBytes > 0L && totalFiles <= 1 && fileBytesDownloaded >= 0L && fileBytesDownloaded <= fileTotalBytes) {
             double pct = Math.min(100.0, Math.max(0.0, (fileBytesDownloaded * 100.0) / fileTotalBytes));
             node.put("percent", Math.round(pct * 10.0) / 10.0);
         }

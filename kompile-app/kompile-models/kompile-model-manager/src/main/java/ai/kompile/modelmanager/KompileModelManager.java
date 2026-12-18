@@ -1552,20 +1552,25 @@ public class KompileModelManager {
         for (String fileName : candidateFiles) {
             String fileUrl = baseUrl + "/" + fileName;
             Path destPath = modelDir.resolve(fileName);
+            boolean singleWeightCandidate = isSingleFileWeightCandidate(fileName);
+            int candidateIdx = singleWeightCandidate ? 1 : 0;
+            int candidateTotal = singleWeightCandidate ? 1 : 0;
 
             if (Files.isRegularFile(destPath)) {
                 long existing = safeFileSize(destPath);
                 cumulativeBytes += existing;
                 if (progressConsumer != null) progressConsumer.accept("Cached: " + fileName);
                 emitProgress(structuredProgress, new DownloadProgress(
-                        "cached", fileName, existing, existing, cumulativeBytes, -1L, 0, 0,
+                        "cached", fileName, existing, existing,
+                        cumulativeBytes, singleWeightCandidate ? cumulativeBytes : -1L,
+                        candidateIdx, candidateTotal,
                         "Cached: " + fileName));
                 anyDownloaded = true;
                 continue;
             }
             long written = downloadSingleFile(
                     fileUrl, destPath, httpClient, hfToken, progressConsumer,
-                    -1L, cumulativeBytes, -1L, 0, 0, structuredProgress);
+                    -1L, cumulativeBytes, -1L, candidateIdx, candidateTotal, structuredProgress);
             if (written >= 0L) {
                 cumulativeBytes += written;
                 anyDownloaded = true;
@@ -1717,7 +1722,7 @@ public class KompileModelManager {
                 }
                 continue;
             }
-            if (entry.size() > 0L) {
+            if (entry.size() >= 0L) {
                 sizeByPath.put(entry.path(), entry.size());
             }
             String lower = entry.path().toLowerCase(java.util.Locale.ROOT);
@@ -1766,7 +1771,7 @@ public class KompileModelManager {
                         origin, huggingFaceRepoId, revision, dir.path(), httpClient, hfToken);
                 for (HfTreeEntry entry : dirEntries) {
                     if (!"file".equalsIgnoreCase(entry.type())) continue;
-                    if (entry.size() > 0L) {
+                    if (entry.size() >= 0L) {
                         sizeByPath.put(entry.path(), entry.size());
                     }
                     String lower = entry.path().toLowerCase(java.util.Locale.ROOT);
@@ -1805,7 +1810,7 @@ public class KompileModelManager {
                         origin, huggingFaceRepoId, revision, "onnx", httpClient, hfToken);
                 for (HfTreeEntry entry : onnxDirEntries) {
                     if (!"file".equalsIgnoreCase(entry.type())) continue;
-                    if (entry.size() > 0L) {
+                    if (entry.size() >= 0L) {
                         sizeByPath.put(entry.path(), entry.size());
                     }
                     String lower = entry.path().toLowerCase(java.util.Locale.ROOT);
@@ -1834,7 +1839,7 @@ public class KompileModelManager {
                     if (!"file".equalsIgnoreCase(entry.type())) continue;
                     String lower = entry.path().toLowerCase(java.util.Locale.ROOT);
                     if (lower.endsWith(".bin") || lower.endsWith(".npy") || lower.endsWith(".npz")) {
-                        if (entry.size() > 0L) {
+                        if (entry.size() >= 0L) {
                             sizeByPath.put(entry.path(), entry.size());
                         }
                         auxiliaryFiles.add(entry);
@@ -1868,26 +1873,27 @@ public class KompileModelManager {
         }
 
         long knownBatchTotal = priorBytes;
-        boolean allSizesKnown = true;
+        boolean allWeightSizesKnown = true;
         for (String repoPath : safePaths) {
             String localRel = localRelativeTargetPath(repoPath);
+            boolean auxiliary = isAuxiliaryModelFile(localRel.toLowerCase(java.util.Locale.ROOT));
             Path destPath = normalizedDir.resolve(localRel).normalize();
             if (Files.isRegularFile(destPath)) {
                 // Support/probing files were already counted in priorBytes; only cached weight shards
                 // need to be added to both numerator and denominator for consistent resume progress.
-                if (!isAuxiliaryModelFile(localRel.toLowerCase(java.util.Locale.ROOT))) {
+                if (!auxiliary) {
                     knownBatchTotal += safeFileSize(destPath);
                 }
                 continue;
             }
             Long sz = sizeByPath.get(repoPath);
-            if (sz != null && sz > 0L) {
+            if (sz != null && sz >= 0L) {
                 knownBatchTotal += sz;
-            } else {
-                allSizesKnown = false;
+            } else if (!auxiliary) {
+                allWeightSizesKnown = false;
             }
         }
-        long batchTotalBytes = allSizesKnown && knownBatchTotal > 0L ? knownBatchTotal : -1L;
+        long batchTotalBytes = allWeightSizesKnown && knownBatchTotal > 0L ? knownBatchTotal : -1L;
 
         boolean downloadedAny = false;
         long batchBytesWritten = 0L;
@@ -1940,18 +1946,34 @@ public class KompileModelManager {
         String apiUrl = origin + "/api/models/" + repoId + "/tree/" + revision
                 + (subpath == null || subpath.isBlank() ? "" : "/" + encodeRepoPath(subpath));
         try {
-            var requestBuilder = HttpRequest.newBuilder()
-                    .uri(URI.create(apiUrl))
-                    .timeout(Duration.ofSeconds(30))
-                    .header("Accept", "application/json")
-                    .header("User-Agent", "Kompile-ModelManager/1.0")
-                    .GET();
-            if (hfToken != null && !hfToken.isBlank()) {
-                requestBuilder.header("Authorization", "Bearer " + hfToken.trim());
+            URI initialUri = URI.create(apiUrl);
+            URI currentUri = initialUri;
+            HttpResponse<String> response = null;
+            for (int redirect = 0; redirect <= 5; redirect++) {
+                var requestBuilder = HttpRequest.newBuilder()
+                        .uri(currentUri)
+                        .timeout(Duration.ofSeconds(30))
+                        .header("Accept", "application/json")
+                        .header("User-Agent", "Kompile-ModelManager/1.0")
+                        .GET();
+                if (hfToken != null && !hfToken.isBlank() && sameAuthOrigin(initialUri, currentUri)) {
+                    requestBuilder.header("Authorization", "Bearer " + hfToken.trim());
+                }
+                response = httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
+                int status = response.statusCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    String location = response.headers().firstValue("Location").orElse(null);
+                    if (location == null || location.isBlank()) {
+                        return List.of();
+                    }
+                    currentUri = currentUri.resolve(location);
+                    continue;
+                }
+                break;
             }
-            var response = httpClient.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) {
-                LOGGER.debug("HuggingFace tree API returned HTTP {} for {}", response.statusCode(), apiUrl);
+            if (response == null || response.statusCode() != 200) {
+                LOGGER.debug("HuggingFace tree API returned HTTP {} for {}",
+                        response != null ? response.statusCode() : -1, apiUrl);
                 return List.of();
             }
             JsonNode tree = objectMapper.readTree(response.body());
@@ -1962,7 +1984,11 @@ public class KompileModelManager {
             for (JsonNode item : tree) {
                 String type = item.path("type").asText("");
                 String path = item.path("path").asText("");
-                long size = item.path("size").asLong(0L);
+                long size = item.has("size") ? item.path("size").asLong(-1L) : -1L;
+                long lfsSize = item.path("lfs").path("size").asLong(-1L);
+                if (lfsSize > size) {
+                    size = lfsSize;
+                }
                 if (!path.isBlank()) {
                     entries.add(new HfTreeEntry(type, path, size));
                 }
@@ -1975,6 +2001,14 @@ public class KompileModelManager {
             LOGGER.debug("Could not list HuggingFace tree {}: {}", apiUrl, e.getMessage());
             return List.of();
         }
+    }
+
+    private static boolean isSingleFileWeightCandidate(String fileName) {
+        if (fileName == null) return false;
+        return switch (fileName.toLowerCase(java.util.Locale.ROOT)) {
+            case "model.safetensors", "pytorch_model.bin", "model.gguf", "model.onnx" -> true;
+            default -> false;
+        };
     }
 
     private static final java.util.regex.Pattern SPLIT_GGUF_PATTERN =
@@ -2526,7 +2560,7 @@ public class KompileModelManager {
                         ? cr.totalLength()
                         : (contentLength > 0L ? contentLength : (knownFileSize > 0L ? knownFileSize : -1L));
                 long effectiveTotalBytes = batchTotalBytes > 0L
-                        ? batchTotalBytes
+                        ? Math.max(batchTotalBytes, fileTotal > 0L ? priorBytes + fileTotal : batchTotalBytes)
                         : (totalFiles == 1 && fileTotal > 0L ? priorBytes + fileTotal : -1L);
                 boolean useParallel = lastStatus == 206
                         && cr != null

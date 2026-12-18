@@ -949,6 +949,10 @@ public class HarnessSourcesWebService {
                         : 0.0;
                 double pct = ((Math.max(0, this.fileIndex - 1) + shardFrac) * 100.0) / this.totalFiles;
                 this.percent = Math.min(maxActivePct, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
+            } else if (this.fileTotalBytes > 0L && this.totalFiles <= 1
+                    && this.fileBytesDownloaded >= 0L && this.fileBytesDownloaded <= this.fileTotalBytes) {
+                double pct = (this.fileBytesDownloaded * 100.0) / this.fileTotalBytes;
+                this.percent = Math.min(maxActivePct, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
             } else {
                 this.percent = null;
             }

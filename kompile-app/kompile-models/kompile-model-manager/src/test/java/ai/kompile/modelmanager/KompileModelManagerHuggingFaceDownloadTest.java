@@ -756,6 +756,79 @@ class KompileModelManagerHuggingFaceDownloadTest {
     }
 
     @Test
+    void singleFileCandidateWeightAndRedirectedTreeWithZeroByteAuxStillReportTotalBytes(@TempDir Path tempDir) throws Exception {
+        byte[] configBytes = "{\"model_type\":\"llama\"}".getBytes(StandardCharsets.UTF_8);
+        byte[] safetensorsBytes = new byte[4096];
+        byte[] ggufBytes = new byte[8192];
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/org/single-st/resolve/main/config.json".equals(path)) {
+                exchange.sendResponseHeaders(200, configBytes.length);
+                try (var out = exchange.getResponseBody()) { out.write(configBytes); }
+                return;
+            }
+            if ("/org/single-st/resolve/main/model.safetensors".equals(path)) {
+                exchange.sendResponseHeaders(200, safetensorsBytes.length);
+                try (var out = exchange.getResponseBody()) { out.write(safetensorsBytes); }
+                return;
+            }
+            if ("/api/models/org/redir-gguf/tree/main".equals(path)) {
+                exchange.getResponseHeaders().set("Location", "/api/models/org/redir-gguf-canon/tree/main");
+                exchange.sendResponseHeaders(307, -1);
+                exchange.close();
+                return;
+            }
+            if ("/api/models/org/redir-gguf-canon/tree/main".equals(path)) {
+                byte[] body = ("[{\"type\":\"file\",\"path\":\"model-Q4_K_M.gguf\",\"size\":0,\"lfs\":{\"size\":" + ggufBytes.length + "}},"
+                        + "{\"type\":\"file\",\"path\":\"chat_template.jinja\",\"size\":0}]")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if ("/org/redir-gguf/resolve/main/model-Q4_K_M.gguf".equals(path)) {
+                exchange.sendResponseHeaders(200, ggufBytes.length);
+                try (var out = exchange.getResponseBody()) { out.write(ggufBytes); }
+                return;
+            }
+            if ("/org/redir-gguf/resolve/main/chat_template.jinja".equals(path)) {
+                exchange.sendResponseHeaders(200, 0);
+                exchange.close();
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir.resolve("models"));
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            List<KompileModelManager.DownloadProgress> singleEvents = new CopyOnWriteArrayList<>();
+            manager.downloadPipelineModel("org/single-st", "main", null, null, singleEvents::add);
+            KompileModelManager.DownloadProgress stProgress = singleEvents.stream()
+                    .filter(e -> "model.safetensors".equals(e.fileName()))
+                    .findFirst().orElseThrow();
+            assertEquals(1, stProgress.fileIndex());
+            assertEquals(1, stProgress.totalFiles());
+            assertEquals(configBytes.length + safetensorsBytes.length, stProgress.totalBytes());
+            assertEquals(safetensorsBytes.length, stProgress.fileTotalBytes());
+
+            List<KompileModelManager.DownloadProgress> redirEvents = new CopyOnWriteArrayList<>();
+            manager.downloadPipelineModel("org/redir-gguf", "main", null, null, redirEvents::add);
+            KompileModelManager.DownloadProgress ggufProgress = redirEvents.stream()
+                    .filter(e -> "model-Q4_K_M.gguf".equals(e.fileName()))
+                    .findFirst().orElseThrow();
+            assertEquals(ggufBytes.length, ggufProgress.totalBytes());
+            assertEquals(ggufBytes.length, ggufProgress.fileTotalBytes());
+        } finally {
+            hub.stop(0);
+        }
+    }
+
+    @Test
     void managedDownloaderOnlySendsAuthToHuggingFaceOriginHosts() throws Exception {
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://huggingface.co/foo")));
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://hf.co/foo")));
