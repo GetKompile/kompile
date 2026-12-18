@@ -778,16 +778,17 @@ fun ChatScreen(
                 ) {
                     items(messages, key = { it.id }) { msg ->
                         val speakingId = harnessVm?.speakingMessageId?.collectAsState()?.value
+                        val msgKey = msg.id.toString()
                         val stagingUrl = remember(traceContext) {
                             AppPreferences(traceContext).modelStagingUrl
                         }
                         MessageRow(
                             msg = msg,
-                            isSpeaking = speakingId == msg.id,
+                            isSpeaking = speakingId == msgKey,
                             onToggleSpeak = if (harnessVm != null && msg.role != "user" && msg.content.isNotBlank()) {
                                 {
                                     harnessVm.toggleSpeakMessage(
-                                        messageId = msg.id,
+                                        messageId = msgKey,
                                         text = msg.content,
                                         stagingBaseUrl = stagingUrl,
                                     )

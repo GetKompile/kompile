@@ -49,7 +49,7 @@ class MobileAudioStreamPlayer(
         if (isPhonemes != null) params["isPhonemes"] = isPhonemes
         if (bearerToken.isNotBlank()) params["bearerToken"] = bearerToken.trim()
 
-        val startRaw = gateway.callJson("audio.stream_start", MiniJson.stringify(params))
+        val startRaw = gateway.callJson("audio.stream_start", MiniJson.write(params))
         val startObj = HarnessJsonParser.parseObject(startRaw)
         if (!HarnessJsonParser.bool(startObj, "ok")) {
             throw IllegalStateException(
@@ -66,7 +66,7 @@ class MobileAudioStreamPlayer(
         try {
             var done = false
             while (!done && currentCoroutineContext().isActive && activeStreamId == streamId) {
-                val pollParams = MiniJson.stringify(
+                val pollParams = MiniJson.write(
                     mapOf("streamId" to streamId, "timeoutMs" to 150)
                 )
                 val pollRaw = gateway.callJson("audio.stream_poll", pollParams)
@@ -77,7 +77,7 @@ class MobileAudioStreamPlayer(
                     )
                 }
 
-                val events = HarnessJsonParser.arr(pollObj, "events")
+                val events = HarnessJsonParser.list(pollObj, "events")
                 for (item in events) {
                     val ev = item as? Map<*, *> ?: continue
                     when (HarnessJsonParser.str(ev, "type", "")) {
@@ -113,7 +113,7 @@ class MobileAudioStreamPlayer(
             }
         } catch (ce: CancellationException) {
             runCatching {
-                gateway.callJson("audio.stream_cancel", MiniJson.stringify(mapOf("streamId" to streamId)))
+                gateway.callJson("audio.stream_cancel", MiniJson.write(mapOf("streamId" to streamId)))
             }
             throw ce
         } finally {
@@ -136,7 +136,7 @@ class MobileAudioStreamPlayer(
         if (!sid.isNullOrBlank()) {
             withContext(Dispatchers.IO) {
                 runCatching {
-                    gateway.callJson("audio.stream_cancel", MiniJson.stringify(mapOf("streamId" to sid)))
+                    gateway.callJson("audio.stream_cancel", MiniJson.write(mapOf("streamId" to sid)))
                 }
             }
         }
