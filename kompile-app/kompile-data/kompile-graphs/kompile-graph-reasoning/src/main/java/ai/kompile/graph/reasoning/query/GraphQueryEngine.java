@@ -37,7 +37,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.regex.Pattern;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -1522,14 +1524,60 @@ public final class GraphQueryEngine {
         if (blank(queryText)) {
             return List.of();
         }
-        List<EntityMatch> matches = new ArrayList<>();
-        double maxLexical = 0.0;
-        for (GraphEntity entity : graph.entities()) {
+        String normalized = queryText.trim().toLowerCase(Locale.ROOT);
+        String[] terms = extractLexicalTerms(queryText.trim());
+        if (terms.length == 0) {
+            return List.of();
+        }
+        Collection<GraphEntity> entities = graph.entities();
+        int totalEntities = entities.size();
+        int[] documentFrequency = new int[terms.length];
+        record LexicalCandidate(GraphEntity entity, double[] termScores, double phraseBonus) {}
+        List<LexicalCandidate> candidates = new ArrayList<>();
+        for (GraphEntity entity : entities) {
             checkInterrupted();
-            double lexical = lexicalScore(entity, queryText);
+            double[] termScores = entityTermScores(entity, terms);
+            boolean anyTermMatch = false;
+            for (int i = 0; i < terms.length; i++) {
+                if (termScores[i] > 0.0) {
+                    documentFrequency[i]++;
+                    anyTermMatch = true;
+                }
+            }
+            double phraseBonus = entityPhraseBonus(entity, normalized);
+            if (!anyTermMatch && phraseBonus <= 0.0) {
+                continue;
+            }
+            candidates.add(new LexicalCandidate(entity, termScores, phraseBonus));
+        }
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+        boolean useIdf = totalEntities >= 4 && terms.length > 1;
+        double[] termWeights = new double[terms.length];
+        double weightSum = 0.0;
+        for (int i = 0; i < terms.length; i++) {
+            termWeights[i] = useIdf
+                    ? Math.log((totalEntities + 1.0) / (documentFrequency[i] + 1.0)) + 1.0
+                    : 1.0;
+            weightSum += termWeights[i];
+        }
+        List<EntityMatch> matches = new ArrayList<>(candidates.size());
+        double maxLexical = 0.0;
+        for (LexicalCandidate candidate : candidates) {
+            checkInterrupted();
+            double weightedSum = 0.0;
+            double[] termScores = candidate.termScores();
+            for (int i = 0; i < terms.length; i++) {
+                if (termScores[i] > 0.0) {
+                    weightedSum += termScores[i] * termWeights[i];
+                }
+            }
+            double lexical = (weightSum == 0.0 ? 0.0 : weightedSum / weightSum) + candidate.phraseBonus();
             if (lexical <= 0.0) {
                 continue;
             }
+            GraphEntity entity = candidate.entity();
             int exactRank = entity.id().equalsIgnoreCase(queryText.trim()) ? 2
                     : entity.label().equalsIgnoreCase(queryText.trim()) ? 1 : 0;
             double storedPrior = storedEntityPrior(entity);
@@ -1929,10 +1977,110 @@ public final class GraphQueryEngine {
         return value == null ? "" : value.trim();
     }
 
-    private static double lexicalScore(GraphEntity entity, String queryText) {
-        String normalized = queryText.trim().toLowerCase(Locale.ROOT);
-        String[] terms = normalized.split("\\s+");
-        double score = lexicalScore(entity, terms);
+    private static final Set<String> LEXICAL_STOP_WORDS = Set.of(
+            "a", "an", "and", "are", "as", "at", "be", "been", "both", "by", "did", "do", "does",
+            "for", "from", "had", "has", "have", "her", "his", "how", "in", "into", "is", "it",
+            "its", "me", "not", "of", "on", "or", "same", "she", "that", "the", "their", "them",
+            "they", "this", "to", "was", "were", "what", "when", "where", "which", "who", "whom",
+            "whose", "why", "with");
+
+    private static final Set<String> INTERNAL_ATTR_KEYS = Set.of(
+            "sourcePath", "filePath", "markdownPath", "knowledgeBaseId", "sourceId",
+            "chunkId", "documentId", "extractionModel", "codeProjectId");
+
+    private static final Pattern UNICODE_NON_TOKEN = Pattern.compile("[^\\p{L}\\p{M}\\p{N}_]+");
+    private static final Pattern UNICODE_CAMEL_BOUNDARY = Pattern.compile("([\\p{Ll}0-9])(\\p{Lu})");
+
+    /**
+     * Tokenize text across all Unicode scripts (Latin, accented Latin, Arabic, Cyrillic, Hangul,
+     * Bengali, Telugu, Devanagari, CJK, Thai, etc.), preserving combining diacritical marks
+     * ({@code \p{M}}), splitting camelCase identifiers, and emitting overlapping 2-cluster bigrams
+     * for spaceless scripts (Han, Hiragana, Katakana, Thai, Lao, Khmer, Myanmar).
+     */
+    public static List<String> tokenizeUnicodeLexical(String text) {
+        if (text == null || text.isEmpty()) {
+            return List.of();
+        }
+        String split = UNICODE_CAMEL_BOUNDARY.matcher(text).replaceAll("$1 $2").toLowerCase(Locale.ROOT);
+        List<String> out = new ArrayList<>();
+        for (String raw : UNICODE_NON_TOKEN.split(split)) {
+            if (raw.isEmpty()) continue;
+            if (containsSpacelessScript(raw)) {
+                List<String> clusters = graphemeClusters(raw);
+                out.add(raw);
+                if (clusters.size() >= 3) {
+                    for (int i = 0; i < clusters.size() - 1; i++) {
+                        out.add(clusters.get(i) + clusters.get(i + 1));
+                    }
+                }
+            } else {
+                out.add(raw);
+            }
+        }
+        return out;
+    }
+
+    private static boolean containsSpacelessScript(String s) {
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            i += Character.charCount(cp);
+            Character.UnicodeScript script = Character.UnicodeScript.of(cp);
+            if (script == Character.UnicodeScript.HAN
+                    || script == Character.UnicodeScript.HIRAGANA
+                    || script == Character.UnicodeScript.KATAKANA
+                    || script == Character.UnicodeScript.HANGUL
+                    || script == Character.UnicodeScript.THAI
+                    || script == Character.UnicodeScript.LAO
+                    || script == Character.UnicodeScript.KHMER
+                    || script == Character.UnicodeScript.MYANMAR) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<String> graphemeClusters(String s) {
+        List<String> clusters = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            i += Character.charCount(cp);
+            int type = Character.getType(cp);
+            boolean isMark = type == Character.NON_SPACING_MARK
+                    || type == Character.COMBINING_SPACING_MARK
+                    || type == Character.ENCLOSING_MARK;
+            if (isMark && !current.isEmpty()) {
+                current.appendCodePoint(cp);
+            } else {
+                if (!current.isEmpty()) {
+                    clusters.add(current.toString());
+                    current.setLength(0);
+                }
+                current.appendCodePoint(cp);
+            }
+        }
+        if (!current.isEmpty()) {
+            clusters.add(current.toString());
+        }
+        return clusters;
+    }
+
+    private static String[] extractLexicalTerms(String rawQuery) {
+        List<String> rawTokens = tokenizeUnicodeLexical(rawQuery);
+        List<String> contentTerms = new ArrayList<>();
+        List<String> allTerms = new ArrayList<>();
+        for (String tok : rawTokens) {
+            if (tok.isEmpty()) continue;
+            allTerms.add(tok);
+            if (!LEXICAL_STOP_WORDS.contains(tok)) {
+                contentTerms.add(tok);
+            }
+        }
+        return (contentTerms.isEmpty() ? allTerms : contentTerms).toArray(String[]::new);
+    }
+
+    private static double entityPhraseBonus(GraphEntity entity, String normalized) {
+        double score = 0.0;
         String label = entity.label().toLowerCase(Locale.ROOT);
         String id = entity.id().toLowerCase(Locale.ROOT);
         String memberships = String.join(" ", entity.typeMemberships()).toLowerCase(Locale.ROOT);
@@ -1958,30 +2106,56 @@ public final class GraphQueryEngine {
         return score;
     }
 
-    private static double lexicalScore(GraphEntity entity, String[] terms) {
-        String label = entity.label().toLowerCase(Locale.ROOT);
-        String type = entity.type().toLowerCase(Locale.ROOT);
-        String id = entity.id().toLowerCase(Locale.ROOT);
-        String tags = String.join(" ", entity.tags()).toLowerCase(Locale.ROOT);
-        String attributes = entity.attributes().toString().toLowerCase(Locale.ROOT);
-        double score = 0.0;
-        for (String term : terms) {
-            if (label.equals(term)) {
-                score += 4.0;
-            } else if (label.contains(term)) {
-                score += 3.0;
-            }
-            if (id.contains(term)) {
-                score += 2.0;
-            }
-            if (type.contains(term) || tags.contains(term)) {
-                score += 1.5;
-            }
-            if (attributes.contains(term)) {
-                score += 0.5;
-            }
+    private static double[] entityTermScores(GraphEntity entity, String[] terms) {
+        double[] scores = new double[terms.length];
+        String rawLabel = entity.label();
+        String rawType = entity.type();
+        String rawId = entity.id();
+        String rawTags = String.join(" ", entity.tags());
+        String label = rawLabel.toLowerCase(Locale.ROOT);
+        String type = rawType.toLowerCase(Locale.ROOT);
+        String id = rawId.toLowerCase(Locale.ROOT);
+        String tags = rawTags.toLowerCase(Locale.ROOT);
+        Set<String> labelTokens = tokenizeForLexical(rawLabel);
+        Set<String> idTokens = tokenizeForLexical(rawId);
+        Set<String> typeTagTokens = tokenizeForLexical(rawType + " " + rawTags);
+        StringBuilder attrBuf = new StringBuilder();
+        for (Map.Entry<String, Object> entry : entity.attributes().entrySet()) {
+            if (entry.getValue() == null || INTERNAL_ATTR_KEYS.contains(entry.getKey())) continue;
+            if (!attrBuf.isEmpty()) attrBuf.append(' ');
+            attrBuf.append(entry.getValue());
         }
-        return terms.length == 0 ? 0.0 : score / terms.length;
+        String rawAttributes = attrBuf.toString();
+        String attributes = rawAttributes.toLowerCase(Locale.ROOT);
+        Set<String> attrTokens = tokenizeForLexical(rawAttributes);
+        for (int i = 0; i < terms.length; i++) {
+            String term = terms[i];
+            boolean allowSubstr = term.length() >= 4;
+            double termScore = 0.0;
+            if (label.equals(term)) {
+                termScore += 4.0;
+            } else if (labelTokens.contains(term)) {
+                termScore += 3.5;
+            } else if (allowSubstr && label.contains(term)) {
+                termScore += 3.0;
+            }
+            if (idTokens.contains(term) || (allowSubstr && id.contains(term))) {
+                termScore += 2.0;
+            }
+            if (typeTagTokens.contains(term)
+                    || (allowSubstr && (type.contains(term) || tags.contains(term)))) {
+                termScore += 1.5;
+            }
+            if (attrTokens.contains(term) || (allowSubstr && attributes.contains(term))) {
+                termScore += 0.5;
+            }
+            scores[i] = termScore;
+        }
+        return scores;
+    }
+
+    private static Set<String> tokenizeForLexical(String text) {
+        return new HashSet<>(tokenizeUnicodeLexical(text));
     }
 
     private static EntityView entityView(
