@@ -352,6 +352,30 @@ class LocalModelBootstrapServiceTest {
         assertFalse(awqMeta.runnableDirectly());
         assertNotNull(awqMeta.ggufSummary());
         assertTrue(awqMeta.ggufSummary().contains("AWQ"), awqMeta.ggufSummary());
+
+        Path nvfp4Dir = tempDir.resolve("qwen35-nvfp4");
+        Files.createDirectories(nvfp4Dir);
+        Files.write(nvfp4Dir.resolve("model.safetensors"), new byte[128]);
+        Files.writeString(nvfp4Dir.resolve("config.json"), """
+                {
+                  "model_type": "qwen3_5",
+                  "architectures": ["Qwen3_5ForConditionalGeneration"],
+                  "quantization_config": {
+                    "quant_method": "compressed-tensors",
+                    "format": "mixed-precision",
+                    "config_groups": {
+                      "group_0": {"format": "float-quantized", "weights": {"num_bits": 8, "type": "float"}},
+                      "group_1": {"format": "nvfp4-pack-quantized", "weights": {"num_bits": 4, "type": "float"}}
+                    }
+                  }
+                }
+                """);
+        LocalModelMetadataResolver.ModelMetadata nvfp4Meta =
+                LocalModelMetadataResolver.inspectLocal("unsloth/Qwen3.8-27B-NVFP4", nvfp4Dir);
+        assertEquals("NVFP4+FP8", nvfp4Meta.quantizationType());
+        assertTrue(nvfp4Meta.runnableDirectly());
+        assertNotNull(nvfp4Meta.ggufSummary());
+        assertTrue(nvfp4Meta.ggufSummary().contains("NVFP4+FP8"), nvfp4Meta.ggufSummary());
     }
 
     @Test

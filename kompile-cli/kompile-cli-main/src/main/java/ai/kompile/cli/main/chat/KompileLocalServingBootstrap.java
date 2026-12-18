@@ -65,7 +65,10 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
@@ -463,17 +466,31 @@ public final class KompileLocalServingBootstrap {
             return model;
         }
         String weightDtype = stringOption(runtimeOptions, "weightDtype", null);
+        Consumer<StartupProgress> progress = progressListener(runtimeOptions);
         Path staged;
         try {
             staged = stagedSdzPath(modelPath, weightDtype, environment);
             if (isStagedArtifactValid(staged)) {
+                long stagedBytes = Files.size(staged);
                 System.err.println("  Staged model (cached, validated): " + staged.getFileName());
+                emitProgress(progress, "resolving",
+                        "Found cached SameDiff (.sdz) archive for " + model.modelId(),
+                        model.modelId(),
+                        "Reusing " + staged.getFileName()
+                                + (stagedBytes > 0 ? " (" + formatByteCount(stagedBytes) + ")" : "")
+                                + " — skipping GGUF conversion",
+                        0L);
                 return new ResolvedModel(model.modelId(), staged, model.tokenizerPath());
             }
             if (Files.exists(staged)) {
                 // Stale (converter-version change, truncated write, missing report).
                 // Delete so the fresh conversion below republishes atomically.
                 System.err.println("  Staged artifact stale or invalid — restaging");
+                emitProgress(progress, "resolving",
+                        "Cached SameDiff archive is stale — restaging " + model.modelId() + "...",
+                        model.modelId(),
+                        "Removing outdated " + staged.getFileName(),
+                        0L);
                 Files.deleteIfExists(staged);
                 Files.deleteIfExists(staged.resolveSibling(staged.getFileName() + ".stage.json"));
             }
@@ -488,13 +505,12 @@ public final class KompileLocalServingBootstrap {
         System.err.println("  Converting to staged SameDiff archive (once, backend="
                 + stringOption(runtimeOptions, "conversionBackend", "cpu") + "): "
                 + staged.getFileName());
-        Consumer<StartupProgress> progress = progressListener(runtimeOptions);
         long start = System.currentTimeMillis();
         String convertDetail = ggufSummary != null
                 ? ggufSummary + " -> " + staged.getFileName()
                 : "Cached on disk after first load (" + modelPath.getFileName() + ")";
         emitProgress(progress, "converting",
-                "Converting " + model.modelId() + " to SameDiff format (one-time)...",
+                "Converting " + model.modelId() + " to SameDiff (.sdz) format (one-time)...",
                 model.modelId(),
                 convertDetail,
                 0L);
@@ -564,6 +580,10 @@ public final class KompileLocalServingBootstrap {
         command.add(SessionTmpPaths.jvmTmpDirPropertyArg());
         command.add("-Dorg.bytedeco.javacpp.pathsFirst=true");
         command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
+        String conversionBackend = stringOption(runtimeOptions, "conversionBackend", "cpu");
+        if ("cpu".equalsIgnoreCase(conversionBackend)) {
+            command.add("-Dnd4j.multibackend.disabled=true");
+        }
         appendForwardedNd4jProperties(command, runtimeOptions);
         command.add("-cp");
         command.add(conversionClasspath);
@@ -573,7 +593,6 @@ public final class KompileLocalServingBootstrap {
         if (weightDtype != null && !weightDtype.isBlank()) {
             command.add("--weight-dtype=" + weightDtype.trim());
         }
-        String conversionBackend = stringOption(runtimeOptions, "conversionBackend", "cpu");
         // Conversion backend: cpu by default (conversion is I/O + dequantize work; GPU
         // context init adds startup cost and nondeterminism under host memory pressure).
         // MCP override via runtimeOptions.conversionBackend = cpu | gpu | auto.
@@ -617,6 +636,45 @@ public final class KompileLocalServingBootstrap {
                 logWriter = null;
             }
             List<String> tail = new ArrayList<>();
+            Path pendingSdz = outputSdz.resolveSibling("." + outputSdz.getFileName() + ".pending");
+            AtomicReference<String> currentStep = new AtomicReference<>("importing");
+            AtomicReference<String> currentDetail = new AtomicReference<>(
+                    "Cached on disk after first load (" + gguf.getFileName() + ")");
+            ScheduledExecutorService heartbeat = null;
+            if (progress != null) {
+                heartbeat = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "kompile-sdz-convert-progress");
+                    t.setDaemon(true);
+                    return t;
+                });
+                heartbeat.scheduleAtFixedRate(() -> {
+                    String step = currentStep.get();
+                    String detail = currentDetail.get();
+                    long bytesWritten = -1L;
+                    if ("saving".equals(step)) {
+                        try {
+                            if (Files.isRegularFile(pendingSdz)) {
+                                long sz = Files.size(pendingSdz);
+                                if (sz > 0L) {
+                                    bytesWritten = sz;
+                                    detail = detail + " (" + formatByteCount(sz) + " written)";
+                                }
+                            }
+                        } catch (IOException ignored) {
+                            // Best-effort live disk write observation.
+                        }
+                    }
+                    emitProgress(progress, "converting",
+                            conversionStepHeadline(modelId, step),
+                            modelId,
+                            detail,
+                            System.currentTimeMillis() - conversionStartMs,
+                            bytesWritten,
+                            -1L,
+                            0,
+                            0);
+                }, 1_500L, 1_500L, TimeUnit.MILLISECONDS);
+            }
             long lastEmitMs = conversionStartMs;
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
@@ -631,17 +689,37 @@ public final class KompileLocalServingBootstrap {
                     }
                     tail.add(line);
                     if (tail.size() > 40) tail.remove(0);
+                    StageStep parsed = parseStageStepLine(line);
+                    if (parsed != null) {
+                        currentStep.set(parsed.step());
+                        currentDetail.set(parsed.detail());
+                        long now = System.currentTimeMillis();
+                        lastEmitMs = now;
+                        emitProgress(progress, "converting",
+                                conversionStepHeadline(modelId, parsed.step()),
+                                modelId,
+                                parsed.detail(),
+                                now - conversionStartMs);
+                        continue;
+                    }
                     long now = System.currentTimeMillis();
                     if (progress != null && now - lastEmitMs >= 2_000L) {
                         lastEmitMs = now;
                         String trimmed = line.trim();
-                        String detail = trimmed.length() > 140 ? trimmed.substring(0, 140) + "…" : trimmed;
-                        emitProgress(progress, "converting",
-                                "Converting " + modelId + " to SameDiff format (one-time)...",
-                                modelId,
-                                detail.isBlank() ? "Cached on disk after first load" : detail,
-                                now - conversionStartMs);
+                        if (!trimmed.isBlank()) {
+                            String detail = trimmed.length() > 140 ? trimmed.substring(0, 140) + "…" : trimmed;
+                            currentDetail.set(detail);
+                            emitProgress(progress, "converting",
+                                    conversionStepHeadline(modelId, currentStep.get()),
+                                    modelId,
+                                    detail,
+                                    now - conversionStartMs);
+                        }
                     }
+                }
+            } finally {
+                if (heartbeat != null) {
+                    heartbeat.shutdownNow();
                 }
             }
             String logHint = convertLogPath == null ? "" : " (log: " + convertLogPath + ")";
@@ -679,6 +757,42 @@ public final class KompileLocalServingBootstrap {
             }
             endLog(logWriter, process, finalState, finalError);
         }
+    }
+
+    record StageStep(String step, String detail) { }
+
+    static StageStep parseStageStepLine(String line) {
+        if (line == null) {
+            return null;
+        }
+        String trimmed = line.trim();
+        String prefix = "[stage] step=";
+        if (!trimmed.startsWith(prefix)) {
+            return null;
+        }
+        String rest = trimmed.substring(prefix.length());
+        int sep = rest.indexOf('|');
+        String step = (sep >= 0 ? rest.substring(0, sep) : rest).trim().toLowerCase(Locale.ROOT);
+        String detail = (sep >= 0 ? rest.substring(sep + 1) : "").trim();
+        if (step.isEmpty()) {
+            return null;
+        }
+        return new StageStep(step, detail.isEmpty() ? step : detail);
+    }
+
+    static String conversionStepHeadline(String modelId, String step) {
+        String id = (modelId == null || modelId.isBlank()) ? "model" : modelId;
+        if (step == null) {
+            return "Converting " + id + " to SameDiff (.sdz) format (one-time)...";
+        }
+        return switch (step.trim().toLowerCase(Locale.ROOT)) {
+            case "importing" -> "Converting " + id + " to SameDiff (.sdz): importing weights...";
+            case "optimizing" -> "Converting " + id + " to SameDiff (.sdz): optimizing graph...";
+            case "saving" -> "Converting " + id + " to SameDiff (.sdz): saving archive to disk...";
+            case "validating" -> "Converting " + id + " to SameDiff (.sdz): validating archive...";
+            case "finalizing" -> "Converting " + id + " to SameDiff (.sdz): finalizing metadata...";
+            default -> "Converting " + id + " to SameDiff (.sdz) format (one-time)...";
+        };
     }
 
     static String resolveConversionClasspath(
@@ -1236,6 +1350,7 @@ public final class KompileLocalServingBootstrap {
         if ("cpu".equals(placement)) {
             command.add("-Dorg.nd4j.cpu.priority=1000");
             command.add("-Dorg.nd4j.gpu.priority=0");
+            command.add("-Dnd4j.multibackend.disabled=true");
             command.add("-Dorg.bytedeco.javacpp.platform.extra.excludes=nd4j-zluda*");
             return;
         }
@@ -1742,14 +1857,21 @@ public final class KompileLocalServingBootstrap {
                                         + "': " + preloadError);
                     }
                     String detail = formatLoadingDetail(status);
+                    String dspPhase = status.path("dspPlanPhase").asText("").trim();
+                    boolean compiling = "SHAPES_FROZEN".equalsIgnoreCase(dspPhase)
+                            || "SLOT_BY_SLOT".equalsIgnoreCase(dspPhase);
+                    String phase = compiling ? "compiling" : "loading_model";
+                    String headline = compiling
+                            ? "Compiling inference plan for " + requestedModelId + "..."
+                            : "Loading " + requestedModelId + " from disk...";
                     long serverElapsed = status.path("loadElapsedMs").asLong(-1L);
                     long displayElapsed = serverElapsed >= 0 ? serverElapsed : elapsedMs;
                     long now = System.currentTimeMillis();
                     if (!detail.equals(lastReportedDetail) || now - lastEmitMs >= 1_500L) {
                         lastReportedDetail = detail;
                         lastEmitMs = now;
-                        emitProgress(progress, "loading_model",
-                                "Loading " + requestedModelId + " from disk...",
+                        emitProgress(progress, phase,
+                                headline,
                                 requestedModelId,
                                 detail,
                                 displayElapsed);

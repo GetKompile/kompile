@@ -259,7 +259,25 @@ public final class LocalModelMetadataResolver {
                             + " packed format is not natively executable — prefer GGUF or MLX/ModelOpt",
                     false);
         }
-        if ("fp8".equals(method) || "compressed-tensors".equals(method) || "mxfp4".equals(method)) {
+        if ("compressed-tensors".equals(method)) {
+            String fmt = qcfg.path("fmt").asText(qcfg.path("format").asText(""));
+            String groupsText = qcfg.path("config_groups").toString().toLowerCase(Locale.ROOT);
+            boolean hasNvfp4 = groupsText.contains("nvfp4") || fmt.toLowerCase(Locale.ROOT).contains("nvfp4");
+            boolean hasFp8 = groupsText.contains("float-quantized") || groupsText.contains("\"num_bits\":8");
+            if (hasNvfp4) {
+                String label = hasFp8 ? "NVFP4+FP8" : "NVFP4";
+                return new SafetensorsQuantInfo(label,
+                        "SafeTensors [" + label + "] (compressed-tensors; native NVFP4/FP8 linear)", true);
+            }
+            if (hasFp8) {
+                return new SafetensorsQuantInfo("FP8",
+                        "SafeTensors [FP8] (compressed-tensors; native FP8 linear)", true);
+            }
+            String summary = "SafeTensors [COMPRESSED-TENSORS]" + (!fmt.isBlank() ? (" format=" + fmt) : "")
+                    + " (check model architecture support or use GGUF)";
+            return new SafetensorsQuantInfo("COMPRESSED-TENSORS", summary, false);
+        }
+        if ("fp8".equals(method) || "mxfp4".equals(method)) {
             String upper = method.toUpperCase(Locale.ROOT);
             String fmt = qcfg.path("fmt").asText(qcfg.path("format").asText(""));
             String summary = "SafeTensors [" + upper + "]" + (!fmt.isBlank() ? (" format=" + fmt) : "")

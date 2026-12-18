@@ -516,6 +516,15 @@ class KompileLocalServingBootstrapTest {
             assertTrue(command.contains("-Dorg.nd4j.gpu.priority=1000"), command.toString());
             assertTrue(command.contains("-Dnd4j.placement.defaultDevice=1"), command.toString());
             assertTrue(command.contains("-Dnd4j.environment.maxDeviceMemory=4096"), command.toString());
+
+            List<String> cpuCommand = KompileLocalServingBootstrap.buildCommand(
+                    KompileLocalServingBootstrap.LauncherArtifact.forClasspath(runtimeJar, harnessCp),
+                    args,
+                    properties,
+                    Map.of("servingPlacement", "cpu"));
+            assertTrue(cpuCommand.contains("-Dorg.nd4j.cpu.priority=1000"), cpuCommand.toString());
+            assertTrue(cpuCommand.contains("-Dorg.nd4j.gpu.priority=0"), cpuCommand.toString());
+            assertTrue(cpuCommand.contains("-Dnd4j.multibackend.disabled=true"), cpuCommand.toString());
         } finally {
             if (previousProp == null) {
                 System.clearProperty("org.nd4j.test.servingForwarded");
@@ -859,6 +868,29 @@ class KompileLocalServingBootstrapTest {
                 && e.message().contains("25%")
                 && e.detail() != null && e.detail().contains("File 1/2")),
                 "Expected percentage + shard download progress event, got: " + events);
+    }
+
+    @Test
+    void parsesStageConverterStepLinesAndFormatsHeadlines() {
+        KompileLocalServingBootstrap.StageStep importing =
+                KompileLocalServingBootstrap.parseStageStepLine(
+                        "[stage] step=importing | Reading and importing Qwen3-35B.gguf (33.10 GB) into SameDiff graph");
+        assertNotNull(importing);
+        assertEquals("importing", importing.step());
+        assertTrue(importing.detail().contains("33.10 GB"));
+        assertTrue(KompileLocalServingBootstrap.conversionStepHeadline("org/qwen-35b", importing.step())
+                .contains("importing weights"));
+
+        KompileLocalServingBootstrap.StageStep saving =
+                KompileLocalServingBootstrap.parseStageStepLine(
+                        "[stage] step=saving | Writing staged SameDiff (.sdz) archive (1200 ops, 450 variables)");
+        assertNotNull(saving);
+        assertEquals("saving", saving.step());
+        assertTrue(KompileLocalServingBootstrap.conversionStepHeadline("org/qwen-35b", saving.step())
+                .contains("saving archive to disk"));
+
+        org.junit.jupiter.api.Assertions.assertNull(KompileLocalServingBootstrap.parseStageStepLine("[stage] converting foo -> bar"));
+        org.junit.jupiter.api.Assertions.assertNull(KompileLocalServingBootstrap.parseStageStepLine("ordinary log output"));
     }
 
     /** A SmolDocling-shaped ONNX package: vision encoder, merged decoder, embed tokens, tokenizer. */
