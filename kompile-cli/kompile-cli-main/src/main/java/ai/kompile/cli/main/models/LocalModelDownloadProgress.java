@@ -53,11 +53,23 @@ public record LocalModelDownloadProgress(
         if (bytesDownloaded >= 0L) {
             node.put("bytesDownloaded", bytesDownloaded);
         }
-        if (totalBytes > 0L) {
+        boolean hasValidOverallTotal = totalBytes > 0L && bytesDownloaded <= totalBytes;
+        if (hasValidOverallTotal) {
             node.put("totalBytes", totalBytes);
-            double pct = Math.min(100.0, Math.max(0.0, (bytesDownloaded * 100.0) / totalBytes));
+            double rawPct = (bytesDownloaded * 100.0) / totalBytes;
+            double maxPct = (totalFiles > 1 && fileIndex > 0 && fileIndex < totalFiles && !"completed".equalsIgnoreCase(phase))
+                    ? 99.9 : 100.0;
+            double pct = Math.min(maxPct, Math.max(0.0, rawPct));
             node.put("percent", Math.round(pct * 10.0) / 10.0);
-        } else if (fileTotalBytes > 0L && totalFiles <= 1) {
+        } else if (totalFiles > 1 && fileIndex > 0) {
+            double shardFrac = (fileTotalBytes > 0L && fileBytesDownloaded >= 0L)
+                    ? Math.min(1.0, Math.max(0.0, (double) fileBytesDownloaded / fileTotalBytes))
+                    : 0.0;
+            double rawPct = ((Math.max(0, fileIndex - 1) + shardFrac) * 100.0) / totalFiles;
+            double maxPct = (fileIndex < totalFiles && !"completed".equalsIgnoreCase(phase)) ? 99.9 : 100.0;
+            double pct = Math.min(maxPct, Math.max(0.0, rawPct));
+            node.put("percent", Math.round(pct * 10.0) / 10.0);
+        } else if (fileTotalBytes > 0L && totalFiles == 1) {
             double pct = Math.min(100.0, Math.max(0.0, (fileBytesDownloaded * 100.0) / fileTotalBytes));
             node.put("percent", Math.round(pct * 10.0) / 10.0);
         }

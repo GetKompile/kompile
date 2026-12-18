@@ -495,3 +495,8 @@
   border-top: 1px solid rgba(128, 128, 128, 0.22);
   font-weight: 600;
 }
+
+.hf-download-shard-bar {
+  margin-top: 4px;
+  opacity: 0.78;
+}

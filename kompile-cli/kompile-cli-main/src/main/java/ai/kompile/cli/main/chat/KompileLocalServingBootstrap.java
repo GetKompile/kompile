@@ -2217,13 +2217,17 @@ public final class KompileLocalServingBootstrap {
     private static String formatDownloadHeadline(String repository, KompileModelManager.DownloadProgress dl) {
         long downloaded = dl.bytesDownloaded();
         long total = dl.totalBytes();
-        if (total > 0L && downloaded >= 0L) {
-            int pct = (int) Math.min(100L, Math.round(100.0 * downloaded / total));
+        String shardSuffix = (dl.totalFiles() > 1 && dl.fileIndex() > 0)
+                ? " · file " + dl.fileIndex() + "/" + dl.totalFiles()
+                : "";
+        if (total > 0L && downloaded >= 0L && downloaded <= total) {
+            int maxPct = (dl.totalFiles() > 1 && dl.fileIndex() > 0 && dl.fileIndex() < dl.totalFiles()) ? 99 : 100;
+            int pct = (int) Math.min(maxPct, Math.round(100.0 * downloaded / total));
             return "Downloading " + repository + " (" + pct + "% — "
-                    + formatByteCount(downloaded) + " / " + formatByteCount(total) + ")";
+                    + formatByteCount(downloaded) + " / " + formatByteCount(total) + shardSuffix + ")";
         }
         if (downloaded > 0L) {
-            return "Downloading " + repository + " (" + formatByteCount(downloaded) + " downloaded)";
+            return "Downloading " + repository + " (" + formatByteCount(downloaded) + " downloaded" + shardSuffix + ")";
         }
         return "Downloading " + repository + " from HuggingFace...";
     }

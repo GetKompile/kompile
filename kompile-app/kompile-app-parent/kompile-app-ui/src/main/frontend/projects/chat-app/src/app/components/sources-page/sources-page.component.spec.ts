@@ -1054,4 +1054,38 @@ describe('SourcesPageComponent', () => {
     expect(panel.textContent).toContain('120.00 GB');
     expect(panel.textContent).toContain('unsloth/Qwen3.8-Flash-Next-GGUF');
   });
+
+  it('never renders stale 500MB/19.6MB or 100% mid-shard and displays per-shard progress bar', () => {
+    component.autoRefresh = false;
+    flushInitialLoad();
+    component.activeTab = 4;
+    component.hfDownloads = [{
+      ok: true,
+      jobId: 'dl-sharded-1',
+      repository: 'unsloth/Qwen4-35B-A3B-MLX-4bit',
+      status: 'downloading',
+      phase: 'downloading',
+      active: true,
+      fileName: 'model-00001-of-00007.safetensors',
+      fileBytesDownloaded: 500 * 1024 * 1024,
+      fileTotalBytes: 2000 * 1024 * 1024,
+      bytesDownloaded: 500 * 1024 * 1024,
+      totalBytes: 19.6 * 1024 * 1024, // stale denominator smaller than bytesDownloaded
+      fileIndex: 1,
+      totalFiles: 7,
+      percent: 100
+    }];
+    fixture.detectChanges();
+
+    const dl = component.visibleHfDownloads[0];
+    expect(component.hasValidTotalBytes(dl)).toBeFalse();
+    expect(component.downloadProgressValue(dl)).toBeLessThan(15);
+    const metaEl = fixture.nativeElement.querySelector('[data-testid="hf-download-meta"]');
+    expect(metaEl.textContent).not.toContain('19.6 MB');
+    expect(metaEl.textContent).toContain('500.0 MB downloaded');
+    expect(metaEl.textContent).toContain('file 1/7');
+    expect(fixture.nativeElement.querySelector('[data-testid="hf-download-shard-badge"]')?.textContent)
+      .toContain('Shard 1/7');
+    expect(fixture.nativeElement.querySelector('[data-testid="hf-download-shard-bar"]')).toBeTruthy();
+  });
 });

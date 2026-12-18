@@ -2861,11 +2861,19 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   get runStatusPercent(): number | null {
     const status = this.currentRunStatus;
     if (!status) return null;
+    const isMultiShardMidway = status.phase === 'downloading'
+      && typeof status.totalFiles === 'number' && status.totalFiles > 1
+      && typeof status.fileIndex === 'number' && status.fileIndex > 0 && status.fileIndex < status.totalFiles;
+    const maxPct = isMultiShardMidway ? 99 : 100;
     if (typeof status.percent === 'number' && Number.isFinite(status.percent)) {
-      return Math.max(0, Math.min(100, Math.round(status.percent)));
+      if (isMultiShardMidway && status.percent >= 100) return null;
+      return Math.max(0, Math.min(maxPct, Math.round(status.percent)));
     }
-    if (typeof status.bytesDownloaded === 'number' && typeof status.totalBytes === 'number' && status.totalBytes > 0) {
-      return Math.max(0, Math.min(100, Math.round((100 * Math.max(0, status.bytesDownloaded)) / status.totalBytes)));
+    if (typeof status.bytesDownloaded === 'number'
+      && typeof status.totalBytes === 'number'
+      && status.totalBytes > 0
+      && status.bytesDownloaded <= status.totalBytes) {
+      return Math.max(0, Math.min(maxPct, Math.round((100 * Math.max(0, status.bytesDownloaded)) / status.totalBytes)));
     }
     return null;
   }

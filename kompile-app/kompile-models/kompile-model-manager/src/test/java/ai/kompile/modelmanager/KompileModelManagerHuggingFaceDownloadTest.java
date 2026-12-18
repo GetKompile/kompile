@@ -433,6 +433,92 @@ class KompileModelManagerHuggingFaceDownloadTest {
     }
 
     @Test
+    void shardedSafetensorsProgressNeverReportsPrematureHundredPercentAndResolvesTotalAcrossAllShards(
+            @TempDir Path tempDir) throws Exception {
+        byte[] tokenizerBytes = new byte[1000];
+        byte[] shard1Bytes = new byte[4000];
+        byte[] shard2Bytes = new byte[6000];
+        String indexJson = """
+                {
+                  "metadata": {"total_size": 10000},
+                  "weight_map": {
+                    "layer.0": "model-00001-of-00002.safetensors",
+                    "layer.1": "model-00002-of-00002.safetensors"
+                  }
+                }
+                """;
+        byte[] indexBytes = indexJson.getBytes(StandardCharsets.UTF_8);
+
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/unsloth/Sharded-Progress-Test/tree/main")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"tokenizer.json","size":1000},
+                          {"type":"file","path":"model-00001-of-00002.safetensors","size":4000},
+                          {"type":"file","path":"model-00002-of-00002.safetensors","size":6000}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.endsWith("/tokenizer.json")) {
+                exchange.sendResponseHeaders(200, tokenizerBytes.length);
+                try (var out = exchange.getResponseBody()) { out.write(tokenizerBytes); }
+                return;
+            }
+            if (path.endsWith("/model.safetensors.index.json")) {
+                exchange.sendResponseHeaders(200, indexBytes.length);
+                try (var out = exchange.getResponseBody()) { out.write(indexBytes); }
+                return;
+            }
+            if (path.endsWith("/model-00001-of-00002.safetensors")) {
+                exchange.sendResponseHeaders(200, shard1Bytes.length);
+                try (var out = exchange.getResponseBody()) { out.write(shard1Bytes); }
+                return;
+            }
+            if (path.endsWith("/model-00002-of-00002.safetensors")) {
+                exchange.sendResponseHeaders(200, shard2Bytes.length);
+                try (var out = exchange.getResponseBody()) { out.write(shard2Bytes); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            List<KompileModelManager.DownloadProgress> events = new java.util.ArrayList<>();
+            manager.downloadPipelineModel("unsloth/Sharded-Progress-Test", "main", null, null, events::add);
+
+            // Probing files (tokenizer.json, index) must NEVER claim totalBytes = tokenizer size
+            for (KompileModelManager.DownloadProgress e : events) {
+                if ("tokenizer.json".equals(e.fileName())) {
+                    assertEquals(-1L, e.totalBytes(), "probing file must not set overall totalBytes");
+                }
+            }
+
+            long expectedTotal = tokenizerBytes.length + indexBytes.length + shard1Bytes.length + shard2Bytes.length;
+            List<KompileModelManager.DownloadProgress> shard1Events = events.stream()
+                    .filter(e -> "model-00001-of-00002.safetensors".equals(e.fileName()))
+                    .toList();
+            assertFalse(shard1Events.isEmpty());
+            for (KompileModelManager.DownloadProgress e : shard1Events) {
+                assertEquals(expectedTotal, e.totalBytes(), "shard 1 must report exact total across all shards");
+                assertTrue(e.bytesDownloaded() <= e.totalBytes(), "bytesDownloaded must never exceed totalBytes");
+                assertEquals(1, e.fileIndex());
+                assertEquals(2, e.totalFiles());
+            }
+        } finally {
+            hub.stop(0);
+        }
+    }
+
+    @Test
     void managedDownloaderOnlySendsAuthToHuggingFaceOriginHosts() throws Exception {
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://huggingface.co/foo")));
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://hf.co/foo")));

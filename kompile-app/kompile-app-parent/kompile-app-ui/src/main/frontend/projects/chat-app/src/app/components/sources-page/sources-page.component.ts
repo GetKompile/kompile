@@ -1594,18 +1594,59 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     return !!this.activeDownloadFor(repoId);
   }
 
+  hasValidTotalBytes(dl: LocalModelDownloadJob): boolean {
+    return typeof dl.totalBytes === 'number'
+      && Number.isFinite(dl.totalBytes)
+      && dl.totalBytes > 0
+      && (dl.bytesDownloaded || 0) <= dl.totalBytes;
+  }
+
+  hasValidFileTotalBytes(dl: LocalModelDownloadJob): boolean {
+    return typeof dl.fileTotalBytes === 'number'
+      && Number.isFinite(dl.fileTotalBytes)
+      && dl.fileTotalBytes > 0
+      && (dl.fileBytesDownloaded || 0) <= dl.fileTotalBytes;
+  }
+
+  fileProgressValue(dl: LocalModelDownloadJob): number {
+    if (!this.hasValidFileTotalBytes(dl)) return 0;
+    return Math.max(0, Math.min(100, ((dl.fileBytesDownloaded || 0) * 100) / (dl.fileTotalBytes as number)));
+  }
+
   downloadProgressMode(dl: LocalModelDownloadJob): 'determinate' | 'indeterminate' {
     if (dl.status === 'completed') return 'determinate';
-    if (typeof dl.percent === 'number' && Number.isFinite(dl.percent)) return 'determinate';
+    if (this.downloadProgressValueOrNull(dl) !== null) return 'determinate';
     return 'indeterminate';
   }
 
   downloadProgressValue(dl: LocalModelDownloadJob): number {
     if (dl.status === 'completed') return 100;
-    if (typeof dl.percent === 'number' && Number.isFinite(dl.percent)) {
-      return Math.max(0, Math.min(100, dl.percent));
+    return this.downloadProgressValueOrNull(dl) ?? 0;
+  }
+
+  downloadProgressValueOrNull(dl: LocalModelDownloadJob): number | null {
+    if (dl.status === 'completed') return 100;
+    const isMultiShardMidway = !!dl.active && !!dl.totalFiles && dl.totalFiles > 1
+      && !!dl.fileIndex && dl.fileIndex < dl.totalFiles;
+    const maxPct = isMultiShardMidway ? 99.9 : 100;
+    if (this.hasValidTotalBytes(dl)) {
+      const pct = ((dl.bytesDownloaded || 0) * 100) / (dl.totalBytes as number);
+      return Math.max(0, Math.min(maxPct, Math.round(pct * 10) / 10));
     }
-    return 0;
+    if (dl.totalFiles && dl.totalFiles > 1 && dl.fileIndex && dl.fileIndex > 0) {
+      const shardFrac = this.hasValidFileTotalBytes(dl)
+        ? Math.max(0, Math.min(1, (dl.fileBytesDownloaded || 0) / (dl.fileTotalBytes as number)))
+        : 0;
+      const pct = ((Math.max(0, dl.fileIndex - 1) + shardFrac) * 100) / dl.totalFiles;
+      return Math.max(0, Math.min(maxPct, Math.round(pct * 10) / 10));
+    }
+    if (typeof dl.percent === 'number' && Number.isFinite(dl.percent)) {
+      if (isMultiShardMidway && dl.percent >= 100) {
+        return null;
+      }
+      return Math.max(0, Math.min(maxPct, dl.percent));
+    }
+    return null;
   }
 
   downloadStatusLabel(dl: LocalModelDownloadJob): string {
@@ -1626,9 +1667,9 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
 
   formatDownloadEta(dl: LocalModelDownloadJob): string {
     if (!dl.active) return '';
-    if (typeof dl.totalBytes !== 'number' || dl.totalBytes <= 0) return '';
+    if (!this.hasValidTotalBytes(dl)) return '';
     if (typeof dl.bytesPerSecond !== 'number' || dl.bytesPerSecond <= 0) return '';
-    const remaining = dl.totalBytes - (dl.bytesDownloaded || 0);
+    const remaining = (dl.totalBytes as number) - (dl.bytesDownloaded || 0);
     if (remaining <= 0) return '';
     const secs = Math.ceil(remaining / dl.bytesPerSecond);
     if (secs < 60) return `~${secs}s left`;

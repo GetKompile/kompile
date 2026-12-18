@@ -911,7 +911,11 @@ public class HarnessSourcesWebService {
                 this.bytesDownloaded = Math.max(0L, obj.path("bytesDownloaded").asLong(this.bytesDownloaded));
             }
             if (obj.hasNonNull("totalBytes") && obj.path("totalBytes").asLong(-1L) > 0L) {
-                this.totalBytes = obj.path("totalBytes").asLong();
+                long incomingTotal = obj.path("totalBytes").asLong();
+                this.totalBytes = incomingTotal >= this.bytesDownloaded ? incomingTotal : -1L;
+            } else {
+                // Never retain a stale totalBytes from an earlier probing/sidecar file (e.g. tokenizer.json).
+                this.totalBytes = -1L;
             }
             if (obj.hasNonNull("fileBytesDownloaded")) {
                 this.fileBytesDownloaded = Math.max(0L, obj.path("fileBytesDownloaded").asLong(this.fileBytesDownloaded));
@@ -923,16 +927,30 @@ public class HarnessSourcesWebService {
             }
             if (obj.hasNonNull("fileIndex") && obj.path("fileIndex").asInt(0) > 0) {
                 this.fileIndex = obj.path("fileIndex").asInt();
+            } else if ("resolving".equals(p)) {
+                this.fileIndex = 0;
             }
             if (obj.hasNonNull("totalFiles") && obj.path("totalFiles").asInt(0) > 0) {
                 this.totalFiles = obj.path("totalFiles").asInt();
+            } else if ("resolving".equals(p)) {
+                this.totalFiles = 0;
             }
+            double maxActivePct = (this.totalFiles > 1 && this.fileIndex > 0 && this.fileIndex < this.totalFiles)
+                    ? 99.9 : 100.0;
             if (obj.hasNonNull("percent") && obj.path("percent").isNumber()) {
                 double pct = obj.path("percent").asDouble();
-                this.percent = Math.min(100.0, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
-            } else if (this.totalBytes > 0L) {
+                this.percent = Math.min(maxActivePct, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
+            } else if (this.totalBytes > 0L && this.bytesDownloaded <= this.totalBytes) {
                 double pct = (this.bytesDownloaded * 100.0) / this.totalBytes;
-                this.percent = Math.min(100.0, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
+                this.percent = Math.min(maxActivePct, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
+            } else if (this.totalFiles > 1 && this.fileIndex > 0) {
+                double shardFrac = (this.fileTotalBytes > 0L && this.fileBytesDownloaded >= 0L)
+                        ? Math.min(1.0, Math.max(0.0, (double) this.fileBytesDownloaded / this.fileTotalBytes))
+                        : 0.0;
+                double pct = ((Math.max(0, this.fileIndex - 1) + shardFrac) * 100.0) / this.totalFiles;
+                this.percent = Math.min(maxActivePct, Math.max(0.0, Math.round(pct * 10.0) / 10.0));
+            } else {
+                this.percent = null;
             }
             if (obj.hasNonNull("bytesPerSecond") && obj.path("bytesPerSecond").asLong(0L) > 0L) {
                 this.bytesPerSecond = obj.path("bytesPerSecond").asLong();

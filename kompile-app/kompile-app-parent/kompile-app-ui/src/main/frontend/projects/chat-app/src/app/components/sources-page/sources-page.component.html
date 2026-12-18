@@ -1346,7 +1346,7 @@
                     data-testid="hf-download-repo-btn">
               <mat-icon>download</mat-icon>
               <ng-container *ngIf="activeDownloadFor(hfCustomRepo.trim()) as customDl; else customIdleLabel">
-                {{ customDl.percent != null ? ('Downloading ' + (customDl.percent | number:'1.0-0') + '%') : 'Downloading…' }}
+                {{ downloadProgressMode(customDl) === 'determinate' ? ('Downloading ' + (downloadProgressValue(customDl) | number:'1.0-0') + '%') : 'Downloading…' }}
               </ng-container>
               <ng-template #customIdleLabel>
                 {{ localModelBusyId === hfCustomRepo.trim() ? 'Starting…' : 'Download Default' }}
@@ -1452,6 +1452,11 @@
                         [class.muted-badge]="dl.status === 'cancelled'">
                     {{ downloadStatusLabel(dl) }}
                   </span>
+                  <span class="badge muted-badge"
+                        *ngIf="dl.fileIndex && dl.totalFiles && dl.totalFiles > 1"
+                        data-testid="hf-download-shard-badge">
+                    Shard {{ dl.fileIndex }}/{{ dl.totalFiles }}
+                  </span>
                   <span class="hf-download-percent"
                         *ngIf="downloadProgressMode(dl) === 'determinate'"
                         data-testid="hf-download-percent">
@@ -1483,11 +1488,14 @@
                 <span *ngIf="dl.fileName">
                   <code>{{ dl.fileName }}</code>
                   <ng-container *ngIf="dl.fileIndex && dl.totalFiles"> (file {{ dl.fileIndex }}/{{ dl.totalFiles }})</ng-container>
+                  <ng-container *ngIf="dl.totalFiles && dl.totalFiles > 1 && hasValidFileTotalBytes(dl)">
+                    [{{ formatBytes(dl.fileBytesDownloaded || 0) }} / {{ formatBytes(dl.fileTotalBytes || 0) }}]
+                  </ng-container>
                 </span>
-                <span *ngIf="dl.totalBytes && dl.totalBytes > 0">
-                  {{ formatBytes(dl.bytesDownloaded || 0) }} / {{ formatBytes(dl.totalBytes) }}
+                <span *ngIf="hasValidTotalBytes(dl)">
+                  {{ formatBytes(dl.bytesDownloaded || 0) }} / {{ formatBytes(dl.totalBytes || 0) }}
                 </span>
-                <span *ngIf="(!dl.totalBytes || dl.totalBytes <= 0) && dl.bytesDownloaded && dl.bytesDownloaded > 0">
+                <span *ngIf="!hasValidTotalBytes(dl) && dl.bytesDownloaded && dl.bytesDownloaded > 0">
                   {{ formatBytes(dl.bytesDownloaded) }} downloaded
                 </span>
                 <span *ngIf="dl.active && formatDownloadRate(dl.bytesPerSecond) as rate">
@@ -1502,6 +1510,15 @@
                 <span *ngIf="dl.status !== 'failed' && !dl.fileName && dl.message">
                   {{ dl.message }}
                 </span>
+              </div>
+              <div class="hf-download-shard-bar"
+                   *ngIf="dl.active && dl.totalFiles && dl.totalFiles > 1 && hasValidFileTotalBytes(dl)"
+                   data-testid="hf-download-shard-bar">
+                <mat-progress-bar
+                  mode="determinate"
+                  [value]="fileProgressValue(dl)"
+                  color="accent">
+                </mat-progress-bar>
               </div>
             </div>
           </div>
@@ -1530,9 +1547,15 @@
                     color="primary">
                   </mat-progress-bar>
                   <div class="muted small">
-                    <span *ngIf="rowDl.percent != null">{{ rowDl.percent | number:'1.0-1' }}%</span>
-                    <span *ngIf="rowDl.totalBytes && rowDl.totalBytes > 0">
-                      · {{ formatBytes(rowDl.bytesDownloaded || 0) }} / {{ formatBytes(rowDl.totalBytes) }}
+                    <span *ngIf="downloadProgressMode(rowDl) === 'determinate'">{{ downloadProgressValue(rowDl) | number:'1.0-1' }}%</span>
+                    <span *ngIf="rowDl.fileIndex && rowDl.totalFiles && rowDl.totalFiles > 1">
+                      · shard {{ rowDl.fileIndex }}/{{ rowDl.totalFiles }}
+                    </span>
+                    <span *ngIf="hasValidTotalBytes(rowDl)">
+                      · {{ formatBytes(rowDl.bytesDownloaded || 0) }} / {{ formatBytes(rowDl.totalBytes || 0) }}
+                    </span>
+                    <span *ngIf="!hasValidTotalBytes(rowDl) && rowDl.bytesDownloaded && rowDl.bytesDownloaded > 0">
+                      · {{ formatBytes(rowDl.bytesDownloaded) }} downloaded
                     </span>
                     <span *ngIf="rowDl.fileName"> · {{ rowDl.fileName }}</span>
                   </div>
@@ -1550,7 +1573,7 @@
                         [disabled]="isRepoDownloading(m.id) || localModelBusyId === m.id || !!m.cachedLocally">
                   <mat-icon>download</mat-icon>
                   <ng-container *ngIf="activeDownloadFor(m.id) as btnDl; else rowIdleLabel">
-                    {{ btnDl.percent != null ? ((btnDl.percent | number:'1.0-0') + '%') : 'Downloading…' }}
+                    {{ downloadProgressMode(btnDl) === 'determinate' ? ((downloadProgressValue(btnDl) | number:'1.0-0') + '%') : 'Downloading…' }}
                   </ng-container>
                   <ng-template #rowIdleLabel>
                     {{ localModelBusyId === m.id ? 'Starting…' : (m.cachedLocally ? 'Cached' : 'Download') }}

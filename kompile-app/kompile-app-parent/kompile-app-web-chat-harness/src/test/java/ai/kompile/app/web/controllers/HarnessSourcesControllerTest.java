@@ -703,4 +703,56 @@ class HarnessSourcesControllerTest {
         assertEquals("cancelled", cancelled.path("status").asText());
         assertFalse(cancelled.path("active").asBoolean());
     }
+
+    @Test
+    void streamingDownloadJobClearsStaleTotalBytesAcrossMultiShardTransition() throws Exception {
+        java.io.PipedOutputStream pipeOut = new java.io.PipedOutputStream();
+        java.io.PipedInputStream pipeIn = new java.io.PipedInputStream(pipeOut);
+        java.util.concurrent.CountDownLatch allowExit = new java.util.concurrent.CountDownLatch(1);
+        HarnessSourcesWebService service = new HarnessSourcesWebService(
+                (args, timeout) -> new HarnessSourcesWebService.CommandOutcome(0, "{\"ok\":true}", ""),
+                temp);
+        service.setStreamingLauncher(args -> new Process() {
+            @Override public java.io.OutputStream getOutputStream() { return java.io.OutputStream.nullOutputStream(); }
+            @Override public java.io.InputStream getInputStream() { return pipeIn; }
+            @Override public java.io.InputStream getErrorStream() { return java.io.InputStream.nullInputStream(); }
+            @Override public int waitFor() throws InterruptedException { allowExit.await(); return 0; }
+            @Override public int exitValue() { return 0; }
+            @Override public void destroy() { allowExit.countDown(); }
+            @Override public boolean isAlive() { return allowExit.getCount() > 0; }
+        });
+        HarnessSourcesController controller = new HarnessSourcesController(service);
+
+        ObjectNode started = controller.startLocalModelDownload(
+                new HarnessSourcesController.LocalModelDownloadRequest("unsloth/Qwen4-35B-A3B-MLX-4bit", null));
+        String jobId = started.path("jobId").asText();
+
+        // Simulate an earlier probing file emitting small totalBytes (19.6 MB),
+        // then shard 1/7 downloading 500 MB with unknown overall totalBytes.
+        String line1 = "{\"type\":\"progress\",\"phase\":\"downloading\",\"fileName\":\"tokenizer.json\","
+                + "\"bytesDownloaded\":19600000,\"totalBytes\":19600000,\"percent\":100.0}\n";
+        String line2 = "{\"type\":\"progress\",\"phase\":\"downloading\",\"fileName\":\"model-00001-of-00007.safetensors\","
+                + "\"fileBytesDownloaded\":500000000,\"fileTotalBytes\":2000000000,"
+                + "\"bytesDownloaded\":519600000,\"fileIndex\":1,\"totalFiles\":7}\n";
+        pipeOut.write((line1 + line2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        pipeOut.flush();
+
+        ObjectNode snap = null;
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (System.currentTimeMillis() < deadline) {
+            snap = service.getLocalModelDownload(jobId);
+            if ("model-00001-of-00007.safetensors".equals(snap.path("fileName").asText(""))) {
+                break;
+            }
+            Thread.sleep(20);
+        }
+        assertNotNull(snap);
+        assertEquals("model-00001-of-00007.safetensors", snap.path("fileName").asText());
+        assertFalse(snap.has("totalBytes"), "stale 19.6MB totalBytes must be cleared when shard omits totalBytes");
+        assertTrue(snap.path("percent").asDouble() > 0.0 && snap.path("percent").asDouble() < 15.0,
+                "expected ~3.6% shard-interpolated progress for 25% of shard 1/7, got " + snap.path("percent").asDouble());
+
+        pipeOut.close();
+        allowExit.countDown();
+    }
 }

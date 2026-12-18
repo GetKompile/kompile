@@ -1553,6 +1553,7 @@ public class KompileModelManager {
         // The fixed candidate list cannot name those files, so resolve them from
         // the downloaded index; a repo without the index is untouched.
         long shardBytes = downloadShardedWeights(
+                origin, huggingFaceRepoId, effectiveRevision,
                 modelDir.resolve("model.safetensors.index.json"),
                 baseUrl, modelDir, httpClient, hfToken, progressConsumer,
                 cumulativeBytes, structuredProgress);
@@ -1827,7 +1828,11 @@ public class KompileModelManager {
                     : repoPath;
             Path destPath = normalizedDir.resolve(localName).normalize();
             if (Files.isRegularFile(destPath)) {
-                // Already downloaded/counted during candidate probing.
+                // Support/probing files were already counted in priorBytes; only cached weight shards
+                // need to be added to both numerator and denominator for consistent resume progress.
+                if (!isAuxiliaryModelFile(localName.toLowerCase(java.util.Locale.ROOT))) {
+                    knownBatchTotal += safeFileSize(destPath);
+                }
                 continue;
             }
             Long sz = sizeByPath.get(repoPath);
@@ -1852,6 +1857,9 @@ public class KompileModelManager {
             long knownFileSize = sizeByPath.getOrDefault(repoPath, -1L);
             if (Files.isRegularFile(destPath)) {
                 long existing = safeFileSize(destPath);
+                if (!isAuxiliaryModelFile(localName.toLowerCase(java.util.Locale.ROOT))) {
+                    batchBytesWritten += existing;
+                }
                 if (progressConsumer != null) progressConsumer.accept("Cached: " + localName);
                 emitProgress(structuredProgress, new DownloadProgress(
                         "cached", localName, existing, existing,
@@ -2192,6 +2200,9 @@ public class KompileModelManager {
      * or is missing after the loop.
      */
     private long downloadShardedWeights(
+            String origin,
+            String huggingFaceRepoId,
+            String revision,
             Path indexPath,
             String baseUrl,
             Path modelDir,
@@ -2204,9 +2215,11 @@ public class KompileModelManager {
             return -1L;
         }
         java.util.Set<String> shards;
+        long metadataTotalSize = -1L;
         try {
-            JsonNode weightMap = objectMapper.readTree(indexPath.toFile())
-                    .path("weight_map");
+            JsonNode indexRoot = objectMapper.readTree(indexPath.toFile());
+            metadataTotalSize = indexRoot.path("metadata").path("total_size").asLong(-1L);
+            JsonNode weightMap = indexRoot.path("weight_map");
             if (!weightMap.isObject()) {
                 LOGGER.warn("Safetensors index {} has no weight_map; skipping shard download",
                         indexPath);
@@ -2225,13 +2238,51 @@ public class KompileModelManager {
         if (shards.isEmpty()) {
             return -1L;
         }
+        List<String> orderedShards = new ArrayList<>(shards);
+        orderedShards.sort(String::compareTo);
+
+        // Resolve exact per-shard sizes from the HuggingFace tree API so multi-shard progress bars
+        // report real totalBytes across ALL shards before shard 1 starts downloading.
+        java.util.Map<String, Long> shardSizeByName = new java.util.HashMap<>();
+        try {
+            for (HfTreeEntry entry : listHuggingFaceTree(origin, huggingFaceRepoId, revision, "", httpClient, hfToken)) {
+                if ("file".equalsIgnoreCase(entry.type()) && entry.size() > 0L) {
+                    shardSizeByName.put(entry.path(), entry.size());
+                }
+            }
+        } catch (Exception ignored) {
+            // Best-effort size discovery; fallback to index metadata.total_size below.
+        }
+        long knownShardTotal = 0L;
+        boolean allShardSizesKnown = true;
+        for (String shard : orderedShards) {
+            Path destination = modelDir.resolve(shard);
+            if (Files.isRegularFile(destination)) {
+                long existing = safeFileSize(destination);
+                if (existing > 0L) {
+                    shardSizeByName.putIfAbsent(shard, existing);
+                    knownShardTotal += existing;
+                    continue;
+                }
+            }
+            Long sz = shardSizeByName.get(shard);
+            if (sz != null && sz > 0L) {
+                knownShardTotal += sz;
+            } else {
+                allShardSizesKnown = false;
+            }
+        }
+        long batchTotalBytes = allShardSizesKnown && knownShardTotal > 0L
+                ? priorBytes + knownShardTotal
+                : (metadataTotalSize > 0L ? priorBytes + metadataTotalSize : -1L);
+
         if (progressConsumer != null) {
-            progressConsumer.accept("Fetching " + shards.size() + " sharded weight file(s)…");
+            progressConsumer.accept("Fetching " + orderedShards.size() + " sharded weight file(s)…");
         }
         long shardBytes = 0L;
-        int totalShards = shards.size();
+        int totalShards = orderedShards.size();
         int shardIdx = 0;
-        for (String shard : shards) {
+        for (String shard : orderedShards) {
             shardIdx++;
             // Shard names come from the trusted index file; reject anything that
             // is not a plain file name so ../ traversal cannot escape modelDir.
@@ -2239,18 +2290,20 @@ public class KompileModelManager {
                 throw new IOException("Safetensors index names an unsafe shard path: " + shard);
             }
             Path destination = modelDir.resolve(shard);
+            long knownFileSize = shardSizeByName.getOrDefault(shard, -1L);
             if (Files.isRegularFile(destination)) {
                 long existing = safeFileSize(destination);
                 shardBytes += existing;
                 if (progressConsumer != null) progressConsumer.accept("Cached: " + shard);
                 emitProgress(structuredProgress, new DownloadProgress(
                         "cached", shard, existing, existing,
-                        priorBytes + shardBytes, -1L, shardIdx, totalShards, "Cached: " + shard));
+                        priorBytes + shardBytes, batchTotalBytes, shardIdx, totalShards, "Cached: " + shard));
                 continue;
             }
             long written = downloadSingleFile(
                     baseUrl + "/" + shard, destination, httpClient, hfToken, progressConsumer,
-                    -1L, priorBytes + shardBytes, -1L, shardIdx, totalShards, structuredProgress, true);
+                    knownFileSize, priorBytes + shardBytes, batchTotalBytes, shardIdx, totalShards,
+                    structuredProgress, true);
             if (written < 0L || !Files.isRegularFile(destination)) {
                 throw new IOException("Failed to download SafeTensors shard " + shardIdx
                         + " of " + totalShards + ": " + shard);
@@ -2258,7 +2311,7 @@ public class KompileModelManager {
             shardBytes += written;
         }
         List<String> missing = new ArrayList<>();
-        for (String shard : shards) {
+        for (String shard : orderedShards) {
             if (!Files.isRegularFile(modelDir.resolve(shard))) {
                 missing.add(shard);
             }
@@ -2368,7 +2421,7 @@ public class KompileModelManager {
                 long fileTotal = contentLength > 0L ? contentLength : (knownFileSize > 0L ? knownFileSize : -1L);
                 long effectiveTotalBytes = batchTotalBytes > 0L
                         ? batchTotalBytes
-                        : (totalFiles <= 1 && fileTotal > 0L ? priorBytes + fileTotal : -1L);
+                        : (totalFiles == 1 && fileTotal > 0L ? priorBytes + fileTotal : -1L);
 
                 if (progressConsumer != null) progressConsumer.accept("Downloading: " + fileName);
                 emitProgress(structuredProgress, new DownloadProgress(
