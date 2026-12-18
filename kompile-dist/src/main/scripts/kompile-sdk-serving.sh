@@ -46,7 +46,7 @@ else
 fi
 
 # Prepend the dist lib dir to the native library search path so the Vert.x
-# server can load libkompile_pipelines and libkompile_c_library if needed.
+# server can load libkompile_pipelines if needed.
 export LD_LIBRARY_PATH="${DIST_HOME}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 REAL_HOME="$(cd "${HOME}" 2>/dev/null && pwd -P || echo "${HOME}")"

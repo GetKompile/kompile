@@ -285,17 +285,6 @@
             </includes>
         </fileSet>
 
-        <!-- ============ kompile-c-library (CMake-built C wrapper) ============ -->
-        <fileSet>
-            <directory>${project.parent.basedir}/kompile-c-library</directory>
-            <outputDirectory>lib</outputDirectory>
-            <includes>
-                <include>libkompile_c_library.so</include>
-                <include>libkompile_c_library.dylib</include>
-                <include>libkompile_c_library.dll</include>
-            </includes>
-        </fileSet>
-
         <!-- ============ kompile-python sdx_runtime wheel ============ -->
         <fileSet>
             <directory>${project.parent.basedir}/kompile-python/dist</directory>

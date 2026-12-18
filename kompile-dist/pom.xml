@@ -31,7 +31,7 @@
     <description>
         Curated end-to-end platform distribution. Bundles all GraalVM native images
         (CLIs, main RAG server, subprocess types, app-lite), kompile-sdk-serving,
-        shared libraries (libkompile_pipelines, libkompile_c_library), and the
+        shared libraries (libkompile_pipelines), and the
         kompile-python sdx_runtime wheel into a single platform-specific archive.
 
         Activated by -Dkompile.dist=true at the reactor root.
@@ -158,34 +158,14 @@
     <build>
         <plugins>
             <!--
-                Build the non-Maven components (kompile-c-library via CMake and
-                the kompile-python wheel via setuptools) in prepare-package,
-                so they are on disk before the assembly runs.
-
-                Both depend on libkompile_pipelines.so, which is produced by
-                kompile-pipelines-framework-runtime's native-library profile —
-                and that module is ordered before kompile-dist via the
-                pom dependency declared above.
+                Build the optional non-Maven kompile-python wheel via setuptools in
+                prepare-package, so it is on disk before the assembly runs.
             -->
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>exec-maven-plugin</artifactId>
                 <version>3.1.0</version>
                 <executions>
-                    <execution>
-                        <id>build-c-library</id>
-                        <phase>prepare-package</phase>
-                        <goals>
-                            <goal>exec</goal>
-                        </goals>
-                        <configuration>
-                            <executable>bash</executable>
-                            <workingDirectory>${project.parent.basedir}/kompile-c-library</workingDirectory>
-                            <arguments>
-                                <argument>rebuild-and-link.sh</argument>
-                            </arguments>
-                        </configuration>
-                    </execution>
                     <execution>
                         <id>build-python-wheel</id>
                         <phase>prepare-package</phase>

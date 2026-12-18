@@ -9,8 +9,6 @@ pom.xml.tag
 konduit-serving/
 kompile-cli/konduit-serving-bundle
 kompile-cli/konduit-serving-bundle.tar
-kompile-c-library/CMakeFiles
-kompile-c-library/cmake-build-debug
 pom.xml.releaseBackup
 pom.xml.versionsBackup
 pom.xml.next

@@ -2055,18 +2055,6 @@ if [ "${JARS_ONLY}" = false ] && [ "${SERVER_JARS_ONLY}" = false ]; then
     done
 fi
 
-# CMake-built C wrapper → lib/libkompile_c_library.*
-if [ "${JARS_ONLY}" = false ] && [ "${SERVER_JARS_ONLY}" = false ]; then
-    for clib_file in libkompile_c_library.so libkompile_c_library.dylib libkompile_c_library.dll; do
-        if [ -f "kompile-c-library/${clib_file}" ]; then
-            cp "kompile-c-library/${clib_file}" "${DIST_DIR}/lib/${clib_file}"
-            echo "  lib/${clib_file} ($(du -h "kompile-c-library/${clib_file}" | cut -f1))"
-        else
-            echo "  SKIP: ${clib_file} not found (build kompile-c-library with CMake to include)"
-        fi
-    done
-fi
-
 # Python sdx_runtime wheel → python/*.whl
 PYTHON_DIST="kompile-python/dist"
 WHEEL_FOUND=false
