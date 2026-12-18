@@ -102,9 +102,8 @@ convert_pytorch*.py
 .qwen/
 **/.qwen/
 
-# State the stack writes when it is run against the repo checkout itself. Generated projects
-# (kompile-fpna-v*) keep their own copies of these and those ARE tracked — the rules below are
-# root-anchored so they only exclude the dev box's working state, not a project's contents.
+# State the stack writes when it is run against the repo checkout itself. The rules below are
+# root-anchored so they only exclude the dev box's working state, not nested project contents.
 # config/ holds oauth-encryption.key, which must never reach a commit.
 /config/
 /log-archives/
@@ -166,32 +165,6 @@ data/
 
 # Generated build output projects
 kompile-rag-builds/*
-
-# Retain the portable FP&A hybrid-admission regression and its exact fixture.
-# Everything else in this generated test project, including reports and target/, stays ignored.
-!kompile-rag-builds/kompile-fpna-crawl-test/
-kompile-rag-builds/kompile-fpna-crawl-test/*
-!kompile-rag-builds/kompile-fpna-crawl-test/pom.xml
-!kompile-rag-builds/kompile-fpna-crawl-test/src/
-kompile-rag-builds/kompile-fpna-crawl-test/src/*
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/
-kompile-rag-builds/kompile-fpna-crawl-test/src/test/*
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/
-kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/*
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/
-kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/*
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/
-kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/*
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/
-kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/*
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/graph/
-kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/graph/*
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/java/ai/kompile/crawl/graph/FpnaGoldenGraphHybridAdmissionTest.java
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/
-kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/*
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/graph-quality/
-kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/graph-quality/*
-!kompile-rag-builds/kompile-fpna-crawl-test/src/test/resources/graph-quality/fpna-unified-corpus-loose-graph-golden-v1.json
 dl4j-build/
 
 # Large build artifacts
