@@ -134,30 +134,29 @@
                 </configuration>
             </plugin>
             <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-dependency-plugin</artifactId>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.3.0</version>
                 <executions>
-                    <!-- Unpack the pre-baked SameDiff importer ClassGraph scan for BOTH
-                         the JVM shaded JAR (avoiding OOM scanning a 500+ MB fat JAR under
-                         low-heap profiles like Pi 4 -Xmx512m) and the GraalVM native image. -->
+                    <!-- Bake the SameDiff importer ClassGraph scan directly from this module's
+                         classpath into target/classes/sdx-classgraph-scan.json for BOTH the JVM
+                         shaded -exec.jar (avoiding OOM scanning a 500+ MB fat JAR under low-heap
+                         profiles like Pi 4 -Xmx512m) and the GraalVM native image, with zero
+                         dependency on unpublished sdx-aot snapshots. -->
                     <execution>
-                        <id>unpack-onnx-importer-classgraph-scan</id>
-                        <phase>generate-resources</phase>
+                        <id>bake-onnx-importer-classgraph-scan</id>
+                        <phase>process-classes</phase>
                         <goals>
-                            <goal>unpack</goal>
+                            <goal>java</goal>
                         </goals>
                         <configuration>
-                            <outputDirectory>${project.build.outputDirectory}</outputDirectory>
-                            <artifactItems>
-                                <artifactItem>
-                                    <groupId>org.eclipse.deeplearning4j</groupId>
-                                    <artifactId>sdx-aot</artifactId>
-                                    <version>${nd4j.version}</version>
-                                    <type>jar</type>
-                                    <overWrite>true</overWrite>
-                                    <includes>sdx-classgraph-scan.json</includes>
-                                </artifactItem>
-                            </artifactItems>
+                            <mainClass>ai.kompile.pipeline.serving.subprocess.PipelineClassGraphScanBaker</mainClass>
+                            <classpathScope>compile</classpathScope>
+                            <includeProjectDependencies>true</includeProjectDependencies>
+                            <includePluginDependencies>false</includePluginDependencies>
+                            <arguments>
+                                <argument>${project.build.outputDirectory}/sdx-classgraph-scan.json</argument>
+                            </arguments>
                         </configuration>
                     </execution>
                 </executions>
