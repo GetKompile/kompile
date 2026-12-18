@@ -18,7 +18,12 @@ package ai.kompile.cli.main.chat.enforcer;
 
 import ai.kompile.cli.main.chat.harness.HarnessConfig;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -93,8 +98,10 @@ public final class BuildEnforcerPolicy {
     /** Test seam: when non-null, wins over config and environment. */
     static volatile Boolean testOverride;
 
-    private static volatile long cacheReadAt;
-    private static volatile boolean cachedEnabled;
+    private record Snapshot(Path configPath, Path harnessPath, long readAt, boolean enabled,
+                            List<CommandEnforcerConfig.CompiledBan> bans) { }
+
+    private static volatile Snapshot cache;
 
     /**
      * Violation message for a segment head command, or {@code null} when the head is
@@ -116,6 +123,41 @@ public final class BuildEnforcerPolicy {
         return null;
     }
 
+    /**
+     * Violation message when a command matches a user-configured build ban regex
+     * ({@code ~/.kompile/config/build-enforcer-config.json}), or {@code null} when compliant
+     * (or the enforcer is disabled). Enforced on both the {@code build} tool and raw shell tools.
+     */
+    public static String patternViolation(String command) {
+        if (command == null || command.isBlank() || !isEnabled()) {
+            return null;
+        }
+        String matched = CommandEnforcerConfig.matchingBan(snapshot().bans(), command);
+        if (matched != null) {
+            return "Build command blocked by the build enforcer (matched ban pattern `"
+                    + matched + "`). Ask the user or adjust patterns with `/build-enforcer`";
+        }
+        return null;
+    }
+
+    /**
+     * Load the persisted build enforcer config, falling back to {@link HarnessConfig#isBuildEnforcerEnabled()}
+     * for {@code enabled} when {@code ~/.kompile/config/build-enforcer-config.json} does not exist yet.
+     */
+    public static CommandEnforcerConfig loadConfig() throws IOException {
+        Path path = CommandEnforcerConfig.buildPath();
+        if (Files.exists(path)) {
+            return CommandEnforcerConfig.load(path, true);
+        }
+        boolean legacyEnabled = true;
+        try {
+            legacyEnabled = HarnessConfig.load().isBuildEnforcerEnabled();
+        } catch (RuntimeException ignored) {
+            // fail closed to default-on
+        }
+        return new CommandEnforcerConfig(legacyEnabled, List.of());
+    }
+
     /** True when the build enforcer is active (default on; env/config can disable). */
     public static boolean isEnabled() {
         Boolean override = testOverride;
@@ -132,23 +174,34 @@ public final class BuildEnforcerPolicy {
                 return true;
             }
         }
-        long now = System.currentTimeMillis();
-        if (now - cacheReadAt < CACHE_TTL_MS) {
-            return cachedEnabled;
-        }
-        boolean enabled;
-        try {
-            enabled = HarnessConfig.load().isBuildEnforcerEnabled();
-        } catch (RuntimeException e) {
-            enabled = true; // fail closed to the default-on posture on config read failure
-        }
-        cachedEnabled = enabled;
-        cacheReadAt = now;
-        return enabled;
+        return snapshot().enabled();
     }
 
-    /** Drop the config cache so a harness-config edit is observed on the next call. */
-    static void resetCache() {
-        cacheReadAt = 0;
+    private static Snapshot snapshot() {
+        Path configPath = CommandEnforcerConfig.buildPath();
+        Path harnessPath = HarnessConfig.getConfigFilePath();
+        long now = System.currentTimeMillis();
+        Snapshot current = cache;
+        if (current != null
+                && Objects.equals(current.configPath(), configPath)
+                && Objects.equals(current.harnessPath(), harnessPath)
+                && (now - current.readAt()) < CACHE_TTL_MS) {
+            return current;
+        }
+        Snapshot loaded;
+        try {
+            CommandEnforcerConfig cfg = loadConfig();
+            loaded = new Snapshot(configPath, harnessPath, now, cfg.enabled(), cfg.compileAll());
+        } catch (IOException | RuntimeException e) {
+            // fail closed to the default-on posture on config read failure
+            loaded = new Snapshot(configPath, harnessPath, now, true, List.of());
+        }
+        cache = loaded;
+        return loaded;
+    }
+
+    /** Drop the config cache so a config edit is observed on the next call. */
+    public static void resetCache() {
+        cache = null;
     }
 }
