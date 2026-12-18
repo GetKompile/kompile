@@ -378,6 +378,62 @@ jobs:
           fi
 
           fetch_framework "${SDX_URL}" "${SDX_SHA}" "sdx-llm-ios"
+          if [[ ! -f "${FW_DIR}/sdx-llm-ios.xcframework/Info.plist" ]]; then
+            # Auto-resolve verified sdx-llm-ios.xcframework from DL4J Central Snapshots
+            # (org.eclipse.deeplearning4j:sdx-aot:1.0.0-SNAPSHOT:zip:ios-arm64-metal-xcframework).
+            python3 - "${FW_DIR}" "${RUNNER_TEMP}/sdx-llm-ios-snapshot.xcframework.zip" <<'PY' || true
+          import hashlib, os, subprocess, sys, urllib.request, xml.etree.ElementTree as ET
+
+          fw_dir, zip_path = sys.argv[1:3]
+          repo = os.environ.get(
+              "DL4J_MAVEN_REPOSITORY_URL",
+              "https://central.sonatype.com/repository/maven-snapshots/",
+          ).rstrip("/")
+          base = f"{repo}/org/eclipse/deeplearning4j/sdx-aot/1.0.0-SNAPSHOT"
+          try:
+              with urllib.request.urlopen(f"{base}/maven-metadata.xml", timeout=30) as r:
+                  xml_bytes = r.read()
+          except Exception as exc:
+              print(f"::notice::Could not query Central Snapshots for sdx-aot iOS XCFramework: {exc}")
+              raise SystemExit(0)
+
+          root = ET.fromstring(xml_bytes)
+          selected = None
+          for sv in root.findall("./versioning/snapshotVersions/snapshotVersion"):
+              cls = (sv.findtext("classifier") or "").strip()
+              ext = (sv.findtext("extension") or "").strip()
+              val = (sv.findtext("value") or "").strip()
+              if cls == "ios-arm64-metal-xcframework" and ext == "zip" and val:
+                  selected = f"sdx-aot-{val}-{cls}.{ext}"
+                  break
+          if not selected:
+              print("::notice::No ios-arm64-metal-xcframework published in Central Snapshots yet; continuing with guarded Swift imports.")
+              raise SystemExit(0)
+
+          art_url = f"{base}/{selected}"
+          print(f"Downloading verified sdx-llm-ios.xcframework from {art_url} ...")
+          urllib.request.urlretrieve(art_url, zip_path)
+          try:
+              with urllib.request.urlopen(f"{art_url}.sha1", timeout=30) as r:
+                  expected_sha1 = r.read().decode("ascii").strip().split()[0].lower()
+              h = hashlib.sha1()
+              with open(zip_path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              actual_sha1 = h.hexdigest().lower()
+              if actual_sha1 != expected_sha1:
+                  raise SystemExit(f"SHA-1 mismatch for {selected}: expected {expected_sha1}, got {actual_sha1}")
+          except SystemExit:
+              raise
+          except Exception as exc:
+              print(f"::warning::Could not verify .sha1 sidecar for {selected}: {exc}")
+
+          subprocess.run(["ditto", "-x", "-k", zip_path, fw_dir], check=True)
+          if not os.path.isfile(os.path.join(fw_dir, "sdx-llm-ios.xcframework", "Info.plist")):
+              raise SystemExit(f"Extracted {selected} did not contain sdx-llm-ios.xcframework/Info.plist")
+          print(f"Staged verified sdx-llm-ios.xcframework from Central Snapshots ({selected}).")
+          PY
+          fi
           fetch_framework "${KGR_URL}" "${KGR_SHA}" "kompile-reasoning-ios-arm64"
           fetch_framework "${KMH_URL}" "${KMH_SHA}" "kompile-harness-ios-arm64"
 

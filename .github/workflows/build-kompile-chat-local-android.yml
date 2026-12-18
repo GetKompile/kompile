@@ -590,33 +590,65 @@ jobs:
             ARTIFACT_MODE="release-consumer"
             AAR_KIND="release-provider"
           else
-            echo "::notice::No sdxReleaseTag/sdxAarUrl supplied; synthesizing compile/unit-test-only SDX AAR from ${DL4J_MAVEN_REPOSITORY_URL}."
-            JARS_DIR="${OUT_DIR}/jars"
-            MERGED_DIR="${OUT_DIR}/merged"
-            mkdir -p "${JARS_DIR}" "${MERGED_DIR}"
-            for artifact in \
-              "org.eclipse.deeplearning4j:nd4j-sdx-preset:1.0.0-SNAPSHOT:jar" \
-              "org.eclipse.deeplearning4j:nd4j-sdx-model:1.0.0-SNAPSHOT:jar" \
-              "org.eclipse.deeplearning4j:nd4j-sdx:1.0.0-SNAPSHOT:jar" \
-              "org.eclipse.deeplearning4j:tokenizers-native:1.0.0-SNAPSHOT:jar" \
-              "org.eclipse.deeplearning4j:tokenizers-native-preset:1.0.0-SNAPSHOT:jar"; do
-              mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
-                -Dartifact="${artifact}" \
-                -DoutputDirectory="${JARS_DIR}" \
-                -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
-            done
-            for jar_file in "${JARS_DIR}"/*.jar; do
-              unzip -oq "${jar_file}" -d "${MERGED_DIR}"
-            done
-            rm -rf "${MERGED_DIR}/META-INF" \
-              "${MERGED_DIR}/org/nd4j/dsp/runtime/SdxLlm.class" \
-              "${MERGED_DIR}/org/nd4j/dsp/runtime/"SdxLlm'$'*.class
-            (cd "${MERGED_DIR}" && jar cf "${OUT_DIR}/classes.jar" .)
-            cat > "${OUT_DIR}/AndroidManifest.xml" <<'XML'
+            # First try resolving the verified device-only provider AAR published to
+            # Central Snapshots (org.eclipse.deeplearning4j:nd4j-sdx:1.0.0-SNAPSHOT:aar:android-arm64-<variant>).
+            case "${FLAVOR}" in
+              vulkan)   SDX_AAR_VARIANT="vulkan" ;;
+              hexagon)  SDX_AAR_VARIANT="hexagon" ;;
+              tensorG3) SDX_AAR_VARIANT="tensor-g3" ;;
+              tensorG5) SDX_AAR_VARIANT="google-tensor-g5" ;;
+              *)        SDX_AAR_VARIANT="" ;;
+            esac
+            SNAPSHOT_AAR_RESOLVED=0
+            if [[ -n "${SDX_AAR_VARIANT}" ]]; then
+              SNAP_DIR="${OUT_DIR}/snapshot-aar"
+              mkdir -p "${SNAP_DIR}"
+              if mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+                -Dartifact="org.eclipse.deeplearning4j:nd4j-sdx:1.0.0-SNAPSHOT:aar:android-arm64-${SDX_AAR_VARIANT}" \
+                -DoutputDirectory="${SNAP_DIR}" \
+                -Dmdep.stripVersion=true \
+                -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"; then
+                CANDIDATE_AAR="$(find "${SNAP_DIR}" -maxdepth 1 -name '*.aar' | head -n 1)"
+                if [[ -s "${CANDIDATE_AAR}" ]] && unzip -Z1 "${CANDIDATE_AAR}" | grep -Eq '^jni/arm64-v8a/lib(nd4j|litert)'; then
+                  cp -f "${CANDIDATE_AAR}" "${AAR_PATH}"
+                  ARTIFACT_MODE="release-consumer"
+                  AAR_KIND="release-provider"
+                  SNAPSHOT_AAR_RESOLVED=1
+                  echo "Resolved verified provider AAR from Central Snapshots: android-arm64-${SDX_AAR_VARIANT}"
+                  unzip -Z1 "${AAR_PATH}" | grep '^jni/arm64-v8a/' || true
+                fi
+              fi
+            fi
+
+            if [[ "${SNAPSHOT_AAR_RESOLVED}" != "1" ]]; then
+              echo "::notice::No published provider AAR found for ${FLAVOR}; synthesizing compile/unit-test-only SDX AAR from ${DL4J_MAVEN_REPOSITORY_URL}."
+              JARS_DIR="${OUT_DIR}/jars"
+              MERGED_DIR="${OUT_DIR}/merged"
+              mkdir -p "${JARS_DIR}" "${MERGED_DIR}"
+              for artifact in \
+                "org.eclipse.deeplearning4j:nd4j-sdx-preset:1.0.0-SNAPSHOT:jar" \
+                "org.eclipse.deeplearning4j:nd4j-sdx-model:1.0.0-SNAPSHOT:jar" \
+                "org.eclipse.deeplearning4j:nd4j-sdx:1.0.0-SNAPSHOT:jar" \
+                "org.eclipse.deeplearning4j:tokenizers-native:1.0.0-SNAPSHOT:jar" \
+                "org.eclipse.deeplearning4j:tokenizers-native-preset:1.0.0-SNAPSHOT:jar"; do
+                mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+                  -Dartifact="${artifact}" \
+                  -DoutputDirectory="${JARS_DIR}" \
+                  -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"
+              done
+              for jar_file in "${JARS_DIR}"/*.jar; do
+                unzip -oq "${jar_file}" -d "${MERGED_DIR}"
+              done
+              rm -rf "${MERGED_DIR}/META-INF" \
+                "${MERGED_DIR}/org/nd4j/dsp/runtime/SdxLlm.class" \
+                "${MERGED_DIR}/org/nd4j/dsp/runtime/"SdxLlm'$'*.class
+              (cd "${MERGED_DIR}" && jar cf "${OUT_DIR}/classes.jar" .)
+              cat > "${OUT_DIR}/AndroidManifest.xml" <<'XML'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="org.eclipse.deeplearning4j.sdx.ci" />
           XML
-            (cd "${OUT_DIR}" && zip -q "${AAR_PATH}" AndroidManifest.xml classes.jar)
+              (cd "${OUT_DIR}" && zip -q "${AAR_PATH}" AndroidManifest.xml classes.jar)
+            fi
           fi
 
           AAR_SHA="$(sha256sum "${AAR_PATH}" | awk '{print $1}')"
@@ -696,8 +728,8 @@ jobs:
 
           APK_FILE="$(find "app/build/outputs/apk/${FLAVOR}/${BUILD_TYPE}" -maxdepth 1 -name '*.apk' | head -n 1)"
           test -f "${APK_FILE}"
+          APK_ENTRIES="$(unzip -Z1 "${APK_FILE}")"
           if [[ -n "${JNI_DIR}" && -d "${JNI_DIR}/arm64-v8a" ]]; then
-            APK_ENTRIES="$(unzip -Z1 "${APK_FILE}")"
             for so_path in "${JNI_DIR}/arm64-v8a"/*.so; do
               [[ -f "${so_path}" ]] || continue
               so_name="$(basename "${so_path}")"
@@ -706,9 +738,27 @@ jobs:
                 exit 1
               fi
             done
-            echo "Verified embedded arm64-v8a AOT/JNI libraries inside ${APK_FILE}:"
-            grep '^lib/arm64-v8a/' <<< "${APK_ENTRIES}"
           fi
+          if [[ "${AAR_KIND}" == "release-provider" ]]; then
+            REQUIRED_PROVIDER_SOS=(
+              "libjnisdx.so"
+              "libjnitokenizers.so"
+              "libtokenizers_wrapper.so"
+              "libtokenizers_ffi.so"
+            )
+            case "${FLAVOR}" in
+              vulkan)   REQUIRED_PROVIDER_SOS+=("libnd4jvulkan.so") ;;
+              tensorG3) REQUIRED_PROVIDER_SOS+=("libnd4jnnapi.so" "libarm_compute.so") ;;
+            esac
+            for so_name in "${REQUIRED_PROVIDER_SOS[@]}"; do
+              if ! grep -Fxq "lib/arm64-v8a/${so_name}" <<< "${APK_ENTRIES}"; then
+                echo "ERROR: Expected SDX provider library missing from APK: lib/arm64-v8a/${so_name}" >&2
+                exit 1
+              fi
+            done
+          fi
+          echo "Verified embedded arm64-v8a native libraries inside ${APK_FILE}:"
+          grep '^lib/arm64-v8a/' <<< "${APK_ENTRIES}" || true
           echo "apk_file=kompile-chat-local/mobile/android/${APK_FILE}" >> "$GITHUB_OUTPUT"
 
       - name: Sign release APK (when signing secrets are configured)
