@@ -7,6 +7,7 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.factory.Environment;
+import org.nd4j.nativeblas.NativeOps;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -14,8 +15,10 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -194,5 +197,17 @@ class ServingSubprocessDeviceMemoryLimitsTest {
         doThrow(rejection).when(environment).setDeviceLimit(0, 8192L);
         assertEquals(rejection, assertThrows(IllegalStateException.class,
                 () -> ServingSubprocessMain.applyDeviceMemoryLimits(environment, 1, List.of(8192L))));
+    }
+
+    @Test
+    void skipsProactiveSoftLimitOnSingleDeviceAndAppliesOnMultiDevice() {
+        NativeOps nativeOps = mock(NativeOps.class);
+        assertFalse(ServingSubprocessMain.applyProactiveMemoryPoolSoftLimit(nativeOps, 80, 1));
+        assertFalse(ServingSubprocessMain.applyProactiveMemoryPoolSoftLimit(nativeOps, 80, 0));
+        assertFalse(ServingSubprocessMain.applyProactiveMemoryPoolSoftLimit(nativeOps, 0, 2));
+        verify(nativeOps, never()).setMemoryPoolSoftLimitPercent(anyInt());
+
+        assertTrue(ServingSubprocessMain.applyProactiveMemoryPoolSoftLimit(nativeOps, 80, 2));
+        verify(nativeOps).setMemoryPoolSoftLimitPercent(80);
     }
 }

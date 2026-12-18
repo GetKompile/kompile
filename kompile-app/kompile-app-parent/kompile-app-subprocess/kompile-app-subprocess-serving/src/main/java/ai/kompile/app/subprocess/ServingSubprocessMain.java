@@ -35,6 +35,7 @@ import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.imports.converters.DifferentialFunctionClassHolder;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Environment;
+import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -148,13 +149,16 @@ public class ServingSubprocessMain {
                 }
             }
 
-            // Set proactive soft limit on CudaMemoryPool
+            // Set proactive soft limit on CudaMemoryPool only on multi-GPU hosts.
+            // On a single-GPU / APU host (e.g. DGX Spark), there is no peer GPU to route
+            // overflow to; enabling a proactive soft limit diverts allocations off GPU into
+            // pinned host memory (hitting the 8 GB pinned cap) instead of using local memory.
             int softLimitPercent = servingArgs.gpuSoftLimitPercent();
             if (softLimitPercent > 0) {
                 try {
-                    var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
-                    nativeOps.setMemoryPoolSoftLimitPercent(softLimitPercent);
-                    logger.info("CudaMemoryPool soft limit set to {}%", softLimitPercent);
+                    NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+                    int deviceCount = Nd4j.getAffinityManager().getNumberOfDevices();
+                    applyProactiveMemoryPoolSoftLimit(nativeOps, softLimitPercent, deviceCount);
                 } catch (Exception e) {
                     logger.debug("Could not set memory pool soft limit (CPU backend or method not available): {}", e.getMessage());
                 }
@@ -242,6 +246,7 @@ public class ServingSubprocessMain {
                 if (idleTracker != null) idleTracker.onRequestStart();
                 try {
                     preloadModel(components.languageModel(), servingArgs, nd4jConfig);
+                    preloadTracker.setPhase("Finalizing GPU memory pools");
                     trimGpuMemoryPools("post-model-preload");
                     preloadTracker.markComplete();
                 } catch (Exception failure) {
@@ -476,6 +481,7 @@ public class ServingSubprocessMain {
         private final CountDownLatch done = new CountDownLatch(1);
         private final AtomicBoolean active = new AtomicBoolean(true);
         private final AtomicReference<String> error = new AtomicReference<>();
+        private final AtomicReference<String> phase = new AtomicReference<>(DEFAULT_PRELOAD_PHASE);
 
         PreloadTracker(String modelId) {
             this.modelId = modelId;
@@ -488,6 +494,17 @@ public class ServingSubprocessMain {
 
         String modelId() {
             return modelId;
+        }
+
+        String phase() {
+            String current = phase.get();
+            return (current == null || current.isBlank()) ? DEFAULT_PRELOAD_PHASE : current;
+        }
+
+        void setPhase(String nextPhase) {
+            if (nextPhase != null && !nextPhase.isBlank()) {
+                phase.set(nextPhase.trim());
+            }
         }
 
         long elapsedMs() {
@@ -579,7 +596,7 @@ public class ServingSubprocessMain {
                         }
                         Object existingPhase = body.get("loadingPhase");
                         if (existingPhase == null || String.valueOf(existingPhase).isBlank()) {
-                            body.put("loadingPhase", PreloadTracker.DEFAULT_PRELOAD_PHASE);
+                            body.put("loadingPhase", preloadTracker.phase());
                         }
                         Object existingElapsed = body.get("loadElapsedMs");
                         if (!(existingElapsed instanceof Number n) || n.longValue() < 0) {
@@ -1108,6 +1125,20 @@ public class ServingSubprocessMain {
                 logger.debug("Could not enable op timing via framework API: {}", e.getMessage());
             }
         }
+    }
+
+    static boolean applyProactiveMemoryPoolSoftLimit(NativeOps nativeOps, int softLimitPercent, int deviceCount) {
+        if (nativeOps == null || softLimitPercent <= 0) {
+            return false;
+        }
+        if (deviceCount <= 1) {
+            logger.info("Skipping CudaMemoryPool proactive soft limit ({}%) on single-device host (devices={})",
+                    softLimitPercent, deviceCount);
+            return false;
+        }
+        nativeOps.setMemoryPoolSoftLimitPercent(softLimitPercent);
+        logger.info("CudaMemoryPool soft limit set to {}% across {} devices", softLimitPercent, deviceCount);
+        return true;
     }
 
     static void applyNd4jEnvironmentConfig(Environment environment, Nd4jEnvironmentConfig config) {
