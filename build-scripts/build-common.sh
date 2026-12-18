@@ -362,6 +362,8 @@ KOMPILE_PLATFORMS=(
   "linux-x86_64-cuda-12.9-zluda-rocm-10.0.0"
   "linux-x86_64-vulkan"
   "linux-x86_64-vulkan-compile"
+  "linux-arm64-vulkan"
+  "linux-arm64-vulkan-compile"
   "linux-x86_64-hexagon"
   "linux-x86_64-tpu"
 )

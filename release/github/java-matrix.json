@@ -73,6 +73,8 @@
     {"classifier": "linux-x86_64-cuda-12.9-zluda-rocm-10.0.0", "variant": "amd-zluda"},
     {"classifier": "linux-x86_64-vulkan", "variant": "full"},
     {"classifier": "linux-x86_64-vulkan-compile", "variant": "full"},
+    {"classifier": "linux-arm64-vulkan", "variant": "full"},
+    {"classifier": "linux-arm64-vulkan-compile", "variant": "full"},
     {"classifier": "linux-x86_64-hexagon", "variant": "full"},
     {"classifier": "linux-x86_64-tpu", "variant": "full"}
   ]

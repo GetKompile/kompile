@@ -135,14 +135,16 @@ public class PipelineServingSubprocessMain {
     }
 
     private static void configureImporterClassGraphScan() {
-        if (!NativeImageInfo.isRunningInNativeImage()
-                || System.getProperty(ND4JSystemProperties.CLASS_GRAPH_SCAN_RESOURCES) != null) {
+        if (System.getProperty(ND4JSystemProperties.CLASS_GRAPH_SCAN_RESOURCES) != null) {
             return;
         }
         if (PipelineServingSubprocessMain.class.getResource(
                 "/" + IMPORTER_CLASS_GRAPH_SCAN_RESOURCE) == null) {
-            throw new IllegalStateException("Native pipeline runtime is missing "
-                    + IMPORTER_CLASS_GRAPH_SCAN_RESOURCE);
+            if (NativeImageInfo.isRunningInNativeImage()) {
+                throw new IllegalStateException("Native pipeline runtime is missing "
+                        + IMPORTER_CLASS_GRAPH_SCAN_RESOURCE);
+            }
+            return;
         }
         System.setProperty(ND4JSystemProperties.CLASS_GRAPH_SCAN_RESOURCES,
                 IMPORTER_CLASS_GRAPH_SCAN_RESOURCE);

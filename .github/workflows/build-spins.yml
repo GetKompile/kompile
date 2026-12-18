@@ -189,7 +189,10 @@ jobs:
                 continue;
               }
               for (const platform of rawPlatforms) {
-                if ((spec.backendProfile.startsWith('cuda-') || spec.backendProfile === 'vulkan') && !platform.endsWith('-x86_64')) {
+                if (spec.backendProfile.startsWith('cuda-') && !platform.endsWith('-x86_64')) {
+                  continue;
+                }
+                if (spec.backendProfile === 'vulkan' && platform !== 'linux-x86_64' && platform !== 'linux-arm64' && platform !== 'windows-x86_64') {
                   continue;
                 }
                 if (spec.backendProfile === 'cpu-mps' && platform !== 'macosx-arm64') {
