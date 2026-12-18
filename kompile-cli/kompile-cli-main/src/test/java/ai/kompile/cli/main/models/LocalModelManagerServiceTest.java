@@ -776,4 +776,96 @@ class LocalModelManagerServiceTest {
             }
         }
     }
+
+    @Test
+    void downloadDirectFallbackSupportsParallelRangeDownloadAndPerChunkRetry(@TempDir Path tempDir) throws Exception {
+        final int payloadSize = 64 * 1024;
+        byte[] expected = new byte[payloadSize];
+        for (int i = 0; i < payloadSize; i++) {
+            expected[i] = (byte) ((i * 29 + 5) & 0xFF);
+        }
+        List<String> rangeHeaders = new java.util.concurrent.CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean failedChunkOnce = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.ExecutorService serverPool = java.util.concurrent.Executors.newFixedThreadPool(8);
+
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.setExecutor(serverPool);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/api/models/org/fast-gguf/tree/main".equals(path)) {
+                byte[] body = ("[{\"type\":\"file\",\"path\":\"fast-q4_k_m.gguf\",\"size\":" + payloadSize + "}]")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(body);
+                }
+                return;
+            }
+            if ("/org/fast-gguf/resolve/main/fast-q4_k_m.gguf".equals(path)) {
+                String range = exchange.getRequestHeaders().getFirst("Range");
+                rangeHeaders.add(String.valueOf(range));
+                if (range != null && range.startsWith("bytes=")) {
+                    String[] parts = range.substring("bytes=".length()).split("-");
+                    int start = Integer.parseInt(parts[0]);
+                    int end = Math.min(payloadSize - 1, Integer.parseInt(parts[1]));
+                    if (start == 16384 && failedChunkOnce.compareAndSet(false, true)) {
+                        exchange.sendResponseHeaders(503, -1);
+                        exchange.close();
+                        return;
+                    }
+                    int len = end - start + 1;
+                    exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
+                    exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + payloadSize);
+                    exchange.sendResponseHeaders(206, len);
+                    try (var out = exchange.getResponseBody()) {
+                        out.write(expected, start, len);
+                    }
+                    return;
+                }
+                exchange.sendResponseHeaders(200, payloadSize);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(expected);
+                }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        startedServers.add(hub);
+
+        String prevBase = System.getProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+        String prevConc = System.getProperty("kompile.hf.download.concurrency");
+        String prevChunk = System.getProperty("kompile.hf.download.chunkBytes");
+        String prevMin = System.getProperty("kompile.hf.download.parallelMinBytes");
+        System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP,
+                "http://127.0.0.1:" + hub.getAddress().getPort());
+        System.setProperty("kompile.hf.download.concurrency", "4");
+        System.setProperty("kompile.hf.download.chunkBytes", "8192");
+        System.setProperty("kompile.hf.download.parallelMinBytes", "16384");
+        try {
+            List<LocalModelDownloadProgress> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+            Path dir = HuggingFaceModelSearch.downloadDirectFallback(
+                    "org/fast-gguf", "main", null, tempDir.resolve("pipelines"), events::add, null);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(expected, Files.readAllBytes(dir.resolve("fast-q4_k_m.gguf")));
+            assertTrue(failedChunkOnce.get(), "Expected transient chunk 503 retry to fire");
+            assertTrue(rangeHeaders.size() >= 9,
+                    "Expected >= 9 range requests across chunks + retry, got: " + rangeHeaders);
+            LocalModelDownloadProgress completed = events.stream()
+                    .filter(e -> "completed".equals(e.phase()))
+                    .findFirst().orElseThrow();
+            assertEquals(payloadSize, completed.bytesDownloaded());
+        } finally {
+            if (prevBase == null) System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
+            else System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prevBase);
+            if (prevConc == null) System.clearProperty("kompile.hf.download.concurrency");
+            else System.setProperty("kompile.hf.download.concurrency", prevConc);
+            if (prevChunk == null) System.clearProperty("kompile.hf.download.chunkBytes");
+            else System.setProperty("kompile.hf.download.chunkBytes", prevChunk);
+            if (prevMin == null) System.clearProperty("kompile.hf.download.parallelMinBytes");
+            else System.setProperty("kompile.hf.download.parallelMinBytes", prevMin);
+            serverPool.shutdownNow();
+        }
+    }
 }

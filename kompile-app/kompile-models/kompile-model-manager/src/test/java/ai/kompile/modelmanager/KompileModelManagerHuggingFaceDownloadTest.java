@@ -519,6 +519,165 @@ class KompileModelManagerHuggingFaceDownloadTest {
     }
 
     @Test
+    void parallelRangeDownloadReassemblesMultiChunkFileWithChunkRetryAndAuthStripping() throws Exception {
+        final int payloadSize = 64 * 1024;
+        byte[] expected = new byte[payloadSize];
+        for (int i = 0; i < payloadSize; i++) {
+            expected[i] = (byte) ((i * 31 + 17) & 0xFF);
+        }
+
+        List<String> cdnRangeHeaders = new CopyOnWriteArrayList<>();
+        List<String> cdnAuthHeaders = new CopyOnWriteArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean injectedChunk3Failure = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.concurrent.ExecutorService serverPool = java.util.concurrent.Executors.newFixedThreadPool(8);
+
+        HttpServer cdn = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        cdn.setExecutor(serverPool);
+        cdn.createContext("/cdn/model.gguf", exchange -> {
+            cdnAuthHeaders.add(String.valueOf(exchange.getRequestHeaders().getFirst("Authorization")));
+            String range = exchange.getRequestHeaders().getFirst("Range");
+            cdnRangeHeaders.add(String.valueOf(range));
+            if (range != null && range.startsWith("bytes=")) {
+                String[] parts = range.substring("bytes=".length()).split("-");
+                int start = Integer.parseInt(parts[0]);
+                int end = Math.min(payloadSize - 1, Integer.parseInt(parts[1]));
+                if (start == 24576 && injectedChunk3Failure.compareAndSet(false, true)) {
+                    exchange.sendResponseHeaders(503, -1);
+                    exchange.close();
+                    return;
+                }
+                int len = end - start + 1;
+                exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
+                exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + payloadSize);
+                exchange.sendResponseHeaders(206, len);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(expected, start, len);
+                }
+                return;
+            }
+            exchange.sendResponseHeaders(200, payloadSize);
+            try (var out = exchange.getResponseBody()) {
+                out.write(expected);
+            }
+        });
+        cdn.start();
+
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.setExecutor(serverPool);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/org/parallel-model/resolve/main/model.gguf")) {
+                exchange.getResponseHeaders().set("Location",
+                        "http://127.0.0.1:" + cdn.getAddress().getPort() + "/cdn/model.gguf");
+                exchange.sendResponseHeaders(302, -1);
+                exchange.close();
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+
+        String prevConc = System.getProperty("kompile.hf.download.concurrency");
+        String prevChunk = System.getProperty("kompile.hf.download.chunkBytes");
+        String prevMin = System.getProperty("kompile.hf.download.parallelMinBytes");
+        System.setProperty("kompile.hf.download.concurrency", "4");
+        System.setProperty("kompile.hf.download.chunkBytes", "8192");
+        System.setProperty("kompile.hf.download.parallelMinBytes", "16384");
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+            List<KompileModelManager.DownloadProgress> events = new CopyOnWriteArrayList<>();
+
+            Path dir = manager.downloadPipelineModel(
+                    "org/parallel-model", "main", "hf-secret-parallel", null, events::add);
+
+            byte[] actual = Files.readAllBytes(dir.resolve("model.gguf"));
+            assertArrayEquals(expected, actual, "Parallel ranged download must reassemble exact bytes");
+            assertTrue(injectedChunk3Failure.get(), "Test must exercise per-chunk transient 503 retry");
+            assertTrue(cdnRangeHeaders.size() >= 9,
+                    "Expected >= 9 range requests (8 chunks + 1 chunk retry), got: " + cdnRangeHeaders);
+            assertTrue(cdnAuthHeaders.stream().allMatch("null"::equals),
+                    "Cross-origin CDN chunk requests must never receive HF Authorization header: " + cdnAuthHeaders);
+            KompileModelManager.DownloadProgress completed = events.stream()
+                    .filter(e -> "completed".equals(e.phase()))
+                    .findFirst().orElseThrow();
+            assertEquals(payloadSize, completed.bytesDownloaded());
+        } finally {
+            restoreProp("kompile.hf.download.concurrency", prevConc);
+            restoreProp("kompile.hf.download.chunkBytes", prevChunk);
+            restoreProp("kompile.hf.download.parallelMinBytes", prevMin);
+            hub.stop(0);
+            cdn.stop(0);
+            serverPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void parallelRangeDownloadFallsBackToSingleStreamWhenSubsequentChunkReturns200() throws Exception {
+        final int payloadSize = 40 * 1024;
+        byte[] expected = new byte[payloadSize];
+        for (int i = 0; i < payloadSize; i++) {
+            expected[i] = (byte) ((i * 13 + 7) & 0xFF);
+        }
+
+        java.util.concurrent.ExecutorService serverPool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.setExecutor(serverPool);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/org/fallback-model/resolve/main/model.gguf")) {
+                String range = exchange.getRequestHeaders().getFirst("Range");
+                if (range != null && range.equals("bytes=0-8191")) {
+                    exchange.getResponseHeaders().set("Content-Range", "bytes 0-8191/" + payloadSize);
+                    exchange.sendResponseHeaders(206, 8192);
+                    try (var out = exchange.getResponseBody()) {
+                        out.write(expected, 0, 8192);
+                    }
+                    return;
+                }
+                // Simulate a misbehaving proxy/CDN that returns HTTP 200 for non-zero offsets.
+                exchange.sendResponseHeaders(200, payloadSize);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(expected);
+                }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+
+        String prevConc = System.getProperty("kompile.hf.download.concurrency");
+        String prevChunk = System.getProperty("kompile.hf.download.chunkBytes");
+        String prevMin = System.getProperty("kompile.hf.download.parallelMinBytes");
+        System.setProperty("kompile.hf.download.concurrency", "4");
+        System.setProperty("kompile.hf.download.chunkBytes", "8192");
+        System.setProperty("kompile.hf.download.parallelMinBytes", "16384");
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            Path dir = manager.downloadPipelineModel("org/fallback-model", "main", null, null);
+            assertArrayEquals(expected, Files.readAllBytes(dir.resolve("model.gguf")));
+        } finally {
+            restoreProp("kompile.hf.download.concurrency", prevConc);
+            restoreProp("kompile.hf.download.chunkBytes", prevChunk);
+            restoreProp("kompile.hf.download.parallelMinBytes", prevMin);
+            hub.stop(0);
+            serverPool.shutdownNow();
+        }
+    }
+
+    private static void restoreProp(String key, String value) {
+        if (value == null) {
+            System.clearProperty(key);
+        } else {
+            System.setProperty(key, value);
+        }
+    }
+
+    @Test
     void managedDownloaderOnlySendsAuthToHuggingFaceOriginHosts() throws Exception {
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://huggingface.co/foo")));
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://hf.co/foo")));

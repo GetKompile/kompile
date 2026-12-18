@@ -23,10 +23,13 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -35,6 +38,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -54,6 +66,20 @@ public final class HuggingFaceModelSearch {
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(15))
             .build();
+    private static final HttpClient DOWNLOAD_HTTP = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .connectTimeout(Duration.ofSeconds(30))
+            .build();
+    private static final int DEFAULT_DOWNLOAD_CONCURRENCY = 8;
+    private static final int MAX_DOWNLOAD_CONCURRENCY = 32;
+    private static final long DEFAULT_DOWNLOAD_CHUNK_BYTES = 16L * 1024L * 1024L;
+    private static final long MAX_DOWNLOAD_CHUNK_BYTES = 128L * 1024L * 1024L;
+    private static final long DEFAULT_PARALLEL_MIN_BYTES = 16L * 1024L * 1024L;
+    private static final int DOWNLOAD_BUFFER_BYTES = 256 * 1024;
+    private static final long PROGRESS_EMIT_INTERVAL_MS = 200L;
+    private static final Pattern CONTENT_RANGE_PATTERN =
+            Pattern.compile("^[Bb][Yy][Tt][Ee][Ss]\\s+([0-9]+)-([0-9]+)/([0-9]+)$");
 
     private HuggingFaceModelSearch() { }
 
@@ -380,64 +406,11 @@ public final class HuggingFaceModelSearch {
             Files.createDirectories(dest.getParent());
             String fileUrl = apiBaseUrl() + "/" + repoId + "/resolve/"
                     + URLEncoder.encode(rev, StandardCharsets.UTF_8) + "/" + encodePathSegments(file.path());
-            HttpRequest.Builder fileReq = HttpRequest.newBuilder(URI.create(fileUrl))
-                    .header("User-Agent", "kompile-cli")
-                    .GET();
-            if (token != null && !token.isBlank()) {
-                fileReq.header("Authorization", "Bearer " + token.trim());
-            }
-            Path tmp = Files.createTempFile(dest.getParent(), ".hf-download-", ".tmp");
-            try {
-                HttpResponse<InputStream> fileResp = HTTP.send(fileReq.build(), HttpResponse.BodyHandlers.ofInputStream());
-                if (fileResp.statusCode() < 200 || fileResp.statusCode() >= 300) {
-                    throw new IOException("Failed to download " + file.path() + " from " + repoId
-                            + " (HTTP " + fileResp.statusCode() + ")");
-                }
-                long headerLen = fileResp.headers().firstValueAsLong("Content-Length").orElse(-1L);
-                long fileTotal = headerLen > 0L ? headerLen : (file.size() > 0L ? file.size() : -1L);
-                long effectiveTotal = overallTotalBytes > 0L
-                        ? overallTotalBytes
-                        : (totalFiles == 1 && fileTotal > 0L ? fileTotal : -1L);
-                if (progress != null) {
-                    progress.accept(new LocalModelDownloadProgress(
-                            "downloading", file.path(), 0L, fileTotal,
-                            overallDownloaded, effectiveTotal, fileIndex, totalFiles,
-                            "Downloading " + file.path()));
-                }
-                long fileDownloaded = 0L;
-                long lastEmitMs = System.currentTimeMillis();
-                long lastEmitBytes = 0L;
-                byte[] buffer = new byte[64 * 1024];
-                try (InputStream in = fileResp.body();
-                     OutputStream out = Files.newOutputStream(tmp)) {
-                    int n;
-                    while ((n = in.read(buffer)) != -1) {
-                        out.write(buffer, 0, n);
-                        fileDownloaded += n;
-                        long now = System.currentTimeMillis();
-                        if (progress != null
-                                && (now - lastEmitMs >= 150L || fileDownloaded - lastEmitBytes >= 512L * 1024L)) {
-                            lastEmitMs = now;
-                            lastEmitBytes = fileDownloaded;
-                            progress.accept(new LocalModelDownloadProgress(
-                                    "downloading", file.path(), fileDownloaded, fileTotal,
-                                    overallDownloaded + fileDownloaded, effectiveTotal, fileIndex, totalFiles,
-                                    "Downloading " + file.path()));
-                        }
-                    }
-                }
-                Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
-                overallDownloaded += fileDownloaded;
-                if (progress != null) {
-                    progress.accept(new LocalModelDownloadProgress(
-                            "downloading", file.path(), fileDownloaded,
-                            fileTotal > 0L ? fileTotal : fileDownloaded,
-                            overallDownloaded, effectiveTotal, fileIndex, totalFiles,
-                            "Downloaded " + file.path()));
-                }
-            } finally {
-                Files.deleteIfExists(tmp);
-            }
+            long fileDownloaded = downloadFileParallelOrSingle(
+                    fileUrl, repoId, file.path(), dest, token,
+                    file.size(), overallDownloaded, overallTotalBytes,
+                    fileIndex, totalFiles, progress);
+            overallDownloaded += fileDownloaded;
         }
         if (!Files.isRegularFile(targetDir.resolve("tokenizer.json"))) {
             downloadCompanionTokenizerFiles(repoId, rev, token, targetDir);
@@ -449,6 +422,644 @@ public final class HuggingFaceModelSearch {
                     totalFiles, totalFiles, "Downloaded " + repoId));
         }
         return targetDir;
+    }
+
+    private record ResolvedHttpResponse(URI finalUri, HttpResponse<InputStream> response, boolean missingRedirectLocation) { }
+    private record ParsedContentRange(long start, long end, long totalLength) { }
+    private record ByteRange(long start, long end) {
+        long length() { return end - start + 1L; }
+    }
+    private static final class RangeUnsupportedException extends IOException {
+        RangeUnsupportedException(String message) { super(message); }
+    }
+
+    private static long downloadFileParallelOrSingle(
+            String fileUrl,
+            String repoId,
+            String displayPath,
+            Path dest,
+            String token,
+            long knownFileSize,
+            long overallDownloadedBefore,
+            long overallTotalBytes,
+            int fileIndex,
+            int totalFiles,
+            Consumer<LocalModelDownloadProgress> progress) throws IOException, InterruptedException {
+        final int concurrency = downloadConcurrency();
+        final long chunkBytes = downloadChunkBytes();
+        final long parallelMinBytes = parallelMinBytes();
+        final boolean allowRangeProbe = concurrency > 1
+                && (knownFileSize <= 0L || knownFileSize >= parallelMinBytes);
+        boolean disableRangeForFile = false;
+        boolean rangeFallbackUsed = false;
+        final int maxAttempts = 3;
+        int lastStatus = -1;
+        URI initialUri = URI.create(fileUrl);
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            String initialRange = (allowRangeProbe && !disableRangeForFile)
+                    ? ("bytes=0-" + (chunkBytes - 1L))
+                    : null;
+            ResolvedHttpResponse resolved = sendFollowingRedirects(initialUri, token, initialRange);
+            if (resolved.missingRedirectLocation() || resolved.response() == null) {
+                throw new IOException("Failed to download " + displayPath + " from " + repoId
+                        + " (redirect without Location)");
+            }
+            HttpResponse<InputStream> fileResp = resolved.response();
+            lastStatus = fileResp.statusCode();
+            if (lastStatus == 416 && initialRange != null) {
+                closeQuietly(fileResp.body());
+                disableRangeForFile = true;
+                resolved = sendFollowingRedirects(initialUri, token, null);
+                if (resolved.missingRedirectLocation() || resolved.response() == null) {
+                    throw new IOException("Failed to download " + displayPath + " from " + repoId);
+                }
+                fileResp = resolved.response();
+                lastStatus = fileResp.statusCode();
+            }
+            if (lastStatus != 200 && lastStatus != 206) {
+                long retryAfterMs = parseRetryAfterMs(fileResp.headers().firstValue("Retry-After").orElse(null));
+                closeQuietly(fileResp.body());
+                if (isTransientHttpStatus(lastStatus) && attempt < maxAttempts) {
+                    long sleepMs = retryAfterMs > 0L ? retryAfterMs : Math.min(5000L, attempt * 250L);
+                    Thread.sleep(sleepMs);
+                    continue;
+                }
+                throw new IOException("Failed to download " + displayPath + " from " + repoId
+                        + " (HTTP " + lastStatus + ")");
+            }
+
+            ParsedContentRange cr = lastStatus == 206
+                    ? parseContentRange(fileResp.headers().firstValue("Content-Range").orElse(null))
+                    : null;
+            if (lastStatus == 206 && (cr == null || cr.start() != 0L)) {
+                closeQuietly(fileResp.body());
+                if (!rangeFallbackUsed) {
+                    disableRangeForFile = true;
+                    rangeFallbackUsed = true;
+                    attempt--;
+                    continue;
+                }
+                throw new IOException("Invalid Content-Range header downloading " + displayPath + " from " + repoId);
+            }
+
+            long headerLen = fileResp.headers().firstValueAsLong("Content-Length").orElse(-1L);
+            long fileTotal = (cr != null && cr.totalLength() > 0L)
+                    ? cr.totalLength()
+                    : (headerLen > 0L ? headerLen : (knownFileSize > 0L ? knownFileSize : -1L));
+            long effectiveTotal = overallTotalBytes > 0L
+                    ? overallTotalBytes
+                    : (totalFiles == 1 && fileTotal > 0L ? fileTotal : -1L);
+            boolean useParallel = lastStatus == 206
+                    && cr != null
+                    && cr.totalLength() > cr.end() + 1L
+                    && cr.totalLength() >= parallelMinBytes;
+
+            if (progress != null) {
+                progress.accept(new LocalModelDownloadProgress(
+                        "downloading", displayPath, 0L, fileTotal,
+                        overallDownloadedBefore, effectiveTotal, fileIndex, totalFiles,
+                        "Downloading " + displayPath));
+            }
+
+            Path tmp = Files.createTempFile(dest.getParent(), ".hf-download-", ".tmp");
+            long fileDownloaded;
+            try {
+                if (useParallel) {
+                    try {
+                        fileDownloaded = downloadParallelRangeFile(
+                                initialUri, resolved.finalUri(), fileResp, cr, token,
+                                tmp, concurrency, chunkBytes, displayPath,
+                                fileTotal, overallDownloadedBefore, effectiveTotal,
+                                fileIndex, totalFiles, progress);
+                    } catch (RangeUnsupportedException unsupported) {
+                        if (!rangeFallbackUsed) {
+                            disableRangeForFile = true;
+                            rangeFallbackUsed = true;
+                            attempt--;
+                            continue;
+                        }
+                        throw new IOException("Range download failed for " + displayPath, unsupported);
+                    }
+                } else {
+                    long expectedLen = cr != null ? (cr.end() - cr.start() + 1L) : headerLen;
+                    fileDownloaded = streamSingleResponseToFile(
+                            fileResp, tmp, expectedLen, displayPath, fileTotal,
+                            overallDownloadedBefore, effectiveTotal, fileIndex, totalFiles, progress);
+                    if (cr != null && fileDownloaded != cr.totalLength()) {
+                        throw new IOException("Truncated partial download for " + displayPath
+                                + ": expected " + cr.totalLength() + " bytes, received " + fileDownloaded);
+                    }
+                }
+                Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+
+            if (progress != null) {
+                progress.accept(new LocalModelDownloadProgress(
+                        "downloading", displayPath, fileDownloaded,
+                        fileTotal > 0L ? fileTotal : fileDownloaded,
+                        overallDownloadedBefore + fileDownloaded, effectiveTotal,
+                        fileIndex, totalFiles, "Downloaded " + displayPath));
+            }
+            return fileDownloaded;
+        }
+        throw new IOException("Failed to download " + displayPath + " from " + repoId
+                + " after " + maxAttempts + " attempts (last HTTP " + lastStatus + ")");
+    }
+
+    private static ResolvedHttpResponse sendFollowingRedirects(
+            URI initialUri,
+            String token,
+            String rangeHeader) throws IOException, InterruptedException {
+        URI currentUri = initialUri;
+        HttpResponse<InputStream> response = null;
+        for (int redirect = 0; redirect <= 8; redirect++) {
+            HttpRequest.Builder req = HttpRequest.newBuilder(currentUri)
+                    .header("User-Agent", "kompile-cli")
+                    .GET();
+            if (rangeHeader != null && !rangeHeader.isBlank()) {
+                req.header("Range", rangeHeader);
+            }
+            if (token != null && !token.isBlank() && sameAuthOrigin(initialUri, currentUri)) {
+                req.header("Authorization", "Bearer " + token.trim());
+            }
+            response = DOWNLOAD_HTTP.send(req.build(), HttpResponse.BodyHandlers.ofInputStream());
+            int status = response.statusCode();
+            if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                closeQuietly(response.body());
+                String location = response.headers().firstValue("Location").orElse(null);
+                if (location == null || location.isBlank()) {
+                    return new ResolvedHttpResponse(currentUri, response, true);
+                }
+                currentUri = currentUri.resolve(location);
+                continue;
+            }
+            break;
+        }
+        return new ResolvedHttpResponse(currentUri, response, false);
+    }
+
+    private static long streamSingleResponseToFile(
+            HttpResponse<InputStream> fileResp,
+            Path tmp,
+            long expectedLen,
+            String displayPath,
+            long fileTotal,
+            long overallDownloadedBefore,
+            long effectiveTotal,
+            int fileIndex,
+            int totalFiles,
+            Consumer<LocalModelDownloadProgress> progress) throws IOException {
+        long fileDownloaded = 0L;
+        long lastEmitMs = System.currentTimeMillis();
+        byte[] buffer = new byte[DOWNLOAD_BUFFER_BYTES];
+        try (InputStream in = fileResp.body();
+             OutputStream out = Files.newOutputStream(tmp)) {
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                out.write(buffer, 0, n);
+                fileDownloaded += n;
+                if (progress != null) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
+                        lastEmitMs = now;
+                        progress.accept(new LocalModelDownloadProgress(
+                                "downloading", displayPath, fileDownloaded, fileTotal,
+                                overallDownloadedBefore + fileDownloaded, effectiveTotal,
+                                fileIndex, totalFiles, "Downloading " + displayPath));
+                    }
+                }
+            }
+        }
+        if (expectedLen > 0L && fileDownloaded != expectedLen) {
+            throw new IOException("Truncated download for " + displayPath
+                    + ": expected " + expectedLen + " bytes, received " + fileDownloaded);
+        }
+        return fileDownloaded;
+    }
+
+    private static long downloadParallelRangeFile(
+            URI initialUri,
+            URI resolvedUri,
+            HttpResponse<InputStream> initialResponse,
+            ParsedContentRange firstRange,
+            String token,
+            Path tmp,
+            int concurrency,
+            long chunkBytes,
+            String displayPath,
+            long fileTotal,
+            long overallDownloadedBefore,
+            long effectiveTotal,
+            int fileIndex,
+            int totalFiles,
+            Consumer<LocalModelDownloadProgress> progress) throws IOException, InterruptedException {
+        long totalLength = firstRange.totalLength();
+        long firstEnd = firstRange.end();
+        long remaining = totalLength - (firstEnd + 1L);
+        long minDynamicChunk = Math.min(chunkBytes, 4L * 1024L * 1024L);
+        long perWorkerChunk = Math.min(chunkBytes,
+                Math.max(minDynamicChunk, (remaining + concurrency - 1L) / concurrency));
+        List<ByteRange> remainingRanges = new ArrayList<>();
+        for (long pos = firstEnd + 1L; pos < totalLength; pos += perWorkerChunk) {
+            long end = Math.min(totalLength - 1L, pos + perWorkerChunk - 1L);
+            remainingRanges.add(new ByteRange(pos, end));
+        }
+
+        AtomicLong fileDownloaded = new AtomicLong(0L);
+        AtomicLong lastEmitMs = new AtomicLong(System.currentTimeMillis());
+        Object progressLock = new Object();
+        AtomicReference<URI> activeUri = new AtomicReference<>(resolvedUri);
+        AtomicInteger nextChunkIdx = new AtomicInteger(0);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicBoolean rangeUnsupported = new AtomicBoolean(false);
+
+        int bgWorkers = Math.min(Math.max(0, concurrency - 1), remainingRanges.size());
+        AtomicInteger threadNum = new AtomicInteger(1);
+        ExecutorService pool = bgWorkers > 0
+                ? Executors.newFixedThreadPool(bgWorkers, r -> {
+                    Thread t = new Thread(r, "kompile-hf-fallback-dl-" + threadNum.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                })
+                : null;
+
+        List<Future<?>> futures = new ArrayList<>(bgWorkers);
+        Throwable failure = null;
+        try (FileChannel channel = FileChannel.open(tmp, StandardOpenOption.WRITE)) {
+            Runnable workerTask = () -> {
+                try {
+                    while (!cancelled.get()) {
+                        int idx = nextChunkIdx.getAndIncrement();
+                        if (idx >= remainingRanges.size()) {
+                            return;
+                        }
+                        downloadRangeChunk(
+                                initialUri, activeUri, token, remainingRanges.get(idx),
+                                channel, fileDownloaded, lastEmitMs, progressLock,
+                                displayPath, fileTotal, overallDownloadedBefore, effectiveTotal,
+                                fileIndex, totalFiles, progress, cancelled, rangeUnsupported);
+                    }
+                } catch (RangeUnsupportedException unsupported) {
+                    rangeUnsupported.set(true);
+                    cancelled.set(true);
+                    throw new RuntimeException(unsupported);
+                } catch (Exception e) {
+                    cancelled.set(true);
+                    throw new RuntimeException(e);
+                }
+            };
+
+            if (pool != null) {
+                for (int i = 0; i < bgWorkers; i++) {
+                    futures.add(pool.submit(workerTask));
+                }
+            }
+
+            try {
+                ByteRange chunk0 = new ByteRange(0L, firstEnd);
+                try {
+                    streamChunkToChannel(
+                            initialResponse.body(), chunk0, channel,
+                            fileDownloaded, lastEmitMs, progressLock,
+                            displayPath, fileTotal, overallDownloadedBefore, effectiveTotal,
+                            fileIndex, totalFiles, progress, cancelled);
+                } catch (IOException chunk0Error) {
+                    if (cancelled.get()) {
+                        throw chunk0Error;
+                    }
+                    downloadRangeChunk(
+                            initialUri, activeUri, token, chunk0,
+                            channel, fileDownloaded, lastEmitMs, progressLock,
+                            displayPath, fileTotal, overallDownloadedBefore, effectiveTotal,
+                            fileIndex, totalFiles, progress, cancelled, rangeUnsupported);
+                }
+                while (!cancelled.get()) {
+                    int idx = nextChunkIdx.getAndIncrement();
+                    if (idx >= remainingRanges.size()) {
+                        break;
+                    }
+                    downloadRangeChunk(
+                            initialUri, activeUri, token, remainingRanges.get(idx),
+                            channel, fileDownloaded, lastEmitMs, progressLock,
+                            displayPath, fileTotal, overallDownloadedBefore, effectiveTotal,
+                            fileIndex, totalFiles, progress, cancelled, rangeUnsupported);
+                }
+            } catch (Throwable t) {
+                cancelled.set(true);
+                failure = t;
+            } finally {
+                if (pool != null) {
+                    if (failure != null || cancelled.get()) {
+                        pool.shutdownNow();
+                    } else {
+                        pool.shutdown();
+                    }
+                    for (Future<?> f : futures) {
+                        try {
+                            f.get();
+                        } catch (ExecutionException ee) {
+                            Throwable cause = ee.getCause();
+                            if (cause instanceof RuntimeException && cause.getCause() != null) {
+                                cause = cause.getCause();
+                            }
+                            if (failure == null) {
+                                failure = cause;
+                            }
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            if (failure == null) {
+                                failure = ie;
+                            }
+                        } catch (Exception other) {
+                            if (failure == null) {
+                                failure = other;
+                            }
+                        }
+                    }
+                    try {
+                        pool.awaitTermination(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        }
+
+        if (rangeUnsupported.get()) {
+            throw new RangeUnsupportedException("Server did not honor byte range for " + displayPath);
+        }
+        if (failure != null) {
+            if (failure instanceof IOException io) throw io;
+            if (failure instanceof InterruptedException ie) throw ie;
+            if (failure instanceof RuntimeException re && re.getCause() instanceof IOException io) throw io;
+            throw new IOException("Parallel download failed for " + displayPath + ": " + failure.getMessage(), failure);
+        }
+        long totalWritten = fileDownloaded.get();
+        if (totalWritten != totalLength) {
+            throw new IOException("Truncated parallel download for " + displayPath
+                    + ": expected " + totalLength + " bytes, received " + totalWritten);
+        }
+        return totalWritten;
+    }
+
+    private static void downloadRangeChunk(
+            URI initialUri,
+            AtomicReference<URI> activeUri,
+            String token,
+            ByteRange range,
+            FileChannel channel,
+            AtomicLong fileDownloaded,
+            AtomicLong lastEmitMs,
+            Object progressLock,
+            String displayPath,
+            long fileTotal,
+            long overallDownloadedBefore,
+            long effectiveTotal,
+            int fileIndex,
+            int totalFiles,
+            Consumer<LocalModelDownloadProgress> progress,
+            AtomicBoolean cancelled,
+            AtomicBoolean rangeUnsupported) throws IOException, InterruptedException {
+        final int maxChunkAttempts = 5;
+        final String rangeHeader = "bytes=" + range.start() + "-" + range.end();
+        IOException lastError = null;
+        for (int attempt = 1; attempt <= maxChunkAttempts; attempt++) {
+            if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Download cancelled");
+            }
+            try {
+                URI target = activeUri.get();
+                HttpRequest.Builder req = HttpRequest.newBuilder(target)
+                        .header("User-Agent", "kompile-cli")
+                        .header("Range", rangeHeader)
+                        .GET();
+                if (token != null && !token.isBlank() && sameAuthOrigin(initialUri, target)) {
+                    req.header("Authorization", "Bearer " + token.trim());
+                }
+                HttpResponse<InputStream> response = DOWNLOAD_HTTP.send(
+                        req.build(), HttpResponse.BodyHandlers.ofInputStream());
+                int status = response.statusCode();
+
+                if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+                        || status == 401 || status == 403 || status == 410)
+                        && !target.equals(initialUri)) {
+                    closeQuietly(response.body());
+                    ResolvedHttpResponse refreshed = sendFollowingRedirects(initialUri, token, rangeHeader);
+                    if (refreshed.missingRedirectLocation() || refreshed.response() == null) {
+                        throw new IOException("Failed to refresh signed URL for " + displayPath);
+                    }
+                    activeUri.set(refreshed.finalUri());
+                    response = refreshed.response();
+                    status = response.statusCode();
+                }
+
+                if (status == 200 && range.start() > 0L) {
+                    closeQuietly(response.body());
+                    rangeUnsupported.set(true);
+                    cancelled.set(true);
+                    throw new RangeUnsupportedException("Server returned HTTP 200 instead of 206 for " + rangeHeader);
+                }
+                if (status != 206 && !(status == 200 && range.start() == 0L)) {
+                    long retryAfterMs = parseRetryAfterMs(response.headers().firstValue("Retry-After").orElse(null));
+                    closeQuietly(response.body());
+                    if (isTransientHttpStatus(status) && attempt < maxChunkAttempts) {
+                        long sleepMs = retryAfterMs > 0L
+                                ? retryAfterMs
+                                : Math.min(5000L, 250L << Math.min(4, attempt - 1));
+                        Thread.sleep(sleepMs);
+                        continue;
+                    }
+                    throw new IOException("HTTP " + status + " downloading chunk "
+                            + range.start() + "-" + range.end() + " of " + displayPath);
+                }
+
+                streamChunkToChannel(
+                        response.body(), range, channel,
+                        fileDownloaded, lastEmitMs, progressLock,
+                        displayPath, fileTotal, overallDownloadedBefore, effectiveTotal,
+                        fileIndex, totalFiles, progress, cancelled);
+                return;
+            } catch (RangeUnsupportedException unsupported) {
+                throw unsupported;
+            } catch (InterruptedException ie) {
+                throw ie;
+            } catch (IOException io) {
+                lastError = io;
+                if (cancelled.get() || attempt >= maxChunkAttempts) {
+                    throw io;
+                }
+                long sleepMs = Math.min(5000L, 250L << Math.min(4, attempt - 1));
+                Thread.sleep(sleepMs);
+            }
+        }
+        throw lastError != null ? lastError
+                : new IOException("Failed to download chunk " + range.start() + "-" + range.end() + " of " + displayPath);
+    }
+
+    private static void streamChunkToChannel(
+            InputStream body,
+            ByteRange range,
+            FileChannel channel,
+            AtomicLong fileDownloaded,
+            AtomicLong lastEmitMs,
+            Object progressLock,
+            String displayPath,
+            long fileTotal,
+            long overallDownloadedBefore,
+            long effectiveTotal,
+            int fileIndex,
+            int totalFiles,
+            Consumer<LocalModelDownloadProgress> progress,
+            AtomicBoolean cancelled) throws IOException {
+        byte[] buffer = new byte[DOWNLOAD_BUFFER_BYTES];
+        long chunkWritten = 0L;
+        long expectedLen = range.length();
+        boolean completed = false;
+        try (InputStream in = body) {
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Download cancelled");
+                }
+                long writePos = range.start() + chunkWritten;
+                if (chunkWritten + n > expectedLen) {
+                    throw new IOException("Chunk overflow for " + displayPath
+                            + " range " + range.start() + "-" + range.end());
+                }
+                ByteBuffer bb = ByteBuffer.wrap(buffer, 0, n);
+                while (bb.hasRemaining()) {
+                    writePos += channel.write(bb, writePos);
+                }
+                chunkWritten += n;
+                long totalFileBytes = fileDownloaded.addAndGet(n);
+                if (progress != null) {
+                    long now = System.currentTimeMillis();
+                    long prev = lastEmitMs.get();
+                    if (now - prev >= PROGRESS_EMIT_INTERVAL_MS && lastEmitMs.compareAndSet(prev, now)) {
+                        synchronized (progressLock) {
+                            progress.accept(new LocalModelDownloadProgress(
+                                    "downloading", displayPath, totalFileBytes, fileTotal,
+                                    overallDownloadedBefore + totalFileBytes, effectiveTotal,
+                                    fileIndex, totalFiles, "Downloading " + displayPath));
+                        }
+                    }
+                }
+            }
+            if (chunkWritten != expectedLen) {
+                throw new IOException("Truncated chunk " + range.start() + "-" + range.end()
+                        + " for " + displayPath + ": expected " + expectedLen + " bytes, received " + chunkWritten);
+            }
+            completed = true;
+        } finally {
+            if (!completed && chunkWritten > 0L) {
+                fileDownloaded.addAndGet(-chunkWritten);
+            }
+        }
+    }
+
+    private static ParsedContentRange parseContentRange(String header) {
+        if (header == null || header.isBlank()) {
+            return null;
+        }
+        Matcher m = CONTENT_RANGE_PATTERN.matcher(header.trim());
+        if (!m.matches()) {
+            return null;
+        }
+        try {
+            long start = Long.parseLong(m.group(1));
+            long end = Long.parseLong(m.group(2));
+            long total = Long.parseLong(m.group(3));
+            if (start < 0L || end < start || total <= end) {
+                return null;
+            }
+            return new ParsedContentRange(start, end, total);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean sameAuthOrigin(URI initialUri, URI currentUri) {
+        if (initialUri == null || currentUri == null) return false;
+        String initialHost = initialUri.getHost();
+        String currentHost = currentUri.getHost();
+        if (initialHost == null || currentHost == null) return false;
+        if (initialHost.equalsIgnoreCase(currentHost) && initialUri.getPort() == currentUri.getPort()) {
+            return true;
+        }
+        String lower = currentHost.toLowerCase(Locale.ROOT);
+        return lower.equals("huggingface.co") || lower.equals("hf.co");
+    }
+
+    private static boolean isTransientHttpStatus(int status) {
+        return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
+    }
+
+    private static long parseRetryAfterMs(String header) {
+        if (header == null || header.isBlank()) return 0L;
+        try {
+            long seconds = Long.parseLong(header.trim());
+            return Math.min(5000L, Math.max(0L, seconds * 1000L));
+        } catch (NumberFormatException ignored) {
+            return 0L;
+        }
+    }
+
+    private static void closeQuietly(InputStream in) {
+        if (in != null) {
+            try {
+                in.close();
+            } catch (IOException ignored) {
+                // Best-effort close.
+            }
+        }
+    }
+
+    private static int downloadConcurrency() {
+        String raw = System.getProperty("kompile.hf.download.concurrency");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("KOMPILE_HF_DOWNLOAD_CONCURRENCY");
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return Math.max(1, Math.min(MAX_DOWNLOAD_CONCURRENCY, Integer.parseInt(raw.trim())));
+            } catch (NumberFormatException ignored) {
+                // Fall back to default.
+            }
+        }
+        return DEFAULT_DOWNLOAD_CONCURRENCY;
+    }
+
+    private static long downloadChunkBytes() {
+        String raw = System.getProperty("kompile.hf.download.chunkBytes");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("KOMPILE_HF_DOWNLOAD_CHUNK_BYTES");
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return Math.max(4096L, Math.min(MAX_DOWNLOAD_CHUNK_BYTES, Long.parseLong(raw.trim())));
+            } catch (NumberFormatException ignored) {
+                // Fall back to default.
+            }
+        }
+        return DEFAULT_DOWNLOAD_CHUNK_BYTES;
+    }
+
+    private static long parallelMinBytes() {
+        String raw = System.getProperty("kompile.hf.download.parallelMinBytes");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("KOMPILE_HF_DOWNLOAD_PARALLEL_MIN_BYTES");
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return Math.max(4096L, Long.parseLong(raw.trim()));
+            } catch (NumberFormatException ignored) {
+                // Fall back to default.
+            }
+        }
+        return DEFAULT_PARALLEL_MIN_BYTES;
     }
 
     private static final Pattern SPLIT_GGUF_PATTERN =
