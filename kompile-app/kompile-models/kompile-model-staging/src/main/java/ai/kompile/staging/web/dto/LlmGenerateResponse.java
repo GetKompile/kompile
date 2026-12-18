@@ -38,6 +38,8 @@ public class LlmGenerateResponse {
     private String generatedText;
     private double tokensPerSecond;
     private long firstTokenLatencyMs;
+    private int promptTokens;
+    private int completionTokens;
     private int totalTokens;
     private String finishReason;
     private long totalTimeMs;
