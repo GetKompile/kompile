@@ -24,7 +24,9 @@ import ai.kompile.pipeline.serving.protocol.PipelineRuntimeProtocol.Message;
 import ai.kompile.pipelines.framework.api.Pipeline;
 import ai.kompile.pipelines.framework.api.PipelineExecutor;
 import ai.kompile.pipelines.framework.api.context.Context;
+import ai.kompile.pipelines.framework.api.context.PipelineCancellationToken;
 import ai.kompile.pipelines.framework.api.context.PipelineProgressListener;
+import ai.kompile.pipelines.framework.api.context.PipelineStreamListener;
 import ai.kompile.pipelines.framework.api.data.Data;
 import ai.kompile.pipelines.framework.core.context.DefaultContext;
 import ai.kompile.pipelines.framework.core.data.serde.ObjectMappers;
@@ -46,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -153,6 +156,7 @@ public class PipelineServingSubprocessMain {
         AtomicReference<UnifiedPipelineDefinition> definitionRef =
                 new AtomicReference<>(initialDefinition);
         ConcurrentHashMap<String, Future<?>> executions = new ConcurrentHashMap<>();
+        ConcurrentHashMap<String, AtomicBoolean> cancelFlags = new ConcurrentHashMap<>();
         ExecutorService executionThread = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "pipeline-runtime-execution");
             thread.setDaemon(true);
@@ -192,6 +196,7 @@ public class PipelineServingSubprocessMain {
                                             new IllegalArgumentException("EXECUTE requires requestId")));
                             continue;
                         }
+                        AtomicBoolean cancelFlag = new AtomicBoolean(false);
                         FutureTask<Void> future = new FutureTask<>(() -> {
                             long start = System.currentTimeMillis();
                             try {
@@ -206,6 +211,23 @@ public class PipelineServingSubprocessMain {
                                 Data data = Data.fromMap(withDefinitionContext(
                                         request, definitionRef.get()));
                                 Context executionContext = new DefaultContext(data, requestId);
+                                executionContext.put(PipelineCancellationToken.CONTEXT_KEY,
+                                        (PipelineCancellationToken) () ->
+                                                cancelFlag.get() || Thread.currentThread().isInterrupted());
+                                executionContext.put(PipelineStreamListener.CONTEXT_KEY,
+                                        (PipelineStreamListener) chunk -> {
+                                            try {
+                                                PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
+                                                        PipelineRuntimeProtocol.message(
+                                                                PipelineRuntimeProtocol.STREAM_CHUNK,
+                                                                requestId,
+                                                                definitionRef.get().getPipelineId(),
+                                                                chunk.toMap()));
+                                            } catch (Exception streamFailure) {
+                                                log.warn("Unable to publish pipeline stream chunk for {}: {}",
+                                                        requestId, streamFailure.getMessage());
+                                            }
+                                        });
                                 executionContext.put(PipelineProgressListener.CONTEXT_KEY,
                                         (PipelineProgressListener) progress -> {
                                             try {
@@ -240,6 +262,136 @@ public class PipelineServingSubprocessMain {
                             @Override
                             protected void done() {
                                 executions.remove(requestId, this);
+                                cancelFlags.remove(requestId, cancelFlag);
+                            }
+                        };
+                        Future<?> previous = executions.putIfAbsent(requestId, future);
+                        if (previous != null) {
+                            PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
+                                    PipelineRuntimeProtocol.error(requestId,
+                                            definitionRef.get().getPipelineId(),
+                                            new IllegalArgumentException(
+                                                    "Duplicate execution requestId " + requestId)));
+                        } else {
+                            cancelFlags.put(requestId, cancelFlag);
+                            executionThread.execute(future);
+                        }
+                    }
+                    case PipelineRuntimeProtocol.EXECUTE_BATCH -> {
+                        String requestId = message.requestId();
+                        if (requestId == null || requestId.isBlank()) {
+                            PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
+                                    PipelineRuntimeProtocol.error(null,
+                                            definitionRef.get().getPipelineId(),
+                                            new IllegalArgumentException("EXECUTE_BATCH requires requestId")));
+                            continue;
+                        }
+                        FutureTask<Void> future = new FutureTask<>(() -> {
+                            long batchStart = System.currentTimeMillis();
+                            try {
+                                Object rawItems = message.payload().get("items");
+                                if (!(rawItems instanceof java.util.List<?> itemList)) {
+                                    throw new IllegalArgumentException("EXECUTE_BATCH requires 'items' list");
+                                }
+                                boolean continueOnError = !Boolean.FALSE.equals(message.payload().get("continueOnError"));
+                                int total = itemList.size();
+                                int completed = 0;
+                                int failed = 0;
+                                java.util.List<Map<String, Object>> results = new java.util.ArrayList<>(total);
+
+                                for (int idx = 0; idx < total; idx++) {
+                                    if (Thread.currentThread().isInterrupted()) {
+                                        throw new InterruptedException("Batch execution cancelled at item " + idx);
+                                    }
+                                    Object rawEntry = itemList.get(idx);
+                                    String customId = "item-" + (idx + 1);
+                                    Map<String, Object> itemInput = Map.of();
+                                    if (rawEntry instanceof Map<?, ?> entryMap) {
+                                        if (entryMap.get("customId") != null) {
+                                            customId = String.valueOf(entryMap.get("customId"));
+                                        } else if (entryMap.get("id") != null) {
+                                            customId = String.valueOf(entryMap.get("id"));
+                                        }
+                                        Object inner = entryMap.get("input");
+                                        if (inner instanceof Map<?, ?> innerMap) {
+                                            @SuppressWarnings("unchecked")
+                                            Map<String, Object> typed = (Map<String, Object>) innerMap;
+                                            itemInput = typed;
+                                        } else {
+                                            @SuppressWarnings("unchecked")
+                                            Map<String, Object> typed = (Map<String, Object>) entryMap;
+                                            itemInput = typed;
+                                        }
+                                    }
+                                    long itemStart = System.currentTimeMillis();
+                                    Map<String, Object> itemResult = new LinkedHashMap<>();
+                                    itemResult.put("customId", customId);
+                                    try {
+                                        Data data = Data.fromMap(withDefinitionContext(itemInput, definitionRef.get()));
+                                        Context executionContext = new DefaultContext(data, requestId + ":" + customId);
+                                        Data output = executorRef.get().exec(data, executionContext);
+                                        itemResult.put("status", "SUCCEEDED");
+                                        itemResult.put("output", output.toMap());
+                                        itemResult.put("elapsedMs", System.currentTimeMillis() - itemStart);
+                                        completed++;
+                                    } catch (Throwable itemFailure) {
+                                        failed++;
+                                        itemResult.put("status", "FAILED");
+                                        itemResult.put("error", itemFailure.getMessage() != null
+                                                ? itemFailure.getMessage()
+                                                : itemFailure.getClass().getSimpleName());
+                                        itemResult.put("elapsedMs", System.currentTimeMillis() - itemStart);
+                                        results.add(itemResult);
+                                        PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
+                                                PipelineRuntimeProtocol.message(PipelineRuntimeProtocol.PROGRESS,
+                                                        requestId, definitionRef.get().getPipelineId(), Map.of(
+                                                                "phase", "BATCH_ITEM",
+                                                                "itemIndex", idx,
+                                                                "totalItems", total,
+                                                                "customId", customId,
+                                                                "status", "FAILED",
+                                                                "percent", total == 0 ? 100 : ((idx + 1) * 100 / total))));
+                                        if (!continueOnError) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    results.add(itemResult);
+                                    PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
+                                            PipelineRuntimeProtocol.message(PipelineRuntimeProtocol.PROGRESS,
+                                                    requestId, definitionRef.get().getPipelineId(), Map.of(
+                                                            "phase", "BATCH_ITEM",
+                                                            "itemIndex", idx,
+                                                            "totalItems", total,
+                                                            "customId", customId,
+                                                            "status", "SUCCEEDED",
+                                                            "percent", total == 0 ? 100 : ((idx + 1) * 100 / total))));
+                                }
+
+                                Map<String, Object> batchOutput = new LinkedHashMap<>();
+                                batchOutput.put("total", total);
+                                batchOutput.put("completed", completed);
+                                batchOutput.put("failed", failed);
+                                batchOutput.put("items", results);
+                                PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
+                                        PipelineRuntimeProtocol.message(PipelineRuntimeProtocol.RESULT,
+                                                requestId, definitionRef.get().getPipelineId(), Map.of(
+                                                        "durationMs", System.currentTimeMillis() - batchStart,
+                                                        "output", batchOutput)));
+                            } catch (Throwable failure) {
+                                try {
+                                    PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
+                                            PipelineRuntimeProtocol.error(requestId,
+                                                    definitionRef.get().getPipelineId(),
+                                                    "EXECUTE_BATCH", failure));
+                                } catch (Exception ignored) {
+                                }
+                            }
+                            return null;
+                        }) {
+                            @Override
+                            protected void done() {
+                                executions.remove(requestId, this);
                             }
                         };
                         Future<?> previous = executions.putIfAbsent(requestId, future);
@@ -255,12 +407,25 @@ public class PipelineServingSubprocessMain {
                     }
                     case PipelineRuntimeProtocol.CANCEL -> {
                         String target = String.valueOf(message.payload().get("targetRequestId"));
-                        Future<?> future = executions.remove(target);
-                        boolean cancelled = future != null && future.cancel(true);
+                        boolean cooperative = Boolean.TRUE.equals(message.payload().get("cooperative"));
+                        AtomicBoolean flag = cancelFlags.get(target);
+                        if (flag != null) {
+                            flag.set(true);
+                        }
+                        boolean cancelled;
+                        if (cooperative) {
+                            cancelled = flag != null || executions.containsKey(target);
+                        } else {
+                            Future<?> future = executions.remove(target);
+                            cancelFlags.remove(target);
+                            cancelled = (future != null && future.cancel(true)) || flag != null;
+                        }
                         PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
                                 PipelineRuntimeProtocol.message(PipelineRuntimeProtocol.CANCELLED,
                                         message.requestId(), definitionRef.get().getPipelineId(),
-                                        Map.of("targetRequestId", target, "cancelled", cancelled)));
+                                        Map.of("targetRequestId", target,
+                                                "cancelled", cancelled,
+                                                "cooperative", cooperative)));
                     }
                     case PipelineRuntimeProtocol.HEALTH ->
                             PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
@@ -269,7 +434,7 @@ public class PipelineServingSubprocessMain {
                                                     "pid", ProcessHandle.current().pid(),
                                                     "activeExecutions", executions.size())));
                     case PipelineRuntimeProtocol.RESET -> {
-                        cancelAll(executions);
+                        cancelAll(executions, cancelFlags);
                         install(executorRef, pipeline(definitionRef.get(), mapper).createExecutor());
                         PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
                                 PipelineRuntimeProtocol.message(PipelineRuntimeProtocol.RESET_DONE,
@@ -296,7 +461,7 @@ public class PipelineServingSubprocessMain {
                                                 "contentDigest", String.valueOf(loaded.getContentDigest()))));
                     }
                     case PipelineRuntimeProtocol.UNLOAD -> {
-                        cancelAll(executions);
+                        cancelAll(executions, cancelFlags);
                         PipelineExecutor current = executorRef.getAndSet(null);
                         if (current != null) current.close();
                         PipelineRuntimeProtocol.write(ORIGINAL_STDOUT,
@@ -317,7 +482,7 @@ public class PipelineServingSubprocessMain {
                 }
             }
         } finally {
-            cancelAll(executions);
+            cancelAll(executions, cancelFlags);
             executionThread.shutdownNow();
             PipelineExecutor current = executorRef.getAndSet(null);
             if (current != null) current.close();
@@ -330,7 +495,10 @@ public class PipelineServingSubprocessMain {
         return pipeline;
     }
 
-    private static void cancelAll(ConcurrentHashMap<String, Future<?>> executions) {
+    private static void cancelAll(ConcurrentHashMap<String, Future<?>> executions,
+                                  ConcurrentHashMap<String, AtomicBoolean> cancelFlags) {
+        cancelFlags.values().forEach(flag -> flag.set(true));
+        cancelFlags.clear();
         executions.values().forEach(future -> future.cancel(true));
         executions.clear();
     }

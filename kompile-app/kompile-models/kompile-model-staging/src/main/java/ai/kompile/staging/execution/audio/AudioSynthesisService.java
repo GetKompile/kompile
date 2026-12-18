@@ -17,9 +17,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import jakarta.annotation.PreDestroy;
+import org.eclipse.deeplearning4j.audio.io.AudioLoader;
+import org.eclipse.deeplearning4j.audio.synthesis.AudioChunk;
+import org.eclipse.deeplearning4j.audio.synthesis.AudioChunkConsumer;
 import org.eclipse.deeplearning4j.audio.synthesis.AudioFileGenerator;
 import org.eclipse.deeplearning4j.audio.synthesis.AudioSynthesisRequest;
 import org.eclipse.deeplearning4j.audio.synthesis.GeneratedAudioFile;
+import org.eclipse.deeplearning4j.audio.synthesis.StreamingAudioGenerator;
+import org.nd4j.linalg.api.ndarray.INDArray;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -48,6 +53,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /**
  * Owns audio model selection/loading, completed-file generation and durable
@@ -66,7 +76,10 @@ public class AudioSynthesisService {
     private final List<AudioSynthesisBackend> backends;
     private final ObjectMapper objectMapper;
     private final Path artifactRoot;
+    private final long idleUnloadMillis;
     private final Object generatorExecutionLock = new Object();
+    private final ScheduledExecutorService idleUnloadScheduler;
+    private ScheduledFuture<?> pendingIdleUnload;
     private volatile LoadedGenerator loadedGenerator;
 
     /**
@@ -83,17 +96,34 @@ public class AudioSynthesisService {
             ObjectMapper objectMapper,
             @Value("${kompile.staging.generated-artifacts-dir:"
                     + "#{systemProperties['user.home'] + '/.kompile/models/.generated'}}")
-            String artifactRoot) {
-        this(registryService, backends, objectMapper, Path.of(artifactRoot));
+            String artifactRoot,
+            @Value("${kompile.staging.audio.idle-unload-seconds:300}")
+            long idleUnloadSeconds) {
+        this(registryService, backends, objectMapper, Path.of(artifactRoot),
+                Math.max(0L, idleUnloadSeconds) * 1_000L);
     }
 
     /** Test seam — lets a test supply an artifact root outside the real model home. */
     AudioSynthesisService(RegistryService registryService, List<AudioSynthesisBackend> backends,
                           ObjectMapper objectMapper, Path artifactRoot) {
+        this(registryService, backends, objectMapper, artifactRoot, 0L);
+    }
+
+    /** Test seam with explicit idle unload TTL in milliseconds. */
+    AudioSynthesisService(RegistryService registryService, List<AudioSynthesisBackend> backends,
+                          ObjectMapper objectMapper, Path artifactRoot, long idleUnloadMillis) {
         this.registryService = Objects.requireNonNull(registryService, "registryService");
         this.backends = List.copyOf(backends == null ? List.of() : backends);
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper");
         this.artifactRoot = initializeRoot(artifactRoot);
+        this.idleUnloadMillis = Math.max(0L, idleUnloadMillis);
+        this.idleUnloadScheduler = this.idleUnloadMillis > 0L
+                ? Executors.newSingleThreadScheduledExecutor(runnable -> {
+                    Thread t = new Thread(runnable, "audio-synthesis-idle-unload");
+                    t.setDaemon(true);
+                    return t;
+                })
+                : null;
     }
 
     public AudioSynthesisManifest synthesize(SynthesisCommand command) throws Exception {
@@ -220,6 +250,95 @@ public class AudioSynthesisService {
         }
     }
 
+    /**
+     * Resolve and validate the active audio synthesis model for real-time streaming before
+     * committing HTTP response headers.
+     */
+    public StreamSpec prepareStream(Integer targetSampleRateHz) throws Exception {
+        if (targetSampleRateHz != null && targetSampleRateHz <= 0) {
+            throw new IllegalArgumentException("sampleRate must be positive, got: " + targetSampleRateHz);
+        }
+        synchronized (generatorExecutionLock) {
+            ActiveGenerator active = activeGenerator();
+            int nativeRate = resolveNativeSampleRate(active);
+            int outputRate = targetSampleRateHz != null ? targetSampleRateHz : nativeRate;
+            String version = active.model().getEffectiveVersion() != null
+                    ? active.model().getEffectiveVersion() : "1";
+            return new StreamSpec(outputRate, active.model().getModelId(), version);
+        }
+    }
+
+    /**
+     * Stream synthesized mono {@link AudioChunk}s directly from the active model to {@code consumer}
+     * without materializing a full WAV file on disk. Checks {@code cancelled} between chunks and
+     * optionally resamples each chunk to {@code targetSampleRateHz}.
+     */
+    public void stream(SynthesisCommand command,
+                       Integer targetSampleRateHz,
+                       BooleanSupplier cancelled,
+                       AudioChunkConsumer consumer) throws Exception {
+        Objects.requireNonNull(command, "command");
+        Objects.requireNonNull(consumer, "consumer");
+        if (targetSampleRateHz != null && targetSampleRateHz <= 0) {
+            throw new IllegalArgumentException("sampleRate must be positive, got: " + targetSampleRateHz);
+        }
+        BooleanSupplier cancelCheck = cancelled != null ? cancelled : () -> false;
+        AudioChunkConsumer targetConsumer = chunk -> {
+            if (targetSampleRateHz != null && targetSampleRateHz != chunk.getSampleRateHz()) {
+                consumer.accept(chunk.resample(targetSampleRateHz));
+            } else {
+                consumer.accept(chunk);
+            }
+        };
+
+        synchronized (generatorExecutionLock) {
+            ActiveGenerator active = activeGenerator();
+            AudioSynthesisRequest modelRequest = new AudioSynthesisRequest(
+                    command.runId(), command.text(), command.voice(), command.language(),
+                    command.configuration());
+            if (active.generator() instanceof StreamingAudioGenerator streaming) {
+                streaming.synthesizeStreaming(modelRequest, cancelCheck, targetConsumer);
+                return;
+            }
+            // Fallback for custom non-streaming AudioFileGenerator implementations
+            Path workDirectory = contained(artifactRoot.resolve(".stream-" + UUID.randomUUID()));
+            Files.createDirectory(workDirectory);
+            setOwnerOnlyDirectory(workDirectory);
+            try {
+                if (cancelCheck.getAsBoolean()) {
+                    throw new IOException("Audio synthesis stream cancelled before execution");
+                }
+                GeneratedAudioFile generated = active.generator().generate(modelRequest, workDirectory);
+                if (generated == null || generated.getCompletedFile() == null) {
+                    throw new InvalidGeneratedFileException("Audio generator returned no completed file");
+                }
+                Path wavPath = generated.getCompletedFile();
+                if (!wavPath.isAbsolute()) {
+                    wavPath = workDirectory.resolve(wavPath);
+                }
+                int sr = AudioLoader.getSampleRate(wavPath.toFile());
+                float[] samples;
+                try (INDArray loaded = AudioLoader.loadWav(wavPath.toFile())) {
+                    samples = loaded.toFloatVector();
+                }
+                targetConsumer.accept(new AudioChunk(samples, sr, 0, 1, command.text()));
+            } finally {
+                deleteRecursively(workDirectory);
+            }
+        }
+    }
+
+    private static int resolveNativeSampleRate(ActiveGenerator active) {
+        if (active.generator() instanceof StreamingAudioGenerator streaming && streaming.getSampleRateHz() > 0) {
+            return streaming.getSampleRateHz();
+        }
+        if (active.model().getAudioSynthesis() != null
+                && active.model().getAudioSynthesis().getSampleRateHz() > 0) {
+            return active.model().getAudioSynthesis().getSampleRateHz();
+        }
+        return 24_000;
+    }
+
     private ActiveGenerator activeGenerator() throws Exception {
         ModelEntry model = registryService.getActiveModelByType(ModelType.AUDIO_SYNTHESIS)
                 .orElseThrow(() -> new ModelUnavailableException(
@@ -263,6 +382,7 @@ public class AudioSynthesisService {
 
         LoadedGenerator current = loadedGenerator;
         if (current != null && current.modelIdentity().equals(modelIdentity)) {
+            rescheduleIdleUnloadLocked();
             return new ActiveGenerator(model, current.generator());
         }
 
@@ -277,6 +397,7 @@ public class AudioSynthesisService {
         LoadedGenerator replacement = new LoadedGenerator(modelIdentity, generator);
         loadedGenerator = replacement;
         closeReplacedGenerator(current, generator);
+        rescheduleIdleUnloadLocked();
         return new ActiveGenerator(model, generator);
     }
 
@@ -513,27 +634,80 @@ public class AudioSynthesisService {
         return value;
     }
 
-    @PreDestroy
-    public void closeLoadedGenerator() throws Exception {
+    /**
+     * Explicitly close and evict the warm resident audio model so native/off-heap RAM returns
+     * to the OS immediately (e.g. before starting OCR/LLM jobs on constrained hardware).
+     *
+     * @return {@code true} if a resident model was unloaded, {@code false} if none was loaded
+     */
+    public boolean unloadActiveModel() throws Exception {
         synchronized (generatorExecutionLock) {
+            cancelPendingIdleUnloadLocked();
             LoadedGenerator current = loadedGenerator;
             loadedGenerator = null;
             if (current != null) {
                 current.generator().close();
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /** Returns {@code true} while a warm TTS model session is resident in memory. */
+    public boolean isModelLoaded() {
+        return loadedGenerator != null;
+    }
+
+    private void rescheduleIdleUnloadLocked() {
+        if (idleUnloadScheduler == null || idleUnloadMillis <= 0L) {
+            return;
+        }
+        cancelPendingIdleUnloadLocked();
+        pendingIdleUnload = idleUnloadScheduler.schedule(() -> {
+            try {
+                unloadActiveModel();
+            } catch (Exception ignored) {
+                // Best-effort idle cleanup; next request will reload cleanly.
+            }
+        }, idleUnloadMillis, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelPendingIdleUnloadLocked() {
+        if (pendingIdleUnload != null) {
+            pendingIdleUnload.cancel(false);
+            pendingIdleUnload = null;
+        }
+    }
+
+    @PreDestroy
+    public void closeLoadedGenerator() throws Exception {
+        try {
+            unloadActiveModel();
+        } finally {
+            if (idleUnloadScheduler != null) {
+                idleUnloadScheduler.shutdownNow();
             }
         }
+    }
+
+    public record StreamSpec(int sampleRateHz, String modelId, String modelVersion) {
     }
 
     public record SynthesisCommand(UUID runId, String text, String voice, String language,
                                    Map<String, Object> configuration) {
         public SynthesisCommand {
             Objects.requireNonNull(runId, "runId");
-            if (text == null || text.isBlank()) {
-                throw new IllegalArgumentException("text must not be blank");
+            configuration = configuration == null ? Map.of() : Map.copyOf(configuration);
+            boolean hasTokenIds = configuration.containsKey("tokenIds")
+                    || configuration.containsKey("token_ids")
+                    || configuration.containsKey("phonemeIds")
+                    || configuration.containsKey("phoneme_ids");
+            if ((text == null || text.isBlank()) && !hasTokenIds) {
+                throw new IllegalArgumentException("text must not be blank (unless token_ids are provided)");
             }
+            text = text == null ? "" : text;
             voice = voice == null ? "" : voice;
             language = language == null ? "" : language;
-            configuration = configuration == null ? Map.of() : Map.copyOf(configuration);
         }
     }
 

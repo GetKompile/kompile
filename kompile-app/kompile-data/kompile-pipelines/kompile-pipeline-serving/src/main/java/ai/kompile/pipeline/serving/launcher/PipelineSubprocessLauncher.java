@@ -70,13 +70,13 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
             List<String> command = buildCommand(definition, argsFile);
             ProcessBuilder builder = new ProcessBuilder(command);
             builder.redirectErrorStream(false);
-            propagateEnvironment(builder.environment());
-            // Protocol messages get a pipe of their own, which native output written to fd 1 can't reach
-            boolean wrapped = SubprocessProtocolChannel.apply(builder);
-            process = builder.start();
             UnifiedPipelineDefinition.ServingConfig serving = definition.getServing() != null
                     ? definition.getServing()
                     : UnifiedPipelineDefinition.ServingConfig.builder().build();
+            propagateEnvironment(builder.environment(), serving);
+            // Protocol messages get a pipe of their own, which native output written to fd 1 can't reach
+            boolean wrapped = SubprocessProtocolChannel.apply(builder);
+            process = builder.start();
             session = newSession(definition, process, command, serving.getHeapSize(), wrapped);
             session.awaitReady(Duration.ofMillis(READY_TIMEOUT_MS));
             return session;
@@ -109,6 +109,12 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
                 ? definition.getServing()
                 : UnifiedPipelineDefinition.ServingConfig.builder().build();
         List<String> command = new ArrayList<>();
+        if (serving.getProcessNice() != null && isPosixHost()) {
+            int clampedNice = Math.max(-20, Math.min(19, serving.getProcessNice()));
+            command.add("nice");
+            command.add("-n");
+            command.add(Integer.toString(clampedNice));
+        }
         if (launcher.nativeExecutable()) {
             // A GraalVM native image consumes -Xmx and -D before main() but rejects HotSpot -XX
             // flags, so it gets the same heap, properties and device placement without them.
@@ -150,6 +156,11 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
             }
         }
         command.add("-Dorg.bytedeco.javacpp.nopointergc=true");
+        if (serving.getMaxCpuThreads() != null && serving.getMaxCpuThreads() > 0) {
+            String threads = Integer.toString(serving.getMaxCpuThreads());
+            command.add("-Dorg.nd4j.linalg.cpu.threads=" + threads);
+            command.add("-Domp.num.threads=" + threads);
+        }
         var properties = System.getProperties();
         for (String prefix : FORWARDED_PROPERTY_PREFIXES) {
             for (String key : properties.stringPropertyNames()) {
@@ -337,9 +348,22 @@ public class PipelineSubprocessLauncher implements BackendConfigurable {
         }
     }
 
-    private void propagateEnvironment(Map<String, String> environment) {
+    private void propagateEnvironment(Map<String, String> environment,
+                                      UnifiedPipelineDefinition.ServingConfig serving) {
         SubprocessEnvironmentPropagator.propagateToEnvironment(environment);
         placement.applyEnv(environment);
+        if (serving != null && serving.getMaxCpuThreads() != null && serving.getMaxCpuThreads() > 0) {
+            String threads = Integer.toString(serving.getMaxCpuThreads());
+            environment.put("OMP_NUM_THREADS", threads);
+            environment.put("OPENBLAS_NUM_THREADS", threads);
+            environment.put("MKL_NUM_THREADS", threads);
+            environment.put("ND4J_CPU_THREADS", threads);
+        }
+    }
+
+    private static boolean isPosixHost() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        return !os.contains("win");
     }
 
     private static String firstNonBlank(String... values) {

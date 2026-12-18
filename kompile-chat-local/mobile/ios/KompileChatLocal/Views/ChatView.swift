@@ -246,7 +246,9 @@ struct ChatView: View {
     @ViewBuilder
     private func messageBubble(_ msg: ChatMessage) -> some View {
         let isUser = msg.role == .user
-        HStack {
+        let speakId = "local-\(msg.id.uuidString)"
+        let isSpeaking = harnessVm.speakingMessageId == speakId
+        HStack(alignment: .bottom, spacing: 6) {
             if isUser { Spacer(minLength: 60) }
             Text(msg.content)
                 .padding(.horizontal, 14)
@@ -255,7 +257,22 @@ struct ChatView: View {
                 .foregroundStyle(isUser ? Color.white : Color.primary)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .textSelection(.enabled)
-            if !isUser { Spacer(minLength: 60) }
+            if !isUser && !msg.content.isEmpty {
+                Button {
+                    harnessVm.toggleSpeakMessage(
+                        id: speakId,
+                        text: msg.content,
+                        stagingBaseURL: appSettings.modelStagingBaseUrl
+                    )
+                } label: {
+                    Image(systemName: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                        .font(.subheadline)
+                        .foregroundStyle(isSpeaking ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSpeaking ? "Stop speaking" : "Speak message")
+            }
+            if !isUser { Spacer(minLength: 36) }
         }
         .padding(.horizontal, 16)
     }
@@ -263,7 +280,9 @@ struct ChatView: View {
     @ViewBuilder
     private func harnessMessageBubble(_ msg: HarnessChatTurnMessage) -> some View {
         let isUser = msg.role == "user"
-        HStack {
+        let speakId = "harness-\(msg.id.uuidString)"
+        let isSpeaking = harnessVm.speakingMessageId == speakId
+        HStack(alignment: .bottom, spacing: 6) {
             if isUser { Spacer(minLength: 60) }
             VStack(alignment: .leading, spacing: 6) {
                 if !msg.thinking.isEmpty {
@@ -287,7 +306,22 @@ struct ChatView: View {
             .background(isUser ? Color.accentColor : Color(.secondarySystemBackground))
             .foregroundStyle(isUser ? Color.white : Color.primary)
             .clipShape(RoundedRectangle(cornerRadius: 16))
-            if !isUser { Spacer(minLength: 60) }
+            if !isUser && !msg.content.isEmpty {
+                Button {
+                    harnessVm.toggleSpeakMessage(
+                        id: speakId,
+                        text: msg.content,
+                        stagingBaseURL: appSettings.modelStagingBaseUrl
+                    )
+                } label: {
+                    Image(systemName: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                        .font(.subheadline)
+                        .foregroundStyle(isSpeaking ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSpeaking ? "Stop speaking" : "Speak message")
+            }
+            if !isUser { Spacer(minLength: 36) }
         }
         .padding(.horizontal, 16)
     }

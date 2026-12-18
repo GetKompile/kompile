@@ -209,6 +209,67 @@ class AudioSynthesisServiceTest {
                 () -> service.synthesize(command(UUID.randomUUID(), "hello")));
     }
 
+    @Test
+    void supportsExplicitUnloadAndAutomaticIdleUnloadTtl() throws Exception {
+        Path root = temporary.resolve("idle-unload");
+        RegistryService registry = registry(root.resolve("models"));
+        AtomicInteger closeCount = new AtomicInteger(0);
+        AtomicInteger loadCount = new AtomicInteger(0);
+        AudioSynthesisBackend backend = new AudioSynthesisBackend() {
+            @Override
+            public boolean supports(ModelEntry model) {
+                return model.getType() == ModelType.AUDIO_SYNTHESIS;
+            }
+
+            @Override
+            public AudioFileGenerator load(ModelEntry model, Path modelDirectory) {
+                loadCount.incrementAndGet();
+                return new AudioFileGenerator() {
+                    @Override
+                    public GeneratedAudioFile generate(AudioSynthesisRequest request, Path outputDirectory)
+                            throws Exception {
+                        Path wav = outputDirectory.resolve(request.getRunId() + ".wav");
+                        Files.write(wav, new byte[]{1, 2, 3, 4});
+                        return generated(wav);
+                    }
+
+                    @Override
+                    public void close() {
+                        closeCount.incrementAndGet();
+                    }
+                };
+            }
+        };
+
+        AudioSynthesisService service = new AudioSynthesisService(
+                registry, List.of(backend), new ObjectMapper(), root.resolve("artifacts"), 150L);
+        try {
+            service.synthesize(command(UUID.randomUUID(), "warm-1"));
+            assertTrue(service.isModelLoaded());
+            assertEquals(1, loadCount.get());
+
+            // Explicit unload immediately closes resident model
+            assertTrue(service.unloadActiveModel());
+            assertFalse(service.isModelLoaded());
+            assertEquals(1, closeCount.get());
+            assertFalse(service.unloadActiveModel());
+
+            // Next request reloads cleanly, then idle TTL automatically unloads it
+            service.synthesize(command(UUID.randomUUID(), "warm-2"));
+            assertTrue(service.isModelLoaded());
+            assertEquals(2, loadCount.get());
+
+            long deadline = System.currentTimeMillis() + 3_000L;
+            while (service.isModelLoaded() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25L);
+            }
+            assertFalse(service.isModelLoaded(), "Resident audio model should auto-unload after idle TTL");
+            assertEquals(2, closeCount.get());
+        } finally {
+            service.closeLoadedGenerator();
+        }
+    }
+
     private AudioSynthesisService service(AudioFileGenerator generator) throws Exception {
         return serviceIn(temporary.resolve("default"), generator);
     }

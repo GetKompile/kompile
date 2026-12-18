@@ -91,6 +91,7 @@ public final class PipelineDefinitionValidator {
             });
         }
         validateLocalModelSources(definition, errors);
+        AudioPipelineDefinitionSupport.validateAudioSteps(definition, errors, warnings);
         return new Validation(errors.isEmpty(), List.copyOf(errors), List.copyOf(warnings));
     }
 

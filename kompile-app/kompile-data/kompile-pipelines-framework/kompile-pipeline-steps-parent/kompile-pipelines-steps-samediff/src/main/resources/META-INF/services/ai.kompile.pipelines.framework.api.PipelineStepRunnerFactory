@@ -3,3 +3,7 @@ ai.kompile.pipelines.steps.samediff.llm.SameDiffLanguageModelStepRunnerFactory
 ai.kompile.pipelines.steps.samediff.llm.SameDiffEmbedTokensStepRunnerFactory
 ai.kompile.pipelines.steps.samediff.llm.SameDiffLLMTokenizerStepRunnerFactory
 ai.kompile.pipelines.steps.samediff.llm.SameDiffTokenDecodeStepRunnerFactory
+ai.kompile.pipelines.steps.samediff.media.ImageGenerationStepRunnerFactory
+ai.kompile.pipelines.steps.samediff.media.AudioGenerationStepRunnerFactory
+ai.kompile.pipelines.steps.samediff.media.PronunciationReplacementStepRunnerFactory
+ai.kompile.pipelines.steps.samediff.media.VideoGenerationStepRunnerFactory

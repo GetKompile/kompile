@@ -11,6 +11,7 @@ import ai.kompile.pipeline.serving.definition.PipelineDefinitionIdentity;
 import ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition;
 import ai.kompile.pipeline.serving.launcher.PipelineRuntimeSession;
 import ai.kompile.pipeline.serving.launcher.PipelineSubprocessLauncher;
+import ai.kompile.pipeline.serving.protocol.AudioStreamChunk;
 import ai.kompile.pipeline.serving.protocol.PipelineRuntimeProtocol;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -49,6 +50,26 @@ public final class PipelineRuntimeSupervisor {
                                        Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
             return start(input);
         }
+        default RunningExecution startStreaming(Map<String, Object> input,
+                                                Consumer<PipelineRuntimeProtocol.Message> chunkListener,
+                                                Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            return start(input, progress);
+        }
+        default RunningExecution startAudioStream(Map<String, Object> input,
+                                                  Consumer<AudioStreamChunk> chunkConsumer,
+                                                  Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            Consumer<PipelineRuntimeProtocol.Message> rawListener = chunkConsumer == null ? null : msg -> {
+                if (AudioStreamChunk.isAudioChunk(msg)) {
+                    chunkConsumer.accept(AudioStreamChunk.fromMessage(msg));
+                }
+            };
+            return startStreaming(input, rawListener, progress);
+        }
+        default RunningExecution startBatch(java.util.List<Map<String, Object>> items,
+                                            boolean continueOnError,
+                                            Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            throw new UnsupportedOperationException("Batch execution is not supported by this runtime");
+        }
         boolean isAlive();
         long pid();
         @Override void close();
@@ -58,6 +79,9 @@ public final class PipelineRuntimeSupervisor {
     public interface RunningExecution {
         Map<String, Object> await(Duration timeout) throws Exception;
         boolean cancel(Duration timeout);
+        default boolean cancelCooperative(Duration timeout) {
+            return cancel(timeout);
+        }
     }
 
     private static final class SessionRuntime implements ManagedRuntime {
@@ -76,7 +100,31 @@ public final class PipelineRuntimeSupervisor {
         @Override
         public RunningExecution start(Map<String, Object> input,
                                       Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
-            PipelineRuntimeSession.Execution execution = session.start(input, progress);
+            return wrap(session.start(input, progress));
+        }
+
+        @Override
+        public RunningExecution startStreaming(Map<String, Object> input,
+                                               Consumer<PipelineRuntimeProtocol.Message> chunkListener,
+                                               Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            return wrap(session.startStreaming(input, chunkListener, progress));
+        }
+
+        @Override
+        public RunningExecution startAudioStream(Map<String, Object> input,
+                                                 Consumer<AudioStreamChunk> chunkConsumer,
+                                                 Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            return wrap(session.startAudioStream(input, chunkConsumer, progress));
+        }
+
+        @Override
+        public RunningExecution startBatch(java.util.List<Map<String, Object>> items,
+                                           boolean continueOnError,
+                                           Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            return wrap(session.startBatch(items, continueOnError, progress));
+        }
+
+        private RunningExecution wrap(PipelineRuntimeSession.Execution execution) {
             return new RunningExecution() {
                 @Override
                 public Map<String, Object> await(Duration timeout) throws Exception {
@@ -86,6 +134,11 @@ public final class PipelineRuntimeSupervisor {
                 @Override
                 public boolean cancel(Duration timeout) {
                     return execution.cancel(timeout);
+                }
+
+                @Override
+                public boolean cancelCooperative(Duration timeout) {
+                    return execution.cancelCooperative(timeout);
                 }
             };
         }
@@ -156,6 +209,52 @@ public final class PipelineRuntimeSupervisor {
         public RunningExecution start(Map<String, Object> input,
                                       Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
             return delegate.resource().start(input, progress);
+        }
+
+        public RunningExecution startStreaming(Map<String, Object> input,
+                                               Consumer<PipelineRuntimeProtocol.Message> chunkListener,
+                                               Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            return delegate.resource().startStreaming(input, chunkListener, progress);
+        }
+
+        public RunningExecution startAudioStream(Map<String, Object> input,
+                                                 Consumer<AudioStreamChunk> chunkConsumer,
+                                                 Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            return delegate.resource().startAudioStream(input, chunkConsumer, progress);
+        }
+
+        public Map<String, Object> streamAudio(Map<String, Object> input,
+                                               Duration timeout,
+                                               Consumer<AudioStreamChunk> chunkConsumer,
+                                               Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            RunningExecution execution = startAudioStream(input, chunkConsumer, progress);
+            try {
+                return execution.await(timeout);
+            } catch (InterruptedException interrupted) {
+                execution.cancelCooperative(Duration.ofSeconds(2));
+                Thread.currentThread().interrupt();
+                throw interrupted;
+            }
+        }
+
+        public Map<String, Object> executeBatch(java.util.List<Map<String, Object>> items,
+                                                boolean continueOnError,
+                                                Duration timeout) throws Exception {
+            return executeBatch(items, continueOnError, timeout, null);
+        }
+
+        public Map<String, Object> executeBatch(java.util.List<Map<String, Object>> items,
+                                                boolean continueOnError,
+                                                Duration timeout,
+                                                Consumer<PipelineRuntimeProtocol.Message> progress) throws Exception {
+            RunningExecution execution = delegate.resource().startBatch(items, continueOnError, progress);
+            try {
+                return execution.await(timeout);
+            } catch (InterruptedException interrupted) {
+                execution.cancel(Duration.ofSeconds(2));
+                Thread.currentThread().interrupt();
+                throw interrupted;
+            }
         }
 
         public boolean isHealthy() {

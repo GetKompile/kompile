@@ -55,6 +55,38 @@ class ManagedModelArtifactDownloaderTest {
     }
 
     @Test
+    void bakedInKokoroAndPiperRealtimeTtsManifestsAreRegistered() throws Exception {
+        for (String id : List.of(
+                "kokoro-82m-v1.0-int8",
+                "kokoro-82m-v1.0-fp32",
+                "kokoro-82m-v1.0-fp16",
+                "piper-en-us-lessac-medium",
+                "piper-en-us-amy-low",
+                "piper-en-us-libritts-r-medium")) {
+            ManagedModelArtifactCatalog.Definition def = ManagedModelArtifactCatalog.find(id).orElseThrow();
+            assertEquals("audio_synthesis", def.modelType());
+            assertEquals("true", def.metadata().get("supports_streaming"));
+            assertEquals("true", def.metadata().get("supports_pretokenized_ids"));
+            assertEquals("true", def.metadata().get("supports_pronunciation_replacements"));
+            ManagedModelArtifactDownloader.Acquisition dry =
+                    new ManagedModelArtifactDownloader().acquire(def, tempDir.resolve(id), false, true);
+            assertFalse(dry.downloaded());
+            assertTrue(dry.primaryModel().toString().endsWith(".onnx"));
+        }
+
+        ManagedModelArtifactCatalog.Definition kokoroInt8 =
+                ManagedModelArtifactCatalog.find("kokoro-82m-v1.0-int8").orElseThrow();
+        assertEquals("onnx-community/Kokoro-82M-v1.0-ONNX", kokoroInt8.repository());
+        assertEquals("onnx/model_quantized.onnx", kokoroInt8.component("model").orElseThrow().remotePath());
+        assertEquals("voices/af_heart.bin", kokoroInt8.component("voice_af_heart").orElseThrow().localFileName());
+
+        ManagedModelArtifactCatalog.Definition piper =
+                ManagedModelArtifactCatalog.find("piper-en-us-lessac-medium").orElseThrow();
+        assertEquals("rhasspy/piper-voices", piper.repository());
+        assertEquals("en_US-lessac-medium.onnx.json", piper.component("config").orElseThrow().localFileName());
+    }
+
+    @Test
     void relativeRedirectIsResolvedAgainstPinnedSourceUrl() throws Exception {
         assertEquals(
                 "https://huggingface.co/intfloat/cdn/model.onnx",

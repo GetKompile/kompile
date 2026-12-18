@@ -519,6 +519,84 @@ class KompileModelManagerHuggingFaceDownloadTest {
     }
 
     @Test
+    void downloadsKokoroOnnxQuantizedVariantAndPreservesVoicesSubdirectory(@TempDir Path tempDir) throws Exception {
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if (path.equals("/api/models/onnx-community/Kokoro-82M-v1.0-ONNX/tree/main")) {
+                byte[] body = """
+                        [
+                          {"type":"directory","path":"onnx"},
+                          {"type":"directory","path":"voices"},
+                          {"type":"file","path":"config.json","size":2},
+                          {"type":"file","path":"tokenizer.json","size":2}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/onnx-community/Kokoro-82M-v1.0-ONNX/tree/main/onnx")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"onnx/model.onnx","size":16},
+                          {"type":"file","path":"onnx/model_quantized.onnx","size":12},
+                          {"type":"file","path":"onnx/model_fp16.onnx","size":14}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.equals("/api/models/onnx-community/Kokoro-82M-v1.0-ONNX/tree/main/voices")) {
+                byte[] body = """
+                        [
+                          {"type":"file","path":"voices/af_heart.bin","size":8},
+                          {"type":"file","path":"voices/af_bella.bin","size":8}
+                        ]
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.endsWith("/config.json") || path.endsWith("/tokenizer.json")) {
+                byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.endsWith("/onnx/model_quantized.onnx")) {
+                byte[] body = "int8-onnx-ok".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            if (path.endsWith("/voices/af_heart.bin") || path.endsWith("/voices/af_bella.bin")) {
+                byte[] body = "voicebin".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) { out.write(body); }
+                return;
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            Path dir = manager.downloadPipelineModel(
+                    "onnx-community/Kokoro-82M-v1.0-ONNX", "main", null, null, null, "int8");
+            assertTrue(Files.isRegularFile(dir.resolve("model_quantized.onnx")));
+            assertFalse(Files.exists(dir.resolve("model.onnx")));
+            assertTrue(Files.isRegularFile(dir.resolve("voices/af_heart.bin")));
+            assertTrue(Files.isRegularFile(dir.resolve("voices/af_bella.bin")));
+        } finally {
+            hub.stop(0);
+        }
+    }
+
+    @Test
     void parallelRangeDownloadReassemblesMultiChunkFileWithChunkRetryAndAuthStripping() throws Exception {
         final int payloadSize = 64 * 1024;
         byte[] expected = new byte[payloadSize];

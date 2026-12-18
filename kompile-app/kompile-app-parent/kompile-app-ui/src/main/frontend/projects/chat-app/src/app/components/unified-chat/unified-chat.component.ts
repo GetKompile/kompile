@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, OnInit, OnDestroy, OnChanges, Input, Output, EventEmitter, ViewChild, ElementRef, AfterViewChecked, AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, NgZone, HostListener, Optional, Inject, TemplateRef } from '@angular/core';
+import { Component, OnInit, OnDestroy, OnChanges, Input, Output, EventEmitter, ViewChild, ElementRef, AfterViewChecked, AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, NgZone, HostListener, Optional, Inject, TemplateRef, inject } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 import { HttpClient, HttpContext } from '@angular/common/http';
@@ -43,6 +43,7 @@ import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, 
 import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
 import { ChatHistoryService, ChatMessageDto } from '@shared/services/chat-history.service';
+import { RealTimeAudioStreamService } from '../../services/real-time-audio-stream.service';
 import { CliTranscriptService, CliSessionSummary, CliTranscriptDetail, CliSourceInfo, ChatSyncStatus } from '@shared/services/cli-transcript.service';
 import { FolderService } from '@shared/services/folder.service';
 import { ModelContextService } from '@shared/services/model-context.service';
@@ -831,6 +832,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   graphMentionSelectedIndex = 0;
   @ViewChild('chatTextarea') private chatTextarea?: ElementRef<HTMLTextAreaElement>;
   private oneOffMessageListener?: (event: MessageEvent) => void;
+  private readonly realTimeAudioService = inject(RealTimeAudioStreamService, { optional: true });
+  speakingMessageIndex: number | null = null;
 
   constructor(
     private ragService: ConversationalRagService,
@@ -1195,6 +1198,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   ngOnDestroy(): void {
+    this.realTimeAudioService?.stop();
+    this.speakingMessageIndex = null;
     this.harnessViewDestroyed = true;
     if (this.oneOffMessageListener && typeof window !== 'undefined') {
       window.removeEventListener('message', this.oneOffMessageListener);
@@ -6228,6 +6233,38 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     } else {
       this.copyToClipboard(content, index);
     }
+  }
+
+  /**
+   * Stream real-time TTS audio for an assistant message via the Kompile Web Harness audio endpoint.
+   */
+  toggleSpeakMessage(content: string, index: number): void {
+    const svc = this.realTimeAudioService;
+    if (!svc) {
+      return;
+    }
+    const id = `msg-${index}`;
+    if (this.speakingMessageIndex === index || svc.isSpeaking(id)) {
+      svc.stop();
+      this.speakingMessageIndex = null;
+      this.cdr.markForCheck();
+      return;
+    }
+    this.speakingMessageIndex = index;
+    this.cdr.markForCheck();
+    void svc.speak(id, content).then(() => {
+      if (this.speakingMessageIndex === index) {
+        this.speakingMessageIndex = null;
+      }
+      if (svc.error$.value) {
+        this.snackBar?.open(svc.error$.value, 'Dismiss', { duration: 4000 });
+      }
+      this.cdr.markForCheck();
+    });
+  }
+
+  isSpeakingMessage(index: number): boolean {
+    return this.speakingMessageIndex === index;
   }
 
   /** Public alias so the template can call it directly (e.g. tool-use copy button) */

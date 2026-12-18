@@ -45,6 +45,7 @@ import ai.kompile.chat.local.android.harness.HarnessSubagentPolicyUi
 import ai.kompile.chat.local.android.harness.HarnessTodoItemUi
 import ai.kompile.chat.local.android.harness.HarnessUsageUi
 import ai.kompile.chat.local.android.harness.KompileHarnessClient
+import ai.kompile.chat.local.android.harness.MobileAudioStreamPlayer
 import ai.kompile.chat.local.android.harness.MobileHarnessGateway
 import ai.kompile.graph.reasoning.unified.MiniJson
 import kotlinx.coroutines.CancellationException
@@ -87,6 +88,12 @@ class HarnessViewModel @JvmOverloads constructor(
 
     private val _modelsLoading = MutableStateFlow(false)
     val modelsLoading: StateFlow<Boolean> = _modelsLoading.asStateFlow()
+
+    private val audioPlayer = MobileAudioStreamPlayer(gateway)
+    private var activeAudioJob: Job? = null
+
+    private val _speakingMessageId = MutableStateFlow<String?>(null)
+    val speakingMessageId: StateFlow<String?> = _speakingMessageId.asStateFlow()
 
     private val _oauthSession = MutableStateFlow<HarnessOAuthSessionUi?>(null)
     val oauthSession: StateFlow<HarnessOAuthSessionUi?> = _oauthSession.asStateFlow()
@@ -2009,9 +2016,68 @@ class HarnessViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Toggle real-time streaming TTS audio for a chat message via Kompile Model Staging
+     * (`/v1/audio/speech` raw PCM16LE) through the embedded AOT mobile harness.
+     */
+    fun toggleSpeakMessage(
+        messageId: String,
+        text: String,
+        stagingBaseUrl: String,
+        voice: String = "",
+        language: String = "",
+        speed: Double? = null,
+        sampleRate: Int? = null,
+    ) {
+        if (_speakingMessageId.value == messageId) {
+            stopSpeaking()
+            return
+        }
+        val baseUrl = stagingBaseUrl.trim()
+        if (baseUrl.isBlank()) {
+            _errorBanner.value = "Configure a Kompile Model Staging URL in Settings to use real-time audio."
+            return
+        }
+        val trimmedText = text.trim()
+        if (trimmedText.isBlank()) return
+
+        activeAudioJob?.cancel()
+        audioPlayer.stopImmediate()
+        _speakingMessageId.value = messageId
+        activeAudioJob = viewModelScope.launch {
+            try {
+                audioPlayer.streamAndPlay(
+                    baseUrl = baseUrl,
+                    text = trimmedText,
+                    voice = voice,
+                    language = language,
+                    speed = speed,
+                    sampleRate = sampleRate,
+                )
+            } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                _errorBanner.value = e.message ?: "Real-time audio playback failed"
+            } finally {
+                if (_speakingMessageId.value == messageId) {
+                    _speakingMessageId.value = null
+                }
+            }
+        }
+    }
+
+    fun stopSpeaking() {
+        activeAudioJob?.cancel()
+        activeAudioJob = null
+        _speakingMessageId.value = null
+        audioPlayer.stopImmediate()
+        viewModelScope.launch { audioPlayer.stop() }
+    }
+
     override fun onCleared() {
         oauthPollJob?.cancel()
         activeChatJob?.cancel()
+        activeAudioJob?.cancel()
+        audioPlayer.stopImmediate()
         (gateway as? KompileHarnessClient)?.close()
         super.onCleared()
     }

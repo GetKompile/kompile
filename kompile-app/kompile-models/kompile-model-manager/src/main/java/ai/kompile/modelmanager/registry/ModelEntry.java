@@ -112,6 +112,12 @@ public class ModelEntry {
     private AudioSynthesisConfig audioSynthesis;
 
     /**
+     * Typed serving ABI for image and video generation models.
+     */
+    @JsonProperty("media_generation")
+    private MediaGenerationConfig mediaGeneration;
+
+    /**
      * Project this model belongs to (null = global / not project-scoped).
      * When set, the active-model selection is scoped to this project+graph pair
      * rather than the global type-wide active.

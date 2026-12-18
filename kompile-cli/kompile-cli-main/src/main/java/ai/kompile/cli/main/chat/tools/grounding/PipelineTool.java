@@ -20,6 +20,10 @@ import ai.kompile.cli.main.project.PipelineRuntimeSupervisor;
 import ai.kompile.cli.main.project.PipelineTokenUsage;
 import ai.kompile.modelmanager.vlm.dynamic.VlmCustomModelSet;
 import ai.kompile.modelmanager.vlm.registry.VlmPipelineRegistry;
+import ai.kompile.pipeline.serving.batch.BatchInputItem;
+import ai.kompile.pipeline.serving.batch.BatchJobManifest;
+import ai.kompile.pipeline.serving.batch.BatchJobStore;
+import ai.kompile.pipeline.serving.batch.BatchPipelineRunner;
 import ai.kompile.pipeline.serving.definition.PipelineDefinitionIdentity;
 import ai.kompile.pipeline.serving.definition.PipelineDefinitionValidator;
 import ai.kompile.pipeline.serving.definition.UnifiedPipelineDefinition;
@@ -58,7 +62,9 @@ public final class PipelineTool implements CliTool {
     private static final Set<String> ACTIONS = Set.of(
             "capabilities", "list_models", "list", "get", "versions", "create", "update",
             "validate", "preflight", "test", "diff", "promote", "rollback", "run",
-            "status", "cancel", "delete");
+            "status", "cancel", "delete",
+            "batch_run", "batch_status", "batch_cancel", "batch_list");
+    private static final ConcurrentHashMap<String, AtomicBoolean> ACTIVE_BATCH_CANCELS = new ConcurrentHashMap<>();
     private static final ExecutorService RUNS = Executors.newCachedThreadPool(runnable -> {
         Thread thread = new Thread(runnable, "mcp-pipeline-run");
         thread.setDaemon(true);
@@ -350,6 +356,20 @@ public final class PipelineTool implements CliTool {
                 .put("minimum", 1).put("maximum", 1440).put("default", 30);
         properties.putObject("wait").put("type", "boolean").put("default", false);
         properties.putObject("runId").put("type", "string");
+        properties.putObject("batchId").put("type", "string")
+                .put("description", "batch_run/batch_status/batch_cancel: durable offline batch job identifier.");
+        properties.putObject("inputFile").put("type", "string")
+                .put("description", "batch_run: path to a JSONL or JSON array file of batch input records.");
+        properties.putObject("items").put("type", "array")
+                .put("description", "batch_run: inline list of batch input records ({customId?, input} or direct input objects).");
+        properties.putObject("chunkSize").put("type", "integer").put("minimum", 1).put("default", 16)
+                .put("description", "batch_run: number of items processed per durable checkpoint chunk.");
+        properties.putObject("continueOnError").put("type", "boolean").put("default", true)
+                .put("description", "batch_run: continue processing remaining items when an item fails (default true).");
+        properties.putObject("maxRetries").put("type", "integer").put("minimum", 0).put("default", 0)
+                .put("description", "batch_run: retry count per failed item.");
+        properties.putObject("resume").put("type", "boolean").put("default", false)
+                .put("description", "batch_run: resume an existing batchId by skipping already-succeeded customIds.");
         properties.putObject("streamCursor").put("type", "integer").put("minimum", 0)
                 .put("description", "status: optional zero-based character cursor for paging streamed CHAT_MODEL output without loss.");
         properties.putObject("streamMaxChars").put("type", "integer").put("minimum", 1).put("maximum", 1_048_576)
@@ -438,6 +458,10 @@ public final class PipelineTool implements CliTool {
                 case "cancel" -> cancel(requiredText(params, "runId"));
                 case "delete" -> Map.of("archived", store.archive(requiredId(params),
                         optionalLong(params, "expectedActiveVersion"), actor));
+                case "batch_run" -> batchRun(projectRoot, store, params);
+                case "batch_status" -> batchStatus(projectRoot, requiredText(params, "batchId"));
+                case "batch_cancel" -> batchCancel(projectRoot, requiredText(params, "batchId"));
+                case "batch_list" -> BatchJobStore.forProject(projectRoot).listManifests();
                 default -> throw new IllegalStateException("Unhandled action " + action);
             };
             return ToolResult.success("pipeline " + action,
@@ -533,9 +557,23 @@ public final class PipelineTool implements CliTool {
         composition.put("modelSpecificPipelineRequired", false);
         composition.put("builtinVlmStep",
                 "Optional VLM_DOCUMENT convenience adapter; compose catalog steps directly when needed.");
-        composition.put("defaultTemplates", Map.of(
-                "textModelText", LocalCrawlCapabilities.builtinTextModelProcessor().get("pipelineDefinition"),
-                "visionMultimodel", LocalCrawlCapabilities.builtinVisionProcessor().get("pipelineDefinition")));
+        Map<String, Object> defaultTemplates = new LinkedHashMap<>();
+        defaultTemplates.put("textModelText", LocalCrawlCapabilities.builtinTextModelProcessor().get("pipelineDefinition"));
+        defaultTemplates.put("visionMultimodel", LocalCrawlCapabilities.builtinVisionProcessor().get("pipelineDefinition"));
+        defaultTemplates.put("imageGeneration", builtinMediaTemplate("image-generation",
+                UnifiedPipelineDefinition.PipelineKind.IMAGE_GENERATION,
+                "ai.kompile.pipelines.steps.samediff.media.ImageGenerationStepRunner",
+                Map.of("schedulerType", "flow_match_euler", "width", 512, "height", 512, "steps", 20, "format", "png")));
+        defaultTemplates.put("audioGeneration", builtinMediaTemplate("audio-generation",
+                UnifiedPipelineDefinition.PipelineKind.AUDIO_GENERATION,
+                "ai.kompile.pipelines.steps.samediff.media.AudioGenerationStepRunner",
+                Map.of("backend", "auto", "voice", "default", "language", "en-us", "sampleRateHz", 24000)));
+        defaultTemplates.put("videoGeneration", builtinMediaTemplate("video-generation",
+                UnifiedPipelineDefinition.PipelineKind.VIDEO_GENERATION,
+                "ai.kompile.pipelines.steps.samediff.media.VideoGenerationStepRunner",
+                Map.of("schedulerType", "flow_match_euler", "width", 256, "height", 256,
+                        "numFrames", 16, "fps", 8.0, "steps", 20, "format", "avi")));
+        composition.put("defaultTemplates", Map.copyOf(defaultTemplates));
         composition.put("modelRoleParameters", Map.of(
                 "modelRole", "Resolve modelUri/modelPath from modelBindings before launch.",
                 "tokenizerRole", "Resolve tokenizerPath/tokenizerUri from the same local model binding."));
@@ -593,7 +631,29 @@ public final class PipelineTool implements CliTool {
                         "directRasterImages", true,
                         "inputFields", List.of("image", "input_ids", "attention_mask", "position_ids",
                                 "filePath", "path", "text"),
-                        "text", "Raw text is descriptive only; a tokenizer/adapter step must materialize input_ids before TextEmbeddingStepRunner and VisionTextFusionStepRunner.")));
+                        "text", "Raw text is descriptive only; a tokenizer/adapter step must materialize input_ids before TextEmbeddingStepRunner and VisionTextFusionStepRunner."),
+                "IMAGE_GENERATION", Map.of(
+                        "supportedMediaTypes", List.of("image/png", "image/jpeg"),
+                        "inputFields", List.of("prompt", "negative_prompt", "width", "height", "steps", "guidance_scale", "seed", "format"),
+                        "outputFields", List.of("image_path", "media_type", "width", "height", "seed")),
+                "AUDIO_GENERATION", Map.of(
+                        "supportedMediaTypes", List.of("audio/wav", "audio/pcm"),
+                        "inputFields", List.of("text", "prompt", "voice", "speaker", "speaker_id", "sid",
+                                "language", "speed", "is_phonemes", "pronunciation_replacements",
+                                "length_scale", "noise_scale", "noise_w",
+                                "target_sample_rate_hz", "output_mode", "stream", "action"),
+                        "outputFields", List.of("audio_path", "pcm_base64", "streamed", "cancelled",
+                                "media_type", "sample_format", "sample_rate_hz", "output_samples",
+                                "chunk_count", "duration_seconds", "backend", "voice")),
+                "VIDEO_GENERATION", Map.of(
+                        "supportedMediaTypes", List.of("video/x-msvideo", "video/mp4"),
+                        "inputFields", List.of("prompt", "negative_prompt", "width", "height", "num_frames", "fps", "steps", "guidance_scale", "seed", "format"),
+                        "outputFields", List.of("video_path", "media_type", "num_frames", "fps", "duration_seconds"))));
+        result.put("batchOffline", Map.of(
+                "actions", List.of("batch_run", "batch_status", "batch_cancel", "batch_list"),
+                "cliCommand", "kompile pipeline batch",
+                "inputFormats", List.of("jsonl", "json-array", "inline-items"),
+                "checkpointing", "Durable per-chunk results.jsonl, errors.jsonl, and manifest.json with resume=true support."));
         result.put("testContract", Map.of(
                 "persistentWrites", false,
                 "modelProvisioning", "Local artifacts: use model_runtime before testing. CHAT_MODEL: native provider configuration only, no artifacts.",
@@ -672,6 +732,29 @@ public final class PipelineTool implements CliTool {
                     "inputs", List.of("generated_tokens"),
                     "outputs", List.of("generated_text"),
                     "description", "Decode accumulated token ids using the bound tokenizer.");
+            case "IMAGE_GENERATION" -> Map.of(
+                    "inputs", List.of("prompt"),
+                    "optionalInputs", List.of("negative_prompt", "width", "height", "steps", "guidance_scale", "seed", "format"),
+                    "outputs", List.of("image_path", "media_type", "width", "height", "seed"),
+                    "description", "Generate PNG/JPEG images via SameDiff single-shot or diffusion/flow models.");
+            case "AUDIO_GENERATION" -> Map.of(
+                    "inputs", List.of("text"),
+                    "optionalInputs", List.of("voice", "speaker", "sid", "language", "speed", "is_phonemes",
+                            "pronunciation_replacements", "length_scale", "noise_scale", "noise_w",
+                            "target_sample_rate_hz", "output_mode", "stream", "action"),
+                    "outputs", List.of("audio_path", "pcm_base64", "streamed", "cancelled", "media_type",
+                            "sample_format", "sample_rate_hz", "output_samples", "chunk_count", "duration_seconds", "backend", "voice"),
+                    "description", "Generate WAV or real-time streaming PCM16LE audio/speech via Piper VITS, Kokoro-82M TTS, or SameDiff waveform models with inline [[IPA]] and dictionary pronunciation replacements.");
+            case "PRONUNCIATION_REPLACEMENT" -> Map.of(
+                    "inputs", List.of("text"),
+                    "optionalInputs", List.of("pronunciation_replacements", "glossary"),
+                    "outputs", List.of("text"),
+                    "description", "Apply Piper/Kokoro pronunciation replacements (spoken-form text and inline [[IPA]] / /IPA/ overrides) before AUDIO_GENERATION.");
+            case "VIDEO_GENERATION" -> Map.of(
+                    "inputs", List.of("prompt"),
+                    "optionalInputs", List.of("negative_prompt", "width", "height", "num_frames", "fps", "steps", "guidance_scale", "seed", "format"),
+                    "outputs", List.of("video_path", "media_type", "num_frames", "fps", "duration_seconds"),
+                    "description", "Generate AVI (MJPEG) or MP4 videos via SameDiff single-shot or spatio-temporal diffusion/flow models.");
             default -> Map.of();
         };
     }
@@ -1465,6 +1548,143 @@ public final class PipelineTool implements CliTool {
                     "streamMaxChars must be an integer between 1 and " + RunState.MAX_STREAM_PAGE_CHARS);
         }
         return node.asInt();
+    }
+
+    private static Map<String, Object> builtinMediaTemplate(String pipelineId,
+                                                            UnifiedPipelineDefinition.PipelineKind kind,
+                                                            String runnerClassName,
+                                                            Map<String, Object> defaultParams) {
+        Map<String, Object> step = new LinkedHashMap<>();
+        step.put("@class", "ai.kompile.pipelines.framework.core.config.GenericStepConfig");
+        step.put("runnerClassName", runnerClassName);
+        step.put("parameters", new LinkedHashMap<>(defaultParams));
+
+        Map<String, Object> spec = new LinkedHashMap<>();
+        spec.put("@class", "ai.kompile.pipelines.framework.runtime.pipeline.SequencePipeline");
+        spec.put("steps", List.of(step));
+
+        Map<String, Object> def = new LinkedHashMap<>();
+        def.put("schemaVersion", UnifiedPipelineDefinition.CURRENT_SCHEMA_VERSION);
+        def.put("pipelineId", pipelineId);
+        def.put("kind", kind.name());
+        def.put("topology", "SEQUENCE");
+        def.put("modelBindings", Map.of("default", "<bind-local-model-id>"));
+        def.put("pipelineSpec", spec);
+        return def;
+    }
+
+    private Object batchRun(Path projectRoot, PipelineDefinitionStore store, JsonNode params) throws Exception {
+        ExecutableDefinition executable = executableDefinition(projectRoot, store, params);
+        UnifiedPipelineDefinition definition = executable.definition();
+        requireValid(definition);
+
+        String inputFileStr = params.path("inputFile").asText(null);
+        List<BatchInputItem> items;
+        if (inputFileStr != null && !inputFileStr.isBlank()) {
+            items = BatchJobStore.loadInputItems(Path.of(inputFileStr));
+        } else if (params.has("items") && params.get("items").isArray()) {
+            List<BatchInputItem> inline = new java.util.ArrayList<>();
+            int idx = 0;
+            for (JsonNode node : params.get("items")) {
+                idx++;
+                String customId = node.hasNonNull("customId") ? node.get("customId").asText()
+                        : (node.hasNonNull("custom_id") ? node.get("custom_id").asText()
+                        : String.format("item-%06d", idx));
+                Map<String, Object> itemInput = node.has("input") && node.get("input").isObject()
+                        ? nodeObject(node.get("input"))
+                        : nodeObject(node);
+                inline.add(new BatchInputItem(customId, itemInput));
+            }
+            items = inline;
+        } else {
+            throw new IllegalArgumentException("batch_run requires either 'inputFile' (JSONL/JSON) or 'items' array");
+        }
+
+        String batchId = params.path("batchId").asText(null);
+        if (batchId == null || batchId.isBlank()) {
+            batchId = "batch-" + UUID.randomUUID();
+        }
+        int chunkSize = Math.max(1, params.path("chunkSize").asInt(16));
+        boolean continueOnError = params.path("continueOnError").asBoolean(true);
+        int maxRetries = Math.max(0, params.path("maxRetries").asInt(0));
+        boolean resume = params.path("resume").asBoolean(false);
+        Duration timeout = timeout(params);
+        Map<String, Object> runtime = object(params, "modelRuntime");
+
+        BatchJobStore batchStore = BatchJobStore.forProject(projectRoot);
+        BatchPipelineRunner runner = new BatchPipelineRunner(batchStore);
+        BatchPipelineRunner.Options options = new BatchPipelineRunner.Options(
+                batchId, definition.getPipelineId(), definition.getDefinitionVersion(),
+                inputFileStr, chunkSize, continueOnError, maxRetries, resume);
+
+        AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        ACTIVE_BATCH_CANCELS.put(batchId, cancelFlag);
+        final String finalBatchId = batchId;
+
+        CompletableFuture<BatchJobManifest> future = CompletableFuture.supplyAsync(() -> {
+            try {
+                boolean isChat = PipelineDefinitionValidator.isChatModel(definition);
+                if (isChat) {
+                    return runner.run(items, options, item -> {
+                        UnifiedPipelineDefinition prepared = prepare(
+                                projectRoot, definition, item.input(), runtime, executable.registration(), false);
+                        String text = hostExecutor.execute(projectRoot, prepared, item.input(), null, null);
+                        return Map.of("text", text != null ? text : "", "execution", "CHAT_MODEL");
+                    }, cancelFlag, null);
+                }
+                UnifiedPipelineDefinition prepared = prepare(
+                        projectRoot, definition, Map.of(), runtime, executable.registration(), false);
+                try (PipelineRuntimeSupervisor.Lease lease = PipelineRuntimeSupervisor.acquire(prepared, timeout)) {
+                    return runner.run(items, options, item -> lease.execute(item.input(), timeout), cancelFlag, null);
+                }
+            } catch (Exception failure) {
+                BatchJobManifest failed = BatchJobManifest.builder()
+                        .batchId(finalBatchId)
+                        .pipelineId(definition.getPipelineId())
+                        .definitionVersion(definition.getDefinitionVersion())
+                        .status(BatchJobManifest.Status.FAILED)
+                        .totalItems(items.size())
+                        .lastError(rootMessage(failure))
+                        .updatedAt(java.time.Instant.now().toString())
+                        .completedAt(java.time.Instant.now().toString())
+                        .build();
+                try { batchStore.saveManifest(failed); } catch (Exception ignored) { }
+                return failed;
+            } finally {
+                ACTIVE_BATCH_CANCELS.remove(finalBatchId, cancelFlag);
+            }
+        }, runExecutor);
+
+        if (params.path("wait").asBoolean(false)) {
+            return future.join();
+        }
+        return Map.of(
+                "batchId", finalBatchId,
+                "pipelineId", definition.getPipelineId(),
+                "status", "RUNNING",
+                "totalItems", items.size(),
+                "outputPath", batchStore.resultsFile(finalBatchId).toString(),
+                "errorPath", batchStore.errorsFile(finalBatchId).toString());
+    }
+
+    private Object batchStatus(Path projectRoot, String batchId) throws Exception {
+        BatchJobStore store = BatchJobStore.forProject(projectRoot);
+        return store.loadManifest(batchId).orElseThrow(() ->
+                new IllegalArgumentException("Unknown batch job: " + batchId));
+    }
+
+    private Object batchCancel(Path projectRoot, String batchId) throws Exception {
+        AtomicBoolean flag = ACTIVE_BATCH_CANCELS.get(batchId);
+        if (flag != null) {
+            flag.set(true);
+        }
+        BatchJobStore store = BatchJobStore.forProject(projectRoot);
+        BatchJobManifest manifest = store.loadManifest(batchId).orElseThrow(() ->
+                new IllegalArgumentException("Unknown batch job: " + batchId));
+        return Map.of(
+                "batchId", batchId,
+                "cancelRequested", flag != null,
+                "status", manifest.getStatus());
     }
 
     private Map<String, Object> status(String runId, Long streamCursor, int streamMaxChars) {

@@ -118,6 +118,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
     private final MobileTasksAndLogsBridge tasksAndLogsBridge;
     private final MobileIntegrationsAndChannelsBridge integrationsAndChannelsBridge;
     private final MobileStorageBridge storageBridge;
+    private final MobileAudioBridge audioBridge = new MobileAudioBridge();
     private final MobileOAuthSessionManager oauthSessions = new MobileOAuthSessionManager();
     private final Map<String, ChatTurnSession> activeTurns = new ConcurrentHashMap<>();
     private final Map<String, DirectLlmClient> sessionClients = new ConcurrentHashMap<>();
@@ -313,6 +314,10 @@ public final class MobileHarnessEngine implements AutoCloseable {
             case "skills.expand" -> handleSkillsExpand(params);
             case "roles.save" -> handleRolesSave(params);
             case "roles.delete" -> handleRolesDelete(params);
+            // Real-time audio synthesis streaming
+            case "audio.stream_start" -> audioBridge.startStream(params);
+            case "audio.stream_poll" -> audioBridge.pollStream(params);
+            case "audio.stream_cancel" -> audioBridge.cancelStream(params);
             default -> errorNode("Unknown mobile harness method: " + method);
         };
     }
@@ -1713,6 +1718,7 @@ public final class MobileHarnessEngine implements AutoCloseable {
         }
         activeTurns.clear();
         oauthSessions.closeAll();
+        audioBridge.close();
         settingsBridge.close();
         closeSessionClients();
         sessionHistories.clear();

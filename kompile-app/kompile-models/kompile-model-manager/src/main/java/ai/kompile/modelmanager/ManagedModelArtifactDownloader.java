@@ -141,6 +141,9 @@ public final class ManagedModelArtifactDownloader {
                     + " > " + byteLimit + " bytes");
         }
 
+        if (target.getParent() != null) {
+            Files.createDirectories(target.getParent());
+        }
         Path temp = Files.createTempFile(target.getParent(), target.getFileName().toString(), ".part");
         try {
             try (InputStream input = new BufferedInputStream(connection.getInputStream());

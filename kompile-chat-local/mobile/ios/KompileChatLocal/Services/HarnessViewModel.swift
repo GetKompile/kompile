@@ -5,13 +5,16 @@ import Combine
 @MainActor
 final class HarnessViewModel: ObservableObject {
     private let gateway: MobileHarnessGateway
+    private let audioPlayer: MobileAudioStreamPlayer
     private var activeTurnTask: Task<Void, Never>?
     private var activeTurnId: String?
+    private var activeAudioTask: Task<Void, Never>?
 
     // MARK: - Core Status
     @Published var isHarnessAvailable: Bool = false
     @Published var statusBanner: String?
     @Published var errorBanner: String?
+    @Published var speakingMessageId: String? = nil
 
     // MARK: - Providers, Models, Capabilities
     @Published var providers: [HarnessProvider] = []
@@ -116,6 +119,7 @@ final class HarnessViewModel: ObservableObject {
 
     init(gateway: MobileHarnessGateway = KompileHarnessGateway()) {
         self.gateway = gateway
+        self.audioPlayer = MobileAudioStreamPlayer(gateway: gateway)
         self.isHarnessAvailable = gateway.isAvailable
     }
 
@@ -773,6 +777,67 @@ final class HarnessViewModel: ObservableObject {
             successMessage: "Saved storage retention config."
         )
         await refreshStorage()
+    }
+
+    // MARK: - Real-Time Streaming Audio (TTS)
+
+    func toggleSpeakMessage(
+        id: String,
+        text: String,
+        stagingBaseURL: String,
+        voice: String = "",
+        language: String = "",
+        speed: Double? = nil,
+        sampleRate: Int? = nil
+    ) {
+        if speakingMessageId == id {
+            stopSpeaking()
+            return
+        }
+        let trimmedBase = stagingBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBase.isEmpty else {
+            errorBanner = "Configure a Kompile Model Staging URL in Settings to use real-time audio."
+            return
+        }
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else { return }
+
+        activeAudioTask?.cancel()
+        speakingMessageId = id
+        let player = self.audioPlayer
+        activeAudioTask = Task { [weak self] in
+            do {
+                try await player.streamAndPlay(
+                    baseURL: trimmedBase,
+                    text: trimmedText,
+                    voice: voice,
+                    language: language,
+                    speed: speed,
+                    sampleRate: sampleRate
+                )
+            } catch is CancellationError {
+                // Cancelled by user
+            } catch {
+                await MainActor.run {
+                    self?.errorBanner = error.localizedDescription
+                }
+            }
+            await MainActor.run {
+                if self?.speakingMessageId == id {
+                    self?.speakingMessageId = nil
+                }
+            }
+        }
+    }
+
+    func stopSpeaking() {
+        activeAudioTask?.cancel()
+        activeAudioTask = nil
+        speakingMessageId = nil
+        let player = self.audioPlayer
+        Task {
+            await player.stop()
+        }
     }
 
     // MARK: - Private Helpers

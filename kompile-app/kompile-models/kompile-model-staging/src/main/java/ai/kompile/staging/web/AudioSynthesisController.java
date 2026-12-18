@@ -12,6 +12,8 @@ package ai.kompile.staging.web;
 
 import ai.kompile.staging.execution.audio.AudioSynthesisManifest;
 import ai.kompile.staging.execution.audio.AudioSynthesisService;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -33,11 +35,17 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Standard same-origin pull contract for completed model-generated audio files.
@@ -47,6 +55,7 @@ import java.util.UUID;
 public class AudioSynthesisController {
 
     private static final Logger LOG = LoggerFactory.getLogger(AudioSynthesisController.class);
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final AudioSynthesisService service;
     private final String transferToken;
@@ -85,6 +94,160 @@ public class AudioSynthesisController {
             LOG.error("Audio synthesis failed for run {}", request.runId(), failure);
             return error(HttpStatus.INTERNAL_SERVER_ERROR, "AUDIO_SYNTHESIS_FAILED",
                     "Audio synthesis failed");
+        }
+    }
+
+    /**
+     * Real-time chunk-by-chunk audio synthesis endpoint.
+     *
+     * <p>Streams raw 16-bit signed little-endian mono PCM ({@code audio/pcm}) by default,
+     * flushing every synthesized chunk immediately for low time-to-first-audio. When
+     * {@code format="sse"} is requested, emits {@code audio.chunk} (base64 PCM16LE) and
+     * {@code audio.done} Server-Sent Events.</p>
+     */
+    @PostMapping("/stream")
+    public void stream(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
+            @Valid @RequestBody StreamSynthesisRequest request,
+            HttpServletResponse response) throws IOException {
+        if (!authenticated(authorization)) {
+            writeJsonError(response, HttpStatus.UNAUTHORIZED, "AUDIO_TRANSFER_UNAUTHORIZED",
+                    "A valid staging artifact bearer token is required");
+            return;
+        }
+        String format = (request.format() == null || request.format().isBlank())
+                ? "pcm" : request.format().trim().toLowerCase();
+        if (!"pcm".equals(format) && !"sse".equals(format)) {
+            writeJsonError(response, HttpStatus.BAD_REQUEST, "AUDIO_REQUEST_INVALID",
+                    "format must be 'pcm' or 'sse'");
+            return;
+        }
+        UUID runId = request.runId() != null ? request.runId() : UUID.randomUUID();
+        try {
+            AudioSynthesisService.SynthesisCommand command = new AudioSynthesisService.SynthesisCommand(
+                    runId, request.text(), request.voice(), request.language(), request.configuration());
+            AudioSynthesisService.StreamSpec spec = service.prepareStream(request.sampleRate());
+
+            response.setStatus(HttpStatus.OK.value());
+            response.setHeader("X-Audio-Sample-Rate", Integer.toString(spec.sampleRateHz()));
+            response.setHeader("X-Audio-Channels", "1");
+            response.setHeader("X-Audio-Format", "pcm_s16le");
+            response.setHeader("X-Model-Id", spec.modelId());
+            response.setHeader("X-Content-Type-Options", "nosniff");
+            response.setHeader("Cache-Control", "no-cache");
+            response.setHeader("X-Accel-Buffering", "no");
+
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            if ("sse".equals(format)) {
+                response.setContentType("text/event-stream; charset=UTF-8");
+                OutputStream out = response.getOutputStream();
+                AtomicLong totalSamples = new AtomicLong(0L);
+                service.stream(command, request.sampleRate(), cancelled::get, chunk -> {
+                    byte[] pcm = chunk.toPcm16Le();
+                    totalSamples.addAndGet(chunk.getSampleCount());
+                    Map<String, Object> payload = new LinkedHashMap<>();
+                    payload.put("type", "audio.chunk");
+                    payload.put("audio", Base64.getEncoder().encodeToString(pcm));
+                    payload.put("sampleRateHz", chunk.getSampleRateHz());
+                    payload.put("channels", 1);
+                    payload.put("sampleFormat", "pcm_s16le");
+                    payload.put("chunkIndex", chunk.getChunkIndex());
+                    payload.put("totalChunks", chunk.getTotalChunks());
+                    payload.put("durationMs", chunk.getDurationMs());
+                    writeSseEvent(out, response, "audio.chunk", payload, cancelled);
+                });
+                long samples = totalSamples.get();
+                Map<String, Object> done = new LinkedHashMap<>();
+                done.put("type", "audio.done");
+                done.put("sampleRateHz", spec.sampleRateHz());
+                done.put("totalSamples", samples);
+                done.put("durationMs", Math.round((samples * 1000.0d) / spec.sampleRateHz()));
+                done.put("modelId", spec.modelId());
+                writeSseEvent(out, response, "audio.done", done, cancelled);
+                return;
+            }
+
+            response.setContentType("audio/pcm; rate=" + spec.sampleRateHz() + "; channels=1; format=s16le");
+            OutputStream out = response.getOutputStream();
+            service.stream(command, request.sampleRate(), cancelled::get, chunk -> {
+                byte[] pcm = chunk.toPcm16Le();
+                try {
+                    out.write(pcm);
+                    out.flush();
+                    response.flushBuffer();
+                } catch (IOException disconnected) {
+                    cancelled.set(true);
+                    throw disconnected;
+                }
+            });
+        } catch (AudioSynthesisService.ModelUnavailableException unavailable) {
+            if (!response.isCommitted()) {
+                writeJsonError(response, HttpStatus.SERVICE_UNAVAILABLE, "AUDIO_MODEL_UNAVAILABLE",
+                        unavailable.getMessage());
+            }
+        } catch (IllegalArgumentException invalid) {
+            if (!response.isCommitted()) {
+                writeJsonError(response, HttpStatus.BAD_REQUEST, "AUDIO_REQUEST_INVALID",
+                        invalid.getMessage());
+            }
+        } catch (IOException disconnected) {
+            LOG.debug("Audio stream client disconnected for run {}: {}", runId, disconnected.getMessage());
+        } catch (Exception failure) {
+            LOG.error("Audio stream synthesis failed for run {}", runId, failure);
+            if (!response.isCommitted()) {
+                writeJsonError(response, HttpStatus.INTERNAL_SERVER_ERROR, "AUDIO_SYNTHESIS_FAILED",
+                        "Audio synthesis failed");
+            }
+        }
+    }
+
+    private static void writeSseEvent(OutputStream out,
+                                      HttpServletResponse response,
+                                      String eventName,
+                                      Map<String, Object> payload,
+                                      AtomicBoolean cancelled) throws IOException {
+        try {
+            String frame = "event:" + eventName + "\ndata:" + JSON.writeValueAsString(payload) + "\n\n";
+            out.write(frame.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            response.flushBuffer();
+        } catch (IOException disconnected) {
+            cancelled.set(true);
+            throw disconnected;
+        }
+    }
+
+    private static void writeJsonError(HttpServletResponse response,
+                                       HttpStatus status,
+                                       String code,
+                                       String message) throws IOException {
+        response.setStatus(status.value());
+        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        response.getOutputStream().write(JSON.writeValueAsBytes(Map.of(
+                "status", status.value(),
+                "code", code,
+                "message", message == null ? code : message)));
+        response.flushBuffer();
+    }
+
+    /**
+     * Explicitly evict the warm resident audio model so native/off-heap RAM returns to the OS
+     * immediately (for constrained hosts such as Raspberry Pi 4 sharing RAM with OCR/LLM jobs).
+     */
+    @PostMapping("/unload")
+    public ResponseEntity<?> unload(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
+        if (!authenticated(authorization)) {
+            return error(HttpStatus.UNAUTHORIZED, "AUDIO_TRANSFER_UNAUTHORIZED",
+                    "A valid staging artifact bearer token is required");
+        }
+        try {
+            boolean unloaded = service.unloadActiveModel();
+            return ResponseEntity.ok(Map.of("unloaded", unloaded, "loaded", service.isModelLoaded()));
+        } catch (Exception failure) {
+            LOG.error("Audio model unload failed", failure);
+            return error(HttpStatus.INTERNAL_SERVER_ERROR, "AUDIO_UNLOAD_FAILED",
+                    "Audio model unload failed");
         }
     }
 
@@ -164,8 +327,14 @@ public class AudioSynthesisController {
                 "message", message == null ? code : message));
     }
 
-    public record SynthesisRequest(@NotNull UUID runId, @NotBlank String text,
+    public record SynthesisRequest(@NotNull UUID runId, String text,
                                    String voice, String language,
                                    Map<String, Object> configuration) {
+    }
+
+    public record StreamSynthesisRequest(UUID runId, String text,
+                                         String voice, String language,
+                                         Integer sampleRate, String format,
+                                         Map<String, Object> configuration) {
     }
 }

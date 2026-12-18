@@ -35,6 +35,8 @@ public enum ValueType implements Serializable {
     DOUBLE,
     BYTES,   // Raw byte array
     IMAGE,
+    AUDIO,
+    VIDEO,
     NDARRAY,
     NONE,
     POINT,

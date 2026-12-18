@@ -1705,10 +1705,13 @@ public class KompileModelManager {
         List<HfTreeEntry> subdirs = new ArrayList<>();
         java.util.Map<String, Long> sizeByPath = new java.util.HashMap<>();
         boolean hasOnnxSubdir = false;
+        boolean hasVoicesSubdir = false;
         for (HfTreeEntry entry : rootEntries) {
             if ("directory".equalsIgnoreCase(entry.type())) {
                 if ("onnx".equalsIgnoreCase(entry.path())) {
                     hasOnnxSubdir = true;
+                } else if ("voices".equalsIgnoreCase(entry.path())) {
+                    hasVoicesSubdir = true;
                 } else {
                     subdirs.add(entry);
                 }
@@ -1814,7 +1817,29 @@ public class KompileModelManager {
                 }
             }
             if (!onnxFiles.isEmpty()) {
-                selectedPaths.add(selectPreferredOnnx(onnxFiles).path());
+                HfTreeEntry chosenOnnx = selectPreferredOnnx(onnxFiles, requestedQuant);
+                selectedPaths.add(chosenOnnx.path());
+                // Include companion Piper .onnx.json if present alongside the selected ONNX file
+                String companionJson = chosenOnnx.path() + ".json";
+                for (HfTreeEntry aux : auxiliaryFiles) {
+                    if (aux.path().equalsIgnoreCase(companionJson)) {
+                        selectedPaths.add(aux.path());
+                    }
+                }
+            }
+            if (hasVoicesSubdir && !onnxFiles.isEmpty()) {
+                List<HfTreeEntry> voiceEntries = listHuggingFaceTree(
+                        origin, huggingFaceRepoId, revision, "voices", httpClient, hfToken);
+                for (HfTreeEntry entry : voiceEntries) {
+                    if (!"file".equalsIgnoreCase(entry.type())) continue;
+                    String lower = entry.path().toLowerCase(java.util.Locale.ROOT);
+                    if (lower.endsWith(".bin") || lower.endsWith(".npy") || lower.endsWith(".npz")) {
+                        if (entry.size() > 0L) {
+                            sizeByPath.put(entry.path(), entry.size());
+                        }
+                        auxiliaryFiles.add(entry);
+                    }
+                }
             }
         }
         if (selectedPaths.isEmpty()) {
@@ -1831,10 +1856,8 @@ public class KompileModelManager {
                 LOGGER.warn("Skipping unsafe HuggingFace tree path: {}", repoPath);
                 continue;
             }
-            String localName = repoPath.contains("/")
-                    ? repoPath.substring(repoPath.lastIndexOf('/') + 1)
-                    : repoPath;
-            Path destPath = normalizedDir.resolve(localName).normalize();
+            String localRel = localRelativeTargetPath(repoPath);
+            Path destPath = normalizedDir.resolve(localRel).normalize();
             if (!destPath.startsWith(normalizedDir)) {
                 continue;
             }
@@ -1847,14 +1870,12 @@ public class KompileModelManager {
         long knownBatchTotal = priorBytes;
         boolean allSizesKnown = true;
         for (String repoPath : safePaths) {
-            String localName = repoPath.contains("/")
-                    ? repoPath.substring(repoPath.lastIndexOf('/') + 1)
-                    : repoPath;
-            Path destPath = normalizedDir.resolve(localName).normalize();
+            String localRel = localRelativeTargetPath(repoPath);
+            Path destPath = normalizedDir.resolve(localRel).normalize();
             if (Files.isRegularFile(destPath)) {
                 // Support/probing files were already counted in priorBytes; only cached weight shards
                 // need to be added to both numerator and denominator for consistent resume progress.
-                if (!isAuxiliaryModelFile(localName.toLowerCase(java.util.Locale.ROOT))) {
+                if (!isAuxiliaryModelFile(localRel.toLowerCase(java.util.Locale.ROOT))) {
                     knownBatchTotal += safeFileSize(destPath);
                 }
                 continue;
@@ -1874,26 +1895,27 @@ public class KompileModelManager {
         int fileIndex = 0;
         for (String repoPath : safePaths) {
             fileIndex++;
-            String localName = repoPath.contains("/")
-                    ? repoPath.substring(repoPath.lastIndexOf('/') + 1)
-                    : repoPath;
-            Path destPath = normalizedDir.resolve(localName).normalize();
+            String localRel = localRelativeTargetPath(repoPath);
+            Path destPath = normalizedDir.resolve(localRel).normalize();
+            if (destPath.getParent() != null) {
+                Files.createDirectories(destPath.getParent());
+            }
             long knownFileSize = sizeByPath.getOrDefault(repoPath, -1L);
             if (Files.isRegularFile(destPath)) {
                 long existing = safeFileSize(destPath);
-                if (!isAuxiliaryModelFile(localName.toLowerCase(java.util.Locale.ROOT))) {
+                if (!isAuxiliaryModelFile(localRel.toLowerCase(java.util.Locale.ROOT))) {
                     batchBytesWritten += existing;
                 }
-                if (progressConsumer != null) progressConsumer.accept("Cached: " + localName);
+                if (progressConsumer != null) progressConsumer.accept("Cached: " + localRel);
                 emitProgress(structuredProgress, new DownloadProgress(
-                        "cached", localName, existing, existing,
+                        "cached", localRel, existing, existing,
                         priorBytes + batchBytesWritten, batchTotalBytes,
-                        fileIndex, totalFiles, "Cached: " + localName));
+                        fileIndex, totalFiles, "Cached: " + localRel));
                 downloadedAny = true;
                 continue;
             }
             String encodedPath = encodeRepoPath(repoPath);
-            boolean required = !isAuxiliaryModelFile(localName.toLowerCase(java.util.Locale.ROOT));
+            boolean required = !isAuxiliaryModelFile(localRel.toLowerCase(java.util.Locale.ROOT));
             long written = downloadSingleFile(
                     resolveBaseUrl + "/" + encodedPath, destPath, httpClient, hfToken, progressConsumer,
                     knownFileSize, priorBytes + batchBytesWritten, batchTotalBytes,
@@ -2082,7 +2104,43 @@ public class KompileModelManager {
         return UNKNOWN_GGUF_QUANT_RANK;
     }
 
-    private static HfTreeEntry selectPreferredOnnx(List<HfTreeEntry> candidates) {
+    private static String localRelativeTargetPath(String repoPath) {
+        if (repoPath == null) {
+            return "";
+        }
+        String lower = repoPath.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("voices/")) {
+            return repoPath;
+        }
+        return repoPath.contains("/")
+                ? repoPath.substring(repoPath.lastIndexOf('/') + 1)
+                : repoPath;
+    }
+
+    private static HfTreeEntry selectPreferredOnnx(List<HfTreeEntry> candidates, String requestedQuant) {
+        if (requestedQuant != null && !requestedQuant.isBlank()) {
+            String q = requestedQuant.trim().toLowerCase(java.util.Locale.ROOT);
+            List<HfTreeEntry> matched = candidates.stream()
+                    .filter(e -> {
+                        String name = e.path().toLowerCase(java.util.Locale.ROOT);
+                        if ("int8".equals(q) || "quantized".equals(q) || "q8".equals(q)) {
+                            return name.contains("quantized") || name.contains("int8") || name.contains("q8");
+                        }
+                        if ("fp32".equals(q) || "f32".equals(q)) {
+                            return name.equals("model.onnx") || name.endsWith("/model.onnx")
+                                    || name.contains("fp32")
+                                    || (!name.contains("quantized") && !name.contains("int8")
+                                            && !name.contains("uint8") && !name.contains("fp16") && !name.contains("q4"));
+                        }
+                        return matchesRequestedQuant(name, q);
+                    })
+                    .toList();
+            if (!matched.isEmpty()) {
+                return matched.stream()
+                        .min(Comparator.comparing(HfTreeEntry::path))
+                        .orElseThrow();
+            }
+        }
         return candidates.stream()
                 .min(Comparator.comparingInt((HfTreeEntry e) -> {
                             String name = e.path().toLowerCase(java.util.Locale.ROOT);
@@ -2095,6 +2153,10 @@ public class KompileModelManager {
     }
 
     private static boolean isAuxiliaryModelFile(String lowerPath) {
+        if (lowerPath.startsWith("voices/")
+                && (lowerPath.endsWith(".bin") || lowerPath.endsWith(".npy") || lowerPath.endsWith(".npz"))) {
+            return true;
+        }
         String name = lowerPath.contains("/")
                 ? lowerPath.substring(lowerPath.lastIndexOf('/') + 1)
                 : lowerPath;
@@ -2105,7 +2167,9 @@ public class KompileModelManager {
                 || name.equals("chat_template.jinja")
                 || name.equals("generation_config.json")
                 || name.equals("config.json")
-                || name.equals("vocab.txt");
+                || name.equals("vocab.txt")
+                || name.endsWith(".onnx.json")
+                || (name.startsWith("voices") && (name.endsWith(".bin") || name.endsWith(".npz")));
     }
 
     private static boolean isSafeRepoRelativePath(String path) {

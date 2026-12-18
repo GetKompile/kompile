@@ -43,6 +43,8 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -90,6 +92,7 @@ import ai.kompile.chat.local.android.diagnostics.ExecutionDiagnosticsTraceLog
 import ai.kompile.chat.local.android.diagnostics.ImportDiagnosticPolicy
 import ai.kompile.chat.local.android.diagnostics.SmokeDecodeTraceLog
 import ai.kompile.chat.local.android.harness.HarnessConfigUi
+import ai.kompile.chat.local.android.prefs.AppPreferences
 import ai.kompile.chat.local.android.viewmodel.ChatViewModel
 import ai.kompile.chat.local.android.viewmodel.HarnessViewModel
 import ai.kompile.chat.local.android.viewmodel.EngineNotice
@@ -774,7 +777,23 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(messages, key = { it.id }) { msg ->
-                        MessageRow(msg = msg)
+                        val speakingId = harnessVm?.speakingMessageId?.collectAsState()?.value
+                        val stagingUrl = remember(traceContext) {
+                            AppPreferences(traceContext).modelStagingUrl
+                        }
+                        MessageRow(
+                            msg = msg,
+                            isSpeaking = speakingId == msg.id,
+                            onToggleSpeak = if (harnessVm != null && msg.role != "user" && msg.content.isNotBlank()) {
+                                {
+                                    harnessVm.toggleSpeakMessage(
+                                        messageId = msg.id,
+                                        text = msg.content,
+                                        stagingBaseUrl = stagingUrl,
+                                    )
+                                }
+                            } else null,
+                        )
                     }
                     streaming?.let { live ->
                         item(key = "streaming-assistant") {
@@ -1608,13 +1627,18 @@ private fun ThinkingBubble() {
 }
 
 @Composable
-private fun MessageRow(msg: UiMessage) {
+private fun MessageRow(
+    msg: UiMessage,
+    isSpeaking: Boolean = false,
+    onToggleSpeak: (() -> Unit)? = null,
+) {
     val isUser = msg.role == "user"
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+            horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
+            verticalAlignment = Alignment.Bottom,
         ) {
             Surface(
                 shape = RoundedCornerShape(
@@ -1629,7 +1653,7 @@ private fun MessageRow(msg: UiMessage) {
                     MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier
                     .widthIn(max = 320.dp)
-                    .then(if (isUser) Modifier.padding(start = 48.dp) else Modifier.padding(end = 48.dp))
+                    .then(if (isUser) Modifier.padding(start = 48.dp) else Modifier.padding(end = 4.dp))
             ) {
                 Text(
                     text = msg.content,
@@ -1640,6 +1664,19 @@ private fun MessageRow(msg: UiMessage) {
                         MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                 )
+            }
+            if (!isUser && onToggleSpeak != null) {
+                IconButton(
+                    onClick = onToggleSpeak,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isSpeaking) Icons.Default.Stop else Icons.Default.VolumeUp,
+                        contentDescription = if (isSpeaking) "Stop speaking" else "Speak message",
+                        tint = if (isSpeaking) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
 

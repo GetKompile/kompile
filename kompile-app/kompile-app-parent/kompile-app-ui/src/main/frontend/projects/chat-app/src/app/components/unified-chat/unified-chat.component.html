@@ -1182,6 +1182,15 @@
                   <mat-icon>{{ copiedIndex === i ? 'check' : 'content_copy' }}</mat-icon>
                 </button>
 
+                <!-- Real-time TTS speak/stop button -->
+                <button *ngIf="message.role === 'assistant' && message.content" mat-icon-button type="button" class="action-btn"
+                  data-testid="speak-message-btn"
+                  (click)="toggleSpeakMessage(message.content, i)"
+                  [title]="isSpeakingMessage(i) ? 'Stop speaking' : 'Speak message (real-time audio)'"
+                  [class.speaking]="isSpeakingMessage(i)">
+                  <mat-icon>{{ isSpeakingMessage(i) ? 'stop_circle' : 'volume_up' }}</mat-icon>
+                </button>
+
                 <!-- Fork button (creates new conversation from this point) -->
                 <button *ngIf="!managedEmbedding && !workspaceChat" mat-icon-button type="button" class="action-btn" (click)="forkFromMessage(i)"
                   title="Fork conversation from here">
