@@ -470,7 +470,7 @@ public final class KompileLocalServingBootstrap {
         Path staged;
         try {
             staged = stagedSdzPath(modelPath, weightDtype, environment);
-            if (isStagedArtifactValid(staged)) {
+            if (isStagedArtifactValid(staged, modelPath)) {
                 long stagedBytes = Files.size(staged);
                 System.err.println("  Staged model (cached, validated): " + staged.getFileName());
                 emitProgress(progress, "resolving",
@@ -872,6 +872,10 @@ public final class KompileLocalServingBootstrap {
      * shadowed by stale caches.
      */
     static boolean isStagedArtifactValid(Path staged) {
+        return isStagedArtifactValid(staged, null);
+    }
+
+    static boolean isStagedArtifactValid(Path staged, Path source) {
         try {
             if (!Files.isRegularFile(staged) || Files.size(staged) == 0) {
                 return false;
@@ -881,15 +885,57 @@ public final class KompileLocalServingBootstrap {
                 return false;
             }
             String json = Files.readString(report);
-            return json.contains("\"stageFormatVersion\": \""
-                    + STAGE_FORMAT_VERSION + "\"");
+            if (!json.contains("\"stageFormatVersion\": \""
+                    + STAGE_FORMAT_VERSION + "\"")) {
+                return false;
+            }
+            if (source != null) {
+                String expectedSidecars = computeSidecarFingerprint(source);
+                if (!expectedSidecars.isEmpty()
+                        && !json.contains("\"sidecarFingerprint\": \"" + expectedSidecars + "\"")) {
+                    return false;
+                }
+            }
+            return true;
         } catch (IOException e) {
             return false;
         }
     }
 
+    static String computeSidecarFingerprint(Path source) {
+        if (source == null || !source.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".safetensors")) {
+            return "";
+        }
+        Path parent = source.getParent();
+        if (parent == null || !Files.isDirectory(parent)) {
+            return "";
+        }
+        String primaryName = source.getFileName().toString();
+        List<String> entries = new ArrayList<>();
+        try (var stream = Files.list(parent)) {
+            stream.filter(Files::isRegularFile).forEach(p -> {
+                String name = p.getFileName().toString();
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (name.equals(primaryName)) {
+                    return;
+                }
+                if (lower.endsWith(".safetensors") || lower.equals("model.safetensors.index.json")) {
+                    try {
+                        entries.add(name + ":" + Files.size(p) + ":" + Files.getLastModifiedTime(p).toMillis());
+                    } catch (IOException ignored) {
+                        // ignore unreadable transient entry
+                    }
+                }
+            });
+        } catch (IOException ignored) {
+            return "";
+        }
+        entries.sort(String::compareTo);
+        return String.join(";", entries);
+    }
+
     /** Must match StagedConvertMain.STAGE_FORMAT_VERSION. */
-    private static final String STAGE_FORMAT_VERSION = "4";
+    private static final String STAGE_FORMAT_VERSION = "5";
 
     private static Path javaExecutable(Properties properties) {
         String configured = property(properties, JAVA_EXECUTABLE_PROPERTY);

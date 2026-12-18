@@ -18,9 +18,12 @@ import org.nd4j.ggml.format.GGUFHeader;
 import org.nd4j.ggml.format.GGUFReader;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -224,19 +227,23 @@ public final class StagedConvertMain {
      *  from the source GGUF header (chat template + BOS/EOS/PAD), same as
      *  StagingService.ensureTokenizerMetadata. v4: emits 3-input weight-only
      *  modelopt_fp8_linear for per-channel/per-tensor FP8 projections instead of
-     *  materializing 13x FP32 dequantized weights in the graph. */
-    static final String STAGE_FORMAT_VERSION = "4";
+     *  materializing 13x FP32 dequantized weights in the graph. v5: quantizes dense
+     *  BF16 MTP projections to NVFP4 on NVFP4 checkpoints and records sidecar
+     *  safetensors shard fingerprints (e.g. model_mtp.safetensors) in stage.json. */
+    static final String STAGE_FORMAT_VERSION = "5";
 
     private static void writeStageReport(
             Path input, Path output, String format, String weightDtype, long startMs,
             int importedOps, int importedVars, int optimizedOps, int optimizedVars,
             int validatedOps) throws java.io.IOException {
         Path report = output.resolveSibling(output.getFileName() + ".stage.json");
+        String sidecarFp = computeSidecarFingerprint(input);
         String json = "{\n"
                 + "  \"stageFormatVersion\": \"" + STAGE_FORMAT_VERSION + "\",\n"
                 + "  \"sourceFile\": \"" + input.getFileName() + "\",\n"
                 + "  \"sourceBytes\": " + safeSize(input) + ",\n"
                 + "  \"sourceLastModifiedMs\": " + safeMtime(input) + ",\n"
+                + "  \"sidecarFingerprint\": \"" + sidecarFp + "\",\n"
                 + "  \"sourceFormat\": \"" + format + "\",\n"
                 + "  \"weightDtype\": \"" + weightDtype + "\",\n"
                 + "  \"stagedFile\": \"" + output.getFileName() + "\",\n"
@@ -252,6 +259,34 @@ public final class StagedConvertMain {
                 + "}\n";
         Files.writeString(report, json);
         System.out.println("[stage] report: " + report.getFileName());
+    }
+
+    static String computeSidecarFingerprint(Path input) {
+        if (input == null || !input.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".safetensors")) {
+            return "";
+        }
+        Path parent = input.getParent();
+        if (parent == null || !Files.isDirectory(parent)) {
+            return "";
+        }
+        String primaryName = input.getFileName().toString();
+        List<String> entries = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(parent)) {
+            stream.filter(Files::isRegularFile).forEach(p -> {
+                String name = p.getFileName().toString();
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (name.equals(primaryName)) {
+                    return;
+                }
+                if (lower.endsWith(".safetensors") || lower.equals("model.safetensors.index.json")) {
+                    entries.add(name + ":" + safeSize(p) + ":" + safeMtime(p));
+                }
+            });
+        } catch (IOException ignored) {
+            return "";
+        }
+        Collections.sort(entries);
+        return String.join(";", entries);
     }
 
     private static void emitStageStep(String step, String detail) {

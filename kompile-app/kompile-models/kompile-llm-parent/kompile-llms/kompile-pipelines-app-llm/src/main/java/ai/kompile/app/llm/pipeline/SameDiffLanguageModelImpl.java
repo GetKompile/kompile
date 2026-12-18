@@ -34,6 +34,7 @@ import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationRuntimeBudget;
+import org.eclipse.deeplearning4j.llm.generation.SpeculativeDrafter;
 import org.eclipse.deeplearning4j.llm.generation.batch.BatchRequestOptions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
@@ -1046,39 +1047,42 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
 
     private void loadModelOnExecutionLane(String modelId, Path modelFile, Path tokenizerFile,
                                           Map<String, Object> opts) throws Exception {
-        long requiredLoadBytes = estimateModelLoadPeakBytes(modelFile, opts);
-        Integer existingExecutionDevice = this.modelExecutionDevice;
-        int executionDevice = existingExecutionDevice != null
-                ? existingExecutionDevice
-                : modelDeviceContext.selectDeviceForModel(requiredLoadBytes);
-        modelDeviceContext.switchTo(executionDevice, "model-load-start");
-
-        String tokenizerType = stringOpt(opts, "tokenizerType", "huggingface");
-        int maxNewTokens = intOpt(opts, "maxNewTokens", 256);
-        int maxPrefillLength = intOpt(opts, "maxPrefillLength", 0);
-        String chatTemplate = stringOpt(opts, "chatTemplate", null);
-        String inputIdsName = stringOpt(opts, "inputIdsPlaceholderName", "input_ids");
-        String attentionMaskName = stringOpt(opts, "attentionMaskPlaceholderName", "attention_mask");
-        String logitsName = stringOpt(opts, "logitsOutputName", "logits");
-
         long start = System.currentTimeMillis();
         this.loadingModelId = modelId;
         this.loadStartedAtMs = start;
         this.loading = true;
+        this.loadingPhase = "Selecting execution device and estimating model footprint";
         this.dspPlanPhase = null;
         this.dspFrozenCount = -1;
         this.dspPlanReport = null;
         this.dspCompilationStats = null;
 
-        ScheduledExecutorService dspPoller = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "dsp-phase-poller");
-            t.setDaemon(true);
-            return t;
-        });
-        dspPoller.scheduleAtFixedRate(this::pollDspPhase, 3, 5, TimeUnit.SECONDS);
-
+        int executionDevice = -1;
+        ScheduledExecutorService dspPoller = null;
         InferenceBackend backend = null;
         try {
+            long requiredLoadBytes = estimateModelLoadPeakBytes(modelFile, opts);
+            Integer existingExecutionDevice = this.modelExecutionDevice;
+            executionDevice = existingExecutionDevice != null
+                    ? existingExecutionDevice
+                    : modelDeviceContext.selectDeviceForModel(requiredLoadBytes);
+            modelDeviceContext.switchTo(executionDevice, "model-load-start");
+
+            String tokenizerType = stringOpt(opts, "tokenizerType", "huggingface");
+            int maxNewTokens = intOpt(opts, "maxNewTokens", 256);
+            int maxPrefillLength = intOpt(opts, "maxPrefillLength", 0);
+            String chatTemplate = stringOpt(opts, "chatTemplate", null);
+            String inputIdsName = stringOpt(opts, "inputIdsPlaceholderName", "input_ids");
+            String attentionMaskName = stringOpt(opts, "attentionMaskPlaceholderName", "attention_mask");
+            String logitsName = stringOpt(opts, "logitsOutputName", "logits");
+
+            dspPoller = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "dsp-phase-poller");
+                t.setDaemon(true);
+                return t;
+            });
+            dspPoller.scheduleAtFixedRate(this::pollDspPhase, 3, 5, TimeUnit.SECONDS);
+
             Optional<VisionLanguagePackage> visionPackage = VisionLanguagePackage.detect(modelFile);
             if (visionPackage.isPresent()) {
                 // A vision-language package IS the chat model: one load, every turn goes
@@ -1107,15 +1111,19 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             this.dspFrozenCount = -1;
             this.dspPlanReport = null;
             this.dspCompilationStats = null;
-            try {
-                modelDeviceContext.switchTo(executionDevice, "failed-model-load-cleanup");
-            } catch (RuntimeException deviceFailure) {
-                e.addSuppressed(deviceFailure);
+            if (executionDevice >= 0) {
+                try {
+                    modelDeviceContext.switchTo(executionDevice, "failed-model-load-cleanup");
+                } catch (RuntimeException deviceFailure) {
+                    e.addSuppressed(deviceFailure);
+                }
             }
             closeBackendQuietly(backend, "partially loaded model '" + modelId + "'");
             throw e;
         } finally {
-            dspPoller.shutdownNow();
+            if (dspPoller != null) {
+                dspPoller.shutdownNow();
+            }
         }
 
         modelDeviceContext.switchTo(executionDevice, "model-load-complete");
@@ -1736,6 +1744,17 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         return optimizerEnabled ? Math.multiplyExact(residentBytes, 2L) : residentBytes;
     }
 
+    static String formatModelFileSize(long bytes) {
+        if (bytes <= 0L) {
+            return "";
+        }
+        double mb = bytes / (1024.0 * 1024.0);
+        if (mb < 1024.0) {
+            return String.format(java.util.Locale.ROOT, " (%.1f MB)", mb);
+        }
+        return String.format(java.util.Locale.ROOT, " (%.2f GB)", mb / 1024.0);
+    }
+
     private static GenerationPipeline.ModelLoader directGgufModelLoader(
             Path modelFile, int executionDevice) {
         return directGgufModelLoader(modelFile, executionDevice, false, 0, null);
@@ -1894,6 +1913,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 opts, maxNewTokens,
                 modelSamplingDefaults(modelId, modelFile, GenerationMode.THINKING_TEXT));
         if (usesGenerationPipeline(tokenizerType, opts)) {
+            this.loadingPhase = "Loading tokenizer (" + tokenizerFile.getFileName() + ")";
             Tokenizer tokenizer = Files.isDirectory(tokenizerFile)
                     ? HuggingFaceTokenizer.fromDirectory(tokenizerFile.toFile())
                     : HuggingFaceTokenizer.fromFile(tokenizerFile.toFile());
@@ -1938,6 +1958,11 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 } catch (IOException ignored) {
                     // best effort
                 }
+                int maxSpeculativeTokens = Math.max(0, intOpt(opts, "maxSpeculativeTokens",
+                        Integer.getInteger("kompile.local.serving.maxSpeculativeTokens", 4)));
+                SpeculativeDrafter speculativeDrafter = parseSpeculativeDrafter(
+                        stringOpt(opts, "speculativeDrafter",
+                                System.getProperty("kompile.local.serving.speculativeDrafter", "MTP_AUTO")));
                 GenerationPipelineConfig.GenerationPipelineConfigBuilder pipelineConfigBuilder =
                         GenerationPipelineConfig.builder()
                                 .decoderPath(modelFile.toString())
@@ -1951,6 +1976,8 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                 .autoSizeRuntimeEnvelope(autoSizeRuntimeEnvelope)
                                 .failClosedMemoryAdmission(failClosedMemoryAdmission)
                                 .decodePipelineDepth(decodePipelineDepth)
+                                .maxSpeculativeTokens(maxSpeculativeTokens)
+                                .speculativeDrafter(speculativeDrafter)
                                 .kvCacheStrategy(kvCacheStrategy)
                                 .prefixCacheEnabled(prefixCache.enabled())
                                 .prefixCacheMaxBytes(prefixCache.maxBytes())
@@ -1970,7 +1997,12 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                     declaredContextHint, 0, 0, 0L, 0, 0, fileBytesHint, 0));
                 }
                 GenerationPipelineConfig pipelineConfig = pipelineConfigBuilder.build();
+                String sizeLabel = formatModelFileSize(fileBytesHint);
+                this.loadingPhase = isDirectGgufDecoder(modelFile)
+                        ? "Importing GGUF weights from disk: " + modelFile.getFileName() + sizeLabel
+                        : "Loading model weights from disk: " + modelFile.getFileName() + sizeLabel;
                 GenerationPipeline pipeline = GenerationPipeline.create(pipelineConfig);
+                this.loadingPhase = "Configuring inference runtime and KV cache envelope";
                 GenerationRuntimeBudget.RuntimeEnvelope resolvedEnvelope = pipeline.getRuntimeEnvelope();
                 int effectiveMaxPrefill = pipeline.getEffectiveMaxPrefillLength();
                 int effectiveMaxKv = pipeline.getEffectiveMaxKvCacheLength();
@@ -2512,6 +2544,19 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                     "Unsupported kvCacheType '" + configured + "'. Expected one of "
                             + java.util.Arrays.toString(KvCacheStrategy.values()),
                     e);
+        }
+    }
+
+    private static SpeculativeDrafter parseSpeculativeDrafter(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return SpeculativeDrafter.MTP_AUTO;
+        }
+        String normalized = raw.trim().toUpperCase(Locale.ROOT);
+        try {
+            return SpeculativeDrafter.valueOf(normalized);
+        } catch (IllegalArgumentException e) {
+            logger.warn("Ignoring unsupported speculativeDrafter '{}'; defaulting to MTP_AUTO", raw);
+            return SpeculativeDrafter.MTP_AUTO;
         }
     }
 
