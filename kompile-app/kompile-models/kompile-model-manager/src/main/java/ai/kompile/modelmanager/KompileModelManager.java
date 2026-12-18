@@ -30,6 +30,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.URI;
 import java.net.URL;
 import java.net.http.HttpClient;
@@ -53,10 +54,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -93,12 +98,37 @@ public class KompileModelManager {
             .connectTimeout(Duration.ofSeconds(30))
             .followRedirects(HttpClient.Redirect.NORMAL)
             .build();
-    private static final int DEFAULT_HF_DOWNLOAD_CONCURRENCY = 8;
-    private static final int MAX_HF_DOWNLOAD_CONCURRENCY = 32;
+    // Shared HTTP/1.1 client for HuggingFace model downloads so parallel byte-range workers open
+    // independent TCP connections (no HTTP/2 single-stream head-of-line/window bottleneck) and
+    // reuse keep-alive sockets & TLS sessions across shards without leaking selector threads.
+    private static final HttpClient HF_DOWNLOAD_HTTP_CLIENT = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(30))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .executor(Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "kompile-hf-http");
+                t.setDaemon(true);
+                return t;
+            }))
+            .build();
+    private static final int DEFAULT_HF_DOWNLOAD_CONCURRENCY = 16;
+    private static final int HUGE_FILE_HF_DOWNLOAD_CONCURRENCY = 24;
+    private static final long HUGE_FILE_CONCURRENCY_THRESHOLD_BYTES = 4L * 1024L * 1024L * 1024L;
+    private static final int MAX_HF_DOWNLOAD_CONCURRENCY = 64;
     private static final long DEFAULT_HF_DOWNLOAD_CHUNK_BYTES = 16L * 1024L * 1024L;
+    private static final long MEDIUM_HF_DOWNLOAD_CHUNK_BYTES = 32L * 1024L * 1024L;
+    private static final long LARGE_HF_DOWNLOAD_CHUNK_BYTES = 64L * 1024L * 1024L;
+    private static final long MEDIUM_FILE_CHUNK_THRESHOLD_BYTES = 256L * 1024L * 1024L;
+    private static final long LARGE_FILE_CHUNK_THRESHOLD_BYTES = 2L * 1024L * 1024L * 1024L;
     private static final long MAX_HF_DOWNLOAD_CHUNK_BYTES = 128L * 1024L * 1024L;
     private static final long DEFAULT_HF_PARALLEL_MIN_BYTES = 16L * 1024L * 1024L;
     private static final int HF_DOWNLOAD_BUFFER_BYTES = 256 * 1024;
+    private static final int HF_WRITE_BATCH_BYTES = 2 * 1024 * 1024;
+    private static final long HF_WRITE_BATCH_MAX_AGE_NANOS = 250_000_000L;
+    private static final long DEFAULT_HF_STALL_TIMEOUT_MS = 20_000L;
+    private static final long DEFAULT_HF_HEDGE_MIN_AGE_MS = 3_000L;
+    private static final long HF_META_FLUSH_INTERVAL_NANOS = 2_000_000_000L;
+    private static final int HF_META_FLUSH_CHUNK_STRIDE = 4;
     private static final long HF_PROGRESS_EMIT_INTERVAL_MS = 200L;
     private static final Pattern CONTENT_RANGE_PATTERN =
             Pattern.compile("^[Bb][Yy][Tt][Ee][Ss]\\s+([0-9]+)-([0-9]+)/([0-9]+)$");
@@ -1541,13 +1571,7 @@ public class KompileModelManager {
 
         boolean anyDownloaded = false;
         long cumulativeBytes = 0L;
-        // Use HTTP/1.1 for model downloads so parallel byte-range workers open independent TCP
-        // connections instead of multiplexing over a single HTTP/2 stream with a small flow-control window.
-        HttpClient httpClient = HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_1_1)
-                .connectTimeout(Duration.ofSeconds(30))
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .build();
+        HttpClient httpClient = HF_DOWNLOAD_HTTP_CLIENT;
 
         for (String fileName : candidateFiles) {
             String fileUrl = baseUrl + "/" + fileName;
@@ -2482,10 +2506,12 @@ public class KompileModelManager {
             boolean required) throws IOException {
         String fileName = destPath.getFileName().toString();
         final int maxAttempts = 3;
-        final int concurrency = hfDownloadConcurrency();
-        final long chunkBytes = hfDownloadChunkBytes();
+        final int configuredConcurrency = hfDownloadConcurrencyExplicit();
+        final int probeConcurrency = configuredConcurrency > 0 ? configuredConcurrency : DEFAULT_HF_DOWNLOAD_CONCURRENCY;
+        final long configuredChunkBytes = hfDownloadChunkBytesExplicit();
+        final long probeChunkBytes = configuredChunkBytes > 0L ? configuredChunkBytes : DEFAULT_HF_DOWNLOAD_CHUNK_BYTES;
         final long parallelMinBytes = hfParallelMinBytes();
-        final boolean allowRangeProbe = concurrency > 1
+        final boolean allowRangeProbe = probeConcurrency > 1
                 && (knownFileSize <= 0L || knownFileSize >= parallelMinBytes);
         boolean disableRangeForFile = false;
         boolean rangeFallbackUsed = false;
@@ -2494,7 +2520,7 @@ public class KompileModelManager {
             try {
                 URI initialUri = URI.create(fileUrl);
                 String initialRange = (allowRangeProbe && !disableRangeForFile)
-                        ? ("bytes=0-" + (chunkBytes - 1L))
+                        ? ("bytes=0-" + (probeChunkBytes - 1L))
                         : null;
                 ResolvedHttpResponse resolved = sendFollowingRedirects(
                         httpClient, initialUri, hfToken, initialRange);
@@ -2573,17 +2599,29 @@ public class KompileModelManager {
                         fileIndex, totalFiles, "Downloading: " + fileName));
 
                 Files.createDirectories(destPath.getParent());
-                Path tempPart = Files.createTempFile(destPath.getParent(), fileName + ".", ".part");
+                Path partPath = destPath.resolveSibling("." + fileName + ".kompile.part");
+                Path metaPath = destPath.resolveSibling("." + fileName + ".kompile.part.meta");
                 long fileDownloaded;
+                boolean deletePartOnError = !useParallel;
+                boolean moved = false;
                 try {
                     if (useParallel) {
+                        int effectiveConcurrency = configuredConcurrency > 0
+                                ? configuredConcurrency
+                                : adaptiveHfConcurrency(cr.totalLength());
+                        long effectiveChunkBytes = configuredChunkBytes > 0L
+                                ? configuredChunkBytes
+                                : adaptiveHfChunkBytes(cr.totalLength());
+                        String etag = response.headers().firstValue("ETag").map(String::trim).orElse("");
                         try {
                             fileDownloaded = downloadParallelRangeFile(
-                                    httpClient, initialUri, resolved.finalUri(), response, cr,
-                                    hfToken, tempPart, concurrency, chunkBytes,
+                                    httpClient, initialUri, resolved.finalUri(), response, cr, etag,
+                                    hfToken, partPath, metaPath, effectiveConcurrency, effectiveChunkBytes,
                                     fileName, fileTotal, priorBytes, effectiveTotalBytes,
                                     fileIndex, totalFiles, structuredProgress);
                         } catch (RangeUnsupportedException unsupported) {
+                            Files.deleteIfExists(metaPath);
+                            Files.deleteIfExists(partPath);
                             if (!rangeFallbackUsed) {
                                 LOGGER.debug("Server rejected parallel Range request for {}; falling back to single stream",
                                         fileName);
@@ -2595,9 +2633,10 @@ public class KompileModelManager {
                             throw new IOException("Range download failed for " + fileName, unsupported);
                         }
                     } else {
+                        Files.deleteIfExists(metaPath);
                         long expectedLen = cr != null ? (cr.end() - cr.start() + 1L) : contentLength;
                         fileDownloaded = streamSingleResponseToFile(
-                                response, tempPart, expectedLen, fileName, fileTotal,
+                                response, partPath, expectedLen, fileName, fileTotal,
                                 priorBytes, effectiveTotalBytes, fileIndex, totalFiles, structuredProgress);
                         if (cr != null && fileDownloaded != cr.totalLength()) {
                             throw new IOException("Truncated partial download for " + fileName
@@ -2605,13 +2644,20 @@ public class KompileModelManager {
                         }
                     }
                     try {
-                        Files.move(tempPart, destPath, StandardCopyOption.REPLACE_EXISTING,
+                        Files.move(partPath, destPath, StandardCopyOption.REPLACE_EXISTING,
                                 StandardCopyOption.ATOMIC_MOVE);
                     } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
-                        Files.move(tempPart, destPath, StandardCopyOption.REPLACE_EXISTING);
+                        Files.move(partPath, destPath, StandardCopyOption.REPLACE_EXISTING);
                     }
+                    moved = true;
+                    Files.deleteIfExists(metaPath);
                 } finally {
-                    Files.deleteIfExists(tempPart);
+                    if (moved) {
+                        Files.deleteIfExists(partPath);
+                        Files.deleteIfExists(metaPath);
+                    } else if (deletePartOnError) {
+                        Files.deleteIfExists(partPath);
+                    }
                 }
                 if (progressConsumer != null) progressConsumer.accept("Downloaded: " + fileName);
                 emitProgress(structuredProgress, new DownloadProgress(
@@ -2650,6 +2696,50 @@ public class KompileModelManager {
         RangeUnsupportedException(String message) { super(message); }
     }
 
+    private static final class AttemptHandle {
+        final long startedNanos;
+        volatile long lastActivityNanos;
+        final AtomicReference<InputStream> streamRef = new AtomicReference<>();
+        final AtomicBoolean stalled = new AtomicBoolean(false);
+
+        AttemptHandle(long nowNanos) {
+            this.startedNanos = nowNanos;
+            this.lastActivityNanos = nowNanos;
+        }
+
+        void touch(long nowNanos) {
+            this.lastActivityNanos = nowNanos;
+        }
+
+        void abortStalled() {
+            if (stalled.compareAndSet(false, true)) {
+                closeQuietly(streamRef.get());
+            }
+        }
+    }
+
+    private static final class ChunkState {
+        final int index;
+        final ByteRange range;
+        final long startedNanos;
+        final AtomicLong maxBytesReported = new AtomicLong(0L);
+        final AtomicBoolean completed = new AtomicBoolean(false);
+        final AtomicBoolean hedged = new AtomicBoolean(false);
+        final ConcurrentLinkedQueue<AttemptHandle> activeAttempts = new ConcurrentLinkedQueue<>();
+
+        ChunkState(int index, ByteRange range, long startedNanos) {
+            this.index = index;
+            this.range = range;
+            this.startedNanos = startedNanos;
+        }
+
+        void closeAllStreams() {
+            for (AttemptHandle handle : activeAttempts) {
+                closeQuietly(handle.streamRef.get());
+            }
+        }
+    }
+
     private ResolvedHttpResponse sendFollowingRedirects(
             HttpClient httpClient,
             URI initialUri,
@@ -2661,6 +2751,7 @@ public class KompileModelManager {
             var requestBuilder = HttpRequest.newBuilder()
                     .uri(currentUri)
                     .header("User-Agent", "Kompile-ModelManager/1.0")
+                    .header("Accept-Encoding", "identity")
                     .GET();
             if (rangeHeader != null && !rangeHeader.isBlank()) {
                 requestBuilder.header("Range", rangeHeader);
@@ -2731,8 +2822,10 @@ public class KompileModelManager {
             URI resolvedUri,
             HttpResponse<InputStream> initialResponse,
             ParsedContentRange firstRange,
+            String etag,
             String hfToken,
-            Path tempPart,
+            Path partPath,
+            Path metaPath,
             int concurrency,
             long chunkBytes,
             String fileName,
@@ -2748,21 +2841,73 @@ public class KompileModelManager {
         long minDynamicChunk = Math.min(chunkBytes, 4L * 1024L * 1024L);
         long perWorkerChunk = Math.min(chunkBytes,
                 Math.max(minDynamicChunk, (remaining + concurrency - 1L) / concurrency));
-        List<ByteRange> remainingRanges = new ArrayList<>();
+
+        List<ByteRange> allChunks = new ArrayList<>();
+        allChunks.add(new ByteRange(0L, firstEnd));
         for (long pos = firstEnd + 1L; pos < totalLength; pos += perWorkerChunk) {
             long end = Math.min(totalLength - 1L, pos + perWorkerChunk - 1L);
-            remainingRanges.add(new ByteRange(pos, end));
+            allChunks.add(new ByteRange(pos, end));
+        }
+        int totalChunks = allChunks.size();
+
+        // Attempt crash-resume from deterministic .part + .part.meta sidecar.
+        byte[] completedBits = loadResumeBitsetIfValid(
+                partPath, metaPath, totalLength, firstEnd, perWorkerChunk, totalChunks, etag);
+        boolean resumed = completedBits != null;
+        if (completedBits == null) {
+            completedBits = new byte[(totalChunks + 7) / 8];
+            try (RandomAccessFile raf = new RandomAccessFile(partPath.toFile(), "rw")) {
+                raf.setLength(totalLength);
+            }
         }
 
-        AtomicLong fileDownloaded = new AtomicLong(0L);
+        long alreadyCompletedBytes = 0L;
+        ConcurrentLinkedQueue<Integer> pendingQueue = new ConcurrentLinkedQueue<>();
+        for (int i = 0; i < totalChunks; i++) {
+            if (isBitSet(completedBits, i)) {
+                alreadyCompletedBytes += allChunks.get(i).length();
+            } else if (i > 0) {
+                pendingQueue.add(i);
+            }
+        }
+        final boolean chunk0AlreadyDone = isBitSet(completedBits, 0);
+        if (chunk0AlreadyDone) {
+            closeQuietly(initialResponse.body());
+        }
+        if (resumed && alreadyCompletedBytes > 0L) {
+            LOGGER.info("Resuming {} from {}/{} bytes ({} remaining chunk(s))",
+                    fileName, alreadyCompletedBytes, totalLength,
+                    pendingQueue.size() + (chunk0AlreadyDone ? 0 : 1));
+        }
+
+        final byte[] bitset = completedBits;
+        final Object metaLock = new Object();
+        final AtomicInteger dirtyChunks = new AtomicInteger(0);
+        final AtomicLong lastMetaFlushNanos = new AtomicLong(System.nanoTime());
+
+        AtomicLong fileDownloaded = new AtomicLong(alreadyCompletedBytes);
         AtomicLong lastEmitMs = new AtomicLong(System.currentTimeMillis());
         Object progressLock = new Object();
+        Object uriRefreshLock = new Object();
         AtomicReference<URI> activeUri = new AtomicReference<>(resolvedUri);
-        AtomicInteger nextChunkIdx = new AtomicInteger(0);
         AtomicBoolean cancelled = new AtomicBoolean(false);
         AtomicBoolean rangeUnsupported = new AtomicBoolean(false);
+        ConcurrentHashMap<Integer, ChunkState> inFlightChunks = new ConcurrentHashMap<>();
 
-        int bgWorkers = Math.min(Math.max(0, concurrency - 1), remainingRanges.size());
+        if (alreadyCompletedBytes > 0L && structuredProgress != null) {
+            emitProgress(structuredProgress, new DownloadProgress(
+                    "downloading", fileName, alreadyCompletedBytes, fileTotal,
+                    priorBytes + alreadyCompletedBytes, effectiveTotalBytes,
+                    fileIndex, totalFiles, "Resuming: " + fileName));
+        }
+
+        final long stallTimeoutMs = hfStallTimeoutMs();
+        final long stallTimeoutNanos = stallTimeoutMs > 0L ? TimeUnit.MILLISECONDS.toNanos(stallTimeoutMs) : 0L;
+        final long hedgeMinAgeMs = hfHedgeMinAgeMs();
+        final long hedgeMinAgeNanos = hedgeMinAgeMs > 0L ? TimeUnit.MILLISECONDS.toNanos(hedgeMinAgeMs) : 0L;
+
+        int pendingCount = pendingQueue.size() + (chunk0AlreadyDone ? 0 : 1);
+        int bgWorkers = Math.min(Math.max(0, concurrency - 1), Math.max(0, pendingCount));
         AtomicInteger threadNum = new AtomicInteger(1);
         ExecutorService pool = bgWorkers > 0
                 ? Executors.newFixedThreadPool(bgWorkers, r -> {
@@ -2772,73 +2917,195 @@ public class KompileModelManager {
                 })
                 : null;
 
+        ScheduledExecutorService watchdog = stallTimeoutNanos > 0L
+                ? Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "kompile-hf-watchdog");
+                    t.setDaemon(true);
+                    return t;
+                })
+                : null;
+        if (watchdog != null) {
+            long checkIntervalMs = Math.max(200L, Math.min(2000L, stallTimeoutMs / 4L));
+            watchdog.scheduleAtFixedRate(() -> {
+                long now = System.nanoTime();
+                for (ChunkState state : inFlightChunks.values()) {
+                    if (state.completed.get()) {
+                        continue;
+                    }
+                    for (AttemptHandle attempt : state.activeAttempts) {
+                        if (now - attempt.lastActivityNanos >= stallTimeoutNanos) {
+                            LOGGER.warn("Aborting stalled chunk {}-{} of {} after {}ms without data",
+                                    state.range.start(), state.range.end(), fileName,
+                                    TimeUnit.NANOSECONDS.toMillis(now - attempt.lastActivityNanos));
+                            attempt.abortStalled();
+                        }
+                    }
+                }
+            }, checkIntervalMs, checkIntervalMs, TimeUnit.MILLISECONDS);
+        }
+
         List<Future<?>> futures = new ArrayList<>(bgWorkers);
         Throwable failure = null;
-        try (FileChannel channel = FileChannel.open(tempPart, StandardOpenOption.WRITE)) {
-            Runnable workerTask = () -> {
+        try (FileChannel channel = FileChannel.open(partPath, StandardOpenOption.WRITE)) {
+            Runnable workerLoop = () -> {
+                byte[] writeBatch = new byte[HF_WRITE_BATCH_BYTES];
                 try {
                     while (!cancelled.get()) {
-                        int idx = nextChunkIdx.getAndIncrement();
-                        if (idx >= remainingRanges.size()) {
+                        Integer idx = pendingQueue.poll();
+                        if (idx == null) {
+                            if (hedgeMinAgeNanos > 0L && tryHedgeStraggler(
+                                    httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
+                                    inFlightChunks, channel, writeBatch,
+                                    fileDownloaded, lastEmitMs, progressLock,
+                                    fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                    fileIndex, totalFiles, structuredProgress,
+                                    cancelled, rangeUnsupported,
+                                    metaPath, metaLock, bitset, dirtyChunks, lastMetaFlushNanos,
+                                    totalLength, firstEnd, perWorkerChunk, totalChunks, etag,
+                                    hedgeMinAgeNanos)) {
+                                continue;
+                            }
                             return;
                         }
-                        downloadRangeChunk(
-                                httpClient, initialUri, activeUri, hfToken, remainingRanges.get(idx),
-                                channel, fileDownloaded, lastEmitMs, progressLock,
-                                fileName, fileTotal, priorBytes, effectiveTotalBytes,
-                                fileIndex, totalFiles, structuredProgress, cancelled, rangeUnsupported);
+                        ByteRange range = allChunks.get(idx);
+                        ChunkState state = new ChunkState(idx, range, System.nanoTime());
+                        inFlightChunks.put(idx, state);
+                        try {
+                            downloadRangeChunk(
+                                    httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
+                                    state, channel, writeBatch,
+                                    fileDownloaded, lastEmitMs, progressLock,
+                                    fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                    fileIndex, totalFiles, structuredProgress,
+                                    cancelled, rangeUnsupported, false);
+                            markChunkCompleted(
+                                    state, metaPath, metaLock, bitset, dirtyChunks, lastMetaFlushNanos,
+                                    totalLength, firstEnd, perWorkerChunk, totalChunks, etag,
+                                    fileDownloaded, lastEmitMs, progressLock,
+                                    fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                    fileIndex, totalFiles, structuredProgress);
+                        } finally {
+                            inFlightChunks.remove(idx, state);
+                            state.closeAllStreams();
+                        }
                     }
                 } catch (RangeUnsupportedException unsupported) {
                     rangeUnsupported.set(true);
                     cancelled.set(true);
                     throw new RuntimeException(unsupported);
                 } catch (Exception e) {
-                    cancelled.set(true);
+                    if (!cancelled.get()) {
+                        cancelled.set(true);
+                    }
                     throw new RuntimeException(e);
                 }
             };
 
             if (pool != null) {
                 for (int i = 0; i < bgWorkers; i++) {
-                    futures.add(pool.submit(workerTask));
+                    futures.add(pool.submit(workerLoop));
                 }
             }
 
             try {
-                ByteRange chunk0 = new ByteRange(0L, firstEnd);
-                try {
-                    streamChunkToChannel(
-                            initialResponse.body(), chunk0, channel,
-                            fileDownloaded, lastEmitMs, progressLock,
-                            fileName, fileTotal, priorBytes, effectiveTotalBytes,
-                            fileIndex, totalFiles, structuredProgress, cancelled);
-                } catch (IOException chunk0Error) {
-                    if (cancelled.get()) {
-                        throw chunk0Error;
+                byte[] mainWriteBatch = new byte[HF_WRITE_BATCH_BYTES];
+                if (!chunk0AlreadyDone) {
+                    ByteRange chunk0 = allChunks.get(0);
+                    ChunkState state0 = new ChunkState(0, chunk0, System.nanoTime());
+                    inFlightChunks.put(0, state0);
+                    try {
+                        AttemptHandle handle0 = new AttemptHandle(System.nanoTime());
+                        handle0.streamRef.set(initialResponse.body());
+                        state0.activeAttempts.add(handle0);
+                        try {
+                            streamChunkToChannel(
+                                    initialResponse.body(), state0, handle0, channel, mainWriteBatch,
+                                    fileDownloaded, lastEmitMs, progressLock,
+                                    fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                    fileIndex, totalFiles, structuredProgress, cancelled);
+                        } catch (IOException chunk0Error) {
+                            state0.activeAttempts.remove(handle0);
+                            if (state0.completed.get()) {
+                                // Hedge already completed chunk 0.
+                            } else if (cancelled.get()) {
+                                throw chunk0Error;
+                            } else {
+                                rollbackChunkProgressIfIdle(state0, fileDownloaded);
+                                LOGGER.warn("Retrying initial chunk 0-{} of {} after transient error: {}",
+                                        firstEnd, fileName, chunk0Error.getMessage());
+                                downloadRangeChunk(
+                                        httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
+                                        state0, channel, mainWriteBatch,
+                                        fileDownloaded, lastEmitMs, progressLock,
+                                        fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                        fileIndex, totalFiles, structuredProgress,
+                                        cancelled, rangeUnsupported, false);
+                            }
+                        } finally {
+                            state0.activeAttempts.remove(handle0);
+                        }
+                        markChunkCompleted(
+                                state0, metaPath, metaLock, bitset, dirtyChunks, lastMetaFlushNanos,
+                                totalLength, firstEnd, perWorkerChunk, totalChunks, etag,
+                                fileDownloaded, lastEmitMs, progressLock,
+                                fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                fileIndex, totalFiles, structuredProgress);
+                    } finally {
+                        inFlightChunks.remove(0, state0);
+                        state0.closeAllStreams();
                     }
-                    LOGGER.warn("Retrying initial chunk 0-{} of {} after transient error: {}",
-                            firstEnd, fileName, chunk0Error.getMessage());
-                    downloadRangeChunk(
-                            httpClient, initialUri, activeUri, hfToken, chunk0,
-                            channel, fileDownloaded, lastEmitMs, progressLock,
-                            fileName, fileTotal, priorBytes, effectiveTotalBytes,
-                            fileIndex, totalFiles, structuredProgress, cancelled, rangeUnsupported);
                 }
                 while (!cancelled.get()) {
-                    int idx = nextChunkIdx.getAndIncrement();
-                    if (idx >= remainingRanges.size()) {
+                    Integer idx = pendingQueue.poll();
+                    if (idx == null) {
+                        if (hedgeMinAgeNanos > 0L && tryHedgeStraggler(
+                                httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
+                                inFlightChunks, channel, mainWriteBatch,
+                                fileDownloaded, lastEmitMs, progressLock,
+                                fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                fileIndex, totalFiles, structuredProgress,
+                                cancelled, rangeUnsupported,
+                                metaPath, metaLock, bitset, dirtyChunks, lastMetaFlushNanos,
+                                totalLength, firstEnd, perWorkerChunk, totalChunks, etag,
+                                hedgeMinAgeNanos)) {
+                            continue;
+                        }
                         break;
                     }
-                    downloadRangeChunk(
-                            httpClient, initialUri, activeUri, hfToken, remainingRanges.get(idx),
-                            channel, fileDownloaded, lastEmitMs, progressLock,
-                            fileName, fileTotal, priorBytes, effectiveTotalBytes,
-                            fileIndex, totalFiles, structuredProgress, cancelled, rangeUnsupported);
+                    ByteRange range = allChunks.get(idx);
+                    ChunkState state = new ChunkState(idx, range, System.nanoTime());
+                    inFlightChunks.put(idx, state);
+                    try {
+                        downloadRangeChunk(
+                                httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
+                                state, channel, mainWriteBatch,
+                                fileDownloaded, lastEmitMs, progressLock,
+                                fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                fileIndex, totalFiles, structuredProgress,
+                                cancelled, rangeUnsupported, false);
+                        markChunkCompleted(
+                                state, metaPath, metaLock, bitset, dirtyChunks, lastMetaFlushNanos,
+                                totalLength, firstEnd, perWorkerChunk, totalChunks, etag,
+                                fileDownloaded, lastEmitMs, progressLock,
+                                fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                fileIndex, totalFiles, structuredProgress);
+                    } finally {
+                        inFlightChunks.remove(idx, state);
+                        state.closeAllStreams();
+                    }
                 }
             } catch (Throwable t) {
                 cancelled.set(true);
                 failure = t;
             } finally {
+                if (watchdog != null) {
+                    watchdog.shutdownNow();
+                }
+                if (failure != null || cancelled.get()) {
+                    for (ChunkState state : inFlightChunks.values()) {
+                        state.closeAllStreams();
+                    }
+                }
                 if (pool != null) {
                     if (failure != null || cancelled.get()) {
                         pool.shutdownNow();
@@ -2873,6 +3140,10 @@ public class KompileModelManager {
                         Thread.currentThread().interrupt();
                     }
                 }
+                if ((failure != null || cancelled.get()) && !rangeUnsupported.get()) {
+                    flushResumeMetaQuietly(
+                            metaPath, metaLock, bitset, totalLength, firstEnd, perWorkerChunk, totalChunks, etag);
+                }
             }
         }
 
@@ -2893,13 +3164,15 @@ public class KompileModelManager {
         return totalWritten;
     }
 
-    private void downloadRangeChunk(
+    private boolean tryHedgeStraggler(
             HttpClient httpClient,
             URI initialUri,
             AtomicReference<URI> activeUri,
+            Object uriRefreshLock,
             String hfToken,
-            ByteRange range,
+            ConcurrentHashMap<Integer, ChunkState> inFlightChunks,
             FileChannel channel,
+            byte[] writeBatch,
             AtomicLong fileDownloaded,
             AtomicLong lastEmitMs,
             Object progressLock,
@@ -2911,41 +3184,161 @@ public class KompileModelManager {
             int totalFiles,
             Consumer<DownloadProgress> structuredProgress,
             AtomicBoolean cancelled,
-            AtomicBoolean rangeUnsupported) throws IOException, InterruptedException {
-        final int maxChunkAttempts = 5;
+            AtomicBoolean rangeUnsupported,
+            Path metaPath,
+            Object metaLock,
+            byte[] bitset,
+            AtomicInteger dirtyChunks,
+            AtomicLong lastMetaFlushNanos,
+            long totalLength,
+            long firstEnd,
+            long perWorkerChunk,
+            int totalChunks,
+            String etag,
+            long hedgeMinAgeNanos) throws InterruptedException {
+        while (!cancelled.get()) {
+            long now = System.nanoTime();
+            ChunkState oldestCandidate = null;
+            long earliestUnhedgedWaitNanos = Long.MAX_VALUE;
+            for (ChunkState state : inFlightChunks.values()) {
+                if (state.completed.get() || state.hedged.get()) {
+                    continue;
+                }
+                long remainingBytes = state.range.length() - state.maxBytesReported.get();
+                if (remainingBytes * 4L < state.range.length()) {
+                    continue;
+                }
+                long ageNanos = now - state.startedNanos;
+                if (ageNanos >= hedgeMinAgeNanos) {
+                    if (oldestCandidate == null || state.startedNanos < oldestCandidate.startedNanos) {
+                        oldestCandidate = state;
+                    }
+                } else {
+                    long wait = hedgeMinAgeNanos - ageNanos;
+                    if (wait < earliestUnhedgedWaitNanos) {
+                        earliestUnhedgedWaitNanos = wait;
+                    }
+                }
+            }
+            if (oldestCandidate != null) {
+                if (oldestCandidate.hedged.compareAndSet(false, true)) {
+                    LOGGER.debug("Hedging slow tail chunk {}-{} of {}",
+                            oldestCandidate.range.start(), oldestCandidate.range.end(), fileName);
+                    try {
+                        downloadRangeChunk(
+                                httpClient, initialUri, activeUri, uriRefreshLock, hfToken,
+                                oldestCandidate, channel, writeBatch,
+                                fileDownloaded, lastEmitMs, progressLock,
+                                fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                fileIndex, totalFiles, structuredProgress,
+                                cancelled, rangeUnsupported, true);
+                        markChunkCompleted(
+                                oldestCandidate, metaPath, metaLock, bitset, dirtyChunks, lastMetaFlushNanos,
+                                totalLength, firstEnd, perWorkerChunk, totalChunks, etag,
+                                fileDownloaded, lastEmitMs, progressLock,
+                                fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                                fileIndex, totalFiles, structuredProgress);
+                        oldestCandidate.closeAllStreams();
+                    } catch (InterruptedException ie) {
+                        throw ie;
+                    } catch (Exception hedgeFailure) {
+                        if (!oldestCandidate.completed.get()) {
+                            oldestCandidate.hedged.set(false);
+                        }
+                    }
+                    return true;
+                }
+                continue;
+            }
+            if (earliestUnhedgedWaitNanos == Long.MAX_VALUE) {
+                return false;
+            }
+            long sleepMs = Math.max(25L, Math.min(250L, TimeUnit.NANOSECONDS.toMillis(earliestUnhedgedWaitNanos) + 1L));
+            Thread.sleep(sleepMs);
+        }
+        return false;
+    }
+
+    private void downloadRangeChunk(
+            HttpClient httpClient,
+            URI initialUri,
+            AtomicReference<URI> activeUri,
+            Object uriRefreshLock,
+            String hfToken,
+            ChunkState chunkState,
+            FileChannel channel,
+            byte[] writeBatch,
+            AtomicLong fileDownloaded,
+            AtomicLong lastEmitMs,
+            Object progressLock,
+            String fileName,
+            long fileTotal,
+            long priorBytes,
+            long effectiveTotalBytes,
+            int fileIndex,
+            int totalFiles,
+            Consumer<DownloadProgress> structuredProgress,
+            AtomicBoolean cancelled,
+            AtomicBoolean rangeUnsupported,
+            boolean isHedge) throws IOException, InterruptedException {
+        ByteRange range = chunkState.range;
+        final int maxChunkAttempts = isHedge ? 2 : 5;
         final String rangeHeader = "bytes=" + range.start() + "-" + range.end();
         IOException lastError = null;
         for (int attempt = 1; attempt <= maxChunkAttempts; attempt++) {
+            if (chunkState.completed.get()) {
+                return;
+            }
             if (cancelled.get() || Thread.currentThread().isInterrupted()) {
                 throw new InterruptedException("Download cancelled");
             }
+            AttemptHandle attemptHandle = new AttemptHandle(System.nanoTime());
+            chunkState.activeAttempts.add(attemptHandle);
             HttpResponse<InputStream> response = null;
             try {
                 URI target = activeUri.get();
                 var reqBuilder = HttpRequest.newBuilder()
                         .uri(target)
                         .header("User-Agent", "Kompile-ModelManager/1.0")
+                        .header("Accept-Encoding", "identity")
                         .header("Range", rangeHeader)
                         .GET();
                 if (hfToken != null && !hfToken.isBlank() && sameAuthOrigin(initialUri, target)) {
                     reqBuilder.header("Authorization", "Bearer " + hfToken.trim());
                 }
                 response = httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofInputStream());
+                attemptHandle.touch(System.nanoTime());
                 int status = response.statusCode();
 
-                // Signed CDN URLs can expire or redirect mid-download: refresh via initialUri once.
+                // Signed CDN URLs can expire or redirect mid-download: coordinate refresh via initialUri.
                 if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308
                         || status == 401 || status == 403 || status == 410)
                         && !target.equals(initialUri)) {
                     closeQuietly(response.body());
-                    ResolvedHttpResponse refreshed = sendFollowingRedirects(
-                            httpClient, initialUri, hfToken, rangeHeader);
-                    if (refreshed.missingRedirectLocation() || refreshed.response() == null) {
-                        throw new IOException("Failed to refresh signed URL for " + fileName);
+                    URI currentActive = activeUri.get();
+                    if (!currentActive.equals(target)) {
+                        // Another worker already refreshed the signed URI; retry with it directly.
+                        response = null;
+                        attempt--;
+                        continue;
                     }
-                    activeUri.set(refreshed.finalUri());
-                    response = refreshed.response();
-                    status = response.statusCode();
+                    synchronized (uriRefreshLock) {
+                        if (activeUri.get().equals(target)) {
+                            ResolvedHttpResponse refreshed = sendFollowingRedirects(
+                                    httpClient, initialUri, hfToken, rangeHeader);
+                            if (refreshed.missingRedirectLocation() || refreshed.response() == null) {
+                                throw new IOException("Failed to refresh signed URL for " + fileName);
+                            }
+                            activeUri.set(refreshed.finalUri());
+                            response = refreshed.response();
+                            status = response.statusCode();
+                        } else {
+                            response = null;
+                            attempt--;
+                            continue;
+                        }
+                    }
+                    attemptHandle.touch(System.nanoTime());
                 }
 
                 if (status == 200 && range.start() > 0L) {
@@ -2970,8 +3363,14 @@ public class KompileModelManager {
                             + range.start() + "-" + range.end() + " of " + fileName);
                 }
 
+                InputStream body = response.body();
+                attemptHandle.streamRef.set(body);
+                if (chunkState.completed.get()) {
+                    closeQuietly(body);
+                    return;
+                }
                 streamChunkToChannel(
-                        response.body(), range, channel,
+                        body, chunkState, attemptHandle, channel, writeBatch,
                         fileDownloaded, lastEmitMs, progressLock,
                         fileName, fileTotal, priorBytes, effectiveTotalBytes,
                         fileIndex, totalFiles, structuredProgress, cancelled);
@@ -2981,14 +3380,25 @@ public class KompileModelManager {
             } catch (InterruptedException ie) {
                 throw ie;
             } catch (IOException io) {
+                if (chunkState.completed.get()) {
+                    return;
+                }
                 lastError = io;
                 if (cancelled.get() || attempt >= maxChunkAttempts) {
                     throw io;
                 }
-                long sleepMs = Math.min(5000L, 250L << Math.min(4, attempt - 1));
-                LOGGER.warn("Retrying chunk {}-{} of {} after I/O error (attempt {}/{}): {}",
-                        range.start(), range.end(), fileName, attempt, maxChunkAttempts, io.getMessage());
+                chunkState.activeAttempts.remove(attemptHandle);
+                rollbackChunkProgressIfIdle(chunkState, fileDownloaded);
+                long sleepMs = attemptHandle.stalled.get()
+                        ? 100L
+                        : Math.min(5000L, 250L << Math.min(4, attempt - 1));
+                LOGGER.warn("Retrying chunk {}-{} of {} after {} (attempt {}/{}): {}",
+                        range.start(), range.end(), fileName,
+                        attemptHandle.stalled.get() ? "stall timeout" : "I/O error",
+                        attempt, maxChunkAttempts, io.getMessage());
                 Thread.sleep(sleepMs);
+            } finally {
+                chunkState.activeAttempts.remove(attemptHandle);
             }
         }
         throw lastError != null ? lastError
@@ -2997,8 +3407,10 @@ public class KompileModelManager {
 
     private void streamChunkToChannel(
             InputStream body,
-            ByteRange range,
+            ChunkState chunkState,
+            AttemptHandle attemptHandle,
             FileChannel channel,
+            byte[] writeBatch,
             AtomicLong fileDownloaded,
             AtomicLong lastEmitMs,
             Object progressLock,
@@ -3010,31 +3422,106 @@ public class KompileModelManager {
             int totalFiles,
             Consumer<DownloadProgress> structuredProgress,
             AtomicBoolean cancelled) throws IOException {
-        byte[] buffer = new byte[HF_DOWNLOAD_BUFFER_BYTES];
+        ByteRange range = chunkState.range;
         long chunkWritten = 0L;
         long expectedLen = range.length();
-        boolean completed = false;
+        int batchFill = 0;
+        long batchStartOffset = range.start();
+        long lastFlushNanos = System.nanoTime();
         try (InputStream in = body) {
-            int n;
-            while ((n = in.read(buffer)) != -1) {
+            while (true) {
+                if (chunkState.completed.get()) {
+                    return;
+                }
                 if (cancelled.get() || Thread.currentThread().isInterrupted()) {
                     throw new IOException("Download cancelled");
                 }
-                long writePos = range.start() + chunkWritten;
-                if (chunkWritten + n > expectedLen) {
+                int maxRead = (int) Math.min(writeBatch.length - batchFill,
+                        Math.min(HF_DOWNLOAD_BUFFER_BYTES, expectedLen - (chunkWritten + batchFill) + 1L));
+                if (maxRead <= 0) {
+                    maxRead = writeBatch.length - batchFill;
+                }
+                int n = in.read(writeBatch, batchFill, maxRead);
+                if (n == -1) {
+                    break;
+                }
+                if (n == 0) {
+                    continue;
+                }
+                long nowNanos = System.nanoTime();
+                attemptHandle.touch(nowNanos);
+                batchFill += n;
+                long attemptTotal = chunkWritten + batchFill;
+                if (attemptTotal > expectedLen) {
                     throw new IOException("Chunk overflow for " + fileName
                             + " range " + range.start() + "-" + range.end());
                 }
-                ByteBuffer bb = ByteBuffer.wrap(buffer, 0, n);
-                while (bb.hasRemaining()) {
-                    writePos += channel.write(bb, writePos);
+                boolean shouldFlush = batchFill >= writeBatch.length
+                        || attemptTotal == expectedLen
+                        || (nowNanos - lastFlushNanos) >= HF_WRITE_BATCH_MAX_AGE_NANOS;
+                if (shouldFlush) {
+                    if (chunkState.completed.get()) {
+                        return;
+                    }
+                    writeFullyAt(channel, writeBatch, batchFill, batchStartOffset);
+                    chunkWritten += batchFill;
+                    batchStartOffset += batchFill;
+                    batchFill = 0;
+                    lastFlushNanos = nowNanos;
+                    advanceChunkProgress(
+                            chunkState, chunkWritten, fileDownloaded, lastEmitMs, progressLock,
+                            fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                            fileIndex, totalFiles, structuredProgress);
                 }
-                chunkWritten += n;
-                long totalFileBytes = fileDownloaded.addAndGet(n);
+            }
+            if (chunkState.completed.get()) {
+                return;
+            }
+            if (batchFill > 0) {
+                writeFullyAt(channel, writeBatch, batchFill, batchStartOffset);
+                chunkWritten += batchFill;
+                advanceChunkProgress(
+                        chunkState, chunkWritten, fileDownloaded, lastEmitMs, progressLock,
+                        fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                        fileIndex, totalFiles, structuredProgress);
+            }
+            if (chunkWritten != expectedLen) {
+                throw new IOException("Truncated chunk " + range.start() + "-" + range.end()
+                        + " for " + fileName + ": expected " + expectedLen + " bytes, received " + chunkWritten);
+            }
+        }
+    }
+
+    private static void writeFullyAt(FileChannel channel, byte[] data, int length, long position) throws IOException {
+        ByteBuffer bb = ByteBuffer.wrap(data, 0, length);
+        long pos = position;
+        while (bb.hasRemaining()) {
+            pos += channel.write(bb, pos);
+        }
+    }
+
+    private void advanceChunkProgress(
+            ChunkState chunkState,
+            long attemptBytes,
+            AtomicLong fileDownloaded,
+            AtomicLong lastEmitMs,
+            Object progressLock,
+            String fileName,
+            long fileTotal,
+            long priorBytes,
+            long effectiveTotalBytes,
+            int fileIndex,
+            int totalFiles,
+            Consumer<DownloadProgress> structuredProgress) {
+        long prev = chunkState.maxBytesReported.get();
+        while (attemptBytes > prev) {
+            if (chunkState.maxBytesReported.compareAndSet(prev, attemptBytes)) {
+                long delta = attemptBytes - prev;
+                long totalFileBytes = fileDownloaded.addAndGet(delta);
                 if (structuredProgress != null) {
                     long now = System.currentTimeMillis();
-                    long prev = lastEmitMs.get();
-                    if (now - prev >= HF_PROGRESS_EMIT_INTERVAL_MS && lastEmitMs.compareAndSet(prev, now)) {
+                    long prevEmit = lastEmitMs.get();
+                    if (now - prevEmit >= HF_PROGRESS_EMIT_INTERVAL_MS && lastEmitMs.compareAndSet(prevEmit, now)) {
                         synchronized (progressLock) {
                             emitProgress(structuredProgress, new DownloadProgress(
                                     "downloading", fileName, totalFileBytes, fileTotal,
@@ -3043,15 +3530,161 @@ public class KompileModelManager {
                         }
                     }
                 }
+                return;
             }
-            if (chunkWritten != expectedLen) {
-                throw new IOException("Truncated chunk " + range.start() + "-" + range.end()
-                        + " for " + fileName + ": expected " + expectedLen + " bytes, received " + chunkWritten);
+            prev = chunkState.maxBytesReported.get();
+        }
+    }
+
+    private static void rollbackChunkProgressIfIdle(ChunkState chunkState, AtomicLong fileDownloaded) {
+        if (!chunkState.completed.get() && chunkState.activeAttempts.isEmpty()) {
+            long rolled = chunkState.maxBytesReported.getAndSet(0L);
+            if (rolled > 0L) {
+                fileDownloaded.addAndGet(-rolled);
             }
-            completed = true;
-        } finally {
-            if (!completed && chunkWritten > 0L) {
-                fileDownloaded.addAndGet(-chunkWritten);
+        }
+    }
+
+    private void markChunkCompleted(
+            ChunkState chunkState,
+            Path metaPath,
+            Object metaLock,
+            byte[] bitset,
+            AtomicInteger dirtyChunks,
+            AtomicLong lastMetaFlushNanos,
+            long totalLength,
+            long firstEnd,
+            long perWorkerChunk,
+            int totalChunks,
+            String etag,
+            AtomicLong fileDownloaded,
+            AtomicLong lastEmitMs,
+            Object progressLock,
+            String fileName,
+            long fileTotal,
+            long priorBytes,
+            long effectiveTotalBytes,
+            int fileIndex,
+            int totalFiles,
+            Consumer<DownloadProgress> structuredProgress) {
+        if (!chunkState.completed.compareAndSet(false, true)) {
+            return;
+        }
+        advanceChunkProgress(
+                chunkState, chunkState.range.length(), fileDownloaded, lastEmitMs, progressLock,
+                fileName, fileTotal, priorBytes, effectiveTotalBytes,
+                fileIndex, totalFiles, structuredProgress);
+        boolean shouldFlush;
+        synchronized (metaLock) {
+            setBit(bitset, chunkState.index);
+            int dirty = dirtyChunks.incrementAndGet();
+            long now = System.nanoTime();
+            shouldFlush = dirty >= HF_META_FLUSH_CHUNK_STRIDE
+                    || (now - lastMetaFlushNanos.get()) >= HF_META_FLUSH_INTERVAL_NANOS;
+            if (shouldFlush) {
+                dirtyChunks.set(0);
+                lastMetaFlushNanos.set(now);
+            }
+        }
+        if (shouldFlush) {
+            flushResumeMetaQuietly(
+                    metaPath, metaLock, bitset, totalLength, firstEnd, perWorkerChunk, totalChunks, etag);
+        }
+    }
+
+    private static boolean isBitSet(byte[] bitset, int index) {
+        return (bitset[index >>> 3] & (1 << (index & 7))) != 0;
+    }
+
+    private static void setBit(byte[] bitset, int index) {
+        bitset[index >>> 3] |= (byte) (1 << (index & 7));
+    }
+
+    private static byte[] loadResumeBitsetIfValid(
+            Path partPath,
+            Path metaPath,
+            long totalLength,
+            long firstEnd,
+            long perWorkerChunk,
+            int totalChunks,
+            String etag) {
+        if (!Files.isRegularFile(partPath) || !Files.isRegularFile(metaPath)) {
+            return null;
+        }
+        if (safeFileSize(partPath) != totalLength) {
+            return null;
+        }
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(metaPath)) {
+            props.load(in);
+        } catch (IOException ignored) {
+            return null;
+        }
+        if (!"1".equals(props.getProperty("version"))) {
+            return null;
+        }
+        try {
+            if (Long.parseLong(props.getProperty("totalLength", "-1")) != totalLength
+                    || Long.parseLong(props.getProperty("firstEnd", "-1")) != firstEnd
+                    || Long.parseLong(props.getProperty("chunkBytes", "-1")) != perWorkerChunk
+                    || Integer.parseInt(props.getProperty("totalChunks", "-1")) != totalChunks) {
+                return null;
+            }
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+        String savedEtag = props.getProperty("etag", "");
+        if (!etag.isEmpty() && !savedEtag.isEmpty() && !etag.equals(savedEtag)) {
+            return null;
+        }
+        String hex = props.getProperty("completed", "");
+        int expectedBytes = (totalChunks + 7) / 8;
+        if (hex.length() != expectedBytes * 2) {
+            return null;
+        }
+        try {
+            return HexFormat.of().parseHex(hex);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private static void flushResumeMetaQuietly(
+            Path metaPath,
+            Object metaLock,
+            byte[] bitset,
+            long totalLength,
+            long firstEnd,
+            long perWorkerChunk,
+            int totalChunks,
+            String etag) {
+        String hex;
+        synchronized (metaLock) {
+            hex = HexFormat.of().formatHex(bitset);
+        }
+        Properties props = new Properties();
+        props.setProperty("version", "1");
+        props.setProperty("totalLength", Long.toString(totalLength));
+        props.setProperty("firstEnd", Long.toString(firstEnd));
+        props.setProperty("chunkBytes", Long.toString(perWorkerChunk));
+        props.setProperty("totalChunks", Integer.toString(totalChunks));
+        props.setProperty("etag", etag == null ? "" : etag);
+        props.setProperty("completed", hex);
+        Path tmp = metaPath.resolveSibling(metaPath.getFileName() + ".tmp");
+        try {
+            try (OutputStream out = Files.newOutputStream(tmp)) {
+                props.store(out, null);
+            }
+            try {
+                Files.move(tmp, metaPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+                Files.move(tmp, metaPath, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException ignored) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored2) {
+                // Best-effort cleanup.
             }
         }
     }
@@ -3087,7 +3720,7 @@ public class KompileModelManager {
         }
     }
 
-    private static int hfDownloadConcurrency() {
+    private static int hfDownloadConcurrencyExplicit() {
         String raw = System.getProperty("kompile.hf.download.concurrency");
         if (raw == null || raw.isBlank()) {
             raw = System.getenv("KOMPILE_HF_DOWNLOAD_CONCURRENCY");
@@ -3100,10 +3733,16 @@ public class KompileModelManager {
                 // Fall back to default.
             }
         }
-        return DEFAULT_HF_DOWNLOAD_CONCURRENCY;
+        return -1;
     }
 
-    private static long hfDownloadChunkBytes() {
+    private static int adaptiveHfConcurrency(long totalLength) {
+        return totalLength >= HUGE_FILE_CONCURRENCY_THRESHOLD_BYTES
+                ? HUGE_FILE_HF_DOWNLOAD_CONCURRENCY
+                : DEFAULT_HF_DOWNLOAD_CONCURRENCY;
+    }
+
+    private static long hfDownloadChunkBytesExplicit() {
         String raw = System.getProperty("kompile.hf.download.chunkBytes");
         if (raw == null || raw.isBlank()) {
             raw = System.getenv("KOMPILE_HF_DOWNLOAD_CHUNK_BYTES");
@@ -3116,7 +3755,47 @@ public class KompileModelManager {
                 // Fall back to default.
             }
         }
+        return -1L;
+    }
+
+    private static long adaptiveHfChunkBytes(long totalLength) {
+        if (totalLength >= LARGE_FILE_CHUNK_THRESHOLD_BYTES) {
+            return LARGE_HF_DOWNLOAD_CHUNK_BYTES;
+        }
+        if (totalLength >= MEDIUM_FILE_CHUNK_THRESHOLD_BYTES) {
+            return MEDIUM_HF_DOWNLOAD_CHUNK_BYTES;
+        }
         return DEFAULT_HF_DOWNLOAD_CHUNK_BYTES;
+    }
+
+    private static long hfStallTimeoutMs() {
+        String raw = System.getProperty("kompile.hf.download.stallTimeoutMs");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("KOMPILE_HF_DOWNLOAD_STALL_TIMEOUT_MS");
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return Math.max(0L, Long.parseLong(raw.trim()));
+            } catch (NumberFormatException ignored) {
+                // Fall back to default.
+            }
+        }
+        return DEFAULT_HF_STALL_TIMEOUT_MS;
+    }
+
+    private static long hfHedgeMinAgeMs() {
+        String raw = System.getProperty("kompile.hf.download.hedgeMinAgeMs");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("KOMPILE_HF_DOWNLOAD_HEDGE_MIN_AGE_MS");
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return Math.max(0L, Long.parseLong(raw.trim()));
+            } catch (NumberFormatException ignored) {
+                // Fall back to default.
+            }
+        }
+        return DEFAULT_HF_HEDGE_MIN_AGE_MS;
     }
 
     private static long hfParallelMinBytes() {

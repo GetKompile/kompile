@@ -29,21 +29,35 @@ import java.io.*;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
-import java.util.regex.Matcher;
 import java.util.concurrent.CancellationException;
-import java.util.regex.Pattern;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Download service for HuggingFace models.
@@ -61,7 +75,23 @@ public class HuggingFaceDownloader implements DownloadService {
     private static final Pattern QUANTIZATION_HINT = Pattern.compile(
             "(?i)(IQ[1-4](?:_[A-Z0-9]+)+|Q[2-8](?:_[A-Z0-9]+)*|BF16|FP16|F16|INT8)");
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-    private static final int BUFFER_SIZE = 8192;
+    private static final int BUFFER_SIZE = 256 * 1024;
+    private static final int WRITE_BATCH_BYTES = 2 * 1024 * 1024;
+    private static final long WRITE_BATCH_MAX_AGE_NANOS = 250_000_000L;
+    private static final int SHA256_BUFFER_SIZE = 1024 * 1024;
+    private static final int DEFAULT_CONCURRENCY = 16;
+    private static final int HUGE_FILE_CONCURRENCY = 24;
+    private static final long HUGE_FILE_THRESHOLD_BYTES = 4L * 1024L * 1024L * 1024L;
+    private static final int MAX_CONCURRENCY = 64;
+    private static final long DEFAULT_CHUNK_BYTES = 16L * 1024L * 1024L;
+    private static final long MEDIUM_CHUNK_BYTES = 32L * 1024L * 1024L;
+    private static final long LARGE_CHUNK_BYTES = 64L * 1024L * 1024L;
+    private static final long MEDIUM_FILE_THRESHOLD_BYTES = 256L * 1024L * 1024L;
+    private static final long LARGE_FILE_THRESHOLD_BYTES = 2L * 1024L * 1024L * 1024L;
+    private static final long MAX_CHUNK_BYTES = 128L * 1024L * 1024L;
+    private static final long DEFAULT_PARALLEL_MIN_BYTES = 16L * 1024L * 1024L;
+    private static final Pattern CONTENT_RANGE_PATTERN =
+            Pattern.compile("^[Bb][Yy][Tt][Ee][Ss]\\s+([0-9]+)-([0-9]+)/([0-9]+)$");
     private static final int CONNECTION_TIMEOUT = 30000;
     private static final int READ_TIMEOUT = 600000; // 10 minutes — large model files (e.g. 2.3GB model.onnx_data)
 
@@ -172,6 +202,7 @@ public class HuggingFaceDownloader implements DownloadService {
             }
 
             // Download each file
+            Map<String, String> computedChecksums = new HashMap<>();
             for (Map.Entry<String, String> entry : files.entrySet()) {
                 String fileKey = entry.getKey();
                 String filePath = entry.getValue();
@@ -197,7 +228,12 @@ public class HuggingFaceDownloader implements DownloadService {
                 progressCallback.accept(DownloadProgress.initializing(
                         "Downloading " + fileName + " from the pinned source"));
 
-                long fileBytes;
+                String expectedChecksum = request.getExpectedChecksums() == null
+                        ? null : request.getExpectedChecksums().get(fileKey);
+                boolean needChecksum = "model".equals(fileKey)
+                        || (expectedChecksum != null && !expectedChecksum.isBlank());
+
+                DownloadedAsset asset;
                 try {
                     long remainingTotal = limits.getTotalBytes() - totalBytes;
                     if (remainingTotal <= 0L) {
@@ -208,11 +244,12 @@ public class HuggingFaceDownloader implements DownloadService {
                     // actual source file so every weight-bearing ONNX/safetensors asset
                     // receives the model limit while tokenizer/config sidecars retain
                     // their narrower limits.
-                    fileBytes = downloadFile(
+                    asset = downloadFile(
                             uri,
                             targetPath,
                             componentSource ? null : request.getAuthToken(),
                             Math.min(limits.maxBytesForFileName(filePath), remainingTotal),
+                            needChecksum,
                             signal,
                             progressCallback);
                 } catch (IOException e) {
@@ -224,7 +261,11 @@ public class HuggingFaceDownloader implements DownloadService {
                     throw e;
                 }
 
+                long fileBytes = asset.bytes();
                 downloadedFiles.put(fileKey, targetPath);
+                if (asset.sha256() != null) {
+                    computedChecksums.put(fileKey, asset.sha256());
+                }
                 totalBytes += fileBytes;
 
                 Long expectedSize = request.getExpectedSizes() == null
@@ -233,10 +274,9 @@ public class HuggingFaceDownloader implements DownloadService {
                     throw new IOException("Size mismatch for " + fileKey + ": expected "
                             + expectedSize + " bytes but got " + fileBytes);
                 }
-                String expectedChecksum = request.getExpectedChecksums() == null
-                        ? null : request.getExpectedChecksums().get(fileKey);
                 if (expectedChecksum != null && !expectedChecksum.isBlank()) {
-                    String actualChecksum = calculateSha256(targetPath);
+                    String actualChecksum = asset.sha256() != null
+                            ? asset.sha256() : calculateSha256(targetPath);
                     if (!expectedChecksum.equalsIgnoreCase(actualChecksum)) {
                         throw new IOException("SHA-256 mismatch for " + fileKey + ": expected "
                                 + expectedChecksum + " but got " + actualChecksum);
@@ -253,9 +293,11 @@ public class HuggingFaceDownloader implements DownloadService {
             }
             signal.checkpoint();
 
-            // Calculate checksum of model file
+            // Reuse inline/pipelined checksum of model file (avoids re-reading 30-50GB from disk)
             Path modelPath = downloadedFiles.get("model");
-            String checksum = modelPath != null ? calculateSha256(modelPath) : null;
+            String checksum = modelPath != null
+                    ? computedChecksums.getOrDefault("model", calculateSha256(modelPath))
+                    : null;
 
             progressCallback.accept(DownloadProgress.completed(
                     "Downloaded " + downloadedFiles.size() + " files from "
@@ -819,68 +861,118 @@ public class HuggingFaceDownloader implements DownloadService {
         return lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
     }
 
-    private long downloadFile(
+    private record DownloadedAsset(long bytes, String sha256) { }
+    private record ParsedContentRange(long start, long end, long totalLength) { }
+    private record ByteRange(long start, long end) {
+        long length() { return end - start + 1L; }
+    }
+    private static final class RangeUnsupportedException extends IOException {
+        RangeUnsupportedException(String message) { super(message); }
+    }
+
+    private DownloadedAsset downloadFile(
             URI uri,
             Path destination,
             String authToken,
             long maximumBytes,
+            boolean computeChecksum,
             StagingCancellation cancellation,
             Consumer<DownloadProgress> progressCallback) throws IOException {
         cancellation.checkpoint();
+        final int explicitConcurrency = stagingDownloadConcurrencyExplicit();
+        final int probeConcurrency = explicitConcurrency > 0 ? explicitConcurrency : DEFAULT_CONCURRENCY;
+        final long explicitChunkBytes = stagingDownloadChunkBytesExplicit();
+        final long probeChunkBytes = explicitChunkBytes > 0L ? explicitChunkBytes : DEFAULT_CHUNK_BYTES;
+        final long parallelMinBytes = stagingParallelMinBytes();
+        boolean allowRangeProbe = probeConcurrency > 1 && maximumBytes >= parallelMinBytes;
+        boolean disableRangeForFile = false;
+        boolean rangeFallbackUsed = false;
+
         Path pending = destination.resolveSibling(
                 "." + destination.getFileName() + ".part-" + UUID.randomUUID());
-        try (SafeHttpTransport.Response response =
-                     openFollowingRedirects(uri, authToken, "GET")) {
-            int responseCode = response.statusCode();
-            if (responseCode != 200) {
-                throw new IOException("Hugging Face returned HTTP " + responseCode);
-            }
-            long contentLength = response.contentLength();
-            if (contentLength > maximumBytes) {
-                throw new IOException("Hugging Face asset exceeds its configured byte limit");
-            }
+        try {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                cancellation.checkpoint();
+                String initialRange = (allowRangeProbe && !disableRangeForFile)
+                        ? ("bytes=0-" + (probeChunkBytes - 1L))
+                        : null;
+                try (SafeHttpTransport.Response response =
+                             openFollowingRedirects(uri, authToken, "GET", initialRange)) {
+                    int responseCode = response.statusCode();
+                    if (responseCode == 416 && initialRange != null) {
+                        disableRangeForFile = true;
+                        continue;
+                    }
+                    if (responseCode != 200 && responseCode != 206) {
+                        throw new IOException("Hugging Face returned HTTP " + responseCode);
+                    }
+                    ParsedContentRange cr = responseCode == 206
+                            ? parseContentRange(response.header("Content-Range"))
+                            : null;
+                    if (responseCode == 206 && (cr == null || cr.start() != 0L)) {
+                        if (!rangeFallbackUsed) {
+                            disableRangeForFile = true;
+                            rangeFallbackUsed = true;
+                            continue;
+                        }
+                        throw new IOException("Hugging Face returned invalid Content-Range header");
+                    }
 
-            Files.createDirectories(destination.getParent());
-            String fileName = destination.getFileName().toString();
-            long bytesDownloaded = 0L;
-            long lastProgressUpdate = System.currentTimeMillis();
-            long bytesAtLastUpdate = 0L;
-            try (InputStream input = new BufferedInputStream(response.body());
-                 OutputStream output = new BufferedOutputStream(Files.newOutputStream(pending))) {
-                byte[] buffer = new byte[BUFFER_SIZE];
-                int bytesRead;
-                while ((bytesRead = input.read(buffer)) != -1) {
+                    long contentLength = response.contentLength();
+                    long totalLength = (cr != null && cr.totalLength() > 0L) ? cr.totalLength() : contentLength;
+                    if (totalLength > maximumBytes) {
+                        throw new IOException("Hugging Face asset exceeds its configured byte limit");
+                    }
+
+                    Files.createDirectories(destination.getParent());
+                    String fileName = destination.getFileName().toString();
+                    boolean useParallel = responseCode == 206
+                            && cr != null
+                            && cr.totalLength() > cr.end() + 1L
+                            && cr.totalLength() >= parallelMinBytes;
+
+                    DownloadedAsset asset;
+                    if (useParallel) {
+                        int effectiveConcurrency = explicitConcurrency > 0
+                                ? explicitConcurrency
+                                : (cr.totalLength() >= HUGE_FILE_THRESHOLD_BYTES
+                                        ? HUGE_FILE_CONCURRENCY : DEFAULT_CONCURRENCY);
+                        long effectiveChunkBytes = explicitChunkBytes > 0L
+                                ? explicitChunkBytes
+                                : adaptiveChunkBytes(cr.totalLength());
+                        try {
+                            asset = downloadFileParallel(
+                                    uri, response.uri(), response, cr, authToken, pending,
+                                    fileName, effectiveConcurrency, effectiveChunkBytes,
+                                    computeChecksum, cancellation, progressCallback);
+                        } catch (RangeUnsupportedException unsupported) {
+                            Files.deleteIfExists(pending);
+                            if (!rangeFallbackUsed) {
+                                disableRangeForFile = true;
+                                rangeFallbackUsed = true;
+                                continue;
+                            }
+                            throw new IOException("Range download failed for " + fileName, unsupported);
+                        }
+                    } else {
+                        asset = downloadFileSingleStream(
+                                response, pending, fileName, totalLength, maximumBytes,
+                                computeChecksum, cancellation, progressCallback);
+                        if (cr != null && asset.bytes() != cr.totalLength()) {
+                            throw new IOException("Truncated partial Hugging Face download for " + fileName);
+                        }
+                    }
+
                     cancellation.checkpoint();
-                    bytesDownloaded = Math.addExact(bytesDownloaded, bytesRead);
-                    if (bytesDownloaded > maximumBytes) {
-                        throw new IOException("Hugging Face asset exceeded its configured byte limit");
+                    try {
+                        Files.move(pending, destination, StandardCopyOption.ATOMIC_MOVE);
+                    } catch (AtomicMoveNotSupportedException unsupported) {
+                        Files.move(pending, destination, StandardCopyOption.REPLACE_EXISTING);
                     }
-                    output.write(buffer, 0, bytesRead);
-
-                    long now = System.currentTimeMillis();
-                    if (now - lastProgressUpdate >= 500L) {
-                        long elapsed = now - lastProgressUpdate;
-                        long bytesDelta = bytesDownloaded - bytesAtLastUpdate;
-                        long bytesPerSecond = elapsed > 0L
-                                ? (bytesDelta * 1000L) / elapsed
-                                : 0L;
-                        progressCallback.accept(DownloadProgress.downloading(
-                                fileName,
-                                bytesDownloaded,
-                                contentLength,
-                                bytesPerSecond));
-                        lastProgressUpdate = now;
-                        bytesAtLastUpdate = bytesDownloaded;
-                    }
+                    return asset;
                 }
             }
-            cancellation.checkpoint();
-            try {
-                Files.move(pending, destination, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException unsupported) {
-                Files.move(pending, destination, StandardCopyOption.REPLACE_EXISTING);
-            }
-            return bytesDownloaded;
+            throw new IOException("Failed to download Hugging Face asset " + destination.getFileName());
         } catch (ArithmeticException overflow) {
             throw new IOException("Hugging Face asset byte count overflowed", overflow);
         } finally {
@@ -888,13 +980,642 @@ public class HuggingFaceDownloader implements DownloadService {
         }
     }
 
+    private DownloadedAsset downloadFileSingleStream(
+            SafeHttpTransport.Response response,
+            Path pending,
+            String fileName,
+            long contentLength,
+            long maximumBytes,
+            boolean computeChecksum,
+            StagingCancellation cancellation,
+            Consumer<DownloadProgress> progressCallback) throws IOException {
+        MessageDigest digest = computeChecksum ? newSha256Digest() : null;
+        long bytesDownloaded = 0L;
+        long lastProgressUpdate = System.currentTimeMillis();
+        long bytesAtLastUpdate = 0L;
+        try (InputStream input = new BufferedInputStream(response.body(), BUFFER_SIZE);
+             OutputStream output = new BufferedOutputStream(Files.newOutputStream(pending), BUFFER_SIZE)) {
+            byte[] buffer = new byte[BUFFER_SIZE];
+            int bytesRead;
+            while ((bytesRead = input.read(buffer)) != -1) {
+                cancellation.checkpoint();
+                bytesDownloaded = Math.addExact(bytesDownloaded, bytesRead);
+                if (bytesDownloaded > maximumBytes) {
+                    throw new IOException("Hugging Face asset exceeded its configured byte limit");
+                }
+                output.write(buffer, 0, bytesRead);
+                if (digest != null) {
+                    digest.update(buffer, 0, bytesRead);
+                }
+
+                long now = System.currentTimeMillis();
+                if (now - lastProgressUpdate >= 500L) {
+                    long elapsed = now - lastProgressUpdate;
+                    long bytesDelta = bytesDownloaded - bytesAtLastUpdate;
+                    long bytesPerSecond = elapsed > 0L
+                            ? (bytesDelta * 1000L) / elapsed
+                            : 0L;
+                    progressCallback.accept(DownloadProgress.downloading(
+                            fileName,
+                            bytesDownloaded,
+                            contentLength,
+                            bytesPerSecond));
+                    lastProgressUpdate = now;
+                    bytesAtLastUpdate = bytesDownloaded;
+                }
+            }
+        }
+        return new DownloadedAsset(bytesDownloaded, digest != null ? formatSha256(digest.digest()) : null);
+    }
+
+    private DownloadedAsset downloadFileParallel(
+            URI initialUri,
+            URI resolvedUri,
+            SafeHttpTransport.Response initialResponse,
+            ParsedContentRange firstRange,
+            String authToken,
+            Path pending,
+            String fileName,
+            int concurrency,
+            long chunkBytes,
+            boolean computeChecksum,
+            StagingCancellation cancellation,
+            Consumer<DownloadProgress> progressCallback) throws IOException {
+        long totalLength = firstRange.totalLength();
+        long firstEnd = firstRange.end();
+        long remaining = totalLength - (firstEnd + 1L);
+        long minDynamicChunk = Math.min(chunkBytes, 4L * 1024L * 1024L);
+        long perWorkerChunk = Math.min(chunkBytes,
+                Math.max(minDynamicChunk, (remaining + concurrency - 1L) / concurrency));
+
+        List<ByteRange> allChunks = new ArrayList<>();
+        allChunks.add(new ByteRange(0L, firstEnd));
+        for (long pos = firstEnd + 1L; pos < totalLength; pos += perWorkerChunk) {
+            long end = Math.min(totalLength - 1L, pos + perWorkerChunk - 1L);
+            allChunks.add(new ByteRange(pos, end));
+        }
+
+        // Pre-allocate target file once to eliminate kernel inode-size lock contention across workers.
+        try (RandomAccessFile raf = new RandomAccessFile(pending.toFile(), "rw")) {
+            raf.setLength(totalLength);
+        }
+
+        int totalChunks = allChunks.size();
+        boolean[] completedChunkFlags = new boolean[totalChunks];
+        Object hasherMonitor = new Object();
+        AtomicBoolean allChunksReady = new AtomicBoolean(false);
+        AtomicBoolean hasherStop = new AtomicBoolean(false);
+
+        // Pipelined sequential frontier SHA-256 hasher reads chunks [0..N-1] in order while hot in page cache.
+        ExecutorService hasherExec = computeChecksum
+                ? Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "kompile-staging-sha256");
+                    t.setDaemon(true);
+                    return t;
+                })
+                : null;
+        Future<String> hashFuture = hasherExec != null
+                ? hasherExec.submit(() -> hashChunksSequentially(
+                        pending, allChunks, completedChunkFlags, hasherMonitor, allChunksReady, hasherStop))
+                : null;
+
+        ConcurrentLinkedQueue<Integer> pendingQueue = new ConcurrentLinkedQueue<>();
+        for (int i = 1; i < totalChunks; i++) {
+            pendingQueue.add(i);
+        }
+
+        AtomicLong fileDownloaded = new AtomicLong(0L);
+        AtomicLong lastProgressUpdate = new AtomicLong(System.currentTimeMillis());
+        AtomicLong bytesAtLastUpdate = new AtomicLong(0L);
+        Object progressLock = new Object();
+        Object uriRefreshLock = new Object();
+        AtomicReference<URI> activeUri = new AtomicReference<>(resolvedUri);
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicBoolean rangeUnsupported = new AtomicBoolean(false);
+
+        int bgWorkers = Math.min(Math.max(0, concurrency - 1), pendingQueue.size());
+        AtomicInteger threadNum = new AtomicInteger(1);
+        ExecutorService pool = bgWorkers > 0
+                ? Executors.newFixedThreadPool(bgWorkers, r -> {
+                    Thread t = new Thread(r, "kompile-staging-dl-" + threadNum.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                })
+                : null;
+
+        List<Future<?>> futures = new ArrayList<>(bgWorkers);
+        Throwable failure = null;
+        try (FileChannel channel = FileChannel.open(pending, StandardOpenOption.WRITE)) {
+            Runnable workerTask = () -> {
+                byte[] writeBatch = new byte[WRITE_BATCH_BYTES];
+                try {
+                    while (!cancelled.get()) {
+                        cancellation.checkpoint();
+                        Integer idx = pendingQueue.poll();
+                        if (idx == null) {
+                            return;
+                        }
+                        downloadStagingRangeChunk(
+                                initialUri, activeUri, uriRefreshLock, authToken,
+                                allChunks.get(idx), channel, writeBatch,
+                                fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
+                                fileName, totalLength, cancellation, progressCallback,
+                                cancelled, rangeUnsupported);
+                        signalChunkReady(completedChunkFlags, idx, hasherMonitor);
+                    }
+                } catch (RangeUnsupportedException unsupported) {
+                    rangeUnsupported.set(true);
+                    cancelled.set(true);
+                    throw new RuntimeException(unsupported);
+                } catch (CancellationException ce) {
+                    cancelled.set(true);
+                    throw ce;
+                } catch (Exception e) {
+                    cancelled.set(true);
+                    throw new RuntimeException(e);
+                }
+            };
+
+            if (pool != null) {
+                for (int i = 0; i < bgWorkers; i++) {
+                    futures.add(pool.submit(workerTask));
+                }
+            }
+
+            try {
+                byte[] mainWriteBatch = new byte[WRITE_BATCH_BYTES];
+                ByteRange chunk0 = allChunks.get(0);
+                try {
+                    streamStagingChunkToChannel(
+                            initialResponse.body(), chunk0, channel, mainWriteBatch,
+                            fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
+                            fileName, totalLength, cancellation, progressCallback, cancelled);
+                } catch (IOException chunk0Error) {
+                    if (cancelled.get()) {
+                        throw chunk0Error;
+                    }
+                    downloadStagingRangeChunk(
+                            initialUri, activeUri, uriRefreshLock, authToken,
+                            chunk0, channel, mainWriteBatch,
+                            fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
+                            fileName, totalLength, cancellation, progressCallback,
+                            cancelled, rangeUnsupported);
+                }
+                signalChunkReady(completedChunkFlags, 0, hasherMonitor);
+
+                while (!cancelled.get()) {
+                    cancellation.checkpoint();
+                    Integer idx = pendingQueue.poll();
+                    if (idx == null) {
+                        break;
+                    }
+                    downloadStagingRangeChunk(
+                            initialUri, activeUri, uriRefreshLock, authToken,
+                            allChunks.get(idx), channel, mainWriteBatch,
+                            fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
+                            fileName, totalLength, cancellation, progressCallback,
+                            cancelled, rangeUnsupported);
+                    signalChunkReady(completedChunkFlags, idx, hasherMonitor);
+                }
+            } catch (Throwable t) {
+                cancelled.set(true);
+                failure = t;
+            } finally {
+                if (pool != null) {
+                    if (failure != null || cancelled.get()) {
+                        pool.shutdownNow();
+                    } else {
+                        pool.shutdown();
+                    }
+                    for (Future<?> f : futures) {
+                        try {
+                            f.get();
+                        } catch (ExecutionException ee) {
+                            Throwable cause = ee.getCause();
+                            if (cause instanceof RuntimeException && cause.getCause() != null) {
+                                cause = cause.getCause();
+                            }
+                            if (failure == null) {
+                                failure = cause;
+                            }
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            if (failure == null) {
+                                failure = ie;
+                            }
+                        } catch (Exception other) {
+                            if (failure == null) {
+                                failure = other;
+                            }
+                        }
+                    }
+                    try {
+                        pool.awaitTermination(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                if (hasherExec != null) {
+                    if (failure != null || cancelled.get()) {
+                        hasherStop.set(true);
+                        synchronized (hasherMonitor) {
+                            hasherMonitor.notifyAll();
+                        }
+                        hasherExec.shutdownNow();
+                    } else {
+                        allChunksReady.set(true);
+                        synchronized (hasherMonitor) {
+                            hasherMonitor.notifyAll();
+                        }
+                        hasherExec.shutdown();
+                    }
+                }
+            }
+        }
+
+        if (rangeUnsupported.get()) {
+            throw new RangeUnsupportedException("Server did not honor byte range for " + fileName);
+        }
+        if (failure != null) {
+            if (failure instanceof CancellationException ce) throw ce;
+            if (failure instanceof IOException io) throw io;
+            if (failure instanceof RuntimeException re && re.getCause() instanceof IOException io) throw io;
+            throw new IOException("Parallel Hugging Face download failed for " + fileName + ": " + failure.getMessage(), failure);
+        }
+        long totalWritten = fileDownloaded.get();
+        if (totalWritten != totalLength) {
+            throw new IOException("Truncated parallel Hugging Face download for " + fileName
+                    + ": expected " + totalLength + " bytes, received " + totalWritten);
+        }
+        String sha256 = null;
+        if (hashFuture != null) {
+            try {
+                sha256 = hashFuture.get();
+            } catch (ExecutionException ee) {
+                if (ee.getCause() instanceof IOException io) throw io;
+                throw new IOException("Failed computing SHA-256 for " + fileName, ee.getCause());
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted computing SHA-256 for " + fileName, ie);
+            }
+        }
+        return new DownloadedAsset(totalWritten, sha256);
+    }
+
+    private void downloadStagingRangeChunk(
+            URI initialUri,
+            AtomicReference<URI> activeUri,
+            Object uriRefreshLock,
+            String authToken,
+            ByteRange range,
+            FileChannel channel,
+            byte[] writeBatch,
+            AtomicLong fileDownloaded,
+            AtomicLong lastProgressUpdate,
+            AtomicLong bytesAtLastUpdate,
+            Object progressLock,
+            String fileName,
+            long totalLength,
+            StagingCancellation cancellation,
+            Consumer<DownloadProgress> progressCallback,
+            AtomicBoolean cancelled,
+            AtomicBoolean rangeUnsupported) throws IOException {
+        final int maxChunkAttempts = 5;
+        final String rangeHeader = "bytes=" + range.start() + "-" + range.end();
+        IOException lastError = null;
+        for (int attempt = 1; attempt <= maxChunkAttempts; attempt++) {
+            cancellation.checkpoint();
+            if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                throw new IOException("Download cancelled");
+            }
+            URI target = activeUri.get();
+            try (SafeHttpTransport.Response response =
+                         openFollowingRedirects(target, authToken, "GET", rangeHeader)) {
+                int status = response.statusCode();
+                if ((status == 401 || status == 403 || status == 410) && !target.equals(initialUri)) {
+                    synchronized (uriRefreshLock) {
+                        if (activeUri.get().equals(target)) {
+                            try (SafeHttpTransport.Response refreshed =
+                                         openFollowingRedirects(initialUri, authToken, "GET", rangeHeader)) {
+                                int rStatus = refreshed.statusCode();
+                                if (rStatus == 206 || (rStatus == 200 && range.start() == 0L)) {
+                                    activeUri.set(refreshed.uri());
+                                    streamStagingChunkToChannel(
+                                            refreshed.body(), range, channel, writeBatch,
+                                            fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
+                                            fileName, totalLength, cancellation, progressCallback, cancelled);
+                                    return;
+                                }
+                                status = rStatus;
+                            }
+                        } else {
+                            attempt--;
+                            continue;
+                        }
+                    }
+                }
+                if (status == 200 && range.start() > 0L) {
+                    rangeUnsupported.set(true);
+                    cancelled.set(true);
+                    throw new RangeUnsupportedException("Server returned HTTP 200 instead of 206 for " + rangeHeader);
+                }
+                if (status != 206 && !(status == 200 && range.start() == 0L)) {
+                    if ((status == 429 || status == 500 || status == 502 || status == 503 || status == 504)
+                            && attempt < maxChunkAttempts) {
+                        sleepBackoff(attempt);
+                        continue;
+                    }
+                    throw new IOException("Hugging Face returned HTTP " + status + " for range " + rangeHeader);
+                }
+                streamStagingChunkToChannel(
+                        response.body(), range, channel, writeBatch,
+                        fileDownloaded, lastProgressUpdate, bytesAtLastUpdate, progressLock,
+                        fileName, totalLength, cancellation, progressCallback, cancelled);
+                return;
+            } catch (RangeUnsupportedException | CancellationException fatal) {
+                throw fatal;
+            } catch (IOException io) {
+                lastError = io;
+                if (cancelled.get() || attempt >= maxChunkAttempts) {
+                    throw io;
+                }
+                sleepBackoff(attempt);
+            }
+        }
+        throw lastError != null ? lastError
+                : new IOException("Failed downloading chunk " + rangeHeader + " of " + fileName);
+    }
+
+    private void streamStagingChunkToChannel(
+            InputStream body,
+            ByteRange range,
+            FileChannel channel,
+            byte[] writeBatch,
+            AtomicLong fileDownloaded,
+            AtomicLong lastProgressUpdate,
+            AtomicLong bytesAtLastUpdate,
+            Object progressLock,
+            String fileName,
+            long totalLength,
+            StagingCancellation cancellation,
+            Consumer<DownloadProgress> progressCallback,
+            AtomicBoolean cancelled) throws IOException {
+        long chunkWritten = 0L;
+        long expectedLen = range.length();
+        int batchFill = 0;
+        long batchStartOffset = range.start();
+        long lastFlushNanos = System.nanoTime();
+        boolean completed = false;
+        try (InputStream in = body) {
+            while (true) {
+                cancellation.checkpoint();
+                if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                    throw new IOException("Download cancelled");
+                }
+                int maxRead = (int) Math.min(writeBatch.length - batchFill,
+                        Math.min(BUFFER_SIZE, expectedLen - (chunkWritten + batchFill) + 1L));
+                if (maxRead <= 0) {
+                    maxRead = writeBatch.length - batchFill;
+                }
+                int n = in.read(writeBatch, batchFill, maxRead);
+                if (n == -1) {
+                    break;
+                }
+                if (n == 0) {
+                    continue;
+                }
+                batchFill += n;
+                if (chunkWritten + batchFill > expectedLen) {
+                    throw new IOException("Chunk overflow for " + fileName);
+                }
+                long nowNanos = System.nanoTime();
+                if (batchFill >= writeBatch.length
+                        || chunkWritten + batchFill == expectedLen
+                        || (nowNanos - lastFlushNanos) >= WRITE_BATCH_MAX_AGE_NANOS) {
+                    writeFullyAt(channel, writeBatch, batchFill, batchStartOffset);
+                    chunkWritten += batchFill;
+                    batchStartOffset += batchFill;
+                    long totalNow = fileDownloaded.addAndGet(batchFill);
+                    batchFill = 0;
+                    lastFlushNanos = nowNanos;
+                    maybeEmitStagingProgress(
+                            totalNow, totalLength, fileName,
+                            lastProgressUpdate, bytesAtLastUpdate, progressLock, progressCallback);
+                }
+            }
+            if (batchFill > 0) {
+                writeFullyAt(channel, writeBatch, batchFill, batchStartOffset);
+                chunkWritten += batchFill;
+                long totalNow = fileDownloaded.addAndGet(batchFill);
+                maybeEmitStagingProgress(
+                        totalNow, totalLength, fileName,
+                        lastProgressUpdate, bytesAtLastUpdate, progressLock, progressCallback);
+            }
+            if (chunkWritten != expectedLen) {
+                throw new IOException("Truncated chunk for " + fileName
+                        + ": expected " + expectedLen + " bytes, received " + chunkWritten);
+            }
+            completed = true;
+        } finally {
+            if (!completed && chunkWritten > 0L) {
+                fileDownloaded.addAndGet(-chunkWritten);
+            }
+        }
+    }
+
+    private static void writeFullyAt(FileChannel channel, byte[] data, int length, long position) throws IOException {
+        ByteBuffer bb = ByteBuffer.wrap(data, 0, length);
+        long pos = position;
+        while (bb.hasRemaining()) {
+            pos += channel.write(bb, pos);
+        }
+    }
+
+    private static void maybeEmitStagingProgress(
+            long totalNow,
+            long totalLength,
+            String fileName,
+            AtomicLong lastProgressUpdate,
+            AtomicLong bytesAtLastUpdate,
+            Object progressLock,
+            Consumer<DownloadProgress> progressCallback) {
+        if (progressCallback == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long prev = lastProgressUpdate.get();
+        if (now - prev >= 500L && lastProgressUpdate.compareAndSet(prev, now)) {
+            synchronized (progressLock) {
+                long elapsed = now - prev;
+                long bytesDelta = totalNow - bytesAtLastUpdate.getAndSet(totalNow);
+                long bytesPerSecond = elapsed > 0L ? Math.max(0L, (bytesDelta * 1000L) / elapsed) : 0L;
+                progressCallback.accept(DownloadProgress.downloading(
+                        fileName, totalNow, totalLength, bytesPerSecond));
+            }
+        }
+    }
+
+    private static void signalChunkReady(boolean[] flags, int index, Object monitor) {
+        synchronized (monitor) {
+            flags[index] = true;
+            monitor.notifyAll();
+        }
+    }
+
+    private static String hashChunksSequentially(
+            Path file,
+            List<ByteRange> chunks,
+            boolean[] completedFlags,
+            Object monitor,
+            AtomicBoolean allDone,
+            AtomicBoolean stop) throws IOException {
+        MessageDigest digest = newSha256Digest();
+        byte[] buf = new byte[SHA256_BUFFER_SIZE];
+        ByteBuffer bb = ByteBuffer.wrap(buf);
+        try (FileChannel readChannel = FileChannel.open(file, StandardOpenOption.READ)) {
+            int nextIdx = 0;
+            while (nextIdx < chunks.size()) {
+                synchronized (monitor) {
+                    while (!completedFlags[nextIdx] && !stop.get()) {
+                        if (allDone.get() && !completedFlags[nextIdx]) {
+                            throw new IOException("Chunk " + nextIdx + " missing during frontier SHA-256");
+                        }
+                        try {
+                            monitor.wait(250L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("Interrupted during frontier SHA-256", ie);
+                        }
+                    }
+                    if (stop.get()) {
+                        return null;
+                    }
+                }
+                ByteRange range = chunks.get(nextIdx);
+                long pos = range.start();
+                long remaining = range.length();
+                while (remaining > 0L) {
+                    bb.clear();
+                    int toRead = (int) Math.min(buf.length, remaining);
+                    bb.limit(toRead);
+                    int n = readChannel.read(bb, pos);
+                    if (n <= 0) {
+                        throw new IOException("Unexpected EOF hashing chunk " + nextIdx);
+                    }
+                    digest.update(buf, 0, n);
+                    pos += n;
+                    remaining -= n;
+                }
+                nextIdx++;
+            }
+        }
+        return formatSha256(digest.digest());
+    }
+
+    private static void sleepBackoff(int attempt) throws IOException {
+        try {
+            Thread.sleep(Math.min(5000L, 250L << Math.min(4, attempt - 1)));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted waiting to retry chunk", ie);
+        }
+    }
+
+    private static ParsedContentRange parseContentRange(String header) {
+        if (header == null || header.isBlank()) {
+            return null;
+        }
+        Matcher m = CONTENT_RANGE_PATTERN.matcher(header.trim());
+        if (!m.matches()) {
+            return null;
+        }
+        try {
+            long start = Long.parseLong(m.group(1));
+            long end = Long.parseLong(m.group(2));
+            long total = Long.parseLong(m.group(3));
+            if (start < 0L || end < start || total <= end) {
+                return null;
+            }
+            return new ParsedContentRange(start, end, total);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static int stagingDownloadConcurrencyExplicit() {
+        String raw = System.getProperty("kompile.hf.download.concurrency");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("KOMPILE_HF_DOWNLOAD_CONCURRENCY");
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return Math.max(1, Math.min(MAX_CONCURRENCY, Integer.parseInt(raw.trim())));
+            } catch (NumberFormatException ignored) {
+                // Fall back to default.
+            }
+        }
+        return -1;
+    }
+
+    private static long stagingDownloadChunkBytesExplicit() {
+        String raw = System.getProperty("kompile.hf.download.chunkBytes");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("KOMPILE_HF_DOWNLOAD_CHUNK_BYTES");
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return Math.max(4096L, Math.min(MAX_CHUNK_BYTES, Long.parseLong(raw.trim())));
+            } catch (NumberFormatException ignored) {
+                // Fall back to default.
+            }
+        }
+        return -1L;
+    }
+
+    private static long stagingParallelMinBytes() {
+        String raw = System.getProperty("kompile.hf.download.parallelMinBytes");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("KOMPILE_HF_DOWNLOAD_PARALLEL_MIN_BYTES");
+        }
+        if (raw != null && !raw.isBlank()) {
+            try {
+                return Math.max(4096L, Long.parseLong(raw.trim()));
+            } catch (NumberFormatException ignored) {
+                // Fall back to default.
+            }
+        }
+        return DEFAULT_PARALLEL_MIN_BYTES;
+    }
+
+    private static long adaptiveChunkBytes(long totalLength) {
+        if (totalLength >= LARGE_FILE_THRESHOLD_BYTES) {
+            return LARGE_CHUNK_BYTES;
+        }
+        if (totalLength >= MEDIUM_FILE_THRESHOLD_BYTES) {
+            return MEDIUM_CHUNK_BYTES;
+        }
+        return DEFAULT_CHUNK_BYTES;
+    }
+
     private SafeHttpTransport.Response openFollowingRedirects(
             URI initial,
             String authToken,
             String requestMethod) throws IOException {
+        return openFollowingRedirects(initial, authToken, requestMethod, null);
+    }
+
+    private SafeHttpTransport.Response openFollowingRedirects(
+            URI initial,
+            String authToken,
+            String requestMethod,
+            String rangeHeader) throws IOException {
         URI current = validateRemoteUri(initial);
         Map<String, String> headers = new LinkedHashMap<>();
         headers.put("User-Agent", "Kompile-Model-Staging/1.0");
+        headers.put("Accept-Encoding", "identity");
+        if (rangeHeader != null && !rangeHeader.isBlank()) {
+            headers.put("Range", rangeHeader);
+        }
         if (authToken != null && !authToken.isBlank()
                 && SafeHttpTransport.sameOrigin(baseUri, current)) {
             headers.put("Authorization", "Bearer " + authToken);
@@ -997,20 +1718,27 @@ public class HuggingFaceDownloader implements DownloadService {
         downloadedFiles.clear();
     }
 
-    private String calculateSha256(Path file) throws IOException, NoSuchAlgorithmException {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (InputStream is = new BufferedInputStream(Files.newInputStream(file))) {
-            byte[] buffer = new byte[BUFFER_SIZE];
+    private static MessageDigest newSha256Digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
+    }
+
+    private static String formatSha256(byte[] hashBytes) {
+        return "sha256:" + HexFormat.of().formatHex(hashBytes);
+    }
+
+    private String calculateSha256(Path file) throws IOException {
+        MessageDigest digest = newSha256Digest();
+        try (InputStream is = new BufferedInputStream(Files.newInputStream(file), SHA256_BUFFER_SIZE)) {
+            byte[] buffer = new byte[SHA256_BUFFER_SIZE];
             int bytesRead;
             while ((bytesRead = is.read(buffer)) != -1) {
                 digest.update(buffer, 0, bytesRead);
             }
         }
-        byte[] hashBytes = digest.digest();
-        StringBuilder sb = new StringBuilder("sha256:");
-        for (byte b : hashBytes) {
-            sb.append(String.format("%02x", b));
-        }
-        return sb.toString();
+        return formatSha256(digest.digest());
     }
 }

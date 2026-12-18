@@ -829,6 +829,173 @@ class KompileModelManagerHuggingFaceDownloadTest {
     }
 
     @Test
+    void parallelRangeDownloadResumesCompletedChunksWithoutRedownloading(@TempDir Path tempDir) throws Exception {
+        final int payloadSize = 64 * 1024;
+        final int chunkSize = 8 * 1024;
+        byte[] expected = new byte[payloadSize];
+        for (int i = 0; i < payloadSize; i++) {
+            expected[i] = (byte) ((i * 29 + 11) & 0xFF);
+        }
+
+        java.util.concurrent.atomic.AtomicBoolean failLastChunk = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.Map<String, java.util.concurrent.atomic.AtomicInteger> rangeHits = new java.util.concurrent.ConcurrentHashMap<>();
+        java.util.concurrent.ExecutorService serverPool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.setExecutor(serverPool);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/org/resume-model/resolve/main/model.gguf".equals(path)) {
+                String range = exchange.getRequestHeaders().getFirst("Range");
+                rangeHits.computeIfAbsent(String.valueOf(range), k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+                if (range != null && range.startsWith("bytes=")) {
+                    String[] parts = range.substring("bytes=".length()).split("-");
+                    int start = Integer.parseInt(parts[0]);
+                    int end = Math.min(payloadSize - 1, Integer.parseInt(parts[1]));
+                    if (failLastChunk.get() && start == payloadSize - chunkSize) {
+                        // Fail all retries on the final chunk during run 1 so run 1 fails after writing chunks 0..6.
+                        exchange.sendResponseHeaders(500, -1);
+                        exchange.close();
+                        return;
+                    }
+                    int len = end - start + 1;
+                    exchange.getResponseHeaders().set("ETag", "\"resume-v1\"");
+                    exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + payloadSize);
+                    exchange.sendResponseHeaders(206, len);
+                    try (var out = exchange.getResponseBody()) {
+                        out.write(expected, start, len);
+                    }
+                    return;
+                }
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+
+        String prevConc = System.getProperty("kompile.hf.download.concurrency");
+        String prevChunk = System.getProperty("kompile.hf.download.chunkBytes");
+        String prevMin = System.getProperty("kompile.hf.download.parallelMinBytes");
+        String prevHedge = System.getProperty("kompile.hf.download.hedgeMinAgeMs");
+        System.setProperty("kompile.hf.download.concurrency", "4");
+        System.setProperty("kompile.hf.download.chunkBytes", Integer.toString(chunkSize));
+        System.setProperty("kompile.hf.download.parallelMinBytes", "16384");
+        System.setProperty("kompile.hf.download.hedgeMinAgeMs", "0");
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            assertThrows(java.io.IOException.class,
+                    () -> manager.downloadPipelineModel("org/resume-model", "main", null, null));
+
+            int middleChunkHitsAfterFirstRun = rangeHits.getOrDefault("bytes=16384-24575",
+                    new java.util.concurrent.atomic.AtomicInteger()).get();
+            assertEquals(1, middleChunkHitsAfterFirstRun, "middle chunk should have completed on run 1");
+
+            // Now allow the final chunk to succeed and re-run: completed chunks 1..6 must NOT be re-requested!
+            failLastChunk.set(false);
+            Path dir = manager.downloadPipelineModel("org/resume-model", "main", null, null);
+            assertArrayEquals(expected, Files.readAllBytes(dir.resolve("model.gguf")));
+            assertEquals(1, rangeHits.get("bytes=16384-24575").get(),
+                    "completed chunk 2 should be skipped on resume without re-downloading");
+            assertFalse(Files.exists(dir.resolve(".model.gguf.kompile.part")));
+            assertFalse(Files.exists(dir.resolve(".model.gguf.kompile.part.meta")));
+        } finally {
+            restoreProp("kompile.hf.download.concurrency", prevConc);
+            restoreProp("kompile.hf.download.chunkBytes", prevChunk);
+            restoreProp("kompile.hf.download.parallelMinBytes", prevMin);
+            restoreProp("kompile.hf.download.hedgeMinAgeMs", prevHedge);
+            hub.stop(0);
+            serverPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void parallelRangeDownloadHedgesSlowTailStragglerWithoutDoubleCountingBytes(@TempDir Path tempDir) throws Exception {
+        final int payloadSize = 48 * 1024;
+        final int chunkSize = 8 * 1024;
+        byte[] expected = new byte[payloadSize];
+        for (int i = 0; i < payloadSize; i++) {
+            expected[i] = (byte) ((i * 19 + 5) & 0xFF);
+        }
+
+        java.util.concurrent.atomic.AtomicInteger lastChunkHits = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.ExecutorService serverPool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        HttpServer hub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        hub.setExecutor(serverPool);
+        hub.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/org/hedge-model/resolve/main/model.gguf".equals(path)) {
+                String range = exchange.getRequestHeaders().getFirst("Range");
+                if (range != null && range.startsWith("bytes=")) {
+                    String[] parts = range.substring("bytes=".length()).split("-");
+                    int start = Integer.parseInt(parts[0]);
+                    int end = Math.min(payloadSize - 1, Integer.parseInt(parts[1]));
+                    int len = end - start + 1;
+                    exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + payloadSize);
+                    exchange.sendResponseHeaders(206, len);
+                    try (var out = exchange.getResponseBody()) {
+                        if (start == payloadSize - chunkSize && lastChunkHits.incrementAndGet() == 1) {
+                            // Slow straggler: write a few bytes then stall so an idle worker hedges and wins.
+                            out.write(expected, start, 1024);
+                            out.flush();
+                            try {
+                                Thread.sleep(4000);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                            }
+                            out.write(expected, start + 1024, len - 1024);
+                        } else {
+                            out.write(expected, start, len);
+                        }
+                    } catch (java.io.IOException ignored) {
+                        // Expected when hedge wins and closes the losing stream.
+                    }
+                    return;
+                }
+            }
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        hub.start();
+
+        String prevConc = System.getProperty("kompile.hf.download.concurrency");
+        String prevChunk = System.getProperty("kompile.hf.download.chunkBytes");
+        String prevMin = System.getProperty("kompile.hf.download.parallelMinBytes");
+        String prevHedge = System.getProperty("kompile.hf.download.hedgeMinAgeMs");
+        String prevStall = System.getProperty("kompile.hf.download.stallTimeoutMs");
+        System.setProperty("kompile.hf.download.concurrency", "4");
+        System.setProperty("kompile.hf.download.chunkBytes", Integer.toString(chunkSize));
+        System.setProperty("kompile.hf.download.parallelMinBytes", "16384");
+        System.setProperty("kompile.hf.download.hedgeMinAgeMs", "150");
+        System.setProperty("kompile.hf.download.stallTimeoutMs", "10000");
+        try {
+            KompileModelManager manager = new KompileModelManager(tempDir);
+            manager.setHuggingFaceBaseUrlForTest("http://127.0.0.1:" + hub.getAddress().getPort());
+
+            List<KompileModelManager.DownloadProgress> events = new CopyOnWriteArrayList<>();
+            long t0 = System.nanoTime();
+            Path dir = manager.downloadPipelineModel("org/hedge-model", "main", null, null, events::add);
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+
+            assertArrayEquals(expected, Files.readAllBytes(dir.resolve("model.gguf")));
+            assertTrue(lastChunkHits.get() >= 2, "expected hedge request for slow tail chunk, got hits=" + lastChunkHits.get());
+            assertTrue(elapsedMs < 3000L, "hedging should beat 4000ms straggler, took " + elapsedMs + "ms");
+            KompileModelManager.DownloadProgress completed = events.stream()
+                    .filter(e -> "completed".equals(e.phase()))
+                    .findFirst().orElseThrow();
+            assertEquals(payloadSize, completed.bytesDownloaded());
+        } finally {
+            restoreProp("kompile.hf.download.concurrency", prevConc);
+            restoreProp("kompile.hf.download.chunkBytes", prevChunk);
+            restoreProp("kompile.hf.download.parallelMinBytes", prevMin);
+            restoreProp("kompile.hf.download.hedgeMinAgeMs", prevHedge);
+            restoreProp("kompile.hf.download.stallTimeoutMs", prevStall);
+            hub.stop(0);
+            serverPool.shutdownNow();
+        }
+    }
+
+    @Test
     void managedDownloaderOnlySendsAuthToHuggingFaceOriginHosts() throws Exception {
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://huggingface.co/foo")));
         assertTrue(ManagedModelArtifactDownloader.isHuggingFaceAuthHost(new URL("https://hf.co/foo")));
