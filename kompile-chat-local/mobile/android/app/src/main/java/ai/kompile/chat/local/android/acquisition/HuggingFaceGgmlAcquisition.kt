@@ -287,9 +287,19 @@ object HuggingFaceGgmlAcquisition {
                 "Hugging Face cardData.base_model chain exceeds $MAX_UPSTREAM_REPOSITORIES repositories."
             }
             val upstreamReference = HuggingFaceGgmlResolver.parse(upstreamRepository)
-            val upstreamDescription = repositoryDescription(
-                repositoryJson(HuggingFaceGgmlResolver.apiUri(upstreamReference))
-            )
+            val upstreamDescription = try {
+                repositoryDescription(
+                    repositoryJson(HuggingFaceGgmlResolver.apiUri(upstreamReference))
+                )
+            } catch (failure: Exception) {
+                if (missingRequired.isEmpty()) {
+                    // All required canonical assets (tokenizer.json, tokenizer_config.json,
+                    // config.json) are already resolved; do not fail the import if a further
+                    // ancestor probed only for optional companions is private, gated, or moved.
+                    break
+                }
+                throw failure
+            }
             snapshots += HuggingFaceGgmlResolver.RepositorySnapshot(
                 upstreamRepository,
                 upstreamDescription.revision,
@@ -823,9 +833,13 @@ object HuggingFaceGgmlAcquisition {
                                 "Hugging Face model file was not found."
                             )
                             HttpURLConnection.HTTP_UNAUTHORIZED,
-                            HttpURLConnection.HTTP_FORBIDDEN -> throw IllegalArgumentException(
-                                "Hugging Face model file is not public."
-                            )
+                            HttpURLConnection.HTTP_FORBIDDEN -> {
+                                val detail = formatHttpErrorDetail(connection)
+                                throw IllegalArgumentException(
+                                    "Hugging Face model file is not publicly accessible " +
+                                        "(HTTP $status for $current${detail?.let { ": $it" }.orEmpty()})."
+                                )
+                            }
                             429 -> throw IllegalStateException(
                                 "Hugging Face rate-limited the model download. Try again later."
                             )
@@ -1282,7 +1296,7 @@ object HuggingFaceGgmlAcquisition {
             host == "hf.co" ||
             host.endsWith(".hf.co")
         require(uri.scheme.equals("https", ignoreCase = true) &&
-            trustedHost && uri.port == -1 && uri.rawUserInfo == null &&
+            trustedHost && (uri.port == -1 || uri.port == 443) && uri.rawUserInfo == null &&
             uri.rawFragment == null) {
             "Model downloads and redirects are restricted to HTTPS Hugging Face hosts."
         }
@@ -1298,20 +1312,59 @@ object HuggingFaceGgmlAcquisition {
             ?.message
     }
 
-    private fun fetchRepositoryJson(initialUri: URI): String {
+    private fun fetchRepositoryJson(initialUri: URI): String =
+        fetchRepositoryJson(initialUri) { uri ->
+            uri.toURL().openConnection() as HttpURLConnection
+        }
+
+    internal fun fetchRepositoryJson(
+        initialUri: URI,
+        connectionFactory: (URI) -> HttpURLConnection
+    ): String {
+        val primaryUri = requireHuggingFaceApiUri(initialUri)
+        val fallbackUri = defaultBranchFallbackApiUri(primaryUri)
+        return try {
+            fetchRepositoryJsonOnce(primaryUri, connectionFactory)
+        } catch (primaryFailure: HttpAuthRejectedException) {
+            if (fallbackUri != null) {
+                try {
+                    return fetchRepositoryJsonOnce(fallbackUri, connectionFactory)
+                } catch (_: Throwable) {
+                    // Preserve the primary failure with its original status, URL, and headers.
+                }
+            }
+            throw IllegalArgumentException(primaryFailure.message, primaryFailure)
+        }
+    }
+
+    private class HttpAuthRejectedException(message: String) : IllegalArgumentException(message)
+
+    private fun defaultBranchFallbackApiUri(uri: URI): URI? {
+        val rawPath = uri.rawPath ?: return null
+        val suffix = "/revision/main"
+        if (!rawPath.endsWith(suffix)) return null
+        val basePath = rawPath.removeSuffix(suffix)
+        if (!basePath.startsWith("/api/models/")) return null
+        val query = uri.rawQuery?.takeIf(String::isNotEmpty)?.let { "?$it" }.orEmpty()
+        return runCatching {
+            requireHuggingFaceApiUri(URI.create("https://${uri.host}$basePath$query"))
+        }.getOrNull()
+    }
+
+    private fun fetchRepositoryJsonOnce(
+        initialUri: URI,
+        connectionFactory: (URI) -> HttpURLConnection
+    ): String {
         var current = requireHuggingFaceApiUri(initialUri)
         for (redirect in 0..MAX_REDIRECTS) {
-            val connection = current.toURL().openConnection() as HttpURLConnection
+            val connection = connectionFactory(current)
             try {
                 connection.requestMethod = "GET"
                 connection.connectTimeout = CONNECT_TIMEOUT_MS
                 connection.readTimeout = READ_TIMEOUT_MS
                 connection.instanceFollowRedirects = false
                 connection.setRequestProperty("Accept", "application/json")
-                connection.setRequestProperty(
-                    "User-Agent",
-                    "Kompile-Chat-Local/HuggingFace-GGML-Resolver"
-                )
+                connection.setRequestProperty("User-Agent", "kompile-chat-local/1.0")
                 val status = connection.responseCode
                 if (status in redirectCodes) {
                     val location = connection.getHeaderField("Location")
@@ -1324,18 +1377,37 @@ object HuggingFaceGgmlAcquisition {
                 when (status) {
                     HttpURLConnection.HTTP_OK -> Unit
                     HttpURLConnection.HTTP_NOT_FOUND -> throw IllegalArgumentException(
-                        "Hugging Face repository or revision was not found."
+                        "Hugging Face repository or revision was not found (HTTP 404 for $current)."
                     )
-                    HttpURLConnection.HTTP_UNAUTHORIZED,
-                    HttpURLConnection.HTTP_FORBIDDEN -> throw IllegalArgumentException(
-                        "Hugging Face repository is not public. This APK does not collect access tokens."
-                    )
+                    HttpURLConnection.HTTP_UNAUTHORIZED -> {
+                        val detail = formatHttpErrorDetail(connection)
+                        throw HttpAuthRejectedException(
+                            "Hugging Face repository discovery rejected with HTTP 401 for $current" +
+                                (detail?.let { " ($it)" }.orEmpty()) +
+                                ". Verify the repository exists and is public " +
+                                "(Hugging Face returns 401 for private or unknown repositories; " +
+                                "this APK does not collect access tokens)."
+                        )
+                    }
+                    HttpURLConnection.HTTP_FORBIDDEN -> {
+                        val detail = formatHttpErrorDetail(connection)
+                        throw HttpAuthRejectedException(
+                            "Hugging Face repository discovery denied with HTTP 403 for $current" +
+                                (detail?.let { " ($it)" }.orEmpty()) +
+                                ". The repository may be gated/private or blocked by network/WAF policy " +
+                                "(this APK does not collect access tokens)."
+                        )
+                    }
                     429 -> throw IllegalStateException(
-                        "Hugging Face rate-limited repository discovery. Try again later."
+                        "Hugging Face rate-limited repository discovery (HTTP 429 for $current). Try again later."
                     )
-                    else -> throw IllegalStateException(
-                        "Hugging Face repository discovery failed with HTTP $status."
-                    )
+                    else -> {
+                        val detail = formatHttpErrorDetail(connection)
+                        throw IllegalStateException(
+                            "Hugging Face repository discovery failed with HTTP $status for $current" +
+                                (detail?.let { " ($it)" }.orEmpty()) + "."
+                        )
+                    }
                 }
                 val length = connection.contentLengthLong
                 require(length < 0L || length <= MAX_RESPONSE_CHARS.toLong()) {
@@ -1350,6 +1422,37 @@ object HuggingFaceGgmlAcquisition {
             }
         }
         throw IllegalStateException("Hugging Face repository discovery redirected too many times.")
+    }
+
+    private fun formatHttpErrorDetail(connection: HttpURLConnection): String? {
+        val parts = mutableListOf<String>()
+        connection.getHeaderField("X-Error-Code")?.trim()?.takeIf(String::isNotEmpty)?.let {
+            parts += "code=$it"
+        }
+        connection.getHeaderField("X-Error-Message")?.trim()?.takeIf(String::isNotEmpty)?.let {
+            parts += it.take(180)
+        }
+        connection.getHeaderField("cf-mitigated")?.trim()?.takeIf(String::isNotEmpty)?.let {
+            parts += "cf-mitigated=$it"
+        }
+        val bodySnippet = runCatching {
+            connection.errorStream?.use { stream ->
+                val raw = ByteArray(512)
+                val read = stream.read(raw)
+                if (read > 0) {
+                    String(raw, 0, read, StandardCharsets.UTF_8)
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                        .take(200)
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+        if (!bodySnippet.isNullOrEmpty() && parts.none { bodySnippet.contains(it, ignoreCase = true) }) {
+            parts += bodySnippet
+        }
+        return parts.takeIf(List<String>::isNotEmpty)?.joinToString("; ")
     }
 
     private fun readBounded(reader: InputStreamReader): String {
@@ -1372,7 +1475,7 @@ object HuggingFaceGgmlAcquisition {
         require(
             uri.scheme.equals("https", ignoreCase = true) &&
                 host in supportedHosts &&
-                uri.port == -1 &&
+                (uri.port == -1 || uri.port == 443) &&
                 uri.rawUserInfo == null &&
                 uri.rawFragment == null &&
                 uri.path.startsWith("/api/models/")

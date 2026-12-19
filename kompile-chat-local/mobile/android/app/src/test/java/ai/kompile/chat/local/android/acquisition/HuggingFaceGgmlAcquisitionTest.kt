@@ -1303,6 +1303,123 @@ class HuggingFaceGgmlAcquisitionTest {
     }
 
     @Test
+    fun optionalUpstreamBaseModelFailureDoesNotAbortCompleteRepository() {
+        val configurationSha = "cccccccccccccccccccccccccccccccccccccccc"
+        val discovery = HuggingFaceGgmlAcquisition.discover("unsloth/Qwen3.5-0.8B-GGUF") { uri ->
+            when (uri.path) {
+                "/api/models/unsloth/Qwen3.5-0.8B-GGUF/revision/main" -> """{
+                  "sha":"$sha",
+                  "cardData":{"base_model":["Qwen/Qwen3.5-0.8B"]},
+                  "siblings":[
+                    {"rfilename":"Qwen3.5-0.8B-Q4_K_M.gguf","lfs":{"size":1234,"sha256":"$contentSha"}}
+                  ]
+                }"""
+                "/api/models/Qwen/Qwen3.5-0.8B/revision/main" -> """{
+                  "sha":"$configurationSha",
+                  "cardData":{"base_model":["Qwen/Private-Upstream-Base"]},
+                  "siblings":[
+                    {"rfilename":"tokenizer.json","size":100},
+                    {"rfilename":"tokenizer_config.json","size":20},
+                    {"rfilename":"config.json","size":42}
+                  ]
+                }"""
+                "/api/models/Qwen/Private-Upstream-Base/revision/main" ->
+                    throw IllegalArgumentException("HTTP 401 for upstream")
+                else -> error("Unexpected Hugging Face API request: $uri")
+            }
+        }
+
+        val configuration = HuggingFaceGgmlAcquisition.resolveRepositoryConfiguration(discovery)
+        assertEquals("unsloth/Qwen3.5-0.8B-GGUF", configuration.repository)
+        assertEquals(listOf("tokenizer.json", "tokenizer_config.json", "config.json"), configuration.assetNames)
+    }
+
+    @Test
+    fun fetchRepositoryJsonRetriesDefaultBranchEndpointWhenRevisionMainReturns401Or403() {
+        val requested = mutableListOf<String>()
+        val payload = """{"sha":"$sha","siblings":[]}"""
+        val body = HuggingFaceGgmlAcquisition.fetchRepositoryJson(
+            URI.create("https://huggingface.co/api/models/unsloth/Qwen3.5-0.8B-GGUF/revision/main?blobs=true")
+        ) { uri ->
+            requested += uri.toASCIIString()
+            if (uri.path.endsWith("/revision/main")) {
+                FakeConnection(
+                    uri,
+                    403,
+                    "blocked".toByteArray(),
+                    7,
+                    mapOf("cf-mitigated" to "challenge")
+                )
+            } else {
+                FakeConnection(uri, 200, payload.toByteArray(), payload.length.toLong())
+            }
+        }
+
+        assertEquals(payload, body)
+        assertEquals(
+            listOf(
+                "https://huggingface.co/api/models/unsloth/Qwen3.5-0.8B-GGUF/revision/main?blobs=true",
+                "https://huggingface.co/api/models/unsloth/Qwen3.5-0.8B-GGUF?blobs=true"
+            ),
+            requested
+        )
+    }
+
+    @Test
+    fun fetchRepositoryJsonReportsHttpStatusUrlAndHeadersOn401And403() {
+        val uri = URI.create("https://huggingface.co/api/models/acme/private/revision/v1?blobs=true")
+        val err401 = assertThrows(IllegalArgumentException::class.java) {
+            HuggingFaceGgmlAcquisition.fetchRepositoryJson(uri) {
+                FakeConnection(
+                    it,
+                    401,
+                    """{"error":"Invalid username or password."}""".toByteArray(),
+                    39,
+                    mapOf("X-Error-Code" to "GatedRepo", "X-Error-Message" to "Access restricted")
+                )
+            }
+        }
+        assertTrue(err401.message.orEmpty().contains("HTTP 401"))
+        assertTrue(err401.message.orEmpty().contains("acme/private"))
+        assertTrue(err401.message.orEmpty().contains("code=GatedRepo"))
+
+        val err403 = assertThrows(IllegalArgumentException::class.java) {
+            HuggingFaceGgmlAcquisition.fetchRepositoryJson(uri) {
+                FakeConnection(
+                    it,
+                    403,
+                    "Access denied by WAF".toByteArray(),
+                    20,
+                    mapOf("cf-mitigated" to "challenge")
+                )
+            }
+        }
+        assertTrue(err403.message.orEmpty().contains("HTTP 403"))
+        assertTrue(err403.message.orEmpty().contains("cf-mitigated=challenge"))
+    }
+
+    @Test
+    fun fetchRepositoryJsonFollowsDefaultHttpsPort443Redirect() {
+        val payload = """{"sha":"$sha","siblings":[]}"""
+        val body = HuggingFaceGgmlAcquisition.fetchRepositoryJson(
+            URI.create("https://www.huggingface.co/api/models/unsloth/Qwen3.5-0.8B-GGUF/revision/main?blobs=true")
+        ) { uri ->
+            if (uri.host == "www.huggingface.co") {
+                FakeConnection(
+                    uri,
+                    302,
+                    ByteArray(0),
+                    0,
+                    mapOf("Location" to "https://huggingface.co:443/api/models/unsloth/Qwen3.5-0.8B-GGUF/revision/main?blobs=true")
+                )
+            } else {
+                FakeConnection(uri, 200, payload.toByteArray(), payload.length.toLong())
+            }
+        }
+        assertEquals(payload, body)
+    }
+
+    @Test
     fun ggufImporterAcceptsEveryDl4jGgufAndLegacyGgmlMagic() {
         listOf("GGUF", "ggml", "ggmf", "ggjt", "lmgg", "fmgg", "tjgg").forEach { magic ->
             assertTrue(
@@ -1437,6 +1554,7 @@ class HuggingFaceGgmlAcquisitionTest {
         override fun usingProxy(): Boolean = false
         override fun getResponseCode(): Int = status
         override fun getInputStream(): InputStream = suppliedInput ?: ByteArrayInputStream(body)
+        override fun getErrorStream(): InputStream? = if (status >= 400) ByteArrayInputStream(body) else null
         override fun getContentLengthLong(): Long = declaredLength
         override fun getHeaderField(name: String?): String? = headers[name]
         override fun setRequestProperty(key: String, value: String) {
