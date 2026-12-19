@@ -43,6 +43,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -220,6 +222,33 @@ public class AudioGenerationStepRunner implements PipelineStepRunner {
                     .configurationVersion(MediaStepSupport.stringParam(params, "configurationVersion", "v1"));
             if (configuredMaxPhonemesPerChunk > 0) {
                 builder.maxPhonemesPerChunk(configuredMaxPhonemesPerChunk);
+            }
+            List<Integer> configuredBuckets = extractIntListParam(params, "inputLengthBuckets", "input_length_buckets");
+            long configuredBucketLen = optionalLongParam(params, "inputBucketLength");
+            if (configuredBucketLen <= 0) {
+                configuredBucketLen = optionalLongParam(params, "input_bucket_length");
+            }
+            if (configuredBucketLen <= 0) {
+                configuredBucketLen = optionalLongParam(params, "padToBucketLength");
+            }
+            if (configuredBucketLen <= 0) {
+                configuredBucketLen = optionalLongParam(params, "pad_to_bucket_length");
+            }
+            boolean explicitDisableBuckets = Boolean.FALSE.equals(params.get("inputLengthBuckets"))
+                    || Boolean.FALSE.equals(params.get("input_length_buckets"))
+                    || "off".equalsIgnoreCase(String.valueOf(params.get("inputLengthBuckets")))
+                    || "none".equalsIgnoreCase(String.valueOf(params.get("inputLengthBuckets")))
+                    || (params.containsKey("inputLengthBuckets") && configuredBuckets != null && configuredBuckets.isEmpty())
+                    || (params.containsKey("input_length_buckets") && configuredBuckets != null && configuredBuckets.isEmpty());
+            if (configuredBuckets != null && !configuredBuckets.isEmpty()) {
+                builder.inputLengthBuckets(configuredBuckets);
+            } else if (configuredBucketLen > 0) {
+                builder.padToBucketLength((int) configuredBucketLen);
+            } else if (!explicitDisableBuckets) {
+                // Default single fixed Piper VITS bucket (256) covers ~99% of novel sentences
+                // with 1 cached plan in RAM and 0 plan switches while preserving exact audio
+                // via unpadded input_lengths (sentences > 256 fall back to exact length).
+                builder.padToBucketLength(256);
             }
             if (configuredInterChunkPauseSeconds != null) {
                 builder.interChunkPauseSeconds(configuredInterChunkPauseSeconds);
@@ -797,6 +826,67 @@ public class AudioGenerationStepRunner implements PipelineStepRunner {
         }
         String s = String.valueOf(val).trim();
         return s.isEmpty() ? 0L : Long.parseLong(s);
+    }
+
+    private static List<Integer> extractIntListParam(Map<String, Object> params, String... keys) {
+        if (params == null) {
+            return null;
+        }
+        for (String key : keys) {
+            if (!params.containsKey(key) || params.get(key) == null) {
+                continue;
+            }
+            Object raw = params.get(key);
+            List<Integer> parsed = new ArrayList<>();
+            if (raw instanceof Collection<?> col) {
+                for (Object item : col) {
+                    if (item instanceof Number n && n.intValue() > 0) {
+                        parsed.add(n.intValue());
+                    } else if (item != null) {
+                        String s = String.valueOf(item).trim();
+                        if (!s.isEmpty()) {
+                            int v = Integer.parseInt(s);
+                            if (v > 0) {
+                                parsed.add(v);
+                            }
+                        }
+                    }
+                }
+                return parsed;
+            }
+            if (raw instanceof int[] arr) {
+                for (int v : arr) {
+                    if (v > 0) {
+                        parsed.add(v);
+                    }
+                }
+                return parsed;
+            }
+            if (raw instanceof Number n) {
+                if (n.intValue() > 0) {
+                    parsed.add(n.intValue());
+                }
+                return parsed;
+            }
+            String s = String.valueOf(raw).trim();
+            if (s.isEmpty() || "off".equalsIgnoreCase(s) || "none".equalsIgnoreCase(s) || "false".equalsIgnoreCase(s)) {
+                return Collections.emptyList();
+            }
+            if (s.startsWith("[") && s.endsWith("]")) {
+                s = s.substring(1, s.length() - 1);
+            }
+            for (String part : s.split(",")) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) {
+                    int v = Integer.parseInt(trimmed);
+                    if (v > 0) {
+                        parsed.add(v);
+                    }
+                }
+            }
+            return parsed;
+        }
+        return null;
     }
 
     private static float[] pcm16LeToFloat(byte[] pcmBytes) {

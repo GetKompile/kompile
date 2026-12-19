@@ -78,6 +78,7 @@ public final class PiperAudioSynthesisBackend implements AudioSynthesisBackend {
         if (config.getMaxOutputSamples() > 0L) {
             builder.maxOutputSamples(config.getMaxOutputSamples());
         }
+        builder.padToBucketLength(256);
         return builder.build();
     }
 }

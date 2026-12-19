@@ -17,6 +17,24 @@
         <!-- Allow companion builds (such as local-runtime) that already shade this module
              into kompile-local-runtime.jar to skip building a duplicate 1.5+ GB -exec.jar. -->
         <shade.skip>false</shade.skip>
+        <!-- Overridden by target-platform profiles (e.g. lean-linux-arm64) to strip non-target
+             OS/architecture native binaries from the shaded -exec.jar. -->
+        <shade.exclude.platform.1>META-INF/nonexistent-placeholder-1</shade.exclude.platform.1>
+        <shade.exclude.platform.2>META-INF/nonexistent-placeholder-2</shade.exclude.platform.2>
+        <shade.exclude.platform.3>META-INF/nonexistent-placeholder-3</shade.exclude.platform.3>
+        <shade.exclude.platform.4>META-INF/nonexistent-placeholder-4</shade.exclude.platform.4>
+        <shade.exclude.platform.5>META-INF/nonexistent-placeholder-5</shade.exclude.platform.5>
+        <shade.exclude.platform.6>META-INF/nonexistent-placeholder-6</shade.exclude.platform.6>
+        <shade.exclude.platform.7>META-INF/nonexistent-placeholder-7</shade.exclude.platform.7>
+        <shade.exclude.platform.8>META-INF/nonexistent-placeholder-8</shade.exclude.platform.8>
+        <shade.exclude.platform.9>META-INF/nonexistent-placeholder-9</shade.exclude.platform.9>
+        <shade.exclude.platform.10>META-INF/nonexistent-placeholder-10</shade.exclude.platform.10>
+        <shade.exclude.platform.11>META-INF/nonexistent-placeholder-11</shade.exclude.platform.11>
+        <shade.exclude.platform.12>META-INF/nonexistent-placeholder-12</shade.exclude.platform.12>
+        <shade.exclude.platform.13>META-INF/nonexistent-placeholder-13</shade.exclude.platform.13>
+        <shade.exclude.platform.14>META-INF/nonexistent-placeholder-14</shade.exclude.platform.14>
+        <shade.exclude.platform.15>META-INF/nonexistent-placeholder-15</shade.exclude.platform.15>
+        <shade.exclude.platform.16>META-INF/nonexistent-placeholder-16</shade.exclude.platform.16>
     </properties>
 
     <dependencies>
@@ -182,6 +200,22 @@
                                         <exclude>META-INF/*.SF</exclude>
                                         <exclude>META-INF/*.DSA</exclude>
                                         <exclude>META-INF/*.RSA</exclude>
+                                        <exclude>${shade.exclude.platform.1}</exclude>
+                                        <exclude>${shade.exclude.platform.2}</exclude>
+                                        <exclude>${shade.exclude.platform.3}</exclude>
+                                        <exclude>${shade.exclude.platform.4}</exclude>
+                                        <exclude>${shade.exclude.platform.5}</exclude>
+                                        <exclude>${shade.exclude.platform.6}</exclude>
+                                        <exclude>${shade.exclude.platform.7}</exclude>
+                                        <exclude>${shade.exclude.platform.8}</exclude>
+                                        <exclude>${shade.exclude.platform.9}</exclude>
+                                        <exclude>${shade.exclude.platform.10}</exclude>
+                                        <exclude>${shade.exclude.platform.11}</exclude>
+                                        <exclude>${shade.exclude.platform.12}</exclude>
+                                        <exclude>${shade.exclude.platform.13}</exclude>
+                                        <exclude>${shade.exclude.platform.14}</exclude>
+                                        <exclude>${shade.exclude.platform.15}</exclude>
+                                        <exclude>${shade.exclude.platform.16}</exclude>
                                     </excludes>
                                 </filter>
                             </filters>
@@ -233,6 +267,35 @@
                     <classifier>${javacpp.platform}</classifier>
                 </dependency>
             </dependencies>
+        </profile>
+        <!-- Strip non-target OS/arch native payloads (Windows DLLs, macOS dylibs, Intel MKL,
+             x86_64/ppc64le/armhf/android/ios JNI libs) when cross-building for linux-arm64. -->
+        <profile>
+            <id>lean-linux-arm64</id>
+            <activation>
+                <property>
+                    <name>javacpp.platform</name>
+                    <value>linux-arm64</value>
+                </property>
+            </activation>
+            <properties>
+                <shade.exclude.platform.1>**/windows-*/**</shade.exclude.platform.1>
+                <shade.exclude.platform.2>**/Windows/**</shade.exclude.platform.2>
+                <shade.exclude.platform.3>**/*.dll</shade.exclude.platform.3>
+                <shade.exclude.platform.4>**/macosx-*/**</shade.exclude.platform.4>
+                <shade.exclude.platform.5>**/Mac/**</shade.exclude.platform.5>
+                <shade.exclude.platform.6>**/*.dylib</shade.exclude.platform.6>
+                <shade.exclude.platform.7>**/linux-x86*/**</shade.exclude.platform.7>
+                <shade.exclude.platform.8>**/linux-ppc*/**</shade.exclude.platform.8>
+                <shade.exclude.platform.9>**/linux-armhf/**</shade.exclude.platform.9>
+                <shade.exclude.platform.10>**/android-*/**</shade.exclude.platform.10>
+                <shade.exclude.platform.11>**/ios-*/**</shade.exclude.platform.11>
+                <shade.exclude.platform.12>**/Linux/x86*/**</shade.exclude.platform.12>
+                <shade.exclude.platform.13>**/Linux/arm/**</shade.exclude.platform.13>
+                <shade.exclude.platform.14>**/Linux/armv*/**</shade.exclude.platform.14>
+                <shade.exclude.platform.15>**/x86_64-*/**</shade.exclude.platform.15>
+                <shade.exclude.platform.16>org/bytedeco/mkl/**</shade.exclude.platform.16>
+            </properties>
         </profile>
         <profile>
             <id>native</id>
