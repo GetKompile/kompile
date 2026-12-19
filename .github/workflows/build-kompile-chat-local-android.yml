@@ -437,7 +437,6 @@ jobs:
 
       - name: Ensure Android NDK ${{ env.ANDROID_NDK_REVISION }} for JNI bridge compilation
         id: ndk
-        if: needs.mobile-harness-aot.result == 'success' || needs.graph-reasoning-aot.result == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -657,6 +656,115 @@ jobs:
           echo "artifact_mode=${ARTIFACT_MODE}" >> "$GITHUB_OUTPUT"
           echo "aar_kind=${AAR_KIND}" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve SDX Android AOT SDK (libsdx_llm.so + CPU importer) & compile libjnisdx_llm.so
+        id: sdx_aot
+        shell: bash
+        env:
+          AAR_KIND: ${{ steps.sdx.outputs.aar_kind }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk_dir }}
+          EXISTING_JNI_DIR: ${{ steps.jni.outputs.jni_dir }}
+        run: |
+          set -euo pipefail
+          STAGE_ROOT="${EXISTING_JNI_DIR:-${RUNNER_TEMP}/jniLibs}"
+          ABI_DIR="${STAGE_ROOT}/arm64-v8a"
+          OUT_DIR="${RUNNER_TEMP}/sdx-aot-sdk"
+          mkdir -p "${ABI_DIR}" "${OUT_DIR}"
+
+          SDK_ZIP=""
+          if mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+            -Dartifact="org.eclipse.deeplearning4j:sdx-aot:1.0.0-SNAPSHOT:zip:android-arm64" \
+            -DoutputDirectory="${OUT_DIR}" \
+            -Dmdep.stripVersion=true \
+            -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}"; then
+            SDK_ZIP="$(find "${OUT_DIR}" -maxdepth 1 -name '*.zip' | head -n 1 || true)"
+          fi
+
+          if [[ -z "${SDK_ZIP}" || ! -s "${SDK_ZIP}" ]]; then
+            if [[ "${AAR_KIND}" == "release-provider" ]]; then
+              echo "ERROR: Required SDX Android AOT SDK (org.eclipse.deeplearning4j:sdx-aot:1.0.0-SNAPSHOT:zip:android-arm64) was not found in ${DL4J_MAVEN_REPOSITORY_URL}" >&2
+              exit 1
+            fi
+            echo "::notice::SDX Android AOT SDK not available for ci-compile-only build; continuing without libsdx_llm.so."
+            echo "sdx_aot_sha256=" >> "$GITHUB_OUTPUT"
+            echo "jni_dir=${STAGE_ROOT}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SDK_SHA="$(sha256sum "${SDK_ZIP}" | awk '{print $1}')"
+          EXTRACT_DIR="${OUT_DIR}/extracted"
+          mkdir -p "${EXTRACT_DIR}"
+          unzip -oq "${SDK_ZIP}" -d "${EXTRACT_DIR}"
+
+          test -s "${EXTRACT_DIR}/include/sdx_llm_c.h"
+          test -s "${EXTRACT_DIR}/jni/arm64-v8a/libsdx_llm.so"
+          test -s "${EXTRACT_DIR}/metadata/cmake-owned-native-libraries.txt"
+
+          # Stage every audited library from the SDX AOT SDK except provider-owned tokenizers
+          # (matches build-offline-accelerators.sh: the provider AAR owns the tokenizer Java/JNI pair).
+          while IFS= read -r lib_name; do
+            [[ -n "${lib_name}" ]] || continue
+            case "${lib_name}" in
+              libjnitokenizers.so|libtokenizers_ffi.so|libtokenizers_wrapper.so)
+                continue
+                ;;
+            esac
+            src_lib="${EXTRACT_DIR}/jni/arm64-v8a/${lib_name}"
+            test -s "${src_lib}"
+            cp -f "${src_lib}" "${ABI_DIR}/${lib_name}"
+          done < "${EXTRACT_DIR}/metadata/cmake-owned-native-libraries.txt"
+
+          test -s "${ABI_DIR}/libsdx_llm.so"
+
+          # Compile Kompile-owned ART JNI bridge (libjnisdx_llm.so) against sdx_llm_c.h + libsdx_llm.so
+          # using the exact flags and symbol audit from tools/build-offline-accelerators.sh.
+          TOOLCHAIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANGXX="${TOOLCHAIN}/aarch64-linux-android28-clang++"
+          LLVM_NM="${TOOLCHAIN}/llvm-nm"
+          LLVM_READELF="${TOOLCHAIN}/llvm-readelf"
+          BRIDGE_SRC="kompile-chat-local/mobile/android/app/src/main/cpp/sdx_llm_android_jni.cpp"
+          BRIDGE_JAVA="kompile-chat-local/mobile/android/app/src/main/java/ai/kompile/chat/local/android/model/SdxAndroidLlmNative.java"
+          BRIDGE_OUT="${ABI_DIR}/libjnisdx_llm.so"
+          test -s "${BRIDGE_SRC}"
+          test -s "${BRIDGE_JAVA}"
+
+          "${CLANGXX}" \
+            -shared -fPIC -O2 -std=c++17 -DANDROID \
+            -Wl,--no-undefined -Wl,--build-id=sha1 \
+            -Wl,-z,relro,-z,now -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
+            -Wl,-soname,libjnisdx_llm.so \
+            -I"${EXTRACT_DIR}/include" "${BRIDGE_SRC}" "${ABI_DIR}/libsdx_llm.so" \
+            -o "${BRIDGE_OUT}" -llog -ldl -lm
+          test -s "${BRIDGE_OUT}"
+
+          SYMBOLS_FILE="${OUT_DIR}/libjnisdx_llm.dynamic-symbols"
+          "${LLVM_NM}" -D --defined-only "${BRIDGE_OUT}" > "${SYMBOLS_FILE}"
+          NATIVE_COUNT=0
+          while IFS= read -r java_line; do
+            if [[ "${java_line}" =~ public[[:space:]]+static[[:space:]]+native[[:space:]]+[^[:space:]]+[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)\( ]]; then
+              binding="${BASH_REMATCH[1]}"
+              NATIVE_COUNT=$((NATIVE_COUNT + 1))
+              grep -Fq "Java_ai_kompile_chat_local_android_model_SdxAndroidLlmNative_${binding}" "${SYMBOLS_FILE}" || {
+                echo "ERROR: libjnisdx_llm.so omitted JNI binding: ${binding}" >&2
+                exit 1
+              }
+            fi
+          done < "${BRIDGE_JAVA}"
+          test "${NATIVE_COUNT}" -gt 0
+          if "${LLVM_READELF}" -d "${BRIDGE_OUT}" | grep -q 'Shared library: \[libjnijavacpp[.]so\]'; then
+            echo "ERROR: libjnisdx_llm.so must not depend on libjnijavacpp.so" >&2
+            exit 1
+          fi
+
+          if "${LLVM_READELF}" -d "${ABI_DIR}"/*.so 2>/dev/null | grep -Fq 'libc++_shared.so'; then
+            cp -f "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+              "${ABI_DIR}/libc++_shared.so"
+          fi
+
+          echo "Staged complete arm64-v8a JNI libraries (including libsdx_llm.so + libjnisdx_llm.so):"
+          ls -lh "${ABI_DIR}"
+          echo "sdx_aot_sha256=${SDK_SHA}" >> "$GITHUB_OUTPUT"
+          echo "jni_dir=${STAGE_ROOT}" >> "$GITHUB_OUTPUT"
+
       - name: Run unit tests and assemble Android APK (${{ matrix.flavor }})
         id: gradle
         working-directory: kompile-chat-local/mobile/android
@@ -667,9 +775,10 @@ jobs:
           BUILD_TYPE: ${{ needs.plan.outputs.build_type }}
           AAR_PATH: ${{ steps.sdx.outputs.aar_path }}
           AAR_SHA: ${{ steps.sdx.outputs.aar_sha256 }}
+          SDX_AOT_SHA: ${{ steps.sdx_aot.outputs.sdx_aot_sha256 }}
           ARTIFACT_MODE: ${{ steps.sdx.outputs.artifact_mode }}
           AAR_KIND: ${{ steps.sdx.outputs.aar_kind }}
-          JNI_DIR: ${{ steps.jni.outputs.jni_dir }}
+          JNI_DIR: ${{ steps.sdx_aot.outputs.jni_dir || steps.jni.outputs.jni_dir }}
           APK_BUILD_ID: ${{ github.run_number }}-${{ github.sha }}
         run: |
           set -euo pipefail
@@ -714,7 +823,7 @@ jobs:
             GRADLE_ARGS+=(
               "-PsdxTensorG3SourceSha256=${AAR_SHA}"
               "-PsdxTensorG3ProvenanceSha256=${AAR_SHA}"
-              "-PsdxAotSdkProvenanceSha256=${AAR_SHA}"
+              "-PsdxAotSdkProvenanceSha256=${SDX_AOT_SHA:-${AAR_SHA}}"
             )
           fi
           if [[ -n "${JNI_DIR}" ]]; then
@@ -741,6 +850,13 @@ jobs:
           fi
           if [[ "${AAR_KIND}" == "release-provider" ]]; then
             REQUIRED_PROVIDER_SOS=(
+              "libsdx_llm.so"
+              "libjnisdx_llm.so"
+              "libnd4jcpu.so"
+              "libjnind4jcpu.so"
+              "libopenblas.so"
+              "libjnijavacpp.so"
+              "libomp.so"
               "libjnisdx.so"
               "libjnitokenizers.so"
               "libtokenizers_wrapper.so"
