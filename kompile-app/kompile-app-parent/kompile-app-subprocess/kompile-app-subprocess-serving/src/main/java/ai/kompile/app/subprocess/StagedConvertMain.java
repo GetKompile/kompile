@@ -229,8 +229,11 @@ public final class StagedConvertMain {
      *  modelopt_fp8_linear for per-channel/per-tensor FP8 projections instead of
      *  materializing 13x FP32 dequantized weights in the graph. v5: quantizes dense
      *  BF16 MTP projections to NVFP4 on NVFP4 checkpoints and records sidecar
-     *  safetensors shard fingerprints (e.g. model_mtp.safetensors) in stage.json. */
-    static final String STAGE_FORMAT_VERSION = "5";
+     *  safetensors shard fingerprints (e.g. model_mtp.safetensors) in stage.json.
+     *  v6: LLaMAArchitecture emits fused rms_norm / skip_rms_norm / swish_mul
+     *  directly so runtime-quantized packed graphs (which bypass GraphOptimizer)
+     *  avoid 8-op decomposed RMSNorm and 2-op SwiGLU chains (~44% fewer ops). */
+    static final String STAGE_FORMAT_VERSION = "6";
 
     private static void writeStageReport(
             Path input, Path output, String format, String weightDtype, long startMs,
