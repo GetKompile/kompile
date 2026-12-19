@@ -808,6 +808,8 @@ jobs:
           esac
 
           BUILD_CAP="$(echo "${BUILD_TYPE}" | awk '{print toupper(substr($0,1,1)) tolower(substr($0,2))}')"
+          APK_VERSION_CODE="$(date -u +%s)"
+          echo "Assembling ${FLAVOR} ${BUILD_TYPE} APK with versionCode=${APK_VERSION_CODE}, buildId=${APK_BUILD_ID}"
 
           GRADLE_ARGS=(
             --no-daemon
@@ -815,6 +817,7 @@ jobs:
             "${AAR_PROP}"
             "-PsdxArtifactMode=${ARTIFACT_MODE}"
             "-PapkBuildId=${APK_BUILD_ID}"
+            "-PapkVersionCode=${APK_VERSION_CODE}"
           )
           if [[ "${AAR_KIND}" == "ci-compile-only" ]]; then
             GRADLE_ARGS+=("-PsdxRefreshSharedLayers=false")
@@ -877,12 +880,8 @@ jobs:
           grep '^lib/arm64-v8a/' <<< "${APK_ENTRIES}" || true
           echo "apk_file=kompile-chat-local/mobile/android/${APK_FILE}" >> "$GITHUB_OUTPUT"
 
-      - name: Sign release APK (when signing secrets are configured)
-        if: >-
-          needs.plan.outputs.build_type == 'release' &&
-          env.HAS_KEYSTORE == 'true'
+      - name: Sign APK with persistent keystore (when signing secrets are configured)
         env:
-          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -891,17 +890,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          KEYSTORE="${RUNNER_TEMP}/android-release.keystore"
+          if [[ -z "${ANDROID_KEYSTORE_BASE64:-}" ]]; then
+            echo "::notice::ANDROID_KEYSTORE_BASE64 secret not configured; keeping ephemeral Gradle debug signature."
+            exit 0
+          fi
+          KEYSTORE="${RUNNER_TEMP}/android-signing.keystore"
+          trap 'rm -f "${KEYSTORE}"' EXIT
           echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE}"
           APKSIGNER="$(find "${ANDROID_SDK_ROOT}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          test -x "${APKSIGNER}"
           "${APKSIGNER}" sign \
             --ks "${KEYSTORE}" \
             --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
             --ks-key-alias "${ANDROID_KEY_ALIAS}" \
             --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
             "${APK_FILE}"
-          "${APKSIGNER}" verify --verbose "${APK_FILE}"
-          rm -f "${KEYSTORE}"
+          "${APKSIGNER}" verify --verbose --print-certs "${APK_FILE}"
 
       - name: Stage APK and SHA-256 checksum
         id: stage
