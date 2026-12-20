@@ -19,8 +19,6 @@ import org.graalvm.nativeimage.hosted.Feature;
 import org.graalvm.nativeimage.hosted.RuntimeReflection;
 
 import java.io.File;
-import java.lang.annotation.Annotation;
-import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -51,8 +49,6 @@ import java.util.zip.ZipFile;
 public class KompileJacksonReflectionFeature implements Feature {
 
     private static final String KOMPILE_PREFIX = "ai/kompile/";
-    private static final String JACKSON_ANNOTATION_PREFIX = "com.fasterxml.jackson.";
-    private static final String PICOCLI_COMMAND_ANNOTATION = "picocli.CommandLine$Command";
 
     @Override
     public String getDescription() {
@@ -82,7 +78,7 @@ public class KompileJacksonReflectionFeature implements Feature {
                 Constructor<?>[] constructors = clazz.getDeclaredConstructors();
                 Method[] methods = clazz.getDeclaredMethods();
                 Field[] fields = clazz.getDeclaredFields();
-                if (!isFullyResolvable(clazz, constructors, methods, fields)) {
+                if (!KompileReflectionFilter.isFullyResolvable(clazz, constructors, methods, fields)) {
                     skipped++;
                     continue;
                 }
@@ -104,97 +100,19 @@ public class KompileJacksonReflectionFeature implements Feature {
     }
 
     /**
-     * Verifies that a class's superclass, interfaces, record components, fields, constructors,
-     * and methods all resolve on the current image classpath before handing the type to
-     * {@link RuntimeReflection}. Slim distributions (such as {@code kompile-cli-harness})
-     * deliberately exclude optional graph/ND4J/serving jars; registering a type whose record
-     * components or signatures reference an excluded class causes {@code SVMHost.checkType} to
-     * abort analysis with {@code NoClassDefFoundError}.
-     */
-    private static boolean isFullyResolvable(
-            Class<?> clazz,
-            Constructor<?>[] constructors,
-            Method[] methods,
-            Field[] fields) {
-        try {
-            for (Class<?> cur = clazz; cur != null; cur = cur.getSuperclass()) {
-                cur.getInterfaces();
-            }
-            if (clazz.isRecord()) {
-                clazz.getRecordComponents();
-            }
-            for (Field field : fields) {
-                field.getType();
-            }
-            for (Constructor<?> ctor : constructors) {
-                ctor.getParameterTypes();
-            }
-            for (Method method : methods) {
-                method.getReturnType();
-                method.getParameterTypes();
-            }
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    /**
      * Determines whether a loaded {@code ai.kompile.*} class should be registered for reflection.
      * Kept package-accessible/public for unit testing.
      */
     public static boolean shouldRegister(Class<?> clazz) {
-        if (clazz == null || clazz.isInterface() || clazz.isAnnotation()
-                || clazz.isAnonymousClass() || clazz.isLocalClass() || clazz.isSynthetic()) {
-            return false;
-        }
-        String name = clazz.getName();
-        if (!name.startsWith("ai.kompile.") || name.contains(".graal.")) {
-            return false;
-        }
-        if (clazz.isRecord()) {
-            return true;
-        }
-        if (hasTrackedAnnotation(clazz)) {
-            return true;
-        }
-        for (Field field : clazz.getDeclaredFields()) {
-            if (hasJacksonAnnotation(field)) {
-                return true;
-            }
-        }
-        for (Constructor<?> ctor : clazz.getDeclaredConstructors()) {
-            if (hasJacksonAnnotation(ctor)) {
-                return true;
-            }
-        }
-        for (Method method : clazz.getDeclaredMethods()) {
-            if (hasJacksonAnnotation(method)) {
-                return true;
-            }
-        }
-        Class<?> enclosing = clazz.getEnclosingClass();
-        return enclosing != null && hasJacksonAnnotation(enclosing);
+        return KompileReflectionFilter.shouldRegister(clazz);
     }
 
-    private static boolean hasTrackedAnnotation(Class<?> clazz) {
-        for (Annotation annotation : clazz.getDeclaredAnnotations()) {
-            String annName = annotation.annotationType().getName();
-            if (annName.startsWith(JACKSON_ANNOTATION_PREFIX)
-                    || PICOCLI_COMMAND_ANNOTATION.equals(annName)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean hasJacksonAnnotation(AnnotatedElement element) {
-        for (Annotation annotation : element.getDeclaredAnnotations()) {
-            if (annotation.annotationType().getName().startsWith(JACKSON_ANNOTATION_PREFIX)) {
-                return true;
-            }
-        }
-        return false;
+    /**
+     * Verifies that a class and its enclosing hierarchy, record components, and generic signatures
+     * resolve cleanly on the current classpath.
+     */
+    public static boolean isFullyResolvable(Class<?> clazz) {
+        return KompileReflectionFilter.isFullyResolvable(clazz);
     }
 
     private static ClassLoader resolveClassLoader(BeforeAnalysisAccess access) {

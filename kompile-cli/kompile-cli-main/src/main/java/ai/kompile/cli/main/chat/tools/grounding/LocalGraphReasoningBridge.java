@@ -131,7 +131,26 @@ final class LocalGraphReasoningBridge {
             String pathSummary) {
     }
 
-    private record PathStep(GraphRelation edge, boolean forward) { }
+    // Keep as a regular class rather than a Java record: GraalVM native-image's
+    // ReflectionDataBuilder invokes Class.getRecordComponents() on any reachable record hub,
+    // which aborts slim-classpath (kompile-cli-harness) builds when GraphRelation is excluded.
+    private static final class PathStep {
+        private final GraphRelation edge;
+        private final boolean forward;
+
+        private PathStep(GraphRelation edge, boolean forward) {
+            this.edge = edge;
+            this.forward = forward;
+        }
+
+        private GraphRelation edge() {
+            return edge;
+        }
+
+        private boolean forward() {
+            return forward;
+        }
+    }
 
     private record PathState(String nodeId, List<PathStep> steps, Set<String> visited) { }
 
