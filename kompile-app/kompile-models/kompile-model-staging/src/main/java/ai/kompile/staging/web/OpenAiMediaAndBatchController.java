@@ -136,18 +136,25 @@ public class OpenAiMediaAndBatchController {
             }
 
             UUID runId = UUID.randomUUID();
+            String requestedModel = request.model() == null ? null : request.model().trim();
+            if (requestedModel != null && requestedModel.isEmpty()) {
+                requestedModel = null;
+            }
             AudioSynthesisService.SynthesisCommand command = new AudioSynthesisService.SynthesisCommand(
                     runId,
                     request.input(),
                     request.voice(),
                     request.language(),
-                    cfg);
+                    cfg,
+                    requestedModel);
 
             String responseFormat = request.responseFormat() == null ? "" : request.responseFormat().trim().toLowerCase();
             String streamFormat = request.streamFormat() == null ? "" : request.streamFormat().trim().toLowerCase();
 
             if ("sse".equals(streamFormat)) {
-                AudioSynthesisService.StreamSpec spec = audioSynthesisService.prepareStream(request.sampleRate());
+                AudioSynthesisService.StreamSpec spec = requestedModel != null
+                        ? audioSynthesisService.prepareStream(requestedModel, request.sampleRate())
+                        : audioSynthesisService.prepareStream(request.sampleRate());
                 response.setStatus(HttpStatus.OK.value());
                 response.setContentType("text/event-stream; charset=UTF-8");
                 response.setHeader("Cache-Control", "no-cache");
@@ -155,6 +162,7 @@ public class OpenAiMediaAndBatchController {
                 response.setHeader("X-Audio-Sample-Rate", Integer.toString(spec.sampleRateHz()));
                 response.setHeader("X-Audio-Channels", "1");
                 response.setHeader("X-Audio-Format", "pcm_s16le");
+                response.setHeader("X-Model-Id", spec.modelId());
 
                 OutputStream out = response.getOutputStream();
                 AtomicBoolean cancelled = new AtomicBoolean(false);
@@ -184,7 +192,9 @@ public class OpenAiMediaAndBatchController {
                     || "pcm".equals(responseFormat)
                     || "audio".equals(streamFormat);
             if (streamRawPcm) {
-                AudioSynthesisService.StreamSpec spec = audioSynthesisService.prepareStream(request.sampleRate());
+                AudioSynthesisService.StreamSpec spec = requestedModel != null
+                        ? audioSynthesisService.prepareStream(requestedModel, request.sampleRate())
+                        : audioSynthesisService.prepareStream(request.sampleRate());
                 response.setStatus(HttpStatus.OK.value());
                 response.setContentType("audio/pcm; rate=" + spec.sampleRateHz() + "; channels=1; format=s16le");
                 response.setHeader("Cache-Control", "no-cache");
@@ -192,6 +202,7 @@ public class OpenAiMediaAndBatchController {
                 response.setHeader("X-Audio-Sample-Rate", Integer.toString(spec.sampleRateHz()));
                 response.setHeader("X-Audio-Channels", "1");
                 response.setHeader("X-Audio-Format", "pcm_s16le");
+                response.setHeader("X-Model-Id", spec.modelId());
 
                 OutputStream out = response.getOutputStream();
                 AtomicBoolean cancelled = new AtomicBoolean(false);

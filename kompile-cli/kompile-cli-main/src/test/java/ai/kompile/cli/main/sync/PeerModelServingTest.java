@@ -252,6 +252,82 @@ class PeerModelServingTest {
         }
     }
 
+    @Test
+    void endToEndPeerAudioSynthesisOverMtlsAndAllowModelsEnforcement() throws Exception {
+        Path serverHome = Files.createDirectories(temp.resolve("srv-audio"));
+        Path clientHome = Files.createDirectories(temp.resolve("cli-audio"));
+        Path project = Files.createDirectories(temp.resolve("proj-audio"));
+
+        Path idDir = serverHome.resolve("peer/identity");
+        PeerTls.init(idDir);
+        String token = PeerTls.readSecret(idDir.resolve("token"));
+        String fingerprint = PeerTls.fingerprint(idDir.resolve("identity.p12"), idDir.resolve("password"));
+        SyncPaths mounts = SyncPaths.configured(serverHome, SyncScope.GLOBAL, temp);
+        CoordinationStateManager coord = new CoordinationStateManager(project, "voice-peer", SyncProtocol.mapper());
+
+        byte[] expectedPcm = new byte[]{1, 2, 3, 4, 5, 6, 7, 8};
+        AtomicReference<String> seenAudioModel = new AtomicReference<>();
+        AtomicReference<String> seenAudioText = new AtomicReference<>();
+        PeerModelHandler.AudioExecutor stubAudio = (modelId, payload) -> {
+            seenAudioModel.set(modelId);
+            seenAudioText.set(payload.path("input").asText(""));
+            int sr = modelId.contains("piper") ? 22_050 : 24_000;
+            return new PeerModelHandler.AudioResult(
+                    200, expectedPcm, sr, 1, "pcm_s16le", modelId, "local-runtime", null);
+        };
+
+        try (PeerServer server = new PeerServer("127.0.0.1", 0,
+                PeerTls.serverContext(idDir.resolve("identity.p12"), idDir.resolve("password")),
+                token,
+                () -> PeerService.handler(mounts, List.of("skills"), coord, false, false, false,
+                        true, true, false, false, List.of("skills"), new ReentrantLock(),
+                        null, null, stubAudio, project))) {
+            registerPeer(clientHome, "voice-peer", "127.0.0.1", server.port(), fingerprint, token);
+
+            // Execute Piper via peer over mTLS (using LocalAudioSynthesisService mode=peer)
+            ai.kompile.cli.main.models.LocalAudioSynthesisService.AudioRequest piperReq =
+                    new ai.kompile.cli.main.models.LocalAudioSynthesisService.AudioRequest(
+                            "Hello from peer Piper", "piper-en-us-lessac-medium", "", "en-us", 1.0, null, null,
+                            "peer", "voice-peer", null);
+            ai.kompile.cli.main.models.LocalAudioSynthesisService.SynthesizedAudio res =
+                    ai.kompile.cli.main.models.LocalAudioSynthesisService.synthesizeStreaming(
+                            clientHome, temp, piperReq, java.time.Duration.ofSeconds(15), null);
+            assertArrayEquals(expectedPcm, res.pcmBytes());
+            assertEquals(22_050, res.sampleRateHz());
+            assertEquals("piper-en-us-lessac-medium", res.modelId());
+            assertTrue(res.via().startsWith("peer:voice-peer"), res.via());
+            assertEquals("piper-en-us-lessac-medium", seenAudioModel.get());
+            assertEquals("Hello from peer Piper", seenAudioText.get());
+
+            // Auto mode also routes <peer>/<model> to the peer automatically
+            ai.kompile.cli.main.models.LocalAudioSynthesisService.AudioRequest autoPeerReq =
+                    new ai.kompile.cli.main.models.LocalAudioSynthesisService.AudioRequest(
+                            "Hello Kokoro peer", "voice-peer/kokoro-82m-v1.0-int8", "af_heart", "en-us", 1.0, null, null,
+                            "auto", null, null);
+            ai.kompile.cli.main.models.LocalAudioSynthesisService.SynthesizedAudio autoRes =
+                    ai.kompile.cli.main.models.LocalAudioSynthesisService.synthesizeStreaming(
+                            clientHome, temp, autoPeerReq, java.time.Duration.ofSeconds(15), null);
+            assertEquals(24_000, autoRes.sampleRateHz());
+            assertEquals("kokoro-82m-v1.0-int8", autoRes.modelId());
+            assertEquals("kokoro-82m-v1.0-int8", seenAudioModel.get());
+        }
+
+        // Disabled peer rejects model_audio
+        try (PeerServer disabledServer = new PeerServer("127.0.0.1", 0,
+                PeerTls.serverContext(idDir.resolve("identity.p12"), idDir.resolve("password")),
+                token,
+                () -> PeerService.handler(mounts, List.of("skills"), coord, false, false, false,
+                        false, true, false, false, List.of("skills"), new ReentrantLock(),
+                        null, null, stubAudio, project))) {
+            registerPeer(clientHome, "voice-disabled", "127.0.0.1", disabledServer.port(), fingerprint, token);
+            ObjectNode reqPayload = SyncProtocol.mapper().createObjectNode().put("input", "Hello");
+            IOException ex = assertThrows(IOException.class, () ->
+                    PeerModelClient.synthesizeAudio(clientHome, "voice-disabled", "kokoro-82m-v1.0-int8",
+                            reqPayload, java.time.Duration.ofSeconds(10)));
+            assertTrue(ex.getMessage().contains("--allow-models"), ex.getMessage());
+        }
+    }
+
     private static void registerPeer(Path clientHome, String name, String host, int port,
                                      String fingerprint, String token) throws IOException {
         Path tok = clientHome.resolve("peer/tokens/" + name + ".token");

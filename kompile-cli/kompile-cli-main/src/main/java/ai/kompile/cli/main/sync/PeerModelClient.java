@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -47,6 +48,18 @@ public final class PeerModelClient {
     }
 
     public record ChatProxyResponse(int statusCode, String body, String peerName, String modelId, String via) { }
+
+    public record AudioProxyResponse(
+            int statusCode,
+            byte[] pcmBytes,
+            int sampleRateHz,
+            int channels,
+            String format,
+            String peerName,
+            String modelId,
+            String via,
+            String error
+    ) { }
 
     /**
      * Resolves peer name and remote model id from either:
@@ -228,6 +241,47 @@ public final class PeerModelClient {
                     peerName,
                     resp.path("model").asText(modelId),
                     resp.path("via").asText("peer"));
+        }
+    }
+
+    /** Executes one Piper/Kokoro audio synthesis request over the pinned mTLS peer connection. */
+    public static AudioProxyResponse synthesizeAudio(Path home,
+                                                     String peerName,
+                                                     String modelId,
+                                                     ObjectNode requestPayload,
+                                                     Duration timeout) throws IOException {
+        SyncPeerStore store = new SyncPeerStore(home);
+        ObjectNode peer = store.loadPeer(peerName)
+                .orElseThrow(() -> new IOException("Unknown peer: " + peerName));
+        if (!isTlsPeer(peer)) {
+            throw new IOException("Peer '" + peerName + "' is not a TLS peer.");
+        }
+        String address = peer.path("address").asText("");
+        String fingerprint = peer.path("fingerprint").asText("");
+        String token = PeerTls.readSecret(Path.of(peer.path("tokenFile").asText("")));
+        int readMs = (int) Math.max(30_000L, Math.min(timeout != null ? timeout.toMillis() : 180_000L, 300_000L));
+        try (PeerConnection conn = new PeerConnection(address, fingerprint, token)
+                .withTimeouts(CHAT_CONNECT_TIMEOUT_MS, readMs)) {
+            ObjectNode req = SyncProtocol.request(1, PeerModelHandler.OP_MODEL_AUDIO)
+                    .put("model", modelId == null ? "" : modelId);
+            req.set("request", requestPayload);
+            JsonNode resp = conn.request(req);
+            if (!resp.path("ok").asBoolean(false)) {
+                throw new IOException("Peer '" + peerName + "' model audio synthesis failed: "
+                        + resp.path("error").asText("unknown error"));
+            }
+            String b64 = resp.path("audioBase64").asText("");
+            byte[] pcm = b64.isEmpty() ? new byte[0] : Base64.getDecoder().decode(b64);
+            return new AudioProxyResponse(
+                    resp.path("statusCode").asInt(200),
+                    pcm,
+                    resp.path("sampleRateHz").asInt(24_000),
+                    resp.path("channels").asInt(1),
+                    resp.path("format").asText("pcm_s16le"),
+                    peerName,
+                    resp.path("model").asText(modelId == null ? "" : modelId),
+                    resp.path("via").asText("peer"),
+                    resp.path("error").asText(""));
         }
     }
 

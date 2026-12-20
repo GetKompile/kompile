@@ -612,6 +612,223 @@
         </div>
       </div>
 
+      <!-- Optional Local Voice Playback (Piper / Kokoro via local-runtime) -->
+      <div class="settings-section" data-testid="voice-playback-settings">
+        <div class="section-header">
+          <h4>Voice Playback (Optional)</h4>
+          <button *ngIf="voicePlaybackEnabled" mat-icon-button type="button" class="refresh-btn"
+            (click)="refreshVoicePlaybackStatus()" [disabled]="voicePlaybackStatusLoading"
+            title="Check local-runtime and Model Staging status"
+            aria-label="Check local-runtime and Model Staging status">
+            <mat-icon [class.spinning]="voicePlaybackStatusLoading">refresh</mat-icon>
+          </button>
+        </div>
+
+        <div class="setting-row toggle-row">
+          <label for="voice-playback-toggle">Enable Voice Playback</label>
+          <label class="toggle-switch">
+            <input id="voice-playback-toggle" type="checkbox"
+              data-testid="voice-playback-toggle"
+              [ngModel]="voicePlaybackEnabled"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoicePlaybackToggle($event)">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <p class="setting-hint">
+          Optional local text-to-speech using <strong>Piper</strong> or <strong>Kokoro</strong>.
+          Activating this feature requires downloading and using Kompile <code>local-runtime</code>.
+        </p>
+
+        <div *ngIf="voicePlaybackEnabled" class="voice-playback-controls" data-testid="voice-playback-controls">
+          <div class="voice-runtime-notice"
+            [class.ready]="voicePlaybackReadyForSelectedMode"
+            data-testid="voice-local-runtime-notice">
+            <div class="voice-status-badges">
+              <span class="voice-badge"
+                [class.ok]="voicePlaybackStatus?.localRuntimeInstalled"
+                [class.warn]="!voicePlaybackStatus?.localRuntimeInstalled"
+                data-testid="voice-local-runtime-badge">
+                {{ voicePlaybackStatus?.localRuntimeInstalled ? 'local-runtime installed' : 'local-runtime required' }}
+              </span>
+              <span class="voice-badge"
+                [class.ok]="voicePlaybackStatus?.stagingReachable"
+                [class.muted]="!voicePlaybackStatus?.stagingReachable"
+                data-testid="voice-staging-badge">
+                {{ voicePlaybackStatus?.stagingReachable ? 'staging ready' : 'staging offline' }}
+              </span>
+              <span class="voice-badge"
+                [class.ok]="voicePlaybackStatus?.peerAvailable"
+                [class.muted]="!voicePlaybackStatus?.peerAvailable"
+                data-testid="voice-peer-badge">
+                {{ voicePlaybackStatus?.peerAvailable ? ((voicePeerOptions.length) + ' peer' + (voicePeerOptions.length === 1 ? '' : 's')) : 'no peers' }}
+              </span>
+            </div>
+            <p class="voice-notice-text" *ngIf="voicePlaybackSettings.executionMode !== 'peer' && !voicePlaybackStatus?.localRuntimeInstalled">
+              Local voice playback runs Piper or Kokoro via <strong>local-runtime</strong>
+              (<code>{{ voicePlaybackStatus?.installCommand || 'kompile install local-runtime' }}</code>)
+              or Model Staging — or switch Execution to <strong>Peer</strong> to synthesize on a paired Kompile peer.
+            </p>
+            <p class="voice-notice-text" *ngIf="voicePlaybackSettings.executionMode === 'peer' && !voicePlaybackStatus?.peerAvailable">
+              Peer voice playback relays Piper/Kokoro requests over mTLS to a paired peer started with
+              <code>--allow-models</code>. Pair a peer in Sources &rarr; Peers.
+            </p>
+            <p class="voice-notice-text" *ngIf="voicePlaybackSettings.executionMode === 'peer' && voicePlaybackStatus?.peerAvailable">
+              Executing Piper/Kokoro voice playback via paired Kompile peer (no local <code>local-runtime</code> required).
+            </p>
+            <p class="voice-notice-text" *ngIf="voicePlaybackSettings.executionMode !== 'peer' && voicePlaybackStatus?.localRuntimeInstalled">
+              {{ voicePlaybackStatus?.stagingReachable
+                ? 'local-runtime and Model Staging are ready for Piper/Kokoro voice playback.'
+                : 'local-runtime is installed and ready for local Piper/Kokoro voice playback (without needing Model Staging).' }}
+            </p>
+            <div class="voice-runtime-actions">
+              <button *ngIf="!voicePlaybackStatus?.localRuntimeInstalled"
+                mat-stroked-button color="primary" type="button"
+                data-testid="voice-install-local-runtime-btn"
+                (click)="openLocalRuntimeDownload()">
+                <mat-icon>download</mat-icon>
+                Download local-runtime
+              </button>
+              <button mat-button type="button"
+                data-testid="voice-open-local-models-btn"
+                (click)="openLocalModelsPage()">
+                Local Models
+              </button>
+              <button mat-button type="button"
+                data-testid="voice-open-peers-btn"
+                (click)="openPeersPage()">
+                Peers
+              </button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <label for="voice-execution-mode-select">Execution</label>
+            <select id="voice-execution-mode-select" class="select-input"
+              data-testid="voice-execution-mode-select"
+              [ngModel]="voicePlaybackSettings.executionMode"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoiceExecutionModeChange($event)">
+              <option value="auto">Auto (Staging &rarr; Local &rarr; Peer)</option>
+              <option value="local">Local (local-runtime)</option>
+              <option value="peer">Peer (paired Kompile peer)</option>
+              <option value="staging">Model Staging (:8090)</option>
+            </select>
+          </div>
+
+          <div class="setting-row" *ngIf="voicePlaybackSettings.executionMode === 'peer'">
+            <label for="voice-peer-select">Target Peer</label>
+            <select *ngIf="voicePeerOptions.length > 0" id="voice-peer-select" class="select-input"
+              data-testid="voice-peer-select"
+              [ngModel]="voicePlaybackSettings.peer"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoicePeerChange($event)">
+              <option value="" disabled>Select a paired peer...</option>
+              <option *ngFor="let p of voicePeerOptions" [value]="p.name">
+                {{ p.name }} ({{ p.address }})
+              </option>
+            </select>
+            <input *ngIf="voicePeerOptions.length === 0" id="voice-peer-input" type="text" class="text-input"
+              data-testid="voice-peer-input"
+              [ngModel]="voicePlaybackSettings.peer"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoicePeerChange($event)"
+              placeholder="Paired peer name (e.g. gpu-box)">
+          </div>
+
+          <div class="setting-row">
+            <label for="voice-engine-select">TTS Engine</label>
+            <select id="voice-engine-select" class="select-input"
+              data-testid="voice-engine-select"
+              [ngModel]="voicePlaybackSettings.engine"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoiceEngineChange($event)">
+              <option value="kokoro">Kokoro-82M (multi-voice)</option>
+              <option value="piper">Piper VITS (fast / lightweight)</option>
+              <option value="custom">Custom model ID</option>
+            </select>
+          </div>
+
+          <div class="setting-row" *ngIf="voicePlaybackSettings.engine !== 'custom' && voiceModelsForSelectedEngine.length > 0">
+            <label for="voice-model-select">Model Preset</label>
+            <select id="voice-model-select" class="select-input"
+              data-testid="voice-model-select"
+              [ngModel]="voicePlaybackSettings.model"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoiceModelChange($event)">
+              <option *ngFor="let m of voiceModelsForSelectedEngine" [value]="m.id">
+                {{ m.label }}{{ m.installed ? ' ✓' : '' }}
+              </option>
+            </select>
+          </div>
+
+          <div class="setting-row">
+            <label for="voice-model-input">Model ID</label>
+            <input id="voice-model-input" type="text" class="text-input"
+              data-testid="voice-model-input"
+              [ngModel]="voicePlaybackSettings.model"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoiceModelChange($event)"
+              placeholder="e.g. kokoro-82m-v1.0-int8 or piper-en-us-lessac-medium">
+          </div>
+          <p class="setting-hint">
+            Specify any registered Kokoro or Piper model ID (preset or custom).
+          </p>
+
+          <div class="setting-row" *ngIf="voicePlaybackSettings.engine === 'kokoro'">
+            <label for="voice-preset-select">Kokoro Voice</label>
+            <select id="voice-preset-select" class="select-input"
+              data-testid="voice-preset-select"
+              [ngModel]="voicePlaybackSettings.voice"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoiceNameChange($event)">
+              <option *ngFor="let v of kokoroVoiceOptions" [value]="v">{{ v }}</option>
+            </select>
+          </div>
+
+          <div class="setting-row" *ngIf="voicePlaybackSettings.engine !== 'kokoro'">
+            <label for="voice-name-input">Voice / Speaker (optional)</label>
+            <input id="voice-name-input" type="text" class="text-input"
+              data-testid="voice-name-input"
+              [ngModel]="voicePlaybackSettings.voice"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoiceNameChange($event)"
+              placeholder="Optional voice or speaker ID">
+          </div>
+
+          <div class="setting-row">
+            <label for="voice-speed-input">Speed ({{ voicePlaybackSettings.speed | number:'1.1-2' }}x)</label>
+            <input id="voice-speed-input" type="number" class="number-input"
+              data-testid="voice-speed-input"
+              min="0.5" max="2.0" step="0.1"
+              [ngModel]="voicePlaybackSettings.speed"
+              [ngModelOptions]="{standalone: true}"
+              (ngModelChange)="onVoiceSpeedChange($event)">
+          </div>
+
+          <div class="setting-row toggle-row">
+            <label for="voice-autoplay-toggle">Auto-play new replies</label>
+            <label class="toggle-switch">
+              <input id="voice-autoplay-toggle" type="checkbox"
+                data-testid="voice-autoplay-toggle"
+                [ngModel]="voicePlaybackSettings.autoPlay"
+                [ngModelOptions]="{standalone: true}"
+                (ngModelChange)="onVoiceAutoPlayToggle($event)">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="voice-runtime-actions">
+            <button mat-stroked-button type="button"
+              data-testid="voice-test-btn"
+              (click)="testVoicePlayback()">
+              <mat-icon>{{ speakingMessageIndex === -1 ? 'stop_circle' : 'volume_up' }}</mat-icon>
+              {{ speakingMessageIndex === -1 ? 'Stop test' : 'Test voice' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- Legacy in-browser retrieval tuning is intentionally not rendered. -->
       <ng-container *ngIf="false">
       <!-- RAG (Document Lookup) Settings -->
@@ -1182,11 +1399,11 @@
                   <mat-icon>{{ copiedIndex === i ? 'check' : 'content_copy' }}</mat-icon>
                 </button>
 
-                <!-- Real-time TTS speak/stop button -->
-                <button *ngIf="message.role === 'assistant' && message.content" mat-icon-button type="button" class="action-btn"
+                <!-- Real-time TTS speak/stop button (optional; shown when voice playback is enabled) -->
+                <button *ngIf="voicePlaybackEnabled && message.role === 'assistant' && message.content" mat-icon-button type="button" class="action-btn"
                   data-testid="speak-message-btn"
                   (click)="toggleSpeakMessage(message.content, i)"
-                  [title]="isSpeakingMessage(i) ? 'Stop speaking' : 'Speak message (real-time audio)'"
+                  [title]="isSpeakingMessage(i) ? 'Stop speaking' : 'Speak message (' + voicePlaybackSettings.model + ')'"
                   [class.speaking]="isSpeakingMessage(i)">
                   <mat-icon>{{ isSpeakingMessage(i) ? 'stop_circle' : 'volume_up' }}</mat-icon>
                 </button>

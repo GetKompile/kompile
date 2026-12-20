@@ -193,7 +193,7 @@ public class AudioSynthesisService {
             ActiveGenerator active;
             GeneratedAudioFile generated;
             synchronized (generatorExecutionLock) {
-                active = activeGenerator();
+                active = activeGenerator(command.modelId());
                 AudioSynthesisRequest modelRequest = new AudioSynthesisRequest(
                         command.runId(), command.text(), command.voice(), command.language(),
                         command.configuration());
@@ -255,11 +255,19 @@ public class AudioSynthesisService {
      * committing HTTP response headers.
      */
     public StreamSpec prepareStream(Integer targetSampleRateHz) throws Exception {
+        return prepareStream(null, targetSampleRateHz);
+    }
+
+    /**
+     * Resolve and validate an explicitly requested (or active fallback) audio synthesis model
+     * for real-time streaming before committing HTTP response headers.
+     */
+    public StreamSpec prepareStream(String requestedModelId, Integer targetSampleRateHz) throws Exception {
         if (targetSampleRateHz != null && targetSampleRateHz <= 0) {
             throw new IllegalArgumentException("sampleRate must be positive, got: " + targetSampleRateHz);
         }
         synchronized (generatorExecutionLock) {
-            ActiveGenerator active = activeGenerator();
+            ActiveGenerator active = activeGenerator(requestedModelId);
             int nativeRate = resolveNativeSampleRate(active);
             int outputRate = targetSampleRateHz != null ? targetSampleRateHz : nativeRate;
             String version = active.model().getEffectiveVersion() != null
@@ -292,7 +300,7 @@ public class AudioSynthesisService {
         };
 
         synchronized (generatorExecutionLock) {
-            ActiveGenerator active = activeGenerator();
+            ActiveGenerator active = activeGenerator(command.modelId());
             AudioSynthesisRequest modelRequest = new AudioSynthesisRequest(
                     command.runId(), command.text(), command.voice(), command.language(),
                     command.configuration());
@@ -339,10 +347,24 @@ public class AudioSynthesisService {
         return 24_000;
     }
 
-    private ActiveGenerator activeGenerator() throws Exception {
-        ModelEntry model = registryService.getActiveModelByType(ModelType.AUDIO_SYNTHESIS)
-                .orElseThrow(() -> new ModelUnavailableException(
-                        "No active audio_synthesis model is registered"));
+    private ActiveGenerator activeGenerator(String requestedModelId) throws Exception {
+        ModelEntry model;
+        String trimmedModelId = requestedModelId == null ? "" : requestedModelId.trim();
+        if (!trimmedModelId.isEmpty()) {
+            model = registryService.getModel(trimmedModelId)
+                    .or(() -> registryService.getActiveModelByType(ModelType.AUDIO_SYNTHESIS)
+                            .filter(active -> trimmedModelId.equals(active.getModelId())))
+                    .orElseThrow(() -> new ModelUnavailableException(
+                            "Requested audio_synthesis model '" + trimmedModelId + "' is not registered"));
+            if (model.getType() != ModelType.AUDIO_SYNTHESIS) {
+                throw new ModelUnavailableException(
+                        "Requested model '" + trimmedModelId + "' is not an audio_synthesis model");
+            }
+        } else {
+            model = registryService.getActiveModelByType(ModelType.AUDIO_SYNTHESIS)
+                    .orElseThrow(() -> new ModelUnavailableException(
+                            "No active audio_synthesis model is registered"));
+        }
         Path modelRoot = registryService.getModelsDir().toAbsolutePath().normalize();
         Path modelDirectory = modelRoot.resolve(requireNonBlank(model.getPath(), "active model path"))
                 .normalize();
@@ -449,6 +471,9 @@ public class AudioSynthesisService {
     private String requestHash(SynthesisCommand command) throws IOException {
         Map<String, Object> canonical = new LinkedHashMap<>();
         canonical.put("runId", command.runId().toString());
+        if (!command.modelId().isEmpty()) {
+            canonical.put("modelId", command.modelId());
+        }
         canonical.put("text", command.text());
         canonical.put("voice", command.voice());
         canonical.put("language", command.language());
@@ -694,7 +719,12 @@ public class AudioSynthesisService {
     }
 
     public record SynthesisCommand(UUID runId, String text, String voice, String language,
-                                   Map<String, Object> configuration) {
+                                   Map<String, Object> configuration, String modelId) {
+        public SynthesisCommand(UUID runId, String text, String voice, String language,
+                                Map<String, Object> configuration) {
+            this(runId, text, voice, language, configuration, null);
+        }
+
         public SynthesisCommand {
             Objects.requireNonNull(runId, "runId");
             configuration = configuration == null ? Map.of() : Map.copyOf(configuration);
@@ -708,6 +738,7 @@ public class AudioSynthesisService {
             text = text == null ? "" : text;
             voice = voice == null ? "" : voice;
             language = language == null ? "" : language;
+            modelId = modelId == null ? "" : modelId.trim();
         }
     }
 

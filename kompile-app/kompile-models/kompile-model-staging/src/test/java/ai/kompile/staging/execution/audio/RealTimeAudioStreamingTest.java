@@ -193,4 +193,110 @@ class RealTimeAudioStreamingTest {
         PiperAudioSynthesisBackend piperBackend = new PiperAudioSynthesisBackend();
         assertTrue(piperBackend.supports(entry));
     }
+
+    @Test
+    void selectsExplicitPiperOrKokoroModelAndRejectsUnknownModel() throws Exception {
+        Path modelsDir = tempDir.resolve("models-multi");
+        Path kokoroDir = modelsDir.resolve("kokoro");
+        Path piperDir = modelsDir.resolve("piper");
+        Files.createDirectories(kokoroDir);
+        Files.createDirectories(piperDir);
+
+        byte[] kokoroBytes = "kokoro-dummy".getBytes(StandardCharsets.UTF_8);
+        byte[] piperBytes = "piper-dummy".getBytes(StandardCharsets.UTF_8);
+        Files.write(kokoroDir.resolve("model_quantized.onnx"), kokoroBytes);
+        Files.write(piperDir.resolve("en_US-lessac-medium.onnx"), piperBytes);
+        String kokoroSha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(kokoroBytes));
+        String piperSha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(piperBytes));
+
+        ModelEntry kokoroEntry = new ModelEntry();
+        kokoroEntry.setModelId("kokoro-82m-v1.0-int8");
+        kokoroEntry.setType(ModelType.AUDIO_SYNTHESIS);
+        kokoroEntry.setPath("kokoro");
+        kokoroEntry.setModelFile("model_quantized.onnx");
+        kokoroEntry.setMetadata(ModelMetadata.builder().version("1").build());
+        kokoroEntry.setChecksum("sha256:" + kokoroSha);
+        kokoroEntry.setAudioSynthesis(AudioSynthesisConfig.builder()
+                .backend(AudioSynthesisConfig.KOKORO_TTS_BACKEND)
+                .sampleRateHz(24_000)
+                .build());
+
+        ModelEntry piperEntry = new ModelEntry();
+        piperEntry.setModelId("piper-en-us-lessac-medium");
+        piperEntry.setType(ModelType.AUDIO_SYNTHESIS);
+        piperEntry.setPath("piper");
+        piperEntry.setModelFile("en_US-lessac-medium.onnx");
+        piperEntry.setMetadata(ModelMetadata.builder().version("1").build());
+        piperEntry.setChecksum("sha256:" + piperSha);
+        piperEntry.setAudioSynthesis(AudioSynthesisConfig.builder()
+                .backend(AudioSynthesisConfig.PIPER_TTS_BACKEND)
+                .sampleRateHz(22_050)
+                .build());
+
+        RegistryService registry = mock(RegistryService.class);
+        when(registry.getActiveModelByType(ModelType.AUDIO_SYNTHESIS)).thenReturn(Optional.of(kokoroEntry));
+        when(registry.getModel("kokoro-82m-v1.0-int8")).thenReturn(Optional.of(kokoroEntry));
+        when(registry.getModel("piper-en-us-lessac-medium")).thenReturn(Optional.of(piperEntry));
+        when(registry.getModel("missing-tts-model")).thenReturn(Optional.empty());
+        when(registry.getModelsDir()).thenReturn(modelsDir);
+
+        AudioSynthesisBackend backend = new AudioSynthesisBackend() {
+            @Override
+            public boolean supports(ModelEntry model) {
+                return true;
+            }
+
+            @Override
+            public StreamingAudioGenerator load(ModelEntry model, Path modelDirectory) {
+                int sr = model.getAudioSynthesis().getSampleRateHz();
+                return new StreamingAudioGenerator() {
+                    @Override
+                    public int getSampleRateHz() {
+                        return sr;
+                    }
+
+                    @Override
+                    public void synthesizeStreaming(AudioSynthesisRequest request,
+                                                    BooleanSupplier cancelled,
+                                                    AudioChunkConsumer consumer) throws Exception {
+                        consumer.accept(new AudioChunk(new float[100], sr, 0, 1, request.getText()));
+                    }
+
+                    @Override
+                    public GeneratedAudioFile generate(AudioSynthesisRequest request, Path outputDirectory) {
+                        throw new AssertionError("Should use streaming");
+                    }
+                };
+            }
+        };
+
+        AudioSynthesisService service = new AudioSynthesisService(
+                registry, List.of(backend), new ObjectMapper(), tempDir.resolve("artifacts-multi"));
+        OpenAiMediaAndBatchController controller = new OpenAiMediaAndBatchController(
+                service, mock(MediaGenerationService.class), mock(OfflineBatchService.class));
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).build();
+
+        // Explicit Piper model overrides active Kokoro model
+        mvc.perform(post("/v1/audio/speech")
+                        .contentType("application/json")
+                        .content("{\"model\":\"piper-en-us-lessac-medium\",\"input\":\"Hello from Piper\",\"response_format\":\"pcm\"}"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Model-Id", "piper-en-us-lessac-medium"))
+                .andExpect(header().string("X-Audio-Sample-Rate", "22050"));
+
+        // Explicit Kokoro model selects Kokoro
+        mvc.perform(post("/v1/audio/speech")
+                        .contentType("application/json")
+                        .content("{\"model\":\"kokoro-82m-v1.0-int8\",\"input\":\"Hello from Kokoro\",\"response_format\":\"pcm\"}"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Model-Id", "kokoro-82m-v1.0-int8"))
+                .andExpect(header().string("X-Audio-Sample-Rate", "24000"));
+
+        // Unknown model ID fails cleanly with 503
+        mvc.perform(post("/v1/audio/speech")
+                        .contentType("application/json")
+                        .content("{\"model\":\"missing-tts-model\",\"input\":\"Hello\",\"response_format\":\"pcm\"}"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(content().string(containsString("missing-tts-model")));
+    }
 }

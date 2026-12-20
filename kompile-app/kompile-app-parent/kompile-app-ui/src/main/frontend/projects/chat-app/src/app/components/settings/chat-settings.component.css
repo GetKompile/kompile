@@ -62,3 +62,126 @@ mat-card-actions button {
 .model-status-mount {
   margin-top: 10px;
 }
+
+.voice-playback-card,
+.cli-auth-card,
+.cli-session-card {
+  margin-top: 16px;
+}
+
+.voice-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.voice-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.voice-intro {
+  margin-top: 8px;
+  font-size: 0.9rem;
+}
+
+.voice-config-panel {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.voice-runtime-banner {
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.voice-runtime-banner.ready {
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.voice-runtime-banner p {
+  margin: 8px 0 10px 0;
+  color: var(--text-primary);
+  font-size: 0.88rem;
+}
+
+.voice-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.voice-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.voice-pill.ok {
+  background: rgba(34, 197, 94, 0.18);
+  color: #16a34a;
+}
+
+.voice-pill.warn {
+  background: rgba(245, 158, 11, 0.22);
+  color: #b45309;
+}
+
+.voice-pill.muted {
+  background: rgba(128, 128, 128, 0.16);
+  color: var(--text-secondary);
+}
+
+.voice-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.voice-field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.voice-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+.voice-field-wide {
+  grid-column: 1 / -1;
+}
+
+.voice-field select,
+.voice-field input {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, #dee2e6);
+  background: var(--bg-surface, #ffffff);
+  color: var(--text-primary);
+  font-size: 0.9rem;
+}
+
+.voice-autoplay-row {
+  margin-top: 4px;
+  font-weight: 400;
+  font-size: 0.9rem;
+}

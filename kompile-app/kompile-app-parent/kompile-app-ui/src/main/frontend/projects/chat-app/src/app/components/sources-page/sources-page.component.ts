@@ -434,7 +434,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   private applyRouteQueryParams(params: ParamMap): void {
     const tab = (params.get('tab') || '').trim().toLowerCase();
     const section = (params.get('section') || '').trim().toLowerCase();
-    this.applyDeepLink(tab, section);
+    const kind = (params.get('kind') || '').trim().toLowerCase();
+    this.applyDeepLink(tab, section, kind);
   }
 
   private applyHashQueryParams(): void {
@@ -442,11 +443,21 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     const qIdx = hash.indexOf('?');
     if (qIdx < 0) return;
     const sp = new URLSearchParams(hash.slice(qIdx + 1));
-    this.applyDeepLink((sp.get('tab') || '').trim().toLowerCase(), (sp.get('section') || '').trim().toLowerCase());
+    this.applyDeepLink(
+      (sp.get('tab') || '').trim().toLowerCase(),
+      (sp.get('section') || '').trim().toLowerCase(),
+      (sp.get('kind') || '').trim().toLowerCase(),
+    );
   }
 
-  private applyDeepLink(tab: string, section: string): void {
+  private applyDeepLink(tab: string, section: string, kind = ''): void {
     const openDiagnostics = section === 'diagnostics' || section === 'log-level' || section === 'logging';
+    if (kind && this.catalogKindOptions.includes(kind) && this.catalogKindFilter !== kind) {
+      this.catalogKindFilter = kind;
+      if (this.selectedCatalogSource) {
+        this.refreshSourceCatalog();
+      }
+    }
     let targetTab: number | null = null;
     if (tab === 'sources' || tab === '0') targetTab = 0;
     else if (tab === 'browse' || tab === '1') targetTab = 1;

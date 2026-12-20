@@ -22,6 +22,16 @@ import { finalize } from 'rxjs/operators';
 import { isHarnessBackendMode } from '@shared/services/config.service';
 import { ModelStatusIndicatorComponent } from '@shared/components/model-status-indicator/model-status-indicator.component';
 import { CliAuthDialogComponent } from '../cli-auth-dialog/cli-auth-dialog.component';
+import {
+  DEFAULT_VOICE_PLAYBACK_SETTINGS,
+  RealTimeAudioStreamService,
+  VoiceExecutionMode,
+  VoiceModelOption,
+  VoicePeerOption,
+  VoicePlaybackEngine,
+  VoicePlaybackSettings,
+  VoicePlaybackStatus,
+} from '../../services/real-time-audio-stream.service';
 
 interface ServiceEndpointsConfig {
   stagingUrl: string;
@@ -66,11 +76,15 @@ export class ChatSettingsComponent implements OnInit {
     private readonly http: HttpClient,
     private readonly snackBar: MatSnackBar,
     private readonly router: Router,
-    @Optional() private readonly dialog?: MatDialog
+    @Optional() private readonly dialog?: MatDialog,
+    @Optional() private readonly voiceService?: RealTimeAudioStreamService
   ) {}
 
   ngOnInit(): void {
     this.harnessMode = isHarnessBackendMode();
+    if (this.voiceService?.enabled && !this.voiceService.status) {
+      void this.voiceService.refreshStatus();
+    }
     if (this.harnessMode) return;
     this.loading = true;
     this.error = '';
@@ -121,6 +135,122 @@ export class ChatSettingsComponent implements OnInit {
 
   openProcessesManager(): void {
     this.router.navigate(['/processes']);
+  }
+
+  get voiceSettings(): VoicePlaybackSettings {
+    return this.voiceService?.settings ?? { ...DEFAULT_VOICE_PLAYBACK_SETTINGS };
+  }
+
+  get voiceEnabled(): boolean {
+    return Boolean(this.voiceService?.enabled);
+  }
+
+  get voiceStatus(): VoicePlaybackStatus | null {
+    return this.voiceService?.status ?? null;
+  }
+
+  get voiceStatusLoading(): boolean {
+    return Boolean(this.voiceService?.statusLoading$.value);
+  }
+
+  get voiceModelsForEngine(): VoiceModelOption[] {
+    if (!this.voiceService) return [];
+    return this.voiceService.getModelsForEngine(this.voiceService.settings.engine);
+  }
+
+  get kokoroVoices(): string[] {
+    return this.voiceService?.getKokoroVoices() ?? [];
+  }
+
+  get voicePeers(): VoicePeerOption[] {
+    return this.voiceService?.status?.peers ?? [];
+  }
+
+  get voiceReadyForSelectedMode(): boolean {
+    const status = this.voiceStatus;
+    if (!status) return false;
+    const mode = this.voiceSettings.executionMode;
+    if (mode === 'peer') return status.peerAvailable;
+    if (mode === 'local') return status.localRuntimeInstalled;
+    if (mode === 'staging') return status.stagingReachable;
+    return status.ready;
+  }
+
+  get voiceTesting(): boolean {
+    return Boolean(this.voiceService?.isSpeaking('settings-voice-test'));
+  }
+
+  onVoiceToggle(enabled: boolean): void {
+    this.voiceService?.setEnabled(enabled);
+  }
+
+  onVoiceExecutionModeChange(executionMode: VoiceExecutionMode): void {
+    if (!this.voiceService) return;
+    const patch: Partial<VoicePlaybackSettings> = { executionMode };
+    if (executionMode === 'peer' && !this.voiceService.settings.peer) {
+      const firstPeer = this.voicePeers[0]?.name || '';
+      if (firstPeer) {
+        patch.peer = firstPeer;
+      }
+    }
+    this.voiceService.updateSettings(patch);
+  }
+
+  onVoicePeerChange(peer: string): void {
+    this.voiceService?.updateSettings({ peer });
+  }
+
+  openPeersPage(): void {
+    this.router.navigate(['/sources'], { queryParams: { tab: 'peers' } });
+  }
+
+  onVoiceEngineChange(engine: VoicePlaybackEngine): void {
+    this.voiceService?.setEngine(engine);
+  }
+
+  onVoiceModelChange(model: string): void {
+    this.voiceService?.updateSettings({ model });
+  }
+
+  onVoiceNameChange(voice: string): void {
+    this.voiceService?.updateSettings({ voice });
+  }
+
+  onVoiceSpeedChange(speed: number): void {
+    const numeric = Number(speed);
+    if (Number.isFinite(numeric)) {
+      this.voiceService?.updateSettings({ speed: numeric });
+    }
+  }
+
+  onVoiceAutoPlayChange(autoPlay: boolean): void {
+    this.voiceService?.updateSettings({ autoPlay });
+  }
+
+  refreshVoiceStatus(): void {
+    void this.voiceService?.refreshStatus();
+  }
+
+  openLocalRuntimeDownload(): void {
+    this.router.navigate(['/sources'], { queryParams: { tab: 'sources', kind: 'local-runtime' } });
+  }
+
+  openLocalModels(): void {
+    this.router.navigate(['/sources'], { queryParams: { tab: 'local-models' } });
+  }
+
+  testVoicePlayback(): void {
+    const svc = this.voiceService;
+    if (!svc || !svc.enabled) return;
+    if (svc.isSpeaking('settings-voice-test')) {
+      svc.stop();
+      return;
+    }
+    void svc.speak('settings-voice-test', 'Kompile local voice playback is ready.').then(() => {
+      if (svc.error$.value) {
+        this.snackBar.open(svc.error$.value, 'Close', { duration: 5000 });
+      }
+    });
   }
 
   private normalizeHttpBaseUrl(value: string): string | null {

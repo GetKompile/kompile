@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, OnInit, OnDestroy, OnChanges, Input, Output, EventEmitter, ViewChild, ElementRef, AfterViewChecked, AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, NgZone, HostListener, Optional, Inject, TemplateRef, inject } from '@angular/core';
+import { Component, OnInit, OnDestroy, OnChanges, Input, Output, EventEmitter, ViewChild, ElementRef, AfterViewChecked, AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, NgZone, HostListener, Optional, Inject, TemplateRef } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 import { HttpClient, HttpContext } from '@angular/common/http';
@@ -43,7 +43,16 @@ import { LocalAgentChatService, projectProductToolPresentations, ContextBudget, 
 import { AgentService, HarnessSlashSubcommand, UsageRegressionAlarm } from '@shared/services/agent.service';
 import { ChatStorageService } from '@shared/services/chat-storage.service';
 import { ChatHistoryService, ChatMessageDto } from '@shared/services/chat-history.service';
-import { RealTimeAudioStreamService } from '../../services/real-time-audio-stream.service';
+import {
+  DEFAULT_VOICE_PLAYBACK_SETTINGS,
+  RealTimeAudioStreamService,
+  VoiceExecutionMode,
+  VoiceModelOption,
+  VoicePeerOption,
+  VoicePlaybackEngine,
+  VoicePlaybackSettings,
+  VoicePlaybackStatus,
+} from '../../services/real-time-audio-stream.service';
 import { CliTranscriptService, CliSessionSummary, CliTranscriptDetail, CliSourceInfo, ChatSyncStatus } from '@shared/services/cli-transcript.service';
 import { FolderService } from '@shared/services/folder.service';
 import { ModelContextService } from '@shared/services/model-context.service';
@@ -832,7 +841,6 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   graphMentionSelectedIndex = 0;
   @ViewChild('chatTextarea') private chatTextarea?: ElementRef<HTMLTextAreaElement>;
   private oneOffMessageListener?: (event: MessageEvent) => void;
-  private readonly realTimeAudioService = inject(RealTimeAudioStreamService, { optional: true });
   speakingMessageIndex: number | null = null;
 
   constructor(
@@ -856,7 +864,8 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     private router: Router,
     /** Present under the real router; spec constructions pass null. */
     @Optional() @Inject(ActivatedRoute) private route: ActivatedRoute | null,
-    @Optional() private endpointRouter?: ServiceEndpointRouter
+    @Optional() private endpointRouter?: ServiceEndpointRouter,
+    @Optional() private readonly realTimeAudioService?: RealTimeAudioStreamService
   ) {}
 
   /**
@@ -3520,6 +3529,12 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       this.updateCurrentSession();
       this.unsubscribeStreamingSubs();
 
+      if (this.voicePlaybackEnabled && this.voicePlaybackSettings.autoPlay
+        && lastMsg && lastMsg.role === 'assistant' && !msg.stopped && !msg.commandOnly
+        && lastMsg.content && lastMsg.content.trim()) {
+        this.toggleSpeakMessage(lastMsg.content, this.messages.length - 1);
+      }
+
       // /config and /provider: the terminal's route picker is the Session configuration dialog.
       if (msg.commandOutcome?.data?.menu === 'session-config' && !msg.stopped) this.openCommandConfig();
       // /auth [provider] and /integrations ...: open the Provider Accounts & Sign-In dialog directly.
@@ -5227,6 +5242,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   toggleSettings(): void {
     if (this.managedEmbedding) return;
     this.showSettings = !this.showSettings;
+    if (this.showSettings && this.voicePlaybackEnabled && !this.voicePlaybackStatus) {
+      this.refreshVoicePlaybackStatus();
+    }
     this.cdr.detectChanges();
   }
 
@@ -6235,12 +6253,153 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     }
   }
 
+  get voicePlaybackSettings(): VoicePlaybackSettings {
+    return this.realTimeAudioService?.settings ?? { ...DEFAULT_VOICE_PLAYBACK_SETTINGS };
+  }
+
+  get voicePlaybackEnabled(): boolean {
+    return Boolean(this.realTimeAudioService?.enabled);
+  }
+
+  get voicePlaybackStatus(): VoicePlaybackStatus | null {
+    return this.realTimeAudioService?.status ?? null;
+  }
+
+  get voicePlaybackStatusLoading(): boolean {
+    return Boolean(this.realTimeAudioService?.statusLoading$.value);
+  }
+
+  get voiceModelsForSelectedEngine(): VoiceModelOption[] {
+    const svc = this.realTimeAudioService;
+    if (!svc) return [];
+    return svc.getModelsForEngine(svc.settings.engine);
+  }
+
+  get kokoroVoiceOptions(): string[] {
+    return this.realTimeAudioService?.getKokoroVoices() ?? [];
+  }
+
+  get voicePeerOptions(): VoicePeerOption[] {
+    return this.realTimeAudioService?.status?.peers ?? [];
+  }
+
+  get voicePlaybackReadyForSelectedMode(): boolean {
+    const status = this.voicePlaybackStatus;
+    if (!status) return false;
+    const mode = this.voicePlaybackSettings.executionMode;
+    if (mode === 'peer') return Boolean(status.peerAvailable);
+    if (mode === 'local') return Boolean(status.localRuntimeInstalled);
+    if (mode === 'staging') return Boolean(status.stagingReachable);
+    return Boolean(status.ready);
+  }
+
+  onVoiceExecutionModeChange(executionMode: VoiceExecutionMode): void {
+    const svc = this.realTimeAudioService;
+    if (!svc) return;
+    const patch: Partial<VoicePlaybackSettings> = { executionMode };
+    if (executionMode === 'peer' && !svc.settings.peer) {
+      const firstPeer = this.voicePeerOptions[0]?.name || '';
+      if (firstPeer) {
+        patch.peer = firstPeer;
+      }
+    }
+    svc.updateSettings(patch);
+    this.cdr.markForCheck();
+  }
+
+  onVoicePeerChange(peer: string): void {
+    this.realTimeAudioService?.updateSettings({ peer });
+    this.cdr.markForCheck();
+  }
+
+  openPeersPage(): void {
+    this.router?.navigate(['/sources'], { queryParams: { tab: 'peers' } });
+  }
+
+  onVoicePlaybackToggle(enabled: boolean): void {
+    const svc = this.realTimeAudioService;
+    if (!svc) return;
+    svc.setEnabled(enabled);
+    if (!enabled) {
+      this.speakingMessageIndex = null;
+    } else {
+      void svc.refreshStatus().finally(() => this.cdr.markForCheck());
+    }
+    this.cdr.markForCheck();
+  }
+
+  onVoiceEngineChange(engine: VoicePlaybackEngine): void {
+    this.realTimeAudioService?.setEngine(engine);
+    this.cdr.markForCheck();
+  }
+
+  onVoiceModelChange(modelId: string): void {
+    this.realTimeAudioService?.updateSettings({ model: modelId });
+    this.cdr.markForCheck();
+  }
+
+  onVoiceNameChange(voice: string): void {
+    this.realTimeAudioService?.updateSettings({ voice });
+    this.cdr.markForCheck();
+  }
+
+  onVoiceSpeedChange(speed: number): void {
+    const numeric = Number(speed);
+    if (Number.isFinite(numeric)) {
+      this.realTimeAudioService?.updateSettings({ speed: numeric });
+      this.cdr.markForCheck();
+    }
+  }
+
+  onVoiceAutoPlayToggle(autoPlay: boolean): void {
+    this.realTimeAudioService?.updateSettings({ autoPlay });
+    this.cdr.markForCheck();
+  }
+
+  refreshVoicePlaybackStatus(): void {
+    const svc = this.realTimeAudioService;
+    if (!svc) return;
+    this.cdr.markForCheck();
+    void svc.refreshStatus().finally(() => this.cdr.markForCheck());
+  }
+
+  openLocalRuntimeDownload(): void {
+    this.router?.navigate(['/sources'], { queryParams: { tab: 'sources', kind: 'local-runtime' } });
+  }
+
+  openLocalModelsPage(): void {
+    this.router?.navigate(['/sources'], { queryParams: { tab: 'local-models' } });
+  }
+
+  testVoicePlayback(): void {
+    const svc = this.realTimeAudioService;
+    if (!svc || !svc.enabled) return;
+    const id = 'voice-test';
+    if (svc.isSpeaking(id)) {
+      svc.stop();
+      this.speakingMessageIndex = null;
+      this.cdr.markForCheck();
+      return;
+    }
+    this.speakingMessageIndex = -1;
+    this.cdr.markForCheck();
+    void svc.speak(id, 'Kompile local voice playback is ready.').then(() => {
+      if (this.speakingMessageIndex === -1) {
+        this.speakingMessageIndex = null;
+      }
+      if (svc.error$.value) {
+        this.snackBar?.open(svc.error$.value, 'Dismiss', { duration: 5000 });
+      }
+      this.cdr.markForCheck();
+    });
+  }
+
   /**
    * Stream real-time TTS audio for an assistant message via the Kompile Web Harness audio endpoint.
    */
   toggleSpeakMessage(content: string, index: number): void {
     const svc = this.realTimeAudioService;
-    if (!svc) {
+    if (!svc || !svc.enabled) {
       return;
     }
     const id = `msg-${index}`;
@@ -6257,7 +6416,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
         this.speakingMessageIndex = null;
       }
       if (svc.error$.value) {
-        this.snackBar?.open(svc.error$.value, 'Dismiss', { duration: 4000 });
+        this.snackBar?.open(svc.error$.value, 'Dismiss', { duration: 5000 });
       }
       this.cdr.markForCheck();
     });

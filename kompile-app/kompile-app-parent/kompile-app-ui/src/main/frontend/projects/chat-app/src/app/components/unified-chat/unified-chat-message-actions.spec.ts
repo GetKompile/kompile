@@ -34,6 +34,7 @@ import { WebSocketService } from '@shared/services/websocket.service';
 import { MatDialog } from '@angular/material/dialog';
 import { MatMenuModule } from '@angular/material/menu';
 import { AgentProvider, RagServiceStatus } from '@shared/models/api-models';
+import { RealTimeAudioStreamService } from '../../services/real-time-audio-stream.service';
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Test helpers
@@ -923,6 +924,63 @@ describe('UnifiedChatComponent — In-Place Message Actions', () => {
       expect(directLink?.getAttribute('href')).toContain('/agents/chat/processes/logs/raw?');
       expect(directLink?.getAttribute('href')).toContain('logId=subprocess%3Amodel-serving-8095.log');
       expect(directLink?.getAttribute('target')).toBe('_blank');
+    });
+  });
+
+  describe('Optional voice playback (Piper / Kokoro)', () => {
+    let originalFetch: typeof window.fetch;
+
+    beforeEach(() => {
+      originalFetch = window.fetch;
+      TestBed.inject(RealTimeAudioStreamService).resetSettings();
+    });
+
+    afterEach(() => {
+      TestBed.inject(RealTimeAudioStreamService).resetSettings();
+      window.fetch = originalFetch;
+    });
+
+    it('hides the speak button by default and shows local-runtime notice + Piper/Kokoro model options when enabled', () => {
+      window.fetch = jasmine.createSpy('fetch').and.resolveTo(
+        new Response(JSON.stringify({
+          configured: true,
+          localRuntimeInstalled: false,
+          stagingReachable: false,
+          ready: false,
+          installCommand: 'kompile install local-runtime',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      ) as unknown as typeof window.fetch;
+
+      component.messages = [
+        { id: 'u1', role: 'user', content: 'Hello', timestamp: new Date() },
+        { id: 'a1', role: 'assistant', content: 'Hi there!', timestamp: new Date() }
+      ];
+      component.isStreaming = false;
+      component.showSettings = true;
+      fixture.detectChanges();
+
+      // Strictly optional by default
+      expect(fixture.nativeElement.querySelector('[data-testid="speak-message-btn"]')).toBeNull();
+      expect(fixture.nativeElement.querySelector('[data-testid="voice-playback-controls"]')).toBeNull();
+
+      // Enable voice playback
+      component.onVoicePlaybackToggle(true);
+      fixture.detectChanges();
+
+      expect(fixture.nativeElement.querySelector('[data-testid="speak-message-btn"]')).not.toBeNull();
+      const notice: HTMLElement | null = fixture.nativeElement.querySelector('[data-testid="voice-local-runtime-notice"]');
+      expect(notice).not.toBeNull();
+      expect(notice?.textContent).toContain('local-runtime');
+      expect(fixture.nativeElement.querySelector('[data-testid="voice-install-local-runtime-btn"]')).not.toBeNull();
+
+      // Switch to Piper and customize model ID
+      component.onVoiceEngineChange('piper');
+      fixture.detectChanges();
+      expect(component.voicePlaybackSettings.model).toBe('piper-en-us-lessac-medium');
+
+      component.onVoiceModelChange('piper-en-gb-alba-medium');
+      fixture.detectChanges();
+      expect(component.voicePlaybackSettings.model).toBe('piper-en-gb-alba-medium');
     });
   });
 });

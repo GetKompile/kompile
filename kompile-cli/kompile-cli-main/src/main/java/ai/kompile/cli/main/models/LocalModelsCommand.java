@@ -394,6 +394,54 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For workflows: compute placement override (e.g. gpu, cpu, gpu:0).")
     private String placement;
 
+    @CommandLine.Option(names = "--mode", defaultValue = "auto",
+            description = "For audio: execution mode (auto | local | peer | staging). Default: ${DEFAULT-VALUE}")
+    private String audioMode = "auto";
+
+    @CommandLine.Option(names = "--peer",
+            description = "For audio: paired TLS peer name when executing via peer mode.")
+    private String audioPeer;
+
+    @CommandLine.Option(names = "--model",
+            description = "For audio: Piper or Kokoro model id (preset, custom local id, or <peer>/<model>).")
+    private String audioModel;
+
+    @CommandLine.Option(names = "--text",
+            description = "For audio: text to synthesize.")
+    private String audioText;
+
+    @CommandLine.Option(names = "--text-stdin",
+            description = "For audio: read UTF-8 text to synthesize from standard input.")
+    private boolean audioTextStdin;
+
+    @CommandLine.Option(names = "--voice",
+            description = "For audio: optional Kokoro voice or multi-speaker Piper speaker id.")
+    private String audioVoice;
+
+    @CommandLine.Option(names = "--language",
+            description = "For audio: optional BCP-47 language code (e.g. en-us).")
+    private String audioLanguage;
+
+    @CommandLine.Option(names = "--speed",
+            description = "For audio: optional speech speed multiplier (0.5 - 2.0).")
+    private Double audioSpeed;
+
+    @CommandLine.Option(names = "--sample-rate",
+            description = "For audio: optional output PCM sample rate in Hz.")
+    private Integer audioSampleRate;
+
+    @CommandLine.Option(names = "--is-phonemes",
+            description = "For audio: treat input text as pre-phonemized IPA.")
+    private Boolean audioIsPhonemes;
+
+    @CommandLine.Option(names = "--staging-url",
+            description = "For audio: optional Model Staging base URL override (or peer://<name>).")
+    private String audioStagingUrl;
+
+    @CommandLine.Option(names = "--stream-ndjson",
+            description = "For audio: emit chunk-by-chunk NDJSON PCM frames to stdout for real-time streaming.")
+    private boolean audioStreamNdjson;
+
     @Override
     public Integer call() {
         Path home = KompileHome.homeDirectory().toPath().toAbsolutePath().normalize();
@@ -547,12 +595,15 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 case "peers", "peer-list" -> (target != null && !target.isBlank())
                         ? PeerModelClient.listPeerModels(home, target.trim())
                         : PeerModelClient.discoverAllPeerModels(home);
+                case "audio", "speak", "tts" -> handleAudioAction(home, installRoot);
                 default -> throw new IllegalArgumentException(
                         "Unknown local-models action: " + action
-                                + " (expected: status, list, search, inspect, download, bootstrap, presets, select, register, workflows, finetune, abliterate, align, distill, peft-create, peft-merge, optimize, pretrain, evaluate, jobs, job, cancel-job, start, stop, restart, remove, config, diagnostics, adapters, peers)");
+                                + " (expected: status, list, search, inspect, download, bootstrap, presets, select, register, workflows, finetune, abliterate, align, distill, peft-create, peft-merge, optimize, pretrain, evaluate, jobs, job, cancel-job, start, stop, restart, remove, config, diagnostics, adapters, peers, audio)");
             };
 
-            if (progressJsonl && ("download".equals(act) || "pull".equals(act))) {
+            if (audioStreamNdjson && ("audio".equals(act) || "speak".equals(act) || "tts".equals(act))) {
+                // Already emitted NDJSON audio chunk frames + done line in handleAudioAction.
+            } else if (progressJsonl && ("download".equals(act) || "pull".equals(act))) {
                 // Already emitted NDJSON progress + final complete line above.
             } else if (progressJsonl && isWorkflowRunAction(act)) {
                 // Already emitted NDJSON events + final complete line.
@@ -563,7 +614,7 @@ public final class LocalModelsCommand implements Callable<Integer> {
             }
             return result.path("ok").asBoolean(true) ? 0 : 1;
         } catch (Exception e) {
-            if (progressJsonl) {
+            if (audioStreamNdjson || progressJsonl) {
                 System.out.println("{\"type\":\"error\",\"ok\":false,\"error\":"
                         + quoteJson(e.getMessage() != null ? e.getMessage() : e.toString()) + "}");
                 System.out.flush();
@@ -705,6 +756,81 @@ public final class LocalModelsCommand implements Callable<Integer> {
             return res;
         }
         return ModelWorkflowService.startWorkflow(home, installRoot, req, null);
+    }
+
+    private ObjectNode handleAudioAction(Path home, Path installRoot) throws Exception {
+        String text = audioText;
+        if (audioTextStdin) {
+            text = new String(System.in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        }
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Usage: kompile local-models audio [--mode auto|local|peer|staging] [--peer <name>] [--model <id>] (--text <text> | --text-stdin)");
+        }
+        String effectiveModel = (audioModel != null && !audioModel.isBlank())
+                ? audioModel.trim()
+                : (target != null && !target.isBlank() ? target.trim() : null);
+        LocalAudioSynthesisService.AudioRequest req = new LocalAudioSynthesisService.AudioRequest(
+                text,
+                effectiveModel,
+                audioVoice,
+                audioLanguage,
+                audioSpeed,
+                audioSampleRate,
+                audioIsPhonemes,
+                audioMode,
+                audioPeer,
+                audioStagingUrl);
+
+        var mapper = JsonUtils.standardMapper();
+        if (audioStreamNdjson) {
+            LocalAudioSynthesisService.SynthesizedAudio result =
+                    LocalAudioSynthesisService.synthesizeStreaming(
+                            home, installRoot, req, java.time.Duration.ofMinutes(3), chunk -> {
+                                try {
+                                    ObjectNode frame = mapper.createObjectNode();
+                                    frame.put("type", "chunk");
+                                    frame.put("sampleRateHz", chunk.sampleRateHz());
+                                    frame.put("channels", chunk.channels());
+                                    frame.put("format", chunk.format());
+                                    frame.put("modelId", chunk.modelId() == null ? "" : chunk.modelId());
+                                    frame.put("via", chunk.via() == null ? "" : chunk.via());
+                                    frame.put("chunkIndex", chunk.chunkIndex());
+                                    frame.put("totalChunks", chunk.totalChunks());
+                                    frame.put("finalChunk", chunk.finalChunk());
+                                    frame.put("audioBase64", java.util.Base64.getEncoder().encodeToString(chunk.pcmBytes()));
+                                    System.out.println(mapper.writeValueAsString(frame));
+                                    System.out.flush();
+                                } catch (Exception ignored) {
+                                }
+                            });
+            ObjectNode done = mapper.createObjectNode();
+            done.put("type", "done");
+            done.put("ok", true);
+            done.put("sampleRateHz", result.sampleRateHz());
+            done.put("channels", result.channels());
+            done.put("format", result.format());
+            done.put("modelId", result.modelId() == null ? "" : result.modelId());
+            done.put("via", result.via() == null ? "" : result.via());
+            done.put("byteLength", result.pcmBytes().length);
+            System.out.println(mapper.writeValueAsString(done));
+            System.out.flush();
+            return done;
+        }
+
+        LocalAudioSynthesisService.SynthesizedAudio result =
+                LocalAudioSynthesisService.synthesizeStreaming(
+                        home, installRoot, req, java.time.Duration.ofMinutes(3), null);
+        ObjectNode out = mapper.createObjectNode();
+        out.put("ok", true);
+        out.put("sampleRateHz", result.sampleRateHz());
+        out.put("channels", result.channels());
+        out.put("format", result.format());
+        out.put("modelId", result.modelId() == null ? "" : result.modelId());
+        out.put("via", result.via() == null ? "" : result.via());
+        out.put("byteLength", result.pcmBytes().length);
+        out.put("audioBase64", java.util.Base64.getEncoder().encodeToString(result.pcmBytes()));
+        return out;
     }
 
     private ObjectNode handleConfig(Path home) throws Exception {

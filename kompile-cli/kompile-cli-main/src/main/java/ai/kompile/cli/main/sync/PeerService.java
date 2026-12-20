@@ -934,6 +934,19 @@ public final class PeerService {
             Function<JsonNode, ObjectNode> advisoryJudge,
             PeerModelHandler.ChatExecutor modelExecutor,
             Path fallbackProjectDir) {
+        return handler(mounts, components, coordination, allowJudge, allowDelete, allowArtifacts,
+                allowModels, allowSearch, allowLogs, allowHostControl, searchableComponents,
+                writeLock, advisoryJudge, modelExecutor, null, fallbackProjectDir);
+    }
+
+    static Function<JsonNode, ObjectNode> handler(SyncPaths mounts, List<String> components,
+            CoordinationStateManager coordination, boolean allowJudge, boolean allowDelete, boolean allowArtifacts,
+            boolean allowModels, boolean allowSearch, boolean allowLogs, boolean allowHostControl, List<String> searchableComponents,
+            ReentrantLock writeLock,
+            Function<JsonNode, ObjectNode> advisoryJudge,
+            PeerModelHandler.ChatExecutor modelExecutor,
+            PeerModelHandler.AudioExecutor audioExecutor,
+            Path fallbackProjectDir) {
         List<String> effectiveSearchable = searchableComponents == null ? components : List.copyOf(searchableComponents);
         ReentrantLock effectiveLock = writeLock != null ? writeLock : new ReentrantLock();
         Path projectDir = coordination != null ? coordination.getProjectRoot() : fallbackProjectDir;
@@ -965,7 +978,8 @@ public final class PeerService {
                     }
                     if (PeerModelHandler.isModelOp(op)) {
                         if (models == null) models = new PeerModelHandler(
-                                mounts.scopeRoot(), resolveInstallRootFor(mounts.scopeRoot()), allowModels, modelExecutor);
+                                mounts.scopeRoot(), resolveInstallRootFor(mounts.scopeRoot()),
+                                allowModels, modelExecutor, audioExecutor);
                         return models.handle(request);
                     }
                     if (PeerSearchHandler.isSearchOp(op)) {

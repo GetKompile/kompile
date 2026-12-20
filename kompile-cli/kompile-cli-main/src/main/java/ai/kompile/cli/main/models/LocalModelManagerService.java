@@ -274,6 +274,25 @@ public final class LocalModelManagerService {
             }
         }
 
+        // 2b. Registered local audio_synthesis (Piper/Kokoro) models from registry.json so both
+        //     local inventory and peer model discovery expose them with audio metadata.
+        for (LocalAudioSynthesisService.ResolvedLocalAudioModel audioModel :
+                LocalAudioSynthesisService.listLocalAudioModels(normHome, normInstall)) {
+            String key = audioModel.modelId().toLowerCase(Locale.ROOT);
+            ObjectNode node = byIdLower.computeIfAbsent(key, k -> {
+                ObjectNode n = createModelNode(audioModel.modelId(), "local-registry", audioModel.modelPath());
+                n.put("sizeBytes", safeFileSize(audioModel.modelPath()));
+                n.put("removable", false);
+                return n;
+            });
+            node.put("type", "audio_synthesis");
+            node.put("audioBackend", audioModel.backend());
+            node.put("sampleRateHz", audioModel.sampleRateHz());
+            if (audioModel.defaultVoice() != null && !audioModel.defaultVoice().isBlank()) {
+                node.put("defaultVoice", audioModel.defaultVoice());
+            }
+        }
+
         // 3. KompileLocalModels.discover() when local runtime is loaded on classpath
         if (InstalledCliExtensions.isLocalRuntimePresent()) {
             try {
