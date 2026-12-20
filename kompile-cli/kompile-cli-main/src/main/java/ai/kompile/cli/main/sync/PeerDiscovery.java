@@ -241,6 +241,7 @@ public final class PeerDiscovery {
                             .put("allowAutoPair", parsed.path("allowAutoPair").asBoolean(true))
                             .put("allowSearch", parsed.path("allowSearch").asBoolean(true))
                             .put("allowArtifacts", parsed.path("allowArtifacts").asBoolean(false))
+                            .put("allowModels", parsed.path("allowModels").asBoolean(false))
                             .put("alreadyPaired", pairedName != null);
                     if (pairedName != null) {
                         entry.put("pairedName", pairedName);
@@ -286,7 +287,7 @@ public final class PeerDiscovery {
     private static String findPairedName(Map<String, ObjectNode> pairedPeers, String fp, String homeId, String address) {
         for (Map.Entry<String, ObjectNode> e : pairedPeers.entrySet()) {
             ObjectNode p = e.getValue();
-            if (p == null) continue;
+            if (p == null || p.path("inboundOnly").asBoolean(false)) continue;
             if (!fp.isEmpty() && fp.equalsIgnoreCase(p.path("fingerprint").asText(""))) return e.getKey();
             if (!homeId.isEmpty() && homeId.equals(p.path("remoteHomeId").asText(""))) return e.getKey();
             if (address.equals(p.path("address").asText(""))) return e.getKey();

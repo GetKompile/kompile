@@ -216,13 +216,22 @@ class SyncBootstrapAndCatalogTest {
         assertEquals(SyncArtifactDeployer.Strategy.REMOTE_INSTALL_SCRIPT, releasePlan.strategy());
 
         // 6. Slim harness preset (launcher, cli-harness, chat-harness, remote-cli) uses DIRECT_COPY
-        //    even across DIFFERENT OS/arch AND DIFFERENT GPU backends!
+        //    even across DIFFERENT OS/arch AND DIFFERENT GPU backends, and NEVER pushes a full
+        //    cli-only jar as cli-harness — it resolves the slim cli-harness jar from repo target/ instead.
         write(localInstall.resolve("lib/kompile-chat-harness.jar"), "fake-chat-harness");
         write(localInstall.resolve("lib/kompile-remote.jar"), "fake-remote-cli");
+        assertThrows(IOException.class, () -> SyncArtifactDeployer.plan(
+                SyncCatalog.HARNESS_ARTIFACTS, "cpu", localInstall, localProbe, macTarget, null, false));
+        Path builtHarnessJar = fakeRepo.resolve("kompile-cli/kompile-cli-harness/target/kompile-cli-harness-0.1.0-SNAPSHOT-shaded.jar");
+        write(builtHarnessJar, "slim-cli-harness-jar");
         var crossOsHarnessPlan = SyncArtifactDeployer.plan(
-                SyncCatalog.HARNESS_ARTIFACTS, "cpu", localInstall, localProbe, macTarget, null, false);
+                SyncCatalog.HARNESS_ARTIFACTS, "cpu", localInstall, localProbe, macTarget, fakeRepo, false);
         assertEquals(SyncArtifactDeployer.Strategy.DIRECT_COPY, crossOsHarnessPlan.strategy());
         assertEquals(4, crossOsHarnessPlan.items().size());
+        var harnessItem = crossOsHarnessPlan.items().stream()
+                .filter(i -> SyncCatalog.ARTIFACT_CLI_HARNESS.equals(i.spec().family()))
+                .findFirst().orElseThrow();
+        assertEquals(builtHarnessJar, harnessItem.localSource());
 
         // 7. Follow-on local-runtime companion IS backend-coupled and fails closed across mismatched lanes.
         write(localInstall.resolve("lib/kompile-local-runtime.jar"), "fake-local-runtime");

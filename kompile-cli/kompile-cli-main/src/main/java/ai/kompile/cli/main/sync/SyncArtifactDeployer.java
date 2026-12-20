@@ -783,9 +783,25 @@ final class SyncArtifactDeployer {
 
     static Path resolveLocalArtifact(ArtifactSpec spec, Path localInstallRoot, Path repoRoot) {
         if (localInstallRoot != null) {
-            Path installed = SafePaths.resolveTrustedPrefix(localInstallRoot).resolve(spec.relativeDest());
-            if (Files.isRegularFile(installed)) {
-                return installed;
+            boolean installMatchesVariant = true;
+            if (SyncCatalog.ARTIFACT_CLI_HARNESS.equals(spec.family())
+                    || SyncCatalog.ARTIFACT_CLI.equals(spec.family())) {
+                RemoteInstallProbe localProbe = RemoteInstallProbe.probeLocal(localInstallRoot);
+                boolean isHarnessVariant = "cli-harness".equalsIgnoreCase(localProbe.installedVariant());
+                if (SyncCatalog.ARTIFACT_CLI_HARNESS.equals(spec.family()) && !isHarnessVariant) {
+                    // Never push a backend-coupled full cli jar (e.g. 2.5G CUDA x86_64) as the
+                    // slim backend-agnostic cli-harness artifact; fall back to repo target/ instead.
+                    installMatchesVariant = false;
+                } else if (SyncCatalog.ARTIFACT_CLI.equals(spec.family()) && isHarnessVariant) {
+                    // Symmetrically, never push a slim cli-harness jar when full cli was requested.
+                    installMatchesVariant = false;
+                }
+            }
+            if (installMatchesVariant) {
+                Path installed = SafePaths.resolveTrustedPrefix(localInstallRoot).resolve(spec.relativeDest());
+                if (Files.isRegularFile(installed)) {
+                    return installed;
+                }
             }
         }
         if (repoRoot != null) {

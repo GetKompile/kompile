@@ -1000,4 +1000,118 @@ class ChatWorkspaceControllerTest {
         assertEquals(4, rich.turns().size(), "Should return live external turns without duplicating carried-over turns");
         assertEquals("External reply", rich.turns().get(3).content());
     }
+
+    @Test void peerChatFederationListsPeersBrowsesRichTranscriptAndResumesWithProjectAutoMatch() throws Exception {
+        Path projAlpha = Files.createDirectory(temp.resolve("alpha-repo"));
+        Path projBeta = Files.createDirectory(temp.resolve("beta-repo"));
+        controller.addProject(new ChatWorkspaceController.ProjectRequest(projAlpha.toString()));
+        var betaProject = controller.addProject(new ChatWorkspaceController.ProjectRequest(projBeta.toString()));
+
+        var sourcesSvc = org.mockito.Mockito.mock(ai.kompile.app.services.agent.HarnessSourcesWebService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(controller, "sourcesWebService", sourcesSvc);
+        var mapper = ai.kompile.cli.common.util.JsonUtils.standardMapper();
+
+        // 1. peer-sources returns paired TLS peers + inbound-only status.
+        var peersPayload = mapper.createObjectNode().put("ok", true);
+        var peersArr = peersPayload.putArray("peers");
+        peersArr.addObject()
+                .put("name", "spark")
+                .put("address", "tls://10.0.0.5:7337")
+                .put("remoteHostname", "dgx-spark")
+                .put("validSyncPeer", true)
+                .put("reciprocal", true)
+                .put("remoteAllowChats", true);
+        peersArr.addObject()
+                .put("name", "laptop")
+                .put("address", "")
+                .put("inboundOnly", true);
+        org.mockito.Mockito.when(sourcesSvc.listPeers()).thenReturn(peersPayload);
+
+        var sources = controller.peerSources();
+        assertEquals(2, sources.size());
+        assertEquals("spark", sources.get(0).name());
+        assertTrue(sources.get(0).allowChats());
+        assertTrue(sources.get(0).reciprocal());
+        assertEquals("laptop", sources.get(1).name());
+        assertTrue(sources.get(1).inboundOnly());
+        assertFalse(sources.get(1).allowChats());
+
+        // 2. peer-folders/{peer} lists remote chats cleanly.
+        var chatsPayload = mapper.createObjectNode().put("ok", true).put("peer", "spark").put("available", true);
+        chatsPayload.putArray("chats").addObject()
+                .put("peer", "spark")
+                .put("sessionId", "remote-sess-1")
+                .put("source", "kompile")
+                .put("sourceDisplayName", "Kompile")
+                .put("title", "Optimize Triton matmul")
+                .put("messageCount", 6)
+                .put("lastModifiedMillis", 1_700_000_000_000L)
+                .put("workingDirectory", "/home/remote/beta-repo")
+                .put("projectName", "beta-repo")
+                .put("model", "qwen3.8-27b")
+                .put("liveActive", true)
+                .put("activeReason", "Active on peer");
+        org.mockito.Mockito.when(sourcesSvc.peerChats("spark", null, null, true, 50, false))
+                .thenReturn(chatsPayload);
+
+        var folder = controller.peerFolder("spark", false, null, null, true, null);
+        assertTrue(folder.available());
+        assertNull(folder.error());
+        assertEquals(1, folder.chats().size());
+        assertEquals("Optimize Triton matmul", folder.chats().get(0).title());
+        assertEquals("beta-repo", folder.chats().get(0).projectName());
+        assertTrue(folder.chats().get(0).liveActive());
+
+        // 3. peer-transcript parses rich turns (thinking + tool call cards + metadata + pagination).
+        var readPayload = mapper.createObjectNode()
+                .put("ok", true).put("peer", "spark").put("source", "kompile")
+                .put("sourceDisplayName", "Kompile").put("sessionId", "remote-sess-1")
+                .put("title", "Optimize Triton matmul").put("workingDirectory", "/home/remote/beta-repo")
+                .put("projectName", "beta-repo").put("totalTurns", 4).put("startIndex", 2)
+                .put("hasMore", true).put("nextBefore", 2).put("externallyActive", false);
+        readPayload.putObject("metadata").put("source", "kompile").put("sourceDisplayName", "Kompile")
+                .put("provider", "kompile-local").put("model", "qwen3.8-27b");
+        var turnsArr = readPayload.putArray("turns");
+        turnsArr.addObject().put("role", "user").put("content", "Profile kernel").putArray("toolUses");
+        var aTurn = turnsArr.addObject().put("role", "assistant").put("content", "Found warp stall.")
+                .put("thinking", "Inspecting SM occupancy");
+        var tc = aTurn.putArray("toolUses").addObject()
+                .put("callId", "c1").put("tool", "read").put("toolName", "read")
+                .put("input", "matmul.cu").put("status", "completed").put("ok", true);
+        tc.putObject("detail").put("displayName", "read").put("preview", "ok");
+        org.mockito.Mockito.when(sourcesSvc.peerChatRead("spark", "remote-sess-1", "kompile", 100, null))
+                .thenReturn(readPayload);
+
+        var transcript = controller.peerTranscript("spark", "remote-sess-1", "kompile", null, null);
+        assertEquals("spark", transcript.peer());
+        assertEquals("Optimize Triton matmul", transcript.title());
+        assertEquals(2, transcript.turns().size());
+        assertEquals("Inspecting SM occupancy", transcript.turns().get(1).thinking());
+        assertEquals("read", transcript.turns().get(1).toolUses().get(0).tool());
+        assertEquals(Integer.valueOf(2), transcript.nextBefore());
+        assertEquals("qwen3.8-27b", transcript.metadata().model());
+
+        // 4. peer/resume auto-matches local "beta-repo" project from remoteWorkingDirectory!
+        var resumePayload = mapper.createObjectNode()
+                .put("ok", true).put("peer", "spark").put("remoteSessionId", "remote-sess-1")
+                .put("source", "kompile").put("reused", false).put("turnsImported", 4)
+                .put("remoteWorkingDirectory", "/home/remote/beta-repo");
+        resumePayload.putObject("project")
+                .put("id", betaProject.id()).put("name", betaProject.name())
+                .put("workingDirectory", betaProject.workingDirectory());
+        resumePayload.putObject("chat")
+                .put("id", "local-resumed-1").put("name", "Optimize Triton matmul")
+                .put("framework", "standard").put("route", "peer:spark");
+        org.mockito.Mockito.when(sourcesSvc.peerChatResume(
+                "spark", "remote-sess-1", "kompile", projBeta.toRealPath().toString(), false))
+                .thenReturn(resumePayload);
+
+        var resumed = controller.resumePeerChat(new ChatWorkspaceController.PeerResumeRequest(
+                "spark", "remote-sess-1", "kompile", null, null, "/home/remote/beta-repo", false));
+        assertEquals(betaProject.id(), resumed.project().id());
+        assertEquals("local-resumed-1", resumed.chat().id());
+        assertEquals("peer:spark", resumed.chat().route());
+        assertEquals(4, resumed.turnsImported());
+        assertFalse(resumed.reused());
+    }
 }

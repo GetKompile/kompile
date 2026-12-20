@@ -992,8 +992,13 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       address: d.address,
       autoAttachSource: this.peerAutoAttach
     }).pipe(finalize(() => this.busy = false)).subscribe({
-      next: () => {
-        this.notify(`Connected to discovered peer '${name}' (${d.address})`);
+      next: res => {
+        const rec = res?.reciprocal;
+        if (rec?.registered && rec?.mode === 'bilateral') {
+          this.notify(`Connected bilaterally with peer '${name}' (${d.address})`);
+        } else {
+          this.notify(`Connected to discovered peer '${name}' (${d.address})`);
+        }
         this.refreshAll();
         this.scanLanPeers(true);
       },
@@ -1016,8 +1021,13 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     if (this.peerFingerprint.trim()) body.fingerprint = this.peerFingerprint.trim();
     if (this.peerTokenFile.trim()) body.tokenFile = this.peerTokenFile.trim();
     this.api.addPeer(body).pipe(finalize(() => this.busy = false)).subscribe({
-      next: () => {
-        this.notify(`Connected to peer '${this.peerName.trim()}'`);
+      next: res => {
+        const rec = res?.reciprocal;
+        if (rec?.registered && rec?.mode === 'bilateral') {
+          this.notify(`Connected bilaterally with peer '${this.peerName.trim()}'`);
+        } else {
+          this.notify(`Connected to peer '${this.peerName.trim()}'`);
+        }
         this.peerName = '';
         this.peerAddress = '';
         this.peerFingerprint = '';
@@ -2087,6 +2097,12 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     return this.peerModelsResponse?.models || [];
   }
 
+  get peerModelErrors(): Array<{ peer: string; error: string }> {
+    return (this.peerModelsResponse?.peers || [])
+      .filter(p => !p.ok && !!p.error)
+      .map(p => ({ peer: p.peer, error: p.error || '' }));
+  }
+
   private applyListenerStatus(res: PeerListenerStatus): void {
     this.peerListener = res;
     if (res.localHomeId) this.localHomeId = res.localHomeId;
@@ -2096,6 +2112,16 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     }
     if (res.localFingerprint) this.localFingerprint = res.localFingerprint;
     if (res.localTokenFile) this.localTokenFile = res.localTokenFile;
+    if (res.listening) {
+      if (res.bind) this.listenerBind = res.bind;
+      if (res.port) this.listenerPort = res.port;
+      if (res.allowSearch != null) this.listenerAllowSearch = !!res.allowSearch;
+      if (res.allowArtifacts != null) this.listenerAllowArtifacts = !!res.allowArtifacts;
+      if (res.allowModels != null) this.listenerAllowModels = !!res.allowModels;
+      if (res.allowDelete != null) this.listenerAllowDelete = !!res.allowDelete;
+      if (res.allowJudge != null) this.listenerAllowJudge = !!res.allowJudge;
+      if (res.broadcast != null) this.listenerBroadcast = !!res.broadcast;
+    }
   }
 
   get localPeerPairingCommand(): string {

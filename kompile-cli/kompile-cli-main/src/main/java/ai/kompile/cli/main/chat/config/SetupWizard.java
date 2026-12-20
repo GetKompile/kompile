@@ -85,6 +85,7 @@ public class SetupWizard {
 
     enum StandardRuntime {
         KOMPILE_LOCAL,
+        KOMPILE_PEER,
         EXTERNAL_LOCAL,
         DIRECT,
         KOMPILE
@@ -389,6 +390,7 @@ public class SetupWizard {
 
     private static final List<String> STANDARD_RUNTIME_OPTIONS = List.of(
             "Kompile local model — start the packaged first-party serving subprocess (no full Kompile instance)",
+            "Kompile peer model — run a local model hosted on a paired TLS peer (no local GPU required)",
             "External local endpoint — OpenAI-compatible (no Kompile instance)",
             "Direct model provider — cloud API (no Kompile instance)",
             "Kompile instance — connect to one or start the installed kompile-chat service"
@@ -2056,6 +2058,12 @@ public class SetupWizard {
                 System.out.println();
                 yield new ProviderSelection("kompile-local", "kompile-local", AuthMethod.NONE);
             }
+            case KOMPILE_PEER -> {
+                System.out.println("  → " + GREEN
+                        + "Kompile peer model — local model hosted on a paired TLS peer" + RESET);
+                System.out.println();
+                yield new ProviderSelection("kompile-peer", "kompile-peer", AuthMethod.NONE);
+            }
             case EXTERNAL_LOCAL -> selectExternalLocalProvider(reader);
             case DIRECT -> selectProvider(reader, directVendorOrder());
             case KOMPILE -> {
@@ -2767,8 +2775,8 @@ public class SetupWizard {
     public static String promptBaseUrl(LineReader reader, String provider) {
         String defaultUrl = ChatConfig.getDefaultBaseUrl(provider);
 
-        if ("kompile-local".equals(provider)) {
-            // The bootstrap assigns a private loopback endpoint for this session.
+        if ("kompile-local".equals(provider) || "kompile-peer".equals(provider)) {
+            // Local serving binds a private loopback endpoint; peer serving tunnels over pinned mTLS.
             return null;
         }
 

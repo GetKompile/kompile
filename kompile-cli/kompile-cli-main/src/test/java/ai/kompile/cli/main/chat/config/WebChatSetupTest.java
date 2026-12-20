@@ -196,7 +196,7 @@ class WebChatSetupTest {
             assertEquals(SetupWizard.chatModeValues(), values(result.path("modes"), "id"));
             assertEquals(SetupWizard.chatModeOptions(), values(result.path("modes"), "label"));
             assertEquals(SetupWizard.standardRuntimeOptions(), values(result.path("runtimes"), "label"));
-            assertEquals(List.of("kompile-local", "external-local", "direct", "kompile"), values(result.path("runtimes"), "id"));
+            assertEquals(List.of("kompile-local", "kompile-peer", "external-local", "direct", "kompile"), values(result.path("runtimes"), "id"));
             assertEquals(ChatConfig.getPassthroughAgentOrder(), values(result.path("frameworks"), "id"));
             var custom = result.path("vendors").get(0);
             assertEquals(List.of(SetupWizard.authMethodLabel("custom", SetupWizard.AuthMethod.NONE),

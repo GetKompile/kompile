@@ -579,6 +579,7 @@
                 <span *ngFor="let c of (peerListener?.components || [])" class="badge">{{ c }}</span>
                 <span *ngIf="peerListener?.broadcast !== false" class="badge ok-badge">broadcasting</span>
                 <span *ngIf="peerListener?.allowSearch" class="badge ok-badge">search</span>
+                <span *ngIf="peerListener?.allowModels" class="badge ok-badge" data-testid="listener-models-badge">models</span>
                 <span *ngIf="peerListener?.allowArtifacts" class="badge">artifacts</span>
                 <span *ngIf="peerListener?.allowDelete" class="badge warn-badge">delete</span>
                 <span *ngIf="peerListener?.allowJudge" class="badge">judge</span>
@@ -629,6 +630,9 @@
                 <div class="row-title">
                   <strong>{{ peerKey(p) }}</strong>
                   <span *ngIf="p.address" class="badge">{{ p.address }}</span>
+                  <span *ngIf="!p.address && p.remoteAddress" class="badge muted-badge">{{ p.remoteAddress }}</span>
+                  <span *ngIf="p.inboundOnly" class="badge warn-badge" data-testid="inbound-peer-badge">inbound · no listener</span>
+                  <span *ngIf="p.reciprocal && !p.inboundOnly" class="badge ok-badge" data-testid="bilateral-peer-badge">bilateral</span>
                   <span *ngIf="peerBackendLabel(p)" class="badge backend-badge" data-testid="peer-backend-badge">
                     {{ peerBackendLabel(p) }}
                   </span>
@@ -636,6 +640,7 @@
                     plugins: {{ peerPluginsList(p).length }}
                   </span>
                   <span *ngIf="peerAllowsArtifactPush(p) === true" class="badge ok-badge">push-enabled</span>
+                  <span *ngIf="p.remoteAllowModels" class="badge ok-badge" data-testid="peer-models-enabled-badge">models</span>
                   <span *ngIf="isInvalidPeer(p)" class="badge warn-badge" data-testid="invalid-peer-badge">
                     {{ p.duplicateOf ? ('duplicate of ' + p.duplicateOf) : 'invalid · same Kompile home' }}
                   </span>
@@ -648,19 +653,22 @@
                 <div *ngIf="!isInvalidPeer(p) && peerArtifactsList(p).length > 0" class="muted small">
                   Installed: {{ peerArtifactsList(p).join(', ') }}
                 </div>
+                <div *ngIf="!isInvalidPeer(p) && p.inboundOnly && p.reciprocalNote" class="muted small">
+                  {{ p.reciprocalNote }}
+                </div>
                 <div *ngIf="isInvalidPeer(p)" class="muted small">{{ peerInvalidReason(p) }}</div>
               </div>
               <div class="row-actions">
-                <a *ngIf="!isInvalidPeer(p)" mat-stroked-button [href]="peerLogsUrl(peerKey(p))"
+                <a *ngIf="!isInvalidPeer(p) && !p.inboundOnly" mat-stroked-button [href]="peerLogsUrl(peerKey(p))"
                    data-testid="peer-logs-link" title="Browse this peer host's process and model-serving logs">
                   <mat-icon>article</mat-icon> Logs
                 </a>
-                <button *ngIf="!isInvalidPeer(p)" mat-stroked-button color="primary" type="button"
+                <button *ngIf="!isInvalidPeer(p) && !p.inboundOnly" mat-stroked-button color="primary" type="button"
                         (click)="openPeerDistribution(peerKey(p))" [disabled]="busy"
                         data-testid="peer-distribution-btn">
                   <mat-icon>inventory_2</mat-icon> Backends &amp; Plugins
                 </button>
-                <button mat-stroked-button (click)="checkPeer(peerKey(p))" [disabled]="busy">Check Status</button>
+                <button *ngIf="!p.inboundOnly" mat-stroked-button (click)="checkPeer(peerKey(p))" [disabled]="busy">Check Status</button>
                 <button mat-icon-button color="warn" (click)="removePeer(peerKey(p))" [disabled]="busy" aria-label="Remove peer">
                   <mat-icon>delete</mat-icon>
                 </button>
@@ -1698,6 +1706,11 @@
             No paired peers are currently advertising models. Start a peer listener with <code>--allow-models</code>
             on a host that has local models installed.
           </p>
+          <div *ngIf="!peerModelsLoading && peerModelErrors.length > 0" class="muted small" data-testid="peer-model-errors">
+            <div *ngFor="let pe of peerModelErrors">
+              <strong>{{ pe.peer }}</strong>: {{ pe.error }}
+            </div>
+          </div>
           <div class="item-list" *ngIf="!peerModelsLoading && peerModels.length > 0">
             <div class="row-item" *ngFor="let pm of peerModels">
               <div class="row-main">

@@ -313,6 +313,35 @@ public final class LocalModelManagerService {
         // Attach active local serving status and reconciled thinking/context metadata
         ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.KompileStatusMetadata stagingStatus =
                 ai.kompile.cli.main.chat.config.LocalRunnerMetadataProber.probeKompileStatus(stagingUrl).orElse(null);
+        if (stagingStatus != null && stagingStatus.modelId() != null && !stagingStatus.modelId().isBlank()) {
+            String stagedKey = stagingStatus.modelId().toLowerCase(Locale.ROOT);
+            ObjectNode stagedNode = byIdLower.computeIfAbsent(stagedKey, k -> {
+                ObjectNode n = MAPPER.createObjectNode();
+                n.put("id", stagingStatus.modelId());
+                n.put("source", "staging");
+                n.put("sizeBytes", 0L);
+                n.put("removable", false);
+                return n;
+            });
+            stagedNode.put("staged", true);
+            stagedNode.put("stagingUrl", stagingUrl);
+        }
+        // Include any actively running local serving daemon whose model lives outside the default scan dirs.
+        for (RunningServer srv : activeServers) {
+            if (srv == null || srv.modelId() == null || srv.modelId().isBlank()) continue;
+            String key = srv.modelId().toLowerCase(Locale.ROOT);
+            byIdLower.computeIfAbsent(key, k -> {
+                ObjectNode n = MAPPER.createObjectNode();
+                n.put("id", srv.modelId());
+                n.put("source", "running-server");
+                if (srv.modelPath() != null && !srv.modelPath().isBlank()) {
+                    n.put("path", srv.modelPath());
+                }
+                n.put("sizeBytes", 0L);
+                n.put("removable", false);
+                return n;
+            });
+        }
         LocalModelRuntimeConfig runtimeConfig = LocalModelRuntimeConfig.load(normHome);
         String configuredDiagSig = LocalModelDiagnosticsConfig.load(normHome).signature();
         for (ObjectNode node : byIdLower.values()) {

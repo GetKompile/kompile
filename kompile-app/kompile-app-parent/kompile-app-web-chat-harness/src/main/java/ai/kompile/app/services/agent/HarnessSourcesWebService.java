@@ -117,6 +117,7 @@ public class HarnessSourcesWebService {
     private final boolean useWarmWorker;
     private final Map<String, CachedNode> readCache = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<ObjectNode>> inFlightReads = new ConcurrentHashMap<>();
+    private volatile long lastPeersDirSignature = Long.MIN_VALUE;
     private final Map<String, LocalModelDownloadJob> downloadJobs = new ConcurrentHashMap<>();
     private final AtomicReference<Process> managedListenerProcess = new AtomicReference<>();
     private final AtomicReference<Thread> listenerShutdownHook = new AtomicReference<>();
@@ -499,6 +500,7 @@ public class HarnessSourcesWebService {
     }
 
     public ObjectNode listPeers() throws IOException {
+        invalidateCacheIfPeersChanged();
         ObjectNode list = runCachedReadJson(List.of("peer", "list"));
         if (!list.has("localIdentityInitialized")) {
             Path home = effectiveHome();
@@ -1473,6 +1475,71 @@ public class HarnessSourcesWebService {
         return runJson(args);
     }
 
+    public ObjectNode peerChats(String peerName, String source, String query,
+                                boolean includeNative, Integer limit, boolean forceRefresh) throws IOException {
+        invalidateCacheIfPeersChanged();
+        List<String> args = new ArrayList<>(List.of("peer", "chats"));
+        if (peerName != null && !peerName.isBlank()) {
+            args.add(validateName(peerName, "peer"));
+        }
+        if (source != null && !source.isBlank()) {
+            args.add("--source");
+            args.add(cleanValue(source, "source"));
+        }
+        if (query != null && !query.isBlank()) {
+            args.add("--query");
+            args.add(cleanValue(query, "query"));
+        }
+        if (!includeNative) {
+            args.add("--no-native");
+        }
+        if (limit != null && limit > 0) {
+            args.add("--limit");
+            args.add(Integer.toString(Math.min(limit, 200)));
+        }
+        return forceRefresh ? runJson(args) : runCachedReadJson(args);
+    }
+
+    public ObjectNode peerChatRead(String peerName, String sessionId, String source,
+                                   Integer limit, Integer before) throws IOException {
+        String validPeer = validateName(peerName, "peer");
+        String cleanSession = cleanValue(sessionId, "sessionId");
+        List<String> args = new ArrayList<>(List.of("peer", "chat-read", validPeer, cleanSession));
+        if (source != null && !source.isBlank()) {
+            args.add("--source");
+            args.add(cleanValue(source, "source"));
+        }
+        if (limit != null && limit > 0) {
+            args.add("--limit");
+            args.add(Integer.toString(Math.min(limit, 500)));
+        }
+        if (before != null && before >= 0) {
+            args.add("--before");
+            args.add(Integer.toString(before));
+        }
+        return runJson(args);
+    }
+
+    public ObjectNode peerChatResume(String peerName, String sessionId, String source,
+                                     String workingDirectory, boolean forceNew) throws IOException {
+        String validPeer = validateName(peerName, "peer");
+        String cleanSession = cleanValue(sessionId, "sessionId");
+        String normalizedProject = normalizeProject(workingDirectory);
+        if (normalizedProject == null) {
+            throw new IllegalArgumentException("workingDirectory is required to resume a peer chat.");
+        }
+        List<String> args = new ArrayList<>(List.of("peer", "chat-resume", validPeer, cleanSession,
+                "--project", normalizedProject));
+        if (source != null && !source.isBlank()) {
+            args.add("--source");
+            args.add(cleanValue(source, "source"));
+        }
+        if (forceNew) {
+            args.add("--force-new");
+        }
+        return runJson(args);
+    }
+
     public ObjectNode transferPeerArtifacts(String name, String direction, List<String> artifacts,
                                             String backend, boolean apply) throws IOException {
         String validPeer = validateName(name, "name");
@@ -1861,6 +1928,31 @@ public class HarnessSourcesWebService {
             args.add("--yes");
         }
         return runJson(args);
+    }
+
+    private void invalidateCacheIfPeersChanged() {
+        if (!enableReadCache) return;
+        Path peersDir = effectiveHome().resolve("sync").resolve("peers");
+        long sig = 0L;
+        if (Files.isDirectory(peersDir)) {
+            try {
+                sig = Files.getLastModifiedTime(peersDir).toMillis();
+                try (var stream = Files.list(peersDir)) {
+                    for (Path p : stream.toList()) {
+                        sig = 31L * sig + Files.getLastModifiedTime(p).toMillis() + p.getFileName().toString().hashCode();
+                    }
+                }
+            } catch (IOException ignored) {
+                return;
+            }
+        }
+        long prev = lastPeersDirSignature;
+        if (prev != sig) {
+            lastPeersDirSignature = sig;
+            if (prev != Long.MIN_VALUE) {
+                readCache.clear();
+            }
+        }
     }
 
     private ObjectNode runCachedReadJson(List<String> rawArgs) throws IOException {

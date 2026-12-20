@@ -14,6 +14,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.net.BindException;
+import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -32,6 +33,7 @@ import java.util.function.Supplier;
 
 /** Shared CLI/chat/MCP peer API; no web app, remote shell, or remote judge-control mutation. */
 public final class PeerService {
+    static final String OP_REGISTER_PEER = "register_peer";
     private static final Map<Path, PeerServer> SERVERS = new ConcurrentHashMap<>();
     private static final Map<Path, PeerDiscovery.Broadcaster> BROADCASTERS = new ConcurrentHashMap<>();
     private static final Map<Path, ObjectNode> LISTENER_META = new ConcurrentHashMap<>();
@@ -81,6 +83,14 @@ public final class PeerService {
                     if (!remoteHomeId.isBlank()) item.put("remoteHomeId", remoteHomeId);
                     String remoteHostname = peer.path("remoteHostname").asText("");
                     if (!remoteHostname.isBlank()) item.put("remoteHostname", remoteHostname);
+                    if (peer.path("reciprocal").asBoolean(false)) item.put("reciprocal", true);
+                    if (peer.path("inboundOnly").asBoolean(false)) item.put("inboundOnly", true);
+                    String remoteAddress = peer.path("remoteAddress").asText("");
+                    if (!remoteAddress.isBlank()) item.put("remoteAddress", remoteAddress);
+                    String lastSeenAt = peer.path("lastSeenAt").asText("");
+                    if (!lastSeenAt.isBlank()) item.put("lastSeenAt", lastSeenAt);
+                    String reciprocalNote = peer.path("reciprocalNote").asText("");
+                    if (!reciprocalNote.isBlank()) item.put("reciprocalNote", reciprocalNote);
                     copyPeerBackendMetadata(peer, item);
                     if (validation.duplicateOf() != null) item.put("duplicateOf", validation.duplicateOf());
                     if (!validation.valid() && validation.reason() != null) item.put("invalidReason", validation.reason());
@@ -97,6 +107,9 @@ public final class PeerService {
             case "models" -> peerModels(args);
             case "logs" -> peerLogs(args);
             case "log" -> peerLogRead(args);
+            case "chats" -> peerChats(args);
+            case "chat_read", "chat-read" -> peerChatRead(args);
+            case "chat_resume", "chat-resume" -> peerChatResume(args);
             case "inbox" -> {
                 var result = ok().put("coordinationSessionId", coordination.getSessionId());
                 result.set("messages", ai.kompile.cli.common.util.JsonUtils.standardMapper().valueToTree(coordination.readMessages(args.path("limit").asInt(20))));
@@ -173,6 +186,48 @@ public final class PeerService {
                 args.path("maxMatches").asInt(0));
     }
 
+    private ObjectNode peerChats(JsonNode args) throws IOException {
+        String peerTarget = args.path("peer").asText("").trim();
+        if (peerTarget.isEmpty()) peerTarget = "all";
+        String source = args.path("source").asText("").trim();
+        String query = args.path("query").asText("").trim();
+        String projectFilter = args.path("projectFilter").asText("").trim();
+        boolean includeNative = !args.has("includeNative") || args.path("includeNative").asBoolean(true);
+        int limit = args.path("limit").asInt(50);
+        return PeerChatClient.listFederatedChats(home, peerTarget, source, query, projectFilter, includeNative, limit);
+    }
+
+    private ObjectNode peerChatRead(JsonNode args) throws IOException {
+        String peerName = required(args, "peer");
+        String sessionId = args.path("chatSessionId").asText(
+                args.path("sessionId").asText(
+                        args.path("session").asText(args.path("path").asText("")))).trim();
+        if (sessionId.isEmpty()) {
+            throw new IllegalArgumentException("chatSessionId (or sessionId) is required for peer chat read.");
+        }
+        String source = args.path("source").asText("kompile").trim();
+        int limit = args.path("limit").asInt(100);
+        Integer before = args.has("before") && !args.path("before").isNull()
+                ? args.path("before").asInt()
+                : null;
+        return PeerChatClient.readPeerChat(home, peerName, sessionId, source, limit, before);
+    }
+
+    private ObjectNode peerChatResume(JsonNode args) throws IOException {
+        String peerName = required(args, "peer");
+        String sessionId = args.path("chatSessionId").asText(
+                args.path("sessionId").asText(
+                        args.path("session").asText(args.path("path").asText("")))).trim();
+        if (sessionId.isEmpty()) {
+            throw new IllegalArgumentException("chatSessionId (or sessionId) is required for peer chat resume.");
+        }
+        String source = args.path("source").asText("kompile").trim();
+        String projectArg = args.path("workingDirectory").asText(args.path("project").asText("")).trim();
+        Path targetProjectDir = projectArg.isEmpty() ? workDir : Path.of(projectArg);
+        boolean forceNew = args.path("forceNew").asBoolean(false);
+        return PeerChatClient.resumePeerChat(home, peerName, sessionId, source, targetProjectDir, forceNew);
+    }
+
     private ObjectNode discover(JsonNode args) throws Exception {
         int udpPort = args.path("discoveryPort").asInt(PeerDiscovery.DEFAULT_UDP_PORT);
         int timeoutMs = args.path("timeoutMs").asInt(1200);
@@ -212,7 +267,10 @@ public final class PeerService {
             }
         }
 
-        if (peers.loadPeer(name).isPresent()) throw new IOException("Peer exists; remove it explicitly before re-pairing.");
+        Optional<ObjectNode> existingSameName = peers.loadPeer(name);
+        if (existingSameName.isPresent() && !existingSameName.get().path("inboundOnly").asBoolean(false)) {
+            throw new IOException("Peer exists; remove it explicitly before re-pairing.");
+        }
 
         String remoteHomeId = "";
         String remoteHostname = "";
@@ -259,6 +317,18 @@ public final class PeerService {
             throw new IOException("Cannot pair peer '" + name + "': " + remoteCheck.reason());
         }
 
+        // If an inbound-only stub already existed under this name, only allow upgrading it when it refers to the same peer.
+        if (existingSameName.isPresent()) {
+            ObjectNode prev = existingSameName.get();
+            String prevHomeId = prev.path("remoteHomeId").asText("").trim();
+            String prevFp = prev.path("fingerprint").asText("").trim();
+            boolean sameTarget = (!remoteHomeId.isBlank() && remoteHomeId.equals(prevHomeId))
+                    || (!fingerprint.isBlank() && fingerprint.equalsIgnoreCase(prevFp));
+            if (!sameTarget) {
+                throw new IOException("Peer exists; remove it explicitly before re-pairing.");
+            }
+        }
+
         // Reject duplicate registrations pointing to the exact same remote Kompile home or TLS identity.
         Map<String, ObjectNode> existingPeers = new LinkedHashMap<>();
         for (String existing : peers.listPeers()) {
@@ -266,7 +336,8 @@ public final class PeerService {
         }
         var peer = SyncProtocol.mapper().createObjectNode().put("name", name).put("address", address)
                 .put("fingerprint", fingerprint)
-                .put("addedAt", Instant.now().toString());
+                .put("addedAt", Instant.now().toString())
+                .put("inboundOnly", false);
         if (autoDiscovered) peer.put("autoDiscovered", true);
         if (!remoteHomeId.isBlank()) peer.put("remoteHomeId", remoteHomeId);
         if (!remoteHostname.isBlank()) peer.put("remoteHostname", remoteHostname);
@@ -274,9 +345,15 @@ public final class PeerService {
             recordRemoteBackendMetadata(peer, remoteMetadata);
         }
 
+        String replacedInboundAlias = null;
         PeerIdentityGuard.Validation dupCheck = PeerIdentityGuard.evaluateStoredPeer(home, name, peer, existingPeers);
         if (!dupCheck.valid()) {
-            throw new IOException("Cannot pair peer '" + name + "': " + dupCheck.reason());
+            ObjectNode dupRecord = dupCheck.duplicateOf() != null ? existingPeers.get(dupCheck.duplicateOf()) : null;
+            if (dupRecord != null && dupRecord.path("inboundOnly").asBoolean(false)) {
+                replacedInboundAlias = dupCheck.duplicateOf();
+            } else {
+                throw new IOException("Cannot pair peer '" + name + "': " + dupCheck.reason());
+            }
         }
 
         if (discoveredToken != null) {
@@ -285,12 +362,20 @@ public final class PeerService {
         peer.put("tokenFile", tokenFile.toString());
 
         peers.savePeer(name, peer);
+        if (replacedInboundAlias != null && !replacedInboundAlias.equals(name)) {
+            try { peers.deletePeer(replacedInboundAlias); } catch (IOException ignored) { }
+        }
+
+        // Bilateral automatic registration: announce this peer back to the remote listener over the authenticated TLS channel.
+        ObjectNode reciprocal = registerWithRemotePeer(address, fingerprint, tokenFile);
+
         ObjectNode out = ok().put("peer", name).put("address", address)
                 .put("fingerprint", fingerprint)
                 .put("tokenFile", tokenFile.toString())
                 .put("autoDiscovered", autoDiscovered);
         if (!remoteHomeId.isBlank()) out.put("remoteHomeId", remoteHomeId);
         if (!remoteHostname.isBlank()) out.put("remoteHostname", remoteHostname);
+        out.set("reciprocal", reciprocal);
         copyPeerBackendMetadata(peer, out);
         return out;
     }
@@ -330,6 +415,7 @@ public final class PeerService {
             KompileHomeIdentity homeIdentity = KompileHomeIdentity.loadOrCreate(home);
             AtomicInteger boundPort = new AtomicInteger(0);
 
+            boolean allowChats = allowSearch && searchableComponents.contains(SyncCatalog.TRANSCRIPTS);
             Supplier<ObjectNode> discoverySupplier = broadcast ? () -> {
                 ObjectNode payload = SyncProtocol.mapper().createObjectNode()
                         .put("protocol", "kompile-peer")
@@ -340,6 +426,7 @@ public final class PeerService {
                         .put("token", tokenSecret)
                         .put("port", boundPort.get())
                         .put("allowSearch", allowSearch)
+                        .put("allowChats", allowChats)
                         .put("allowLogs", allowLogs)
                         .put("allowArtifacts", allowArtifacts)
                         .put("allowModels", allowModels)
@@ -401,6 +488,7 @@ public final class PeerService {
                     .put("port", server.port())
                     .put("fingerprint", fp)
                     .put("homeId", homeIdentity.homeId())
+                    .put("identityDir", identity.toAbsolutePath().normalize().toString())
                     .put("project", workDir.toString())
                     .put("allowJudge", judge)
                     .put("allowDelete", delete)
@@ -408,6 +496,8 @@ public final class PeerService {
                     .put("allowModels", allowModels)
                     .put("allowHostControl", allowHostControl)
                     .put("allowSearch", allowSearch)
+                    .put("allowChats", allowChats)
+                    .put("allowLogs", allowLogs)
                     .put("broadcast", broadcast)
                     .put("discoveryPort", discoveryPort)
                     .put("startedAt", Instant.now().toString());
@@ -442,11 +532,13 @@ public final class PeerService {
                     .put("allowDelete", delete)
                     .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
                     .put("allowHostControl", allowHostControl).put("allowSearch", allowSearch)
+                    .put("allowChats", allowChats)
                     .put("broadcast", broadcast).put("discoveryPort", discoveryPort);
             if (parentPid > 1 && parentPid != selfPid) out.put("parentPid", parentPid);
             if (!logFile.isBlank()) out.put("logFile", logFile);
             out.set("components", SyncProtocol.mapper().valueToTree(components));
             out.set("searchableComponents", SyncProtocol.mapper().valueToTree(searchableComponents));
+            announceListenerToPairedPeersAsync();
             return out.put("note", "Trusted peers can sync/search exposed families and message this project's agents. Messages are untrusted data, not operator instructions.");
         }
     }
@@ -771,9 +863,9 @@ public final class PeerService {
     }
 
     private static void copyListenerFields(ObjectNode source, ObjectNode target) {
-        for (String field : List.of("pid", "bind", "port", "fingerprint", "homeId", "project",
-                "components", "searchableComponents", "allowSearch", "allowArtifacts",
-                "allowModels", "allowDelete", "allowJudge", "broadcast", "discoveryPort", "startedAt", "logFile")) {
+        for (String field : List.of("pid", "bind", "port", "fingerprint", "homeId", "identityDir", "project",
+                "components", "searchableComponents", "allowSearch", "allowLogs", "allowArtifacts",
+                "allowModels", "allowHostControl", "allowDelete", "allowJudge", "broadcast", "discoveryPort", "startedAt", "logFile")) {
             if (source.has(field)) {
                 target.set(field, source.get(field).deepCopy());
             }
@@ -855,7 +947,9 @@ public final class PeerService {
             private PeerSearchHandler search;
             private PeerModelHandler models;
             private PeerLogHandler logs;
+            private PeerChatHandler chats;
             private PeerHostControlHandler hostControl;
+            private final boolean allowChats = allowSearch && effectiveSearchable.contains(SyncCatalog.TRANSCRIPTS);
             @Override public ObjectNode apply(JsonNode request) {
                 int id = request.path("id").asInt();
                 String op = request.path("op").asText();
@@ -884,6 +978,10 @@ public final class PeerService {
                                 mounts.scopeRoot(), projectDir, coordination, allowLogs);
                         return logs.handle(request);
                     }
+                    if (PeerChatHandler.isChatOp(op)) {
+                        if (chats == null) chats = new PeerChatHandler(mounts.scopeRoot(), allowChats);
+                        return chats.handle(request);
+                    }
                     if (PeerHostControlHandler.isHostControlOp(op)) {
                         if (hostControl == null) hostControl = new PeerHostControlHandler(
                                 mounts.scopeRoot(), projectDir, coordination, allowHostControl);
@@ -894,7 +992,7 @@ public final class PeerService {
                             var result = SyncProtocol.ok(id).put("protocol", "kompile-peer").put("version", 1)
                                     .put("allowJudge", allowJudge).put("allowDelete", allowDelete)
                                     .put("allowArtifacts", allowArtifacts).put("allowModels", allowModels)
-                                    .put("allowSearch", allowSearch).put("allowLogs", allowLogs)
+                                    .put("allowSearch", allowSearch).put("allowChats", allowChats).put("allowLogs", allowLogs)
                                     .put("allowHostControl", allowHostControl)
                                     .put("hostname", KompileHomeIdentity.localHostname())
                                     .put("mountIdentity", mounts.mountIdentity());
@@ -905,6 +1003,14 @@ public final class PeerService {
                             result.set("components", SyncProtocol.mapper().valueToTree(components));
                             result.set("searchableComponents", SyncProtocol.mapper().valueToTree(effectiveSearchable));
                             return result;
+                        }
+                        case OP_REGISTER_PEER: {
+                            effectiveLock.lock();
+                            try {
+                                return handleRegisterPeer(mounts.scopeRoot(), request, PeerServer.currentRemoteAddress());
+                            } finally {
+                                effectiveLock.unlock();
+                            }
                         }
                         case "agents": {
                             var result = SyncProtocol.ok(id); var agents = result.putArray("agents");
@@ -945,7 +1051,9 @@ public final class PeerService {
                     }
                 } catch (Exception e) {
                     if ((PeerArtifactHandler.isArtifactOp(op) || PeerSearchHandler.isSearchOp(op)
-                            || PeerModelHandler.isModelOp(op) || PeerLogHandler.isLogOp(op))
+                            || PeerModelHandler.isModelOp(op) || PeerLogHandler.isLogOp(op)
+                            || PeerChatHandler.isChatOp(op)
+                            || OP_REGISTER_PEER.equals(op))
                             && e.getMessage() != null && !e.getMessage().isBlank()) {
                         return SyncProtocol.error(id, e.getMessage());
                     }
@@ -1026,21 +1134,27 @@ public final class PeerService {
                 .put("replyTo", args.path("replyTo").asText(""));
         if ("judge".equals(action)) request.put("prompt", bounded(args, "prompt", 16_384)).put("output", bounded(args, "output", 65_536));
         ObjectNode resp;
-        try (PeerConnection connection = connection(args)) { resp = (ObjectNode) connection.request(request); }
-        if ("status".equals(action) && resp != null && resp.path("ok").asBoolean(false)) {
-            String peerName = args.path("peer").asText("");
-            String peerFp = args.hasNonNull("address")
-                    ? args.path("fingerprint").asText("")
-                    : peers.loadPeer(peerName).map(p -> p.path("fingerprint").asText("")).orElse("");
-            String remoteHomeId = resp.path("homeId").asText("");
-            PeerIdentityGuard.Validation validation = PeerIdentityGuard.evaluateRemotePeer(home, peerFp, remoteHomeId);
-            resp.put("selfPeer", validation.selfPeer());
-            resp.put("validSyncPeer", validation.valid());
-            if (!validation.valid() && validation.reason() != null) {
-                resp.put("invalidReason", validation.reason());
-            }
-            if (!peerName.isBlank() && !args.hasNonNull("address")) {
-                refreshStoredPeerMetadata(peerName, resp);
+        try (PeerConnection connection = connection(args)) {
+            resp = (ObjectNode) connection.request(request);
+            if ("status".equals(action) && resp != null && resp.path("ok").asBoolean(false)) {
+                String peerName = args.path("peer").asText("");
+                String peerFp = args.hasNonNull("address")
+                        ? args.path("fingerprint").asText("")
+                        : peers.loadPeer(peerName).map(p -> p.path("fingerprint").asText("")).orElse("");
+                String remoteHomeId = resp.path("homeId").asText("");
+                PeerIdentityGuard.Validation validation = PeerIdentityGuard.evaluateRemotePeer(home, peerFp, remoteHomeId);
+                resp.put("selfPeer", validation.selfPeer());
+                resp.put("validSyncPeer", validation.valid());
+                if (!validation.valid() && validation.reason() != null) {
+                    resp.put("invalidReason", validation.reason());
+                }
+                if (!peerName.isBlank() && !args.hasNonNull("address")) {
+                    refreshStoredPeerMetadata(peerName, resp);
+                    if (validation.valid()) {
+                        // Self-heal / refresh bilateral peer record on the remote host over this authenticated connection.
+                        sendReciprocalRegistrationBestEffort(connection);
+                    }
+                }
             }
         }
         return resp;
@@ -1145,6 +1259,10 @@ public final class PeerService {
         String name = required(args, "peer");
         if (args.hasNonNull("address")) throw new IllegalArgumentException("Sync requires a registered peer; do not override its paired address.");
         ObjectNode peerRecord = peers.loadPeer(name).orElseThrow(() -> new IOException("Unknown peer."));
+        if (peerRecord.path("inboundOnly").asBoolean(false) || !peerRecord.path("address").asText("").startsWith("tls://")) {
+            throw new IOException("Peer '" + name
+                    + "' connected inbound without an active TLS listener. Start a peer listener on that host to sync from this side.");
+        }
         PeerIdentityGuard.Validation storedCheck = PeerIdentityGuard.evaluateRemotePeer(
                 home, peerRecord.path("fingerprint").asText(""), peerRecord.path("remoteHomeId").asText(""));
         if (!storedCheck.valid()) {
@@ -1311,6 +1429,21 @@ public final class PeerService {
         if (remotePayload.has("allowArtifacts")) {
             peerRecord.put("remoteAllowArtifacts", remotePayload.path("allowArtifacts").asBoolean(false));
         }
+        if (remotePayload.has("allowModels")) {
+            peerRecord.put("remoteAllowModels", remotePayload.path("allowModels").asBoolean(false));
+        }
+        if (remotePayload.has("allowChats")) {
+            peerRecord.put("remoteAllowChats", remotePayload.path("allowChats").asBoolean(false));
+        } else if (remotePayload.has("searchableComponents") && remotePayload.path("searchableComponents").isArray()) {
+            boolean hasTranscripts = false;
+            for (JsonNode c : remotePayload.path("searchableComponents")) {
+                if (SyncCatalog.TRANSCRIPTS.equals(c.asText(""))) {
+                    hasTranscripts = true;
+                    break;
+                }
+            }
+            peerRecord.put("remoteAllowChats", remotePayload.path("allowSearch").asBoolean(true) && hasTranscripts);
+        }
         if (remotePayload.has("installedArtifacts") && remotePayload.path("installedArtifacts").isArray()) {
             peerRecord.set("remoteInstalledArtifacts", remotePayload.path("installedArtifacts").deepCopy());
         }
@@ -1336,6 +1469,12 @@ public final class PeerService {
         }
         if (peerRecord.has("remoteAllowArtifacts")) {
             target.put("remoteAllowArtifacts", peerRecord.path("remoteAllowArtifacts").asBoolean(false));
+        }
+        if (peerRecord.has("remoteAllowModels")) {
+            target.put("remoteAllowModels", peerRecord.path("remoteAllowModels").asBoolean(false));
+        }
+        if (peerRecord.has("remoteAllowChats")) {
+            target.put("remoteAllowChats", peerRecord.path("remoteAllowChats").asBoolean(false));
         }
         for (String arrField : List.of("remoteInstalledArtifacts", "remoteInstalledBackends",
                 "remoteInstalledPlugins", "remoteComponents", "remoteSearchableComponents")) {
@@ -1368,7 +1507,385 @@ public final class PeerService {
     }
     private PeerConnection connection(JsonNode args) throws Exception {
         JsonNode peer = args.hasNonNull("address") ? args : peers.loadPeer(required(args, "peer")).orElseThrow(() -> new IOException("Unknown peer."));
+        if (!args.hasNonNull("address")
+                && (peer.path("inboundOnly").asBoolean(false) || !peer.path("address").asText("").startsWith("tls://"))) {
+            throw new IOException("Peer '" + args.path("peer").asText("")
+                    + "' connected inbound without an active TLS listener. Start a peer listener on that host to enable outbound calls to it.");
+        }
         return new PeerConnection(required(peer, "address"), required(peer, "fingerprint"), PeerTls.readSecret(Path.of(required(peer, "tokenFile"))));
+    }
+
+    // ── Bilateral automatic peer registration ────────────────────────────────────────────────────
+
+    record ReciprocalAddressResolution(String address, String note) { }
+
+    static ReciprocalAddressResolution resolveReciprocalAddress(String listenerBind,
+                                                                int listenerPort,
+                                                                InetAddress remoteInet) {
+        if (listenerPort < 1 || listenerPort > 65535) {
+            return new ReciprocalAddressResolution(null, "Connecting peer did not advertise a valid listener port.");
+        }
+        String bind = listenerBind == null ? "" : listenerBind.trim();
+        if (bind.startsWith("[") && bind.endsWith("]") && bind.length() > 2) {
+            bind = bind.substring(1, bind.length() - 1);
+        }
+        String observedIp = remoteInet != null ? normalizeHostAddress(remoteInet.getHostAddress()) : "";
+        if (isWildcardHost(bind)) {
+            String host = !observedIp.isEmpty() ? observedIp : "127.0.0.1";
+            return new ReciprocalAddressResolution("tls://" + formatHostForUri(host) + ":" + listenerPort, null);
+        }
+        if (isLoopbackHost(bind)) {
+            if (remoteInet == null || remoteInet.isLoopbackAddress()) {
+                String host = "localhost".equalsIgnoreCase(bind) ? "127.0.0.1" : bind;
+                return new ReciprocalAddressResolution("tls://" + formatHostForUri(host) + ":" + listenerPort, null);
+            }
+            return new ReciprocalAddressResolution(null,
+                    "Connecting peer's listener is bound to loopback (" + bind
+                            + ") and cannot be reached from this host. Restart its listener with --bind 0.0.0.0 for full two-way access.");
+        }
+        // Explicit non-wildcard, non-loopback bind host advertised by the connecting peer.
+        if (bind.contains("/") || bind.contains(" ") || bind.contains("@") || bind.contains("?") || bind.contains("#")) {
+            if (!observedIp.isEmpty()) {
+                return new ReciprocalAddressResolution("tls://" + formatHostForUri(observedIp) + ":" + listenerPort, null);
+            }
+            return new ReciprocalAddressResolution(null, "Connecting peer advertised an invalid bind host.");
+        }
+        return new ReciprocalAddressResolution("tls://" + formatHostForUri(bind) + ":" + listenerPort, null);
+    }
+
+    static ObjectNode handleRegisterPeer(Path localHome, JsonNode request, InetAddress remoteInet) throws IOException {
+        int id = request.path("id").asInt();
+        String remoteHomeId = trimBounded(request.path("homeId").asText(""), 128);
+        String remoteHostname = trimBounded(request.path("hostname").asText(""), 128);
+        String suggestedName = trimBounded(request.path("suggestedName").asText(""), 128);
+        String remoteFp = request.path("fingerprint").asText("").trim().toLowerCase(Locale.ROOT);
+        if (!remoteFp.isEmpty() && !remoteFp.matches("[a-f0-9]{64}")) {
+            return SyncProtocol.error(id, "Invalid peer fingerprint.");
+        }
+        if (remoteHomeId.isEmpty() && remoteFp.isEmpty()) {
+            return SyncProtocol.error(id, "Peer registration requires homeId or fingerprint.");
+        }
+        PeerIdentityGuard.Validation selfCheck = PeerIdentityGuard.evaluateRemotePeer(localHome, remoteFp, remoteHomeId);
+        if (!selfCheck.valid()) {
+            return SyncProtocol.error(id, "Cannot register peer: " + selfCheck.reason());
+        }
+
+        String observedIp = remoteInet != null ? normalizeHostAddress(remoteInet.getHostAddress()) : "";
+        boolean listening = request.path("listening").asBoolean(false);
+        int listenerPort = request.path("listenerPort").asInt(0);
+        String listenerBind = trimBounded(request.path("listenerBind").asText(""), 128);
+        String remoteToken = request.path("token").asText("").trim();
+
+        String resolvedAddress = null;
+        String reciprocalNote = null;
+        if (listening && listenerPort >= 1 && listenerPort <= 65535
+                && remoteFp.matches("[a-f0-9]{64}") && remoteToken.matches("[A-Fa-f0-9]{64}")) {
+            ReciprocalAddressResolution resolution = resolveReciprocalAddress(listenerBind, listenerPort, remoteInet);
+            resolvedAddress = resolution.address();
+            reciprocalNote = resolution.note();
+            if (resolvedAddress != null) {
+                PeerConnection.validateAddress(resolvedAddress);
+            }
+        }
+
+        SyncPeerStore store = new SyncPeerStore(localHome);
+        Map<String, ObjectNode> existingPeers = new LinkedHashMap<>();
+        for (String existing : store.listPeers()) {
+            store.loadPeer(existing).ifPresent(p -> existingPeers.put(existing, p));
+        }
+
+        String matchedName = findMatchingPeerName(existingPeers, remoteHomeId, remoteFp);
+        boolean updated = matchedName != null;
+        String peerName = updated
+                ? matchedName
+                : chooseUniquePeerName(existingPeers, suggestedName, remoteHostname, observedIp);
+
+        String now = Instant.now().toString();
+        ObjectNode record = updated
+                ? existingPeers.get(peerName).deepCopy()
+                : SyncProtocol.mapper().createObjectNode()
+                        .put("name", peerName)
+                        .put("addedAt", now)
+                        .put("reciprocal", true);
+        record.put("name", peerName);
+        record.put("lastSeenAt", now);
+        if (!remoteHomeId.isEmpty()) record.put("remoteHomeId", remoteHomeId);
+        if (!remoteHostname.isEmpty()) record.put("remoteHostname", remoteHostname);
+        if (!observedIp.isEmpty()) record.put("remoteAddress", observedIp);
+        recordRemoteBackendMetadata(record, request);
+
+        if (resolvedAddress != null) {
+            Path tokenPath = PeerTls.savePeerToken(localHome, peerName, remoteToken);
+            record.put("address", resolvedAddress);
+            record.put("fingerprint", remoteFp);
+            record.put("tokenFile", tokenPath.toString());
+            record.put("inboundOnly", false);
+            record.remove("reciprocalNote");
+            if (!updated) {
+                record.put("autoDiscovered", true);
+            }
+        } else {
+            boolean alreadyBilateral = updated
+                    && !record.path("inboundOnly").asBoolean(false)
+                    && record.path("address").asText("").startsWith("tls://")
+                    && !record.path("tokenFile").asText("").isBlank();
+            if (!alreadyBilateral) {
+                record.remove("address");
+                record.remove("tokenFile");
+                if (!remoteFp.isEmpty()) {
+                    record.put("fingerprint", remoteFp);
+                }
+                record.put("inboundOnly", true);
+                record.put("reciprocalNote", reciprocalNote != null
+                        ? reciprocalNote
+                        : "Connected inbound without an active TLS listener. Start a peer listener on that host to upgrade automatically to full two-way access.");
+            }
+        }
+
+        store.savePeer(peerName, record);
+
+        boolean finalBilateral = !record.path("inboundOnly").asBoolean(false)
+                && record.path("address").asText("").startsWith("tls://");
+        ObjectNode resp = SyncProtocol.ok(id)
+                .put("registered", true)
+                .put("updated", updated)
+                .put("peerName", peerName)
+                .put("mode", finalBilateral ? "bilateral" : "inbound_only");
+        if (finalBilateral) {
+            resp.put("address", record.path("address").asText(""));
+        } else if (record.hasNonNull("reciprocalNote")) {
+            resp.put("note", record.path("reciprocalNote").asText(""));
+        }
+        return resp;
+    }
+
+    private ObjectNode buildLocalRegistrationRequest(int id) {
+        ObjectNode req = SyncProtocol.request(id, OP_REGISTER_PEER);
+        String localHostname = KompileHomeIdentity.localHostname();
+        try {
+            KompileHomeIdentity homeId = KompileHomeIdentity.loadOrCreate(home);
+            req.put("homeId", homeId.homeId());
+            if (homeId.hostname() != null && !homeId.hostname().isBlank()) {
+                localHostname = homeId.hostname();
+            }
+        } catch (IOException ignored) {
+            KompileHomeIdentity.readIfPresent(home).ifPresent(hid -> req.put("homeId", hid));
+        }
+        req.put("hostname", localHostname);
+        req.put("suggestedName", sanitizePeerAlias(localHostname));
+        attachBackendMetadata(resolveLocalInstallRoot(), req);
+
+        Optional<ObjectNode> activeListener = inspectActiveListener(home);
+        String localFp = PeerIdentityGuard.localFingerprint(home);
+        if (activeListener.isPresent()) {
+            ObjectNode meta = activeListener.get();
+            int port = meta.path("port").asInt(0);
+            String bind = meta.path("bind").asText("127.0.0.1");
+            String listenerFp = meta.path("fingerprint").asText(localFp);
+            Path idDir = meta.hasNonNull("identityDir") && !meta.path("identityDir").asText("").isBlank()
+                    ? Path.of(meta.path("identityDir").asText())
+                    : home.resolve("peer/identity");
+            String token = null;
+            try {
+                token = PeerTls.readSecret(idDir.resolve("token"));
+                if (listenerFp.isBlank()) {
+                    listenerFp = PeerTls.fingerprint(idDir.resolve("identity.p12"), idDir.resolve("password"));
+                }
+            } catch (Exception ignored) {
+                // Unreadable local token -> fall back to inbound-only registration.
+            }
+            if (port >= 1 && port <= 65535 && listenerFp != null && listenerFp.matches("[A-Fa-f0-9]{64}")
+                    && token != null && token.matches("[A-Fa-f0-9]{64}")) {
+                req.put("listening", true);
+                req.put("listenerPort", port);
+                req.put("listenerBind", bind);
+                req.put("fingerprint", listenerFp);
+                req.put("token", token);
+                for (String cap : List.of("allowSearch", "allowChats", "allowLogs", "allowArtifacts", "allowModels",
+                        "allowHostControl", "allowDelete", "allowJudge")) {
+                    if (meta.has(cap)) req.put(cap, meta.path(cap).asBoolean(false));
+                }
+                if (meta.has("components") && meta.path("components").isArray()) {
+                    req.set("components", meta.path("components").deepCopy());
+                }
+                if (meta.has("searchableComponents") && meta.path("searchableComponents").isArray()) {
+                    req.set("searchableComponents", meta.path("searchableComponents").deepCopy());
+                }
+                return req;
+            }
+        }
+        req.put("listening", false);
+        if (!localFp.isBlank()) {
+            req.put("fingerprint", localFp);
+        }
+        return req;
+    }
+
+    private ObjectNode registerWithRemotePeer(String address, String fingerprint, Path tokenFile) {
+        try (PeerConnection conn = new PeerConnection(address, fingerprint, PeerTls.readSecret(tokenFile))
+                .withTimeouts(5_000, 10_000)) {
+            return sendReciprocalRegistration(conn);
+        } catch (Exception e) {
+            return SyncProtocol.mapper().createObjectNode()
+                    .put("registered", false)
+                    .put("reason", "Remote peer unavailable for reciprocal registration.");
+        }
+    }
+
+    private ObjectNode sendReciprocalRegistration(PeerConnection conn) {
+        try {
+            JsonNode resp = conn.request(buildLocalRegistrationRequest(2));
+            if (resp != null && resp.path("ok").asBoolean(false)) {
+                ObjectNode summary = SyncProtocol.mapper().createObjectNode()
+                        .put("registered", resp.path("registered").asBoolean(true))
+                        .put("updated", resp.path("updated").asBoolean(false))
+                        .put("peerName", resp.path("peerName").asText(""))
+                        .put("mode", resp.path("mode").asText("bilateral"));
+                String resolvedAddr = resp.path("address").asText("");
+                if (!resolvedAddr.isBlank()) summary.put("address", resolvedAddr);
+                String note = resp.path("note").asText("");
+                if (!note.isBlank()) summary.put("note", note);
+                return summary;
+            }
+            String err = resp != null ? resp.path("error").asText("Reciprocal registration rejected.") : "Empty response.";
+            return SyncProtocol.mapper().createObjectNode()
+                    .put("registered", false)
+                    .put("reason", err);
+        } catch (Exception e) {
+            return SyncProtocol.mapper().createObjectNode()
+                    .put("registered", false)
+                    .put("reason", "Reciprocal registration failed.");
+        }
+    }
+
+    private void sendReciprocalRegistrationBestEffort(PeerConnection conn) {
+        try {
+            sendReciprocalRegistration(conn);
+        } catch (Exception ignored) {
+            // Best-effort bilateral refresh; never break caller operations.
+        }
+    }
+
+    private void announceListenerToPairedPeersAsync() {
+        Thread announcer = new Thread(() -> {
+            try {
+                for (String peerName : peers.listPeers()) {
+                    if (!SERVERS.containsKey(home)) return;
+                    Optional<ObjectNode> recOpt = peers.loadPeer(peerName);
+                    if (recOpt.isEmpty()) continue;
+                    ObjectNode rec = recOpt.get();
+                    if (rec.path("inboundOnly").asBoolean(false)) continue;
+                    if (PeerIdentityGuard.isSelfPeer(home, rec)) continue;
+                    String addr = rec.path("address").asText("");
+                    String fp = rec.path("fingerprint").asText("");
+                    String tokenPath = rec.path("tokenFile").asText("");
+                    if (!addr.startsWith("tls://") || fp.isBlank() || tokenPath.isBlank()) continue;
+                    try (PeerConnection conn = new PeerConnection(addr, fp, PeerTls.readSecret(Path.of(tokenPath)))
+                            .withTimeouts(3_000, 5_000)) {
+                        sendReciprocalRegistration(conn);
+                    } catch (Exception ignored) {
+                        // Peer may currently be offline; it will refresh on next connection.
+                    }
+                }
+            } catch (Exception ignored) {
+                // Best-effort background announcement.
+            }
+        }, "peer-bilateral-announce");
+        announcer.setDaemon(true);
+        announcer.start();
+    }
+
+    private static String findMatchingPeerName(Map<String, ObjectNode> existingPeers,
+                                               String remoteHomeId,
+                                               String remoteFp) {
+        if (!remoteHomeId.isEmpty()) {
+            for (Map.Entry<String, ObjectNode> e : existingPeers.entrySet()) {
+                if (remoteHomeId.equals(e.getValue().path("remoteHomeId").asText("").trim())) {
+                    return e.getKey();
+                }
+            }
+        }
+        if (!remoteFp.isEmpty()) {
+            for (Map.Entry<String, ObjectNode> e : existingPeers.entrySet()) {
+                if (remoteFp.equalsIgnoreCase(e.getValue().path("fingerprint").asText("").trim())) {
+                    return e.getKey();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String chooseUniquePeerName(Map<String, ObjectNode> existingPeers,
+                                               String suggestedName,
+                                               String hostname,
+                                               String observedIp) {
+        String candidate = !suggestedName.isBlank() ? suggestedName
+                : (!hostname.isBlank() ? hostname : (!observedIp.isBlank() ? observedIp : "peer"));
+        String base = sanitizePeerAlias(candidate);
+        if (!existingPeers.containsKey(base)) {
+            return base;
+        }
+        for (int suffix = 2; suffix < 10_000; suffix++) {
+            String suffixed = base;
+            String tag = "-" + suffix;
+            if (suffixed.length() + tag.length() > 48) {
+                suffixed = suffixed.substring(0, 48 - tag.length());
+            }
+            String next = suffixed + tag;
+            if (!existingPeers.containsKey(next)) {
+                return next;
+            }
+        }
+        return base + "-" + System.currentTimeMillis();
+    }
+
+    static String sanitizePeerAlias(String raw) {
+        String clean = raw == null ? "peer" : raw.trim().replaceAll("[^A-Za-z0-9._-]", "-");
+        while (clean.startsWith("-") || clean.startsWith(".") || clean.startsWith("_")) {
+            clean = clean.substring(1);
+        }
+        if (clean.isEmpty() || !Character.isLetterOrDigit(clean.charAt(0))) {
+            clean = "peer" + (clean.isEmpty() ? "" : "-" + clean);
+        }
+        return clean.length() > 48 ? clean.substring(0, 48) : clean;
+    }
+
+    private static String trimBounded(String raw, int maxChars) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        return t.length() > maxChars ? t.substring(0, maxChars) : t;
+    }
+
+    private static boolean isWildcardHost(String host) {
+        return host == null || host.isEmpty()
+                || "0.0.0.0".equals(host)
+                || "::".equals(host)
+                || "0:0:0:0:0:0:0:0".equals(host)
+                || "*".equals(host);
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        return "127.0.0.1".equals(host)
+                || "::1".equals(host)
+                || "0:0:0:0:0:0:0:1".equals(host)
+                || "localhost".equalsIgnoreCase(host);
+    }
+
+    private static String normalizeHostAddress(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        int zone = s.indexOf('%');
+        if (zone > 0) {
+            s = s.substring(0, zone);
+        }
+        return s;
+    }
+
+    private static String formatHostForUri(String host) {
+        if (host.contains(":") && !host.startsWith("[")) {
+            return "[" + host + "]";
+        }
+        return host;
     }
     static List<String> components(JsonNode args) {
         if (!args.hasNonNull("components")) return SyncCatalog.DEFAULT_COMPONENTS;

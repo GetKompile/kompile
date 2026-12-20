@@ -67,8 +67,13 @@ public final class PeerSearchClient {
         List<String> tlsPeers = new ArrayList<>();
         for (String name : store.listPeers()) {
             Optional<ObjectNode> peerOpt = store.loadPeer(name);
-            if (peerOpt.isPresent() && peerOpt.get().hasNonNull("address")) {
-                tlsPeers.add(name);
+            if (peerOpt.isPresent()) {
+                ObjectNode p = peerOpt.get();
+                if (!p.path("inboundOnly").asBoolean(false)
+                        && p.path("address").asText("").startsWith("tls://")
+                        && !p.path("tokenFile").asText("").isBlank()) {
+                    tlsPeers.add(name);
+                }
             }
         }
         return tlsPeers;

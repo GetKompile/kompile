@@ -12,7 +12,8 @@ import java.util.Set;
 public final class PeerTool implements CliTool {
     private final CoordinationStateManager coordination;
     private static final Set<String> ACTIONS = Set.of("init", "listen", "stop", "add", "list", "remove", "status",
-            "local_status", "discover", "artifacts", "models", "logs", "log", "agents", "sync", "search", "read", "send", "inbox", "ack", "judge");
+            "local_status", "discover", "artifacts", "models", "logs", "log", "chats", "chat_read", "chat_resume",
+            "agents", "sync", "search", "read", "send", "inbox", "ack", "judge");
     public PeerTool(CoordinationStateManager coordination) { this.coordination = coordination; }
     @Override public String id() { return "peer"; }
     @Override public String permissionKey() { return "webfetch"; }
@@ -37,7 +38,7 @@ public final class PeerTool implements CliTool {
         for (String field : Set.of("peer", "address", "fingerprint", "tokenFile", "identity", "bind", "userHome",
                 "targetSessionId", "message", "messageId", "replyTo", "prompt", "output", "backend", "fromRepo",
                 "query", "component", "path", "scope", "memoryType", "agent", "project", "since", "until",
-                "logId", "mode", "pattern"))
+                "logId", "mode", "pattern", "chatSessionId", "source", "projectFilter", "workingDirectory"))
             props.putObject(field).put("type", "string");
         props.putObject("port").put("type", "integer").put("minimum", 0).put("maximum", 65535);
         props.putObject("discoveryPort").put("type", "integer").put("minimum", 0).put("maximum", 65535);
@@ -47,9 +48,10 @@ public final class PeerTool implements CliTool {
         props.putObject("context").put("type", "integer").put("minimum", 0).put("maximum", 20);
         props.putObject("maxMatches").put("type", "integer").put("minimum", 1).put("maximum", 1000);
         props.putObject("offset").put("type", "integer").put("minimum", 0).put("maximum", 10_000_000);
+        props.putObject("before").put("type", "integer").put("minimum", 0).put("maximum", 10_000_000);
         for (String field : Set.of("confirmed", "dryRun", "allowDelete", "allowJudge", "allowArtifacts",
                 "allowModels", "allowSearch", "allowLogs", "broadcast", "includeLocal", "artifactsOnly",
-                "regex", "caseSensitive", "caseInsensitive"))
+                "regex", "caseSensitive", "caseInsensitive", "includeNative", "forceNew"))
             props.putObject(field).put("type", "boolean");
         props.putObject("direction").put("type", "string").putArray("enum").add("both").add("push").add("pull");
         props.putObject("conflict").put("type", "string").putArray("enum").add("abort").add("local").add("remote");
@@ -86,7 +88,7 @@ public final class PeerTool implements CliTool {
         if ("inbox".equals(action) && params.path("limit").asInt(20) > 100) {
             return ToolResult.error("Out of range: limit");
         }
-        boolean write = Set.of("init", "listen", "stop", "add", "remove", "ack").contains(action)
+        boolean write = Set.of("init", "listen", "stop", "add", "remove", "ack", "chat_resume").contains(action)
                 || ("sync".equals(action) && !params.path("dryRun").asBoolean(true));
         if (context.isSupervisedChild() && ((write && !"ack".equals(action)) || "judge".equals(action)))
             return ToolResult.error("Delegated children cannot change peer exposure/profile state or authorize remote judge usage.");

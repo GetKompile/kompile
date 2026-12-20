@@ -447,6 +447,9 @@ public final class PeerLogClient {
         SyncPeerStore store = new SyncPeerStore(home);
         ObjectNode peer = store.loadPeer(peerName)
                 .orElseThrow(() -> new IOException("Unknown peer: " + peerName));
+        if (peer.path("inboundOnly").asBoolean(false)) {
+            throw new IOException("Peer '" + peerName + "' connected inbound without an active TLS listener.");
+        }
         String transport = peer.path("transport").asText("");
         String address = peer.path("address").asText("");
         if (!"tls".equalsIgnoreCase(transport) && !address.startsWith("tls://")) {

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import javax.net.ssl.*;
 import java.io.*;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -14,6 +15,7 @@ import java.util.function.Supplier;
 
 /** Bounded, serialized authenticated sessions prevent overlapping sync writes within one listener. */
 public final class PeerServer implements AutoCloseable {
+    private static final ThreadLocal<InetAddress> CURRENT_REMOTE_ADDRESS = new ThreadLocal<>();
     private final SSLServerSocket server;
     private final Thread acceptor;
     private final ThreadPoolExecutor worker;
@@ -50,6 +52,7 @@ public final class PeerServer implements AutoCloseable {
         acceptor.setDaemon(true); acceptor.start();
     }
     public int port() { return server.getLocalPort(); }
+    static InetAddress currentRemoteAddress() { return CURRENT_REMOTE_ADDRESS.get(); }
     private void serve(SSLSocket socket, byte[] secret, Supplier<Function<JsonNode, ObjectNode>> handlers) {
         try (socket) {
             socket.startHandshake();
@@ -76,6 +79,7 @@ public final class PeerServer implements AutoCloseable {
             if (!allowed) return;
             socket.setSoTimeout(300_000);
             // No inventory scans/handler construction until authentication has succeeded.
+            CURRENT_REMOTE_ADDRESS.set(socket.getInetAddress());
             Function<JsonNode, ObjectNode> handler = handlers.get();
             try {
                 for (int count = 0; count < 10_000; count++) {
@@ -85,6 +89,7 @@ public final class PeerServer implements AutoCloseable {
                     send(output, handler.apply(request));
                 }
             } finally {
+                CURRENT_REMOTE_ADDRESS.remove();
                 if (handler instanceof AutoCloseable closeable) {
                     try { closeable.close(); } catch (Exception ignored) { }
                 }

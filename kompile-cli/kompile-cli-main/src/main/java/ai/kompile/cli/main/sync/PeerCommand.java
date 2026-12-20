@@ -14,9 +14,9 @@ import java.util.concurrent.Callable;
 @Command(name = "peer", mixinStandardHelpOptions = true,
         description = "Pair encrypted CLI peers, sync selected state, exchange agent messages and request advisory judgements.")
 public final class PeerCommand implements Callable<Integer> {
-    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|discover|add|list|remove|status|local_status|artifacts|models|logs|log|agents|sync|search|read|send|inbox|ack|judge|serve-install") String action;
+    @Parameters(index = "0", arity = "0..1", description = "init|listen|stop|discover|add|list|remove|status|local_status|artifacts|models|logs|log|chats|chat-read|chat-resume|agents|sync|search|read|send|inbox|ack|judge|serve-install") String action;
     @Parameters(index = "1", arity = "0..1", description = "Registered peer name (or search query for 'search' when --query is omitted)") String peer;
-    @Parameters(index = "2", arity = "0..1", description = "Optional logId for 'log' action (e.g. subprocess:model-serving/run-1.log)") String logTarget;
+    @Parameters(index = "2", arity = "0..1", description = "Optional logId for 'log' or sessionId for 'chat-read'/'chat-resume'") String logTarget;
     @Option(names = "--address", description = "tls://host:port (optional when peer is discoverable by name on LAN)") String address;
     @Option(names = "--fingerprint", description = "Optional trusted peer SHA-256 certificate fingerprint (auto-pulled over TLS if omitted)") String fingerprint;
     @Option(names = "--token-file", description = "Optional private local copy of the peer's pairing token; chmod 600 (auto-pulled over TLS if omitted)") Path tokenFile;
@@ -34,7 +34,11 @@ public final class PeerCommand implements Callable<Integer> {
     @Option(names = "--mode", description = "For log: tail|read|search|grep") String logMode;
     @Option(names = "--tail", description = "For log: trailing lines for tail mode") Integer tailLines;
     @Option(names = "--pattern", description = "For log: regex pattern for grep mode") String logPattern;
-    @Option(names = "--query", description = "For search: search query") String query;
+    @Option(names = "--query", description = "For search/chats: search query") String query;
+    @Option(names = "--source", description = "For chats/chat-read/chat-resume: chat source (kompile, claude-code, codex, ...)") String chatSource;
+    @Option(names = "--before", description = "For chat-read: return turns before this 0-based index") Integer before;
+    @Option(names = "--no-native", description = "For chats: list Kompile chats only (exclude 3rd-party harness chats)") boolean noNative;
+    @Option(names = "--force-new", description = "For chat-resume: create a fresh local chat copy instead of reusing an existing continuation") boolean forceNew;
     @Option(names = "--no-local", description = "For search: skip local search and query peer(s) only") boolean noLocal;
     @Option(names = "--component", description = "For read: component family (transcripts, memories, skills, roles, ...)") String component;
     @Option(names = "--path", description = "For read: file path or transcript session id on the peer") String readPath;
@@ -145,6 +149,17 @@ public final class PeerCommand implements Callable<Integer> {
                 .put("scope", scope).put("offset", offset).put("regex", regex).put("caseSensitive", caseSensitive);
         String effectiveLogId = (logId != null && !logId.isBlank()) ? logId : logTarget;
         if (effectiveLogId != null && !effectiveLogId.isBlank()) args.put("logId", effectiveLogId);
+        if (List.of("chat-read", "chat_read", "chat-resume", "chat_resume").contains(action)) {
+            String effectiveChatSession = (session != null && !session.isBlank()) ? session : logTarget;
+            if (effectiveChatSession != null && !effectiveChatSession.isBlank()) {
+                args.put("sessionId", effectiveChatSession);
+            }
+        }
+        if (chatSource != null && !chatSource.isBlank()) args.put("source", chatSource);
+        if (before != null) args.put("before", before);
+        if (noNative) args.put("includeNative", false);
+        if (forceNew) args.put("forceNew", true);
+        if (project != null) args.put("workingDirectory", project.toAbsolutePath().normalize().toString());
         if (logMode != null && !logMode.isBlank()) args.put("mode", logMode);
         if (tailLines != null && tailLines > 0) args.put("tail", tailLines);
         if (logPattern != null && !logPattern.isBlank()) args.put("pattern", logPattern);

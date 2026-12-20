@@ -381,6 +381,7 @@ public final class WebChatSetup {
         return switch (runtime) {
             case "kompile" -> List.of("kompile");
             case "kompile-local" -> List.of("kompile-local", "kompile-peer");
+            case "kompile-peer" -> List.of("kompile-peer");
             case "external-local" -> java.util.stream.Stream.concat(ChatProviderRegistry.localProviders().stream().map(ChatProvider::id),
                     java.util.stream.Stream.of("custom")).distinct().toList();
             case "direct" -> SetupWizard.directVendorOrder();
@@ -402,7 +403,8 @@ public final class WebChatSetup {
     }
     private static String runtime(ChatConfig c) {
         if (c.isKompileServer()) return "kompile";
-        if (c.isKompileLocalServing() || c.isKompilePeerServing()) return "kompile-local";
+        if (c.isKompilePeerServing()) return "kompile-peer";
+        if (c.isKompileLocalServing()) return "kompile-local";
         return c.getProvider() != null && vendors("external-local").contains(c.getProvider()) ? "external-local" : "direct";
     }
     private static String runtimeId(SetupWizard.StandardRuntime runtime) {

@@ -188,6 +188,7 @@ export interface PeerListEntry {
   remoteDetectedBackend?: string;
   remoteInstalledVariant?: string;
   remoteAllowArtifacts?: boolean;
+  remoteAllowModels?: boolean;
   remoteInstalledArtifacts?: string[];
   remoteInstalledBackends?: string[];
   remoteInstalledPlugins?: string[];
@@ -195,6 +196,11 @@ export interface PeerListEntry {
   validSyncPeer?: boolean;
   duplicateOf?: string;
   invalidReason?: string;
+  reciprocal?: boolean;
+  inboundOnly?: boolean;
+  remoteAddress?: string;
+  lastSeenAt?: string;
+  reciprocalNote?: string;
 }
 
 export interface PeerListResponse {

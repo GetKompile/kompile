@@ -10,6 +10,8 @@ import ai.kompile.cli.common.chat.sources.ChatSourceAdapter;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.RichTurn;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.SessionLiveState;
 import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.SessionMetadata;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.ToolCallDetailView;
+import ai.kompile.cli.common.chat.sources.ChatSourceAdapter.ToolCallView;
 import ai.kompile.cli.common.chat.sources.ChatSourceRegistry;
 import ai.kompile.cli.common.chat.sources.ChatSessionSummary;
 import ai.kompile.cli.common.chat.sources.ExternalVendorPathsStore;
@@ -175,6 +177,31 @@ public class ChatWorkspaceController {
     public record TranscriptStatus(String sessionId, String source, String fingerprint,
                                    long lastModifiedMillis, boolean externallyActive, String activeReason) { }
 
+    public record PeerSource(String name, String address, String hostname,
+                             boolean inboundOnly, boolean reciprocal, boolean allowChats) { }
+
+    public record PeerChatItem(String peer, String sessionId, String source, String sourceDisplayName,
+                               String title, String agent, int messageCount, long lastModifiedMillis,
+                               String workingDirectory, String projectName, String model,
+                               String provider, String thinkingLevel, boolean liveActive, String activeReason) { }
+
+    public record PeerFolder(String peer, boolean available, boolean inboundOnly,
+                             List<PeerChatItem> chats, String error) { }
+
+    public record PeerTranscript(String peer, String source, String sourceDisplayName, String title,
+                                 String workingDirectory, String projectName, String sessionId,
+                                 List<RichTurn> turns, int totalTurns, int startIndex,
+                                 boolean hasMore, Integer nextBefore, boolean externallyActive,
+                                 String activeReason, String fingerprint, ChatMetadata metadata) { }
+
+    public record PeerResumeRequest(String peer, String sessionId, String source,
+                                    String projectId, String workingDirectory,
+                                    String remoteWorkingDirectory, Boolean forceNew) { }
+
+    public record PeerResumeResponse(ChatWorkspaceStore.Project project, ChatWorkspaceStore.Chat chat,
+                                     boolean reused, int turnsImported, String peer,
+                                     String remoteSessionId, String source, String remoteWorkingDirectory) { }
+
     @Autowired public ChatWorkspaceController() { this(new ChatWorkspaceStore(), new KompileAdapter()); }
     ChatWorkspaceController(ChatWorkspaceStore store) { this(store, new KompileAdapter()); }
     ChatWorkspaceController(ChatWorkspaceStore store, KompileAdapter transcripts) {
@@ -202,6 +229,304 @@ public class ChatWorkspaceController {
             unique.putIfAbsent(id.toLowerCase(java.util.Locale.ROOT), new NativeSource(id, adapter.displayName()));
         }
         return List.copyOf(unique.values());
+    }
+
+    /** Cheap catalog of paired TLS peers for the sidebar Peer Chats section (never blocks on remote I/O). */
+    @GetMapping("/peer-sources")
+    public List<PeerSource> peerSources() {
+        requireWorkspace();
+        if (sourcesWebService == null) {
+            return List.of();
+        }
+        try {
+            var listed = sourcesWebService.listPeers();
+            JsonNode peersNode = listed == null ? null : listed.path("peers");
+            if (peersNode == null || !peersNode.isArray()) {
+                return List.of();
+            }
+            List<PeerSource> out = new ArrayList<>();
+            for (JsonNode p : peersNode) {
+                String name = p.path("name").asText("").trim();
+                if (name.isEmpty()) continue;
+                boolean inboundOnly = p.path("inboundOnly").asBoolean(false);
+                String address = p.path("address").asText("").trim();
+                boolean validTls = p.path("validSyncPeer").asBoolean(false) || address.startsWith("tls://");
+                if (!validTls && !inboundOnly) continue;
+                String hostname = p.path("remoteHostname").asText("").trim();
+                boolean reciprocal = p.path("reciprocal").asBoolean(false);
+                // Default true when older peer metadata hasn't advertised allowChats yet.
+                boolean allowChats = !inboundOnly && (!p.has("remoteAllowChats") || p.path("remoteAllowChats").asBoolean(true));
+                out.add(new PeerSource(name, address, hostname.isEmpty() ? null : hostname, inboundOnly, reciprocal, allowChats));
+            }
+            return List.copyOf(out);
+        } catch (IOException | RuntimeException ignored) {
+            return List.of();
+        }
+    }
+
+    /** Lazily fetches chats hosted on a single paired peer; degrades gracefully if offline or transcripts disabled. */
+    @GetMapping("/peer-folders/{peer}")
+    public PeerFolder peerFolder(
+            @PathVariable String peer,
+            @RequestParam(name = "refresh", defaultValue = "false") boolean refresh,
+            @RequestParam(name = "source", required = false) String source,
+            @RequestParam(name = "query", required = false) String query,
+            @RequestParam(name = "includeNative", defaultValue = "true") boolean includeNative,
+            @RequestParam(name = "limit", required = false) Integer limit) {
+        requireWorkspace();
+        if (sourcesWebService == null) {
+            return new PeerFolder(peer, false, false, List.of(), "Peer service unavailable");
+        }
+        int effectiveLimit = limit == null || limit <= 0 ? 50 : Math.min(limit, 200);
+        try {
+            var resp = sourcesWebService.peerChats(peer, source, query, includeNative, effectiveLimit, refresh);
+            boolean inboundOnly = resp.path("inboundOnly").asBoolean(false);
+            boolean available = resp.path("available").asBoolean(!inboundOnly && resp.path("ok").asBoolean(false));
+            String error = null;
+            JsonNode errors = resp.path("peerErrors");
+            if (errors.isArray() && !errors.isEmpty()) {
+                error = errors.get(0).asText(null);
+            } else if (!resp.path("ok").asBoolean(true)) {
+                error = resp.path("error").asText("Unable to load peer chats");
+            }
+            List<PeerChatItem> items = new ArrayList<>();
+            JsonNode chatsNode = resp.path("chats");
+            if (chatsNode.isArray()) {
+                for (JsonNode c : chatsNode) {
+                    String sid = c.path("sessionId").asText("").trim();
+                    if (sid.isEmpty()) continue;
+                    String chatSource = c.path("source").asText("kompile");
+                    String sourceDisplay = c.path("sourceDisplayName").asText("kompile".equals(chatSource) ? "Kompile" : chatSource);
+                    items.add(new PeerChatItem(
+                            c.path("peer").asText(peer),
+                            sid,
+                            chatSource,
+                            sourceDisplay,
+                            c.path("title").asText(sid),
+                            blankToNull(c.path("agent").asText(null)),
+                            c.path("messageCount").asInt(0),
+                            c.path("lastModifiedMillis").asLong(0L),
+                            blankToNull(c.path("workingDirectory").asText(null)),
+                            blankToNull(c.path("projectName").asText(null)),
+                            blankToNull(c.path("model").asText(null)),
+                            blankToNull(c.path("provider").asText(null)),
+                            blankToNull(c.path("thinkingLevel").asText(null)),
+                            c.path("liveActive").asBoolean(false),
+                            blankToNull(c.path("activeReason").asText(null))));
+                }
+            }
+            return new PeerFolder(peer, available, inboundOnly, List.copyOf(items), error);
+        } catch (IllegalArgumentException bad) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, bad.getMessage(), bad);
+        } catch (IOException | RuntimeException unavailable) {
+            String msg = unavailable.getMessage();
+            return new PeerFolder(peer, false, false, List.of(),
+                    (msg == null || msg.isBlank()) ? "Peer unreachable" : msg);
+        }
+    }
+
+    /** Read-only rich transcript view of any chat hosted on a paired peer. */
+    @GetMapping("/peer-transcript")
+    public PeerTranscript peerTranscript(
+            @RequestParam String peer,
+            @RequestParam String sessionId,
+            @RequestParam(name = "source", defaultValue = "kompile") String source,
+            @RequestParam(name = "limit", required = false) Integer limit,
+            @RequestParam(name = "before", required = false) Integer before) {
+        requireWorkspace();
+        if (sourcesWebService == null) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Peer service unavailable");
+        }
+        int effectiveLimit = limit == null || limit <= 0 ? 100 : Math.min(limit, 500);
+        try {
+            var resp = sourcesWebService.peerChatRead(peer, sessionId, source, effectiveLimit, before);
+            if (!resp.path("ok").asBoolean(false)) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                        resp.path("error").asText("Unable to read peer transcript"));
+            }
+            List<RichTurn> turns = parseRichTurns(resp.path("turns"));
+            JsonNode metaNode = resp.path("metadata");
+            String chatSource = resp.path("source").asText(source);
+            String sourceDisplay = resp.path("sourceDisplayName").asText("kompile".equals(chatSource) ? "Kompile" : chatSource);
+            ChatMetadata metadata = new ChatMetadata(
+                    metaNode.path("source").asText(chatSource),
+                    metaNode.path("sourceDisplayName").asText(sourceDisplay),
+                    null,
+                    blankToNull(metaNode.path("provider").asText(null)),
+                    blankToNull(metaNode.path("model").asText(null)),
+                    blankToNull(metaNode.path("thinkingLevel").asText(null)),
+                    blankToNull(metaNode.path("route").asText(null)),
+                    blankToNull(metaNode.path("gitBranch").asText(null)));
+            Integer nextBefore = resp.has("nextBefore") && !resp.path("nextBefore").isNull()
+                    ? resp.path("nextBefore").asInt()
+                    : null;
+            return new PeerTranscript(
+                    resp.path("peer").asText(peer),
+                    chatSource,
+                    sourceDisplay,
+                    resp.path("title").asText(sessionId),
+                    blankToNull(resp.path("workingDirectory").asText(null)),
+                    blankToNull(resp.path("projectName").asText(null)),
+                    resp.path("sessionId").asText(sessionId),
+                    turns,
+                    resp.path("totalTurns").asInt(turns.size()),
+                    resp.path("startIndex").asInt(0),
+                    resp.path("hasMore").asBoolean(false),
+                    nextBefore,
+                    resp.path("externallyActive").asBoolean(false),
+                    blankToNull(resp.path("activeReason").asText(null)),
+                    blankToNull(resp.path("fingerprint").asText(null)),
+                    metadata);
+        } catch (IllegalArgumentException bad) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, bad.getMessage(), bad);
+        } catch (IOException io) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                    io.getMessage() == null ? "Failed to read peer transcript" : io.getMessage(), io);
+        }
+    }
+
+    /** Pulls a peer chat over mTLS into a resumable local Kompile chat registered under a local workspace project. */
+    @PostMapping("/peer/resume")
+    public PeerResumeResponse resumePeerChat(@RequestBody PeerResumeRequest request) {
+        requireWorkspace();
+        if (sourcesWebService == null) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Peer service unavailable");
+        }
+        if (request == null || request.peer() == null || request.peer().isBlank()
+                || request.sessionId() == null || request.sessionId().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "peer and sessionId are required");
+        }
+        try {
+            Path targetDir = resolvePeerResumeTargetDirectory(request);
+            String source = (request.source() == null || request.source().isBlank()) ? "kompile" : request.source().trim();
+            boolean forceNew = Boolean.TRUE.equals(request.forceNew());
+            var resp = sourcesWebService.peerChatResume(
+                    request.peer().trim(), request.sessionId().trim(), source, targetDir.toString(), forceNew);
+            if (!resp.path("ok").asBoolean(false)) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                        resp.path("error").asText("Unable to resume peer chat"));
+            }
+            JsonNode projNode = resp.path("project");
+            JsonNode chatNode = resp.path("chat");
+            String projId = projNode.path("id").asText("");
+            String projDir = projNode.path("workingDirectory").asText(targetDir.toString());
+            String projName = projNode.path("name").asText(targetDir.getFileName() != null ? targetDir.getFileName().toString() : projDir);
+            String chatId = chatNode.path("id").asText("");
+            String chatName = chatNode.path("name").asText(request.sessionId());
+            String framework = blankToNull(chatNode.path("framework").asText(null));
+            String model = blankToNull(chatNode.path("model").asText(null));
+            String route = blankToNull(chatNode.path("route").asText(null));
+
+            ChatWorkspaceStore.Project project = store.read().projects().stream()
+                    .filter(p -> p.id().equals(projId) || p.workingDirectory().equals(projDir))
+                    .findFirst()
+                    .orElseGet(() -> new ChatWorkspaceStore.Project(projId, projName, projDir, List.of()));
+            ChatWorkspaceStore.Chat chat = project.chats().stream()
+                    .filter(c -> c.id().equals(chatId))
+                    .findFirst()
+                    .orElseGet(() -> new ChatWorkspaceStore.Chat(chatId, chatName, framework, model, null, null, route));
+
+            return new PeerResumeResponse(
+                    project,
+                    chat,
+                    resp.path("reused").asBoolean(false),
+                    resp.path("turnsImported").asInt(0),
+                    resp.path("peer").asText(request.peer().trim()),
+                    resp.path("remoteSessionId").asText(request.sessionId().trim()),
+                    resp.path("source").asText(source),
+                    blankToNull(resp.path("remoteWorkingDirectory").asText(null)));
+        } catch (IllegalArgumentException bad) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, bad.getMessage(), bad);
+        } catch (IOException io) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                    io.getMessage() == null ? "Failed to resume peer chat" : io.getMessage(), io);
+        }
+    }
+
+    private Path resolvePeerResumeTargetDirectory(PeerResumeRequest request) throws IOException {
+        List<ChatWorkspaceStore.Project> projects = store.read().projects();
+        if (request.projectId() != null && !request.projectId().isBlank()) {
+            ChatWorkspaceStore.Project selected = projects.stream()
+                    .filter(p -> p.id().equals(request.projectId().trim()))
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("Unknown workspace project: " + request.projectId()));
+            return store.resolveRegisteredDirectory(selected.workingDirectory());
+        }
+        if (request.workingDirectory() != null && !request.workingDirectory().isBlank()) {
+            return store.resolveRegisteredDirectory(request.workingDirectory().trim());
+        }
+        // Auto-match by folder basename against remoteWorkingDirectory when available.
+        String remoteHint = request.remoteWorkingDirectory();
+        if (remoteHint != null && !remoteHint.isBlank()) {
+            String normalized = remoteHint.replace('\\', '/');
+            while (normalized.endsWith("/") && normalized.length() > 1) {
+                normalized = normalized.substring(0, normalized.length() - 1);
+            }
+            int slash = normalized.lastIndexOf('/');
+            String remoteBasename = slash >= 0 ? normalized.substring(slash + 1) : normalized;
+            if (!remoteBasename.isBlank()) {
+                for (ChatWorkspaceStore.Project p : projects) {
+                    if (remoteBasename.equalsIgnoreCase(p.name()) && Files.isDirectory(Path.of(p.workingDirectory()))) {
+                        return Path.of(p.workingDirectory()).toRealPath();
+                    }
+                }
+            }
+        }
+        for (ChatWorkspaceStore.Project p : projects) {
+            Path candidate = Path.of(p.workingDirectory());
+            if (Files.isDirectory(candidate)) {
+                return candidate.toRealPath();
+            }
+        }
+        throw new IllegalArgumentException("Open or add a local project folder first before resuming a peer chat.");
+    }
+
+    private static List<RichTurn> parseRichTurns(JsonNode turnsNode) {
+        if (turnsNode == null || !turnsNode.isArray()) return List.of();
+        List<RichTurn> turns = new ArrayList<>();
+        for (JsonNode t : turnsNode) {
+            String role = t.path("role").asText("assistant");
+            String content = t.path("content").asText("");
+            String thinking = blankToNull(t.path("thinking").asText(null));
+            Instant ts = null;
+            String tsStr = t.path("timestamp").asText(null);
+            if (tsStr != null && !tsStr.isBlank()) {
+                try { ts = Instant.parse(tsStr.trim()); } catch (RuntimeException ignored) { }
+            }
+            boolean streaming = t.path("streaming").asBoolean(false);
+            List<ToolCallView> tools = new ArrayList<>();
+            JsonNode toolsNode = t.path("toolUses");
+            if (toolsNode.isArray()) {
+                for (JsonNode tc : toolsNode) {
+                    ToolCallDetailView detail = null;
+                    JsonNode d = tc.path("detail");
+                    if (d.isObject()) {
+                        detail = new ToolCallDetailView(
+                                blankToNull(d.path("displayName").asText(null)),
+                                blankToNull(d.path("preview").asText(null)),
+                                blankToNull(d.path("error").asText(null)));
+                    }
+                    Boolean ok = tc.has("ok") && !tc.path("ok").isNull() ? tc.path("ok").asBoolean() : null;
+                    Integer textOffset = tc.has("textOffset") && !tc.path("textOffset").isNull()
+                            ? tc.path("textOffset").asInt() : null;
+                    tools.add(new ToolCallView(
+                            blankToNull(tc.path("callId").asText(null)),
+                            blankToNull(tc.path("tool").asText(null)),
+                            blankToNull(tc.path("toolName").asText(null)),
+                            tc.path("input").asText(""),
+                            blankToNull(tc.path("status").asText(null)),
+                            ok,
+                            textOffset,
+                            detail));
+                }
+            }
+            turns.add(new RichTurn(role, content, thinking, List.copyOf(tools), ts, streaming));
+        }
+        return List.copyOf(turns);
+    }
+
+    private static String blankToNull(String value) {
+        return (value == null || value.isBlank()) ? null : value.trim();
     }
 
     /** Clear cached vendor folder scans (e.g., after custom vendor paths or credentials change). */

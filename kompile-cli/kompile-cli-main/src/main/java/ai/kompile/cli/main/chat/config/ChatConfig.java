@@ -264,7 +264,7 @@ public class ChatConfig {
         if (isClaudeCliNative() || isAgyCliNative()) return "oauth".equalsIgnoreCase(authenticationMethod);
         if (isOpenCodeNative()) return "api-key".equalsIgnoreCase(authenticationMethod);
         if ("none".equalsIgnoreCase(authenticationMethod) || "native".equalsIgnoreCase(authenticationMethod)
-                || isKompileLocalServing()) return false;
+                || isKompileLocalServing() || isKompilePeerServing()) return false;
         ChatProvider registered = ChatProviderRegistry.find(provider);
         return registered == null || !registered.localOnly();
     }
@@ -932,6 +932,9 @@ public class ChatConfig {
      * other provider implies its route by id, so it returns null.
      */
     public static String authenticationMethodAfterProviderSwitch(String provider) {
+        if ("kompile-local".equalsIgnoreCase(provider) || "kompile-peer".equalsIgnoreCase(provider)) {
+            return "none";
+        }
         if ("opencode".equalsIgnoreCase(provider)) {
             return activeOpenCodeKeyName() != null ? "api-key" : null;
         }
@@ -1291,10 +1294,12 @@ public class ChatConfig {
                     || (acpPreset != null && AcpAgentPresets.find(acpPreset) != null);
         }
         if (model == null || model.isBlank()) return false;
-        // First-party Kompile serving (local or mTLS peer) and native OpenCode do not require an API key.
-        if ("kompile-local".equals(provider) || "kompile-peer".equals(provider) || isOpenCodeNative()) {
-            // OpenCode's API-key route still needs a resolvable key: stored, in
-            // memory or in the environment. Its native route needs none.
+        // First-party Kompile serving (local or mTLS peer) never requires an API key.
+        if ("kompile-local".equals(provider) || "kompile-peer".equals(provider)) {
+            return true;
+        }
+        // Native OpenCode's API-key route still needs a resolvable key; its native route needs none.
+        if (isOpenCodeNative()) {
             if ("api-key".equalsIgnoreCase(authenticationMethod)) return hasUsableCredential();
             return true;
         }

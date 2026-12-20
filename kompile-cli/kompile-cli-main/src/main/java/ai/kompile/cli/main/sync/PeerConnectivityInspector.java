@@ -228,9 +228,11 @@ public final class PeerConnectivityInspector {
                 Optional<ObjectNode> docOpt = store.loadPeer(name);
                 if (docOpt.isEmpty()) continue;
                 ObjectNode doc = docOpt.get();
-                boolean isTls = doc.hasNonNull("address") && !doc.path("address").asText("").isBlank();
-                String transport = isTls ? "tls" : "ssh";
-                String address = isTls ? doc.path("address").asText("") : doc.path("ssh").asText("");
+                boolean inboundOnly = doc.path("inboundOnly").asBoolean(false);
+                boolean isTls = !inboundOnly && doc.path("address").asText("").startsWith("tls://");
+                String transport = isTls ? "tls" : (inboundOnly ? "inbound" : "ssh");
+                String address = isTls ? doc.path("address").asText("")
+                        : (inboundOnly ? doc.path("remoteAddress").asText("") : doc.path("ssh").asText(""));
                 String fp = doc.path("fingerprint").asText("");
                 String remoteHost = doc.path("remoteHostname").asText("");
                 boolean selfPeer = PeerIdentityGuard.isSelfPeer(home, doc);
@@ -285,6 +287,10 @@ public final class PeerConnectivityInspector {
     }
 
     private static PeerEntry probeRecord(PeerRecord r, boolean probeConnectivity) {
+        if ("inbound".equals(r.transport)) {
+            return new PeerEntry(r.name, r.transport, r.address, r.fingerprint, r.remoteHostname,
+                    r.selfPeer, "inbound-only", -1L, r.components);
+        }
         if (!"tls".equals(r.transport)) {
             return new PeerEntry(r.name, r.transport, r.address, r.fingerprint, r.remoteHostname,
                     r.selfPeer, "ssh", -1L, r.components);

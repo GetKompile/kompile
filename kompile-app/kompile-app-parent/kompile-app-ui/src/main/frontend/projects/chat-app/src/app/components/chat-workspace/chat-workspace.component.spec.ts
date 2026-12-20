@@ -78,6 +78,7 @@ describe('Chat workspace', () => {
     http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([
       { source: 'claude-code', name: 'Claude Code' }, { source: 'codex', name: 'Codex' }
     ]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-sources')).flush([]);
     for (const project of projects) flushVendorRequests(project.id);
     fixture.detectChanges();
   });
@@ -373,7 +374,9 @@ describe('Chat workspace', () => {
     expect(extra.nativeElement.textContent).toContain('Loading vendor folders');
     http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([
       { source: 'claude-code', name: 'Claude Code' }, { source: 'codex', name: 'Codex' }
-    ]); extra.detectChanges();
+    ]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-sources')).flush([]);
+    extra.detectChanges();
     expect(extra.nativeElement.textContent).toContain('Loading Claude Code chats');
     expect(extra.nativeElement.textContent).toContain('Loading Codex chats');
     expect(extra.nativeElement.textContent).toContain('First');
@@ -406,6 +409,7 @@ describe('Chat workspace', () => {
     http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([
       { source: 'claude-code', name: 'Claude Code' }, { source: 'pi', name: 'Pi' }
     ]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-sources')).flush([]);
     http.expectOne(r => r.url.endsWith('/projects/p1/native-folders/claude-code')).flush({ source: 'claude-code', name: 'Claude Code', chats: [] });
     http.expectOne(r => r.url.endsWith('/projects/p1/native-folders/pi')).flush({ source: 'pi', name: 'Pi', chats: [] });
     http.expectNone(r => r.url.includes('/projects/p-gone/native-folders/'));
@@ -462,6 +466,7 @@ describe('Chat workspace', () => {
     extra.detectChanges();
     http.expectOne(r => r.url.endsWith('/agents/chat/workspace')).flush({ enabled: true, projects });
     http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-sources')).flush([]);
     extra.componentInstance.open(projects[0], projects[0].chats[0]); extra.detectChanges();
     const pane = extra.componentInstance.panes.first;
     pane.view = { lifecycleBusy: true } as any;
@@ -524,6 +529,7 @@ describe('Chat workspace', () => {
     reloaded.detectChanges();
     http.expectOne(r => r.url.endsWith('/agents/chat/workspace')).flush({ enabled: true, workingDirectory: '/projects/two', projects });
     http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-sources')).flush([]);
     expect(reloaded.componentInstance.opened.map(item => item.chat.id)).toEqual(['c1', 'c2']);
     expect(reloaded.componentInstance.activeId).toBe('c1');
     reloaded.destroy();
@@ -537,6 +543,7 @@ describe('Chat workspace', () => {
     reloaded.detectChanges();
     http.expectOne(r => r.url.endsWith('/agents/chat/workspace')).flush({ enabled: true, workingDirectory: '/projects/one', projects });
     http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-sources')).flush([]);
     expect(reloaded.componentInstance.opened.map(item => item.chat.id)).toEqual(['c2']);
     expect(reloaded.componentInstance.activeId).toBe('c2');
     reloaded.destroy();
@@ -616,6 +623,7 @@ describe('Chat workspace', () => {
       enabled: true, workingDirectory: '/projects/one', projects: [{ ...projects[0], chats: [] }]
     });
     http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-sources')).flush([]);
     expect((dialogs.open.calls.mostRecent().args[1]?.data as {workingDirectory: string}).workingDirectory).toBe('/projects/one');
     closed.next({chat: { id: 'first', name: 'Chat 1' }});
     expect(extra.componentInstance.activeId).toBe('first');
@@ -684,6 +692,7 @@ describe('Chat workspace', () => {
       { source: 'claude-code', name: 'Claude Code' },
       { source: 'codex', name: 'Codex' }
     ]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-sources')).flush([]);
     // Only deduplicated, non-offline projects are probed, and kompile/duplicate sources are never probed.
     http.expectOne(r => r.url.endsWith('/projects/p-empty/native-folders/claude-code')).flush({ source: 'claude-code', name: 'Claude Code', chats: [] });
     http.expectOne(r => r.url.endsWith('/projects/p-empty/native-folders/codex')).flush({ source: 'codex', name: 'Codex', chats: [] });
@@ -769,5 +778,129 @@ describe('Chat workspace', () => {
     browseReq.flush({ path: '/code', parent: '/', directories: [{ name: 'my-app', path: '/code/my-app', gitRepo: true }] });
     fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('[data-testid="folder-browser"]')?.textContent).toContain('my-app');
+  });
+
+  it('lists peer chats in the sidebar, browses rich transcripts read-only, and resumes into a local project', () => {
+    const extra = TestBed.createComponent(ChatWorkspaceComponent);
+    extra.detectChanges();
+    http.expectOne(r => r.url.endsWith('/agents/chat/workspace')).flush({ enabled: true, projects });
+    http.expectOne(r => r.url.endsWith('/workspace/native-sources')).flush([]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-sources')).flush([
+      { name: 'spark', address: 'tls://10.0.0.5:7337', hostname: 'dgx-spark', inboundOnly: false, reciprocal: true, allowChats: true },
+      { name: 'laptop', address: '', hostname: 'laptop', inboundOnly: true, reciprocal: true, allowChats: false }
+    ]);
+    http.expectOne(r => r.url.endsWith('/workspace/peer-folders/spark')).flush({
+      peer: 'spark',
+      available: true,
+      inboundOnly: false,
+      chats: [
+        {
+          peer: 'spark',
+          sessionId: 'remote-42',
+          source: 'claude-code',
+          sourceDisplayName: 'Claude Code',
+          title: 'Tune GB10 kernel',
+          messageCount: 4,
+          lastModifiedMillis: 1_700_000_000_000,
+          workingDirectory: '/remote/two',
+          projectName: 'Two',
+          model: 'qwen3.8-27b',
+          liveActive: true,
+          activeReason: 'Active on peer'
+        }
+      ],
+      error: null
+    });
+    http.expectNone(r => r.url.endsWith('/workspace/peer-folders/laptop'));
+    extra.detectChanges();
+
+    const peerSection = extra.nativeElement.querySelector('[data-testid="peer-chats-section"]') as HTMLElement;
+    expect(peerSection).not.toBeNull();
+    expect(peerSection.textContent).toContain('spark');
+    expect(peerSection.textContent).toContain('Tune GB10 kernel');
+    expect(peerSection.textContent).toContain('inbound');
+
+    // Click peer chat to browse read-only rich transcript (auto-matching local project "Two" -> p2).
+    const peerChatBtn = extra.nativeElement.querySelector('[data-testid="peer-chat-spark-remote-42"]') as HTMLButtonElement;
+    peerChatBtn.click();
+    const readReq = http.expectOne(r => r.url.includes('/workspace/peer-transcript') && r.url.includes('peer=spark') && r.url.includes('sessionId=remote-42'));
+    readReq.flush({
+      peer: 'spark',
+      source: 'claude-code',
+      sourceDisplayName: 'Claude Code',
+      title: 'Tune GB10 kernel',
+      workingDirectory: '/remote/two',
+      projectName: 'Two',
+      sessionId: 'remote-42',
+      turns: [
+        {
+          role: 'assistant',
+          content: 'Kernel latency dropped by 35%.',
+          thinking: 'Analyzed warp occupancy',
+          toolUses: [{ callId: 't1', tool: 'read', toolName: 'read', input: 'gemm.cu', status: 'completed', ok: true, detail: { displayName: 'read', preview: 'ok' } }]
+        }
+      ],
+      totalTurns: 2,
+      startIndex: 1,
+      hasMore: true,
+      nextBefore: 1,
+      externallyActive: false,
+      metadata: { model: 'qwen3.8-27b', gitBranch: 'main' }
+    });
+    extra.detectChanges();
+
+    const browser = extra.nativeElement.querySelector('[data-testid="peer-browser-pane"]') as HTMLElement;
+    expect(browser).not.toBeNull();
+    expect(browser.textContent).toContain('Kernel latency dropped by 35%.');
+    expect(browser.textContent).toContain('Analyzed warp occupancy');
+    expect(extra.componentInstance.peerResumeProjectId).toBe('p2');
+
+    // Load earlier turns prepends them to the read-only transcript.
+    const olderBtn = extra.nativeElement.querySelector('[data-testid="peer-load-older-btn"]') as HTMLButtonElement;
+    olderBtn.click();
+    const olderReq = http.expectOne(r => r.url.includes('/workspace/peer-transcript') && r.url.includes('before=1'));
+    olderReq.flush({
+      peer: 'spark',
+      source: 'claude-code',
+      sourceDisplayName: 'Claude Code',
+      title: 'Tune GB10 kernel',
+      sessionId: 'remote-42',
+      turns: [{ role: 'user', content: 'Profile GEMM' }],
+      totalTurns: 2,
+      startIndex: 0,
+      hasMore: false,
+      nextBefore: null,
+      externallyActive: false
+    });
+    extra.detectChanges();
+    expect(extra.componentInstance.peerPreview!.turns.length).toBe(2);
+    expect(extra.componentInstance.peerPreview!.turns[0].content).toBe('Profile GEMM');
+
+    // Click "Resume here" to materialize and switch into a live local WorkspaceChatPaneComponent.
+    const resumeBtn = extra.nativeElement.querySelector('[data-testid="peer-resume-btn"]') as HTMLButtonElement;
+    resumeBtn.click();
+    const resumeReq = http.expectOne(r => r.method === 'POST' && r.url.endsWith('/workspace/peer/resume'));
+    expect(resumeReq.request.body).toEqual(jasmine.objectContaining({
+      peer: 'spark',
+      sessionId: 'remote-42',
+      source: 'claude-code',
+      projectId: 'p2',
+      forceNew: false
+    }));
+    resumeReq.flush({
+      project: { ...projects[1], chats: [...projects[1].chats, { id: 'resumed-local-42', name: 'Tune GB10 kernel', framework: 'standard', route: 'peer:spark' }] },
+      chat: { id: 'resumed-local-42', name: 'Tune GB10 kernel', framework: 'standard', route: 'peer:spark' },
+      reused: false,
+      turnsImported: 2,
+      peer: 'spark',
+      remoteSessionId: 'remote-42',
+      source: 'claude-code'
+    });
+    extra.detectChanges();
+
+    expect(extra.componentInstance.peerPreview).toBeNull();
+    expect(extra.componentInstance.activeId).toBe('resumed-local-42');
+    expect(extra.nativeElement.querySelector('[data-testid="peer-browser-pane"]')).toBeNull();
+    extra.destroy();
   });
 });

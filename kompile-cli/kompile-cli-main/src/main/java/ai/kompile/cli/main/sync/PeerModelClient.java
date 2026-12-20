@@ -34,8 +34,8 @@ import java.util.concurrent.TimeUnit;
 public final class PeerModelClient {
 
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
-    private static final int DISCOVERY_CONNECT_TIMEOUT_MS = 2_500;
-    private static final int DISCOVERY_READ_TIMEOUT_MS = 4_000;
+    private static final int DISCOVERY_CONNECT_TIMEOUT_MS = 3_000;
+    private static final int DISCOVERY_READ_TIMEOUT_MS = 12_000;
     private static final int CHAT_CONNECT_TIMEOUT_MS = 10_000;
 
     private PeerModelClient() { }
@@ -172,7 +172,7 @@ public final class PeerModelClient {
                     }
                 });
             }
-            List<Future<ObjectNode>> futures = pool.invokeAll(tasks, 6, TimeUnit.SECONDS);
+            List<Future<ObjectNode>> futures = pool.invokeAll(tasks, 15, TimeUnit.SECONDS);
             for (Future<ObjectNode> f : futures) {
                 if (f.isCancelled()) continue;
                 try {
@@ -232,9 +232,9 @@ public final class PeerModelClient {
     }
 
     private static boolean isTlsPeer(ObjectNode peer) {
-        if (peer == null) return false;
+        if (peer == null || peer.path("inboundOnly").asBoolean(false)) return false;
         String transport = peer.path("transport").asText("");
         String address = peer.path("address").asText("");
-        return "tls".equalsIgnoreCase(transport) || address.startsWith("tls://");
+        return ("tls".equalsIgnoreCase(transport) && address.startsWith("tls://")) || address.startsWith("tls://");
     }
 }

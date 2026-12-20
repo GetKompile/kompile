@@ -208,6 +208,15 @@ public final class WebModelCatalog {
         }
     }
 
+    private static boolean hasPairedTlsPeers() {
+        try {
+            return !ai.kompile.cli.main.sync.PeerSearchClient.listTlsPeers(
+                    ai.kompile.cli.common.KompileHome.homeDirectory().toPath()).isEmpty();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private static String emptyToNull(String value) {
         return value == null || value.isBlank() ? null : value.trim();
     }
@@ -238,7 +247,7 @@ public final class WebModelCatalog {
                 || "kompile-local".equalsIgnoreCase(currentVendor)) {
             vendorIds.add("kompile-local");
         }
-        if ("kompile-peer".equalsIgnoreCase(currentVendor)) {
+        if (hasPairedTlsPeers() || "kompile-peer".equalsIgnoreCase(currentVendor)) {
             vendorIds.add("kompile-peer");
         }
         if (currentVendor != null && !currentVendor.isBlank()

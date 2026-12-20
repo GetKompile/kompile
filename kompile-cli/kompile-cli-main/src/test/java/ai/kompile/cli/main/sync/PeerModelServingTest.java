@@ -167,6 +167,84 @@ class PeerModelServingTest {
             assertEquals("Hello from gpu-box local model!", turn.text);
             assertEquals("Qwen/Qwen2.5-0.5B-Instruct-GGUF", seenModel.get());
             assertNotNull(seenPayload.get());
+
+            // 3. New Chat (WebChatSetup) exposes kompile-peer as a first-class runtime and creates a valid session
+            Path chatWorkDir = Files.createDirectories(temp.resolve("chat-work"));
+            ObjectNode catalogReq = SyncProtocol.mapper().createObjectNode()
+                    .put("action", "catalog");
+            catalogReq.putObject("selection")
+                    .put("mode", "standard")
+                    .put("runtime", "kompile-peer");
+            ObjectNode catalogResp = ai.kompile.cli.main.chat.config.WebChatSetup.handle(chatWorkDir, catalogReq);
+            assertTrue(catalogResp.path("available").asBoolean(), catalogResp.toPrettyString());
+            assertTrue(catalogResp.path("webSupported").asBoolean(), catalogResp.toPrettyString());
+            assertEquals("kompile-peer", catalogResp.path("defaults").path("runtime").asText());
+            assertEquals("kompile-peer", catalogResp.path("defaults").path("vendor").asText());
+            boolean catalogHasModel = false;
+            for (JsonNode m : catalogResp.path("models")) {
+                if ("gpu-box/Qwen/Qwen2.5-0.5B-Instruct-GGUF".equals(m.path("id").asText())) {
+                    catalogHasModel = true;
+                }
+            }
+            assertTrue(catalogHasModel, "New Chat catalog must list peer model: " + catalogResp.toPrettyString());
+
+            String newChatSessionId = "peer-new-chat-" + java.util.UUID.randomUUID();
+            ObjectNode createReq = SyncProtocol.mapper().createObjectNode()
+                    .put("action", "create")
+                    .put("sessionId", newChatSessionId);
+            createReq.putObject("selection")
+                    .put("mode", "standard")
+                    .put("runtime", "kompile-peer")
+                    .put("vendor", "kompile-peer")
+                    .put("model", "gpu-box/Qwen/Qwen2.5-0.5B-Instruct-GGUF");
+            ObjectNode createResp = ai.kompile.cli.main.chat.config.WebChatSetup.handle(chatWorkDir, createReq);
+            assertTrue(createResp.path("ok").asBoolean(), createResp.toPrettyString());
+            ChatConfig boundNewChat = ChatConfig.loadSession(newChatSessionId);
+            assertNotNull(boundNewChat);
+            assertTrue(boundNewChat.isKompilePeerServing());
+            assertEquals("gpu-box/Qwen/Qwen2.5-0.5B-Instruct-GGUF", boundNewChat.getModel());
+
+            // 4. Continuing an existing non-peer chat exposes kompile-peer in vendors and allows /model switch
+            ChatConfig existingOpenAiChat = new ChatConfig("openai", "sk-test-key", "gpt-5.6", null);
+            existingOpenAiChat.setAuthenticationMethod("api-key");
+            List<ai.kompile.cli.main.chat.exec.WebModelCatalog.VendorEntry> vendors =
+                    ai.kompile.cli.main.chat.exec.WebModelCatalog.vendors(existingOpenAiChat);
+            assertTrue(vendors.stream().anyMatch(v -> "kompile-peer".equals(v.vendor())),
+                    "Continuing chat vendor list must include kompile-peer when TLS peers are paired: " + vendors);
+
+            String continuedSessionId = "peer-continue-chat-" + java.util.UUID.randomUUID();
+            existingOpenAiChat.bindSession(continuedSessionId);
+            var sessionStore = new ai.kompile.cli.main.chat.exec.ChatSessionStateStore();
+            ai.kompile.cli.main.chat.exec.WebCommandResolver.Resolution browsePeer =
+                    ai.kompile.cli.main.chat.exec.WebCommandResolver.resolve(
+                            new ai.kompile.cli.main.chat.exec.WebChatInput(
+                                    ai.kompile.cli.main.chat.exec.WebChatInput.VERSION,
+                                    "/model kompile-peer", null, continuedSessionId),
+                            chatWorkDir, sessionStore);
+            assertNotEquals(ai.kompile.cli.main.chat.exec.WebCommandResolver.Status.INVALID,
+                    browsePeer.status(), browsePeer.text());
+            boolean menuHasPeerModel = false;
+            for (JsonNode m : browsePeer.data().path("models")) {
+                if ("gpu-box/Qwen/Qwen2.5-0.5B-Instruct-GGUF".equals(m.path("id").asText())) {
+                    menuHasPeerModel = true;
+                }
+            }
+            assertTrue(menuHasPeerModel, "Expected peer model in /model kompile-peer menu: " + browsePeer.data());
+
+            ai.kompile.cli.main.chat.exec.WebCommandResolver.Resolution switched =
+                    ai.kompile.cli.main.chat.exec.WebCommandResolver.resolve(
+                            new ai.kompile.cli.main.chat.exec.WebChatInput(
+                                    ai.kompile.cli.main.chat.exec.WebChatInput.VERSION,
+                                    "/model kompile-peer:gpu-box/Qwen/Qwen2.5-0.5B-Instruct-GGUF", null, continuedSessionId),
+                            chatWorkDir, sessionStore);
+            assertNotEquals(ai.kompile.cli.main.chat.exec.WebCommandResolver.Status.INVALID,
+                    switched.status(), switched.text());
+            ChatConfig effectiveAfterSwitch = ai.kompile.cli.main.chat.exec.WebCommandResolver
+                    .effectiveSessionConfig(continuedSessionId, chatWorkDir);
+            assertNotNull(effectiveAfterSwitch);
+            assertTrue(effectiveAfterSwitch.isKompilePeerServing(), effectiveAfterSwitch.toString());
+            assertEquals("gpu-box/Qwen/Qwen2.5-0.5B-Instruct-GGUF", effectiveAfterSwitch.getModel());
+            assertTrue(effectiveAfterSwitch.isValid(), "Switched peer route must be valid without API key");
         } finally {
             restoreProp(LocalModelManagerService.CACHE_DIR_PROP, prevCache);
             restoreProp(LocalModelManagerService.STAGING_URL_PROP, prevStaging);

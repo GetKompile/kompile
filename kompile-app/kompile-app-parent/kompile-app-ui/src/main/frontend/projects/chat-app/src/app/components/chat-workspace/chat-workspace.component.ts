@@ -35,6 +35,97 @@ interface BrowseEntry { name: string; path: string; gitRepo: boolean; }
 interface DirectoryBrowse { path: string; parent?: string | null; directories: BrowseEntry[]; }
 interface WorkspaceView { enabled: boolean; workingDirectory?: string; projects: WorkspaceProject[]; discoveredProjects?: DiscoveredProject[]; activeCliSessions?: string[]; }
 interface OpenChat { project: WorkspaceProject; chat: WorkspaceChat; }
+export interface PeerSource {
+  name: string;
+  address?: string;
+  hostname?: string | null;
+  inboundOnly: boolean;
+  reciprocal?: boolean;
+  allowChats: boolean;
+}
+export interface PeerChatItem {
+  peer: string;
+  sessionId: string;
+  source: string;
+  sourceDisplayName: string;
+  title: string;
+  agent?: string | null;
+  messageCount: number;
+  lastModifiedMillis: number;
+  workingDirectory?: string | null;
+  projectName?: string | null;
+  model?: string | null;
+  provider?: string | null;
+  thinkingLevel?: string | null;
+  liveActive: boolean;
+  activeReason?: string | null;
+}
+interface PeerFolderResponse {
+  peer: string;
+  available: boolean;
+  inboundOnly: boolean;
+  chats: PeerChatItem[];
+  error?: string | null;
+}
+interface PeerFolderState extends PeerSource {
+  available: boolean;
+  chats: PeerChatItem[];
+  error?: string | null;
+  loading: boolean;
+  loaded: boolean;
+}
+interface PeerToolCallView {
+  callId?: string | null;
+  tool?: string | null;
+  toolName?: string | null;
+  input?: string;
+  status?: string | null;
+  ok?: boolean | null;
+  detail?: { displayName?: string | null; preview?: string | null; error?: string | null } | null;
+}
+interface PeerRichTurn {
+  role: string;
+  content: string;
+  thinking?: string | null;
+  toolUses?: PeerToolCallView[];
+  timestamp?: string | null;
+  streaming?: boolean;
+}
+interface PeerTranscriptView {
+  peer: string;
+  source: string;
+  sourceDisplayName: string;
+  title: string;
+  workingDirectory?: string | null;
+  projectName?: string | null;
+  sessionId: string;
+  turns: PeerRichTurn[];
+  totalTurns: number;
+  startIndex: number;
+  hasMore: boolean;
+  nextBefore?: number | null;
+  externallyActive: boolean;
+  activeReason?: string | null;
+  metadata?: {
+    source?: string;
+    sourceDisplayName?: string;
+    provider?: string | null;
+    model?: string | null;
+    thinkingLevel?: string | null;
+    route?: string | null;
+    gitBranch?: string | null;
+  } | null;
+}
+interface PeerResumeResponse {
+  project: WorkspaceProject;
+  chat: WorkspaceChat;
+  reused: boolean;
+  turnsImported: number;
+  peer: string;
+  remoteSessionId: string;
+  source: string;
+  remoteWorkingDirectory?: string | null;
+}
 
 /** Each mounted pane owns its transport/state; hiding it never cancels its run. */
 @Component({
@@ -102,7 +193,11 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
             title="Start a new chat; open chats keep running">
             <mat-icon>add</mat-icon> New chat
           </button>
-          <span class="sidebar-title-fallback" *ngIf="!activeProject">Chats</span>
+          <a mat-flat-button color="primary" class="primary-new-chat" *ngIf="!activeProject"
+            routerLink="/single-chat" data-testid="sidebar-adhoc-chat-btn"
+            title="Start a quick ad-hoc chat not tied to a project folder">
+            <mat-icon>add</mat-icon> New chat
+          </a>
           <div class="sidebar-top-actions">
             <button mat-icon-button type="button" class="sidebar-icon-btn"
               (click)="openFolderDialog(false)" [disabled]="saving"
@@ -314,6 +409,76 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
               </div>
             </details>
           </section>
+          <details class="peer-chats-section" *ngIf="peerFolders.length"
+            [open]="peerSectionExpanded" (toggle)="peerSectionExpanded = $any($event.target).open"
+            data-testid="peer-chats-section">
+            <summary class="discovered-header peer-section-header">
+              <mat-icon class="discovered-icon">hub</mat-icon>
+              <span>Peer chats</span>
+              <span class="source-count">{{ totalPeerChatCount }}</span>
+              <button mat-icon-button type="button" class="peer-refresh-btn"
+                (click)="refreshAllPeerFolders($event)" [disabled]="peerSourcesLoading"
+                aria-label="Refresh peer chats" title="Refresh peer chats">
+                <mat-icon>refresh</mat-icon>
+              </button>
+            </summary>
+            <div class="peer-folders-list">
+              <details class="vendor-folder peer-folder" *ngFor="let pf of peerFolders; trackBy: trackPeerFolder"
+                [open]="peerFolderOpen[pf.name] !== false"
+                (toggle)="onPeerFolderToggle(pf, $event)"
+                [attr.data-testid]="'peer-folder-' + pf.name">
+                <summary [title]="pf.hostname || pf.address || pf.name">
+                  <span class="source-dot" [style.background]="pf.inboundOnly ? '#9ca3af' : (pf.error ? '#ef4444' : '#0ea5e9')" aria-hidden="true"></span>
+                  <span class="vendor-name">{{ pf.name }}</span>
+                  <span class="peer-badge muted" *ngIf="pf.inboundOnly">inbound</span>
+                  <span class="source-count" *ngIf="!pf.inboundOnly">{{ filteredPeerChats(pf).length }}</span>
+                  <button mat-icon-button type="button" class="peer-refresh-btn" *ngIf="!pf.inboundOnly"
+                    (click)="refreshPeerFolder(pf, true, $event)" [disabled]="pf.loading"
+                    [attr.aria-label]="'Refresh chats from ' + pf.name" title="Refresh peer">
+                    <mat-icon>refresh</mat-icon>
+                  </button>
+                </summary>
+                <div class="peer-folder-body">
+                  <small class="status-note" *ngIf="pf.inboundOnly" role="status">
+                    Connected inbound without a listener. Start a peer listener on {{ pf.name }} to browse its chats.
+                  </small>
+                  <small class="status-note" *ngIf="!pf.inboundOnly && pf.loading && !pf.chats.length" role="status">
+                    Loading chats from {{ pf.name }}…
+                  </small>
+                  <small class="status-note peer-error-note" *ngIf="pf.error" role="status">
+                    {{ pf.error }}
+                  </small>
+                  <small class="empty-folder-note" *ngIf="!pf.inboundOnly && !pf.loading && !pf.error && pf.loaded && !filteredPeerChats(pf).length" role="status">
+                    {{ titleSearch.trim() ? 'No matching peer chats.' : 'No chats found on this peer.' }}
+                  </small>
+                  <div class="chat-row peer-chat-row" *ngFor="let chat of filteredPeerChats(pf); trackBy: trackPeerChat">
+                    <button mat-button type="button" class="chat peer-chat-btn"
+                      [class.selected]="isBrowsingPeerChat(chat)"
+                      (click)="browsePeerChat(chat)"
+                      [title]="'Browse ' + chat.title + ' on ' + chat.peer"
+                      [attr.data-testid]="'peer-chat-' + chat.peer + '-' + chat.sessionId">
+                      <span class="source-dot" [style.background]="sourceDotColor(chat.source)" aria-hidden="true"></span>
+                      <span class="chat-label-block">
+                        <span class="chat-title-row">
+                          <span class="chat-title">{{ chat.title }}</span>
+                          <span class="peer-live-dot" *ngIf="chat.liveActive" [title]="chat.activeReason || 'Active on peer'" aria-label="Active on peer"></span>
+                        </span>
+                        <small class="chat-subline">{{ peerChatSubline(chat) }}</small>
+                      </span>
+                    </button>
+                    <button mat-icon-button type="button" class="peer-resume-icon-btn"
+                      [disabled]="peerResuming || !availableProjects.length"
+                      (click)="resumePeerChat(chat, undefined, false, $event)"
+                      [attr.aria-label]="'Resume ' + chat.title + ' locally'"
+                      title="Resume this chat locally"
+                      [attr.data-testid]="'peer-chat-quick-resume-' + chat.sessionId">
+                      <mat-icon>play_arrow</mat-icon>
+                    </button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </details>
           <details class="discovered-projects-section" *ngIf="unregisteredDiscoveredProjects.length"
             [open]="!projects.length || discoveredExpanded" (toggle)="discoveredExpanded = $any($event.target).open"
             data-testid="discovered-projects-section">
@@ -339,9 +504,14 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
         </div>
       </aside>
       <main>
-        <div *ngIf="!opened.length" class="empty">
+        <div *ngIf="!opened.length && !peerPreview && !peerPreviewLoading" class="empty">
           <p>Select a chat from the sidebar or click <strong>New chat</strong> to begin.</p>
           <div class="empty-actions">
+            <a mat-flat-button color="primary" routerLink="/single-chat"
+              data-testid="empty-adhoc-chat-btn"
+              title="Start a quick chat not tied to a project folder">
+              <mat-icon>add</mat-icon> New ad-hoc chat
+            </a>
             <button mat-stroked-button color="primary" type="button" (click)="openFolderDialog()" [disabled]="saving"
               data-testid="empty-open-folder-btn">
               <mat-icon>create_new_folder</mat-icon> Open / Add Project Folder…
@@ -359,10 +529,110 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
             </div>
           </div>
         </div>
+        <section *ngIf="peerPreview || peerPreviewLoading || peerPreviewError" class="peer-browser-pane" data-testid="peer-browser-pane">
+          <header class="peer-browser-header">
+            <div class="peer-browser-title-group">
+              <div class="peer-browser-badges">
+                <span class="peer-pill"><mat-icon>hub</mat-icon> {{ peerPreviewTarget?.peer || peerPreview?.peer }}</span>
+                <span class="peer-pill muted" *ngIf="(peerPreview?.sourceDisplayName || peerPreviewTarget?.sourceDisplayName)">
+                  {{ peerPreview?.sourceDisplayName || peerPreviewTarget?.sourceDisplayName }}
+                </span>
+                <span class="peer-pill live" *ngIf="peerPreview?.externallyActive">
+                  {{ peerPreview?.activeReason || 'Live on peer' }}
+                </span>
+              </div>
+              <h3 class="peer-browser-title">{{ peerPreview?.title || peerPreviewTarget?.title || 'Peer chat' }}</h3>
+              <div class="peer-browser-meta">
+                <span *ngIf="peerPreview?.workingDirectory || peerPreviewTarget?.workingDirectory"
+                  [title]="peerPreview?.workingDirectory || peerPreviewTarget?.workingDirectory || ''">
+                  Folder: <code>{{ peerPreview?.projectName || peerPreviewTarget?.projectName || peerPreview?.workingDirectory }}</code>
+                </span>
+                <span *ngIf="peerPreview?.metadata?.model">Model: <code>{{ peerPreview?.metadata?.model }}</code></span>
+                <span *ngIf="peerPreview?.metadata?.gitBranch">Branch: <code>{{ peerPreview?.metadata?.gitBranch }}</code></span>
+                <span *ngIf="peerPreview">{{ peerPreview.totalTurns }} turn{{ peerPreview.totalTurns === 1 ? '' : 's' }}</span>
+              </div>
+            </div>
+            <div class="peer-browser-actions">
+              <label class="peer-target-label" *ngIf="availableProjects.length">
+                <span>Resume in:</span>
+                <select [(ngModel)]="peerResumeProjectId" [disabled]="peerResuming" data-testid="peer-resume-project-select">
+                  <option *ngFor="let proj of availableProjects; trackBy: trackProject" [value]="proj.id">
+                    {{ proj.name }}
+                  </option>
+                </select>
+              </label>
+              <button mat-flat-button color="primary" type="button"
+                *ngIf="peerPreviewTarget"
+                (click)="resumePeerChat(peerPreviewTarget, peerResumeProjectId, false)"
+                [disabled]="peerResuming || !availableProjects.length"
+                data-testid="peer-resume-btn">
+                <mat-icon>play_arrow</mat-icon> {{ peerResuming ? 'Resuming…' : 'Resume here' }}
+              </button>
+              <button mat-stroked-button type="button"
+                *ngIf="peerPreviewTarget && availableProjects.length"
+                (click)="resumePeerChat(peerPreviewTarget, peerResumeProjectId, true)"
+                [disabled]="peerResuming"
+                title="Create a fresh local copy instead of reopening an existing resumed continuation"
+                data-testid="peer-fork-btn">
+                Fork copy
+              </button>
+              <button mat-icon-button type="button" (click)="refreshPeerPreview()" [disabled]="peerPreviewLoading"
+                aria-label="Refresh peer transcript" title="Refresh">
+                <mat-icon>refresh</mat-icon>
+              </button>
+              <button mat-icon-button type="button" (click)="closePeerPreview()"
+                aria-label="Close peer transcript preview" title="Close">
+                <mat-icon>close</mat-icon>
+              </button>
+            </div>
+          </header>
+          <div class="peer-browser-banner" *ngIf="!availableProjects.length">
+            Add or open a local project folder in the sidebar to resume this peer chat locally.
+          </div>
+          <p class="status-note" *ngIf="peerPreviewLoading && !peerPreview" role="status">
+            Loading transcript from peer…
+          </p>
+          <p *ngIf="peerPreviewError" role="alert">{{ peerPreviewError }}</p>
+          <div class="peer-browser-turns" *ngIf="peerPreview">
+            <div class="peer-load-older" *ngIf="peerPreview.hasMore && peerPreview.nextBefore != null">
+              <button mat-stroked-button type="button" (click)="loadOlderPeerTurns()" [disabled]="peerPreviewLoading"
+                data-testid="peer-load-older-btn">
+                {{ peerPreviewLoading ? 'Loading…' : 'Load earlier turns' }}
+              </button>
+            </div>
+            <p class="empty-folder-note" *ngIf="!peerPreview.turns.length">This peer chat has no recorded turns yet.</p>
+            <article *ngFor="let turn of peerPreview.turns" class="peer-turn" [class.peer-turn-user]="turn.role === 'user'"
+              [class.peer-turn-system]="turn.role === 'system'">
+              <div class="peer-turn-header">
+                <span class="peer-turn-role">{{ turn.role === 'user' ? 'User' : (turn.role === 'system' ? 'System' : 'Assistant') }}</span>
+                <small class="peer-turn-ts" *ngIf="turn.timestamp">{{ turn.timestamp }}</small>
+              </div>
+              <details class="peer-turn-thinking" *ngIf="turn.thinking">
+                <summary>Thinking</summary>
+                <pre>{{ turn.thinking }}</pre>
+              </details>
+              <div class="peer-turn-tools" *ngIf="turn.toolUses?.length">
+                <details class="peer-tool-card" *ngFor="let tc of turn.toolUses">
+                  <summary>
+                    <span class="peer-tool-name">{{ tc.detail?.displayName || tc.toolName || tc.tool || 'tool' }}</span>
+                    <span class="peer-tool-status" [class.err]="tc.ok === false">{{ tc.ok === false ? 'failed' : (tc.status || 'done') }}</span>
+                  </summary>
+                  <pre *ngIf="tc.input">{{ tc.input }}</pre>
+                  <pre *ngIf="tc.detail?.preview">{{ tc.detail?.preview }}</pre>
+                  <pre class="peer-tool-err" *ngIf="tc.detail?.error">{{ tc.detail?.error }}</pre>
+                </details>
+              </div>
+              <pre class="peer-turn-content">{{ turn.content }}</pre>
+            </article>
+          </div>
+          <footer class="peer-browser-footer" *ngIf="peerPreview">
+            Read-only preview from peer <strong>{{ peerPreview.peer }}</strong>. Click <strong>Resume here</strong> to carry the conversation history into your local workspace and continue chatting.
+          </footer>
+        </section>
         <ng-container *ngFor="let item of opened; trackBy: trackChat">
           <app-workspace-chat-pane *ngIf="isHydrated(item.chat.id)"
-            [style.display]="activeId === item.chat.id ? 'block' : 'none'"
-            [project]="item.project" [chat]="item.chat" [active]="activeId === item.chat.id"
+            [style.display]="(!peerPreview && !peerPreviewLoading && !peerPreviewError && activeId === item.chat.id) ? 'block' : 'none'"
+            [project]="item.project" [chat]="item.chat" [active]="!peerPreview && !peerPreviewLoading && !peerPreviewError && activeId === item.chat.id"
             (newChatRequested)="beginChat(item.project)"
             (cliAuthRequested)="openCliAuth($event)">
           </app-workspace-chat-pane>
@@ -663,6 +933,100 @@ export class WorkspaceChatPaneComponent implements AfterViewInit {
     .close-chat .mat-icon { width: 16px; height: 16px; font-size: 16px; line-height: 16px; }
     .empty { padding:32px 24px; color: var(--text-secondary, #6c757d); font-size:0.95rem; }
     [role=alert] { color: var(--status-error-text, #c62828); overflow-wrap:anywhere; padding:0 10px; font-size:0.82rem; }
+    .peer-chats-section { margin: 8px 6px 4px; border-top: 1px solid var(--border-color, #e0e0e0); padding-top: 6px; }
+    .peer-section-header { display:flex; align-items:center; gap:6px; }
+    .peer-refresh-btn.mat-mdc-icon-button.mat-mdc-button-base {
+      margin-left:auto; --mdc-icon-button-state-layer-size: 24px; --mdc-icon-button-icon-size: 15px; padding: 4px; flex-shrink:0;
+    }
+    .peer-refresh-btn .mat-icon { width:15px; height:15px; font-size:15px; line-height:15px; }
+    .peer-folders-list { display:flex; flex-direction:column; gap:2px; padding-left:4px; }
+    .peer-badge {
+      font-size:0.68rem; padding:1px 6px; border-radius:999px;
+      background: var(--bg-subtle, rgba(0,0,0,0.06)); color: var(--text-secondary, #6c757d);
+    }
+    .peer-chat-row { display:flex; align-items:center; gap:2px; }
+    .peer-chat-btn { flex:1 1 auto; min-width:0; }
+    .peer-resume-icon-btn.mat-mdc-icon-button.mat-mdc-button-base {
+      --mdc-icon-button-state-layer-size: 26px; --mdc-icon-button-icon-size: 16px; padding: 4px; flex-shrink:0;
+      opacity:0.65;
+    }
+    .peer-chat-row:hover .peer-resume-icon-btn, .peer-resume-icon-btn:focus-visible { opacity:1; }
+    .peer-resume-icon-btn .mat-icon { width:16px; height:16px; font-size:16px; line-height:16px; }
+    .peer-live-dot {
+      display:inline-block; width:7px; height:7px; border-radius:50%; background:#10b981; margin-left:6px; flex-shrink:0;
+    }
+    .peer-error-note { color: var(--status-error-text, #c62828); }
+    .peer-browser-pane {
+      display:flex; flex-direction:column; height:100%; min-height:0; overflow:hidden;
+      background: var(--bg-surface, #fff);
+    }
+    .peer-browser-header {
+      display:flex; flex-wrap:wrap; align-items:flex-start; justify-content:space-between; gap:12px;
+      padding:12px 16px; border-bottom:1px solid var(--border-color, #e0e0e0);
+      background: var(--bg-subtle, rgba(0,0,0,0.02));
+    }
+    .peer-browser-title-group { min-width:0; flex:1 1 280px; }
+    .peer-browser-badges { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:4px; }
+    .peer-pill {
+      display:inline-flex; align-items:center; gap:4px; font-size:0.74rem; font-weight:500;
+      padding:2px 8px; border-radius:999px;
+      background: var(--color-primary-light, rgba(25, 118, 210, 0.12));
+      color: var(--color-primary, #1976d2);
+    }
+    .peer-pill .mat-icon { width:14px; height:14px; font-size:14px; line-height:14px; }
+    .peer-pill.muted { background: var(--bg-subtle, rgba(0,0,0,0.06)); color: var(--text-secondary, #6c757d); }
+    .peer-pill.live { background: rgba(16, 185, 129, 0.14); color: #059669; }
+    .peer-browser-title { margin:2px 0 4px; font-size:1.05rem; font-weight:600; overflow-wrap:anywhere; }
+    .peer-browser-meta { display:flex; flex-wrap:wrap; gap:10px; font-size:0.78rem; color: var(--text-secondary, #6c757d); }
+    .peer-browser-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+    .peer-target-label { display:inline-flex; align-items:center; gap:6px; font-size:0.8rem; color: var(--text-secondary, #6c757d); }
+    .peer-target-label select {
+      padding:4px 8px; border-radius:6px; border:1px solid var(--border-color, #d0d7de);
+      background: var(--bg-body, #fff); color: var(--text-primary, inherit); font:inherit; max-width:200px;
+    }
+    .peer-browser-banner {
+      padding:8px 16px; font-size:0.82rem; background: rgba(245, 158, 11, 0.12); color: #b45309;
+      border-bottom:1px solid var(--border-color, #e0e0e0);
+    }
+    .peer-browser-turns {
+      flex:1 1 auto; min-height:0; overflow-y:auto; padding:14px 18px; display:flex; flex-direction:column; gap:12px;
+    }
+    .peer-load-older { display:flex; justify-content:center; padding-bottom:4px; }
+    .peer-turn {
+      border:1px solid var(--border-color, #e5e7eb); border-radius:10px; padding:10px 14px;
+      background: var(--bg-body, #fff);
+    }
+    .peer-turn-user {
+      background: var(--color-primary-light, rgba(25, 118, 210, 0.06));
+      border-color: rgba(25, 118, 210, 0.22);
+    }
+    .peer-turn-system { opacity:0.85; font-size:0.85rem; border-style:dashed; }
+    .peer-turn-header { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }
+    .peer-turn-role { font-size:0.76rem; font-weight:600; text-transform:uppercase; letter-spacing:0.03em; color: var(--text-secondary, #6c757d); }
+    .peer-turn-ts { font-size:0.72rem; color: var(--text-tertiary, #868e96); }
+    .peer-turn-thinking {
+      margin:0 0 8px; padding:6px 10px; border-radius:6px; background: var(--bg-subtle, rgba(0,0,0,0.03));
+      font-size:0.8rem; color: var(--text-secondary, #6c757d);
+    }
+    .peer-turn-thinking pre, .peer-tool-card pre {
+      margin:6px 0 0; white-space:pre-wrap; word-break:break-word; font-size:0.76rem; max-height:220px; overflow:auto;
+    }
+    .peer-turn-tools { display:flex; flex-direction:column; gap:6px; margin-bottom:8px; }
+    .peer-tool-card {
+      border:1px solid var(--border-color, #e0e0e0); border-radius:6px; padding:4px 8px; font-size:0.78rem;
+      background: var(--bg-subtle, rgba(0,0,0,0.02));
+    }
+    .peer-tool-card summary { display:flex; align-items:center; gap:8px; cursor:pointer; }
+    .peer-tool-name { font-weight:500; }
+    .peer-tool-status { font-size:0.7rem; color:#059669; margin-left:auto; }
+    .peer-tool-status.err, .peer-tool-err { color: var(--status-error-text, #c62828); }
+    .peer-turn-content {
+      margin:0; white-space:pre-wrap; word-break:break-word; font:inherit; line-height:1.5; font-size:0.9rem;
+    }
+    .peer-browser-footer {
+      padding:8px 16px; border-top:1px solid var(--border-color, #e0e0e0); font-size:0.78rem;
+      color: var(--text-secondary, #6c757d); background: var(--bg-subtle, rgba(0,0,0,0.02));
+    }
 
     @media(max-width:768px) {
       .workspace { flex-direction:column; }
@@ -855,6 +1219,16 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   private nativeSourcesLoaded = false;
   nativeLoading = false;
   nativeError = '';
+  peerFolders: PeerFolderState[] = [];
+  peerSourcesLoading = false;
+  peerSectionExpanded = true;
+  readonly peerFolderOpen: Record<string, boolean> = {};
+  peerPreviewTarget: PeerChatItem | null = null;
+  peerPreview: PeerTranscriptView | null = null;
+  peerPreviewLoading = false;
+  peerPreviewError = '';
+  peerResuming = false;
+  peerResumeProjectId = '';
   enabled = false;
   loading = true;
   saving = false;
@@ -905,7 +1279,10 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
         this.activeCliSessions = new Set(view.activeCliSessions || []);
         this.parentDirectory = view.workingDirectory || '';
         this.loading = false;
-        if (this.enabled) this.loadNativeSources();
+        if (this.enabled) {
+          this.loadNativeSources();
+          this.loadPeerSources();
+        }
         this.restoreOpen();
         if (this.enabled && !this.opened.length) {
           const project = this.projects.find(p => p.workingDirectory === view.workingDirectory && p.available !== false);
@@ -1242,6 +1619,264 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   trackVendor(_index: number, folder: NativeSource): string { return folder.source; }
   trackWorkspaceChat(_index: number, chat: WorkspaceChat): string { return chat.id; }
   trackNativeChat(_index: number, chat: NativeChat): string { return chat.sessionId; }
+  trackPeerFolder(_index: number, pf: PeerFolderState): string { return pf.name; }
+  trackPeerChat(_index: number, chat: PeerChatItem): string { return `${chat.peer}:${chat.source}:${chat.sessionId}`; }
+
+  get availableProjects(): WorkspaceProject[] {
+    return this.projects.filter(p => p.available !== false);
+  }
+
+  get totalPeerChatCount(): number {
+    return this.peerFolders.reduce((sum, pf) => sum + this.filteredPeerChats(pf).length, 0);
+  }
+
+  filteredPeerChats(pf: PeerFolderState): PeerChatItem[] {
+    const q = this.titleSearch.trim().toLocaleLowerCase();
+    if (!q) return pf.chats;
+    return pf.chats.filter(c =>
+      (c.title || '').toLocaleLowerCase().includes(q)
+      || (c.projectName || '').toLocaleLowerCase().includes(q)
+      || (c.model || '').toLocaleLowerCase().includes(q)
+      || (c.sourceDisplayName || '').toLocaleLowerCase().includes(q)
+      || (c.peer || '').toLocaleLowerCase().includes(q)
+    );
+  }
+
+  peerChatSubline(chat: PeerChatItem): string {
+    const parts: string[] = [];
+    if (chat.source && chat.source !== 'kompile' && chat.sourceDisplayName) {
+      parts.push(chat.sourceDisplayName);
+    }
+    if (chat.projectName) parts.push(chat.projectName);
+    if (chat.model) parts.push(chat.model);
+    if (!parts.length && chat.messageCount > 0) {
+      parts.push(`${chat.messageCount} msg${chat.messageCount === 1 ? '' : 's'}`);
+    }
+    return parts.join(' · ') || chat.peer;
+  }
+
+  loadPeerSources(forceRefreshFolders = false): void {
+    if (!this.enabled || this.peerSourcesLoading) return;
+    this.peerSourcesLoading = true;
+    this.subscriptions.add(this.http.get<PeerSource[]>(
+      `${this.url}/peer-sources`,
+      { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) }
+    ).subscribe({
+      next: sources => {
+        this.peerSourcesLoading = false;
+        const previousByName = new Map(this.peerFolders.map(pf => [pf.name, pf]));
+        this.peerFolders = (sources || []).map(src => {
+          const prev = previousByName.get(src.name);
+          return {
+            ...src,
+            available: prev ? prev.available : !src.inboundOnly,
+            chats: prev ? prev.chats : [],
+            error: prev ? prev.error : null,
+            loading: false,
+            loaded: prev ? prev.loaded : false
+          };
+        });
+        for (const pf of this.peerFolders) {
+          if (!pf.inboundOnly && (forceRefreshFolders || !pf.loaded)) {
+            this.refreshPeerFolder(pf, forceRefreshFolders);
+          }
+        }
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.peerSourcesLoading = false;
+        this.cdr.markForCheck();
+      }
+    }));
+  }
+
+  refreshAllPeerFolders(event?: Event): void {
+    if (event) { event.preventDefault(); event.stopPropagation(); }
+    this.loadPeerSources(true);
+  }
+
+  onPeerFolderToggle(pf: PeerFolderState, event: Event): void {
+    const open = !!(event.target as HTMLDetailsElement | null)?.open;
+    this.peerFolderOpen[pf.name] = open;
+    if (open && !pf.inboundOnly && !pf.loaded && !pf.loading) {
+      this.refreshPeerFolder(pf, false);
+    }
+  }
+
+  refreshPeerFolder(pf: PeerFolderState, forceRefresh = false, event?: Event): void {
+    if (event) { event.preventDefault(); event.stopPropagation(); }
+    if (!this.enabled || pf.inboundOnly || pf.loading) return;
+    pf.loading = true;
+    if (forceRefresh) pf.error = null;
+    const query = forceRefresh ? '?refresh=true' : '';
+    this.subscriptions.add(this.http.get<PeerFolderResponse>(
+      `${this.url}/peer-folders/${encodeURIComponent(pf.name)}${query}`,
+      { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) }
+    ).subscribe({
+      next: res => {
+        pf.available = !!res.available;
+        pf.inboundOnly = !!res.inboundOnly;
+        if (!res.error || (res.chats && res.chats.length)) {
+          pf.chats = res.chats || [];
+        }
+        pf.error = res.error || null;
+        pf.loading = false;
+        pf.loaded = true;
+        this.cdr.markForCheck();
+      },
+      error: err => {
+        pf.error = err?.error?.message || err?.message || `Unable to reach ${pf.name}`;
+        pf.loading = false;
+        pf.loaded = true;
+        this.cdr.markForCheck();
+      }
+    }));
+  }
+
+  isBrowsingPeerChat(chat: PeerChatItem): boolean {
+    return !!this.peerPreviewTarget
+      && this.peerPreviewTarget.peer === chat.peer
+      && this.peerPreviewTarget.source === chat.source
+      && this.peerPreviewTarget.sessionId === chat.sessionId;
+  }
+
+  browsePeerChat(chat: PeerChatItem): void {
+    if (!this.enabled) return;
+    this.peerPreviewTarget = chat;
+    this.peerPreview = null;
+    this.peerPreviewError = '';
+    this.peerPreviewLoading = true;
+    this.peerResumeProjectId = this.pickDefaultResumeProjectId(chat.workingDirectory || chat.projectName);
+    this.closeFolders();
+    this.fetchPeerTranscript(chat, undefined, false);
+    this.cdr.markForCheck();
+  }
+
+  refreshPeerPreview(): void {
+    if (!this.peerPreviewTarget || this.peerPreviewLoading) return;
+    this.peerPreviewLoading = true;
+    this.peerPreviewError = '';
+    this.fetchPeerTranscript(this.peerPreviewTarget, undefined, false);
+    this.cdr.markForCheck();
+  }
+
+  loadOlderPeerTurns(): void {
+    if (!this.peerPreviewTarget || !this.peerPreview?.hasMore || this.peerPreview.nextBefore == null || this.peerPreviewLoading) {
+      return;
+    }
+    this.peerPreviewLoading = true;
+    this.fetchPeerTranscript(this.peerPreviewTarget, this.peerPreview.nextBefore, true);
+    this.cdr.markForCheck();
+  }
+
+  closePeerPreview(): void {
+    this.peerPreview = null;
+    this.peerPreviewTarget = null;
+    this.peerPreviewError = '';
+    this.peerPreviewLoading = false;
+    this.cdr.markForCheck();
+  }
+
+  private fetchPeerTranscript(chat: PeerChatItem, before: number | undefined, prepend: boolean): void {
+    const params = new URLSearchParams({
+      peer: chat.peer,
+      sessionId: chat.sessionId,
+      source: chat.source || 'kompile',
+      limit: '100'
+    });
+    if (before != null) params.set('before', String(before));
+    this.subscriptions.add(this.http.get<PeerTranscriptView>(
+      `${this.url}/peer-transcript?${params.toString()}`,
+      { context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true) }
+    ).subscribe({
+      next: res => {
+        if (!this.isBrowsingPeerChat(chat)) return;
+        if (prepend && this.peerPreview) {
+          this.peerPreview = {
+            ...res,
+            turns: [...(res.turns || []), ...(this.peerPreview.turns || [])],
+            totalTurns: Math.max(res.totalTurns || 0, this.peerPreview.totalTurns || 0)
+          };
+        } else {
+          this.peerPreview = res;
+          if (!this.peerResumeProjectId) {
+            this.peerResumeProjectId = this.pickDefaultResumeProjectId(res.workingDirectory || res.projectName);
+          }
+        }
+        this.peerPreviewLoading = false;
+        this.peerPreviewError = '';
+        this.cdr.markForCheck();
+      },
+      error: err => {
+        if (!this.isBrowsingPeerChat(chat)) return;
+        this.peerPreviewLoading = false;
+        this.peerPreviewError = err?.error?.message || err?.message || `Failed to read transcript from ${chat.peer}`;
+        this.cdr.markForCheck();
+      }
+    }));
+  }
+
+  private pickDefaultResumeProjectId(remoteHint?: string | null): string {
+    const avail = this.availableProjects;
+    if (!avail.length) return '';
+    if (remoteHint && remoteHint.trim()) {
+      const normalized = remoteHint.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+      const base = normalized.includes('/') ? normalized.slice(normalized.lastIndexOf('/') + 1) : normalized;
+      if (base) {
+        const matched = avail.find(p => p.name.toLocaleLowerCase() === base.toLocaleLowerCase());
+        if (matched) return matched.id;
+      }
+    }
+    return this.activeProject?.id || avail[0].id;
+  }
+
+  resumePeerChat(chat: PeerChatItem, projectId?: string, forceNew = false, event?: Event): void {
+    if (event) { event.preventDefault(); event.stopPropagation(); }
+    if (!this.enabled || this.peerResuming) return;
+    const chosenProjectId = projectId || this.pickDefaultResumeProjectId(chat.workingDirectory || chat.projectName);
+    this.peerResuming = true;
+    this.error = '';
+    this.peerPreviewError = '';
+    const payload: Record<string, unknown> = {
+      peer: chat.peer,
+      sessionId: chat.sessionId,
+      source: chat.source || 'kompile',
+      forceNew
+    };
+    if (chosenProjectId) payload['projectId'] = chosenProjectId;
+    if (chat.workingDirectory) payload['remoteWorkingDirectory'] = chat.workingDirectory;
+
+    this.subscriptions.add(this.http.post<PeerResumeResponse>(`${this.url}/peer/resume`, payload).subscribe({
+      next: res => {
+        this.peerResuming = false;
+        let project = this.projects.find(p => p.id === res.project.id);
+        if (project) {
+          if (Array.isArray(res.project.chats) && res.project.chats.length) {
+            project.chats = res.project.chats;
+          } else if (!project.chats.some(c => c.id === res.chat.id)) {
+            project.chats = [...project.chats, res.chat];
+          }
+        } else {
+          project = {
+            ...res.project,
+            chats: (res.project.chats && res.project.chats.length) ? res.project.chats : [res.chat],
+            available: true
+          };
+          this.projects = [...this.projects, project];
+        }
+        this.titleRevision++;
+        this.open(project, res.chat);
+        this.cdr.markForCheck();
+      },
+      error: err => {
+        this.peerResuming = false;
+        const msg = err?.error?.message || err?.message || `Unable to resume chat from ${chat.peer}`;
+        if (this.peerPreviewTarget) this.peerPreviewError = msg;
+        else this.error = msg;
+        this.cdr.markForCheck();
+      }
+    }));
+  }
   openNative(folder: NativeFolder, native: NativeChat, project?: WorkspaceProject): void {
     if (!this.enabled || this.saving) return;
     // open() enforces the pane limit after resolving the reference, allowing an existing pane to reopen.
@@ -1378,6 +2013,10 @@ export class ChatWorkspaceComponent extends BaseService implements OnInit, OnDes
   }
   isHydrated(id: string): boolean { return this.hydratedIds.has(id); }
   open(project: WorkspaceProject, chat: WorkspaceChat): void {
+    this.peerPreview = null;
+    this.peerPreviewTarget = null;
+    this.peerPreviewError = '';
+    this.peerPreviewLoading = false;
     const alreadyOpen = this.opened.some(item => item.chat.id === chat.id);
     if (!alreadyOpen) {
       if (this.opened.length >= 8) { this.error = 'Close an idle chat before opening another (8 open panes maximum).'; return; }

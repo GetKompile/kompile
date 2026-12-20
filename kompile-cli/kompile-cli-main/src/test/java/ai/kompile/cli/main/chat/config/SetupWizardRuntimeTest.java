@@ -140,9 +140,11 @@ class SetupWizardRuntimeTest {
     void standardChatPutsFirstPartyLocalServingBeforeExternalAndInstanceRoutes() {
         List<String> options = SetupWizard.standardRuntimeOptions();
 
-        assertEquals(4, options.size());
+        assertEquals(5, options.size());
         assertTrue(options.get(SetupWizard.StandardRuntime.KOMPILE_LOCAL.ordinal())
                 .contains("first-party serving subprocess"));
+        assertTrue(options.get(SetupWizard.StandardRuntime.KOMPILE_PEER.ordinal())
+                .contains("paired TLS peer"));
         assertTrue(options.get(SetupWizard.StandardRuntime.EXTERNAL_LOCAL.ordinal())
                 .contains("OpenAI-compatible"));
         assertTrue(options.get(SetupWizard.StandardRuntime.DIRECT.ordinal()).contains("no Kompile instance"));

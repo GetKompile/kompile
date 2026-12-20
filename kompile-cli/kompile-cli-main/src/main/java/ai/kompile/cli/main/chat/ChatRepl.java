@@ -6054,7 +6054,12 @@ public class ChatRepl implements AutoCloseable {
                 || "kompile-local".equalsIgnoreCase(currentVendor)) {
             providers.add("kompile-local");
         }
-        if ("kompile-peer".equalsIgnoreCase(currentVendor)) {
+        boolean hasTlsPeers = false;
+        try {
+            hasTlsPeers = !ai.kompile.cli.main.sync.PeerSearchClient.listTlsPeers(
+                    ai.kompile.cli.common.KompileHome.homeDirectory().toPath()).isEmpty();
+        } catch (Exception ignored) { }
+        if (hasTlsPeers || "kompile-peer".equalsIgnoreCase(currentVendor)) {
             providers.add("kompile-peer");
         }
         if (currentVendor != null && !currentVendor.isBlank()
