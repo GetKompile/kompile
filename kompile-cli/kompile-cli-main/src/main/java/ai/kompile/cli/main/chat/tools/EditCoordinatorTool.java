@@ -16,11 +16,15 @@
 
 package ai.kompile.cli.main.chat.tools;
 
+import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.util.JsonUtils;
 import ai.kompile.cli.main.chat.agent.SessionEnvironment;
 import ai.kompile.cli.main.coordination.*;
 import ai.kompile.cli.main.coordination.CoordinationStateManager.AgentEditGuard;
 import ai.kompile.cli.main.project.LocalSubprocessWatchdog;
+import ai.kompile.cli.main.sync.PeerAgentAddress;
+import ai.kompile.cli.main.sync.PeerService;
+import ai.kompile.cli.main.sync.SyncPeerStore;
 import ai.kompile.utils.FormatUtils;
 import ai.kompile.utils.StringUtils;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -37,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.function.ToDoubleFunction;
 
@@ -55,8 +60,22 @@ public class EditCoordinatorTool implements CliTool {
 
     private final CoordinationStateManager coordinator;
 
+    /** Kompile home whose paired peers cross-host mail goes to; null resolves the user's home. */
+    private volatile Path peerHome;
+
     public EditCoordinatorTool(CoordinationStateManager coordinator) {
         this.coordinator = coordinator;
+    }
+
+    /** Use {@code home}'s peer pairings for cross-host agent mail (tests, isolated profiles). */
+    public EditCoordinatorTool withPeerHome(Path home) {
+        this.peerHome = home;
+        return this;
+    }
+
+    private PeerService peerService() {
+        Path home = peerHome != null ? peerHome : KompileHome.homeDirectory().toPath();
+        return new PeerService(home, coordinator.getProjectRoot(), coordinator);
     }
 
     /** The coordinator this tool mediates (shell gate fallback, releaseAgentLocks). */
@@ -123,7 +142,11 @@ public class EditCoordinatorTool implements CliTool {
                 + "(held until the script exits) and a script you start while holding the lock runs "
                 + "under it. Never build a lock from flock, lock files or waiter scripts.\n\n"
                 + "Other actions: awareness (one-call cross-agent/resource snapshot with risks and next steps), "
-                + "query_processes (see running background processes), query_agents (see all active agents), "
+                + "query_processes (see running background processes), query_agents (see all active agents; "
+                + "peer=<name>|all also lists agents on paired peer hosts as peer__<peer>__<session> ids), "
+                + "cross-host mail: send_message to a peer__<peer>__<session> id (or with peer=<name>) is "
+                + "relayed over the encrypted peer link into that agent's mailbox, and mail from a peer "
+                + "arrives from such an id, so a normal send_message reply_to=<id> answers it, "
                 + "send_message/broadcast_message/read_messages/ack_message (durable project-local bus; "
                 + "pending mail refuses your other tool calls until read and acknowledged, and a message "
                 + "marked 'reply expected' until you answer it with send_message reply_to=<id>; "
@@ -248,7 +271,15 @@ public class EditCoordinatorTool implements CliTool {
 
         ObjectNode targetSessionId = props.putObject("target_session_id");
         targetSessionId.put("type", "string");
-        targetSessionId.put("description", "Recipient coordination session ID for send_message");
+        targetSessionId.put("description", "Recipient coordination session ID for send_message; a "
+                + "peer__<peer>__<session> id (from query_agents peer=..., or the sender of peer mail) is "
+                + "delivered to that agent on the paired peer host");
+
+        ObjectNode peerParam = props.putObject("peer");
+        peerParam.put("type", "string");
+        peerParam.put("description", "Paired peer host name (see `kompile peer list`). query_agents: list "
+                + "that host's agents, or 'all' for every paired host. send_message: deliver "
+                + "target_session_id on that host instead of this project");
 
         ObjectNode message = props.putObject("message");
         message.put("type", "string");
@@ -409,6 +440,7 @@ public class EditCoordinatorTool implements CliTool {
             case "register_agent":
                 return executeRegisterAgent(params, context);
             case "query_agents":
+                if (!params.path("peer").asText("").isBlank()) return executeQueryPeerAgents(params);
                 return executeQueryAgents(params);
             case "send_message":
                 return executeSendMessage(params, context);
@@ -997,6 +1029,17 @@ public class EditCoordinatorTool implements CliTool {
         // sender a 10-minute no-reply wake, so plain mail carries no obligation unless the
         // sender asks for one.
         boolean expectReply = params.path("expect_reply").asBoolean(false);
+        String peer = params.path("peer").asText("").trim();
+        Optional<PeerAgentAddress.Parsed> peerAddress = PeerAgentAddress.parse(targetSessionId);
+        if (!peer.isEmpty() || peerAddress.isPresent()) {
+            if (peerAddress.isPresent() && !peer.isEmpty() && !peer.equals(peerAddress.get().peer())) {
+                return ToolResult.error("target_session_id names peer '" + peerAddress.get().peer()
+                        + "' but peer='" + peer + "' was given; pass one of them");
+            }
+            return sendToPeer(peerAddress.map(PeerAgentAddress.Parsed::peer).orElse(peer),
+                    peerAddress.map(PeerAgentAddress.Parsed::sessionId).orElse(targetSessionId.trim()),
+                    message, replyTo, expectReply, context);
+        }
         try {
             // Listings print truncated ids, and a tool host cannot interrupt its own model: the
             // coordinator resolves the id to the one active session it names, then to the mailbox
@@ -1031,6 +1074,102 @@ public class EditCoordinatorTool implements CliTool {
         } catch (Exception e) {
             return ToolResult.error("Could not queue coordination message: " + e.getMessage());
         }
+    }
+
+    /**
+     * Relay a message to an agent on a paired peer host. It lands in that agent's coordination
+     * mailbox signed with this mailbox's routable {@code peer__<us>__<mailbox>} address, so the
+     * recipient answers with an ordinary send_message.
+     */
+    private ToolResult sendToPeer(String peer, String targetSessionId, String message, String replyTo,
+                                  boolean expectReply, ToolContext context) {
+        ObjectNode args = JsonUtils.standardMapper().createObjectNode()
+                .put("action", "send").put("peer", peer)
+                .put("targetSessionId", targetSessionId).put("message", message)
+                .put("senderSessionId", senderOf(coordinator, context))
+                .put("expectReply", expectReply);
+        if (replyTo != null && !replyTo.isBlank()) args.put("replyTo", replyTo.trim());
+        try {
+            ObjectNode resp = peerService().execute(args);
+            if (resp == null || !resp.path("ok").asBoolean(false)) {
+                return ToolResult.error("Peer '" + peer + "' did not accept the message: "
+                        + (resp == null ? "no response" : resp.path("error").asText(resp.toString())));
+            }
+            String remoteMailbox = resp.path("targetSessionId").asText(targetSessionId);
+            boolean routable = resp.path("replyRoutable").asBoolean(false);
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            metadata.put("peer", peer);
+            metadata.put("messageId", resp.path("messageId").asText(""));
+            metadata.put("targetSessionId", PeerAgentAddress.format(peer, remoteMailbox) != null
+                    ? PeerAgentAddress.format(peer, remoteMailbox) : remoteMailbox);
+            metadata.put("expectReply", resp.path("expectReply").asBoolean(false));
+            metadata.put("replyRoutable", routable);
+            return ToolResult.success("message relayed to peer",
+                    "Message " + resp.path("messageId").asText("") + " delivered to " + remoteMailbox
+                            + " on peer '" + peer + "' over the encrypted peer link. Its host's chat bridge "
+                            + "hands it to that agent's model, whose other tool calls are refused until it "
+                            + "reads and acknowledges it."
+                            + (resp.path("expectReply").asBoolean(false)
+                              ? " The recipient must answer it; the reply arrives in your mailbox." : "")
+                            + (routable ? ""
+                              : " WARNING: that host has no pairing back to this one, so its agent cannot "
+                                + "reply until it pairs (kompile peer add on that host)."),
+                    metadata);
+        } catch (Exception e) {
+            String reason = e.getMessage() == null || e.getMessage().isBlank()
+                    ? e.getClass().getSimpleName() : e.getMessage();
+            return ToolResult.error("Could not relay the message to peer '" + peer + "': " + reason);
+        }
+    }
+
+    /** List agents on one paired peer host, or every outbound-reachable one for peer=all. */
+    private ToolResult executeQueryPeerAgents(JsonNode params) {
+        String requested = params.path("peer").asText("").trim();
+        List<String> peers = new ArrayList<>();
+        if ("all".equalsIgnoreCase(requested)) {
+            try {
+                Path home = peerHome != null ? peerHome : KompileHome.homeDirectory().toPath();
+                SyncPeerStore store = new SyncPeerStore(home);
+                for (String name : store.listPeers()) {
+                    ObjectNode record = store.loadPeer(name).orElse(null);
+                    if (record != null && !record.path("inboundOnly").asBoolean(false)
+                            && record.path("address").asText("").startsWith("tls://")) {
+                        peers.add(name);
+                    }
+                }
+            } catch (IOException e) {
+                return ToolResult.error("Could not read paired peers: " + e.getMessage());
+            }
+            if (peers.isEmpty()) return ToolResult.success("No paired peers reachable outbound");
+        } else {
+            peers.add(requested);
+        }
+        PeerService service = peerService();
+        StringBuilder sb = new StringBuilder();
+        List<String> errors = new ArrayList<>();
+        int count = 0;
+        for (String peer : peers) {
+            try {
+                ObjectNode resp = service.execute(JsonUtils.standardMapper().createObjectNode()
+                        .put("action", "agents").put("peer", peer));
+                for (JsonNode agent : resp.path("agents")) {
+                    String session = agent.path("sessionId").asText("");
+                    String address = PeerAgentAddress.format(peer, session);
+                    sb.append(String.format("%-60s %-12s %s%n",
+                            address != null ? address : peer + ":" + session + " (not addressable)",
+                            agent.path("agentName").asText(""),
+                            StringUtils.truncate(agent.path("task").asText(""), 60)));
+                    count++;
+                }
+            } catch (Exception e) {
+                errors.add(peer + ": " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+            }
+        }
+        if (!errors.isEmpty()) sb.append("\nUnreachable: ").append(String.join("; ", errors)).append('\n');
+        String header = count == 0 ? "No active agents on " + String.join(", ", peers) + "\n"
+                : "Agents on paired peers (send_message target_session_id=<address>):\n";
+        return ToolResult.success("peer agents", (header + sb).stripTrailing(),
+                Map.of("count", count, "peers", peers, "errors", errors));
     }
 
     private ToolResult executeMessageStatus(JsonNode params) {

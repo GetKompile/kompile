@@ -133,6 +133,67 @@ class PeerIntegrationTest {
             assertThrows(IOException.class, () -> sa.execute(args("send").put("peer", "b").put("targetSessionId", "not-active").put("message", "reject")));
         }
     }
+    @Test void editCoordinatorChatsWithAgentsOnPairedPeersAndRepliesRouteBack() throws Exception {
+        Path pa = temp.resolve("pa"), pb = temp.resolve("pb"), a = temp.resolve("a"), b = temp.resolve("b");
+        var ca = manager(pa, "agent-a"); var cb = manager(pb, "agent-b");
+        ca.registerAgent("asks", null, "cli-a", 0, ProcessHandle.current().pid());
+        cb.registerAgent("answers", null, "cli-b", 0, ProcessHandle.current().pid());
+        var listenerA = manager(pa, "listener-a"); var listenerB = manager(pb, "listener-b");
+        var sa = new PeerService(a, pa, ca); var sb = new PeerService(b, pb, cb);
+        var toolA = new ai.kompile.cli.main.chat.tools.EditCoordinatorTool(ca).withPeerHome(a);
+        var toolB = new ai.kompile.cli.main.chat.tools.EditCoordinatorTool(cb).withPeerHome(b);
+        var contextA = new ToolContext("agent-a", null, null, pa, null);
+        var contextB = new ToolContext("agent-b", null, null, pb, null);
+        try (var serverA = serve(a, listenerA, List.of("skills")); var serverB = serve(b, listenerB, List.of("skills"))) {
+            pair(sa, "b", serverB); pair(sb, "a", serverA);
+
+            var listed = toolA.execute(args("query_agents").put("peer", "all"), contextA);
+            assertFalse(listed.isError(), listed.getOutput());
+            assertTrue(listed.getOutput().contains("peer__b__agent-b"), listed.getOutput());
+
+            var sent = toolA.execute(args("send_message").put("peer", "b").put("target_session_id", "agent-b")
+                    .put("message", "which port is free?").put("expect_reply", true), contextA);
+            assertFalse(sent.isError(), sent.getOutput());
+            assertEquals(true, sent.getMetadata().get("replyRoutable"));
+
+            var inboxB = cb.readMessages(20);
+            assertEquals(1, inboxB.size());
+            var incoming = inboxB.get(0);
+            assertEquals("peer__a__agent-a", incoming.getSenderSessionId());
+            assertTrue(incoming.requiresReply());
+            assertTrue(incoming.getMessage().contains("which port is free?"));
+            assertTrue(cb.acknowledgeMessage(incoming.getMessageId()));
+            assertEquals(1, cb.owedReplies(null).size(), "acknowledging peer mail that expects a reply owes one");
+
+            var reply = toolB.execute(args("send_message").put("target_session_id", incoming.getSenderSessionId())
+                    .put("reply_to", incoming.getMessageId()).put("message", "7443"), contextB);
+            assertFalse(reply.isError(), reply.getOutput());
+            assertTrue(cb.owedReplies(null).isEmpty(), "a reply relayed over the peer link settles what was owed");
+
+            var inboxA = ca.readMessages(20);
+            assertEquals(1, inboxA.size());
+            assertEquals("peer__b__agent-b", inboxA.get(0).getSenderSessionId());
+            assertEquals(incoming.getMessageId(), inboxA.get(0).getReplyTo());
+            assertTrue(inboxA.get(0).getMessage().contains("7443"));
+
+            var mismatch = toolA.execute(args("send_message").put("peer", "a")
+                    .put("target_session_id", "peer__b__agent-b").put("message", "x"), contextA);
+            assertTrue(mismatch.isError());
+            var inactive = toolA.execute(args("send_message").put("target_session_id", "peer__b__nobody")
+                    .put("message", "x"), contextA);
+            assertTrue(inactive.isError());
+            assertTrue(inactive.getOutput().contains("not active"), inactive.getOutput());
+        }
+    }
+    @Test void peerAgentAddressesRoundTripAndRejectAmbiguousNames() {
+        assertEquals("peer__box-1__mcp-stdio-1234", PeerAgentAddress.format("box-1", "mcp-stdio-1234"));
+        var parsed = PeerAgentAddress.parse("peer__box-1__mcp-stdio-1234").orElseThrow();
+        assertEquals("box-1", parsed.peer()); assertEquals("mcp-stdio-1234", parsed.sessionId());
+        assertNull(PeerAgentAddress.format("bad__name", "s"));
+        assertNull(PeerAgentAddress.format("box", "has space"));
+        assertTrue(PeerAgentAddress.parse("agent-b").isEmpty());
+        assertTrue(PeerAgentAddress.parse("peer__onlypeer").isEmpty());
+    }
     @Test void wrongPinsTokensAndUnexposedFamiliesFailClosed() throws Exception {
         Path home = temp.resolve("home"); file(home.resolve("auth.json"), "private");
         var coordinator = manager(temp.resolve("project"), "listener");

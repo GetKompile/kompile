@@ -1014,22 +1014,54 @@ public final class PeerService {
                         }
                         case "agents": {
                             var result = SyncProtocol.ok(id); var agents = result.putArray("agents");
-                            for (var agent : coordination.queryAgents()) agents.addObject()
-                                    .put("sessionId", agent.getSessionId()).put("agentName", agent.getAgentName());
+                            for (var agent : coordination.queryAgents()) {
+                                var item = agents.addObject()
+                                        .put("sessionId", agent.getSessionId()).put("agentName", agent.getAgentName());
+                                if (agent.getTask() != null) item.put("task", trimBounded(agent.getTask(), 200));
+                                if (agent.getAgentType() != null) item.put("agentType", trimBounded(agent.getAgentType(), 40));
+                            }
                             return result;
                         }
                         case "send": {
-                            String target = required(request, "targetSessionId");
+                            String requested = required(request, "targetSessionId");
+                            String target;
+                            try {
+                                target = coordination.resolveAgentSessionId(requested);
+                            } catch (IllegalArgumentException ambiguous) {
+                                throw new IOException(ambiguous.getMessage());
+                            }
                             if (coordination.queryAgents().stream().noneMatch(a -> target.equals(a.getSessionId())))
                                 throw new IOException("Target is not active in this project.");
                             String sender = required(request, "senderSessionId");
                             if (!sender.matches("[A-Za-z0-9._-]{1,160}")) throw new IOException("Invalid sender.");
+                            // Name the sending host by this host's own record of it, so a reply can be
+                            // routed back over the authenticated link with a plain send_message.
+                            String fromPeer = senderPeerName(mounts.scopeRoot(), request);
+                            String replyAddress = fromPeer == null ? null : PeerAgentAddress.format(fromPeer, sender);
+                            String replyTo = request.path("replyTo").asText("").trim();
+                            boolean safeReplyTo = replyTo.matches("[A-Za-z0-9._-]{1,160}");
                             var envelope = SyncProtocol.mapper().createObjectNode().put("untrustedPeerMessage", true)
+                                    .put("fromPeer", fromPeer == null ? "" : fromPeer)
+                                    .put("fromHost", trimBounded(request.path("senderHostname").asText(""), 128))
                                     .put("senderSessionId", sender).put("message", bounded(request, "message", 60_000))
-                                    .put("replyTo", request.path("replyTo").asText(""));
-                            var delivered = coordination.sendMessage(target, "peer", envelope.toString(), null);
+                                    .put("replyTo", replyTo)
+                                    .put("replyWith", replyAddress != null
+                                            ? "edit_coordinator action=send_message target_session_id=" + replyAddress
+                                              + " reply_to=<this message id> message=<answer>"
+                                            : "The sending host is not paired back with this host; pair it "
+                                              + "(kompile peer add) before replying.");
+                            boolean expectReply = replyAddress != null && request.path("expectReply").asBoolean(false);
+                            var delivered = coordination.deliverFromPeer(
+                                    replyAddress != null ? replyAddress : "peer-unpaired", target, "peer",
+                                    envelope.toString(), safeReplyTo ? replyTo : null, expectReply);
                             return SyncProtocol.ok(id).put("messageId", delivered.getMessageId())
-                                    .put("delivery", "durable_mailbox").put("note", "Agent must poll its inbox; delivery does not wake a model turn.");
+                                    .put("targetSessionId", delivered.getTargetSessionId())
+                                    .put("replyRoutable", replyAddress != null)
+                                    .put("expectReply", expectReply)
+                                    .put("delivery", "durable_mailbox")
+                                    .put("note", "Delivered to the agent's coordination mailbox: a running chat bridge "
+                                            + "hands it to the model, and its other tool calls are refused until it is "
+                                            + "read and acknowledged.");
                         }
                         case "judge":
                             if (!allowJudge) throw new IOException("Remote judge disabled.");
@@ -1053,7 +1085,7 @@ public final class PeerService {
                     if ((PeerArtifactHandler.isArtifactOp(op) || PeerSearchHandler.isSearchOp(op)
                             || PeerModelHandler.isModelOp(op) || PeerLogHandler.isLogOp(op)
                             || PeerChatHandler.isChatOp(op)
-                            || OP_REGISTER_PEER.equals(op))
+                            || OP_REGISTER_PEER.equals(op) || "send".equals(op))
                             && e.getMessage() != null && !e.getMessage().isBlank()) {
                         return SyncProtocol.error(id, e.getMessage());
                     }
@@ -1129,13 +1161,32 @@ public final class PeerService {
         String action = required(args, "action");
         if ("judge".equals(action)) confirm(args);
         var request = SyncProtocol.request(1, action);
-        if ("send".equals(action)) request.put("senderSessionId", coordination.getSessionId())
-                .put("targetSessionId", required(args, "targetSessionId")).put("message", bounded(args, "message", 60_000))
-                .put("replyTo", args.path("replyTo").asText(""));
+        String replyTo = args.path("replyTo").asText("").trim();
+        if ("send".equals(action)) {
+            // In-process callers (edit_coordinator) sign as the mailbox replies must return to;
+            // the MCP peer tool's schema does not expose this field.
+            String sender = args.path("senderSessionId").asText("").isBlank()
+                    ? coordination.getSessionId() : args.path("senderSessionId").asText().trim();
+            request.put("senderSessionId", sender)
+                    .put("targetSessionId", required(args, "targetSessionId")).put("message", bounded(args, "message", 60_000))
+                    .put("replyTo", replyTo)
+                    .put("expectReply", args.path("expectReply").asBoolean(false))
+                    .put("senderHostname", KompileHomeIdentity.localHostname());
+            try {
+                request.put("senderHomeId", KompileHomeIdentity.loadOrCreate(home).homeId());
+            } catch (IOException ignored) {
+                KompileHomeIdentity.readIfPresent(home).ifPresent(hid -> request.put("senderHomeId", hid));
+            }
+        }
         if ("judge".equals(action)) request.put("prompt", bounded(args, "prompt", 16_384)).put("output", bounded(args, "output", 65_536));
         ObjectNode resp;
         try (PeerConnection connection = connection(args)) {
+            if ("agents".equals(action) || "send".equals(action)) connection.withTimeouts(3_000, 12_000);
             resp = (ObjectNode) connection.request(request);
+            if ("send".equals(action) && !replyTo.isEmpty() && resp != null && resp.path("ok").asBoolean(false)) {
+                // The answer left over the peer link, so no local deliver() settles what was owed.
+                coordination.settleReplySentOverPeer(replyTo);
+            }
             if ("status".equals(action) && resp != null && resp.path("ok").asBoolean(false)) {
                 String peerName = args.path("peer").asText("");
                 String peerFp = args.hasNonNull("address")
@@ -1793,6 +1844,25 @@ public final class PeerService {
         }, "peer-bilateral-announce");
         announcer.setDaemon(true);
         announcer.start();
+    }
+
+    /**
+     * This host's peer-store name for the host that sent {@code request}, matched by the home id it
+     * announced; null when this host has no outbound record of it (not paired back yet).
+     */
+    static String senderPeerName(Path localHome, JsonNode request) {
+        String homeId = trimBounded(request.path("senderHomeId").asText(""), 128);
+        if (homeId.isEmpty()) return null;
+        try {
+            SyncPeerStore store = new SyncPeerStore(localHome);
+            for (String name : store.listPeers()) {
+                ObjectNode peer = store.loadPeer(name).orElse(null);
+                if (peer != null && homeId.equals(peer.path("remoteHomeId").asText("").trim())) return name;
+            }
+        } catch (IOException ignored) {
+            // No readable peer store: the message is still delivered, just not answerable.
+        }
+        return null;
     }
 
     private static String findMatchingPeerName(Map<String, ObjectNode> existingPeers,

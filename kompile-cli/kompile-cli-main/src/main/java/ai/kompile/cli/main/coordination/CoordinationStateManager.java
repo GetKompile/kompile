@@ -1620,6 +1620,28 @@ public class CoordinationStateManager {
         return delivered;
     }
 
+    /**
+     * Mail relayed from an agent on a paired peer host. {@code peerSender} is the routable
+     * {@code peer__<peer>__<session>} address replies travel back over. The target resolves like
+     * local mail (a truncated id, or the bridged chat a tool host serves). It is not retried and
+     * no local sender is woken: the sender lives on the other host.
+     */
+    public CoordinationMessage deliverFromPeer(String peerSender, String requestedTarget, String kind,
+                                               String message, String replyTo, boolean expectReply)
+            throws IOException {
+        String mailbox = resolveMailTarget(resolveAgentSessionId(requestedTarget));
+        return deliver(peerSender, mailbox, kind, message, replyTo, expectReply ? Boolean.TRUE : null);
+    }
+
+    /**
+     * A reply to {@code messageId} left this host over a peer link instead of a local mailbox:
+     * settle the reply this project owed for it, exactly as a local reply would.
+     */
+    public void settleReplySentOverPeer(String messageId) {
+        if (messageId == null || messageId.isBlank()) return;
+        deliveryTracker.replied(requireSafeComponent(messageId.trim(), "replyTo"));
+    }
+
     private CoordinationMessage deliver(String senderSessionId, String targetSessionId, String kind,
                                         String message, String replyTo, Boolean expectReply)
             throws IOException {

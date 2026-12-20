@@ -51,7 +51,7 @@ public final class PeerTool implements CliTool {
         props.putObject("before").put("type", "integer").put("minimum", 0).put("maximum", 10_000_000);
         for (String field : Set.of("confirmed", "dryRun", "allowDelete", "allowJudge", "allowArtifacts",
                 "allowModels", "allowSearch", "allowLogs", "broadcast", "includeLocal", "artifactsOnly",
-                "regex", "caseSensitive", "caseInsensitive", "includeNative", "forceNew"))
+                "regex", "caseSensitive", "caseInsensitive", "includeNative", "forceNew", "expectReply"))
             props.putObject(field).put("type", "boolean");
         props.putObject("direction").put("type", "string").putArray("enum").add("both").add("push").add("pull");
         props.putObject("conflict").put("type", "string").putArray("enum").add("abort").add("local").add("remote");
