@@ -38,9 +38,13 @@ internal object SdxAndroidLlmLibrary {
         }
 
         // Graal snapshots this process-local environment when it creates the isolate, so apply
-        // the persisted Settings selection before the native runtime is created.
+        // the persisted Settings selection and app-private TMPDIR before the native runtime starts.
         val effectiveDiagnosticMode = effectiveDiagnosticModeForRuntime(diagnosticMode)
         Os.setenv("SDX_NATIVE_LIB_DIR", nativeDirectory.absolutePath, true)
+        val appTmpDir = File(context.cacheDir, "sdx-tmp")
+        if (appTmpDir.mkdirs() || appTmpDir.isDirectory) {
+            Os.setenv("TMPDIR", appTmpDir.absolutePath, true)
+        }
         effectiveDiagnosticMode.dspCategories?.let {
             Os.setenv("ND4J_DSP_DIAGNOSTICS", it, true)
         } ?: Os.unsetenv("ND4J_DSP_DIAGNOSTICS")
