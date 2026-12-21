@@ -101,11 +101,39 @@ describe('ModelWorkflowsPageComponent', () => {
     http.verify();
   });
 
+  function flushLocalModelsInit(): void {
+    http.expectOne('/api/agents/chat/sources/local-models/status').flush({
+      ok: true,
+      localRuntimeInstalled: true,
+      modelServingInstalled: true,
+      stagingHealthy: false,
+      runningServers: []
+    });
+    http.expectOne('/api/agents/chat/sources/local-models/list').flush({ ok: true, count: 0, models: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/diagnostics').flush({
+      ok: true,
+      diagnostics: {
+        dspDiagnostics: '',
+        dspDiagnosticsLevel: 'full',
+        servingLogLevel: 'WARN',
+        opTiming: false,
+        tritonVerbose: false,
+        debug: false,
+        verbose: false,
+        javacppLoggerDebug: false
+      },
+      recentLogs: []
+    });
+    http.expectOne('/api/agents/chat/sources/local-models/downloads').flush({ ok: true, count: 0, downloads: [] });
+    http.expectOne('/api/agents/chat/sources/local-models/starts').flush({ ok: true, count: 0, starts: [] });
+  }
+
   it('loads workflow catalog and jobs on init and launches abliteration saving to local catalog', () => {
     fixture.detectChanges();
 
     http.expectOne('/api/agents/chat/models/workflows/catalog').flush(sampleCatalog);
     http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
 
     expect(component.catalog?.workflows.length).toBe(2);
     expect(component.baseModelId).toBe('Qwen/Qwen2.5-0.5B-Instruct');
@@ -139,6 +167,7 @@ describe('ModelWorkflowsPageComponent', () => {
     fixture.detectChanges();
     http.expectOne('/api/agents/chat/models/workflows/catalog').flush(sampleCatalog);
     http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
 
     component.useInChat('qwen-abliterated');
     expect(routerSpy.navigate).toHaveBeenCalledWith(['/chat'], {
@@ -150,6 +179,7 @@ describe('ModelWorkflowsPageComponent', () => {
     fixture.detectChanges();
     http.expectOne('/api/agents/chat/models/workflows/catalog').flush(sampleCatalog);
     http.expectOne('/api/agents/chat/models/workflows/jobs?status=all').flush({ ok: true, count: 0, jobs: [] });
+    flushLocalModelsInit();
 
     component.regModelId = 'my-ft-model';
     component.regSourcePath = '/tmp/out/my-ft-model.sdz';

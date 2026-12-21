@@ -303,6 +303,13 @@ class LocalModelManagerServiceTest {
                     null, null, null);
         });
 
+        // Explicitly allow 2 resident slots so both explicit and auto servers coexist for this test.
+        LocalModelRuntimeConfig.applyPatch(home, null, new LocalModelRuntimeConfig.RuntimePatch(
+                null, false, null, false, null, false, null, false, null, false,
+                null, false, null, false, null, false, null, false, null, false,
+                null, false, null, false, null, false, null, false, null, false,
+                null, false, null, false, null, false, 2, true));
+
         // Start one explicit server and one auto-managed warm server for a different model.
         var explicit = LocalModelManagerService.startServer(
                 home, tempDir, "explicit-model", "127.0.0.1", null, false, 60);
@@ -354,6 +361,52 @@ class LocalModelManagerServiceTest {
         URI second = LocalModelManagerService.ensureWarmServer(home, cfg, 60);
         assertEquals(2, launches.get(), "reinstalled local-runtime must recycle stale warm server");
         assertNotEquals(first, second);
+    }
+
+    @Test
+    void startServerForwardsStartupProgressListenerAndFormatsNdjsonEvents(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("home-progress");
+        Path install = tempDir.resolve("install-progress");
+        Files.createDirectories(home);
+        Files.createDirectories(install);
+        HttpServer srv = startFakeServingServer("org/qwen-35b-gguf", new AtomicBoolean(true), false);
+        URI baseUrl = URI.create("http://127.0.0.1:" + srv.getAddress().getPort());
+
+        LocalModelManagerService.setDetachedStarterForTests((config, timeout, opts) -> {
+            @SuppressWarnings("unchecked")
+            var listener = (java.util.function.Consumer<KompileLocalServingBootstrap.StartupProgress>)
+                    opts.get(KompileLocalServingBootstrap.PROGRESS_LISTENER_OPTION);
+            assertNotNull(listener, "startServer must forward PROGRESS_LISTENER_OPTION");
+            listener.accept(new KompileLocalServingBootstrap.StartupProgress(
+                    "converting", "Converting org/qwen-35b-gguf to SameDiff (.sdz): saving archive to disk...",
+                    "org/qwen-35b-gguf", "Writing staged SameDiff (.sdz) archive (14.2 GB written)",
+                    12_500L, 14_200_000_000L, -1L, 0, 0));
+            listener.accept(new KompileLocalServingBootstrap.StartupProgress(
+                    "loading_model", "Loading org/qwen-35b-gguf from disk...",
+                    "org/qwen-35b-gguf", "Loading model weights from disk: qwen.sdz (33.10 GB)", 28_000L));
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), tempDir.resolve("qwen.sdz"), null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(tempDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        List<KompileLocalServingBootstrap.StartupProgress> received = new ArrayList<>();
+        ObjectNode out = LocalModelManagerService.startServer(
+                home, install, "org/qwen-35b-gguf", "127.0.0.1", null, false, 60,
+                null, null, null, received::add);
+        assertTrue(out.path("ok").asBoolean());
+        assertTrue(received.stream().anyMatch(p -> "resolving".equals(p.phase())));
+        assertTrue(received.stream().anyMatch(p -> "converting".equals(p.phase())
+                && p.bytesDownloaded() == 14_200_000_000L));
+        assertTrue(received.stream().anyMatch(p -> "loading_model".equals(p.phase())
+                && p.detail() != null && p.detail().contains("33.10 GB")));
+
+        var mapper = ai.kompile.cli.common.util.JsonUtils.standardMapper();
+        ObjectNode jsonEvent = LocalModelsCommand.startupProgressToJson(mapper, "fallback", received.get(1));
+        assertEquals("progress", jsonEvent.path("type").asText());
+        assertEquals("converting", jsonEvent.path("phase").asText());
+        assertEquals(14_200_000_000L, jsonEvent.path("bytesProcessed").asLong());
+        assertEquals(12_500L, jsonEvent.path("elapsedMs").asLong());
     }
 
     private HttpServer startFakeServingServer(String modelId, AtomicBoolean loaded, boolean healthOnly)
@@ -924,5 +977,118 @@ class LocalModelManagerServiceTest {
             if (prevBase == null) System.clearProperty(HuggingFaceModelSearch.HF_API_BASE_PROP);
             else System.setProperty(HuggingFaceModelSearch.HF_API_BASE_PROP, prevBase);
         }
+    }
+
+    @Test
+    void startServerIsReusedByEnsureWarmServerWithCustomConfigAndEvictsOnSwitchAndStopAll(@TempDir Path tempDir)
+            throws Exception {
+        Path home = tempDir.resolve("kompile-home-unified");
+        List<Map<String, Object>> launchOptions = new CopyOnWriteArrayList<>();
+        AtomicInteger launches = new AtomicInteger();
+
+        // Configure custom multi-stream + paged KV + idle unload (15m) + single resident slot.
+        LocalModelRuntimeConfig.applyPatch(home, null, new LocalModelRuntimeConfig.RuntimePatch(
+                null, false, null, false, null, false,
+                4, true, null, false, null, false, null, false,
+                Boolean.TRUE, true, null, false, null, false,
+                null, false, null, false, null, false, null, false, null, false,
+                null, false, null, false,
+                15, true, 1, true));
+
+        LocalModelManagerService.setDetachedStarterForTests((config, timeoutSeconds, opts) -> {
+            launches.incrementAndGet();
+            launchOptions.add(Map.copyOf(opts));
+            HttpServer server;
+            try {
+                server = startFakeServingServer(config.getModel(), new AtomicBoolean(true), false);
+            } catch (IOException e) {
+                throw new KompileLocalServingBootstrap.BootstrapException(e.getMessage(), e);
+            }
+            URI baseUrl = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            return new KompileLocalServingBootstrap.StartupResult(
+                    config.getModel(), tempDir.resolve(config.getModel().replace('/', '_') + ".sdz"), null, baseUrl,
+                    new KompileLocalServingBootstrap.LauncherArtifact(tempDir.resolve("serving.jar"), false),
+                    null, null, null);
+        });
+
+        // 1. Start model A explicitly (as from Models page).
+        var started = LocalModelManagerService.startServer(
+                home, tempDir, "org/model-a", "127.0.0.1", null, false, 60);
+        assertTrue(started.path("ok").asBoolean());
+        assertEquals(1, launches.get());
+        assertEquals(4, launchOptions.get(0).get("maxStreams"));
+        assertEquals(15L * 60_000L, ((Number) launchOptions.get(0).get("idleShutdownMs")).longValue());
+        String startedEndpoint = started.path("server").path("baseUrl").asText();
+        assertFalse(startedEndpoint.isBlank(), "startServer must return server.baseUrl");
+
+        // 2. Inline chat requesting the same model MUST reuse the running server (no duplicate load!).
+        ChatConfig chatA = new ChatConfig("kompile-local", null, "org/model-a", null);
+        URI reused = LocalModelManagerService.ensureWarmServer(home, chatA, 60);
+        assertEquals(startedEndpoint, reused.toString());
+        assertEquals(1, launches.get(), "inline chat must reuse manually started server even with custom config");
+
+        // 3. Switching to model B with maxResidentServers=1 evicts model A before launching model B.
+        ChatConfig chatB = new ChatConfig("kompile-local", null, "org/model-b", null);
+        URI switched = LocalModelManagerService.ensureWarmServer(home, chatB, 60);
+        assertNotEquals(reused, switched);
+        assertEquals(2, launches.get());
+        List<LocalModelManagerService.RunningServer> afterSwitch = LocalModelManagerService.loadAndPruneServers(home);
+        assertEquals(1, afterSwitch.size(), "single resident slot must evict prior server to prevent OOM");
+        assertEquals("org/model-b", afterSwitch.get(0).modelId());
+
+        // 4. stopAllServers unloads all running servers cleanly.
+        var stoppedAll = LocalModelManagerService.stopAllServers(home);
+        assertTrue(stoppedAll.path("ok").asBoolean());
+        assertEquals(1, stoppedAll.path("stoppedCount").asInt());
+        assertTrue(LocalModelManagerService.loadAndPruneServers(home).isEmpty());
+    }
+
+    @Test
+    void stopServerGracefullyCancelsAndUnloadsEndpointIncludingStagingModeWithoutPid(@TempDir Path tempDir)
+            throws Exception {
+        Path home = tempDir.resolve("kompile-home-graceful-unload");
+        AtomicInteger cancelCalls = new AtomicInteger();
+        AtomicInteger unloadCalls = new AtomicInteger();
+        HttpServer fakeEndpoint = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        fakeEndpoint.createContext("/health", exchange -> {
+            byte[] body = "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        fakeEndpoint.createContext("/api/llm/cancel", exchange -> {
+            cancelCalls.incrementAndGet();
+            byte[] body = "{\"cancelled\":true}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        fakeEndpoint.createContext("/api/llm/unload", exchange -> {
+            unloadCalls.incrementAndGet();
+            byte[] body = "{\"unloaded\":true}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        fakeEndpoint.start();
+        startedServers.add(fakeEndpoint);
+
+        int port = fakeEndpoint.getAddress().getPort();
+        String baseUrl = "http://127.0.0.1:" + port;
+        // Record a staging-mode entry (pid = -1) in servers.json to verify stopServer still calls HTTP unload.
+        LocalModelManagerService.saveServers(home, List.of(
+                new LocalModelManagerService.RunningServer(
+                        "org/staged-model", -1L, "127.0.0.1", port, baseUrl,
+                        "staging", "2026-12-22T00:00:00Z", "", "", null, null)));
+
+        var stopped = LocalModelManagerService.stopServer(home, "org/staged-model");
+        assertTrue(stopped.path("ok").asBoolean());
+        assertTrue(stopped.path("stopped").asBoolean());
+        assertEquals(1, cancelCalls.get(), "stopServer must cancel active streams before unloading");
+        assertEquals(1, unloadCalls.get(), "stopServer must POST /api/llm/unload even for staging servers with pid=-1");
+        assertTrue(LocalModelManagerService.loadAndPruneServers(home).isEmpty());
     }
 }

@@ -43,6 +43,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -64,8 +65,10 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
     /** Shared by every route; sized for the largest chat request the inline-image contract allows. */
     static final long DEFAULT_MAX_REQUEST_BYTES = StructuredChatLanguageModel.MAX_CHAT_REQUEST_BYTES;
     static final long DEFAULT_MAX_RESPONSE_BYTES = 16L * 1024L * 1024L;
-    static final int DEFAULT_HTTP_THREADS = 8;
-    static final int DEFAULT_HTTP_QUEUE_CAPACITY = 32;
+    static final int DEFAULT_HTTP_THREADS = 16;
+    static final int DEFAULT_HTTP_QUEUE_CAPACITY = 64;
+    static final int DEFAULT_CONTROL_THREADS = 4;
+    static final int DEFAULT_CONTROL_QUEUE_CAPACITY = 64;
 
     private static final Logger logger = LoggerFactory.getLogger(ServingSubprocessHttpServer.class);
     private static final String LOAD_PATH = "/api/llm/load";
@@ -83,12 +86,17 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
             "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade");
 
     private final HttpServer server;
-    private final ThreadPoolExecutor executor;
+    private final ThreadPoolExecutor controlExecutor;
+    private final ThreadPoolExecutor inferenceExecutor;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
-    private ServingSubprocessHttpServer(HttpServer server, ThreadPoolExecutor executor) {
+    private ServingSubprocessHttpServer(
+            HttpServer server,
+            ThreadPoolExecutor controlExecutor,
+            ThreadPoolExecutor inferenceExecutor) {
         this.server = server;
-        this.executor = executor;
+        this.controlExecutor = controlExecutor;
+        this.inferenceExecutor = inferenceExecutor;
     }
 
     static ServingSubprocessHttpServer start(
@@ -191,30 +199,39 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         }
 
         HttpServer httpServer = HttpServer.create(new InetSocketAddress(host, port), 128);
-        ThreadPoolExecutor httpExecutor = new ThreadPoolExecutor(
+        ThreadPoolExecutor controlExecutor = new ThreadPoolExecutor(
+                DEFAULT_CONTROL_THREADS,
+                DEFAULT_CONTROL_THREADS,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(DEFAULT_CONTROL_QUEUE_CAPACITY),
+                new NamedThreadFactory("serving-ctrl-"),
+                new ThreadPoolExecutor.AbortPolicy());
+        ThreadPoolExecutor inferenceExecutor = new ThreadPoolExecutor(
                 httpThreads,
                 httpThreads,
                 0L,
                 TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(queueCapacity),
-                new NamedThreadFactory(),
+                new NamedThreadFactory("serving-http-"),
                 // Never run expensive model work on the JDK HTTP dispatcher thread.
                 new ThreadPoolExecutor.AbortPolicy());
 
-        ServingSubprocessHttpServer adapter = new ServingSubprocessHttpServer(httpServer, httpExecutor);
+        ServingSubprocessHttpServer adapter = new ServingSubprocessHttpServer(
+                httpServer, controlExecutor, inferenceExecutor);
         httpServer.createContext(LOAD_PATH, exchange -> adapter.handle(
                 exchange, LOAD_PATH, "POST", Operation.LOAD, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
         httpServer.createContext(STATUS_PATH, exchange -> adapter.handle(
                 exchange, STATUS_PATH, "GET", Operation.STATUS, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
-        httpServer.createContext(GENERATE_PATH, exchange -> adapter.handle(
+        httpServer.createContext(GENERATE_PATH, exchange -> adapter.dispatchInference(
                 exchange, GENERATE_PATH, "POST", Operation.GENERATE, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
-        httpServer.createContext(CHAT_PATH, exchange -> adapter.handle(
+        httpServer.createContext(CHAT_PATH, exchange -> adapter.dispatchInference(
                 exchange, CHAT_PATH, "POST", Operation.CHAT, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
-        httpServer.createContext(CHAT_STREAM_PATH, exchange -> adapter.handle(
+        httpServer.createContext(CHAT_STREAM_PATH, exchange -> adapter.dispatchInference(
                 exchange, CHAT_STREAM_PATH, "POST", Operation.CHAT_STREAM, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
         httpServer.createContext(CANCEL_PATH, exchange -> adapter.handle(
@@ -231,10 +248,37 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
         httpServer.createContext(METRICS_PATH, exchange -> adapter.handle(
                 exchange, METRICS_PATH, "GET", Operation.METRICS, objectMapper, api,
                 maxRequestBytes, maxResponseBytes));
-        httpServer.setExecutor(httpExecutor);
+        // Control plane (health, status, cancel, unload, metrics) runs on controlExecutor so active
+        // or queued inference streams can never starve liveness probes or cancellation requests.
+        httpServer.setExecutor(controlExecutor);
         httpServer.start();
-        logger.info("LLM serving HTTP server listening on {}:{}", host, adapter.port());
+        logger.info("LLM serving HTTP server listening on {}:{} (controlThreads={}, inferenceThreads={}, queue={})",
+                host, adapter.port(), DEFAULT_CONTROL_THREADS, httpThreads, queueCapacity);
         return adapter;
+    }
+
+    private void dispatchInference(
+            HttpExchange exchange,
+            String exactPath,
+            String requiredMethod,
+            Operation operation,
+            ObjectMapper objectMapper,
+            Api api,
+            long maxRequestBytes,
+            long maxResponseBytes) {
+        try {
+            inferenceExecutor.execute(() -> handle(
+                    exchange, exactPath, requiredMethod, operation, objectMapper, api,
+                    maxRequestBytes, maxResponseBytes));
+        } catch (RejectedExecutionException full) {
+            try {
+                sendJsonQuietly(exchange, 429,
+                        Map.of("error", "inference queue full — try again shortly"),
+                        objectMapper, maxResponseBytes);
+            } finally {
+                exchange.close();
+            }
+        }
     }
 
     int port() {
@@ -651,13 +695,21 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
             return;
         }
         server.stop(2);
-        executor.shutdown();
+        shutdownExecutor(inferenceExecutor);
+        shutdownExecutor(controlExecutor);
+    }
+
+    private static void shutdownExecutor(ThreadPoolExecutor exec) {
+        if (exec == null) {
+            return;
+        }
+        exec.shutdown();
         try {
-            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                executor.shutdownNow();
+            if (!exec.awaitTermination(5, TimeUnit.SECONDS)) {
+                exec.shutdownNow();
             }
         } catch (InterruptedException e) {
-            executor.shutdownNow();
+            exec.shutdownNow();
             Thread.currentThread().interrupt();
         }
     }
@@ -754,11 +806,16 @@ final class ServingSubprocessHttpServer implements AutoCloseable {
     }
 
     private static final class NamedThreadFactory implements ThreadFactory {
+        private final String prefix;
         private final AtomicInteger sequence = new AtomicInteger();
+
+        private NamedThreadFactory(String prefix) {
+            this.prefix = prefix;
+        }
 
         @Override
         public Thread newThread(Runnable runnable) {
-            return new Thread(runnable, "serving-http-" + sequence.incrementAndGet());
+            return new Thread(runnable, prefix + sequence.incrementAndGet());
         }
     }
 

@@ -140,6 +140,14 @@ public final class LocalModelsCommand implements Callable<Integer> {
             description = "For config: emit in-graph per-layer Q/K/V runtime LoRA hooks in paged decode graph (on | off | auto).")
     private String runtimeLoraHooks;
 
+    @CommandLine.Option(names = "--idle-unload-minutes",
+            description = "For config: minutes of inactivity before auto-unloading a local model (0 = never, e.g. 10, or 'auto').")
+    private String idleUnloadMinutes;
+
+    @CommandLine.Option(names = "--max-resident-servers",
+            description = "For config: maximum local models kept loaded concurrently before auto-evicting the oldest (default: 1, or 'auto').")
+    private String maxResidentServers;
+
     @CommandLine.Option(names = "--adapter-id",
             description = "For adapters: runtime LoRA adapter identifier to hot-load.")
     private String adapterId;
@@ -532,6 +540,18 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     Integer reqPrefill = maxPrefill != null ? LocalModelRuntimeConfig.parseTokenSetting(maxPrefill) : null;
                     Integer reqKv = maxKvCache != null ? LocalModelRuntimeConfig.parseTokenSetting(maxKvCache) : null;
                     Integer reqChunk = prefillChunk != null ? LocalModelRuntimeConfig.parseTokenSetting(prefillChunk) : null;
+                    if (progressJsonl) {
+                        var mapper = JsonUtils.standardMapper();
+                        String requestedModel = target.trim();
+                        ObjectNode res = LocalModelManagerService.startServer(
+                                home, installRoot, target, host, port, viaStaging, timeoutSeconds,
+                                reqPrefill, reqKv, reqChunk,
+                                p -> emitStartupProgressJsonl(mapper, requestedModel, p));
+                        res.put("type", "complete");
+                        System.out.println(mapper.writeValueAsString(res));
+                        System.out.flush();
+                        yield res;
+                    }
                     yield LocalModelManagerService.startServer(
                             home, installRoot, target, host, port, viaStaging, timeoutSeconds,
                             reqPrefill, reqKv, reqChunk);
@@ -539,10 +559,26 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 case "config", "sizing" -> handleConfig(home);
                 case "diagnostics", "diag" -> handleDiagnostics(home);
                 case "adapters", "lora" -> handleAdapters(home);
-                case "restart" -> LocalModelManagerService.restartServers(home, installRoot, target, timeoutSeconds);
-                case "stop" -> {
+                case "restart" -> {
+                    if (progressJsonl) {
+                        var mapper = JsonUtils.standardMapper();
+                        String requestedModel = target == null ? "" : target.trim();
+                        ObjectNode res = LocalModelManagerService.restartServers(
+                                home, installRoot, target, timeoutSeconds,
+                                p -> emitStartupProgressJsonl(mapper, requestedModel, p));
+                        res.put("type", "complete");
+                        System.out.println(mapper.writeValueAsString(res));
+                        System.out.flush();
+                        yield res;
+                    }
+                    yield LocalModelManagerService.restartServers(home, installRoot, target, timeoutSeconds);
+                }
+                case "stop", "unload" -> {
+                    if (includeAll || (target != null && ("all".equalsIgnoreCase(target.trim()) || "--all".equalsIgnoreCase(target.trim())))) {
+                        yield LocalModelManagerService.stopAllServers(home);
+                    }
                     if (target == null || target.isBlank()) {
-                        throw new IllegalArgumentException("Usage: kompile local-models stop <model-id>");
+                        throw new IllegalArgumentException("Usage: kompile local-models stop <model-id> | kompile local-models stop --all");
                     }
                     yield LocalModelManagerService.stopServer(home, target);
                 }
@@ -603,7 +639,8 @@ public final class LocalModelsCommand implements Callable<Integer> {
 
             if (audioStreamNdjson && ("audio".equals(act) || "speak".equals(act) || "tts".equals(act))) {
                 // Already emitted NDJSON audio chunk frames + done line in handleAudioAction.
-            } else if (progressJsonl && ("download".equals(act) || "pull".equals(act))) {
+            } else if (progressJsonl && ("download".equals(act) || "pull".equals(act)
+                    || "start".equals(act) || "serve".equals(act) || "restart".equals(act))) {
                 // Already emitted NDJSON progress + final complete line above.
             } else if (progressJsonl && isWorkflowRunAction(act)) {
                 // Already emitted NDJSON events + final complete line.
@@ -853,7 +890,9 @@ public final class LocalModelsCommand implements Callable<Integer> {
                 || kvCacheQuantFormat != null
                 || activeKvQuantFormat != null
                 || asyncDetokenization != null
-                || runtimeLoraHooks != null;
+                || runtimeLoraHooks != null
+                || idleUnloadMinutes != null
+                || maxResidentServers != null;
         int recycled = 0;
         LocalModelRuntimeConfig updated;
         if (resetConfig) {
@@ -891,6 +930,10 @@ public final class LocalModelsCommand implements Callable<Integer> {
                     ? LocalModelRuntimeConfig.parseBooleanSetting(asyncDetokenization, "enableAsyncDetokenization") : null;
             Boolean reqRuntimeLora = runtimeLoraHooks != null
                     ? LocalModelRuntimeConfig.parseBooleanSetting(runtimeLoraHooks, "enableRuntimeLoraHooks") : null;
+            Integer reqIdleUnloadMinutes = idleUnloadMinutes != null
+                    ? LocalModelRuntimeConfig.parseTokenSetting(idleUnloadMinutes) : null;
+            Integer reqMaxResidentServers = maxResidentServers != null
+                    ? LocalModelRuntimeConfig.parsePositiveIntSetting(maxResidentServers, "maxResidentServers") : null;
             updated = LocalModelRuntimeConfig.applyPatch(home, modelTarget,
                     new LocalModelRuntimeConfig.RuntimePatch(
                             reqPrefill, maxPrefill != null,
@@ -909,7 +952,9 @@ public final class LocalModelsCommand implements Callable<Integer> {
                             reqColdKvQuant, kvCacheQuantFormat != null,
                             reqActiveKvQuant, activeKvQuantFormat != null,
                             reqAsyncDetok, asyncDetokenization != null,
-                            reqRuntimeLora, runtimeLoraHooks != null));
+                            reqRuntimeLora, runtimeLoraHooks != null,
+                            reqIdleUnloadMinutes, idleUnloadMinutes != null,
+                            reqMaxResidentServers, maxResidentServers != null));
             recycled = LocalModelManagerService.recycleServersForConfigChange(home, modelTarget);
         } else {
             updated = LocalModelRuntimeConfig.load(home);
@@ -1003,6 +1048,60 @@ public final class LocalModelsCommand implements Callable<Integer> {
                         + (recycled > 0 ? " and recycled " + recycled + " running server(s)." : ".")
                 : "ND4J/DSP diagnostics: " + updated.signature());
         return out;
+    }
+
+    static ObjectNode startupProgressToJson(
+            com.fasterxml.jackson.databind.ObjectMapper mapper,
+            String fallbackModelId,
+            ai.kompile.cli.main.chat.KompileLocalServingBootstrap.StartupProgress progress) {
+        ObjectNode node = mapper.createObjectNode();
+        node.put("type", "progress");
+        String effectiveModel = (progress.modelId() != null && !progress.modelId().isBlank())
+                ? progress.modelId() : fallbackModelId;
+        if (effectiveModel != null && !effectiveModel.isBlank()) {
+            node.put("modelId", effectiveModel);
+        }
+        node.put("phase", (progress.phase() != null && !progress.phase().isBlank()) ? progress.phase() : "starting_server");
+        if (progress.message() != null && !progress.message().isBlank()) {
+            node.put("message", progress.message());
+        }
+        if (progress.detail() != null && !progress.detail().isBlank()) {
+            node.put("detail", progress.detail());
+        }
+        node.put("elapsedMs", Math.max(0L, progress.elapsedMs()));
+        if (progress.bytesDownloaded() >= 0L) {
+            node.put("bytesProcessed", progress.bytesDownloaded());
+            node.put("bytesDownloaded", progress.bytesDownloaded());
+        }
+        if (progress.totalBytes() > 0L) {
+            node.put("totalBytes", progress.totalBytes());
+            if (progress.bytesDownloaded() >= 0L && progress.bytesDownloaded() <= progress.totalBytes()) {
+                double pct = Math.min(100.0, Math.max(0.0, (progress.bytesDownloaded() * 100.0) / progress.totalBytes()));
+                node.put("percent", Math.round(pct * 10.0) / 10.0);
+            }
+        }
+        if (progress.fileIndex() > 0) {
+            node.put("fileIndex", progress.fileIndex());
+        }
+        if (progress.totalFiles() > 0) {
+            node.put("totalFiles", progress.totalFiles());
+        }
+        return node;
+    }
+
+    private static void emitStartupProgressJsonl(
+            com.fasterxml.jackson.databind.ObjectMapper mapper,
+            String fallbackModelId,
+            ai.kompile.cli.main.chat.KompileLocalServingBootstrap.StartupProgress progress) {
+        if (progress == null) {
+            return;
+        }
+        try {
+            System.out.println(mapper.writeValueAsString(startupProgressToJson(mapper, fallbackModelId, progress)));
+            System.out.flush();
+        } catch (Exception ignored) {
+            // Do not fail model startup on progress formatting errors.
+        }
     }
 
     private static String quoteJson(String s) {

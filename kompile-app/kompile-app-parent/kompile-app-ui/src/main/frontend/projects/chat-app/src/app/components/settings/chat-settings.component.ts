@@ -236,7 +236,7 @@ export class ChatSettingsComponent implements OnInit {
   }
 
   openLocalModels(): void {
-    this.router.navigate(['/sources'], { queryParams: { tab: 'local-models' } });
+    this.router.navigate(['/models']);
   }
 
   testVoicePlayback(): void {

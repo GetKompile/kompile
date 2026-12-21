@@ -1,3 +1,4 @@
+import { of } from 'rxjs';
 import { HarnessControlReply, HarnessRunClosedError, WorkflowApprovalOutcome, WorkflowTeam } from '@shared/services/local-agent-chat.service';
 import { UnifiedChatComponent } from './unified-chat.component';
 
@@ -243,5 +244,68 @@ describe('Unified chat workflow team', () => {
     await pending;
     expect(component.workflowApprovalMessage).toBe('');
     expect(component.workflowApprovalPending).toBeFalse();
+  });
+});
+
+describe('Unified chat inline active local model controls', () => {
+  let component: UnifiedChatComponent;
+  let httpSpy: { get: jasmine.Spy; post: jasmine.Spy };
+  let routerSpy: { navigate: jasmine.Spy };
+  let snackBarSpy: { open: jasmine.Spy };
+
+  beforeEach(() => {
+    component = Object.create(UnifiedChatComponent.prototype);
+    component.activeLocalServers = [];
+    component.activeLocalServersLoading = false;
+    component.unloadingLocalModelId = '';
+    component.selectedRouteState = null;
+    (component as any).harnessViewDestroyed = false;
+    (component as any).managedContext = null;
+    (component as any).agentChatService = { backendUrl: '/api' };
+    (component as any).cdr = { markForCheck: jasmine.createSpy('markForCheck') };
+    routerSpy = { navigate: jasmine.createSpy('navigate') };
+    snackBarSpy = { open: jasmine.createSpy('open') };
+    httpSpy = {
+      get: jasmine.createSpy('get'),
+      post: jasmine.createSpy('post')
+    };
+    (component as any).router = routerSpy;
+    (component as any).snackBar = snackBarSpy;
+    (component as any).http = httpSpy;
+  });
+
+  it('refreshes active local servers only when kompile-local route is selected', () => {
+    httpSpy.get.and.returnValue(of({
+      ok: true,
+      runningServers: [
+        { modelId: 'Qwen/Qwen2.5-7B', baseUrl: 'http://127.0.0.1:8095', maxStreams: 4, activeStreams: 1, idleShutdownMs: 600000, idleRemainingMs: 300000 }
+      ]
+    }));
+
+    component.onRouteStateChanged({ vendor: 'anthropic', model: 'claude-sonnet' });
+    expect(httpSpy.get).not.toHaveBeenCalled();
+
+    component.onRouteStateChanged({ vendor: 'kompile-local', model: 'Qwen/Qwen2.5-7B' });
+    expect(httpSpy.get).toHaveBeenCalledTimes(1);
+    expect(component.activeLocalServers.length).toBe(1);
+    expect(component.isSelectedLocalModel('Qwen/Qwen2.5-7B')).toBeTrue();
+    expect(component.formatLocalServerStreamLoad(component.activeLocalServers[0])).toBe('1/4 streams');
+    expect(component.formatLocalServerIdleCountdown(component.activeLocalServers[0])).toBe('idle 5m');
+  });
+
+  it('unloads active local model via POST /local-models/stop and navigates to /models', () => {
+    component.activeLocalServers = [
+      { modelId: 'Qwen/Qwen2.5-7B', baseUrl: 'http://127.0.0.1:8095', pid: 100, host: '127.0.0.1', port: 8095, mode: 'local-serving' }
+    ];
+    httpSpy.post.and.returnValue(of({ ok: true }));
+    httpSpy.get.and.returnValue(of({ ok: true, runningServers: [] }));
+
+    component.unloadActiveLocalModel('Qwen/Qwen2.5-7B');
+    expect(httpSpy.post).toHaveBeenCalledWith('/api/agents/chat/sources/local-models/stop', { modelId: 'Qwen/Qwen2.5-7B' });
+    expect(component.activeLocalServers).toEqual([]);
+    expect(snackBarSpy.open).toHaveBeenCalled();
+
+    component.openLocalModelsPage();
+    expect(routerSpy.navigate).toHaveBeenCalledWith(['/models']);
   });
 });

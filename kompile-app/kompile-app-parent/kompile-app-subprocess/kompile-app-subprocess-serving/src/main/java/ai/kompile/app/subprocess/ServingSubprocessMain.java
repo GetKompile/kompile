@@ -58,8 +58,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * Subprocess entry point for modular LLM serving.
@@ -326,6 +328,18 @@ public class ServingSubprocessMain {
             return idleTimeoutMs;
         }
 
+        int inFlightCount() {
+            return Math.max(0, inFlight.get());
+        }
+
+        long idleRemainingMs() {
+            if (inFlight.get() > 0) {
+                return idleTimeoutMs;
+            }
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, clock.getAsLong() - lastActivityNanos.get()));
+            return Math.max(0L, idleTimeoutMs - elapsedMs);
+        }
+
         void onRequestStart() {
             inFlight.incrementAndGet();
             lastActivityNanos.set(clock.getAsLong());
@@ -569,6 +583,11 @@ public class ServingSubprocessMain {
             PreloadTracker preloadTracker) {
         boolean serializeGenerations = defaultPositive(
                 "kompile.serving.subprocess.generate-serialization", 1) == 1;
+        // Strict FIFO fair lock for the single-stream fallback path so concurrent chat requests
+        // rotate cleanly in arrival order rather than starving under an unfair monitor.
+        ReentrantLock generationFairLock = new ReentrantLock(true);
+        AtomicInteger activeGenerationRequests = new AtomicInteger();
+        AtomicInteger queuedGenerationRequests = new AtomicInteger();
         return new ServingSubprocessHttpServer.Api() {
             @Override
             public synchronized ResponseEntity<Map<String, Object>> load(LoadRequest request) {
@@ -609,8 +628,13 @@ public class ServingSubprocessMain {
                     Map<String, Object> watchdog = watchdogStatus();
                     if (watchdog != null) body.put("memoryWatchdog", watchdog);
                     body.put("deviceMemory", SubprocessMemoryWatchdog.deviceMemoryStatus());
+                    boolean continuousBatching = components.languageModel().isContinuousBatchingEnabled();
+                    body.put("continuousBatching", continuousBatching);
+                    body.put("inFlightRequests", activeGenerationRequests.get());
+                    body.put("queuedRequests", queuedGenerationRequests.get());
                     if (idleTracker != null) {
                         body.put("idleShutdownMs", idleTracker.idleTimeoutMs());
+                        body.put("idleRemainingMs", idleTracker.idleRemainingMs());
                     }
                 }
                 return response;
@@ -625,14 +649,15 @@ public class ServingSubprocessMain {
                             "finishReason", "error: model '" + preloadTracker.modelId() + "' is still loading"));
                 }
                 if (idleTracker != null) idleTracker.onRequestStart();
+                activeGenerationRequests.incrementAndGet();
                 try {
                     if (serializeGenerations && !components.languageModel().isContinuousBatchingEnabled()) {
-                        synchronized (components.generateController()) {
-                            return components.generateController().generate(request);
-                        }
+                        return runWithFairLock(generationFairLock, queuedGenerationRequests,
+                                () -> components.generateController().generate(request));
                     }
                     return components.generateController().generate(request);
                 } finally {
+                    activeGenerationRequests.decrementAndGet();
                     if (idleTracker != null) idleTracker.onRequestEnd();
                 }
             }
@@ -651,14 +676,15 @@ public class ServingSubprocessMain {
                             "finishReason", "error: model '" + preloadTracker.modelId() + "' is still loading"));
                 }
                 if (idleTracker != null) idleTracker.onRequestStart();
+                activeGenerationRequests.incrementAndGet();
                 try {
                     if (serializeGenerations && !components.languageModel().isContinuousBatchingEnabled()) {
-                        synchronized (components.generateController()) {
-                            return components.generateController().chat(request);
-                        }
+                        return runWithFairLock(generationFairLock, queuedGenerationRequests,
+                                () -> components.generateController().chat(request));
                     }
                     return components.generateController().chat(request);
                 } finally {
+                    activeGenerationRequests.decrementAndGet();
                     if (idleTracker != null) idleTracker.onRequestEnd();
                 }
             }
@@ -678,14 +704,15 @@ public class ServingSubprocessMain {
                             "finishReason", "error: model '" + preloadTracker.modelId() + "' is still loading"));
                 }
                 if (idleTracker != null) idleTracker.onRequestStart();
+                activeGenerationRequests.incrementAndGet();
                 try {
                     if (serializeGenerations && !components.languageModel().isContinuousBatchingEnabled()) {
-                        synchronized (components.generateController()) {
-                            return components.generateController().chatStream(request, deltaCallback);
-                        }
+                        return runWithFairLock(generationFairLock, queuedGenerationRequests,
+                                () -> components.generateController().chatStream(request, deltaCallback));
                     }
                     return components.generateController().chatStream(request, deltaCallback);
                 } finally {
+                    activeGenerationRequests.decrementAndGet();
                     if (idleTracker != null) idleTracker.onRequestEnd();
                 }
             }
@@ -707,6 +734,11 @@ public class ServingSubprocessMain {
                 if (preloadTracker != null) preloadTracker.awaitDone();
                 if (idleTracker != null) idleTracker.onRequestStart();
                 try {
+                    try {
+                        components.generateController().cancel();
+                    } catch (RuntimeException ignored) {
+                        // Best-effort cancel so in-flight streams abort promptly before unload.
+                    }
                     return components.modelController().unload();
                 } finally {
                     if (idleTracker != null) idleTracker.onRequestEnd();
@@ -718,6 +750,33 @@ public class ServingSubprocessMain {
                 return components.languageModel().getPrometheusMetrics();
             }
         };
+    }
+
+    private static <T> T runWithFairLock(
+            ReentrantLock lock,
+            AtomicInteger queuedCounter,
+            Supplier<T> action) {
+        if (lock.tryLock()) {
+            try {
+                return action.get();
+            } finally {
+                lock.unlock();
+            }
+        }
+        queuedCounter.incrementAndGet();
+        boolean acquired = false;
+        try {
+            lock.lock();
+            acquired = true;
+            queuedCounter.decrementAndGet();
+            return action.get();
+        } finally {
+            if (acquired) {
+                lock.unlock();
+            } else {
+                queuedCounter.decrementAndGet();
+            }
+        }
     }
 
     private static void closeWatchdog() {

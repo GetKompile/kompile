@@ -151,7 +151,7 @@ export class AppComponent implements OnInit, OnDestroy {
     { label: 'Integrations',          shortLabel: 'Integrations', icon: 'extension',           route: '/integrations' },
     { label: 'Channels',              shortLabel: 'Channels',     icon: 'forum',               route: '/channels' },
     { label: 'Built-In Evals',        shortLabel: 'Evals',        icon: 'science',             route: '/evals' },
-    { label: 'Model Studio',          shortLabel: 'Models',       icon: 'model_training',      route: '/models' },
+    { label: 'Models',                shortLabel: 'Models',       icon: 'model_training',      route: '/models' },
     { label: 'Storage & Disk',        shortLabel: 'Storage',      icon: 'storage',             route: '/storage' }
   ];
 

@@ -1,11 +1,10 @@
 <div class="models-studio-shell">
   <div class="page-head">
     <div>
-      <h1>Model Studio &amp; Local Catalog</h1>
+      <h1>Models</h1>
       <p class="muted">
-        Fine-tune (SFT / LoRA / QLoRA / DoRA / AdaLoRA / IA3), abliterate refusal directions, align
-        (DPO / ORPO / GRPO / KTO / SimPO / PPO), distill, optimize, and evaluate local models — then
-        save and use them directly in Chat.
+        Start, unload, and download local models with multi-stream request rotation — or fine-tune,
+        abliterate, align, distill, optimize, and evaluate them in Studio.
       </p>
     </div>
     <div class="head-actions">
@@ -26,8 +25,57 @@
   </div>
 
   <mat-tab-group [(selectedIndex)]="activeTab">
-    <!-- TAB 1: LAUNCH WORKFLOW -->
-    <mat-tab label="Launch Workflow">
+    <!-- TAB 1: INSTALLED & SERVING (DEFAULT) -->
+    <mat-tab label="Installed &amp; Serving">
+      <div class="tab-body">
+        <app-local-models-panel
+          [openDiagnostics]="openDiagnosticsSection"
+          (useInChat)="useInChat($event)"
+          (adaptModel)="prepareWorkflowForModel($event.modelId, $event.workflow)"
+          (modelsChanged)="loadCatalog()">
+        </app-local-models-panel>
+
+        <mat-card class="section-card">
+          <details>
+            <summary class="muted small" style="cursor: pointer;">
+              <strong>Register Existing Local Artifact</strong> — add a local <code>.sdz</code> / <code>.gguf</code> directory to the model catalog
+            </summary>
+            <div style="margin-top: 12px;">
+              <div class="form-grid">
+                <mat-form-field appearance="outline">
+                  <mat-label>Catalog Model ID</mat-label>
+                  <input matInput [(ngModel)]="regModelId" placeholder="e.g. qwen-custom-ft" data-testid="register-model-id" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Artifact File or Directory Path</mat-label>
+                  <input matInput [(ngModel)]="regSourcePath" placeholder="/path/to/model.sdz or output dir" data-testid="register-source-path" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Base Model ID (optional, copies tokenizer/config)</mat-label>
+                  <input matInput [(ngModel)]="regBaseModelId" placeholder="e.g. Qwen/Qwen2.5-0.5B-Instruct" />
+                </mat-form-field>
+                <mat-form-field appearance="outline">
+                  <mat-label>Lineage Tag</mat-label>
+                  <input matInput [(ngModel)]="regWorkflowType" placeholder="FINETUNE | ABLITERATION | IMPORTED" />
+                </mat-form-field>
+              </div>
+              <div class="launch-footer">
+                <mat-checkbox [(ngModel)]="regAdapterOnly">PEFT adapter only (not standalone)</mat-checkbox>
+                <button mat-flat-button color="primary" type="button"
+                        (click)="registerExternalModel()"
+                        [disabled]="registering || !regModelId || !regSourcePath"
+                        data-testid="register-model-btn">
+                  <mat-icon>add_circle</mat-icon> {{ registering ? 'Registering…' : 'Save to Local Catalog' }}
+                </button>
+              </div>
+            </div>
+          </details>
+        </mat-card>
+      </div>
+    </mat-tab>
+
+    <!-- TAB 2: STUDIO & WORKFLOWS -->
+    <mat-tab label="Studio &amp; Workflows">
       <div class="tab-body">
         <mat-card class="section-card">
           <h2>1. Select Workflow</h2>
@@ -353,102 +401,6 @@
           </div>
           <pre class="log-box" *ngIf="job.logs?.length">{{ job.logs!.join('\n') }}</pre>
           <pre class="log-box error-log" *ngIf="job.stderrTail?.length">{{ job.stderrTail!.join('\n') }}</pre>
-        </mat-card>
-      </div>
-    </mat-tab>
-
-    <!-- TAB 3: LOCAL MODEL CATALOG -->
-    <mat-tab label="Local Model Catalog ({{ catalogModels.length }})">
-      <div class="tab-body">
-        <mat-card class="section-card">
-          <h2>Local Model Catalog</h2>
-          <p class="muted small">
-            Models saved by fine-tuning, abliteration, alignment, distillation, optimization, or HuggingFace downloads
-            are available directly in CLI <code>/model</code> and Web Chat under <code>kompile-local</code>.
-          </p>
-
-          <div class="item-list" *ngIf="catalogModels.length > 0">
-            <div class="row-item" *ngFor="let m of catalogModels" [attr.data-testid]="'catalog-model-' + m.id">
-              <div class="row-main">
-                <div class="row-title">
-                  <strong>{{ m.id }}</strong>
-                  <span class="badge">{{ m.source }}</span>
-                  <span class="badge lineage-badge" *ngIf="m.workflowType">{{ m.workflowType }}</span>
-                  <span class="badge warn-badge" *ngIf="m.artifactKind === 'PEFT_ADAPTER'">PEFT Adapter</span>
-                  <span class="badge ok-badge" *ngIf="m.serving">running</span>
-                  <span class="muted small" *ngIf="m.baseModelId">base: <code>{{ m.baseModelId }}</code></span>
-                </div>
-                <div class="muted small">
-                  <span>{{ formatBytes(m.sizeBytes) }}</span>
-                  <span *ngIf="m.path"> · <code>{{ m.path }}</code></span>
-                </div>
-              </div>
-              <div class="row-actions">
-                <button *ngIf="m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER'"
-                        mat-flat-button color="primary" type="button"
-                        (click)="useInChat(m.id)"
-                        [attr.data-testid]="'catalog-use-in-chat-' + m.id">
-                  <mat-icon>chat</mat-icon> Use in Chat
-                </button>
-                <button *ngIf="!m.serving && m.deployable !== false && m.artifactKind !== 'PEFT_ADAPTER'"
-                        mat-stroked-button type="button"
-                        (click)="startServingModel(m.id)"
-                        [disabled]="modelActionBusyId === m.id">
-                  <mat-icon>play_arrow</mat-icon> Start
-                </button>
-                <button *ngIf="m.serving" mat-stroked-button color="warn" type="button"
-                        (click)="stopServingModel(m.id)"
-                        [disabled]="modelActionBusyId === m.id">
-                  <mat-icon>stop</mat-icon> Stop
-                </button>
-                <button *ngIf="m.artifactKind === 'PEFT_ADAPTER'" mat-stroked-button type="button"
-                        (click)="prepareWorkflowForModel(m.id, 'peft-merge')">
-                  <mat-icon>merge_type</mat-icon> Merge to Model
-                </button>
-                <button *ngIf="m.artifactKind !== 'PEFT_ADAPTER'" mat-stroked-button type="button"
-                        (click)="prepareWorkflowForModel(m.id, 'finetune')">
-                  <mat-icon>tune</mat-icon> Adapt
-                </button>
-                <button *ngIf="m.removable" mat-icon-button color="warn" type="button"
-                        (click)="removeCatalogModel(m.id)"
-                        [disabled]="modelActionBusyId === m.id"
-                        aria-label="Remove model from local catalog">
-                  <mat-icon>delete</mat-icon>
-                </button>
-              </div>
-            </div>
-          </div>
-        </mat-card>
-
-        <mat-card class="section-card">
-          <h2>Register Existing Local Artifact</h2>
-          <div class="form-grid">
-            <mat-form-field appearance="outline">
-              <mat-label>Catalog Model ID</mat-label>
-              <input matInput [(ngModel)]="regModelId" placeholder="e.g. qwen-custom-ft" data-testid="register-model-id" />
-            </mat-form-field>
-            <mat-form-field appearance="outline">
-              <mat-label>Artifact File or Directory Path</mat-label>
-              <input matInput [(ngModel)]="regSourcePath" placeholder="/path/to/model.sdz or output dir" data-testid="register-source-path" />
-            </mat-form-field>
-            <mat-form-field appearance="outline">
-              <mat-label>Base Model ID (optional, copies tokenizer/config)</mat-label>
-              <input matInput [(ngModel)]="regBaseModelId" placeholder="e.g. Qwen/Qwen2.5-0.5B-Instruct" />
-            </mat-form-field>
-            <mat-form-field appearance="outline">
-              <mat-label>Lineage Tag</mat-label>
-              <input matInput [(ngModel)]="regWorkflowType" placeholder="FINETUNE | ABLITERATION | IMPORTED" />
-            </mat-form-field>
-          </div>
-          <div class="launch-footer">
-            <mat-checkbox [(ngModel)]="regAdapterOnly">PEFT adapter only (not standalone)</mat-checkbox>
-            <button mat-flat-button color="primary" type="button"
-                    (click)="registerExternalModel()"
-                    [disabled]="registering || !regModelId || !regSourcePath"
-                    data-testid="register-model-btn">
-              <mat-icon>add_circle</mat-icon> {{ registering ? 'Registering…' : 'Save to Local Catalog' }}
-            </button>
-          </div>
         </mat-card>
       </div>
     </mat-tab>

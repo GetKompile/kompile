@@ -60,12 +60,14 @@ public final class LocalModelRuntimeConfig {
             String kvCacheQuantFormat,
             String activeKvQuantFormat,
             Boolean enableAsyncDetokenization,
-            Boolean enableRuntimeLoraHooks) {
+            Boolean enableRuntimeLoraHooks,
+            Integer idleUnloadMinutes,
+            Integer maxResidentServers) {
 
         public static final RuntimeOverrides AUTO = new RuntimeOverrides(
                 null, null, null, null, null, null, null, null,
                 null, null, null, null, null,
-                null, null, null, null);
+                null, null, null, null, null, null);
 
         public RuntimeOverrides(
                 Integer maxPrefillLength,
@@ -74,7 +76,7 @@ public final class LocalModelRuntimeConfig {
             this(maxPrefillLength, maxKvCacheLength, prefillChunkSize,
                     null, null, null, null, null,
                     null, null, null, null, null,
-                    null, null, null, null);
+                    null, null, null, null, null, null);
         }
 
         public RuntimeOverrides(
@@ -90,7 +92,7 @@ public final class LocalModelRuntimeConfig {
                     maxStreams, pagedKvBlockSize, failClosedMemoryAdmission,
                     decodePipelineDepth, pagedKvAttention,
                     null, null, null, null, null,
-                    null, null, null, null);
+                    null, null, null, null, null, null);
         }
 
         public RuntimeOverrides(
@@ -112,7 +114,34 @@ public final class LocalModelRuntimeConfig {
                     decodePipelineDepth, pagedKvAttention,
                     maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
                     enablePersistentPrefixCache,
-                    null, null, null, null);
+                    null, null, null, null, null, null);
+        }
+
+        public RuntimeOverrides(
+                Integer maxPrefillLength,
+                Integer maxKvCacheLength,
+                Integer prefillChunkSize,
+                Integer maxStreams,
+                Integer pagedKvBlockSize,
+                Boolean failClosedMemoryAdmission,
+                Integer decodePipelineDepth,
+                Boolean pagedKvAttention,
+                Integer maxQueueDepth,
+                Boolean enableNgramSpeculation,
+                Boolean enableKvPreemption,
+                Boolean enableKvHostSwap,
+                Boolean enablePersistentPrefixCache,
+                String kvCacheQuantFormat,
+                String activeKvQuantFormat,
+                Boolean enableAsyncDetokenization,
+                Boolean enableRuntimeLoraHooks) {
+            this(maxPrefillLength, maxKvCacheLength, prefillChunkSize,
+                    maxStreams, pagedKvBlockSize, failClosedMemoryAdmission,
+                    decodePipelineDepth, pagedKvAttention,
+                    maxQueueDepth, enableNgramSpeculation, enableKvPreemption, enableKvHostSwap,
+                    enablePersistentPrefixCache,
+                    kvCacheQuantFormat, activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                    null, null);
         }
 
         public RuntimeOverrides {
@@ -125,6 +154,8 @@ public final class LocalModelRuntimeConfig {
             maxQueueDepth = sanitize(maxQueueDepth);
             kvCacheQuantFormat = sanitizeKvQuantFormat(kvCacheQuantFormat, "kvCacheQuantFormat");
             activeKvQuantFormat = sanitizeKvQuantFormat(activeKvQuantFormat, "activeKvQuantFormat");
+            idleUnloadMinutes = sanitize(idleUnloadMinutes);
+            maxResidentServers = sanitizePositive(maxResidentServers, "maxResidentServers");
         }
 
         private static Integer sanitize(Integer value) {
@@ -168,7 +199,9 @@ public final class LocalModelRuntimeConfig {
                     && kvCacheQuantFormat == null
                     && activeKvQuantFormat == null
                     && enableAsyncDetokenization == null
-                    && enableRuntimeLoraHooks == null;
+                    && enableRuntimeLoraHooks == null
+                    && idleUnloadMinutes == null
+                    && maxResidentServers == null;
         }
 
         /** Merge non-null fields from {@code this} over {@code fallback}. */
@@ -193,7 +226,9 @@ public final class LocalModelRuntimeConfig {
                     kvCacheQuantFormat != null ? kvCacheQuantFormat : fallback.kvCacheQuantFormat,
                     activeKvQuantFormat != null ? activeKvQuantFormat : fallback.activeKvQuantFormat,
                     enableAsyncDetokenization != null ? enableAsyncDetokenization : fallback.enableAsyncDetokenization,
-                    enableRuntimeLoraHooks != null ? enableRuntimeLoraHooks : fallback.enableRuntimeLoraHooks);
+                    enableRuntimeLoraHooks != null ? enableRuntimeLoraHooks : fallback.enableRuntimeLoraHooks,
+                    idleUnloadMinutes != null ? idleUnloadMinutes : fallback.idleUnloadMinutes,
+                    maxResidentServers != null ? maxResidentServers : fallback.maxResidentServers);
         }
 
         public ObjectNode toJson() {
@@ -215,6 +250,8 @@ public final class LocalModelRuntimeConfig {
             putNullableString(node, "activeKvQuantFormat", activeKvQuantFormat);
             putNullableBoolean(node, "enableAsyncDetokenization", enableAsyncDetokenization);
             putNullableBoolean(node, "enableRuntimeLoraHooks", enableRuntimeLoraHooks);
+            putNullableInt(node, "idleUnloadMinutes", idleUnloadMinutes);
+            putNullableInt(node, "maxResidentServers", maxResidentServers);
             return node;
         }
 
@@ -239,7 +276,9 @@ public final class LocalModelRuntimeConfig {
                     readNullableKvQuantFormat(node, "kvCacheQuantFormat"),
                     readNullableKvQuantFormat(node, "activeKvQuantFormat"),
                     readNullableBoolean(node, "enableAsyncDetokenization"),
-                    readNullableBoolean(node, "enableRuntimeLoraHooks"));
+                    readNullableBoolean(node, "enableRuntimeLoraHooks"),
+                    readNullableNonNegativeInt(node, "idleUnloadMinutes"),
+                    readNullablePositiveInt(node, "maxResidentServers"));
         }
 
         public String signature() {
@@ -283,7 +322,9 @@ public final class LocalModelRuntimeConfig {
             String kvCacheQuantFormat, boolean setKvCacheQuantFormat,
             String activeKvQuantFormat, boolean setActiveKvQuantFormat,
             Boolean enableAsyncDetokenization, boolean setEnableAsyncDetokenization,
-            Boolean enableRuntimeLoraHooks, boolean setEnableRuntimeLoraHooks) {
+            Boolean enableRuntimeLoraHooks, boolean setEnableRuntimeLoraHooks,
+            Integer idleUnloadMinutes, boolean setIdleUnloadMinutes,
+            Integer maxResidentServers, boolean setMaxResidentServers) {
 
         public RuntimePatch(
                 Integer maxPrefillLength, boolean setMaxPrefillLength,
@@ -299,7 +340,8 @@ public final class LocalModelRuntimeConfig {
                     pagedKvBlockSize, setPagedKvBlockSize, failClosedMemoryAdmission, setFailClosedMemoryAdmission,
                     decodePipelineDepth, setDecodePipelineDepth, pagedKvAttention, setPagedKvAttention,
                     null, false, null, false, null, false, null, false, null, false,
-                    null, false, null, false, null, false, null, false);
+                    null, false, null, false, null, false, null, false,
+                    null, false, null, false);
         }
 
         public RuntimePatch(
@@ -323,7 +365,38 @@ public final class LocalModelRuntimeConfig {
                     maxQueueDepth, setMaxQueueDepth, enableNgramSpeculation, setEnableNgramSpeculation,
                     enableKvPreemption, setEnableKvPreemption, enableKvHostSwap, setEnableKvHostSwap,
                     enablePersistentPrefixCache, setEnablePersistentPrefixCache,
-                    null, false, null, false, null, false, null, false);
+                    null, false, null, false, null, false, null, false,
+                    null, false, null, false);
+        }
+
+        public RuntimePatch(
+                Integer maxPrefillLength, boolean setMaxPrefillLength,
+                Integer maxKvCacheLength, boolean setMaxKvCacheLength,
+                Integer prefillChunkSize, boolean setPrefillChunkSize,
+                Integer maxStreams, boolean setMaxStreams,
+                Integer pagedKvBlockSize, boolean setPagedKvBlockSize,
+                Boolean failClosedMemoryAdmission, boolean setFailClosedMemoryAdmission,
+                Integer decodePipelineDepth, boolean setDecodePipelineDepth,
+                Boolean pagedKvAttention, boolean setPagedKvAttention,
+                Integer maxQueueDepth, boolean setMaxQueueDepth,
+                Boolean enableNgramSpeculation, boolean setEnableNgramSpeculation,
+                Boolean enableKvPreemption, boolean setEnableKvPreemption,
+                Boolean enableKvHostSwap, boolean setEnableKvHostSwap,
+                Boolean enablePersistentPrefixCache, boolean setEnablePersistentPrefixCache,
+                String kvCacheQuantFormat, boolean setKvCacheQuantFormat,
+                String activeKvQuantFormat, boolean setActiveKvQuantFormat,
+                Boolean enableAsyncDetokenization, boolean setEnableAsyncDetokenization,
+                Boolean enableRuntimeLoraHooks, boolean setEnableRuntimeLoraHooks) {
+            this(maxPrefillLength, setMaxPrefillLength, maxKvCacheLength, setMaxKvCacheLength,
+                    prefillChunkSize, setPrefillChunkSize, maxStreams, setMaxStreams,
+                    pagedKvBlockSize, setPagedKvBlockSize, failClosedMemoryAdmission, setFailClosedMemoryAdmission,
+                    decodePipelineDepth, setDecodePipelineDepth, pagedKvAttention, setPagedKvAttention,
+                    maxQueueDepth, setMaxQueueDepth, enableNgramSpeculation, setEnableNgramSpeculation,
+                    enableKvPreemption, setEnableKvPreemption, enableKvHostSwap, setEnableKvHostSwap,
+                    enablePersistentPrefixCache, setEnablePersistentPrefixCache,
+                    kvCacheQuantFormat, setKvCacheQuantFormat, activeKvQuantFormat, setActiveKvQuantFormat,
+                    enableAsyncDetokenization, setEnableAsyncDetokenization, enableRuntimeLoraHooks, setEnableRuntimeLoraHooks,
+                    null, false, null, false);
         }
 
         public RuntimeOverrides applyTo(RuntimeOverrides existing) {
@@ -345,7 +418,9 @@ public final class LocalModelRuntimeConfig {
                     setKvCacheQuantFormat ? kvCacheQuantFormat : base.kvCacheQuantFormat(),
                     setActiveKvQuantFormat ? activeKvQuantFormat : base.activeKvQuantFormat(),
                     setEnableAsyncDetokenization ? enableAsyncDetokenization : base.enableAsyncDetokenization(),
-                    setEnableRuntimeLoraHooks ? enableRuntimeLoraHooks : base.enableRuntimeLoraHooks());
+                    setEnableRuntimeLoraHooks ? enableRuntimeLoraHooks : base.enableRuntimeLoraHooks(),
+                    setIdleUnloadMinutes ? idleUnloadMinutes : base.idleUnloadMinutes(),
+                    setMaxResidentServers ? maxResidentServers : base.maxResidentServers());
         }
     }
 

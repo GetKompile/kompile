@@ -2237,6 +2237,36 @@
         (authRequested)="openCliAuth($event)">
       </app-chat-model-selector>
 
+      <div class="chat-active-local-bar" *ngIf="activeLocalServers.length > 0" data-testid="chat-active-local-model-bar">
+        <div class="local-model-pill" *ngFor="let srv of activeLocalServers" data-testid="chat-active-local-model-pill">
+          <span class="local-model-dot" aria-hidden="true"></span>
+          <span class="local-model-name" [title]="srv.baseUrl || srv.modelId">{{ srv.modelId }}</span>
+          <span class="local-model-meta" *ngIf="formatLocalServerStreamLoad(srv) as load">{{ load }}</span>
+          <span class="local-model-meta" *ngIf="formatLocalServerIdleCountdown(srv) as idle">{{ idle }}</span>
+          <button type="button" class="local-pill-btn"
+                  *ngIf="!isSelectedLocalModel(srv.modelId)"
+                  [disabled]="transcriptReadOnly || lifecycleBusy"
+                  (click)="useActiveLocalModel(srv.modelId)"
+                  data-testid="chat-local-use-btn"
+                  title="Switch chat to this already-loaded local model">
+            Use
+          </button>
+          <button type="button" class="local-pill-btn local-pill-btn-warn"
+                  [disabled]="unloadingLocalModelId === srv.modelId"
+                  (click)="unloadActiveLocalModel(srv.modelId)"
+                  data-testid="chat-local-unload-btn"
+                  title="Unload this local model and free GPU/RAM">
+            {{ unloadingLocalModelId === srv.modelId ? 'Unloading…' : 'Unload' }}
+          </button>
+        </div>
+        <button type="button" class="local-pill-btn"
+                (click)="openLocalModelsPage()"
+                data-testid="chat-local-models-link"
+                title="Open Models page">
+          Models
+        </button>
+      </div>
+
       <header class="chat-header">
         <div class="header-left">
           <button mat-icon-button type="button" class="icon-btn" (click)="toggleSettings()" title="Settings"

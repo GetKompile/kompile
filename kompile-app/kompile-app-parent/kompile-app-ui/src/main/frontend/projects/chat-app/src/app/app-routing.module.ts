@@ -59,7 +59,7 @@ export const routes: Routes = [
   { path: 'integrations', component: IntegrationsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Integrations' },
   { path: 'channels',     component: ChannelsPageComponent,     canActivate: [productChatRouteGuard], title: 'Kompile Chat — Channels' },
   { path: 'evals',        component: EvalsPageComponent,        canActivate: [productChatRouteGuard], title: 'Kompile Chat — Built-In Evals' },
-  { path: 'models',       component: ModelWorkflowsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Model Studio' },
+  { path: 'models',       component: ModelWorkflowsPageComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Models' },
   { path: 'storage',     component: StoragePageComponent,  canActivate: [productChatRouteGuard], title: 'Kompile Chat — Storage & Disk' },
   { path: 'settings',    component: ChatSettingsComponent, canActivate: [productChatRouteGuard], title: 'Kompile Chat — Connections' },
 

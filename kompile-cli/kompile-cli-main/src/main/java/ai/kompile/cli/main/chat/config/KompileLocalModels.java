@@ -72,6 +72,19 @@ public final class KompileLocalModels {
         Set<String> seen = new LinkedHashSet<>();
         LocalRunnerMetadataProber.KompileStatusMetadata stagingStatus =
                 LocalRunnerMetadataProber.probeKompileStatus(LocalModelManagerService.stagingBaseUrl()).orElse(null);
+        // Surface already-running local servers FIRST so inline chat immediately sees and prefers
+        // a model the user already started rather than prompting a fresh load of a different model.
+        for (LocalModelManagerService.RunningServer srv
+                : LocalModelManagerService.activeRunningServers(KompileHome.homeDirectory().toPath())) {
+            if (srv == null || srv.modelId() == null || srv.modelId().isBlank()) {
+                continue;
+            }
+            if (seen.add(srv.modelId().toLowerCase(Locale.ROOT))) {
+                LocalRunnerMetadataProber.KompileStatusMetadata liveStatus =
+                        LocalRunnerMetadataProber.probeKompileStatus(srv.baseUrl()).orElse(stagingStatus);
+                models.add(reconciledLiveModel(srv.modelId(), manager, liveStatus));
+            }
+        }
         for (String id : cachedHuggingFaceModelIds(manager)) {
             if (seen.add(id.toLowerCase(Locale.ROOT))) {
                 models.add(reconciledLiveModel(id, manager, stagingStatus));

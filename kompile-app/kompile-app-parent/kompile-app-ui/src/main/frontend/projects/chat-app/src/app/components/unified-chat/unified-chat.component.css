@@ -1295,6 +1295,70 @@
   background-color: var(--bg-surface);
 }
 
+.chat-active-local-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.local-model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-elevated, rgba(255, 255, 255, 0.04));
+}
+
+.local-model-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  flex-shrink: 0;
+}
+
+.local-model-name {
+  font-weight: 600;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.local-model-meta {
+  opacity: 0.78;
+  font-size: 11px;
+}
+
+.local-pill-btn {
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.local-pill-btn:hover:not(:disabled) {
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.local-pill-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.local-pill-btn-warn {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #f87171;
+}
+
 .chat-header {
   display: flex;
   justify-content: space-between;

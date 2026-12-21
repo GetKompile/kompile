@@ -27,6 +27,7 @@ import { ConfirmDialogComponent, ConfirmDialogData } from '@shared/components/co
 import { CommandConfigDialogComponent, CommandConfigDialogData } from '../command-config-dialog/command-config-dialog.component';
 import { CliAuthDialogComponent, CliAuthDialogData, CliAuthDialogResult, CliAuthDialogTab } from '../cli-auth-dialog/cli-auth-dialog.component';
 import { ChatModelSelectorComponent, ChatSessionMetadata } from '../chat-model-selector/chat-model-selector.component';
+import { LocalModelServerInfo, LocalModelsStatusResponse } from '../sources-page/sources-page.service';
 import { isCostCommand } from '../cost-report/cost-report.component';
 import { isDashboardCommand } from '../dashboard-report/dashboard-report.component';
 import { ChatActivity, chatActivity, IDLE_CHAT_ACTIVITY, runStatusShortLabel } from '../chat-activity-indicator/chat-activity-indicator.component';
@@ -428,8 +429,103 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     return rows;
   }
 
+  activeLocalServers: LocalModelServerInfo[] = [];
+  activeLocalServersLoading = false;
+  unloadingLocalModelId = '';
+  private localServersSub?: Subscription;
+
+  private isKompileLocalRoute(vendor?: string | null): boolean {
+    const normalized = (vendor || '').trim().toLowerCase();
+    return normalized === 'kompile-local' || normalized === 'local' || normalized === 'local-serving';
+  }
+
+  isSelectedLocalModel(modelId: string): boolean {
+    if (!modelId || !this.isKompileLocalRoute(this.selectedRouteState?.vendor)) return false;
+    return (this.selectedRouteState?.model || '').trim().toLowerCase() === modelId.trim().toLowerCase();
+  }
+
+  refreshActiveLocalServers(): void {
+    if (this.managedEmbedding || this.harnessViewDestroyed) return;
+    this.localServersSub?.unsubscribe();
+    this.activeLocalServersLoading = true;
+    const url = `${this.agentChatService.backendUrl}/agents/chat/sources/local-models/status`;
+    this.localServersSub = this.http.get<LocalModelsStatusResponse>(url, {
+      context: new HttpContext().set(SKIP_ERROR_SNACKBAR, true)
+    }).subscribe({
+      next: status => {
+        this.activeLocalServersLoading = false;
+        this.activeLocalServers = (status?.runningServers || []).filter(s => !!s?.modelId);
+        this.cdr.markForCheck();
+      },
+      error: () => {
+        this.activeLocalServersLoading = false;
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  unloadActiveLocalModel(modelId: string): void {
+    const target = (modelId || '').trim();
+    if (!target || this.unloadingLocalModelId) return;
+    this.unloadingLocalModelId = target;
+    this.cdr.markForCheck();
+    const url = `${this.agentChatService.backendUrl}/agents/chat/sources/local-models/stop`;
+    this.http.post<{ ok?: boolean; error?: string }>(url, { modelId: target }).subscribe({
+      next: res => {
+        this.unloadingLocalModelId = '';
+        if (res?.ok === false) {
+          this.snackBar?.open(res.error || `Failed to unload ${target}`, 'Dismiss', { duration: 4000 });
+        } else {
+          this.activeLocalServers = this.activeLocalServers.filter(
+            s => (s.modelId || '').trim().toLowerCase() !== target.toLowerCase()
+          );
+          this.snackBar?.open(`Unloaded local model ${target}`, 'OK', { duration: 3000 });
+          this.refreshActiveLocalServers();
+        }
+        this.cdr.markForCheck();
+      },
+      error: err => {
+        this.unloadingLocalModelId = '';
+        this.snackBar?.open(err?.error?.error || err?.message || `Failed to unload ${target}`, 'Dismiss', { duration: 4000 });
+        this.cdr.markForCheck();
+      }
+    });
+  }
+
+  useActiveLocalModel(modelId: string): void {
+    const target = (modelId || '').trim();
+    if (!target) return;
+    this.selectModel(`kompile-local:${target}`);
+  }
+
+  formatLocalServerStreamLoad(server: LocalModelServerInfo): string {
+    const max = server?.maxStreams;
+    const active = server?.activeStreams ?? server?.inFlightRequests ?? 0;
+    const queued = server?.queuedStreams ?? 0;
+    if (max && max > 1) {
+      return queued > 0 ? `${active}/${max} streams · ${queued} queued` : `${active}/${max} streams`;
+    }
+    if (max === 1) {
+      return queued > 0 ? `1 stream · ${queued} queued` : '1 stream';
+    }
+    return '';
+  }
+
+  formatLocalServerIdleCountdown(server: LocalModelServerInfo): string {
+    if (server?.idleShutdownMs === 0) return 'stays loaded';
+    const remaining = server?.idleRemainingMs;
+    if (remaining === undefined || remaining === null || remaining < 0) return '';
+    const totalSec = Math.ceil(remaining / 1000);
+    if (totalSec < 60) return `idle ${totalSec}s`;
+    const mins = Math.ceil(totalSec / 60);
+    return `idle ${mins}m`;
+  }
+
   onRouteStateChanged(state: { vendor?: string; vendorDisplay?: string; model?: string; thinking?: string }): void {
     this.selectedRouteState = state;
+    if (!this.managedEmbedding && (this.isKompileLocalRoute(state?.vendor) || this.activeLocalServers.length > 0)) {
+      this.refreshActiveLocalServers();
+    }
     this.cdr.markForCheck();
   }
 
@@ -1217,6 +1313,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
     this.unregisterSessionConfigOpener();
     this.detachRunView();
     this.subscriptions.forEach(sub => sub.unsubscribe());
+    this.localServersSub?.unsubscribe();
     if (this.streamingSubscription) {
       this.streamingSubscription.unsubscribe();
     }
@@ -3528,6 +3625,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
 
       this.updateCurrentSession();
       this.unsubscribeStreamingSubs();
+      if (!this.managedEmbedding && (this.isKompileLocalRoute(this.selectedRouteState?.vendor) || this.activeLocalServers.length > 0)) {
+        this.refreshActiveLocalServers();
+      }
 
       if (this.voicePlaybackEnabled && this.voicePlaybackSettings.autoPlay
         && lastMsg && lastMsg.role === 'assistant' && !msg.stopped && !msg.commandOnly
@@ -3675,6 +3775,9 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
       // Clean up and reattach change detection
       this.cleanupStreaming();
       this.unsubscribeStreamingSubs();
+      if (!this.managedEmbedding && (this.isKompileLocalRoute(this.selectedRouteState?.vendor) || this.activeLocalServers.length > 0)) {
+        this.refreshActiveLocalServers();
+      }
     }
   }
 
@@ -6368,7 +6471,7 @@ export class UnifiedChatComponent implements OnInit, OnDestroy, OnChanges, After
   }
 
   openLocalModelsPage(): void {
-    this.router?.navigate(['/sources'], { queryParams: { tab: 'local-models' } });
+    this.router?.navigate(['/models']);
   }
 
   testVoicePlayback(): void {

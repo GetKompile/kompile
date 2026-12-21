@@ -70,8 +70,9 @@ public final class LocalModelManagerService {
     public static final String PERSISTENT_SERVING_PROPERTY = "kompile.local.serving.persistent";
     public static final String AUTO_IDLE_MS_PROPERTY = "kompile.local.serving.autoIdleMs";
     public static final String MAX_AUTO_SERVERS_PROPERTY = "kompile.local.serving.maxAutoServers";
+    public static final String MAX_RESIDENT_SERVERS_PROPERTY = "kompile.local.serving.maxResidentServers";
     static final long DEFAULT_AUTO_IDLE_MS = 600_000L;
-    private static final int DEFAULT_MAX_AUTO_SERVERS = 1;
+    private static final int DEFAULT_MAX_RESIDENT_SERVERS = 1;
     private static final String DEFAULT_STAGING_URL = "http://127.0.0.1:8090";
     private static final ObjectMapper MAPPER = JsonUtils.standardMapper();
     private static final HttpClient HTTP = HttpClient.newBuilder()
@@ -348,6 +349,11 @@ public final class LocalModelManagerService {
         // Include any actively running local serving daemon whose model lives outside the default scan dirs.
         for (RunningServer srv : activeServers) {
             if (srv == null || srv.modelId() == null || srv.modelId().isBlank()) continue;
+            boolean alreadyListed = byIdLower.values().stream()
+                    .anyMatch(existing -> modelMatches(srv, existing.path("id").asText("")));
+            if (alreadyListed) {
+                continue;
+            }
             String key = srv.modelId().toLowerCase(Locale.ROOT);
             byIdLower.computeIfAbsent(key, k -> {
                 ObjectNode n = MAPPER.createObjectNode();
@@ -367,6 +373,14 @@ public final class LocalModelManagerService {
             String modelId = node.path("id").asText("");
             String idLower = modelId.toLowerCase(Locale.ROOT);
             RunningServer srv = serverByModelLower.get(idLower);
+            if (srv == null) {
+                for (RunningServer candidate : activeServers) {
+                    if (modelMatches(candidate, modelId)) {
+                        srv = candidate;
+                        break;
+                    }
+                }
+            }
             if (srv != null) {
                 node.put("serving", true);
                 node.put("servingUrl", srv.baseUrl());
@@ -534,15 +548,45 @@ public final class LocalModelManagerService {
                                          Integer maxPrefillLength,
                                          Integer maxKvCacheLength,
                                          Integer prefillChunkSize) throws Exception {
+        return startServer(kompileHome, installRoot, modelId, host, port, viaStaging, timeoutSeconds,
+                maxPrefillLength, maxKvCacheLength, prefillChunkSize, null);
+    }
+
+    /**
+     * Starts a persistent local serving subprocess with optional explicit sizing overrides
+     * ({@code null} = inherit persisted config / auto-size) and optional live startup progress listener.
+     */
+    public static ObjectNode startServer(Path kompileHome,
+                                         Path installRoot,
+                                         String modelId,
+                                         String host,
+                                         Integer port,
+                                         boolean viaStaging,
+                                         int timeoutSeconds,
+                                         Integer maxPrefillLength,
+                                         Integer maxKvCacheLength,
+                                         Integer prefillChunkSize,
+                                         java.util.function.Consumer<KompileLocalServingBootstrap.StartupProgress> progress) throws Exception {
         if (modelId == null || modelId.isBlank()) {
             throw new IllegalArgumentException("modelId is required.");
         }
         Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
         String cleanModel = modelId.trim();
+        long startActionMs = System.currentTimeMillis();
+        emitStartProgress(progress, "resolving",
+                "Preparing to start " + cleanModel + "...",
+                cleanModel,
+                "Checking running local model servers",
+                0L);
         return withServersLock(normHome, () -> {
             List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
             for (RunningServer existing : servers) {
                 if (modelMatches(existing, cleanModel) && probeServingEndpointHealthy(existing)) {
+                    emitStartProgress(progress, "ready",
+                            "Model " + existing.modelId() + " is already running",
+                            existing.modelId(),
+                            existing.baseUrl(),
+                            System.currentTimeMillis() - startActionMs);
                     ObjectNode out = MAPPER.createObjectNode();
                     out.put("ok", true);
                     out.put("alreadyRunning", true);
@@ -555,6 +599,11 @@ public final class LocalModelManagerService {
             if (viaStaging) {
                 String stagingUrl = stagingBaseUrl();
                 int targetPort = (port != null && port > 0) ? port : 8091;
+                emitStartProgress(progress, "starting_server",
+                        "Starting " + cleanModel + " via kompile-model-staging...",
+                        cleanModel,
+                        "Delegating to staging service at " + stagingUrl + " (port " + targetPort + ")",
+                        System.currentTimeMillis() - startActionMs);
                 ObjectNode reqBody = MAPPER.createObjectNode()
                         .put("modelId", cleanModel)
                         .put("port", targetPort);
@@ -573,12 +622,21 @@ public final class LocalModelManagerService {
                 servers.removeIf(s -> modelMatches(s, cleanModel));
                 servers.add(srv);
                 saveServers(normHome, servers);
+                emitStartProgress(progress, "ready",
+                        "Started " + cleanModel + " via kompile-model-staging",
+                        cleanModel,
+                        endpoint,
+                        System.currentTimeMillis() - startActionMs);
                 ObjectNode out = MAPPER.createObjectNode();
                 out.put("ok", true);
                 out.set("server", serverToJson(srv));
                 out.put("message", "Started model '" + cleanModel + "' via kompile-model-staging at " + endpoint);
                 return out;
             }
+
+            // Enforce resident server capacity (default 1) before starting a different model so
+            // manual starts never silently pile a second model onto the same GPU and OOM.
+            evictExcessResidentServers(normHome, servers, cleanModel, progress);
 
             String effectiveHost = (host == null || host.isBlank()) ? "127.0.0.1" : host.trim();
             Map<String, Object> opts = new LinkedHashMap<>();
@@ -596,10 +654,17 @@ public final class LocalModelManagerService {
                 opts.put("prefillChunkSize", prefillChunkSize);
             }
             LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, cleanModel, normHome);
+            long manualIdleMs = configuredManualIdleMs(normHome, cleanModel);
+            if (manualIdleMs > 0) {
+                opts.put("idleShutdownMs", manualIdleMs);
+            }
             if (port != null && port > 0) {
                 opts.put("port", port);
             }
-            String runtimeSig = signatureFromOptions(opts, normHome);
+            if (progress != null) {
+                opts.put(KompileLocalServingBootstrap.PROGRESS_LISTENER_OPTION, progress);
+            }
+            String runtimeSig = signatureFromOptions(opts, normHome, cleanModel);
             ChatConfig cfg = new ChatConfig("kompile-local", null, cleanModel, null);
             KompileLocalServingBootstrap.StartupResult started =
                     detachedStarter.start(cfg, Math.max(30, timeoutSeconds), opts);
@@ -687,48 +752,23 @@ public final class LocalModelManagerService {
                         if (runtimeSignatureCompatible(srv, desiredSignature)) {
                             return URI.create(srv.baseUrl());
                         }
-                        if (MODE_AUTO_SERVING.equals(srv.mode())) {
+                        if (MODE_AUTO_SERVING.equals(srv.mode()) || MODE_LOCAL_SERVING.equals(srv.mode())) {
                             staleMismatched.add(srv);
                         }
                     }
                 }
                 if (!staleMismatched.isEmpty()) {
                     for (RunningServer victim : staleMismatched) {
-                        stopProcessHandle(victim.pid());
+                        unloadAndStopServer(victim);
                     }
                     servers.removeAll(staleMismatched);
                     saveServers(normHome, servers);
                 }
 
-                // Evict older auto-managed servers before loading a new model so we respect
-                // GPU VRAM capacity (default 1 resident auto-managed model) without touching
-                // servers explicitly started by `kompile local-models start`.
-                int maxAuto = configuredMaxAutoServers();
-                List<RunningServer> autoServers = servers.stream()
-                        .filter(s -> MODE_AUTO_SERVING.equals(s.mode()))
-                        .toList();
-                int toEvict = Math.max(0, autoServers.size() - Math.max(1, maxAuto) + 1);
-                if (toEvict > 0) {
-                    Set<RunningServer> evicted = new LinkedHashSet<>();
-                    for (int i = 0; i < toEvict && i < autoServers.size(); i++) {
-                        RunningServer victim = autoServers.get(i);
-                        if (progress != null) {
-                            try {
-                                progress.accept(new KompileLocalServingBootstrap.StartupProgress(
-                                        "evicting",
-                                        "Unloading " + victim.modelId() + " to free memory...",
-                                        requestedModel,
-                                        "Switching local model to " + requestedModel,
-                                        0L));
-                            } catch (RuntimeException ignored) {
-                            }
-                        }
-                        stopProcessHandle(victim.pid());
-                        evicted.add(victim);
-                    }
-                    servers.removeAll(evicted);
-                    saveServers(normHome, servers);
-                }
+                // Evict older resident servers (auto-managed first, then manual) before loading a
+                // different model so we respect configured GPU capacity (default 1 resident server)
+                // and never pile a second model on top of an already-loaded one.
+                evictExcessResidentServers(normHome, servers, requestedModel, progress);
 
                 Map<String, Object> opts = new LinkedHashMap<>();
                 opts.put("host", "127.0.0.1");
@@ -739,7 +779,7 @@ public final class LocalModelManagerService {
                 }
                 LocalServingRuntimePool.applyStandardFixedBufferOptions(opts, requestedModel, normHome);
                 String runtimeSig = desiredSignature;
-                long idleMs = configuredAutoIdleMs();
+                long idleMs = configuredAutoIdleMs(normHome, requestedModel);
                 if (idleMs > 0) {
                     opts.put("idleShutdownMs", idleMs);
                 }
@@ -799,7 +839,8 @@ public final class LocalModelManagerService {
                     out.put("message", "No running local model server found for '" + cleanModel + "'.");
                     return out;
                 }
-                stopProcessHandle(target.pid());
+                LocalServingRuntimePool.evictResidentRuntimes();
+                unloadAndStopServer(target);
                 servers.removeIf(s -> modelMatches(s, cleanModel));
                 saveServers(normHome, servers);
                 ObjectNode out = MAPPER.createObjectNode();
@@ -814,6 +855,37 @@ public final class LocalModelManagerService {
             throw e;
         } catch (Exception e) {
             throw new IOException("Failed to stop local model server: " + e.getMessage(), e);
+        }
+    }
+
+    /** Stops every running local model server recorded in {@code servers.json} and evicts in-JVM pooled runtimes. */
+    public static ObjectNode stopAllServers(Path kompileHome) throws IOException {
+        LocalServingRuntimePool.evictResidentRuntimes();
+        Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
+        try {
+            return withServersLock(normHome, () -> {
+                List<RunningServer> servers = new ArrayList<>(loadAndPruneServers(normHome));
+                ArrayNode stoppedModels = MAPPER.createArrayNode();
+                for (RunningServer srv : servers) {
+                    unloadAndStopServer(srv);
+                    stoppedModels.add(srv.modelId());
+                }
+                if (!servers.isEmpty()) {
+                    saveServers(normHome, List.of());
+                }
+                ObjectNode out = MAPPER.createObjectNode();
+                out.put("ok", true);
+                out.put("stoppedCount", servers.size());
+                out.set("stoppedModels", stoppedModels);
+                out.put("message", servers.isEmpty()
+                        ? "No running local model servers to unload."
+                        : "Unloaded " + servers.size() + " local model server(s).");
+                return out;
+            });
+        } catch (IOException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException("Failed to unload local model servers: " + e.getMessage(), e);
         }
     }
 
@@ -843,6 +915,18 @@ public final class LocalModelManagerService {
                                             Path installRoot,
                                             String modelId,
                                             int timeoutSeconds) throws Exception {
+        return restartServers(kompileHome, installRoot, modelId, timeoutSeconds, null);
+    }
+
+    /**
+     * Restarts one running local model server (or all running servers when {@code modelId} is blank),
+     * forwarding live startup progress events to {@code progress} when supplied.
+     */
+    public static ObjectNode restartServers(Path kompileHome,
+                                            Path installRoot,
+                                            String modelId,
+                                            int timeoutSeconds,
+                                            java.util.function.Consumer<KompileLocalServingBootstrap.StartupProgress> progress) throws Exception {
         Path normHome = SafePaths.resolveTrustedPrefix(kompileHome);
         Path normInstall = SafePaths.resolveTrustedPrefix(installRoot);
         String target = modelId == null ? "" : modelId.trim();
@@ -865,12 +949,17 @@ public final class LocalModelManagerService {
             return out;
         }
         for (RunningServer srv : toRestart) {
+            emitStartProgress(progress, "evicting",
+                    "Stopping running server for " + srv.modelId() + "...",
+                    srv.modelId(),
+                    "Applying updated logging and runtime settings",
+                    0L);
             stopServer(normHome, srv.modelId());
             boolean viaStaging = "staging".equalsIgnoreCase(srv.mode());
             Integer port = srv.port() > 0 ? srv.port() : null;
             ObjectNode started = startServer(
                     normHome, normInstall, srv.modelId(), srv.host(), port, viaStaging,
-                    Math.max(30, timeoutSeconds), null, null, null);
+                    Math.max(30, timeoutSeconds), null, null, null, progress);
             restartedNode.add(started.path("server"));
         }
         out.put("restartedCount", restartedNode.size());
@@ -878,6 +967,24 @@ public final class LocalModelManagerService {
                 ? "Restarted local model server '" + toRestart.get(0).modelId() + "' with current logging & runtime settings."
                 : "Restarted " + restartedNode.size() + " local model server(s) with current logging & runtime settings.");
         return out;
+    }
+
+    private static void emitStartProgress(
+            java.util.function.Consumer<KompileLocalServingBootstrap.StartupProgress> progress,
+            String phase,
+            String message,
+            String modelId,
+            String detail,
+            long elapsedMs) {
+        if (progress == null) {
+            return;
+        }
+        try {
+            progress.accept(new KompileLocalServingBootstrap.StartupProgress(
+                    phase, message, modelId, detail, Math.max(0L, elapsedMs)));
+        } catch (RuntimeException ignored) {
+            // Best-effort progress reporting.
+        }
     }
 
     /** Deletes a cached HuggingFace model directory from the pipeline cache roots. */
@@ -998,7 +1105,7 @@ public final class LocalModelManagerService {
                 List<RunningServer> stopped = new ArrayList<>();
                 for (RunningServer srv : servers) {
                     if (MODE_AUTO_SERVING.equals(srv.mode())) {
-                        stopProcessHandle(srv.pid());
+                        unloadAndStopServer(srv);
                         stopped.add(srv);
                     }
                 }
@@ -1031,7 +1138,7 @@ public final class LocalModelManagerService {
                 List<RunningServer> stopped = new ArrayList<>();
                 for (RunningServer srv : servers) {
                     if (target.isEmpty() || modelMatches(srv, target)) {
-                        stopProcessHandle(srv.pid());
+                        unloadAndStopServer(srv);
                         stopped.add(srv);
                     }
                 }
@@ -1345,6 +1452,17 @@ public final class LocalModelManagerService {
                     if (live.availableMemoryBytes() > 0) {
                         target.put("availableMemoryBytes", live.availableMemoryBytes());
                     }
+                    target.put("continuousBatching", live.continuousBatching());
+                    target.put("maxStreams", live.maxStreams());
+                    target.put("activeStreams", live.activeStreams());
+                    target.put("queuedStreams", live.queuedStreams());
+                    target.put("inFlightRequests", live.inFlightRequests());
+                    if (live.idleShutdownMs() >= 0) {
+                        target.put("idleShutdownMs", live.idleShutdownMs());
+                        if (live.idleShutdownMs() > 0 && live.idleRemainingMs() >= 0) {
+                            target.put("idleRemainingMs", live.idleRemainingMs());
+                        }
+                    }
                 });
     }
 
@@ -1353,17 +1471,8 @@ public final class LocalModelManagerService {
         return appendArtifactStamp(sizing, runtimeArtifactStamp(kompileHome));
     }
 
-    private static String signatureFromOptions(Map<String, Object> opts, Path kompileHome) {
-        Object p = opts.get("maxPrefillLength");
-        Object k = opts.get("maxKvCacheLength");
-        Object c = opts.get("prefillChunkSize");
-        Object a = opts.get("autoSizeRuntimeEnvelope");
-        boolean auto = !(a instanceof Boolean b) || b;
-        String sizing = "p=" + (p == null ? "auto" : p)
-                + ",k=" + (k == null ? "auto" : k)
-                + ",c=" + (c == null ? "auto" : c)
-                + ",auto=" + auto
-                + ";" + LocalModelDiagnosticsConfig.load(kompileHome).signature();
+    private static String signatureFromOptions(Map<String, Object> opts, Path kompileHome, String modelId) {
+        String sizing = LocalServingRuntimePool.runtimeSizingSignature(opts, kompileHome, modelId);
         return appendArtifactStamp(sizing, runtimeArtifactStamp(kompileHome));
     }
 
@@ -1433,6 +1542,35 @@ public final class LocalModelManagerService {
         return Objects.equals(srv.runtimeSignature(), desiredSignature);
     }
 
+    private static void unloadAndStopServer(RunningServer srv) {
+        if (srv == null) {
+            return;
+        }
+        String base = srv.baseUrl();
+        if (base != null && !base.isBlank()) {
+            String trimmed = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
+            // Best-effort cancel + graceful unload before terminating the process so active
+            // generations abort cleanly, native/CUDA buffers release, and staging-mode models
+            // (which have pid <= 0) actually unload from GPU VRAM instead of leaking.
+            postBestEffort(trimmed + "/api/llm/cancel", Duration.ofMillis(1000));
+            postBestEffort(trimmed + "/api/llm/unload", Duration.ofMillis(2000));
+        }
+        stopProcessHandle(srv.pid());
+    }
+
+    private static void postBestEffort(String url, Duration timeout) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                    .header("Content-Type", "application/json")
+                    .timeout(timeout)
+                    .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                    .build();
+            HTTP.send(req, HttpResponse.BodyHandlers.discarding());
+        } catch (Exception ignored) {
+            // Best-effort — subprocess may already be exiting or unreachable.
+        }
+    }
+
     private static void stopProcessHandle(long pid) {
         if (pid <= 0) {
             return;
@@ -1445,6 +1583,11 @@ public final class LocalModelManagerService {
             } catch (Exception ignored) {
                 if (ph.get().isAlive()) {
                     ph.get().destroyForcibly();
+                    try {
+                        ph.get().onExit().get(3, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (Exception ignoredAfterForce) {
+                        // Process exit wait timed out after SIGKILL.
+                    }
                 }
             }
         }
@@ -1491,10 +1634,25 @@ public final class LocalModelManagerService {
         if (requestedPrefixCache == null || srv == null || srv.prefixCacheEnabled() == null) {
             return true;
         }
+        // A running server with prefix caching enabled safely serves both prefix-cached and
+        // non-prefix-cached callers without spawning a duplicate model instance on the GPU.
+        if (Boolean.TRUE.equals(srv.prefixCacheEnabled())) {
+            return true;
+        }
         return Objects.equals(srv.prefixCacheEnabled(), requestedPrefixCache);
     }
 
     static long configuredAutoIdleMs() {
+        return configuredAutoIdleMs(null, null);
+    }
+
+    static long configuredAutoIdleMs(Path kompileHome, String modelId) {
+        if (kompileHome != null) {
+            Integer configuredMinutes = LocalModelRuntimeConfig.resolveForModel(kompileHome, modelId).idleUnloadMinutes();
+            if (configuredMinutes != null) {
+                return configuredMinutes <= 0 ? 0L : configuredMinutes * 60_000L;
+            }
+        }
         String raw = System.getProperty(AUTO_IDLE_MS_PROPERTY);
         if (raw == null || raw.isBlank()) {
             raw = System.getProperty("kompile.serving.subprocess.idle-shutdown-ms");
@@ -1510,16 +1668,85 @@ public final class LocalModelManagerService {
         }
     }
 
-    private static int configuredMaxAutoServers() {
-        String raw = System.getProperty(MAX_AUTO_SERVERS_PROPERTY);
+    static long configuredManualIdleMs(Path kompileHome, String modelId) {
+        if (kompileHome == null) {
+            return 0L;
+        }
+        Integer configuredMinutes = LocalModelRuntimeConfig.resolveForModel(kompileHome, modelId).idleUnloadMinutes();
+        if (configuredMinutes == null || configuredMinutes <= 0) {
+            return 0L;
+        }
+        return configuredMinutes * 60_000L;
+    }
+
+    static int configuredMaxResidentServers(Path kompileHome) {
+        if (kompileHome != null) {
+            Integer configured = LocalModelRuntimeConfig.load(kompileHome).defaults().maxResidentServers();
+            if (configured != null && configured > 0) {
+                return configured;
+            }
+        }
+        String raw = System.getProperty(MAX_RESIDENT_SERVERS_PROPERTY);
         if (raw == null || raw.isBlank()) {
-            return DEFAULT_MAX_AUTO_SERVERS;
+            raw = System.getProperty(MAX_AUTO_SERVERS_PROPERTY);
+        }
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_MAX_RESIDENT_SERVERS;
         }
         try {
             int parsed = Integer.parseInt(raw.trim());
             return Math.max(1, parsed);
         } catch (NumberFormatException ignored) {
-            return DEFAULT_MAX_AUTO_SERVERS;
+            return DEFAULT_MAX_RESIDENT_SERVERS;
+        }
+    }
+
+    private static void evictExcessResidentServers(
+            Path normHome,
+            List<RunningServer> servers,
+            String requestedModel,
+            java.util.function.Consumer<KompileLocalServingBootstrap.StartupProgress> progress) throws IOException {
+        int maxResident = configuredMaxResidentServers(normHome);
+        List<RunningServer> candidates = new ArrayList<>();
+        // Prefer evicting auto-managed servers before explicitly started ones when capacity > 1.
+        for (RunningServer s : servers) {
+            if (MODE_AUTO_SERVING.equals(s.mode()) && !modelMatches(s, requestedModel)) {
+                candidates.add(s);
+            }
+        }
+        for (RunningServer s : servers) {
+            if (MODE_LOCAL_SERVING.equals(s.mode()) && !modelMatches(s, requestedModel)) {
+                candidates.add(s);
+            }
+        }
+        int totalResident = (int) servers.stream()
+                .filter(s -> (MODE_AUTO_SERVING.equals(s.mode()) || MODE_LOCAL_SERVING.equals(s.mode()))
+                        && !modelMatches(s, requestedModel))
+                .count();
+        int toEvict = Math.max(0, totalResident - Math.max(1, maxResident) + 1);
+        if (toEvict <= 0) {
+            return;
+        }
+        Set<RunningServer> evicted = new LinkedHashSet<>();
+        for (int i = 0; i < toEvict && i < candidates.size(); i++) {
+            RunningServer victim = candidates.get(i);
+            if (progress != null) {
+                try {
+                    progress.accept(new KompileLocalServingBootstrap.StartupProgress(
+                            "evicting",
+                            "Unloading " + victim.modelId() + " to free memory...",
+                            requestedModel,
+                            "Switching local model to " + requestedModel,
+                            0L));
+                } catch (RuntimeException ignored) {
+                }
+            }
+            unloadAndStopServer(victim);
+            evicted.add(victim);
+        }
+        if (!evicted.isEmpty()) {
+            servers.removeAll(evicted);
+            saveServers(normHome, servers);
         }
     }
 

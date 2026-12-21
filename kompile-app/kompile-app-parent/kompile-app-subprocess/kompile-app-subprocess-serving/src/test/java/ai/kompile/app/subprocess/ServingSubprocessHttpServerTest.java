@@ -286,6 +286,72 @@ class ServingSubprocessHttpServerTest {
         assertTrue(resp.body().contains("kompile_llm_kv_pool_utilization{model=\"m1\"} 0.2500"), resp.body());
     }
 
+    @Test
+    void controlEndpointsStayResponsiveWhenInferencePoolIsSaturatedAndOverflowReturns429() throws Exception {
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        RecordingApi api = new RecordingApi() {
+            @Override
+            public ResponseEntity<Map<String, Object>> generate(Map<String, Object> request) {
+                entered.countDown();
+                try {
+                    release.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return ResponseEntity.ok(Map.of("ok", true));
+            }
+        };
+        server = ServingSubprocessHttpServer.start(
+                "127.0.0.1", 0, objectMapper, api, 1024 * 1024, 65536, 1, 1);
+
+        java.util.concurrent.ExecutorService callers = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            var first = callers.submit(() -> request("POST", "/api/llm/generate", "{\"prompt\":\"one\"}"));
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                    "first inference request should occupy the single inference worker");
+
+            // Fill the single queue slot and overflow it using async futures so the test thread never blocks.
+            var second = callers.submit(() -> request("POST", "/api/llm/generate", "{\"prompt\":\"two\"}"));
+            var third = callers.submit(() -> request("POST", "/api/llm/generate", "{\"prompt\":\"three\"}"));
+
+            // One of second/third takes the 1 queue slot and the other must immediately receive HTTP 429.
+            HttpResponse<String> overflow = null;
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline && overflow == null) {
+                if (second.isDone()) {
+                    overflow = second.get();
+                } else if (third.isDone()) {
+                    overflow = third.get();
+                } else {
+                    Thread.sleep(20);
+                }
+            }
+            assertNotNull(overflow, "overflowing inference queue must return HTTP 429 immediately");
+            assertEquals(429, overflow.statusCode());
+            assertTrue(objectMapper.readTree(overflow.body()).path("error").asText().contains("queue full"));
+
+            // Control-plane probes (/health and /api/llm/status) must stay responsive while inference is saturated!
+            HttpResponse<String> health = request("GET", "/health", null, null);
+            assertEquals(200, health.statusCode());
+            assertEquals("ok", objectMapper.readTree(health.body()).path("status").asText());
+
+            HttpResponse<String> status = request("GET", "/api/llm/status", null, null);
+            assertEquals(200, status.statusCode());
+            assertEquals("direct", objectMapper.readTree(status.body()).path("mode").asText());
+
+            release.countDown();
+            assertEquals(200, first.get(5, java.util.concurrent.TimeUnit.SECONDS).statusCode());
+            int s2 = second.get(5, java.util.concurrent.TimeUnit.SECONDS).statusCode();
+            int s3 = third.get(5, java.util.concurrent.TimeUnit.SECONDS).statusCode();
+            assertTrue((s2 == 200 && s3 == 429) || (s2 == 429 && s3 == 200),
+                    "expected one queued 200 and one rejected 429, got " + s2 + " and " + s3);
+        } finally {
+            release.countDown();
+            callers.shutdownNow();
+        }
+    }
+
     private void start(
             ServingSubprocessHttpServer.Api api,
             long maxRequestBytes,

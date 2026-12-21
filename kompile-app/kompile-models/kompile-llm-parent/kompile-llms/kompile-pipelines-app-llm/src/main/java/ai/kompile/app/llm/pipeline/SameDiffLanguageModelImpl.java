@@ -1151,14 +1151,21 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     }
 
     public void unloadModel() {
+        // Cancel any in-flight decode / continuous-batch streams first so unloading does not
+        // block behind a long or stalled generation on the model execution lane.
+        try {
+            cancelActiveGeneration();
+        } catch (RuntimeException ignored) {
+            // Best-effort abort before acquiring the model lane.
+        }
         executeModelOperation(() -> {
             synchronized (loadLock) {
-            LoadedModel current = this.loaded;
-            this.loaded = null;
-            if (current != null) {
-                closeBackendQuietly(current.backend, "model '" + current.modelId + "'");
-                logger.info("Unloaded model '{}'", current.modelId);
-            }
+                LoadedModel current = this.loaded;
+                this.loaded = null;
+                if (current != null) {
+                    closeBackendQuietly(current.backend, "model '" + current.modelId + "'");
+                    logger.info("Unloaded model '{}'", current.modelId);
+                }
                 this.modelExecutionDevice = null;
             }
             return null;
@@ -1943,7 +1950,9 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                 boolean failClosedMemoryAdmission = booleanOpt(
                         opts, "failClosedMemoryAdmission", false);
                 int decodePipelineDepth = Math.max(1, intOpt(opts, "decodePipelineDepth", 1));
-                int maxStreams = Math.max(1, intOpt(opts, "maxStreams", 1));
+                boolean explicitMaxStreams = opts != null && opts.get("maxStreams") != null;
+                int defaultAutoMaxStreams = Math.max(1, Integer.getInteger("kompile.local.serving.maxStreams", 4));
+                int maxStreams = Math.max(1, intOpt(opts, "maxStreams", defaultAutoMaxStreams));
                 int pagedKvBlockSize = Math.max(0, intOpt(opts, "pagedKvBlockSize", 0));
                 boolean pagedKvAttention = booleanOpt(
                         opts, "pagedKvAttention",
@@ -2113,27 +2122,37 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .build();
                     boolean enableRuntimeLoraHooks = booleanOpt(opts, "enableRuntimeLoraHooks",
                             Boolean.getBoolean("kompile.local.serving.enableRuntimeLoraHooks"));
-                    ContinuousBatchEngine batchEngine = pagedKvAttention
-                            ? ContinuousBatchDriver.tryCreatePagedEngine(
-                                    pipeline, capturedGgmlMetadata.get(), batchConfig, batchBlockSize,
-                                    enableRuntimeLoraHooks)
-                            : null;
-                    if (batchEngine == null) {
-                        batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);
-                    }
-                    if (batchEngine != null) {
-                        continuousBatchDriver = new ContinuousBatchDriver(
-                                batchEngine,
-                                tokenizer,
-                                () -> restoreModelExecutionDevice("continuous-batch-tick", false),
-                                SameDiffLanguageModelImpl::trimGpuMemoryPoolsAfterOperation,
-                                "kompile-continuous-batch-" + modelId);
-                        logger.info("Continuous batching ENABLED for '{}': maxStreams={}, maxContext={}, "
-                                        + "blockSize={}, prefillChunk={}, maxQueueDepth={}, prefixSharing={}, "
-                                        + "persistentPrefix={}, ngramSpeculation={}, decodePipelineDepth={}",
-                                modelId, maxStreams, batchContextLen, batchBlockSize, batchPrefillChunk,
-                                maxQueueDepth, batchConfig.isEnablePrefixSharing(), enablePersistentPrefixCache,
-                                enableNgramSpeculation, decodePipelineDepth);
+                    try {
+                        ContinuousBatchEngine batchEngine = pagedKvAttention
+                                ? ContinuousBatchDriver.tryCreatePagedEngine(
+                                        pipeline, capturedGgmlMetadata.get(), batchConfig, batchBlockSize,
+                                        enableRuntimeLoraHooks)
+                                : null;
+                        if (batchEngine == null) {
+                            batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);
+                        }
+                        if (batchEngine != null) {
+                            continuousBatchDriver = new ContinuousBatchDriver(
+                                    batchEngine,
+                                    tokenizer,
+                                    () -> restoreModelExecutionDevice("continuous-batch-tick", false),
+                                    SameDiffLanguageModelImpl::trimGpuMemoryPoolsAfterOperation,
+                                    "kompile-continuous-batch-" + modelId);
+                            logger.info("Continuous batching ENABLED for '{}': maxStreams={}, maxContext={}, "
+                                            + "blockSize={}, prefillChunk={}, maxQueueDepth={}, prefixSharing={}, "
+                                            + "persistentPrefix={}, ngramSpeculation={}, decodePipelineDepth={}",
+                                    modelId, maxStreams, batchContextLen, batchBlockSize, batchPrefillChunk,
+                                    maxQueueDepth, batchConfig.isEnablePrefixSharing(), enablePersistentPrefixCache,
+                                    enableNgramSpeculation, decodePipelineDepth);
+                        }
+                    } catch (RuntimeException batchInitError) {
+                        if (explicitMaxStreams) {
+                            throw batchInitError;
+                        }
+                        logger.warn("Auto-enabled continuous batching (maxStreams={}) unavailable for '{}': {} — "
+                                + "falling back to fair single-stream serving",
+                                maxStreams, modelId, batchInitError.getMessage());
+                        continuousBatchDriver = null;
                     }
                 }
                 return new GenerationPipelineBackend(

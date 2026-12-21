@@ -152,9 +152,20 @@ public class HarnessSourcesController {
             boolean viaStaging,
             Integer maxPrefillLength,
             Integer maxKvCacheLength,
-            Integer prefillChunkSize) {
+            Integer prefillChunkSize,
+            boolean restart) {
         public LocalModelStartRequest(String modelId, Integer port, boolean viaStaging) {
-            this(modelId, port, viaStaging, null, null, null);
+            this(modelId, port, viaStaging, null, null, null, false);
+        }
+
+        public LocalModelStartRequest(
+                String modelId,
+                Integer port,
+                boolean viaStaging,
+                Integer maxPrefillLength,
+                Integer maxKvCacheLength,
+                Integer prefillChunkSize) {
+            this(modelId, port, viaStaging, maxPrefillLength, maxKvCacheLength, prefillChunkSize, false);
         }
     }
 
@@ -177,7 +188,9 @@ public class HarnessSourcesController {
             String kvCacheQuantFormat,
             String activeKvQuantFormat,
             String enableAsyncDetokenization,
-            String enableRuntimeLoraHooks) {
+            String enableRuntimeLoraHooks,
+            String idleUnloadMinutes,
+            String maxResidentServers) {
         public LocalModelRuntimeConfigRequest(
                 String modelId,
                 String maxPrefillLength,
@@ -186,7 +199,35 @@ public class HarnessSourcesController {
                 boolean reset) {
             this(modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
                     null, null, null, null, null, null, null, null, null, null,
-                    null, null, null, null);
+                    null, null, null, null, null, null);
+        }
+
+        public LocalModelRuntimeConfigRequest(
+                String modelId,
+                String maxPrefillLength,
+                String maxKvCacheLength,
+                String prefillChunkSize,
+                boolean reset,
+                String maxStreams,
+                String pagedKvBlockSize,
+                String failClosedMemoryAdmission,
+                String decodePipelineDepth,
+                String pagedKvAttention,
+                String maxQueueDepth,
+                String enableNgramSpeculation,
+                String enableKvPreemption,
+                String enableKvHostSwap,
+                String enablePersistentPrefixCache,
+                String kvCacheQuantFormat,
+                String activeKvQuantFormat,
+                String enableAsyncDetokenization,
+                String enableRuntimeLoraHooks) {
+            this(modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                    maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth,
+                    pagedKvAttention, maxQueueDepth, enableNgramSpeculation, enableKvPreemption,
+                    enableKvHostSwap, enablePersistentPrefixCache, kvCacheQuantFormat,
+                    activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                    null, null);
         }
     }
 
@@ -493,6 +534,35 @@ public class HarnessSourcesController {
                 req.maxPrefillLength(), req.maxKvCacheLength(), req.prefillChunkSize()));
     }
 
+    @PostMapping("/local-models/starts")
+    public ObjectNode startLocalModelAsync(@RequestBody LocalModelStartRequest req) {
+        if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
+        return invoke(() -> service.startLocalModelAsync(
+                req.modelId(), req.port(), req.viaStaging(),
+                req.maxPrefillLength(), req.maxKvCacheLength(), req.prefillChunkSize(), req.restart()));
+    }
+
+    @GetMapping("/local-models/starts")
+    public ObjectNode listLocalModelStarts() {
+        return invoke(service::listLocalModelStarts);
+    }
+
+    @GetMapping(value = "/local-models/starts/{jobId}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamLocalModelStart(@PathVariable("jobId") String jobId) {
+        SseEmitter emitter = new SseEmitter(0L);
+        try {
+            service.streamLocalModelStart(jobId, emitter);
+        } catch (IllegalArgumentException bad) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, bad.getMessage(), bad);
+        }
+        return emitter;
+    }
+
+    @PostMapping("/local-models/starts/{jobId}/cancel")
+    public ObjectNode cancelLocalModelStart(@PathVariable("jobId") String jobId) {
+        return invoke(() -> service.cancelLocalModelStart(jobId));
+    }
+
     @GetMapping("/local-models/config")
     public ObjectNode localModelsConfig(@RequestParam(required = false) String modelId) {
         return invoke(() -> service.getLocalModelRuntimeConfig(modelId));
@@ -509,7 +579,8 @@ public class HarnessSourcesController {
                 req.maxQueueDepth(), req.enableNgramSpeculation(), req.enableKvPreemption(),
                 req.enableKvHostSwap(), req.enablePersistentPrefixCache(),
                 req.kvCacheQuantFormat(), req.activeKvQuantFormat(),
-                req.enableAsyncDetokenization(), req.enableRuntimeLoraHooks()));
+                req.enableAsyncDetokenization(), req.enableRuntimeLoraHooks(),
+                req.idleUnloadMinutes(), req.maxResidentServers()));
     }
 
     public record LocalModelAdapterLoadRequest(String modelId, String adapterId, String path) {}
@@ -550,6 +621,11 @@ public class HarnessSourcesController {
     public ObjectNode stopLocalModel(@RequestBody LocalModelActionRequest req) {
         if (req == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Request body required");
         return invoke(() -> service.stopLocalModel(req.modelId()));
+    }
+
+    @PostMapping("/local-models/stop-all")
+    public ObjectNode stopAllLocalModels() {
+        return invoke(service::stopAllLocalModels);
     }
 
     @PostMapping("/local-models/restart")

@@ -35,6 +35,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -119,6 +120,7 @@ public class HarnessSourcesWebService {
     private final Map<String, CompletableFuture<ObjectNode>> inFlightReads = new ConcurrentHashMap<>();
     private volatile long lastPeersDirSignature = Long.MIN_VALUE;
     private final Map<String, LocalModelDownloadJob> downloadJobs = new ConcurrentHashMap<>();
+    private final Map<String, LocalModelStartJob> startJobs = new ConcurrentHashMap<>();
     private final AtomicReference<Process> managedListenerProcess = new AtomicReference<>();
     private final AtomicReference<Thread> listenerShutdownHook = new AtomicReference<>();
     @Autowired(required = false) private HarnessAuthWebService authWorker;
@@ -1134,6 +1136,516 @@ public class HarnessSourcesWebService {
         return runJson(args, NO_TIMEOUT_SECONDS);
     }
 
+    /**
+     * Launches an asynchronous local model start (or restart) job streaming structured startup phases
+     * (resolving, downloading, converting to SDZ, starting server, loading weights, compiling DSP)
+     * over SSE.
+     */
+    public ObjectNode startLocalModelAsync(
+            String modelId,
+            Integer port,
+            boolean viaStaging,
+            Integer maxPrefillLength,
+            Integer maxKvCacheLength,
+            Integer prefillChunkSize,
+            boolean restart) throws IOException {
+        String cleanModel = (modelId != null && !modelId.isBlank()) ? cleanValue(modelId, "modelId") : "";
+        if (!restart && cleanModel.isEmpty()) {
+            throw new IllegalArgumentException("modelId is required");
+        }
+        String effectiveId = cleanModel.isEmpty() ? "__all__" : cleanModel;
+        pruneExpiredStartJobs();
+
+        for (LocalModelStartJob existing : startJobs.values()) {
+            if (existing.isActive() && existing.modelId.equalsIgnoreCase(effectiveId)) {
+                ObjectNode snap = existing.toSnapshot();
+                snap.put("alreadyRunning", true);
+                return snap;
+            }
+        }
+
+        List<String> args = new ArrayList<>();
+        if (restart) {
+            args.add("local-models");
+            args.add("restart");
+            if (!cleanModel.isEmpty()) {
+                args.add(cleanModel);
+            }
+        } else {
+            args.add("local-models");
+            args.add("start");
+            args.add(cleanModel);
+            if (port != null && port > 0) {
+                if (port > 65535) throw new IllegalArgumentException("port must be between 1 and 65535");
+                args.add("--port");
+                args.add(Integer.toString(port));
+            }
+            if (viaStaging) {
+                args.add("--via-staging");
+            }
+            if (maxPrefillLength != null) {
+                if (maxPrefillLength < 0) throw new IllegalArgumentException("maxPrefillLength must be >= 0");
+                args.add("--max-prefill");
+                args.add(Integer.toString(maxPrefillLength));
+            }
+            if (maxKvCacheLength != null) {
+                if (maxKvCacheLength < 0) throw new IllegalArgumentException("maxKvCacheLength must be >= 0");
+                args.add("--max-kv-cache");
+                args.add(Integer.toString(maxKvCacheLength));
+            }
+            if (prefillChunkSize != null) {
+                if (prefillChunkSize < 0) throw new IllegalArgumentException("prefillChunkSize must be >= 0");
+                args.add("--prefill-chunk");
+                args.add(Integer.toString(prefillChunkSize));
+            }
+        }
+        args.add("--progress-jsonl");
+        args.add("--json");
+
+        String jobId = "start-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        LocalModelStartJob job = new LocalModelStartJob(jobId, effectiveId, restart ? "restart" : "start", viaStaging);
+        startJobs.put(jobId, job);
+
+        Thread worker = new Thread(() -> runStreamingStartJob(job, scoped(args)),
+                "kompile-web-model-start-" + jobId);
+        worker.setDaemon(true);
+        worker.start();
+        return job.toSnapshot();
+    }
+
+    /** Lists active and recently completed/failed local model start jobs (active first, newest first). */
+    public ObjectNode listLocalModelStarts() {
+        pruneExpiredStartJobs();
+        List<LocalModelStartJob> ordered = new ArrayList<>(startJobs.values());
+        ordered.sort(Comparator
+                .comparing((LocalModelStartJob j) -> !j.isActive())
+                .thenComparing(Comparator.comparingLong((LocalModelStartJob j) -> j.startedAtMs).reversed()));
+        ObjectNode out = MAPPER.createObjectNode().put("ok", true).put("count", ordered.size());
+        ArrayNode arr = out.putArray("starts");
+        for (LocalModelStartJob job : ordered) {
+            arr.add(job.toSnapshot());
+        }
+        return out;
+    }
+
+    /** Returns the latest snapshot for a single local model start job, or null if not found. */
+    public ObjectNode getLocalModelStart(String jobId) {
+        String cleanId = cleanValue(jobId, "jobId");
+        LocalModelStartJob job = startJobs.get(cleanId);
+        return job == null ? null : job.toSnapshot();
+    }
+
+    /** Attaches an SSE stream to a local model start job, emitting current and subsequent phase updates. */
+    public void streamLocalModelStart(String jobId, SseEmitter emitter) {
+        String cleanId = cleanValue(jobId, "jobId");
+        LocalModelStartJob job = startJobs.get(cleanId);
+        if (job == null) {
+            try {
+                ObjectNode err = MAPPER.createObjectNode()
+                        .put("ok", false)
+                        .put("jobId", cleanId)
+                        .put("status", "not_found")
+                        .put("error", "Model start job not found: " + cleanId);
+                emitter.send(SseEmitter.event().name("error").data(err));
+            } catch (IOException ignored) {
+                // Client disconnected.
+            } finally {
+                emitter.complete();
+            }
+            return;
+        }
+        emitter.onCompletion(() -> job.emitters.remove(emitter));
+        emitter.onTimeout(() -> {
+            job.emitters.remove(emitter);
+            emitter.complete();
+        });
+        emitter.onError(ex -> job.emitters.remove(emitter));
+
+        job.emitters.add(emitter);
+        try {
+            emitter.send(SseEmitter.event().name(job.sseEventName()).data(job.toSnapshot()));
+            if (!job.isActive()) {
+                job.emitters.remove(emitter);
+                emitter.complete();
+            }
+        } catch (IOException ignored) {
+            job.emitters.remove(emitter);
+            emitter.complete();
+        }
+    }
+
+    /** Cancels an active local model start job and terminates its CLI subprocess tree. */
+    public ObjectNode cancelLocalModelStart(String jobId) {
+        String cleanId = cleanValue(jobId, "jobId");
+        LocalModelStartJob job = startJobs.get(cleanId);
+        if (job == null) {
+            throw new IllegalArgumentException("Model start job not found: " + cleanId);
+        }
+        if (job.isActive()) {
+            job.markCancelled();
+            Process proc = job.process.getAndSet(null);
+            if (proc != null) {
+                terminateProcessTree(proc);
+            }
+            job.broadcast();
+        }
+        return job.toSnapshot();
+    }
+
+    private void runStreamingStartJob(LocalModelStartJob job, List<String> cliArgs) {
+        Process proc = null;
+        StringBuilder stderrBuf = new StringBuilder();
+        StringBuilder rawStdoutBuf = new StringBuilder();
+        try {
+            proc = streamingLauncher.start(cliArgs);
+            job.process.set(proc);
+            if ("cancelled".equals(job.status)) {
+                terminateProcessTree(proc);
+                return;
+            }
+            Thread tErr = readStream(proc.getErrorStream(), stderrBuf);
+            boolean sawComplete = false;
+            String errorText = null;
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (rawStdoutBuf.length() < 64 * 1024) {
+                        if (!rawStdoutBuf.isEmpty()) rawStdoutBuf.append('\n');
+                        rawStdoutBuf.append(line);
+                    }
+                    String trimmed = line.trim();
+                    if (!trimmed.startsWith("{")) {
+                        continue;
+                    }
+                    try {
+                        JsonNode node = MAPPER.readTree(trimmed);
+                        if (!(node instanceof ObjectNode obj)) {
+                            continue;
+                        }
+                        String type = obj.path("type").asText("");
+                        if ("progress".equals(type)) {
+                            job.applyProgressEvent(obj);
+                            job.broadcast();
+                        } else if ("complete".equals(type)
+                                || (type.isEmpty() && obj.path("ok").asBoolean(false)
+                                        && (obj.has("server") || obj.has("restarted")))) {
+                            sawComplete = true;
+                            job.applyCompletionEvent(obj);
+                        } else if ("error".equals(type)
+                                || (type.isEmpty() && obj.has("ok") && !obj.path("ok").asBoolean(true))) {
+                            String msg = obj.path("error").asText(obj.path("message").asText(""));
+                            if (!msg.isBlank()) {
+                                errorText = msg;
+                            }
+                        }
+                    } catch (IOException ignored) {
+                        // Ignore non-JSON log noise on stdout.
+                    }
+                }
+            }
+            proc.waitFor();
+            tErr.join(2000);
+            if ("cancelled".equals(job.status)) {
+                return;
+            }
+            int exitCode = proc.exitValue();
+            if (exitCode == 0 && (sawComplete || errorText == null)) {
+                readCache.clear();
+                job.markCompleted();
+                job.broadcast();
+            } else {
+                String msg = (errorText != null && !errorText.isBlank())
+                        ? errorText
+                        : summarizeCliError(stderrBuf.toString(), rawStdoutBuf.toString(), exitCode);
+                job.markFailed(msg);
+                job.broadcast();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (proc != null) terminateProcessTree(proc);
+            if (!"cancelled".equals(job.status)) {
+                job.markFailed("Model start interrupted");
+                job.broadcast();
+            }
+        } catch (IOException | RuntimeException e) {
+            if (proc != null) terminateProcessTree(proc);
+            if (!"cancelled".equals(job.status)) {
+                job.markFailed(e.getMessage() != null ? e.getMessage() : e.toString());
+                job.broadcast();
+            }
+        } finally {
+            job.process.set(null);
+        }
+    }
+
+    private void pruneExpiredStartJobs() {
+        long cutoff = System.currentTimeMillis() - COMPLETED_DOWNLOAD_RETENTION_MS;
+        startJobs.entrySet().removeIf(entry -> {
+            LocalModelStartJob j = entry.getValue();
+            return !j.isActive() && j.completedAtMs > 0L && j.completedAtMs < cutoff;
+        });
+    }
+
+    private static final class LocalModelStartStep {
+        final String phase;
+        volatile String message;
+        volatile String detail;
+        volatile boolean completed;
+        final long startedAtMs;
+
+        LocalModelStartStep(String phase, String message, String detail, long startedAtMs) {
+            this.phase = phase;
+            this.message = message;
+            this.detail = detail;
+            this.startedAtMs = startedAtMs;
+        }
+    }
+
+    private static final class LocalModelStartJob {
+        final String jobId;
+        final String modelId;
+        final String action;
+        final boolean viaStaging;
+        final long startedAtMs;
+        volatile long updatedAtMs;
+        volatile long completedAtMs = 0L;
+        volatile String status = "queued";
+        volatile String phase = "resolving";
+        volatile String message;
+        volatile String detail = "";
+        volatile long phaseElapsedMs = 0L;
+        volatile long bytesProcessed = -1L;
+        volatile long totalBytes = -1L;
+        volatile double percent = -1.0;
+        volatile int fileIndex = 0;
+        volatile int totalFiles = 0;
+        volatile ObjectNode server;
+        volatile String error = "";
+        final List<LocalModelStartStep> steps = new ArrayList<>();
+        final AtomicReference<Process> process = new AtomicReference<>();
+        final CopyOnWriteArrayList<SseEmitter> emitters = new CopyOnWriteArrayList<>();
+
+        LocalModelStartJob(String jobId, String modelId, String action, boolean viaStaging) {
+            this.jobId = jobId;
+            this.modelId = modelId;
+            this.action = action;
+            this.viaStaging = viaStaging;
+            this.startedAtMs = System.currentTimeMillis();
+            this.updatedAtMs = this.startedAtMs;
+            this.message = "restart".equals(action)
+                    ? "Restarting " + ("__all__".equals(modelId) ? "local model server(s)" : modelId) + "..."
+                    : "Starting " + modelId + "...";
+        }
+
+        boolean isActive() {
+            String s = this.status;
+            return !"completed".equals(s) && !"failed".equals(s) && !"cancelled".equals(s);
+        }
+
+        String sseEventName() {
+            return switch (this.status) {
+                case "completed" -> "complete";
+                case "failed" -> "error";
+                case "cancelled" -> "cancelled";
+                default -> "progress";
+            };
+        }
+
+        synchronized void applyProgressEvent(ObjectNode obj) {
+            if (!isActive()) return;
+            long now = System.currentTimeMillis();
+            this.updatedAtMs = now;
+            String incomingPhase = obj.path("phase").asText("").trim();
+            if (!incomingPhase.isEmpty()) {
+                this.phase = incomingPhase;
+                if (!"ready".equalsIgnoreCase(incomingPhase)) {
+                    this.status = incomingPhase;
+                }
+            }
+            String incomingMessage = obj.path("message").asText("");
+            if (!incomingMessage.isBlank()) {
+                this.message = incomingMessage;
+            }
+            if (obj.has("detail")) {
+                this.detail = obj.path("detail").asText("");
+            }
+            if (obj.hasNonNull("elapsedMs")) {
+                this.phaseElapsedMs = Math.max(0L, obj.path("elapsedMs").asLong(this.phaseElapsedMs));
+            }
+            if (obj.hasNonNull("bytesProcessed") || obj.hasNonNull("bytesDownloaded")) {
+                long bytes = obj.hasNonNull("bytesProcessed")
+                        ? obj.path("bytesProcessed").asLong(-1L)
+                        : obj.path("bytesDownloaded").asLong(-1L);
+                this.bytesProcessed = bytes;
+            } else {
+                this.bytesProcessed = -1L;
+            }
+            if (obj.hasNonNull("totalBytes")) {
+                this.totalBytes = obj.path("totalBytes").asLong(-1L);
+            } else {
+                this.totalBytes = -1L;
+            }
+            if (obj.hasNonNull("percent")) {
+                double pct = obj.path("percent").asDouble(-1.0);
+                this.percent = (pct >= 0.0 && pct <= 100.0) ? pct : -1.0;
+            } else if (this.totalBytes > 0L && this.bytesProcessed >= 0L && this.bytesProcessed <= this.totalBytes) {
+                this.percent = Math.round(((this.bytesProcessed * 100.0) / this.totalBytes) * 10.0) / 10.0;
+            } else {
+                this.percent = -1.0;
+            }
+            this.fileIndex = obj.path("fileIndex").asInt(0);
+            this.totalFiles = obj.path("totalFiles").asInt(0);
+
+            recordStep(this.phase, this.message, this.detail, now);
+        }
+
+        private void recordStep(String stepPhase, String stepMessage, String stepDetail, long now) {
+            if (stepPhase == null || stepPhase.isBlank()) return;
+            if (!steps.isEmpty()) {
+                LocalModelStartStep last = steps.get(steps.size() - 1);
+                if (last.phase.equalsIgnoreCase(stepPhase)) {
+                    if (stepMessage != null && !stepMessage.isBlank()) last.message = stepMessage;
+                    if (stepDetail != null) last.detail = stepDetail;
+                    if ("ready".equalsIgnoreCase(stepPhase)) last.completed = true;
+                    return;
+                }
+                last.completed = true;
+            }
+            LocalModelStartStep next = new LocalModelStartStep(stepPhase, stepMessage, stepDetail, now);
+            if ("ready".equalsIgnoreCase(stepPhase)) {
+                next.completed = true;
+            }
+            steps.add(next);
+        }
+
+        synchronized void applyCompletionEvent(ObjectNode obj) {
+            this.updatedAtMs = System.currentTimeMillis();
+            if (obj.has("server") && obj.get("server").isObject()) {
+                this.server = (ObjectNode) obj.get("server").deepCopy();
+            }
+            String msg = obj.path("message").asText("");
+            if (!msg.isBlank()) {
+                this.message = msg;
+            }
+        }
+
+        synchronized void markCompleted() {
+            long now = System.currentTimeMillis();
+            this.updatedAtMs = now;
+            this.completedAtMs = now;
+            this.status = "completed";
+            this.phase = "ready";
+            this.percent = 100.0;
+            for (LocalModelStartStep s : steps) {
+                s.completed = true;
+            }
+            if (this.message == null || this.message.isBlank()) {
+                this.message = "Started local model " + modelId;
+            }
+        }
+
+        synchronized void markFailed(String errMsg) {
+            long now = System.currentTimeMillis();
+            this.updatedAtMs = now;
+            this.completedAtMs = now;
+            this.status = "failed";
+            this.error = (errMsg != null && !errMsg.isBlank()) ? errMsg : "Model start failed";
+            this.message = this.error;
+        }
+
+        synchronized void markCancelled() {
+            long now = System.currentTimeMillis();
+            this.updatedAtMs = now;
+            this.completedAtMs = now;
+            this.status = "cancelled";
+            this.message = "Model start cancelled";
+        }
+
+        synchronized ObjectNode toSnapshot() {
+            ObjectNode out = MAPPER.createObjectNode();
+            out.put("ok", !"failed".equals(status));
+            out.put("jobId", jobId);
+            out.put("modelId", modelId);
+            out.put("action", action);
+            out.put("viaStaging", viaStaging);
+            out.put("status", status);
+            out.put("phase", phase);
+            out.put("active", isActive());
+            out.put("message", message != null ? message : "");
+            if (detail != null && !detail.isBlank()) {
+                out.put("detail", detail);
+            }
+            long totalElapsed = isActive()
+                    ? Math.max(0L, System.currentTimeMillis() - startedAtMs)
+                    : Math.max(0L, (completedAtMs > 0L ? completedAtMs : updatedAtMs) - startedAtMs);
+            out.put("elapsedMs", totalElapsed);
+            if (phaseElapsedMs > 0L) {
+                out.put("phaseElapsedMs", phaseElapsedMs);
+            }
+            if (bytesProcessed >= 0L) {
+                out.put("bytesProcessed", bytesProcessed);
+            }
+            if (totalBytes > 0L) {
+                out.put("totalBytes", totalBytes);
+            }
+            if (percent >= 0.0) {
+                out.put("percent", percent);
+            }
+            if (fileIndex > 0) {
+                out.put("fileIndex", fileIndex);
+            }
+            if (totalFiles > 0) {
+                out.put("totalFiles", totalFiles);
+            }
+            ArrayNode stepsArr = out.putArray("steps");
+            for (LocalModelStartStep s : steps) {
+                ObjectNode sn = stepsArr.addObject();
+                sn.put("phase", s.phase);
+                sn.put("message", s.message != null ? s.message : "");
+                if (s.detail != null && !s.detail.isBlank()) {
+                    sn.put("detail", s.detail);
+                }
+                sn.put("completed", s.completed);
+                sn.put("startedAtMs", s.startedAtMs);
+            }
+            if (server != null) {
+                out.set("server", server.deepCopy());
+            }
+            if (error != null && !error.isBlank()) {
+                out.put("error", error);
+            }
+            out.put("startedAt", Instant.ofEpochMilli(startedAtMs).toString());
+            out.put("updatedAt", Instant.ofEpochMilli(updatedAtMs).toString());
+            if (completedAtMs > 0L) {
+                out.put("completedAt", Instant.ofEpochMilli(completedAtMs).toString());
+            }
+            return out;
+        }
+
+        void broadcast() {
+            ObjectNode snap = toSnapshot();
+            String eventName = sseEventName();
+            boolean terminal = !isActive();
+            for (SseEmitter emitter : emitters) {
+                try {
+                    emitter.send(SseEmitter.event().name(eventName).data(snap));
+                    if (terminal) {
+                        emitters.remove(emitter);
+                        emitter.complete();
+                    }
+                } catch (IOException | IllegalStateException ignored) {
+                    emitters.remove(emitter);
+                    try {
+                        emitter.complete();
+                    } catch (RuntimeException ignore2) {
+                        // Already completed.
+                    }
+                }
+            }
+        }
+    }
+
     public ObjectNode getLocalModelRuntimeConfig(String modelId) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "config"));
         if (modelId != null && !modelId.isBlank()) {
@@ -1214,6 +1726,37 @@ public class HarnessSourcesWebService {
             String activeKvQuantFormat,
             String enableAsyncDetokenization,
             String enableRuntimeLoraHooks) throws IOException {
+        return updateLocalModelRuntimeConfig(
+                modelId, maxPrefillLength, maxKvCacheLength, prefillChunkSize, reset,
+                maxStreams, pagedKvBlockSize, failClosedMemoryAdmission, decodePipelineDepth,
+                pagedKvAttention, maxQueueDepth, enableNgramSpeculation, enableKvPreemption,
+                enableKvHostSwap, enablePersistentPrefixCache, kvCacheQuantFormat,
+                activeKvQuantFormat, enableAsyncDetokenization, enableRuntimeLoraHooks,
+                null, null);
+    }
+
+    public ObjectNode updateLocalModelRuntimeConfig(
+            String modelId,
+            String maxPrefillLength,
+            String maxKvCacheLength,
+            String prefillChunkSize,
+            boolean reset,
+            String maxStreams,
+            String pagedKvBlockSize,
+            String failClosedMemoryAdmission,
+            String decodePipelineDepth,
+            String pagedKvAttention,
+            String maxQueueDepth,
+            String enableNgramSpeculation,
+            String enableKvPreemption,
+            String enableKvHostSwap,
+            String enablePersistentPrefixCache,
+            String kvCacheQuantFormat,
+            String activeKvQuantFormat,
+            String enableAsyncDetokenization,
+            String enableRuntimeLoraHooks,
+            String idleUnloadMinutes,
+            String maxResidentServers) throws IOException {
         List<String> args = new ArrayList<>(List.of("local-models", "config"));
         if (modelId != null && !modelId.isBlank()) {
             args.add(cleanValue(modelId, "modelId"));
@@ -1288,6 +1831,14 @@ public class HarnessSourcesWebService {
             if (enableRuntimeLoraHooks != null && !enableRuntimeLoraHooks.isBlank()) {
                 args.add("--runtime-lora-hooks");
                 args.add(cleanBooleanOrAuto(enableRuntimeLoraHooks, "enableRuntimeLoraHooks"));
+            }
+            if (idleUnloadMinutes != null && !idleUnloadMinutes.isBlank()) {
+                args.add("--idle-unload-minutes");
+                args.add(cleanTokenLimit(idleUnloadMinutes, "idleUnloadMinutes"));
+            }
+            if (maxResidentServers != null && !maxResidentServers.isBlank()) {
+                args.add("--max-resident-servers");
+                args.add(cleanPositiveOrAuto(maxResidentServers, "maxResidentServers"));
             }
         }
         args.add("--json");
@@ -1450,6 +2001,10 @@ public class HarnessSourcesWebService {
     public ObjectNode stopLocalModel(String modelId) throws IOException {
         String cleanModel = cleanValue(modelId, "modelId");
         return runJson(List.of("local-models", "stop", cleanModel, "--json"));
+    }
+
+    public ObjectNode stopAllLocalModels() throws IOException {
+        return runJson(List.of("local-models", "stop", "--all", "--json"));
     }
 
     public ObjectNode restartLocalModels(String modelId) throws IOException {
@@ -1737,6 +2292,16 @@ public class HarnessSourcesWebService {
                 Process dlProc = job.process.getAndSet(null);
                 if (dlProc != null) {
                     terminateProcessTree(dlProc);
+                }
+                job.broadcast();
+            }
+        }
+        for (LocalModelStartJob job : startJobs.values()) {
+            if (job.isActive()) {
+                job.markCancelled();
+                Process startProc = job.process.getAndSet(null);
+                if (startProc != null) {
+                    terminateProcessTree(startProc);
                 }
                 job.broadcast();
             }

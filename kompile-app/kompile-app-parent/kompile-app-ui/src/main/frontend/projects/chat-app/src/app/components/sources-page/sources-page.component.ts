@@ -7,7 +7,7 @@
 import { CommonModule } from '@angular/common';
 import { Component, ElementRef, NgZone, OnDestroy, OnInit, Optional, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, ParamMap } from '@angular/router';
+import { ActivatedRoute, ParamMap, Router } from '@angular/router';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCardModule } from '@angular/material/card';
 import { MatCheckboxModule } from '@angular/material/checkbox';
@@ -42,6 +42,8 @@ import {
   LocalModelDiagnosticsLogRef,
   LocalModelDiagnosticsResponse,
   LocalModelDownloadJob,
+  LocalModelStartJob,
+  LocalModelStartStep,
   LocalModelEntry,
   LocalModelsStatusResponse,
   PeerArtifactsResponse,
@@ -297,6 +299,14 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   private readonly dismissedDownloadIds = new Set<string>();
   private readonly notifiedDownloadIds = new Set<string>();
   private downloadPollHandle: ReturnType<typeof setInterval> | null = null;
+  localModelStarts: LocalModelStartJob[] = [];
+  private readonly startEventSources = new Map<string, EventSource>();
+  private readonly dismissedStartIds = new Set<string>();
+  private readonly notifiedStartIds = new Set<string>();
+  private readonly startJobAnchorMs = new Map<string, number>();
+  private startPollHandle: ReturnType<typeof setInterval> | null = null;
+  private startElapsedTickHandle: ReturnType<typeof setInterval> | null = null;
+  startElapsedNowMs = Date.now();
   peerModelsResponse: PeerModelsResponse | null = null;
   peerModelsLoading = false;
 
@@ -331,7 +341,8 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     private readonly snackBar: MatSnackBar,
     @Optional() private readonly dialog?: MatDialog,
     @Optional() private readonly route?: ActivatedRoute,
-    @Optional() private readonly ngZone?: NgZone
+    @Optional() private readonly ngZone?: NgZone,
+    @Optional() private readonly router?: Router
   ) {}
 
   browseDirectoryFor(target: 'sourceRef' | 'blobLocalPath'): void {
@@ -418,6 +429,7 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.stopPolling();
     this.closeAllDownloadStreams();
+    this.closeAllStartStreams();
     if (this.routeSub) {
       this.routeSub.unsubscribe();
       this.routeSub = null;
@@ -458,31 +470,23 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
         this.refreshSourceCatalog();
       }
     }
+    if ((tab === 'local-models' || tab === 'models' || openDiagnostics) && this.router) {
+      void this.router.navigate(['/models'], {
+        queryParams: openDiagnostics ? { section: 'diagnostics' } : undefined,
+        replaceUrl: true
+      });
+      return;
+    }
+
     let targetTab: number | null = null;
     if (tab === 'sources' || tab === '0') targetTab = 0;
     else if (tab === 'browse' || tab === '1') targetTab = 1;
     else if (tab === 'search' || tab === '2') targetTab = 2;
     else if (tab === 'peers' || tab === '3') targetTab = 3;
-    else if (tab === 'local-models' || tab === 'models' || tab === '4' || openDiagnostics) targetTab = 4;
+    else if (tab === 'peer-models' || tab === 'local-models' || tab === 'models' || tab === '4' || openDiagnostics) targetTab = 4;
 
-    if (openDiagnostics) {
-      this.localDiagDetailsOpen = true;
-    }
     if (targetTab !== null && targetTab !== this.activeTab) {
       this.onTabChange(targetTab);
-    } else if (openDiagnostics && this.activeTab === 4 && !this.localModelsStatus) {
-      this.onTabChange(4);
-    }
-    if (openDiagnostics) {
-      setTimeout(() => {
-        const el = this.localDiagDetailsRef?.nativeElement;
-        if (el) {
-          el.open = true;
-          if (typeof el.scrollIntoView === 'function') {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }
-        }
-      }, 0);
     }
   }
 
@@ -497,7 +501,6 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     } else if (index === 3) {
       this.probeAllPeers(true);
     } else if (index === 4) {
-      this.refreshLocalModels(false);
       this.refreshPeerModels(true);
     }
   }
@@ -1352,6 +1355,27 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
       });
     this.refreshLocalDiagnostics(true);
     this.refreshLocalModelDownloads(true);
+    this.refreshLocalModelStarts(true);
+  }
+
+  refreshLocalModelStarts(silent = true): void {
+    if (typeof this.api.listLocalModelStarts !== 'function') return;
+    this.api.listLocalModelStarts(silent).subscribe({
+      next: res => {
+        const incoming = Array.isArray(res?.starts) ? res.starts : [];
+        for (const job of incoming) {
+          this.applyStartEvent(job, true);
+          if (job.active) {
+            this.attachStartStream(job.jobId);
+          }
+        }
+        if (!this.localModelStarts.some(j => j.active)) {
+          this.stopStartFallbackPolling();
+          this.stopStartElapsedTicker();
+        }
+      },
+      error: () => { /* Async start-status endpoint optional on older servers */ }
+    });
   }
 
   refreshLocalModelDownloads(silent = true): void {
@@ -1848,24 +1872,348 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
   }
 
   startLocalModel(modelId: string, viaStaging = false): void {
-    this.localModelBusyId = modelId;
+    const clean = (modelId || '').trim();
+    if (!clean) return;
+    this.localModelBusyId = clean;
     this.error = '';
-    this.api.startLocalModel(modelId, undefined, viaStaging)
-      .pipe(finalize(() => this.localModelBusyId = ''))
+    this.api.startLocalModelAsync(clean, undefined, viaStaging, false)
+      .pipe(finalize(() => {
+        if (this.localModelBusyId === clean) {
+          this.localModelBusyId = '';
+        }
+      }))
       .subscribe({
-        next: res => {
-          if (this.failIfNotOk(res, `Could not start model '${modelId}'.`)) {
+        next: job => {
+          if (!job || job.ok === false) {
+            this.error = job?.error || job?.message || `Could not start model '${clean}'.`;
             this.refreshLocalModels(true);
             return;
           }
-          this.notify(res.message || `Started local model ${modelId}`);
-          this.refreshLocalModels(true);
+          this.dismissedStartIds.delete(job.jobId);
+          this.applyStartEvent(job, false);
+          if (job.active) {
+            this.attachStartStream(job.jobId);
+            this.ensureStartElapsedTicker();
+          }
         },
         error: err => {
-          this.error = this.errMsg(err, `Could not start model '${modelId}'.`);
+          this.error = this.errMsg(err, `Could not start model '${clean}'.`);
           this.refreshLocalModels(true);
         }
       });
+  }
+
+  cancelLocalModelStart(jobId: string): void {
+    if (!jobId) return;
+    this.api.cancelLocalModelStart(jobId).subscribe({
+      next: job => {
+        this.applyStartEvent(job, false);
+        this.notify(`Cancelled starting ${job.modelId}`);
+      },
+      error: err => this.error = this.errMsg(err, 'Failed to cancel model start.')
+    });
+  }
+
+  dismissLocalModelStart(jobId: string): void {
+    if (!jobId) return;
+    this.dismissedStartIds.add(jobId);
+    this.closeStartStream(jobId);
+    this.localModelStarts = this.localModelStarts.filter(j => j.jobId !== jobId);
+  }
+
+  startJobForModel(modelId: string): LocalModelStartJob | undefined {
+    const clean = (modelId || '').trim().toLowerCase();
+    if (!clean) return undefined;
+    return this.localModelStarts.find(
+      j => !this.dismissedStartIds.has(j.jobId)
+        && (j.modelId || '').trim().toLowerCase() === clean
+        && (j.active || j.status === 'failed' || j.status === 'cancelled')
+    );
+  }
+
+  activeStartForModel(modelId: string): LocalModelStartJob | undefined {
+    const clean = (modelId || '').trim().toLowerCase();
+    if (!clean) return undefined;
+    return this.localModelStarts.find(
+      j => j.active && (j.modelId || '').trim().toLowerCase() === clean
+    );
+  }
+
+  isModelStarting(modelId: string): boolean {
+    return !!this.activeStartForModel(modelId) || this.localModelBusyId === modelId;
+  }
+
+  get orphanLocalModelStarts(): LocalModelStartJob[] {
+    const known = new Set((this.localModels || []).map(m => (m.id || '').trim().toLowerCase()));
+    return this.localModelStarts.filter(j => {
+      if (this.dismissedStartIds.has(j.jobId)) return false;
+      if (!j.active && j.status !== 'failed' && j.status !== 'cancelled') return false;
+      const key = (j.modelId || '').trim().toLowerCase();
+      return !key || !known.has(key);
+    });
+  }
+
+  startPhaseLabel(phase?: string, status?: string): string {
+    const st = (status || '').toLowerCase();
+    if (st === 'completed') return 'Ready';
+    if (st === 'failed') return 'Failed';
+    if (st === 'cancelled') return 'Cancelled';
+    switch ((phase || st).toLowerCase()) {
+      case 'queued': return 'Queued';
+      case 'resolving': return 'Resolving';
+      case 'downloading': return 'Downloading';
+      case 'converting': return 'Converting to SDZ';
+      case 'evicting': return 'Stopping previous';
+      case 'starting_server': return 'Starting server';
+      case 'loading_model': return 'Loading from disk';
+      case 'compiling': return 'Compiling DSP';
+      case 'ready': return 'Ready';
+      default: return 'Starting';
+    }
+  }
+
+  startProgressMode(job: LocalModelStartJob): 'determinate' | 'indeterminate' {
+    if (job.status === 'completed') return 'determinate';
+    if (typeof job.percent === 'number' && Number.isFinite(job.percent) && job.percent >= 0) {
+      return 'determinate';
+    }
+    if (typeof job.bytesProcessed === 'number' && typeof job.totalBytes === 'number'
+      && job.totalBytes > 0 && job.bytesProcessed >= 0 && job.bytesProcessed <= job.totalBytes) {
+      return 'determinate';
+    }
+    return 'indeterminate';
+  }
+
+  startProgressValue(job: LocalModelStartJob): number {
+    if (job.status === 'completed') return 100;
+    if (typeof job.percent === 'number' && Number.isFinite(job.percent) && job.percent >= 0) {
+      return Math.min(100, Math.max(0, job.percent));
+    }
+    if (typeof job.bytesProcessed === 'number' && typeof job.totalBytes === 'number'
+      && job.totalBytes > 0 && job.bytesProcessed >= 0 && job.bytesProcessed <= job.totalBytes) {
+      return Math.min(100, Math.max(0, (job.bytesProcessed * 100) / job.totalBytes));
+    }
+    return 0;
+  }
+
+  startPipelineSteps(
+    job: LocalModelStartJob,
+    stagedModel?: boolean
+  ): Array<{ key: string; label: string; state: 'done' | 'active' | 'error' | 'pending' }> {
+    const seenPhases = new Set<string>(
+      (job.steps || []).map(s => (s.phase || '').toLowerCase()).filter(Boolean)
+    );
+    const currentPhase = (job.phase || job.status || 'resolving').toLowerCase();
+    seenPhases.add(currentPhase);
+
+    const ordered: Array<{ key: string; label: string }> = [
+      { key: 'resolving', label: 'Resolve' }
+    ];
+    if (seenPhases.has('downloading')) {
+      ordered.push({ key: 'downloading', label: 'Download' });
+    }
+    if (seenPhases.has('converting') || stagedModel === false) {
+      ordered.push({ key: 'converting', label: 'Convert SDZ' });
+    }
+    if (seenPhases.has('evicting') || job.action === 'restart') {
+      ordered.push({ key: 'evicting', label: 'Stop old' });
+    }
+    ordered.push({ key: 'starting_server', label: 'Start server' });
+    ordered.push({ key: 'loading_model', label: 'Load weights' });
+    if (seenPhases.has('compiling')) {
+      ordered.push({ key: 'compiling', label: 'Compile DSP' });
+    }
+    ordered.push({ key: 'ready', label: 'Ready' });
+
+    const donePhases = new Set<string>(
+      (job.steps || []).filter(s => s.completed).map(s => (s.phase || '').toLowerCase())
+    );
+    const currentIdx = ordered.findIndex(item => item.key === currentPhase);
+
+    return ordered.map((item, idx) => {
+      if (job.status === 'completed') {
+        return { ...item, state: 'done' as const };
+      }
+      if (job.status === 'failed' || job.status === 'cancelled') {
+        if (idx === currentIdx) return { ...item, state: 'error' as const };
+        if (donePhases.has(item.key) || (currentIdx >= 0 && idx < currentIdx)) {
+          return { ...item, state: 'done' as const };
+        }
+        return { ...item, state: 'pending' as const };
+      }
+      if (idx === currentIdx) return { ...item, state: 'active' as const };
+      if (donePhases.has(item.key) || (currentIdx >= 0 && idx < currentIdx)) {
+        return { ...item, state: 'done' as const };
+      }
+      return { ...item, state: 'pending' as const };
+    });
+  }
+
+  formatStartElapsed(job: LocalModelStartJob): string {
+    let elapsedMs = typeof job.elapsedMs === 'number' && Number.isFinite(job.elapsedMs) ? job.elapsedMs : 0;
+    if (job.active) {
+      const anchor = this.startJobAnchorMs.get(job.jobId);
+      if (anchor !== undefined) {
+        elapsedMs = Math.max(elapsedMs, this.startElapsedNowMs - anchor);
+      }
+    }
+    const secs = Math.floor(Math.max(0, elapsedMs) / 1000);
+    if (secs < 1) return '';
+    if (secs < 60) return `${secs}s`;
+    const mins = Math.floor(secs / 60);
+    const remSecs = secs % 60;
+    return `${mins}m ${remSecs}s`;
+  }
+
+  applyStartEvent(job: LocalModelStartJob, fromListRefresh = false): void {
+    if (!job || !job.jobId) return;
+    const prev = this.localModelStarts.find(j => j.jobId === job.jobId);
+    const wasActive = prev ? prev.active : !fromListRefresh;
+    if (job.active) {
+      const now = Date.now();
+      const elapsed = typeof job.elapsedMs === 'number' && Number.isFinite(job.elapsedMs) ? job.elapsedMs : 0;
+      const computedAnchor = now - Math.max(0, elapsed);
+      const existingAnchor = this.startJobAnchorMs.get(job.jobId);
+      if (existingAnchor === undefined || Math.abs(existingAnchor - computedAnchor) > 2500) {
+        this.startJobAnchorMs.set(job.jobId, computedAnchor);
+      }
+      this.ensureStartElapsedTicker();
+    } else {
+      this.startJobAnchorMs.delete(job.jobId);
+    }
+
+    this.upsertStartJob(job);
+
+    if (!job.active) {
+      this.closeStartStream(job.jobId);
+      if (!this.localModelStarts.some(j => j.active)) {
+        this.stopStartFallbackPolling();
+        this.stopStartElapsedTicker();
+      }
+      if (job.status === 'completed' && !this.notifiedStartIds.has(job.jobId)) {
+        this.notifiedStartIds.add(job.jobId);
+        if (wasActive) {
+          this.notify(job.message || `Started local model ${job.modelId}`);
+          this.refreshLocalModels(true);
+        }
+      } else if (job.status === 'failed' && !this.notifiedStartIds.has(job.jobId)) {
+        this.notifiedStartIds.add(job.jobId);
+        if (wasActive) {
+          this.error = job.error || job.message || `Could not start model '${job.modelId}'.`;
+          this.refreshLocalModels(true);
+        }
+      }
+    }
+  }
+
+  private upsertStartJob(job: LocalModelStartJob): void {
+    const idx = this.localModelStarts.findIndex(j => j.jobId === job.jobId);
+    if (idx >= 0) {
+      this.localModelStarts = [
+        ...this.localModelStarts.slice(0, idx),
+        job,
+        ...this.localModelStarts.slice(idx + 1)
+      ];
+    } else {
+      this.localModelStarts = [job, ...this.localModelStarts];
+    }
+  }
+
+  private attachStartStream(jobId: string): void {
+    if (!jobId || this.startEventSources.has(jobId)) return;
+    if (typeof EventSource === 'undefined') {
+      this.ensureStartFallbackPolling();
+      return;
+    }
+    try {
+      const url = this.api.localModelStartStreamUrl(jobId);
+      const es = this.createEventSource(url);
+      this.startEventSources.set(jobId, es);
+      const handleEvent = (raw: Event) => {
+        const msg = raw as MessageEvent;
+        if (!msg?.data) return;
+        try {
+          const parsed = JSON.parse(msg.data) as LocalModelStartJob;
+          this.runInZone(() => this.applyStartEvent(parsed, false));
+        } catch {
+          // Ignore malformed SSE payload.
+        }
+      };
+      es.addEventListener('progress', handleEvent);
+      es.addEventListener('complete', handleEvent);
+      es.addEventListener('cancelled', handleEvent);
+      es.addEventListener('error', (evt: Event) => {
+        const msg = evt as MessageEvent;
+        if (msg?.data) {
+          handleEvent(evt);
+        } else {
+          this.runInZone(() => {
+            this.closeStartStream(jobId);
+            if (this.localModelStarts.some(j => j.active)) {
+              this.ensureStartFallbackPolling();
+            }
+          });
+        }
+      });
+    } catch {
+      this.ensureStartFallbackPolling();
+    }
+  }
+
+  private closeStartStream(jobId: string): void {
+    const es = this.startEventSources.get(jobId);
+    if (es) {
+      try { es.close(); } catch { /* ignore */ }
+      this.startEventSources.delete(jobId);
+    }
+  }
+
+  private closeAllStartStreams(): void {
+    for (const es of this.startEventSources.values()) {
+      try { es.close(); } catch { /* ignore */ }
+    }
+    this.startEventSources.clear();
+    this.stopStartFallbackPolling();
+    this.stopStartElapsedTicker();
+  }
+
+  private ensureStartFallbackPolling(): void {
+    if (this.startPollHandle !== null) return;
+    this.startPollHandle = setInterval(() => {
+      if (!this.localModelStarts.some(j => j.active)) {
+        this.stopStartFallbackPolling();
+        return;
+      }
+      this.refreshLocalModelStarts(true);
+    }, 1500);
+  }
+
+  private stopStartFallbackPolling(): void {
+    if (this.startPollHandle !== null) {
+      clearInterval(this.startPollHandle);
+      this.startPollHandle = null;
+    }
+  }
+
+  private ensureStartElapsedTicker(): void {
+    if (this.startElapsedTickHandle !== null) return;
+    this.startElapsedNowMs = Date.now();
+    this.startElapsedTickHandle = setInterval(() => {
+      if (!this.localModelStarts.some(j => j.active)) {
+        this.stopStartElapsedTicker();
+        return;
+      }
+      this.runInZone(() => {
+        this.startElapsedNowMs = Date.now();
+      });
+    }, 1000);
+  }
+
+  private stopStartElapsedTicker(): void {
+    if (this.startElapsedTickHandle !== null) {
+      clearInterval(this.startElapsedTickHandle);
+      this.startElapsedTickHandle = null;
+    }
   }
 
   syncLocalRuntimeInputs(): void {
@@ -2050,18 +2398,27 @@ export class SourcesPageComponent implements OnInit, OnDestroy {
     const busyKey = modelId?.trim() || '__all__';
     this.localModelBusyId = busyKey;
     this.error = '';
-    this.api.restartLocalModels(modelId)
-      .pipe(finalize(() => this.localModelBusyId = ''))
+    this.api.startLocalModelAsync(modelId, undefined, false, true)
+      .pipe(finalize(() => {
+        if (this.localModelBusyId === busyKey) {
+          this.localModelBusyId = '';
+        }
+      }))
       .subscribe({
-        next: res => {
-          if (this.failIfNotOk(res, modelId
-            ? `Could not restart model '${modelId}'.`
-            : 'Could not restart running local model server(s).')) {
+        next: job => {
+          if (!job || job.ok === false) {
+            this.error = job?.error || job?.message || (modelId
+              ? `Could not restart model '${modelId}'.`
+              : 'Could not restart running local model server(s).');
             this.refreshLocalModels(true);
             return;
           }
-          this.notify(res.message || (modelId ? `Restarted local model ${modelId}` : 'Restarted running local model server(s)'));
-          this.refreshLocalModels(true);
+          this.dismissedStartIds.delete(job.jobId);
+          this.applyStartEvent(job, false);
+          if (job.active) {
+            this.attachStartStream(job.jobId);
+            this.ensureStartElapsedTicker();
+          }
         },
         error: err => {
           this.error = this.errMsg(err, modelId

@@ -65,7 +65,14 @@ public final class LocalRunnerMetadataProber {
             String sizingMode,
             String runtimeSizingSummary,
             long estimatedMemoryBytes,
-            long availableMemoryBytes) {
+            long availableMemoryBytes,
+            boolean continuousBatching,
+            int maxStreams,
+            int activeStreams,
+            int queuedStreams,
+            int inFlightRequests,
+            long idleShutdownMs,
+            long idleRemainingMs) {
         public KompileStatusMetadata(
                 String modelId,
                 int maxContextLength,
@@ -79,7 +86,34 @@ public final class LocalRunnerMetadataProber {
             this(modelId, maxContextLength, maxOutputTokens, supportsImageInput,
                     thinkingVariants, thinkingLabels, defaultThinking,
                     thinkingToggleArgument, thinkingEffortArgument,
-                    0, 0, 0, 0, "", "", 0L, 0L);
+                    0, 0, 0, 0, "", "", 0L, 0L,
+                    false, 1, 0, 0, 0, 0L, 0L);
+        }
+
+        public KompileStatusMetadata(
+                String modelId,
+                int maxContextLength,
+                int maxOutputTokens,
+                Boolean supportsImageInput,
+                List<String> thinkingVariants,
+                Map<String, String> thinkingLabels,
+                String defaultThinking,
+                String thinkingToggleArgument,
+                String thinkingEffortArgument,
+                int declaredContextLength,
+                int maxPrefillLength,
+                int maxKvCacheLength,
+                int prefillChunkSize,
+                String sizingMode,
+                String runtimeSizingSummary,
+                long estimatedMemoryBytes,
+                long availableMemoryBytes) {
+            this(modelId, maxContextLength, maxOutputTokens, supportsImageInput,
+                    thinkingVariants, thinkingLabels, defaultThinking,
+                    thinkingToggleArgument, thinkingEffortArgument,
+                    declaredContextLength, maxPrefillLength, maxKvCacheLength, prefillChunkSize,
+                    sizingMode, runtimeSizingSummary, estimatedMemoryBytes, availableMemoryBytes,
+                    false, 1, 0, 0, 0, 0L, 0L);
         }
 
         public KompileStatusMetadata {
@@ -94,6 +128,12 @@ public final class LocalRunnerMetadataProber {
             prefillChunkSize = Math.max(0, prefillChunkSize);
             estimatedMemoryBytes = Math.max(0L, estimatedMemoryBytes);
             availableMemoryBytes = Math.max(0L, availableMemoryBytes);
+            maxStreams = Math.max(1, maxStreams);
+            activeStreams = Math.max(0, activeStreams);
+            queuedStreams = Math.max(0, queuedStreams);
+            inFlightRequests = Math.max(0, inFlightRequests);
+            idleShutdownMs = Math.max(0L, idleShutdownMs);
+            idleRemainingMs = Math.max(0L, idleRemainingMs);
         }
 
         /**
@@ -254,11 +294,27 @@ public final class LocalRunnerMetadataProber {
         String sizingSummary = root.path("runtimeSizingSummary").asText("").trim();
         long estMem = Math.max(0L, root.path("estimatedMemoryBytes").asLong(0L));
         long availMem = Math.max(0L, root.path("availableMemoryBytes").asLong(0L));
+        JsonNode cb = root.path("continuousBatchStats");
+        boolean continuousBatching = root.path("continuousBatching").asBoolean(
+                cb.isObject() && cb.path("enabled").asBoolean(false));
+        int maxStreams = Math.max(1, cb.isObject() ? cb.path("maxStreams").asInt(1) : 1);
+        int inFlight = Math.max(0, root.path("inFlightRequests").asInt(
+                root.path("inflightGenerations").asInt(0)));
+        int activeStreams = cb.isObject() && cb.has("activeStreams")
+                ? Math.max(0, cb.path("activeStreams").asInt(0))
+                : inFlight;
+        int queuedStreams = Math.max(
+                cb.isObject() ? Math.max(0, cb.path("queuedStreams").asInt(0)) : 0,
+                Math.max(0, root.path("queuedRequests").asInt(0)));
+        long idleShutdownMs = Math.max(0L, root.path("idleShutdownMs").asLong(0L));
+        long idleRemainingMs = Math.max(0L, root.path("idleRemainingMs").asLong(0L));
         return Optional.of(new KompileStatusMetadata(
                 modelId, maxContext, maxOutput, supportsImage,
                 variants, labels, defaultThinking, toggleArg, effortArg,
                 declaredContext, maxPrefill, maxKv, prefillChunk,
-                sizingMode, sizingSummary, estMem, availMem));
+                sizingMode, sizingSummary, estMem, availMem,
+                continuousBatching, maxStreams, activeStreams, queuedStreams,
+                inFlight, idleShutdownMs, idleRemainingMs));
     }
 
     static LiveModelDiscovery.Model toLiveModel(KompileStatusMetadata status) {

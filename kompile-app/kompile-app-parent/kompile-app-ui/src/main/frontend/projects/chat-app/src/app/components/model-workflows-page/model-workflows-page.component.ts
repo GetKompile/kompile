@@ -34,6 +34,7 @@ import {
   StartModelWorkflowRequest
 } from './model-workflows-page.service';
 import { HarnessSourcesService, LocalModelEntry } from '../sources-page/sources-page.service';
+import { LocalModelsPanelComponent } from '../local-models-panel/local-models-panel.component';
 
 @Component({
   selector: 'app-model-workflows-page',
@@ -53,13 +54,15 @@ import { HarnessSourcesService, LocalModelEntry } from '../sources-page/sources-
     MatSlideToggleModule,
     MatSnackBarModule,
     MatTabsModule,
-    MatTooltipModule
+    MatTooltipModule,
+    LocalModelsPanelComponent
   ],
   templateUrl: './model-workflows-page.component.html',
   styleUrls: ['./model-workflows-page.component.css']
 })
 export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
   activeTab = 0;
+  openDiagnosticsSection = false;
   loadingCatalog = false;
   loadingJobs = false;
   submitting = false;
@@ -145,11 +148,14 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
       this.routeSub = this.route.queryParamMap.subscribe(params => {
         const wf = params.get('workflow');
         const base = params.get('baseModel');
-        const tab = params.get('tab');
+        const tab = (params.get('tab') || '').trim().toLowerCase();
+        const section = (params.get('section') || '').trim().toLowerCase();
         if (wf) this.selectedWorkflow = wf;
         if (base) this.baseModelId = base;
-        if (tab === 'jobs') this.activeTab = 1;
-        else if (tab === 'catalog') this.activeTab = 2;
+        this.openDiagnosticsSection = section === 'diagnostics' || section === 'log-level' || section === 'logging';
+        if (tab === 'jobs') this.activeTab = 2;
+        else if (tab === 'workflows' || tab === 'studio' || wf || base) this.activeTab = 1;
+        else if (tab === 'installed' || tab === 'catalog' || tab === 'local-models' || this.openDiagnosticsSection) this.activeTab = 0;
       });
     }
     this.refreshAll();
@@ -457,7 +463,7 @@ export class ModelWorkflowsPageComponent implements OnInit, OnDestroy {
   prepareWorkflowForModel(modelId: string, workflowId: string): void {
     this.selectedWorkflow = workflowId;
     this.baseModelId = modelId;
-    this.activeTab = 0;
+    this.activeTab = 1;
   }
 
   formatBytes(bytes?: number): string {

@@ -389,6 +389,8 @@ export interface LocalModelRuntimeOverrides {
   activeKvQuantFormat?: string | null;
   enableAsyncDetokenization?: boolean | null;
   enableRuntimeLoraHooks?: boolean | null;
+  idleUnloadMinutes?: number | null;
+  maxResidentServers?: number | null;
 }
 
 export interface LocalModelRuntimeConfigPayload {
@@ -412,6 +414,15 @@ export interface LocalModelServerInfo {
   prefillChunkSize?: number;
   sizingMode?: string;
   runtimeSizingSummary?: string;
+  estimatedMemoryBytes?: number;
+  availableMemoryBytes?: number;
+  continuousBatching?: boolean;
+  maxStreams?: number;
+  activeStreams?: number;
+  queuedStreams?: number;
+  inFlightRequests?: number;
+  idleShutdownMs?: number;
+  idleRemainingMs?: number;
   activeDiagnosticsSignature?: string;
   diagnosticsDrift?: boolean;
 }
@@ -456,6 +467,15 @@ export interface LocalModelEntry {
   prefillChunkSize?: number;
   sizingMode?: string;
   runtimeSizingSummary?: string;
+  estimatedMemoryBytes?: number;
+  availableMemoryBytes?: number;
+  continuousBatching?: boolean;
+  maxStreams?: number;
+  activeStreams?: number;
+  queuedStreams?: number;
+  inFlightRequests?: number;
+  idleShutdownMs?: number;
+  idleRemainingMs?: number;
   runtimeOverrides?: LocalModelRuntimeOverrides;
   activeDiagnosticsSignature?: string;
   diagnosticsDrift?: boolean;
@@ -565,6 +585,48 @@ export interface LocalModelDownloadsResponse {
   ok: boolean;
   count: number;
   downloads: LocalModelDownloadJob[];
+}
+
+export interface LocalModelStartStep {
+  phase: string;
+  message: string;
+  detail?: string;
+  completed: boolean;
+  startedAtMs?: number;
+}
+
+export interface LocalModelStartJob {
+  ok: boolean;
+  jobId: string;
+  modelId: string;
+  action?: 'start' | 'restart' | string;
+  viaStaging?: boolean;
+  status: 'queued' | 'resolving' | 'downloading' | 'converting' | 'evicting'
+    | 'starting_server' | 'loading_model' | 'compiling' | 'completed' | 'failed' | 'cancelled' | string;
+  phase?: string;
+  active: boolean;
+  alreadyRunning?: boolean;
+  message?: string;
+  detail?: string;
+  elapsedMs?: number;
+  phaseElapsedMs?: number;
+  bytesProcessed?: number;
+  totalBytes?: number;
+  percent?: number;
+  fileIndex?: number;
+  totalFiles?: number;
+  steps?: LocalModelStartStep[];
+  server?: LocalModelServerInfo;
+  error?: string;
+  startedAt?: string;
+  updatedAt?: string;
+  completedAt?: string;
+}
+
+export interface LocalModelStartsResponse {
+  ok: boolean;
+  count: number;
+  starts: LocalModelStartJob[];
 }
 
 export interface PeerModelEntry {
@@ -894,6 +956,38 @@ export class HarnessSourcesService {
     });
   }
 
+  startLocalModelAsync(
+    modelId?: string,
+    port?: number,
+    viaStaging = false,
+    restart = false
+  ): Observable<LocalModelStartJob> {
+    return this.http.post<LocalModelStartJob>(`${this.base}/local-models/starts`, {
+      modelId: modelId?.trim() || undefined,
+      port: port || undefined,
+      viaStaging,
+      restart
+    });
+  }
+
+  listLocalModelStarts(silent = false): Observable<LocalModelStartsResponse> {
+    return this.http.get<LocalModelStartsResponse>(
+      `${this.base}/local-models/starts`,
+      this.opts(silent)
+    );
+  }
+
+  cancelLocalModelStart(jobId: string): Observable<LocalModelStartJob> {
+    return this.http.post<LocalModelStartJob>(
+      `${this.base}/local-models/starts/${encodeURIComponent(jobId)}/cancel`,
+      {}
+    );
+  }
+
+  localModelStartStreamUrl(jobId: string): string {
+    return `${this.base}/local-models/starts/${encodeURIComponent(jobId)}/stream`;
+  }
+
   getLocalModelsConfig(modelId?: string, silent = false): Observable<any> {
     let params = new HttpParams();
     if (modelId?.trim()) params = params.set('modelId', modelId.trim());
@@ -919,6 +1013,8 @@ export class HarnessSourcesService {
     activeKvQuantFormat?: string;
     enableAsyncDetokenization?: string;
     enableRuntimeLoraHooks?: string;
+    idleUnloadMinutes?: string;
+    maxResidentServers?: string;
     reset?: boolean;
   }): Observable<any> {
     return this.http.post(`${this.base}/local-models/config`, body);
@@ -977,6 +1073,10 @@ export class HarnessSourcesService {
 
   stopLocalModel(modelId: string): Observable<any> {
     return this.http.post(`${this.base}/local-models/stop`, { modelId });
+  }
+
+  stopAllLocalModels(): Observable<any> {
+    return this.http.post(`${this.base}/local-models/stop-all`, {});
   }
 
   restartLocalModels(modelId?: string): Observable<any> {

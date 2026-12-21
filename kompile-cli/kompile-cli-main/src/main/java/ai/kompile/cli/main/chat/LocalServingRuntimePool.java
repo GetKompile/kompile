@@ -442,9 +442,21 @@ public final class LocalServingRuntimePool {
 
     /** Deterministic signature of effective sizing + diagnostics overrides for warm-server reuse matching. */
     public static String runtimeSizingSignature(Path kompileHome, String modelId) {
+        return runtimeSizingSignature(Map.of(), kompileHome, modelId);
+    }
+
+    /**
+     * Deterministic signature computed from the exact effective runtime options + persisted config
+     * + diagnostics overrides. Used by both explicit {@code startServer} and auto {@code ensureWarmServer}
+     * so manually started servers always match warm reuse probes.
+     */
+    public static String runtimeSizingSignature(
+            Map<String, Object> options, Path kompileHome, String modelId) {
         LocalModelRuntimeConfig.RuntimeOverrides eff =
-                resolveEffectiveOverrides(Map.of(), modelId, kompileHome);
-        boolean autoSize = resolveAutoSizeFlag(Map.of(), !(eff.maxPrefillLength() != null && eff.maxPrefillLength() == 0));
+                resolveEffectiveOverrides(options == null ? Map.of() : options, modelId, kompileHome);
+        boolean autoSize = resolveAutoSizeFlag(
+                options == null ? Map.of() : options,
+                !(eff.maxPrefillLength() != null && eff.maxPrefillLength() == 0));
         LocalModelDiagnosticsConfig diag = LocalModelDiagnosticsConfig.load(kompileHome);
         return eff.signature() + ",auto=" + autoSize + ";" + diag.signature();
     }

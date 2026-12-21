@@ -422,6 +422,23 @@ class HarnessSourcesControllerTest {
                 "--revision", "main", "--quant", "UD-Q2_K_XL", "--json"),
                 captured.get(9));
 
+        assertTrue(controller.stopAllLocalModels().path("ok").asBoolean());
+        assertEquals(List.of("local-models", "stop", "--all", "--json"), captured.get(10));
+
+        assertTrue(controller.updateLocalModelsConfig(
+                new HarnessSourcesController.LocalModelRuntimeConfigRequest(
+                        null, null, null, null, false,
+                        "4", null, null, null, null, null, null, null, null, null,
+                        null, null, null, null, "15", "1"))
+                .path("ok").asBoolean());
+        List<String> configArgs = captured.get(11);
+        assertEquals(List.of(
+                "local-models", "config",
+                "--max-streams", "4",
+                "--idle-unload-minutes", "15",
+                "--max-resident-servers", "1",
+                "--json"), configArgs);
+
         // Validation guards
         assertThrows(ResponseStatusException.class, () -> controller.inspectHuggingFaceModel("not-a-repo-id", null));
         assertThrows(ResponseStatusException.class, () -> controller.downloadLocalModel(
@@ -799,5 +816,113 @@ class HarnessSourcesControllerTest {
 
         pipeOut.close();
         allowExit.countDown();
+    }
+
+    @Test
+    void streamingStartJobTracksConversionAndLoadStepsAndSupportsCancel() throws Exception {
+        java.io.PipedOutputStream pipeOut = new java.io.PipedOutputStream();
+        java.io.PipedInputStream pipeIn = new java.io.PipedInputStream(pipeOut);
+        java.util.concurrent.CountDownLatch allowExit = new java.util.concurrent.CountDownLatch(1);
+        List<List<String>> launchedArgs = new ArrayList<>();
+        HarnessSourcesWebService service = new HarnessSourcesWebService(
+                (args, timeout) -> new HarnessSourcesWebService.CommandOutcome(0, "{\"ok\":true}", ""),
+                temp);
+        service.setStreamingLauncher(args -> {
+            launchedArgs.add(args);
+            return new Process() {
+                @Override public java.io.OutputStream getOutputStream() { return java.io.OutputStream.nullOutputStream(); }
+                @Override public java.io.InputStream getInputStream() { return pipeIn; }
+                @Override public java.io.InputStream getErrorStream() { return java.io.InputStream.nullInputStream(); }
+                @Override public int waitFor() throws InterruptedException { allowExit.await(); return 0; }
+                @Override public int exitValue() { return 0; }
+                @Override public void destroy() { allowExit.countDown(); }
+                @Override public boolean isAlive() { return allowExit.getCount() > 0; }
+            };
+        });
+        HarnessSourcesController controller = new HarnessSourcesController(service);
+
+        ObjectNode started = controller.startLocalModelAsync(
+                new HarnessSourcesController.LocalModelStartRequest("org/qwen-35b-gguf", null, false));
+        assertTrue(started.path("ok").asBoolean());
+        assertTrue(started.path("active").asBoolean());
+        String jobId = started.path("jobId").asText();
+        assertTrue(jobId.startsWith("start-"));
+
+        // Deduplicates concurrent starts for the same model
+        ObjectNode deduped = controller.startLocalModelAsync(
+                new HarnessSourcesController.LocalModelStartRequest("org/qwen-35b-gguf", null, false));
+        assertEquals(jobId, deduped.path("jobId").asText());
+        assertTrue(deduped.path("alreadyRunning").asBoolean());
+
+        String ev1 = "{\"type\":\"progress\",\"modelId\":\"org/qwen-35b-gguf\",\"phase\":\"converting\","
+                + "\"message\":\"Converting org/qwen-35b-gguf to SameDiff (.sdz): saving archive to disk...\","
+                + "\"detail\":\"Writing staged SameDiff (.sdz) archive (14.2 GB written)\","
+                + "\"elapsedMs\":24000,\"bytesProcessed\":14200000000}\n";
+        String ev2 = "{\"type\":\"progress\",\"modelId\":\"org/qwen-35b-gguf\",\"phase\":\"loading_model\","
+                + "\"message\":\"Loading org/qwen-35b-gguf from disk...\","
+                + "\"detail\":\"Loading model weights from disk: qwen.sdz (33.10 GB)\","
+                + "\"elapsedMs\":5000}\n";
+        String complete = "{\"type\":\"complete\",\"ok\":true,\"message\":\"Started local model server\",\"server\":{\"modelId\":\"org/qwen-35b-gguf\",\"port\":8095}}\n";
+        pipeOut.write(ev1.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        pipeOut.flush();
+
+        ObjectNode snap = null;
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (System.currentTimeMillis() < deadline) {
+            snap = service.getLocalModelStart(jobId);
+            if ("converting".equals(snap.path("phase").asText(""))) break;
+            Thread.sleep(20);
+        }
+        assertNotNull(snap);
+        assertEquals("converting", snap.path("phase").asText());
+        assertEquals(14_200_000_000L, snap.path("bytesProcessed").asLong());
+
+        pipeOut.write((ev2 + complete).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        pipeOut.flush();
+        pipeOut.close();
+        allowExit.countDown();
+
+        deadline = System.currentTimeMillis() + 5000L;
+        while (System.currentTimeMillis() < deadline) {
+            snap = service.getLocalModelStart(jobId);
+            if (!snap.path("active").asBoolean()) break;
+            Thread.sleep(20);
+        }
+        assertNotNull(snap);
+        assertEquals("completed", snap.path("status").asText());
+        assertEquals("ready", snap.path("phase").asText());
+        assertTrue(snap.path("steps").size() >= 2);
+        assertEquals("converting", snap.path("steps").get(0).path("phase").asText());
+        assertTrue(snap.path("steps").get(0).path("completed").asBoolean());
+        assertEquals("loading_model", snap.path("steps").get(1).path("phase").asText());
+        assertEquals(8095, snap.path("server").path("port").asInt());
+
+        ObjectNode list = controller.listLocalModelStarts();
+        assertEquals(1, list.path("count").asInt());
+        assertTrue(launchedArgs.get(0).contains("--progress-jsonl"));
+
+        // Verify cancel terminates an active start job
+        java.util.concurrent.CountDownLatch cancelLatch = new java.util.concurrent.CountDownLatch(1);
+        service.setStreamingLauncher(args -> new Process() {
+            @Override public java.io.OutputStream getOutputStream() { return java.io.OutputStream.nullOutputStream(); }
+            @Override public java.io.InputStream getInputStream() {
+                return new java.io.InputStream() {
+                    @Override public int read() throws java.io.IOException {
+                        try { cancelLatch.await(); } catch (InterruptedException ignored) {}
+                        return -1;
+                    }
+                };
+            }
+            @Override public java.io.InputStream getErrorStream() { return java.io.InputStream.nullInputStream(); }
+            @Override public int waitFor() throws InterruptedException { cancelLatch.await(); return 143; }
+            @Override public int exitValue() { return 143; }
+            @Override public void destroy() { cancelLatch.countDown(); }
+            @Override public boolean isAlive() { return cancelLatch.getCount() > 0; }
+        });
+        ObjectNode cancelStarted = controller.startLocalModelAsync(
+                new HarnessSourcesController.LocalModelStartRequest("org/cancel-me", null, false));
+        ObjectNode cancelled = controller.cancelLocalModelStart(cancelStarted.path("jobId").asText());
+        assertEquals("cancelled", cancelled.path("status").asText());
+        assertFalse(cancelled.path("active").asBoolean());
     }
 }
