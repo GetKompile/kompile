@@ -856,11 +856,15 @@ public final class UpdateCommand implements Callable<Integer> {
                     + classifier);
         }
         // Slim cli-harness archives are backend-agnostic (backendProfile=none) even when a
-        // local-runtime companion overlay has stamped its active backend into .dist-info.json.
-        if (expectedOverlayVariant == null && "cli-harness".equals(variant)
-                && !"none".equals(backendProfile)
-                && !classifier.contains("-" + backendProfile)) {
-            backendProfile = "none";
+        // local-runtime companion overlay or peer deploy has stamped a backend into .dist-info.json.
+        if (expectedOverlayVariant == null && "cli-harness".equals(variant)) {
+            if (!"none".equals(backendProfile)) {
+                backendProfile = "none";
+            }
+            String backendSuffixedPrefix = "cli-harness-" + installedPlatform + "-";
+            if (classifier.startsWith(backendSuffixedPrefix)) {
+                classifier = "cli-harness-" + installedPlatform;
+            }
         }
 
         return new InstalledDistribution(resolvedRoot, normalizeVersion(version), variant, installedPlatform,

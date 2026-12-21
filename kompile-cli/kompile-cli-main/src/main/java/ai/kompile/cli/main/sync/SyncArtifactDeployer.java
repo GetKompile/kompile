@@ -1493,9 +1493,13 @@ final class SyncArtifactDeployer {
         } else {
             variant = "cli-only";
         }
-        String backendProfile = plan.targetBackend();
-        String nd4jBackend = nd4jBackendFor(backendProfile);
+        boolean backendAgnosticVariant = "cli-harness".equals(variant) || "cli-remote".equals(variant);
+        String backendProfile = backendAgnosticVariant ? "none" : plan.targetBackend();
+        String nd4jBackend = backendAgnosticVariant ? "none" : nd4jBackendFor(backendProfile);
         String platform = plan.targetPlatform();
+        String distributionClassifier = backendAgnosticVariant
+                ? variant + "-" + platform
+                : variant + "-" + platform + "-" + backendProfile;
 
         ObjectNode root = SyncProtocol.mapper().createObjectNode();
         root.put("version", version);
@@ -1503,7 +1507,7 @@ final class SyncArtifactDeployer {
         root.put("platform", platform);
         root.put("backendProfile", backendProfile);
         root.put("sdkClassifier", platform);
-        root.put("distributionClassifier", variant + "-" + platform + "-" + backendProfile);
+        root.put("distributionClassifier", distributionClassifier);
         root.put("buildDate", Instant.now().toString());
         root.put("backend", nd4jBackend);
         return SyncProtocol.mapper().writeValueAsString(root) + "\n";

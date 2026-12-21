@@ -233,6 +233,22 @@ class SyncBootstrapAndCatalogTest {
                 .findFirst().orElseThrow();
         assertEquals(builtHarnessJar, harnessItem.localSource());
 
+        // 6b. Deploying cli-harness to a CUDA host must write a backend-agnostic .dist-info.json
+        //     classifier (cli-harness-<platform>, never cli-harness-<platform>-cuda-13.1) so
+        //     subsequent `kompile update` resolves the release catalog cleanly.
+        RemoteInstallProbe sparkTarget = new RemoteInstallProbe(
+                "/home/dev", "/home/dev/.kompile", "linux-arm64", "21", true, "/home/dev/.kompile/bin/kompile",
+                true, "cuda-13.1", "cuda-13.1", "cli-harness", "0.1.0-rc.3");
+        var sparkHarnessPlan = SyncArtifactDeployer.plan(
+                SyncCatalog.HARNESS_ARTIFACTS, "cuda-13.1", localInstall, localProbe, sparkTarget, fakeRepo, false);
+        JsonNode sparkDistInfo = SyncProtocol.mapper().readTree(
+                SyncArtifactDeployer.buildDistInfoJson(sparkHarnessPlan, sparkTarget));
+        assertEquals("cli-harness", sparkDistInfo.path("variant").asText());
+        assertEquals("linux-arm64", sparkDistInfo.path("platform").asText());
+        assertEquals("none", sparkDistInfo.path("backendProfile").asText());
+        assertEquals("none", sparkDistInfo.path("backend").asText());
+        assertEquals("cli-harness-linux-arm64", sparkDistInfo.path("distributionClassifier").asText());
+
         // 7. Follow-on local-runtime companion IS backend-coupled and fails closed across mismatched lanes.
         write(localInstall.resolve("lib/kompile-local-runtime.jar"), "fake-local-runtime");
         IOException companionMismatch = assertThrows(IOException.class, () -> SyncArtifactDeployer.plan(

@@ -711,6 +711,20 @@ class UpdateCommandTest {
     }
 
     @Test
+    void cliHarnessUpdateHealsBackendSuffixedDistributionClassifier(@TempDir Path tempDir) throws Exception {
+        writeMetadata(tempDir, "0.1.0-SNAPSHOT", "cli-harness", "linux-arm64",
+                "cuda-13.1", "cli-harness-linux-arm64-cuda-13.1");
+
+        UpdateCommand.InstalledDistribution installed = UpdateCommand.readInstalledDistribution(
+                tempDir, "linux-arm64", JsonUtils.standardMapper());
+
+        assertEquals("cli-harness", installed.variant());
+        assertEquals("linux-arm64", installed.platform());
+        assertEquals("none", installed.backendProfile());
+        assertEquals("cli-harness-linux-arm64", installed.distributionClassifier());
+    }
+
+    @Test
     @EnabledOnOs(OS.LINUX)
     void endToEndCliHarnessUpdateViaFileMirrorPreservesLocalRuntimeOverlay(@TempDir Path tempDir)
             throws Exception {
