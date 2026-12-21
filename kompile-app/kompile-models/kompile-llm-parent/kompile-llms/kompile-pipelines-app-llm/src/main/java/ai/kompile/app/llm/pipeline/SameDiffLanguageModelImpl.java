@@ -2118,7 +2118,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                             .enableNgramSpeculation(enableNgramSpeculation)
                             .speculativeNgramSize(speculativeNgramSize)
                             .speculativeDraftTokens(speculativeDraftTokens)
-                            .failClosedMemoryAdmission(failClosedMemoryAdmission)
+                            .failClosedMemoryAdmission(failClosedMemoryAdmission || !explicitMaxStreams)
                             .build();
                     boolean enableRuntimeLoraHooks = booleanOpt(opts, "enableRuntimeLoraHooks",
                             Boolean.getBoolean("kompile.local.serving.enableRuntimeLoraHooks"));
@@ -2128,8 +2128,12 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                                         pipeline, capturedGgmlMetadata.get(), batchConfig, batchBlockSize,
                                         enableRuntimeLoraHooks)
                                 : null;
-                        if (batchEngine == null) {
+                        if (batchEngine == null && explicitMaxStreams) {
                             batchEngine = pipeline.createUniversalContinuousBatchEngine(batchConfig);
+                        } else if (batchEngine == null) {
+                            logger.info("Auto-enabled continuous batching (maxStreams={}) skipped for '{}': "
+                                            + "model has no native paged-decode graph — using fair single-stream serving",
+                                    maxStreams, modelId);
                         }
                         if (batchEngine != null) {
                             continuousBatchDriver = new ContinuousBatchDriver(
@@ -2149,6 +2153,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
                         if (explicitMaxStreams) {
                             throw batchInitError;
                         }
+                        trimGpuMemoryPoolsAfterOperation();
                         logger.warn("Auto-enabled continuous batching (maxStreams={}) unavailable for '{}': {} — "
                                 + "falling back to fair single-stream serving",
                                 maxStreams, modelId, batchInitError.getMessage());
