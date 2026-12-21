@@ -577,11 +577,19 @@ jobs:
           if [ "${VARIANT}" = "cli-harness" ]; then
             mvn -B -ntp -f kompile-cli/kompile-cli-harness/pom.xml \
               -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              -Dkompile.skip.nd4j.backend=true \
               ${NATIVE_XMX_ARGS} \
+              -Dnd4j.version="${ND4J_VERSION}" \
+              -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
               package
             mvn -B -ntp -f kompile-app/kompile-app-parent/kompile-app-chat-harness/pom.xml \
               -Dkompile.dist=true -Dnative.quickBuild=false -DskipTests \
+              -Dkompile.skip.nd4j.backend=true \
               ${NATIVE_XMX_ARGS} \
+              -Dnd4j.version="${ND4J_VERSION}" \
+              -Ddl4j.repository.id="${DL4J_MAVEN_REPOSITORY_ID}" \
+              -Ddl4j.repository.url="${DL4J_MAVEN_REPOSITORY_URL}" \
               package
           else
             mvn -B -ntp -f kompile-cli/kompile-cli-main/pom.xml \
