@@ -627,7 +627,7 @@ public final class ModelWorkflowSubprocessMain {
             List<OptimizerSet> passes = resolveOptimizerSets(profile, optCfg);
 
             reporter.phase("OPTIMIZING", 50.0, "Applying " + passes.size() + " optimizer set(s)");
-            optimized = GraphOptimizer.optimize(sd, outputs, passes);
+            optimized = GraphOptimizer.optimizeInPlace(sd, outputs, passes);
             if (!targetDtype.isBlank()) {
                 DataType dt = parseDataType(targetDtype, null);
                 if (dt != null) {

@@ -140,13 +140,12 @@ public final class StagedConvertMain {
                 System.exit(1);
             }
 
-            // Run the same optimizer the serving load path applies, so the staged
-            // archive is serve-ready and serving never needs a dup() round-trip.
+            // Run the same optimizer the serving load path applies, in place so peak native
+            // memory stays near 1x model size (avoiding a 2x graph.dup() clone on 30B+ dense models).
             emitStageStep("optimizing", "Optimizing SameDiff graph ("
                     + importedOps + " ops, " + importedVars + " variables)");
             List<String> outputs = graph.outputs() == null ? List.of() : graph.outputs();
-            org.nd4j.autodiff.samediff.SameDiff optimized =
-                    org.nd4j.autodiff.samediff.optimize.GraphOptimizer.optimize(graph, outputs);
+            SameDiff optimized = GraphOptimizer.optimizeInPlace(graph, outputs);
             int optimizedOps = optimized.ops() == null ? 0 : optimized.ops().length;
             int optimizedVars = optimized.variables() == null ? 0 : optimized.variables().size();
 
