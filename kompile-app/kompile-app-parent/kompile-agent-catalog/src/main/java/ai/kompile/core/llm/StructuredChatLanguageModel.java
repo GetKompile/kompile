@@ -68,19 +68,37 @@ public interface StructuredChatLanguageModel {
     /**
      * One conversation message. {@code images} belong to this message and render before its
      * text, so a multi-turn conversation keeps every image in the turn that sent it.
+     * Optional {@code toolCalls}, {@code toolCallId}, {@code name}, and {@code reasoningContent}
+     * preserve structured multi-turn tool-call and reasoning history for model-owned chat
+     * templates such as Meta Muse Glimmer.
      */
-    record Message(String role, String content, List<InlineImage> images) {
+    record Message(
+            String role,
+            String content,
+            List<InlineImage> images,
+            List<ToolCall> toolCalls,
+            String toolCallId,
+            String name,
+            String reasoningContent) {
         public Message {
             role = role == null ? "" : role.trim();
             content = content == null ? "" : content;
             images = images == null ? List.of() : List.copyOf(images);
+            toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
+            toolCallId = toolCallId == null || toolCallId.isBlank() ? null : toolCallId.trim();
+            name = name == null || name.isBlank() ? null : name.trim();
+            reasoningContent = reasoningContent == null || reasoningContent.isEmpty() ? null : reasoningContent;
             if (role.isBlank()) {
                 throw new IllegalArgumentException("message role must not be blank");
             }
         }
 
         public Message(String role, String content) {
-            this(role, content, List.of());
+            this(role, content, List.of(), List.of(), null, null, null);
+        }
+
+        public Message(String role, String content, List<InlineImage> images) {
+            this(role, content, images, List.of(), null, null, null);
         }
     }
 

@@ -33,6 +33,24 @@ class LocalModelMetadataTest {
     }
 
     @Test
+    void parsesMuseGlimmerReasoningEffortMapAndXhighDefault() {
+        String template = """
+                {%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
+                {%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+                {%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
+                    {{- raise_exception('Unsupported reasoning_effort') -}}
+                {%- endif -%}
+                """;
+        LocalModelMetadata.ThinkingControls controls = LocalModelMetadata.parseChatTemplate(template);
+        assertTrue(controls.supported());
+        assertEquals("reasoning_effort", controls.effortArgument());
+        assertEquals(List.of("low", "medium", "high", "xhigh"), controls.values());
+        assertEquals("xhigh", controls.defaultValue());
+        assertTrue(controls.defaultThinkingEnabled());
+        assertEquals(Map.of("reasoning_effort", "medium"), controls.templateArguments("medium"));
+    }
+
+    @Test
     void parsesQwenEnableThinkingDefaultOn() {
         String template = """
                 {%- if enable_thinking is defined and enable_thinking is false %}

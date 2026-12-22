@@ -594,6 +594,19 @@ public final class LocalModelMetadata {
             Matcher item = Pattern.compile("(['\"])" + LEVEL + "\\1").matcher(membership.group(1));
             while (item.find()) levels.add(item.group(2));
         }
+        // Handle dict-map lookup tables such as Muse Glimmer's:
+        // set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}
+        // if reasoning_effort in reasoning_effort_map
+        Matcher mapMembership = Pattern.compile(variable + "\\s+(?:not\\s+)?in\\s+([A-Za-z_][A-Za-z0-9_]*)").matcher(jinja);
+        while (mapMembership.find()) {
+            String mapName = mapMembership.group(1);
+            Matcher mapDef = Pattern.compile("\\bset\\s+" + Pattern.quote(mapName) + "\\s*=\\s*\\{([^}]+)}")
+                    .matcher(jinja);
+            while (mapDef.find()) {
+                Matcher key = Pattern.compile("(['\"])" + LEVEL + "\\1\\s*:").matcher(mapDef.group(1));
+                while (key.find()) levels.add(key.group(2));
+            }
+        }
         return List.copyOf(levels);
     }
 

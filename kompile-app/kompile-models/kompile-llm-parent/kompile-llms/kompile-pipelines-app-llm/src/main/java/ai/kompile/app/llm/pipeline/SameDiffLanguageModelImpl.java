@@ -509,11 +509,32 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
         return toStructuredChatResponse(result, overrides);
     }
 
-    private ChatTemplate.Request toNativeChatRequest(StructuredChatLanguageModel.Request request) {
-        List<ChatTemplate.Message> messages = new ArrayList<>();
-        for (StructuredChatLanguageModel.Message message : request.messages()) {
-            messages.add(new ChatTemplate.Message(message.role(), message.content()));
+    private static List<ChatTemplate.Message> toNativeMessages(
+            List<StructuredChatLanguageModel.Message> source) {
+        List<ChatTemplate.Message> messages = new ArrayList<>(source.size());
+        for (StructuredChatLanguageModel.Message message : source) {
+            List<ChatTemplate.ToolCall> nativeCalls = List.of();
+            if (message.toolCalls() != null && !message.toolCalls().isEmpty()) {
+                nativeCalls = new ArrayList<>(message.toolCalls().size());
+                for (StructuredChatLanguageModel.ToolCall call : message.toolCalls()) {
+                    nativeCalls.add(new ChatTemplate.ToolCall(
+                            call.id(), call.name(), call.arguments()));
+                }
+            }
+            messages.add(new ChatTemplate.Message(
+                    message.role(),
+                    message.content(),
+                    null,
+                    nativeCalls,
+                    message.toolCallId(),
+                    message.name(),
+                    message.reasoningContent()));
         }
+        return messages;
+    }
+
+    private ChatTemplate.Request toNativeChatRequest(StructuredChatLanguageModel.Request request) {
+        List<ChatTemplate.Message> messages = toNativeMessages(request.messages());
         List<ChatTemplate.Tool> tools = new ArrayList<>();
         for (StructuredChatLanguageModel.Tool tool : request.tools()) {
             tools.add(ChatTemplate.Tool.function(
@@ -567,36 +588,7 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             int maxNewTokens,
             SamplingOverrides overrides,
             Consumer<String> deltaCallback) {
-        List<ChatTemplate.Message> messages = new ArrayList<>();
-        for (StructuredChatLanguageModel.Message message : request.messages()) {
-            messages.add(new ChatTemplate.Message(message.role(), message.content()));
-        }
-        List<ChatTemplate.Tool> tools = new ArrayList<>();
-        for (StructuredChatLanguageModel.Tool tool : request.tools()) {
-            tools.add(ChatTemplate.Tool.function(
-                    tool.name(), tool.description(), tool.parameters()));
-        }
-        ChatTemplate.Request nativeRequest = ChatTemplate.Request.builder()
-                .messages(messages)
-                .tools(tools)
-                .addGenerationPrompt(request.addGenerationPrompt())
-                // Model-owned format wins: the loaded pipeline's chat template decides which
-                // tool shape it can render; the wire value is only a fallback for legacy
-                // request paths that carry no resolved model configuration.
-                .toolDefinitionFormat(resolveToolDefinitionFormat(request))
-                .toolCallFormat(switch (request.toolCallFormat()) {
-                    case MODEL -> null;
-                    case NATIVE -> ChatTemplate.ToolCallFormat.NATIVE;
-                    case JSON -> ChatTemplate.ToolCallFormat.JSON;
-                })
-                .toolChoice(request.toolChoice()
-                        == StructuredChatLanguageModel.ToolChoice.REQUIRED
-                        ? ChatTemplate.ToolChoice.REQUIRED
-                        : request.toolChoice() == StructuredChatLanguageModel.ToolChoice.NONE
-                        ? ChatTemplate.ToolChoice.NONE
-                        : ChatTemplate.ToolChoice.AUTO)
-                .templateArguments(request.templateArguments())
-                .build();
+        ChatTemplate.Request nativeRequest = toNativeChatRequest(request);
         // Already on the model lane: call the lane-local generator, not the public entry point.
         ChatGenerationResult result = generateChat(current, nativeRequest, maxNewTokens, overrides, deltaCallback);
         List<StructuredChatLanguageModel.ToolCall> calls = new ArrayList<>();
@@ -2551,11 +2543,17 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             case "MODEL", "AUTO" -> null;
             case "NATIVE", "MODEL_NATIVE" ->
                     ChatTemplate.ToolCallFormat.NATIVE;
+            case "XML" ->
+                    ChatTemplate.ToolCallFormat.XML;
+            case "GEMMA" ->
+                    ChatTemplate.ToolCallFormat.GEMMA;
+            case "ATEM", "MUSE", "MUSE_GLIMMER" ->
+                    ChatTemplate.ToolCallFormat.ATEM;
             case "JSON", "JSON_MARKERS", "OPENAI_JSON" ->
                     ChatTemplate.ToolCallFormat.JSON;
             default -> throw new IllegalArgumentException(
                     "Unsupported toolCallFormat '" + configured
-                            + "'. Expected MODEL, NATIVE, or JSON");
+                            + "'. Expected MODEL, NATIVE, XML, GEMMA, ATEM, or JSON");
         };
     }
 

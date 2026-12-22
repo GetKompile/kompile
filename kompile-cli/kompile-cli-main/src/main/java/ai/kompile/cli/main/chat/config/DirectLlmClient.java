@@ -18,6 +18,7 @@ package ai.kompile.cli.main.chat.config;
 
 import ai.kompile.cli.common.KompileHome;
 import ai.kompile.cli.common.agent.acp.AcpContent;
+import ai.kompile.cli.common.agent.acp.AcpEvent;
 import ai.kompile.cli.common.agent.acp.AcpSessionUpdate;
 import ai.kompile.cli.common.agent.acp.AgyAcpSession;
 import ai.kompile.cli.main.auth.oauth.OAuthProviderFlow;
@@ -147,6 +148,7 @@ public class DirectLlmClient implements AutoCloseable {
     // Gemini's OAuth/native route turns run on one-shot agy CLI processes that
     // keep their conversation id across turns in this client.
     private volatile AgyCliClient agyServeClient;
+    private volatile Path agyInjectedMcpConfig;
     private volatile boolean agyNeedsSeed = true;
     private volatile AcpCliClient acpServeClient;
     private volatile boolean acpNeedsSeed = true;
@@ -2531,8 +2533,8 @@ public class DirectLlmClient implements AutoCloseable {
                 // The message leads with what the user typed; their reminders follow it.
                 prompt.append(message == null ? "" : ReminderManager.moveReminderBlockToEnd(message));
             }
-            String text = client.send(effectiveModel, prompt.toString(), agyAttachments,
-                    agyEvents(result, streamed),
+            String text = client.sendAcp(effectiveModel, prompt.toString(), agyAttachments,
+                    agyAcpEvents(result, streamed),
                     usage -> onAgyContextUsage(effectiveModel, result, usage));
             result.text = text;
             if (streamed.length() == 0) {
@@ -2627,6 +2629,89 @@ public class DirectLlmClient implements AutoCloseable {
         }
     }
 
+    /**
+     * Maps one agy ACP turn's events directly to the chat's activity and usage surfaces,
+     * preserving the real ACP {@code toolCallId} for parallel/out-of-order tool calls and
+     * propagating late {@link AcpEvent.ToolUpdated} name/input updates (including unwrapping
+     * {@code call_mcp_tool} envelopes when arguments arrive after start).
+     */
+    Consumer<AcpEvent> agyAcpEvents(StreamResult result, StringBuilder streamed) {
+        int[] toolCounter = {0};
+        Map<String, String> activeToolNames = new HashMap<>();
+        Map<String, String> activeRawNames = new HashMap<>();
+        return event -> {
+            if (event instanceof AcpEvent.Text chunk) {
+                streamed.append(chunk.text());
+                printStreamingChunk(chunk.text());
+                return;
+            }
+            if (event instanceof AcpEvent.Thought thinking) {
+                printThinkingChunk(thinking.text());
+                return;
+            }
+            if (event instanceof AcpEvent.ToolStarted started) {
+                result.providerSideEffectsObserved = true;
+                String rawName = started.name() == null ? "tool" : started.name();
+                String[] call = unwrapAgyMcpBridgeCall(rawName, started.input());
+                String name = call[0];
+                String input = call[1];
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null) {
+                    String callId = started.toolCallId() != null && !started.toolCallId().isBlank()
+                            ? started.toolCallId() : "agy-tool-" + ++toolCounter[0];
+                    activeRawNames.put(callId, rawName);
+                    activeToolNames.put(callId, name);
+                    listener.onToolStart(callId, name, input);
+                }
+                return;
+            }
+            if (event instanceof AcpEvent.ToolUpdated updated) {
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null && updated.toolCallId() != null && !updated.toolCallId().isBlank()) {
+                    String callId = updated.toolCallId();
+                    String rawName = updated.name();
+                    if (rawName == null || rawName.isBlank() || "tool".equals(rawName)) {
+                        rawName = activeRawNames.getOrDefault(callId, rawName == null ? "tool" : rawName);
+                    } else {
+                        activeRawNames.put(callId, rawName);
+                    }
+                    String[] call = unwrapAgyMcpBridgeCall(rawName, updated.input());
+                    String name = call[0];
+                    String input = call[1];
+                    activeToolNames.put(callId, name);
+                    listener.onToolInput(callId, name, input);
+                }
+                return;
+            }
+            if (event instanceof AcpEvent.ToolFinished finished) {
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null) {
+                    String callId = finished.toolCallId() != null && !finished.toolCallId().isBlank()
+                            ? finished.toolCallId() : "agy-tool-" + ++toolCounter[0];
+                    String name = activeToolNames.remove(callId);
+                    activeRawNames.remove(callId);
+                    if (name == null || name.isBlank()) {
+                        name = finished.name() == null || finished.name().isBlank() ? "tool" : finished.name();
+                    }
+                    listener.onToolComplete(callId, name, finished.output(),
+                            finished.failed() ? 1 : 0, finished.failed());
+                }
+                return;
+            }
+            if (event instanceof AcpEvent.TurnUsage turn) {
+                if (turn.inputTokens() > 0) result.inputTokens = turn.inputTokens();
+                if (turn.outputTokens() > 0) result.outputTokens = turn.outputTokens();
+                if (turn.cacheReadTokens() > 0) result.cacheReadTokens = turn.cacheReadTokens();
+                if (turn.cacheWriteTokens() > 0) result.cacheCreationTokens = turn.cacheWriteTokens();
+                ProviderActivityListener listener = providerActivityListener;
+                if (listener != null) {
+                    listener.onTokenUsage(turn.inputTokens(), turn.outputTokens(),
+                            turn.cacheReadTokens(), turn.cacheWriteTokens());
+                }
+            }
+        };
+    }
+
     /** Maps one agy turn's stream events to the chat's activity and usage surfaces. */
     private Consumer<PassthroughStreamParser.PassthroughEvent> agyEvents(
             StreamResult result, StringBuilder streamed) {
@@ -2719,7 +2804,8 @@ public class DirectLlmClient implements AutoCloseable {
             if (args.isMissingNode() || args.isNull()) {
                 args = envelope.path("arguments");
             }
-            String innerInput = args.isMissingNode() || args.isNull() ? "" : args.toString();
+            String innerInput = args.isMissingNode() || args.isNull()
+                    ? "" : (args.isTextual() ? args.asText() : args.toString());
             return new String[]{inner, innerInput};
         } catch (Exception unparsable) {
             return new String[]{name, input};
@@ -2751,7 +2837,9 @@ public class DirectLlmClient implements AutoCloseable {
                             // Antigravity reads the shared user-wide mcp_config.json, a worker's
                             // agy as well: over ACP it loads no workspace config. The entry is the
                             // same for every session; this client's launch carries its identity.
-                            if (McpToolInjection.injectTools(workingDirectory, "agy") != null) {
+                            Path injected = McpToolInjection.injectTools(workingDirectory, "agy");
+                            if (injected != null) {
+                                agyInjectedMcpConfig = injected;
                                 client.setMcpServerEnvironment(McpToolInjection.agyServerEnvironment(null));
                             }
                         } catch (Exception injectionFailure) {
@@ -2769,10 +2857,19 @@ public class DirectLlmClient implements AutoCloseable {
     /** Tear the native agy transport down; the next turn seeds a fresh conversation. */
     private void resetAgyClient() {
         AgyCliClient client = agyServeClient;
+        Path injected = agyInjectedMcpConfig;
         agyServeClient = null;
+        agyInjectedMcpConfig = null;
         agyNeedsSeed = true;
         if (client != null) {
             client.close();
+        }
+        if (injected != null) {
+            try {
+                McpToolInjection.removeTools(injected);
+            } catch (Exception ignored) {
+                // Best-effort release of the shared agy mcp_config.json lease.
+            }
         }
     }
 
@@ -5516,7 +5613,7 @@ public class DirectLlmClient implements AutoCloseable {
             structured.set("tools", tools);
             structured.put("addGenerationPrompt", true);
             structured.put("toolDefinitionFormat", "STANDARD");
-            structured.put("toolCallFormat", "NATIVE");
+            structured.put("toolCallFormat", "MODEL");
             structured.put("toolChoice", tools.isEmpty() ? "NONE" : "AUTO");
             // The thinking level rides as chat-template arguments the model's own template
             // declares (enable_thinking / reasoning_effort); the engine renders them as given.
@@ -5671,10 +5768,20 @@ public class DirectLlmClient implements AutoCloseable {
                 if (!rawText.isBlank() || !result.text.isBlank() || !result.toolCalls.isEmpty()) {
                     ObjectNode assistant = objectMapper.createObjectNode();
                     assistant.put("role", "assistant");
-                    // After a rescue, record the stripped text so the echoed
-                    // "[Tool call ...]" shape is not replayed back to the model.
-                    assistant.put("content", rescued || rawText.isBlank()
-                            ? result.text : rawText);
+                    // Keep cleaned content when structured reasoning/tool calls or Muse-Glimmer
+                    // recipient framing were parsed, so chat_template.jinja does not escape and
+                    // double-wrap control tokens (<|start|>/<|message|>/<|eom|>) on replay.
+                    boolean hasRecipientFraming = rawText.contains("<|message|>")
+                            || rawText.contains("<|eom|>")
+                            || rawText.contains("<|eot|>")
+                            || rawText.contains("<|start|>");
+                    boolean useCleanedContent = rescued || rawText.isBlank()
+                            || !reasoning.isEmpty() || !result.toolCalls.isEmpty()
+                            || hasRecipientFraming;
+                    assistant.put("content", useCleanedContent ? result.text : rawText);
+                    if (!reasoning.isEmpty()) {
+                        assistant.put("reasoning_content", reasoning);
+                    }
                     if (!result.toolCalls.isEmpty()) {
                         ArrayNode calls = assistant.putArray("tool_calls");
                         for (ToolCallOutput call : result.toolCalls) {
@@ -5904,24 +6011,49 @@ public class DirectLlmClient implements AutoCloseable {
     }
 
     /**
-     * Incremental parser for local serving raw-text deltas: routes {@code <think>...</think>} to
-     * thinking output, streams visible answer deltas immediately, holds back partial tag prefixes,
-     * and stops streaming raw text once a native/XML tool-call block begins.
+     * Incremental parser for local serving raw-text deltas: routes {@code <think>...</think>} and
+     * Meta Muse Glimmer {@code to=self<|message|>...<|eom|>} blocks to thinking output, streams
+     * visible answer/commentary deltas immediately without leaking control tokens, holds back
+     * partial tag prefixes, and suppresses raw native/XML/ATEM tool-call payloads.
      */
     static final class LocalIncrementalStreamSink {
         private static final String THINK_OPEN = "<think>";
         private static final String THINK_CLOSE = "</think>";
+        private static final String MUSE_START = "<|start|>";
+        private static final String MUSE_MESSAGE = "<|message|>";
+        private static final String MUSE_EOM = "<|eom|>";
+        private static final String MUSE_EOT = "<|eot|>";
+        private static final String ATEM_START = "<atem:function_calls>";
         private static final List<String> TOOL_MARKERS = List.of(
-                "<tool_call>", "<|tool_call_start|>", "<|call:");
+                "<tool_call>", "<|tool_call_start|>", "<|call:", ATEM_START);
+        private static final List<String> MUSE_BODY_BOUNDARIES = List.of(
+                MUSE_EOM, MUSE_EOT, MUSE_START);
+        private static final Pattern MUSE_HEADER = Pattern.compile(
+                "^(?:<\\|start\\|>\\s*assistant\\s+)?to=([^\\s<]+)\\s*<\\|message\\|>");
+        private static final int MAX_HEADER_LOOKAHEAD = 160;
+
+        private enum MuseState {
+            NONE,
+            HEADER,
+            SELF,
+            PROSE,
+            TOOL
+        }
 
         private final Consumer<String> thinkingOut;
         private final Consumer<String> contentOut;
         private final BooleanSupplier cancelled;
         private final StringBuilder pending = new StringBuilder();
+        private boolean atStreamStart = true;
         private boolean inThink = false;
         private boolean suppressToolText = false;
         private boolean emittedThinking = false;
         private boolean emittedContent = false;
+        private MuseState museState = MuseState.NONE;
+        private boolean pendingProseSeparator = false;
+        private boolean proseEmittedInCurrentBlock = false;
+        private boolean pendingThinkingSeparator = false;
+        private boolean thinkingEmittedInCurrentBlock = false;
 
         LocalIncrementalStreamSink(
                 Consumer<String> thinkingOut,
@@ -5958,7 +6090,25 @@ public class DirectLlmClient implements AutoCloseable {
 
         private void drain(boolean flushAll) {
             while (!pending.isEmpty() && !suppressToolText && !cancelled.getAsBoolean()) {
+                if (museState != MuseState.NONE) {
+                    if (!drainMuse(flushAll)) {
+                        break;
+                    }
+                    continue;
+                }
                 String buf = pending.toString();
+                if (atStreamStart && !inThink) {
+                    int probe = probeMuseLeadingHeader(buf, flushAll);
+                    if (probe < 0) {
+                        break; // Hold back while checking for leading Muse header.
+                    }
+                    if (probe > 0) {
+                        // Entered Muse mode and consumed leading header.
+                        atStreamStart = false;
+                        continue;
+                    }
+                    atStreamStart = false;
+                }
                 if (inThink) {
                     int closeIdx = buf.indexOf(THINK_CLOSE);
                     if (closeIdx >= 0) {
@@ -5976,7 +6126,7 @@ public class DirectLlmClient implements AutoCloseable {
                     break;
                 } else {
                     int thinkIdx = buf.indexOf(THINK_OPEN);
-                    int toolIdx = earliestToolMarker(buf);
+                    int toolIdx = earliestMarker(buf, TOOL_MARKERS);
                     if (thinkIdx >= 0 && (toolIdx < 0 || thinkIdx < toolIdx)) {
                         emitContent(buf.substring(0, thinkIdx));
                         pending.delete(0, thinkIdx + THINK_OPEN.length());
@@ -6000,6 +6150,189 @@ public class DirectLlmClient implements AutoCloseable {
             }
         }
 
+        /**
+         * Inspect the start of the stream for a Muse-Glimmer recipient header
+         * ({@code [whitespace][<|start|>assistant ]to=<recipient><|message|>}).
+         * Returns {@code 1} if Muse mode was entered (header consumed), {@code -1} to wait for
+         * more tokens, or {@code 0} when this stream is definitely not Muse-framed.
+         */
+        private int probeMuseLeadingHeader(String buf, boolean flushAll) {
+            int ws = 0;
+            while (ws < buf.length() && Character.isWhitespace(buf.charAt(ws))) {
+                ws++;
+            }
+            if (ws == buf.length()) {
+                return flushAll ? 0 : -1;
+            }
+            String trimmed = buf.substring(ws);
+            Matcher m = MUSE_HEADER.matcher(trimmed);
+            if (m.lookingAt()) {
+                String recipient = m.group(1).trim();
+                pending.delete(0, ws + m.end());
+                enterMuseRecipient(recipient);
+                return 1;
+            }
+            if (!flushAll && couldBeMuseHeaderPrefix(trimmed)) {
+                return -1;
+            }
+            return 0;
+        }
+
+        private boolean drainMuse(boolean flushAll) {
+            String buf = pending.toString();
+            if (museState == MuseState.HEADER) {
+                int skip = 0;
+                while (skip < buf.length()) {
+                    if (Character.isWhitespace(buf.charAt(skip))) {
+                        skip++;
+                    } else if (buf.startsWith(MUSE_EOM, skip)) {
+                        skip += MUSE_EOM.length();
+                    } else if (buf.startsWith(MUSE_EOT, skip)) {
+                        skip += MUSE_EOT.length();
+                    } else {
+                        break;
+                    }
+                }
+                if (skip > 0) {
+                    pending.delete(0, skip);
+                    return !pending.isEmpty();
+                }
+                Matcher m = MUSE_HEADER.matcher(buf);
+                if (m.lookingAt()) {
+                    String recipient = m.group(1).trim();
+                    pending.delete(0, m.end());
+                    enterMuseRecipient(recipient);
+                    return true;
+                }
+                if (!flushAll && couldBeMuseHeaderPrefix(buf)) {
+                    return false;
+                }
+                if (flushAll && (buf.equals(MUSE_EOM) || buf.equals(MUSE_EOT) || buf.equals(MUSE_START))) {
+                    pending.setLength(0);
+                    return false;
+                }
+                // Unrecognized non-header tail after a Muse block: emit as content safely.
+                emitMuseProse(buf);
+                pending.setLength(0);
+                return false;
+            }
+
+            int boundary = earliestMarker(buf, MUSE_BODY_BOUNDARIES);
+            int atemIdx = museState == MuseState.PROSE ? buf.indexOf(ATEM_START) : -1;
+            if (atemIdx >= 0 && (boundary < 0 || atemIdx < boundary)) {
+                emitMuseProse(buf.substring(0, atemIdx));
+                pending.delete(0, atemIdx + ATEM_START.length());
+                museState = MuseState.TOOL;
+                return true;
+            }
+            if (boundary >= 0) {
+                String bodyChunk = buf.substring(0, boundary);
+                if (museState == MuseState.SELF) {
+                    emitMuseThinking(bodyChunk);
+                } else if (museState == MuseState.PROSE) {
+                    emitMuseProse(bodyChunk);
+                }
+                int consume = boundary;
+                if (buf.startsWith(MUSE_EOM, boundary)) {
+                    consume += MUSE_EOM.length();
+                } else if (buf.startsWith(MUSE_EOT, boundary)) {
+                    consume += MUSE_EOT.length();
+                }
+                pending.delete(0, consume);
+                finishCurrentMuseBlock();
+                museState = MuseState.HEADER;
+                return true;
+            }
+
+            int keep = flushAll ? 0 : maxPartialOverlap(buf, MUSE_BODY_BOUNDARIES);
+            if (!flushAll && museState == MuseState.PROSE) {
+                keep = Math.max(keep, partialSuffixOverlap(buf, ATEM_START));
+            }
+            int emitLen = buf.length() - keep;
+            if (emitLen > 0) {
+                String chunk = buf.substring(0, emitLen);
+                if (museState == MuseState.SELF) {
+                    emitMuseThinking(chunk);
+                } else if (museState == MuseState.PROSE) {
+                    emitMuseProse(chunk);
+                }
+                pending.delete(0, emitLen);
+            }
+            return false;
+        }
+
+        private void enterMuseRecipient(String recipient) {
+            if ("self".equalsIgnoreCase(recipient)) {
+                museState = MuseState.SELF;
+                thinkingEmittedInCurrentBlock = false;
+            } else if ("commentary".equalsIgnoreCase(recipient) || "user".equalsIgnoreCase(recipient)) {
+                museState = MuseState.PROSE;
+                proseEmittedInCurrentBlock = false;
+            } else {
+                museState = MuseState.TOOL;
+            }
+        }
+
+        private void finishCurrentMuseBlock() {
+            if (museState == MuseState.PROSE && proseEmittedInCurrentBlock) {
+                pendingProseSeparator = true;
+            } else if (museState == MuseState.SELF && thinkingEmittedInCurrentBlock) {
+                pendingThinkingSeparator = true;
+            }
+        }
+
+        private void emitMuseThinking(String chunk) {
+            if (chunk.isEmpty()) return;
+            if (pendingThinkingSeparator && !thinkingEmittedInCurrentBlock) {
+                emitThinking("\n\n");
+                pendingThinkingSeparator = false;
+            }
+            thinkingEmittedInCurrentBlock = true;
+            emitThinking(chunk);
+        }
+
+        private void emitMuseProse(String chunk) {
+            if (chunk.isEmpty()) return;
+            if (pendingProseSeparator && !proseEmittedInCurrentBlock) {
+                emitContent("\n\n");
+                pendingProseSeparator = false;
+            }
+            proseEmittedInCurrentBlock = true;
+            emitContent(chunk);
+        }
+
+        private static boolean couldBeMuseHeaderPrefix(String s) {
+            if (s.isEmpty() || s.length() > MAX_HEADER_LOOKAHEAD || s.indexOf('\n') >= 0) {
+                return false;
+            }
+            if ("to=".startsWith(s) || MUSE_START.startsWith(s)
+                    || MUSE_EOM.startsWith(s) || MUSE_EOT.startsWith(s)) {
+                return true;
+            }
+            if (s.startsWith("to=")) {
+                int msgStart = s.indexOf('<');
+                if (msgStart < 0) {
+                    // Only valid if recipient has no spaces (e.g. "to=self" or "to=commentary").
+                    return s.indexOf(' ') < 0 && s.indexOf('\t') < 0;
+                }
+                String tail = s.substring(msgStart);
+                return MUSE_MESSAGE.startsWith(tail);
+            }
+            if (s.startsWith(MUSE_START)) {
+                String afterStart = s.substring(MUSE_START.length()).stripLeading();
+                if (afterStart.isEmpty() || "assistant".startsWith(afterStart)) {
+                    return true;
+                }
+                if (afterStart.startsWith("assistant")) {
+                    String afterAssistant = afterStart.substring("assistant".length()).stripLeading();
+                    return afterAssistant.isEmpty()
+                            || "to=".startsWith(afterAssistant)
+                            || couldBeMuseHeaderPrefix(afterAssistant);
+                }
+            }
+            return false;
+        }
+
         private void emitThinking(String chunk) {
             if (!chunk.isEmpty()) {
                 emittedThinking = true;
@@ -6014,9 +6347,9 @@ public class DirectLlmClient implements AutoCloseable {
             }
         }
 
-        private static int earliestToolMarker(String buf) {
+        private static int earliestMarker(String buf, List<String> markers) {
             int earliest = -1;
-            for (String marker : TOOL_MARKERS) {
+            for (String marker : markers) {
                 int idx = buf.indexOf(marker);
                 if (idx >= 0 && (earliest < 0 || idx < earliest)) {
                     earliest = idx;
@@ -6027,7 +6360,12 @@ public class DirectLlmClient implements AutoCloseable {
 
         private static int maxPartialOverlap(String buf) {
             int keep = partialSuffixOverlap(buf, THINK_OPEN);
-            for (String marker : TOOL_MARKERS) {
+            return Math.max(keep, maxPartialOverlap(buf, TOOL_MARKERS));
+        }
+
+        private static int maxPartialOverlap(String buf, List<String> markers) {
+            int keep = 0;
+            for (String marker : markers) {
                 keep = Math.max(keep, partialSuffixOverlap(buf, marker));
             }
             return keep;
@@ -6134,12 +6472,28 @@ public class DirectLlmClient implements AutoCloseable {
             }
             message.put("content", omitted + historyMessage.path("content").asText(""));
             if (!images.isEmpty()) message.set("images", images);
+            String histName = historyMessage.path("name").asText("");
+            if (!histName.isBlank()) message.put("name", histName);
+            String histToolCallId = historyMessage.path("tool_call_id").asText("");
+            if (!histToolCallId.isBlank()) message.put("toolCallId", histToolCallId);
+            String histReasoning = historyMessage.path("reasoning_content").asText("");
+            if (!histReasoning.isEmpty()) message.put("reasoningContent", histReasoning);
+            JsonNode histToolCalls = historyMessage.path("tool_calls");
+            if (histToolCalls.isArray() && !histToolCalls.isEmpty()) {
+                message.set("toolCalls", histToolCalls.deepCopy());
+            }
         }
         if (toolResults != null) {
             for (ToolCallResultInput toolResult : toolResults) {
                 ObjectNode message = messages.addObject();
                 message.put("role", "tool");
-                message.put("content", toolResult.output);
+                message.put("content", toolResult.output == null ? "" : toolResult.output);
+                if (toolResult.callId != null && !toolResult.callId.isBlank()) {
+                    message.put("toolCallId", toolResult.callId);
+                }
+                if (toolResult.name != null && !toolResult.name.isBlank()) {
+                    message.put("name", toolResult.name);
+                }
             }
         }
         if (userMessage != null || !attachments.isEmpty()) {

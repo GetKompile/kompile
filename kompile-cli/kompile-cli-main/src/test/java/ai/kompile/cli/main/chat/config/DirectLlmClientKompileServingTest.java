@@ -96,7 +96,7 @@ class DirectLlmClientKompileServingTest {
             assertEquals("AUTO", structured.path("toolChoice").asText());
             assertEquals("STANDARD",
                     structured.path("toolDefinitionFormat").asText());
-            assertEquals("NATIVE",
+            assertEquals("MODEL",
                     structured.path("toolCallFormat").asText());
             assertEquals(1024, request.path("maxTokens").asInt());
         } finally {
@@ -296,6 +296,82 @@ class DirectLlmClientKompileServingTest {
     }
 
     @Test
+    void streamsSseDeltasLiveWithoutDoublePrintingAndSuppressesRawToolCalls() throws Exception {
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/chat/stream", exchange -> {
+            try {
+                String sse = "event: delta\ndata: {\"text\":\"<thi\"}\n\n"
+                        + "event: delta\ndata: {\"text\":\"nk>plan</think>Answer \"}\n\n"
+                        + "event: delta\ndata: {\"text\":\"42\"}\n\n"
+                        + "event: done\ndata: {\"rawText\":\"<think>plan</think>Answer 42\","
+                        + "\"content\":\"Answer 42\",\"reasoningContent\":\"plan\","
+                        + "\"toolCalls\":[],\"parseErrors\":[],"
+                        + "\"finishReason\":\"completed\",\"promptTokens\":20,\"completionTokens\":7,\"totalTokens\":27}\n\n";
+                byte[] resp = sse.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "text/event-stream; charset=utf-8");
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try {
+            DirectLlmClient client = new DirectLlmClient(preparedConfig(server), mapper);
+            StringBuilder thinking = new StringBuilder();
+            StringBuilder content = new StringBuilder();
+            client.setThinkingConsumer(thinking::append);
+            client.setOutputConsumer(content::append);
+
+            DirectLlmClient.StreamResult result = client.streamChat("question", null, null, null);
+            assertEquals("Answer 42", result.text);
+            assertEquals("plan", thinking.toString(), "thinking must stream once without duplication");
+            assertEquals("Answer 42", content.toString(), "content must stream once without duplication");
+            assertEquals(20L, result.inputTokens);
+            assertEquals(7L, result.outputTokens);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void fallsBackToBlockingChatWhenStreamEndpointReturns404() throws Exception {
+        AtomicInteger streamHits = new AtomicInteger();
+        AtomicInteger chatHits = new AtomicInteger();
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/chat/stream", exchange -> {
+            streamHits.incrementAndGet();
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        server.createContext("/api/llm/chat", exchange -> {
+            chatHits.incrementAndGet();
+            byte[] resp = "{\"rawText\":\"fallback ok\",\"content\":\"fallback ok\",\"toolCalls\":[],\"finishReason\":\"completed\"}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, resp.length);
+            exchange.getResponseBody().write(resp);
+            exchange.close();
+        });
+        server.start();
+        try {
+            DirectLlmClient client = new DirectLlmClient(preparedConfig(server), mapper);
+            StringBuilder out = new StringBuilder();
+            client.setOutputConsumer(out::append);
+
+            DirectLlmClient.StreamResult result = client.streamChat("hi", null, null, null);
+            assertEquals("fallback ok", result.text);
+            assertEquals("fallback ok", out.toString());
+            assertEquals(1, streamHits.get());
+            assertEquals(1, chatHits.get());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void estimateInputTokensSupportsKompileLocalRoute() {
         ChatConfig cfg = new ChatConfig(
                 "kompile-local", null, "lfm2.5-1.2b-instruct", "http://127.0.0.1:41397");
@@ -316,6 +392,103 @@ class DirectLlmClientKompileServingTest {
 
         assertTrue(estimate.supported(), "kompile-local must support input token estimation for Tier 1 pruning/compaction");
         assertTrue(estimate.inputTokens() > 200L, "expected non-trivial token estimate, got " + estimate.inputTokens());
+    }
+
+    @Test
+    void streamsMuseGlimmerRecipientBlocksCleanlyAcrossArbitraryTokenSplits() {
+        String raw = " to=self<|message|>Need recall first alone.<|eom|>"
+                + "<|start|>assistant to=commentary<|message|>Memory recall first, then I'll survey dis<|eom|>"
+                + "<|start|>assistant to=memory<|message|><atem:function_calls>\n"
+                + "<atem:invoke name=\"memory\"><atem:parameter name=\"action\">recall</atem:parameter></atem:invoke>\n"
+                + "</atem:function_calls><|eom|>"
+                + "<|start|>assistant to=user<|message|>Final answer.<|eot|>";
+
+        // Feed one character at a time to stress every partial prefix holdback.
+        StringBuilder thinking = new StringBuilder();
+        StringBuilder content = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking::append, content::append, () -> false);
+        for (int i = 0; i < raw.length(); i++) {
+            sink.accept(raw.substring(i, i + 1));
+        }
+        sink.flushTail();
+
+        assertEquals("Need recall first alone.", thinking.toString());
+        assertEquals("Memory recall first, then I'll survey dis\n\nFinal answer.", content.toString());
+        assertFalse(content.toString().contains("<|message|>"));
+        assertFalse(content.toString().contains("<|eom|>"));
+        assertFalse(content.toString().contains("<|start|>"));
+        assertFalse(content.toString().contains("<atem:function_calls>"));
+    }
+
+    @Test
+    void doesNotSwallowPlainProseStartingWithToInStreamSink() {
+        String plain = "today is sunny and to=123 is an equation.";
+        StringBuilder thinking = new StringBuilder();
+        StringBuilder content = new StringBuilder();
+        DirectLlmClient.LocalIncrementalStreamSink sink =
+                new DirectLlmClient.LocalIncrementalStreamSink(thinking::append, content::append, () -> false);
+        for (int i = 0; i < plain.length(); i++) {
+            sink.accept(plain.substring(i, i + 1));
+        }
+        sink.flushTail();
+
+        assertEquals("", thinking.toString());
+        assertEquals(plain, content.toString());
+    }
+
+    @Test
+    void replaysMuseAssistantHistoryCleanlyAndIncludesToolNameAndCallId() throws Exception {
+        List<JsonNode> requests = new ArrayList<>();
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/api/llm/chat", exchange -> {
+            try {
+                requests.add(mapper.readTree(exchange.getRequestBody()));
+                String responseJson = requests.size() == 1
+                        ? "{\"rawText\":\"to=self<|message|>Plan<|eom|><|start|>assistant to=commentary<|message|>Reading.<|eom|><|start|>assistant to=read<|message|><atem:function_calls><atem:invoke name=\\\"read\\\"><atem:parameter name=\\\"path\\\">README.md</atem:parameter></atem:invoke></atem:function_calls><|eot|>\","
+                          + "\"content\":\"Reading.\",\"reasoningContent\":\"Plan\","
+                          + "\"toolCalls\":[{\"id\":\"call_0\",\"name\":\"read\",\"arguments\":{\"path\":\"README.md\"}}],"
+                          + "\"parseErrors\":[],\"finishReason\":\"completed\"}"
+                        : "{\"rawText\":\"to=user<|message|>Done.<|eot|>\",\"content\":\"Done.\",\"reasoningContent\":\"\",\"toolCalls\":[],\"parseErrors\":[],\"finishReason\":\"completed\"}";
+                byte[] resp = responseJson.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try {
+            DirectLlmClient client = new DirectLlmClient(preparedConfig(server), mapper);
+            client.setOutputConsumer(ignored -> { });
+            client.setThinkingConsumer(ignored -> { });
+
+            DirectLlmClient.StreamResult first = client.streamChat("Open README", null, null, null);
+            assertEquals("Reading.", first.text);
+            assertEquals(1, first.toolCalls.size());
+
+            ToolCallResultInput toolRes = new ToolCallResultInput("call_0", "read", "file contents", false);
+
+            DirectLlmClient.StreamResult second = client.streamChat(null, null, null, List.of(toolRes));
+            assertEquals("Done.", second.text);
+            assertEquals(2, requests.size());
+
+            JsonNode msgs = requests.get(1).path("request").path("messages");
+            JsonNode assistantMsg = msgs.get(1);
+            assertEquals("assistant", assistantMsg.path("role").asText());
+            assertEquals("Reading.", assistantMsg.path("content").asText());
+            assertEquals("Plan", assistantMsg.path("reasoningContent").asText());
+            assertEquals("read", assistantMsg.path("toolCalls").get(0).path("name").asText());
+
+            JsonNode toolMsg = msgs.get(2);
+            assertEquals("tool", toolMsg.path("role").asText());
+            assertEquals("call_0", toolMsg.path("toolCallId").asText());
+            assertEquals("read", toolMsg.path("name").asText());
+        } finally {
+            server.stop(0);
+        }
     }
 
     private int countRole(JsonNode request, String role) {
