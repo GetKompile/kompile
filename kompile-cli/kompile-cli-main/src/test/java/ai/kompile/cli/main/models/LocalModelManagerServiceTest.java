@@ -1091,4 +1091,39 @@ class LocalModelManagerServiceTest {
         assertEquals(1, unloadCalls.get(), "stopServer must POST /api/llm/unload even for staging servers with pid=-1");
         assertTrue(LocalModelManagerService.loadAndPruneServers(home).isEmpty());
     }
+
+    @Test
+    void listReportsValidatedAndStaleOnDiskSdzCaches(@TempDir Path tempDir) throws Exception {
+        Path home = tempDir.resolve("kompile-home-sdz-cache");
+        Path validDir = home.resolve("models/pipelines/unsloth_Qwen3.8-27B-NVFP4");
+        Files.createDirectories(validDir);
+        Files.writeString(validDir.resolve("model.safetensors"), "weights-payload");
+        Path validSdz = validDir.resolve("model-auto-123.sdz");
+        Files.writeString(validSdz, "sdz-archive-bytes");
+        Files.writeString(validDir.resolve("model-auto-123.sdz.stage.json"),
+                "{\"stageFormatVersion\": \"6\", \"stagedFile\": \"model-auto-123.sdz\"}");
+
+        Path staleDir = home.resolve("models/pipelines/org_Old-Model");
+        Files.createDirectories(staleDir);
+        Files.writeString(staleDir.resolve("model.gguf"), "gguf-payload");
+        Files.writeString(staleDir.resolve("model-auto-old.sdz"), "old-sdz");
+        Files.writeString(staleDir.resolve("model-auto-old.sdz.stage.json"),
+                "{\"stageFormatVersion\": \"4\", \"stagedFile\": \"model-auto-old.sdz\"}");
+
+        var listed = LocalModelManagerService.list(home, tempDir);
+        assertTrue(listed.path("ok").asBoolean());
+        var validNode = java.util.stream.StreamSupport.stream(listed.path("models").spliterator(), false)
+                .filter(n -> "unsloth/Qwen3.8-27B-NVFP4".equals(n.path("id").asText()))
+                .findFirst().orElseThrow();
+        assertTrue(validNode.path("sdzCached").asBoolean(), "valid v6 .sdz must report sdzCached=true");
+        assertTrue(validNode.path("staged").asBoolean(), "valid v6 .sdz must report staged=true");
+        assertEquals("model-auto-123.sdz", validNode.path("sdzFile").asText());
+        assertTrue(validNode.path("sdzBytes").asLong() > 0L);
+
+        var staleNode = java.util.stream.StreamSupport.stream(listed.path("models").spliterator(), false)
+                .filter(n -> "org/Old-Model".equals(n.path("id").asText()))
+                .findFirst().orElseThrow();
+        assertFalse(staleNode.path("sdzCached").asBoolean());
+        assertTrue(staleNode.path("sdzStale").asBoolean(), "v4 .sdz must report sdzStale=true");
+    }
 }

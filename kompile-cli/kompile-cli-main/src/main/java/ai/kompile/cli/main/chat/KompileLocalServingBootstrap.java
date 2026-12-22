@@ -457,6 +457,23 @@ public final class KompileLocalServingBootstrap {
             return model;
         }
         String name = modelPath.getFileName().toString().toLowerCase(Locale.ROOT);
+        Consumer<StartupProgress> progress = progressListener(runtimeOptions);
+        if (name.endsWith(".sdz") && Files.isRegularFile(modelPath)) {
+            long stagedBytes = 0L;
+            try {
+                stagedBytes = Files.size(modelPath);
+            } catch (IOException ignored) {
+            }
+            System.err.println("  Staged model (cached SDZ): " + modelPath.getFileName());
+            emitProgress(progress, "resolving",
+                    "Using cached SameDiff (.sdz) archive for " + model.modelId(),
+                    model.modelId(),
+                    "SDZ cache hit: " + modelPath.getFileName()
+                            + (stagedBytes > 0 ? " (" + formatByteCount(stagedBytes) + ")" : "")
+                            + " — skipping conversion",
+                    0L);
+            return model;
+        }
         // Any convertible SOURCE format (gguf/ggml, safetensors, onnx, tensorflow/keras)
         // gets staged to canonical SDZ. Already-canonical artifacts pass through.
         boolean convertible = name.endsWith(".gguf") || name.endsWith(".ggml")
@@ -466,7 +483,6 @@ public final class KompileLocalServingBootstrap {
             return model;
         }
         String weightDtype = stringOption(runtimeOptions, "weightDtype", null);
-        Consumer<StartupProgress> progress = progressListener(runtimeOptions);
         Path staged;
         try {
             staged = stagedSdzPath(modelPath, weightDtype, environment);
@@ -474,11 +490,11 @@ public final class KompileLocalServingBootstrap {
                 long stagedBytes = Files.size(staged);
                 System.err.println("  Staged model (cached, validated): " + staged.getFileName());
                 emitProgress(progress, "resolving",
-                        "Found cached SameDiff (.sdz) archive for " + model.modelId(),
+                        "Using cached SameDiff (.sdz) archive for " + model.modelId(),
                         model.modelId(),
-                        "Reusing " + staged.getFileName()
+                        "SDZ cache hit: " + staged.getFileName()
                                 + (stagedBytes > 0 ? " (" + formatByteCount(stagedBytes) + ")" : "")
-                                + " — skipping GGUF conversion",
+                                + " — skipping conversion",
                         0L);
                 return new ResolvedModel(model.modelId(), staged, model.tokenizerPath());
             }
@@ -871,11 +887,11 @@ public final class KompileLocalServingBootstrap {
      * must be restaged — this is what keeps DL4J-side staging improvements from being
      * shadowed by stale caches.
      */
-    static boolean isStagedArtifactValid(Path staged) {
+    public static boolean isStagedArtifactValid(Path staged) {
         return isStagedArtifactValid(staged, null);
     }
 
-    static boolean isStagedArtifactValid(Path staged, Path source) {
+    public static boolean isStagedArtifactValid(Path staged, Path source) {
         try {
             if (!Files.isRegularFile(staged) || Files.size(staged) == 0) {
                 return false;

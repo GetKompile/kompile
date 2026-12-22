@@ -198,6 +198,18 @@ public final class LocalModelManagerService {
             }
             srvNode.put("activeDiagnosticsSignature", activeDiagSig);
             srvNode.put("diagnosticsDrift", diagDrift);
+            if (srv.modelPath() != null && srv.modelPath().toLowerCase(Locale.ROOT).endsWith(".sdz")) {
+                srvNode.put("sdzCached", true);
+                try {
+                    Path mp = Path.of(srv.modelPath());
+                    srvNode.put("sdzFile", mp.getFileName().toString());
+                    long sz = safeFileSize(mp);
+                    if (sz > 0) {
+                        srvNode.put("sdzBytes", sz);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             attachLiveRuntimeEnvelope(srvNode, srv.baseUrl());
             serversNode.add(srvNode);
         }
@@ -403,6 +415,7 @@ public final class LocalModelManagerService {
             }
             LocalModelRuntimeConfig.RuntimeOverrides overrides = runtimeConfig.resolveForModel(modelId);
             node.set("runtimeOverrides", overrides.toJson());
+            attachSdzCacheMetadata(node);
             attachModelMetadata(node, modelId, stagingStatus);
         }
 
@@ -2171,6 +2184,105 @@ public final class LocalModelManagerService {
             return hasCompleteSafetensorsShards(p.getParent());
         }
         return false;
+    }
+
+    /**
+     * Inspects a model's on-disk path (directory or file) to report whether a validated cached
+     * SameDiff ({@code .sdz}) archive is ready for fast-path serving without re-conversion.
+     */
+    private static void attachSdzCacheMetadata(ObjectNode node) {
+        String rawPath = node.path("path").asText("");
+        if (rawPath.isBlank()) {
+            return;
+        }
+        Path p;
+        try {
+            p = Path.of(rawPath);
+        } catch (Exception ignored) {
+            return;
+        }
+        if (Files.isRegularFile(p)) {
+            String lower = p.getFileName().toString().toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".sdz")) {
+                long sz = safeFileSize(p);
+                if (sz > 0) {
+                    node.put("staged", true);
+                    node.put("sdzCached", true);
+                    node.put("sdzFile", p.getFileName().toString());
+                    node.put("sdzBytes", sz);
+                }
+            }
+            return;
+        }
+        if (!Files.isDirectory(p)) {
+            return;
+        }
+        List<Path> sdzFiles = new ArrayList<>();
+        List<Path> sourceFiles = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(p)) {
+            stream.filter(Files::isRegularFile).forEach(file -> {
+                String fname = file.getFileName().toString();
+                if (fname.startsWith(".")) {
+                    return;
+                }
+                String lower = fname.toLowerCase(Locale.ROOT);
+                if (lower.endsWith(".sdz")) {
+                    sdzFiles.add(file);
+                } else if (isConvertibleSourceFile(lower)) {
+                    sourceFiles.add(file);
+                }
+            });
+        } catch (IOException ignored) {
+            return;
+        }
+        if (sdzFiles.isEmpty()) {
+            return;
+        }
+        sourceFiles.sort(Comparator.comparing(f -> f.getFileName().toString()));
+        Path primarySource = sourceFiles.isEmpty() ? null : sourceFiles.get(0);
+        sdzFiles.sort(Comparator.comparingLong((Path f) -> {
+            try {
+                return Files.getLastModifiedTime(f).toMillis();
+            } catch (IOException e) {
+                return 0L;
+            }
+        }).reversed());
+
+        for (Path sdz : sdzFiles) {
+            long sz = safeFileSize(sdz);
+            if (sz <= 0) {
+                continue;
+            }
+            boolean valid = KompileLocalServingBootstrap.isStagedArtifactValid(sdz, primarySource)
+                    || (primarySource == null && KompileLocalServingBootstrap.isStagedArtifactValid(sdz))
+                    || (primarySource == null && !Files.exists(sdz.resolveSibling(sdz.getFileName() + ".stage.json")));
+            if (valid) {
+                node.put("staged", true);
+                node.put("sdzCached", true);
+                node.put("sdzFile", sdz.getFileName().toString());
+                node.put("sdzBytes", sz);
+                return;
+            }
+        }
+        Path stale = sdzFiles.get(0);
+        node.put("sdzCached", false);
+        node.put("sdzStale", true);
+        node.put("sdzFile", stale.getFileName().toString());
+        long sz = safeFileSize(stale);
+        if (sz > 0) {
+            node.put("sdzBytes", sz);
+        }
+    }
+
+    private static boolean isConvertibleSourceFile(String lowerFileName) {
+        if (lowerFileName.contains("mmproj") || lowerFileName.startsWith("mtp-")
+                || lowerFileName.startsWith("mtp_") || lowerFileName.equals("model_mtp.safetensors")) {
+            return false;
+        }
+        return lowerFileName.endsWith(".gguf") || lowerFileName.endsWith(".ggml")
+                || lowerFileName.endsWith(".safetensors") || lowerFileName.endsWith(".onnx")
+                || lowerFileName.endsWith(".pb") || lowerFileName.endsWith(".h5")
+                || lowerFileName.endsWith(".keras");
     }
 
     private static boolean hasModelPayload(Path dir) {

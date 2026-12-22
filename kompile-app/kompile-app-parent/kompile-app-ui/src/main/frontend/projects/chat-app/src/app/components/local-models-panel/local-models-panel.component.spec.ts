@@ -496,4 +496,51 @@ describe('LocalModelsPanelComponent', () => {
     expect(fakeEs.close).toHaveBeenCalled();
     expect(component.isModelStarting('unsloth/Qwen3-35B-GGUF')).toBeFalse();
   });
+
+  it('displays SDZ cached badge on serving and installed models and SDZ stale badge on outdated caches', () => {
+    flushInitial({
+      runningServers: [{
+        modelId: 'unsloth/Qwen3.8-27B-NVFP4',
+        mode: 'local-serving',
+        baseUrl: 'http://127.0.0.1:8095',
+        pid: 4242,
+        sdzCached: true,
+        sdzFile: 'model-auto-1797574814662.sdz',
+        sdzBytes: 21_892_011_692
+      }],
+      models: [
+        {
+          id: 'unsloth/Qwen3.8-27B-NVFP4',
+          source: 'huggingface-cache',
+          sizeBytes: 45_000_000_000,
+          serving: true,
+          staged: true,
+          sdzCached: true,
+          sdzFile: 'model-auto-1797574814662.sdz',
+          sdzBytes: 21_892_011_692,
+          removable: true
+        },
+        {
+          id: 'org/Old-Model',
+          source: 'huggingface-cache',
+          sizeBytes: 10_000_000_000,
+          serving: false,
+          staged: false,
+          sdzCached: false,
+          sdzStale: true,
+          sdzFile: 'model-auto-old.sdz',
+          removable: true
+        }
+      ]
+    });
+
+    const servingBadge = fixture.nativeElement.querySelector('[data-testid="serving-sdz-cached-badge"]');
+    expect(servingBadge?.textContent).toContain('SDZ cached');
+    const cachedBadge = fixture.nativeElement.querySelector('[data-testid="local-model-sdz-cached-badge"]');
+    expect(cachedBadge?.textContent).toContain('SDZ cached');
+    const staleBadge = fixture.nativeElement.querySelector('[data-testid="local-model-sdz-stale-badge"]');
+    expect(staleBadge?.textContent).toContain('SDZ stale');
+    const stepsForCached = component.startPipelineSteps({ ok: true, jobId: 'j1', modelId: 'unsloth/Qwen3.8-27B-NVFP4', status: 'loading_model', phase: 'loading_model', active: true }, true);
+    expect(stepsForCached.some(s => s.key === 'converting')).toBeFalse();
+  });
 });

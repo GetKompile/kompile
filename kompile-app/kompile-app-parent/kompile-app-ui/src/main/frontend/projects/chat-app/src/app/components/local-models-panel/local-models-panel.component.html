@@ -65,6 +65,11 @@
           <div class="row-title">
             <strong>{{ srv.modelId }}</strong>
             <span class="badge ok-badge">loaded</span>
+            <span class="badge ok-badge" *ngIf="srv.sdzCached"
+                  data-testid="serving-sdz-cached-badge"
+                  [title]="'Loaded from cached SameDiff archive: ' + (srv.sdzFile || '.sdz') + (srv.sdzBytes ? ' (' + formatBytes(srv.sdzBytes) + ')' : '')">
+              SDZ cached
+            </span>
             <span class="badge muted-badge" data-testid="serving-mode-badge">
               {{ servingModeLabel(srv.mode) }}
             </span>
@@ -215,7 +220,17 @@
                   data-testid="local-model-logging-stale-badge">
               logging stale
             </span>
-            <span class="badge muted-badge" *ngIf="m.staged">staged</span>
+            <span class="badge ok-badge" *ngIf="m.sdzCached"
+                  data-testid="local-model-sdz-cached-badge"
+                  [title]="'Cached SameDiff archive ready: ' + (m.sdzFile || '.sdz') + (m.sdzBytes ? ' (' + formatBytes(m.sdzBytes) + ')' : '') + ' — skips conversion on start'">
+              SDZ cached
+            </span>
+            <span class="badge warn-badge" *ngIf="!m.sdzCached && m.sdzStale"
+                  data-testid="local-model-sdz-stale-badge"
+                  [title]="'Cached SameDiff archive (' + (m.sdzFile || '.sdz') + ') is stale and will be reconverted once on next start'">
+              SDZ stale
+            </span>
+            <span class="badge muted-badge" *ngIf="!m.sdzCached && m.staged">staged</span>
             <span class="badge muted-badge" *ngIf="m.declaredContextLength || m.contextWindow">
               ctx {{ formatTokenCount(m.declaredContextLength || m.contextWindow) }}
             </span>
@@ -266,7 +281,7 @@
               data-testid="local-model-start-bar">
             </mat-progress-bar>
             <div class="model-start-steps" data-testid="local-model-start-steps">
-              <span class="model-start-step" *ngFor="let st of startPipelineSteps(sj, m.staged)"
+              <span class="model-start-step" *ngFor="let st of startPipelineSteps(sj, m.staged || m.sdzCached)"
                     [class.step-done]="st.state === 'done'"
                     [class.step-active]="st.state === 'active'"
                     [class.step-error]="st.state === 'error'">

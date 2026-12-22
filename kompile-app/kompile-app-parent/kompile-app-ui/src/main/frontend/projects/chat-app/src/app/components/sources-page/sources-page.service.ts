@@ -423,6 +423,9 @@ export interface LocalModelServerInfo {
   inFlightRequests?: number;
   idleShutdownMs?: number;
   idleRemainingMs?: number;
+  sdzCached?: boolean;
+  sdzFile?: string;
+  sdzBytes?: number;
   activeDiagnosticsSignature?: string;
   diagnosticsDrift?: boolean;
 }
@@ -453,6 +456,10 @@ export interface LocalModelEntry {
   sizeBytes: number;
   removable?: boolean;
   staged?: boolean;
+  sdzCached?: boolean;
+  sdzStale?: boolean;
+  sdzFile?: string;
+  sdzBytes?: number;
   stagingUrl?: string;
   serving: boolean;
   servingUrl?: string;
