@@ -1344,8 +1344,29 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
     }
     public Integer getModelExecutionDevice() { return this.modelExecutionDevice; }
     public long getModelDeviceRestorations() { return this.modelDeviceRestorations; }
-    public String getDspPlanPhase() { return this.dspPlanPhase; }
-    public int getDspFrozenCount() { return this.dspFrozenCount; }
+    public String getDspPlanPhase() {
+        LoadedModel current = this.loaded;
+        if (current != null) {
+            String livePhase = current.backend.dspPlanPhase();
+            if (livePhase != null && !livePhase.isBlank()) {
+                this.dspPlanPhase = livePhase;
+                return livePhase;
+            }
+        }
+        return this.dspPlanPhase;
+    }
+
+    public int getDspFrozenCount() {
+        LoadedModel current = this.loaded;
+        if (current != null) {
+            int liveFrozenCount = current.backend.dspFrozenExecutionCount();
+            if (liveFrozenCount >= 0) {
+                this.dspFrozenCount = liveFrozenCount;
+                return liveFrozenCount;
+            }
+        }
+        return this.dspFrozenCount;
+    }
     public String getDspPlanReport() { return this.dspPlanReport; }
     public Map<String, Object> getDspCompilationStats() { return this.dspCompilationStats; }
 
@@ -2765,6 +2786,16 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             return null;
         }
 
+        /** Live DSP execution phase of the active decode/prefill plan, or null if unavailable. */
+        default String dspPlanPhase() {
+            return null;
+        }
+
+        /** Live frozen execution count of the active decode/prefill plan, or -1 if unavailable. */
+        default int dspFrozenExecutionCount() {
+            return -1;
+        }
+
         void close() throws Exception;
     }
 
@@ -2811,11 +2842,13 @@ public class SameDiffLanguageModelImpl implements LanguageModel, StructuredChatL
             return pool != null ? pool.toStatsMap() : Map.of("enabled", false);
         }
 
-        String dspPlanPhase() {
+        @Override
+        public String dspPlanPhase() {
             return pipeline != null ? pipeline.getDecoderPlanPhase() : null;
         }
 
-        int dspFrozenExecutionCount() {
+        @Override
+        public int dspFrozenExecutionCount() {
             return pipeline != null ? pipeline.getDecoderFrozenExecutionCount() : -1;
         }
 

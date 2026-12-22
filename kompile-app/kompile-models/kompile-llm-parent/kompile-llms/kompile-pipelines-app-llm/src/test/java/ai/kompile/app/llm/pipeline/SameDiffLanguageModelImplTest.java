@@ -724,6 +724,17 @@ class SameDiffLanguageModelImplTest {
         verify(mockStructuredBackend).cancelGeneration();
     }
 
+    @Test
+    void getDspPlanPhaseAndFrozenCountReflectLivePipelineStateWhenIdle() throws Exception {
+        when(mockStructuredBackend.dspPlanPhase()).thenReturn("REPLAYING");
+        when(mockStructuredBackend.dspFrozenExecutionCount()).thenReturn(17);
+        injectLoadedModel(impl, "muse-glimmer", mockStructuredBackend);
+
+        assertEquals(0, impl.getInflightGenerationCount());
+        assertEquals("REPLAYING", impl.getDspPlanPhase());
+        assertEquals(17, impl.getDspFrozenCount());
+    }
+
     private static void bindModelExecutionDevice(
             SameDiffLanguageModelImpl target, int deviceId) throws Exception {
         Field deviceField = SameDiffLanguageModelImpl.class.getDeclaredField("modelExecutionDevice");
